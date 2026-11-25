@@ -5958,7 +5958,7 @@ test "a function of the sandbox decides each run from its arguments and director
         const reason = (try decide(judge, arena, function, &.{arg}, "/w")).deny;
         try testing.expectStringStartsWith(reason, "jig.sandbox.commands.jj");
     }
-    // The user hears of each mistake too, not only the model.
+    // Each mistake also goes to the user as a notice, not only to the model.
     try testing.expectEqual(before + 3, t.host.notices.items.len);
     try testing.expect(std.mem.find(u8, t.lastNotice(), "must be") != null);
 

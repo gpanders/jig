@@ -82,8 +82,8 @@ custom_actions: []actions.Available = &.{},
 open_dialogs: std.ArrayList(OpenDialog) = .empty,
 /// The user interrupted the last run, so events wait for their next prompt.
 waiting_for_user: bool = false,
-/// Events for the model. The conversation hears them before its next request.
-events: std.ArrayList(provider.Event) = .empty,
+/// Events for the model. They go into the history before the next request.
+pending_events: std.ArrayList(provider.Event) = .empty,
 /// The notices that came while no UI was attached, for the next one.
 unseen: std.ArrayList(Notice) = .empty,
 /// Prompts that an interrupt returned while no UI was attached, for the next one.
@@ -304,8 +304,8 @@ pub fn main(agent: *Agent) void {
     };
     std.debug.assert(self.children.items.len == 0);
     self.forgetCall();
-    for (self.events.items) |event| event.deinit(agent.gpa);
-    self.events.deinit(agent.gpa);
+    for (self.pending_events.items) |event| event.deinit(agent.gpa);
+    self.pending_events.deinit(agent.gpa);
     for (self.unseen.items) |notice| agent.gpa.free(notice.text);
     self.unseen.deinit(agent.gpa);
     if (self.returned) |text| agent.gpa.free(text);
@@ -996,7 +996,7 @@ fn replay(self: *Owner) void {
         self.sendNotice(.err, std.mem.print(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
     };
     const gpa = self.agent.gpa;
-    for (self.events.items) |event| {
+    for (self.pending_events.items) |event| {
         const copy = wire.own(
             gpa,
             @FieldType(protocol.core.Message, "event"),
@@ -1286,7 +1286,7 @@ fn wake(self: *Owner, event: provider.Event) void {
         self.send(.{ .event = .{ .source = shown.source, .text = shown.text } });
     } else |_| {}
     if (self.stopping) return event.deinit(gpa);
-    self.events.append(gpa, event) catch return event.deinit(gpa);
+    self.pending_events.append(gpa, event) catch return event.deinit(gpa);
     if (!self.running and !self.waiting_for_user and !self.selection().isNone()) {
         self.send(.agent_start);
         self.startRun(.{});
@@ -1333,10 +1333,10 @@ fn addInput(self: *Owner, prompts: Agent.Prompts) !void {
 /// Add events to the conversation's history.
 fn addEvents(self: *Owner) !void {
     const gpa = self.agent.gpa;
-    defer self.events.clearRetainingCapacity();
-    for (self.events.items, 0..) |event, index| {
+    defer self.pending_events.clearRetainingCapacity();
+    for (self.pending_events.items, 0..) |event, index| {
         self.agent.conversation.addEvent(event) catch |err| {
-            for (self.events.items[index + 1 ..]) |rest| rest.deinit(gpa);
+            for (self.pending_events.items[index + 1 ..]) |rest| rest.deinit(gpa);
             return err;
         };
     }
@@ -1399,13 +1399,13 @@ fn execute(self: *Owner, driven: *Driven, commands: []const Run.Command) ?Step {
             if (self.startCalls(driven, index)) |event| return .{ .next = event };
             return null;
         },
-        .take_prompts => {
+        .add_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
             if (driven == &self.conversation and !self.agent.abort.isSet()) {
                 session.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
             }
         },
-        .take_wakes => if (driven == &self.conversation) {
+        .add_events => if (driven == &self.conversation) {
             self.addEvents() catch return .{ .next = .out_of_memory };
         },
         .cancel => {},
@@ -1518,7 +1518,7 @@ fn workerAnswered(self: *Owner, driven: *Driven, event: Run.Event) void {
     }
     var next = event;
     if (driven == &self.conversation and next == .streamed and next.streamed == .finished) {
-        next.streamed.finished.wakes = self.events.items.len > 0;
+        next.streamed.finished.events_pending = self.pending_events.items.len > 0;
     }
     _ = self.advance(driven, next);
 }
@@ -1652,7 +1652,7 @@ fn finish(self: *Owner) void {
     if (self.queued.items.len > 0) {
         return self.startRun(self.takeQueued());
     }
-    if (self.events.items.len > 0 and !self.waiting_for_user and !self.stopping) {
+    if (self.pending_events.items.len > 0 and !self.waiting_for_user and !self.stopping) {
         return self.startRun(.{});
     }
     self.send(.agent_end);
@@ -2013,8 +2013,8 @@ fn resetConversation(
     conv.problem.clearRetainingCapacity();
     agent.resetUsage(used, last_request);
 
-    for (self.events.items) |event| event.deinit(gpa);
-    self.events.clearRetainingCapacity();
+    for (self.pending_events.items) |event| event.deinit(gpa);
+    self.pending_events.clearRetainingCapacity();
     self.waiting_for_user = false;
     for (self.unseen.items) |notice| gpa.free(notice.text);
     self.unseen.clearRetainingCapacity();

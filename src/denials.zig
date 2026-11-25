@@ -242,11 +242,11 @@ pub const Watch = struct {
                 else => return,
             }) orelse return;
             self.ready.set(self.io);
-            self.hear(line);
+            self.recordLine(line);
         }
     }
 
-    fn hear(self: *Watch, line: []const u8) void {
+    fn recordLine(self: *Watch, line: []const u8) void {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const Entry = struct { eventMessage: []const u8 = "" };

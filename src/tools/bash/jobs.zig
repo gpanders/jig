@@ -18,7 +18,7 @@ pub const Jobs = struct {
     /// Held briefly by the tasks of the jobs and by the calls that read them.
     mutex: Io.Mutex = .init,
     jobs: std.ArrayList(*Job) = .empty,
-    /// Hears of each job that ended, on the task of the job. Set it with `listen`.
+    /// Receives each job that ended, on the job's task. Set it with `listen`.
     ended: ?Ended = null,
     /// How many reports of an end are on their way to `ended`.
     sending: usize = 0,
@@ -128,7 +128,7 @@ pub const Jobs = struct {
         return self.jobs.items[id - 1];
     }
 
-    /// Sets who hears of each job that ends, or no one. Returns once no
+    /// Sets the receiver for each job that ends, or none. Returns once no
     /// report is on its way to the one before.
     pub fn listen(self: *Jobs, ended: ?Ended) void {
         self.mutex.lockUncancelable(self.io);

@@ -41,7 +41,7 @@ pub const Child = struct {
     /// for stdout/stderr EOF after exit).
     patience: Io.Duration = .fromSeconds(3),
     /// `listen` read the error output to its end.
-    heard: Io.Event = .unset,
+    errors_read: Io.Event = .unset,
     /// `read` is done.
     done: Io.Event = .unset,
 
@@ -245,7 +245,7 @@ pub const Child = struct {
     }
 
     fn listen(self: *Child) void {
-        defer self.heard.set(self.io);
+        defer self.errors_read.set(self.io);
         if (self.stderr) |file| self.errors.fill(self.io, file) catch {};
     }
 
@@ -262,7 +262,7 @@ pub const Child = struct {
             error.OutOfMemory => "out of memory while reading what the core sends",
         };
         if (failure) |reason| {
-            // The core may run on, so the UI must hear now that the connection
+            // The core may keep running, so report to the UI now that the connection
             // ended, with what the core wrote about its problems so far.
             _ = self.listening.cancel(io);
             self.report(reason);
@@ -272,7 +272,7 @@ pub const Child = struct {
         // A core that waits for room in its output could not end.
         _ = self.in.interface.discardRemaining() catch {};
         // A process that the core started can keep the error output open.
-        self.heard.waitTimeout(io, .{ .duration = .{ .raw = self.patience, .clock = .awake } }) catch {};
+        self.errors_read.waitTimeout(io, .{ .duration = .{ .raw = self.patience, .clock = .awake } }) catch {};
         _ = self.listening.cancel(io);
         self.report("");
     }

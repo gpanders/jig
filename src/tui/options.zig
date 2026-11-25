@@ -87,7 +87,7 @@ pub const Editor = struct {
 pub const Marks = struct {
     user: Mark = .{ .span = .{ .text = "\u{25b6}" } },
     assistant: Mark = .{ .span = .{ .text = "\u{25b6}" } },
-    /// Something that happened, which the model hears.
+    /// Something that happened outside the conversation. The model gets it as an event.
     event: Mark = .{ .span = .{ .text = "\u{25c6}" } },
     /// A tool call that runs. A spinner turns.
     running: Mark = .{ .span = content.spinner("\u{25d0}\n\u{25d3}\n\u{25d1}\n\u{25d2}", 100) },

@@ -343,7 +343,7 @@ pub const Transcript = struct {
         thinking: Thinking,
         tool: ToolResult,
         notice: protocol.core.Notice,
-        /// Something that happened, which the model hears as an event.
+        /// Something that happened outside the conversation. The model gets it as an event.
         event: struct { source: []const u8, text: []const u8 },
 
         fn deinit(self: Item, gpa: std.mem.Allocator) void {

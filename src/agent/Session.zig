@@ -210,8 +210,8 @@ fn endStream(ctx: *RunContext) void {
 }
 
 /// Runs one `Run.Command`. Returns the run's next event when the command
-/// has an answer. The owner runs `call`, `take_prompts`,
-/// `take_wakes`, `cancel` and `end` itself.
+/// has an answer. The owner runs `call`, `add_prompts`,
+/// `add_events`, `cancel` and `end` itself.
 pub fn execute(self: *Session, ctx: *RunContext, command: Run.Command) !?Run.Event {
     const agent = self.agent;
     switch (command) {
@@ -259,7 +259,7 @@ pub fn execute(self: *Session, ctx: *RunContext, command: Run.Command) !?Run.Eve
         },
         .skip_calls => |index| try self.skipRemaining(&ctx.stream.?, index),
         .notice => |problem| self.tell(ctx, problem),
-        .call, .take_prompts, .take_wakes, .cancel, .end => unreachable,
+        .call, .add_prompts, .add_events, .cancel, .end => unreachable,
     }
     return null;
 }
@@ -333,8 +333,8 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
         } };
     };
     if (stream.out_of_memory and !interrupted) return .out_of_memory;
-    // The owner holds the events, so it sets `wakes`.
-    return .{ .finished = .{ .reason = finish, .calls = @intCast(stream.calls.items.len), .wakes = false } };
+    // The owner holds the events, so it sets `events_pending`.
+    return .{ .finished = .{ .reason = finish, .calls = @intCast(stream.calls.items.len), .events_pending = false } };
 }
 
 fn keepReply(self: *Session, ctx: *RunContext) !void {

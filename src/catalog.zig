@@ -69,7 +69,7 @@ fn etagPath(arena: Allocator, path: []const u8) error{OutOfMemory}![]const u8 {
     return arena.print("{s}.etag", .{stem});
 }
 
-/// Hears how much of the body arrived, in whole percents, each time that
+/// Receives how much of the body arrived, in whole percents, each time that
 /// number grows. Only for a body whose length the server gave.
 pub const Progress = struct {
     ctx: *anyopaque,

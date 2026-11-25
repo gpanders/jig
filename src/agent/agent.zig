@@ -145,7 +145,7 @@ pub const Agent = struct {
         calls_ended: *Owner.Driven,
         /// A subagent waits for the owner to drive its run.
         spawn: *Spawn,
-        /// Something happened that the model should hear. The owner owns it.
+        /// An event for the model. The owner owns it.
         wake: provider.Event,
         /// `choose` changed the selection.
         chosen,
@@ -954,7 +954,7 @@ pub const Agent = struct {
         self.events.putUncancelable(self.io, .delivered) catch unreachable;
     }
 
-    /// Closes the dialog `id`, from any task. Its handler hears nothing more.
+    /// Closes the dialog `id`, from any task. Its handler receives nothing more.
     pub fn closeDialog(self: *Agent, id: u32) void {
         self.events.putUncancelable(self.io, .{ .dialog_close = id }) catch unreachable;
     }
@@ -1437,7 +1437,7 @@ fn expectStatus(log: *EventLog, expected: protocol.core.Status) !void {
     }
 }
 
-test "a UI hears the activity of a run, and a UI that attaches later hears that it ended" {
+test "a UI receives a run's activity, and a UI that attaches later receives its end" {
     const options = testOptions(&.{});
     var next: EventLog = .{ .skip = helpers.isActionState };
     defer next.deinit();
@@ -3519,16 +3519,16 @@ test "interrupt runs only during a run while compact runs only while idle" {
     try testing.expect(!harness.agent.trigger("interrupt"));
 }
 
-const Heard = struct {
+const DialogReplies = struct {
     mutex: std.Io.Mutex = .init,
     replies: std.ArrayList(dialogs.Reply) = .empty,
 
-    fn handler(self: *Heard) Agent.DialogHandler {
+    fn handler(self: *DialogReplies) Agent.DialogHandler {
         return .{ .ctx = self, .deliver = deliver };
     }
 
     fn deliver(ctx: *anyopaque, reply: dialogs.Reply, ended: dialogs.Ended) error{OutOfMemory}!void {
-        const self: *Heard = @ptrCast(@alignCast(ctx));
+        const self: *DialogReplies = @ptrCast(@alignCast(ctx));
         defer ended.call();
         self.mutex.lockUncancelable(testing.io);
         defer self.mutex.unlock(testing.io);
@@ -3536,14 +3536,14 @@ const Heard = struct {
         self.replies.append(testing.allocator, reply.dupe(testing.allocator) catch return) catch {};
     }
 
-    fn deinit(self: *Heard) void {
+    fn deinit(self: *DialogReplies) void {
         for (self.replies.items) |reply| reply.deinit(testing.allocator);
         self.replies.deinit(testing.allocator);
         self.* = undefined;
     }
 
     /// Waits until `count` replies arrive and returns the last one.
-    fn waitFor(self: *Heard, count: usize) !dialogs.Reply {
+    fn waitFor(self: *DialogReplies, count: usize) !dialogs.Reply {
         for (0..2000) |_| {
             self.mutex.lockUncancelable(testing.io);
             const got = self.replies.items.len;
@@ -3560,25 +3560,25 @@ const picked_dialog: dialogs.Dialog = .{ .id = 0, .body = .{ .select = .{
 } } };
 
 test "dialog replies route once to handler and close rejects further replies" {
-    var heard: Heard = .{};
-    defer heard.deinit();
+    var received: DialogReplies = .{};
+    defer received.deinit();
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
 
-    const id = try harness.agent.openDialog(picked_dialog, heard.handler());
+    const id = try harness.agent.openDialog(picked_dialog, received.handler());
     try harness.log.waitFor(.dialog_open, 1);
     const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open;
     try testing.expectEqual(id, shown.id);
     try testing.expectEqualStrings("b", shown.body.select.items[1].label);
 
     try testing.expectEqual(.ok, try harness.ask(.{ .dialog_reply = .{ .id = id, .answer = .{ .select = 1 } } }));
-    const submitted = try heard.waitFor(1);
+    const submitted = try received.waitFor(1);
     try testing.expectEqual(dialogs.Answer{ .select = 1 }, submitted.answer);
     // A reply closes the dialog.
     try testing.expectEqual(.unknown_action, try harness.ask(.{ .dialog_reply = .{ .id = id, .answer = .cancel } }));
 
-    const second = try harness.agent.openDialog(picked_dialog, heard.handler());
+    const second = try harness.agent.openDialog(picked_dialog, received.handler());
     try testing.expect(second != id);
     try harness.log.waitFor(.dialog_open, 2);
     harness.agent.closeDialog(second);
@@ -3588,18 +3588,18 @@ test "dialog replies route once to handler and close rejects further replies" {
         .unknown_action,
         try harness.ask(.{ .dialog_reply = .{ .id = second, .answer = .cancel } }),
     );
-    try testing.expectEqual(@as(usize, 1), heard.replies.items.len);
+    try testing.expectEqual(@as(usize, 1), received.replies.items.len);
 }
 
 test "core reports blocked status for open dialogs and restores status on close" {
-    var heard: Heard = .{};
-    defer heard.deinit();
+    var received: DialogReplies = .{};
+    defer received.deinit();
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
     harness.log.skip = null;
 
-    const id = try harness.agent.openDialog(picked_dialog, heard.handler());
+    const id = try harness.agent.openDialog(picked_dialog, received.handler());
     try expectStatus(&harness.log, .{ .blocked = .question });
     try testing.expectEqual(.ok, try harness.ask(.{ .dialog_reply = .{ .id = id, .answer = .{ .select = 0 } } }));
     try expectStatus(&harness.log, .idle);
@@ -3899,29 +3899,29 @@ test "a dialog is cancelled if it cannot be displayed or the UI detaches" {
             return log.sink().send(message);
         }
     };
-    var heard: Heard = .{};
-    defer heard.deinit();
+    var received: DialogReplies = .{};
+    defer received.deinit();
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
 
-    const open = try harness.agent.openDialog(picked_dialog, heard.handler());
+    const open = try harness.agent.openDialog(picked_dialog, received.handler());
     try harness.log.waitFor(.dialog_open, 1);
     try testing.expectEqual(.ok, try harness.ask(.detach));
-    const detached = try heard.waitFor(1);
+    const detached = try received.waitFor(1);
     try testing.expectEqual(open, detached.id);
     try testing.expectEqual(dialogs.Answer.cancel, detached.answer);
 
-    const alone = try harness.agent.openDialog(picked_dialog, heard.handler());
-    const unseen = try heard.waitFor(2);
+    const alone = try harness.agent.openDialog(picked_dialog, received.handler());
+    const unseen = try received.waitFor(2);
     try testing.expectEqual(alone, unseen.id);
     try testing.expectEqual(dialogs.Answer.cancel, unseen.answer);
     try testing.expectEqual(@as(usize, 1), harness.log.count(.dialog_open));
 
     const reject: UiSink = .{ .ctx = &harness.log, .sendFn = Reject.send };
     try testing.expectEqual(.ok, try harness.askFrom(reject, .{ .attach = .{} }));
-    const rejected = try harness.agent.openDialog(picked_dialog, heard.handler());
-    const cancelled = try heard.waitFor(3);
+    const rejected = try harness.agent.openDialog(picked_dialog, received.handler());
+    const cancelled = try received.waitFor(3);
     try testing.expectEqual(rejected, cancelled.id);
     try testing.expectEqual(dialogs.Answer.cancel, cancelled.answer);
     // A UI that refuses a message is detached.
@@ -4810,7 +4810,7 @@ fn driveRun(session: *Session) !void {
                     .out_of_memory => error.OutOfMemory,
                 },
                 .call => |index| callBatch(session, &ctx, index),
-                .take_prompts, .take_wakes, .cancel => null,
+                .add_prompts, .add_events, .cancel => null,
                 else => session.execute(&ctx, command) catch .out_of_memory,
             };
             if (answer) |found| break found;
@@ -5482,8 +5482,8 @@ const Late = struct {
 };
 
 test "stop cancels open dialogs and waits for the functions of keys" {
-    var heard: Heard = .{};
-    defer heard.deinit();
+    var received: DialogReplies = .{};
+    defer received.deinit();
     var late: Late = .{};
     var options = testOptions(&.{});
     options.caller = late.caller();
@@ -5492,7 +5492,7 @@ test "stop cancels open dialogs and waits for the functions of keys" {
     defer harness.deinit();
     late.agent = harness.agent;
 
-    const open = try harness.agent.openDialog(picked_dialog, heard.handler());
+    const open = try harness.agent.openDialog(picked_dialog, received.handler());
     try harness.log.waitFor(.dialog_open, 1);
     _ = try holdKey(&harness, &late.holding);
     var stopping = try testing.io.concurrent(Agent.stop, .{harness.agent});
@@ -5508,9 +5508,9 @@ test "stop cancels open dialogs and waits for the functions of keys" {
 
     harness.log.collect();
     try testing.expectEqual(1, harness.log.count(.event));
-    try testing.expectEqual(1, heard.replies.items.len);
-    try testing.expectEqual(open, heard.replies.items[0].id);
-    try testing.expectEqual(dialogs.Answer.cancel, heard.replies.items[0].answer);
+    try testing.expectEqual(1, received.replies.items.len);
+    try testing.expectEqual(open, received.replies.items[0].id);
+    try testing.expectEqual(dialogs.Answer.cancel, received.replies.items[0].answer);
 }
 
 test "notices that come while no UI is attached reach the next UI that attaches" {
@@ -5542,7 +5542,7 @@ test "notices that come while no UI is attached reach the next UI that attaches"
     try testing.expectEqualStrings("the model fake/late is not known any more; using fake/a", texts.items[1]);
 }
 
-test "a UI hears that a catalog downloads" {
+test "a UI receives catalog download progress" {
     var options = testOptions(&.{});
     options.activity_display = .{ .delay_ms = 20, .hold_ms = 20 };
     var harness: Harness = undefined;
@@ -6276,7 +6276,7 @@ fn eventTag(message: Message) ?[]const u8 {
     };
 }
 
-test "an event wakes an idle agent, which hears it as an event and not as a prompt" {
+test "an event starts a run on an idle agent and goes into the history as an event, not as a prompt" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6334,7 +6334,7 @@ test "an event during a run reaches the model in the same run, after the result 
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "raise", "{}")}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
-        .{ .text = &.{"heard"} },
+        .{ .text = &.{"answered"} },
     }, options);
     defer harness.deinit();
     raiser.agent = harness.agent;

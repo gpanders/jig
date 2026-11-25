@@ -35,7 +35,7 @@ pub const Theme = struct {
     done: vaxis.Style,
     failed: vaxis.Style,
     tool_name: vaxis.Style,
-    /// The mark of an event: something that happened, which the model hears.
+    /// The mark of an event from outside the conversation.
     event: vaxis.Style,
     notice_error: vaxis.Style,
     notice_interrupted: vaxis.Style,

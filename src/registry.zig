@@ -492,7 +492,7 @@ test "a call that was interrupted while its hooks ran does not start" {
     try testing.expectEqual(0, counted.ran);
 }
 
-test "a hook changes the prompt of a request, blocks a call, changes a result and hears that a run ended" {
+test "a hook changes the prompt of a request, blocks a call, changes a result and runs when a run ends" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     var state: TestHook = .{};

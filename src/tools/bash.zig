@@ -1584,7 +1584,7 @@ test "bash result reports sandbox denials and which command is allowed" {
             break;
         }
     } else {
-        return error.TestNoDenialHeard;
+        return error.TestNoDenialRecorded;
     }
 
     const result = bash(&dir, "touch closed; cat secret/s.txt; true", 20);
@@ -1608,7 +1608,7 @@ test "bash result reports sandbox denials and which command is allowed" {
         result.expanded[result.expanded.len - 1].style.role,
     );
 
-    // Each call hears only its own denials.
+    // Each call gets only its own denials.
     const clean = bash(&dir, "echo ok", 20);
     try testing.expect(std.mem.find(u8, clean.text, "sandbox denied") == null);
 }
@@ -1738,7 +1738,7 @@ test "failed job startup reaps the command without publishing a job" {
 }
 
 test "a job finishes when its leader exits but another writer holds the pipe open" {
-    const Heard = struct {
+    const JobEnds = struct {
         done: std.Io.Event = .unset,
         incomplete: bool = false,
 
@@ -1752,11 +1752,11 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
     };
     var dir = try tools.TestDir.init();
     defer dir.deinit();
-    var heard: Heard = .{};
+    var ends: JobEnds = .{};
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     dir.jobs = &jobs;
-    jobs.listen(.{ .ctx = &heard, .send = Heard.send });
+    jobs.listen(.{ .ctx = &ends, .send = JobEnds.send });
 
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     const output: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
@@ -1773,8 +1773,8 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
     const id = try jobs.adopt("echo one", child.id.?, output, "", 0, std.Io.Clock.awake.now(testing.io), 0, null);
     handed = true;
 
-    try heard.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
-    try testing.expect(heard.incomplete);
+    try ends.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try testing.expect(ends.incomplete);
     try testing.expectEqual(0, jobs.running());
     const result = dir.call("job", .{ .action = "output", .id = id });
     try testing.expect(std.mem.startsWith(u8, result.text, "one\n"));
@@ -1894,7 +1894,7 @@ test "a command in the background keeps all of its long output in a file" {
 }
 
 test "a job reads again the start of a character that the output before it ends with" {
-    const Heard = struct {
+    const JobEnds = struct {
         done: std.Io.Event = .unset,
 
         const Self = @This();
@@ -1904,10 +1904,10 @@ test "a job reads again the start of a character that the output before it ends 
             self.done.set(testing.io);
         }
     };
-    var heard: Heard = .{};
+    var ends: JobEnds = .{};
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
-    jobs.listen(.{ .ctx = &heard, .send = Heard.send });
+    jobs.listen(.{ .ctx = &ends, .send = JobEnds.send });
 
     const pipe = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     const output: std.Io.File = .{ .handle = pipe[0], .flags = .{ .nonblocking = false } };
@@ -1924,7 +1924,7 @@ test "a job reads again the start of a character that the output before it ends 
     handed = true;
     writer.close(testing.io);
 
-    try heard.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try ends.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
     const report = (try jobs.read(arena.allocator(), id)).?;
@@ -1970,7 +1970,7 @@ test "bash and job validate arguments and require a Jobs instance" {
 test "Jobs.deinit kills running jobs and reports each completion once" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
-    const Heard = struct {
+    const JobEnds = struct {
         lines: std.ArrayList([]const u8) = .empty,
 
         const Self = @This();
@@ -1981,13 +1981,13 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
             self.lines.append(testing.allocator, testing.allocator.dupe(u8, text) catch return) catch {};
         }
     };
-    var heard: Heard = .{};
+    var ends: JobEnds = .{};
     defer {
-        for (heard.lines.items) |line| testing.allocator.free(line);
-        heard.lines.deinit(testing.allocator);
+        for (ends.lines.items) |line| testing.allocator.free(line);
+        ends.lines.deinit(testing.allocator);
     }
     var jobs: Jobs = .init(testing.allocator, testing.io);
-    jobs.listen(.{ .ctx = &heard, .send = Heard.send });
+    jobs.listen(.{ .ctx = &ends, .send = JobEnds.send });
     dir.jobs = &jobs;
 
     _ = dir.call("bash", .{ .command = "true", .cwd = dir.root, .background = true });
@@ -2004,8 +2004,8 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
     }
     try testing.expectEqual(1, jobs.running());
     jobs.deinit();
-    try testing.expectEqual(2, heard.lines.items.len);
-    try testing.expect(std.mem.startsWith(u8, heard.lines.items[0], "job 1 (`true`) ended with exit code 0"));
+    try testing.expectEqual(2, ends.lines.items.len);
+    try testing.expect(std.mem.startsWith(u8, ends.lines.items[0], "job 1 (`true`) ended with exit code 0"));
     const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, try dir.read("pid"), "\n"), 10);
     try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
 }

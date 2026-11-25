@@ -313,7 +313,7 @@ pub const core = struct {
         /// `expanded` is the body shown when open.
         tool_result: struct { call_id: []const u8, is_error: bool, summary: Block, expanded: Block },
         notice: Notice,
-        /// Something happened that the model hears as an event, not as a prompt.
+        /// Something happened outside the conversation. The model gets it as an event, not as a prompt.
         event: struct { source: []const u8, text: []const u8 },
         /// The active session ID and working directory changed (after `new_session` or `switch_session`).
         /// `id` is empty when the session is unrecorded.

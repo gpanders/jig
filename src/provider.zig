@@ -92,8 +92,8 @@ pub fn sendsImages(result: ToolResult, model: *const models.Entry) bool {
     return result.images.len > 0 and model.images;
 }
 
-/// Something that happened that the model should hear, from a tool, an
-/// extension or jig. It is not a prompt of the user.
+/// Something that happened outside the conversation, in a tool, an extension
+/// or jig. The model gets it as an event, not as a prompt of the user.
 pub const Event = struct {
     /// What raised it, such as the name of a tool.
     source: []const u8,

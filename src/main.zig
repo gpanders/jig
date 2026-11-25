@@ -1609,7 +1609,7 @@ const Core = struct {
 fn runCore(init: std.process.Init, options: Core) !void {
     const io = init.io;
     const policies: ?*shims.Policies = if (options.shim_set) |set| @ptrCast(@alignCast(set.decider.ctx)) else null;
-    // Ends the jobs that still run when the core ends, after the agent stops hearing them.
+    // Ends the jobs that still run when the core ends, after the agent stops receiving their reports.
     var jobs: tools.Jobs = .init(init.gpa, io);
     defer jobs.deinit();
     const core = try agent.Agent.init(init.gpa, io, .{

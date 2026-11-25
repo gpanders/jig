@@ -2184,17 +2184,17 @@ const FakeServer = struct {
     }
 };
 
-const Heard = struct {
+const Notices = struct {
     lock: Io.Mutex = .init,
     texts: std.ArrayList([]const u8) = .empty,
     changed: Io.Condition = .init,
 
-    fn notify(self: *Heard) tools.Notify {
+    fn notify(self: *Notices) tools.Notify {
         return .{ .ctx = self, .send = send };
     }
 
     fn send(ctx: *anyopaque, _: tools.Notify.Level, text: []const u8) void {
-        const self: *Heard = @ptrCast(@alignCast(ctx));
+        const self: *Notices = @ptrCast(@alignCast(ctx));
         self.lock.lockUncancelable(testing.io);
         defer self.lock.unlock(testing.io);
         const duped = testing.allocator.dupe(u8, text) catch return;
@@ -2205,7 +2205,7 @@ const Heard = struct {
         self.changed.broadcast(testing.io);
     }
 
-    fn waitForSubstring(self: *Heard, needle: []const u8, start_index: usize) ![]const u8 {
+    fn waitForSubstring(self: *Notices, needle: []const u8, start_index: usize) ![]const u8 {
         const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
         self.lock.lockUncancelable(testing.io);
         defer self.lock.unlock(testing.io);
@@ -2227,7 +2227,7 @@ const Heard = struct {
         }
     }
 
-    fn deinit(self: *Heard) void {
+    fn deinit(self: *Notices) void {
         for (self.texts.items) |text| testing.allocator.free(text);
         self.texts.deinit(testing.allocator);
         self.* = undefined;
@@ -2255,9 +2255,9 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
         .tools = &.{ "search", "drop.all" },
     }}, &env, .{});
     defer servers.deinit();
-    var heard: Heard = .{};
-    defer heard.deinit();
-    servers.start(heard.notify());
+    var notices: Notices = .{};
+    defer notices.deinit();
+    servers.start(notices.notify());
     settled(servers);
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2304,7 +2304,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
         \\tools/call s-1 core
         \\
     , fake.requests());
-    try testing.expectEqual(0, heard.texts.items.len);
+    try testing.expectEqual(0, notices.texts.items.len);
 }
 
 fn unstarted(names: []const []const u8) !*Servers {
@@ -2400,15 +2400,15 @@ test "unreachable MCP server or unset header env var reports notice with no tool
         },
     }, &env, .{});
     defer servers.deinit();
-    var heard: Heard = .{};
-    defer heard.deinit();
-    servers.start(heard.notify());
+    var notices: Notices = .{};
+    defer notices.deinit();
+    servers.start(notices.notify());
     settled(servers);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     try testing.expectEqual(0, (try servers.dynamic().list(servers, arena_state.allocator())).len);
-    try testing.expectEqual(2, heard.texts.items.len);
-    const both = try std.mem.join(testing.allocator, "|", heard.texts.items);
+    try testing.expectEqual(2, notices.texts.items.len);
+    const both = try std.mem.join(testing.allocator, "|", notices.texts.items);
     defer testing.allocator.free(both);
     try testing.expect(std.mem.find(u8, both, "the MCP server gone cannot be used: ") != null);
     const expected_missing =
@@ -2438,17 +2438,17 @@ test "MCP rejects invalid URLs and headers without leaking secret values" {
         },
     }, &env, .{});
     defer servers.deinit();
-    var heard: Heard = .{};
-    defer heard.deinit();
-    servers.start(heard.notify());
+    var notices: Notices = .{};
+    defer notices.deinit();
+    servers.start(notices.notify());
     settled(servers);
 
-    try testing.expectEqual(3, heard.texts.items.len);
-    for (heard.texts.items) |notice| {
+    try testing.expectEqual(3, notices.texts.items.len);
+    for (notices.texts.items) |notice| {
         try testing.expect(std.mem.find(u8, notice, "top") == null);
         try testing.expect(std.mem.find(u8, notice, "secret") == null);
     }
-    const all = try std.mem.join(testing.allocator, "|", heard.texts.items);
+    const all = try std.mem.join(testing.allocator, "|", notices.texts.items);
     defer testing.allocator.free(all);
     try testing.expect(std.mem.find(u8, all, "the MCP server scheme cannot be used: its url is not valid") != null);
     const bad_name = "the MCP server empty_hdr cannot be used: a header name is not valid";
@@ -2579,13 +2579,13 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
         .{ .auth_path = auth_path, .login_timeout = .fromSeconds(5) },
     );
     defer servers.deinit();
-    var heard: Heard = .{};
-    defer heard.deinit();
-    servers.start(heard.notify());
+    var notices: Notices = .{};
+    defer notices.deinit();
+    servers.start(notices.notify());
 
     // Settle must not block while interactive OAuth login is waiting on the user.
     settled(servers);
-    const login_notice = try heard.waitForSubstring("MCP server work requires login: ", 0);
+    const login_notice = try notices.waitForSubstring("MCP server work requires login: ", 0);
     const url_start = std.mem.find(u8, login_notice, "http://").?;
     const auth_url = login_notice[url_start..];
     const redir = try extractQueryParam(arena, auth_url, "redirect_uri");
@@ -2593,7 +2593,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     const cb_url = try arena.print("{s}?code=ok&state={s}&iss={s}", .{ redir, state, fake.baseUrl() });
     try hitCallbackUrl(cb_url);
 
-    _ = try heard.waitForSubstring("MCP server work connected", 0);
+    _ = try notices.waitForSubstring("MCP server work connected", 0);
     const listed = try servers.dynamic().list(servers, arena);
     try testing.expectEqual(3, listed.len);
 
@@ -2615,9 +2615,9 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     try testing.expectEqualStrings("acc-2", saved2.map.get(fake.url()).?.access.?);
 
     const notice_count = blk: {
-        heard.lock.lockUncancelable(testing.io);
-        defer heard.lock.unlock(testing.io);
-        break :blk heard.texts.items.len;
+        notices.lock.lockUncancelable(testing.io);
+        defer notices.lock.unlock(testing.io);
+        break :blk notices.texts.items.len;
     };
     {
         fake.lock.lockUncancelable(testing.io);
@@ -2628,14 +2628,14 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     const failed_call = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"dogs\"}");
     try testing.expect(failed_call.is_error);
     try testing.expect(std.mem.find(u8, failed_call.text, "MCP server work disconnected") != null);
-    _ = try heard.waitForSubstring("MCP server work: token refresh failed", notice_count);
+    _ = try notices.waitForSubstring("MCP server work: token refresh failed", notice_count);
 
-    const relogin = try heard.waitForSubstring("MCP server work requires login: ", notice_count);
+    const relogin = try notices.waitForSubstring("MCP server work requires login: ", notice_count);
     const url2 = relogin[std.mem.find(u8, relogin, "http://").?..];
     const redir2 = try extractQueryParam(arena, url2, "redirect_uri");
     const state2 = try extractQueryParam(arena, url2, "state");
     try hitCallbackUrl(try arena.print("{s}?code=ok&state={s}&iss={s}", .{ redir2, state2, fake.baseUrl() }));
-    _ = try heard.waitForSubstring("MCP server work reconnected", notice_count);
+    _ = try notices.waitForSubstring("MCP server work reconnected", notice_count);
 
     const after_relogin = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"birds\"}");
     try testing.expect(!after_relogin.is_error);
@@ -2690,12 +2690,12 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
     defer servers_a.deinit();
     const servers_b = try Servers.init(testing.allocator, testing.io, &specs, &env, .{ .auth_path = auth_path });
     defer servers_b.deinit();
-    var heard_a: Heard = .{};
-    defer heard_a.deinit();
-    var heard_b: Heard = .{};
-    defer heard_b.deinit();
-    servers_a.start(heard_a.notify());
-    servers_b.start(heard_b.notify());
+    var notices_a: Notices = .{};
+    defer notices_a.deinit();
+    var notices_b: Notices = .{};
+    defer notices_b.deinit();
+    servers_a.start(notices_a.notify());
+    servers_b.start(notices_b.notify());
     settled(servers_a);
     settled(servers_b);
 
@@ -2790,9 +2790,9 @@ test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart
         } },
     }}, &env, .{ .shutdown_wait = .fromMilliseconds(200) });
     defer servers.deinit();
-    var heard: Heard = .{};
-    defer heard.deinit();
-    servers.start(heard.notify());
+    var notices: Notices = .{};
+    defer notices.deinit();
+    servers.start(notices.notify());
     settled(servers);
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -2801,7 +2801,7 @@ test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart
     const listed = try servers.dynamic().list(servers, arena);
     try testing.expectEqual(1, listed.len);
     try testing.expectEqualStrings("local__echo", listed[0].name);
-    try testing.expectEqual(0, heard.texts.items.len);
+    try testing.expectEqual(0, notices.texts.items.len);
 
     var abort: Latch = .{};
     const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };
@@ -2812,7 +2812,7 @@ test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart
     const crashed = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"crash\"}");
     try testing.expect(crashed.is_error);
     try testing.expect(std.mem.find(u8, crashed.text, "boom on stderr") == null);
-    _ = try heard.waitForSubstring("MCP server local stderr: boom on stderr", 0);
+    _ = try notices.waitForSubstring("MCP server local stderr: boom on stderr", 0);
 
     const after_restart = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"ok\"}");
     try testing.expect(!after_restart.is_error);
@@ -2926,9 +2926,9 @@ test "MCP stdio server with inherited sandbox runs even when its executable is i
         } },
     }}, &env, .{ .sandbox = &sb, .shutdown_wait = .fromMilliseconds(200) });
     defer servers.deinit();
-    var heard: Heard = .{};
-    defer heard.deinit();
-    servers.start(heard.notify());
+    var notices: Notices = .{};
+    defer notices.deinit();
+    servers.start(notices.notify());
     settled(servers);
 
     const listed = try servers.dynamic().list(servers, arena);
