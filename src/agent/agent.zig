@@ -1881,7 +1881,6 @@ fn failRedaction(
     _: std.mem.Allocator,
     _: HookCall,
     result: *tools.Result,
-    _: *Diagnostics,
 ) anyerror!void {
     result.text = "half redacted sk-1";
     return error.Broken;
@@ -4136,7 +4135,7 @@ const RunHook = struct {
         );
     }
 
-    fn check(_: ?*anyopaque, _: std.mem.Allocator, call: HookCall, _: *Diagnostics) anyerror!?[]const u8 {
+    fn check(_: ?*anyopaque, _: std.mem.Allocator, call: HookCall) anyerror!?[]const u8 {
         return if (std.mem.eql(u8, call.name, "bash")) "no bash today" else null;
     }
 

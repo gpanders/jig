@@ -69,19 +69,17 @@ pub const Source = struct {
     }
 };
 
-pub const Guide = struct { name: []const u8, prompt: []const []const u8 };
-
 /// Returns `sections` with `jig`'s `tools` subsection replaced by bulleted
-/// guidelines from `list`.
-pub fn withTools(arena: Allocator, sections: []const Section, list: []const Guide) Allocator.Error![]const Section {
+/// guidelines from `offered`.
+pub fn withTools(arena: Allocator, sections: []const Section, offered: tools.Set) Allocator.Error![]const Section {
     var guides: std.ArrayList(Section) = .empty;
-    for (list) |tool| {
+    for (offered.keys(), offered.values()) |name, tool| {
         var lines: std.ArrayList([]const u8) = .empty;
         for (tool.prompt) |line| {
             const item = std.mem.trim(u8, line, " \n");
             if (item.len > 0) try lines.append(arena, try arena.print("- {s}", .{item}));
         }
-        if (lines.items.len > 0) try guides.append(arena, .{ .name = tool.name, .lines = lines.items });
+        if (lines.items.len > 0) try guides.append(arena, .{ .name = name, .lines = lines.items });
     }
     const section: Section = .{ .name = "tools", .sections = guides.items };
     var out: std.ArrayList(Section) = try .initCapacity(arena, sections.len + 1);
@@ -210,11 +208,10 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const guides = [_]Guide{
-        .{ .name = "second", .prompt = &.{ "one", "", "two\n" } },
-        .{ .name = "quiet", .prompt = &.{} },
-        .{ .name = "first", .prompt = &.{"Use it first."} },
-    };
+    var offered: tools.Set = .empty;
+    try offered.put(arena, "second", .{ .description = "", .parameters_json = "{}", .prompt = &.{ "one", "", "two\n" } });
+    try offered.put(arena, "quiet", .{ .description = "", .parameters_json = "{}" });
+    try offered.put(arena, "first", .{ .description = "", .parameters_json = "{}", .prompt = &.{"Use it first."} });
     const jig: Section = .{ .name = "jig", .lines = &.{"You help."}, .sections = &.{.{ .name = "tools", .lines = &.{"old"} }} };
     try testing.expectEqualStrings(
         \\<section name="jig">
@@ -231,8 +228,11 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
         \\- one
         \\- two
         \\</section>
-    , try render(arena, try withTools(arena, &.{jig}, &guides)));
+    , try render(arena, try withTools(arena, &.{jig}, offered)));
     // If a hook removed `jig`, recreate it with only the tools subsection.
+    var only_first: tools.Set = .empty;
+    try only_first.put(arena, "quiet", .{ .description = "", .parameters_json = "{}" });
+    try only_first.put(arena, "first", .{ .description = "", .parameters_json = "{}", .prompt = &.{"Use it first."} });
     try testing.expectEqualStrings(
         \\<section name="jig">
         \\# tools
@@ -241,7 +241,7 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
         \\
         \\- Use it first.
         \\</section>
-    , try render(arena, try withTools(arena, &.{}, guides[1..])));
+    , try render(arena, try withTools(arena, &.{}, only_first)));
 }
 
 test "jig section assembles base, optional agents, context, skills, docs, sandbox and cwd" {
@@ -294,8 +294,10 @@ test "the built-in tools have their guidelines, one bullet each" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    var guides: [tools.builtin.len]Guide = undefined;
-    for (&guides, tools.builtin) |*guide, tool| guide.* = .{ .name = tool.name, .prompt = tool.prompt };
+    var offered: tools.Set = .empty;
+    for (tools.builtin) |tool| {
+        try offered.put(arena, tool.name, .{ .description = tool.description, .parameters_json = tool.parameters_json, .prompt = tool.prompt });
+    }
     try testing.expectEqualStrings(
         \\<section name="jig">
         \\# tools
@@ -330,7 +332,7 @@ test "the built-in tools have their guidelines, one bullet each" {
         \\- Use write for a new file, or to replace all of a file. It replaces what is there.
         \\- Parent directories are made for you.
         \\</section>
-    , try render(arena, try withTools(arena, &.{}, &guides)));
+    , try render(arena, try withTools(arena, &.{}, offered)));
 }
 
 test "base prompt names no tools while every built-in tool defines guidelines" {

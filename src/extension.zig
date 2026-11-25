@@ -1990,9 +1990,6 @@ const ToolRun = struct {
     arena: Allocator,
     args_json: []const u8,
     running: Host.Running,
-    text: []const u8 = "",
-    is_error: bool = false,
-    details_json: []const u8 = "",
     problem: ?[]const u8 = null,
     result: tools.Result = undefined,
 
@@ -2016,26 +2013,27 @@ const ToolRun = struct {
         const self: *ToolRun = @ptrCast(@alignCast(ctx));
         if (self.problem != null) return;
         c.lua_settop(state, c.lua_gettop(state) - results + 3);
-        if (c.lua_type(state, -1) != c.LUA_TNIL) {
-            self.details_json = encode(state, self.arena, -1, "execute");
-        }
-        self.is_error = c.lua_type(state, -2) != c.LUA_TNIL;
-        const shown: c_int = if (self.is_error) -2 else -3;
-        if (c.lua_type(state, shown) != c.LUA_TNIL) {
+        const details_json = if (c.lua_type(state, -1) != c.LUA_TNIL)
+            encode(state, self.arena, -1, "execute")
+        else
+            "";
+        const is_error = c.lua_type(state, -2) != c.LUA_TNIL;
+        const shown: c_int = if (is_error) -2 else -3;
+        const text = if (c.lua_type(state, shown) != c.LUA_TNIL) blk: {
             var len: usize = 0;
-            const text = c.luaL_tolstring(state, shown, &len);
-            self.text = self.arena.dupe(u8, text[0..len]) catch outOfMemory(state);
-        }
-        self.result = self.made();
+            const raw = c.luaL_tolstring(state, shown, &len);
+            break :blk self.arena.dupe(u8, raw[0..len]) catch outOfMemory(state);
+        } else "";
+        self.result = self.made(text, is_error, details_json);
     }
 
-    fn made(self: *ToolRun) tools.Result {
+    fn made(self: *ToolRun, text: []const u8, is_error: bool, details_json: []const u8) tools.Result {
         const host = self.host;
         const arena = self.arena;
-        var result = tools.plainResult(arena, self.text, self.is_error);
-        result.details_json = self.details_json;
+        var result = tools.plainResult(arena, text, is_error);
+        result.details_json = details_json;
         // Forward images from the last `ctx.tools` call when Lua returns its text unchanged.
-        if (self.running.last) |inner| if (inner.is_error == self.is_error and std.mem.eql(u8, inner.text, self.text)) {
+        if (self.running.last) |inner| if (inner.is_error == is_error and std.mem.eql(u8, inner.text, text)) {
             result.images = inner.images;
         };
         switch (Renderer.ofResult(self.tool)) {
@@ -2045,17 +2043,17 @@ const ToolRun = struct {
                     .function = renderer.function,
                     .of = renderer.of,
                     .arena = arena,
-                    .text = self.text,
-                    .details_json = self.details_json,
+                    .text = text,
+                    .details_json = details_json,
                 };
                 if (renderWithin(host.vm, ResultShow, ResultShow.body, &show)) {
                     result.summary = show.shown.summary;
                     result.expanded = show.shown.expanded;
                 } else |_| host.tell(.err, renderFailure(arena, self.tool.name, "renderresult", host.vm.takeMessage()));
             },
-            .tool => |found| if (!self.is_error) {
+            .tool => |found| if (!is_error) {
                 const render = found.render_result.?;
-                const shown = render(found, arena, self.text, self.details_json) catch tools.RenderedResult{};
+                const shown = render(found, arena, text, details_json) catch tools.RenderedResult{};
                 result.summary = shown.summary;
                 result.expanded = shown.expanded;
             },
@@ -3610,8 +3608,8 @@ fn pushCall(state: State, arena: Allocator, call: registry.Call) void {
 
 const HookRun = struct {
     hook: *const LuaHook,
-    arena: Allocator,
-    diagnostics: *registry.Diagnostics,
+    arena: Allocator = undefined,
+    diagnostics: ?*registry.Diagnostics = null,
     about: tools.Context.Metadata = .{},
     prompt: ?*registry.Prompt = null,
     call: ?registry.Call = null,
@@ -3858,17 +3856,11 @@ const HookRun = struct {
         work.init(host, .hook, host.abort);
         defer work.deinit();
         host.runWith(&work, Steps, self) catch |err| {
-            self.diagnostics.set(work.message());
+            if (self.diagnostics) |d| d.set(work.message());
             return err;
         };
         // Treat caught interrupts/timeouts as failures for call-controlling hooks.
-        if (self.call != null) if (work.request.stopped) |stop| {
-            self.diagnostics.set(switch (stop) {
-                .interrupted => "interrupted",
-                .timed_out => "timed out",
-            });
-            return error.Lua;
-        };
+        if (self.call != null and work.request.stopped != null) return error.Lua;
     }
 };
 
@@ -3993,12 +3985,10 @@ fn checkCall(
     ctx: ?*anyopaque,
     arena: Allocator,
     call: registry.Call,
-    diagnostics: *registry.Diagnostics,
 ) anyerror!?[]const u8 {
     var run: HookRun = .{
         .hook = @ptrCast(@alignCast(ctx.?)),
         .arena = arena,
-        .diagnostics = diagnostics,
         .call = call,
         .about = call.run,
     };
@@ -4012,12 +4002,10 @@ fn changeResult(
     arena: Allocator,
     call: registry.Call,
     result: *tools.Result,
-    diagnostics: *registry.Diagnostics,
 ) anyerror!void {
     var run: HookRun = .{
         .hook = @ptrCast(@alignCast(ctx.?)),
         .arena = arena,
-        .diagnostics = diagnostics,
         .call = call,
         .result = result,
         .about = call.run,
@@ -4036,10 +4024,7 @@ fn attachUi(
 }
 
 fn runEnd(ctx: ?*anyopaque, diagnostics: *registry.Diagnostics) anyerror!void {
-    const hook: *const LuaHook = @ptrCast(@alignCast(ctx.?));
-    var arena_state: std.heap.ArenaAllocator = .init(hook.host.gpa);
-    defer arena_state.deinit();
-    var run: HookRun = .{ .hook = hook, .arena = arena_state.allocator(), .diagnostics = diagnostics };
+    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .diagnostics = diagnostics };
     try run.run(HookRun.endStart, HookRun.endFinish);
 }
 

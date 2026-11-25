@@ -157,12 +157,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, metadata: tools.C
         .{ .sections = sections, .tools = try self.toolSet(arena), .run = metadata },
         agent.notifier(),
     );
-    const guides = try arena.alloc(system_prompt.Guide, shown.tools.count());
-    for (guides, shown.tools.keys(), shown.tools.values()) |*guide, name, definition| {
-        guide.* = .{ .name = name, .prompt = definition.prompt };
-    }
-
-    const system = try system_prompt.render(arena, try system_prompt.withTools(arena, shown.sections, guides));
+    const system = try system_prompt.render(arena, try system_prompt.withTools(arena, shown.sections, shown.tools));
     return .{ .system = system, .tools = shown.tools };
 }
 

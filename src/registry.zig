@@ -62,14 +62,12 @@ pub const Hook = struct {
         ctx: ?*anyopaque,
         arena: Allocator,
         call: Call,
-        diagnostics: *Diagnostics,
     ) anyerror!?[]const u8 = null,
     tool_result: ?*const fn (
         ctx: ?*anyopaque,
         arena: Allocator,
         call: Call,
         result: *tools.Result,
-        diagnostics: *Diagnostics,
     ) anyerror!void = null,
     run_end: ?*const fn (ctx: ?*anyopaque, diagnostics: *Diagnostics) anyerror!void = null,
     /// Mutates attaching UI options. Added slices must live at least as long
@@ -174,9 +172,8 @@ pub const Registry = struct {
         const made: Call = .{ .name = name, .args_json = args_json, .run = ctx.metadata };
         for (self.hooks) |hook| {
             const check = hook.tool_call orelse continue;
-            var diagnostics: Diagnostics = .{};
-            const reason = check(hook.ctx, arena, made, &diagnostics) catch |err| {
-                failed(ctx.notify, hook, "tool_call", err, &diagnostics);
+            const reason = check(hook.ctx, arena, made) catch |err| {
+                failed(ctx.notify, hook, "tool_call", err, null);
                 return tools.fail(arena, "not run: the hook {s} failed in tool_call", .{hook.name});
             };
             if (reason) |text| {
@@ -192,11 +189,10 @@ pub const Registry = struct {
         for (self.hooks) |hook| {
             const change = hook.tool_result orelse continue;
             var changed = result;
-            var diagnostics: Diagnostics = .{};
-            if (change(hook.ctx, arena, made, &changed, &diagnostics)) {
+            if (change(hook.ctx, arena, made, &changed)) {
                 result = changed;
             } else |err| {
-                failed(ctx.notify, hook, "tool_result", err, &diagnostics);
+                failed(ctx.notify, hook, "tool_result", err, null);
                 return tools.fail(arena, "the result is withheld: the hook {s} failed in tool_result", .{hook.name});
             }
         }
@@ -268,14 +264,13 @@ pub const Registry = struct {
         hook: Hook,
         comptime function: []const u8,
         err: anyerror,
-        diagnostics: *const Diagnostics,
+        diagnostics: ?*const Diagnostics,
     ) void {
         const sink = notify orelse return;
         var buffer: [256]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
-        // Omit error detail for tool hooks because it may contain sensitive tool args or output.
-        const controls = comptime std.mem.eql(u8, function, "tool_call") or std.mem.eql(u8, function, "tool_result");
-        const detail = if (controls) "" else diagnostics.message();
+        const detail = if (diagnostics) |d| d.message() else "";
+        // ziglint-ignore: Z026
         writer.print("the hook {s} failed in " ++ function ++ ": {s}", .{ hook.name, if (detail.len > 0) detail else @errorName(err) }) catch {};
         sink.send(sink.ctx, .err, writer.buffered());
     }
@@ -422,7 +417,7 @@ const TestHook = struct {
         prompt.sections = try arena.dupe(system_prompt.Section, &.{.{ .name = first.name, .lines = lines }});
     }
 
-    fn check(ctx: ?*anyopaque, _: Allocator, call: Call, _: *Diagnostics) anyerror!?[]const u8 {
+    fn check(ctx: ?*anyopaque, _: Allocator, call: Call) anyerror!?[]const u8 {
         const self: *TestHook = @ptrCast(@alignCast(ctx.?));
         if (std.mem.eql(u8, call.name, "bash")) {
             self.blocked += 1;
@@ -431,7 +426,7 @@ const TestHook = struct {
         return null;
     }
 
-    fn change(_: ?*anyopaque, arena: Allocator, call: Call, result: *tools.Result, _: *Diagnostics) anyerror!void {
+    fn change(_: ?*anyopaque, arena: Allocator, call: Call, result: *tools.Result) anyerror!void {
         result.text = try arena.print("{s} said: {s}", .{ call.name, result.text });
     }
 
@@ -459,15 +454,12 @@ const BrokenHook = struct {
         return error.Broken;
     }
 
-    /// Fails with a reason that holds a secret of the call.
-    fn check(_: ?*anyopaque, _: Allocator, _: Call, diagnostics: *Diagnostics) anyerror!?[]const u8 {
-        diagnostics.set("sk-1");
+    fn check(_: ?*anyopaque, _: Allocator, _: Call) anyerror!?[]const u8 {
         return error.Broken;
     }
 
-    fn change(_: ?*anyopaque, _: Allocator, _: Call, result: *tools.Result, diagnostics: *Diagnostics) anyerror!void {
+    fn change(_: ?*anyopaque, _: Allocator, _: Call, result: *tools.Result) anyerror!void {
         result.text = "half done";
-        diagnostics.set("sk-1");
         return error.Broken;
     }
 
@@ -481,7 +473,7 @@ const BrokenHook = struct {
     const redact: Hook = .{ .name = "redact", .tool_result = change };
 
     /// Allows the call, as the user interrupts it.
-    fn allowLate(ctx: ?*anyopaque, _: Allocator, _: Call, _: *Diagnostics) anyerror!?[]const u8 {
+    fn allowLate(ctx: ?*anyopaque, _: Allocator, _: Call) anyerror!?[]const u8 {
         const abort: *@import("Latch.zig") = @ptrCast(@alignCast(ctx.?));
         abort.set(testing.io);
         return null;
