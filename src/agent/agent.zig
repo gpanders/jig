@@ -2433,23 +2433,24 @@ test "an attach that asks for a replay gets the conversation of the session agai
 
     try harness.send(.detach);
     try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
-    try second.waitFor(.replay_end, 1);
+    try second.waitFor(.usage, 1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,  .usage,       .replay_start, .user_message, .thinking_delta,
-        .tool_call, .tool_result, .text_delta,   .replay_end,
+        .response,  .replay_start, .user_message, .thinking_delta,
+        .tool_call, .tool_result,  .text_delta,   .replay_end,
+        .usage,
     }, try second.tags(arena));
     const again = second.events.items;
-    try testing.expectEqualStrings("go", again[3].user_message);
-    try testing.expectEqualStrings("hm", again[4].thinking_delta);
+    try testing.expectEqualStrings("go", again[2].user_message);
+    try testing.expectEqualStrings("hm", again[3].thinking_delta);
     try testing.expectEqualStrings("render 1", live[called.?].tool_call.summary.text);
-    try testing.expectEqualDeep(live[called.?].tool_call, again[5].tool_call);
-    try testing.expectEqualDeep(live[shown.?].tool_result, again[6].tool_result);
-    try testing.expectEqualStrings("done", again[7].text_delta);
-    const session_usage = again[1].usage.session.map.get("fake/model").?;
+    try testing.expectEqualDeep(live[called.?].tool_call, again[4].tool_call);
+    try testing.expectEqualDeep(live[shown.?].tool_result, again[5].tool_result);
+    try testing.expectEqualStrings("done", again[6].text_delta);
+    const session_usage = again[8].usage.session.map.get("fake/model").?;
     try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, session_usage);
-    try testing.expectEqual(provider.Usage{ .input = 20, .cache_read = 10 }, again[1].usage.request);
-    try testing.expectEqual(30, again[1].usage.context_tokens);
+    try testing.expectEqual(provider.Usage{ .input = 20, .cache_read = 10 }, again[8].usage.request);
+    try testing.expectEqual(30, again[8].usage.context_tokens);
 }
 
 test "an attach during a streaming reply replays the reply so far" {

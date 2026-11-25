@@ -890,7 +890,7 @@ pub const Tui = struct {
                     else => {},
                 }
                 switch (tag) {
-                    .response, .session, .selection, .models, .usage, .bindings, .actions, .status, .options => {
+                    .response, .session, .selection, .models, .usage, .bindings, .actions, .status, .options, .replay_end => {
                         try self.showChrome();
                         try self.animate();
                     },
@@ -3565,6 +3565,39 @@ test "a replay takes the place of the transcript and shows each prompt" {
     try testing.expectEqualStrings("go", items[0].user);
     try testing.expectEqualStrings("done", items[1].assistant.items);
     try testing.expectEqualStrings("more", items[2].user);
+}
+
+test "replay clears stale usage from the footer while post-replay usage restores it" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    var used: models.Used = .{};
+    try used.map.put(testing.allocator, try dupe("fake/model"), .{ .input = 1000, .output = 200 });
+    try harness.apply(.{ .usage = .{
+        .model = try dupe("fake/model"),
+        .request = .{ .input = 1000, .output = 200 },
+        .session = used,
+        .context_tokens = 1000,
+        .context_window = 100_000,
+    } });
+    try testing.expect(tui.view.footer_rows[1][0].runs.len > 0);
+
+    try harness.apply(.replay_start);
+    try harness.apply(.replay_end);
+    try testing.expectEqual(@as(usize, 0), tui.view.footer_rows[1][0].runs.len);
+
+    var restored: models.Used = .{};
+    try restored.map.put(testing.allocator, try dupe("fake/model"), .{ .input = 500 });
+    try harness.apply(.{ .usage = .{
+        .model = try dupe("fake/model"),
+        .request = .{ .input = 500 },
+        .session = restored,
+        .context_tokens = 500,
+        .context_window = 100_000,
+    } });
+    try testing.expect(tui.view.footer_rows[1][0].runs.len > 0);
 }
 
 test "a replay brings back the prompts that wait and the run that goes on" {

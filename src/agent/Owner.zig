@@ -1129,8 +1129,9 @@ fn attach(self: *Owner, reply: Reply, request: @FieldType(Request.Method, "attac
 /// Sends the core's state to a UI on attach or resync.
 fn greet(self: *Owner, with_replay: bool) void {
     self.sendStatus();
-    if (self.agent.usageReport()) |report| self.send(.{ .usage = report });
     if (with_replay) self.replay();
+    // After the replay, so that replay_start does not clear it.
+    if (self.agent.usageReport()) |report| self.send(.{ .usage = report });
     if (self.returned) |text| {
         self.returned = null;
         self.send(.{ .prompts_returned = .{ .count = 0, .text = text } });
