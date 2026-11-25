@@ -1,0 +1,24 @@
+engine: cloudflare
+when:
+  - event:
+      - push
+      - pull_request
+    branch: "**"
+  - event: manual
+dependencies:
+  - extrepo
+  - ca-certificates
+cache: true
+steps:
+  - name: Install
+    command: |
+      extrepo enable mise
+      apt update
+      apt install -y mise
+      mise install
+  - name: Check
+    command: mise run check
+runs_on: standard-2
+treadle:
+  cloudflare:
+    timeout: 20m

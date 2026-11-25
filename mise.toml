@@ -9,3 +9,6 @@ build = "bs build"
 test = "bs build test"
 test-unit = "bs build test-unit"
 lint = "ziglint"
+
+[tasks.check]
+depends = ["test", "lint"]
