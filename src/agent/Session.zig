@@ -587,12 +587,6 @@ fn runCall(
     const span = trace.begin("agent.tool");
     defer span.end();
     const agent = self.agent;
-    if (queue) |found| {
-        // An action that came after its call ended is not for this one.
-        var stale: [4]u8 = undefined;
-        _ = found.getUncancelable(agent.io, &stale, 0) catch 0;
-    }
-
     const scoped_id = if (self.parent) |parent|
         try arena.print("{s}/{s}", .{ parent, call.id })
     else

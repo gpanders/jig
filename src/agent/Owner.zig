@@ -1516,6 +1516,12 @@ fn startCalls(self: *Owner, driven: *Driven, index: u32) ?Run.Event {
     std.debug.assert(!agent.abort.isSet());
     driven.batch = Session.Batch.init(session, &driven.ctx.?, index) catch return .out_of_memory;
     const batch = &driven.batch.?;
+    if (session.parent == null) {
+        // An action that came after the last call ended is not for this one. Drop it
+        // before tool_start publishes this call's actions, so no new action is dropped.
+        var stale: [4]u8 = undefined;
+        _ = agent.actions.getUncancelable(agent.io, &stale, 0) catch 0;
+    }
     for (batch.calls) |call| {
         // ziglint-ignore: Z026
         session.sendStart(batch.stream, call) catch {};
