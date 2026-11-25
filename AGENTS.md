@@ -43,6 +43,7 @@ mise run lint
 
 - Iterate with `zig build test-unit -Dtest-filter="<text>"`. It compiles only matching tests and skips building and signing `jig`. Run `zig build test` before finishing to include tests that spawn the installed binary.
 - Use `testing.builtJig` in any test that spawns the installed `jig` executable so `test-unit` skips it cleanly and `build.zig` does not block test compilation on installing `jig`.
+- On Linux, `zig build test -Dsingle-cpu` runs the tests on one CPU. One CPU changes the order in which tasks run and exposes races that more CPUs hide.
 - Avoid fixed sleeps in tests. Wait on an `std.Io.Event` or poll the completion condition with a short interval and generous deadline. Make debounce and hold timers injectable so plumbing tests do not wait real wall time, while keeping a short timed test for the timer path.
 - Keep OOM and stress tests small. `std.testing.allocator` records a stack trace on every allocation, so use the smallest memory limit or input size that exercises the behavior.
 

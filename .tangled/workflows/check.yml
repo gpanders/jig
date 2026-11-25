@@ -19,7 +19,9 @@ steps:
       mise install
   - name: Check
     command: mise run check
-runs_on: standard-2
+  - name: Check (single core)
+    command: mise run test -Dsingle-cpu
+runs_on: standard-3
 treadle:
   cloudflare:
     timeout: 20m

@@ -9,6 +9,7 @@ pub fn build(b: *std.Build) void {
         "Run only the tests whose names contain this text",
     ) orelse &.{};
     const trace = b.option(bool, "trace", "Emit signposts for Instruments (macOS)") orelse false;
+    const single_cpu = b.option(bool, "single-cpu", "Run the tests on one CPU (Linux)") orelse false;
 
     const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
     const root_module = b.createModule(.{
@@ -122,7 +123,12 @@ pub fn build(b: *std.Build) void {
     test_module.addImport("test_options", test_options.createModule());
     const tests = b.addTest(.{ .root_module = test_module, .filters = test_filters });
     const test_step = b.step("test", "Run tests");
-    const run_tests = b.addRunArtifact(tests);
+    const run_tests = if (single_cpu) pinned: {
+        // One CPU makes thread scheduling deterministic enough to expose races.
+        const taskset = b.addSystemCommand(&.{ "taskset", "-c", "0" });
+        taskset.addArtifactArg2(tests, .{});
+        break :pinned taskset;
+    } else b.addRunArtifact(tests);
     run_tests.step.dependOn(b.getInstallStep());
     run_tests.setCwd(b.path("."));
     // Tests read the docs and the examples, so a change to them runs the tests again.
