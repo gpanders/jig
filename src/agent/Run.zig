@@ -21,8 +21,11 @@ interrupted: bool = false,
 /// Set after emitting `.keep_reply` until the next non-OOM event so OOM in
 /// `keep_reply` still drops shown calls.
 unkept_reply: bool = false,
-/// Compactions already attempted or failed during this run.
-spent: std.EnumSet(Compaction) = .empty,
+/// Set when auto compaction fails. It is not tried again in this run.
+auto_failed: bool = false,
+/// Set when the current request was compacted after it was too long. Until a
+/// reply finishes, neither kind of compaction runs again.
+overflowed: bool = false,
 compacting: Compaction = .auto,
 calls: u32 = 0,
 /// Index of the first unfinished call.
@@ -240,7 +243,7 @@ fn modelKnown(self: *Run, model: Model, out: *Commands) void {
         },
         .ready => |known| {
             out.appendAssumeCapacity(.record_selection);
-            if (known.over_limit and !self.spent.contains(.auto)) {
+            if (known.over_limit and !self.auto_failed and !self.overflowed) {
                 self.compact(.auto, out);
             } else {
                 self.waitTools(out);
@@ -262,15 +265,11 @@ fn compacted(self: *Run, result: @FieldType(Event, "compacted"), out: *Commands)
     if (self.interrupted) return self.stop(out);
     switch (self.compacting) {
         .auto => {
-            if (result == .failed) self.spent.insert(.auto);
+            if (result == .failed) self.auto_failed = true;
             self.waitTools(out);
         },
         .overflow => switch (result) {
-            .ok => {
-                // Skip auto compaction on the retry so a still-large context does not compact twice.
-                self.spent.insert(.auto);
-                self.requestModel(out);
-            },
+            .ok => self.requestModel(out),
             .failed => self.finish(.done, out),
         },
         .manual => unreachable,
@@ -302,14 +301,15 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
                 return;
             }
             out.appendAssumeCapacity(.{ .notice = .provider_error });
-            if (failed.overflow and !self.spent.contains(.overflow)) {
-                self.spent.insert(.overflow);
+            if (failed.overflow and !self.overflowed) {
+                self.overflowed = true;
                 return self.compact(.overflow, out);
             }
             self.finish(.done, out);
         },
         .finished => |reply| {
             self.retries = 0;
+            self.overflowed = false;
             // A partial reply can hold incomplete calls.
             if (self.interrupted) {
                 out.appendAssumeCapacity(.drop_shown);
@@ -510,6 +510,26 @@ test "a too-long request compacts once and asks again" {
         .{ .{ .compacted = .ok }, &.{ .record_summary, .add_events, .check_model } },
     } ++ to_stream ++ [_]Step{
         .{ overflow, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .{ .end = .done } } },
+    });
+}
+
+test "compaction is allowed again on a later turn after overflow compaction" {
+    var run: Run = .{};
+    const overflow: Event = .{ .streamed = .{ .failed = .{ .overflow = true } } };
+    const over: Event = .{ .model = .{ .ready = .{ .over_limit = true } } };
+    try expectSteps(&run, &to_stream ++ [_]Step{
+        .{ overflow, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .{ .compact = .overflow } } },
+        .{ .{ .compacted = .ok }, &.{ .record_summary, .add_events, .check_model } },
+        .{ over, &.{ .record_selection, .wait_tools } },
+        .{ .tools_ready, &.{ .add_prompts, .prepare } },
+        .{ .prepared, &.{.stream} },
+        .{ finished(.tool_calls, 1), &.{ .record_usage, .keep_reply, .{ .call = 0 } } },
+        .{ .{ .called = 1 }, &.{ .add_events, .check_model } },
+        .{ over, &.{ .record_selection, .{ .compact = .auto } } },
+        .{ .{ .compacted = .ok }, &.{ .record_summary, .wait_tools } },
+        .{ .tools_ready, &.{ .add_prompts, .prepare } },
+        .{ .prepared, &.{.stream} },
+        .{ overflow, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .{ .compact = .overflow } } },
     });
 }
 
