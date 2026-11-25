@@ -3502,8 +3502,25 @@ test "registered tool runs and sends its result to UI and model" {
     }, harness.request(1).messages);
 }
 
+/// Waits for an action, or for the abort so that a lost action fails the test
+/// instead of holding up its shutdown.
 fn waitForAction(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
-    const index = ctx.actions.?.getOneUncancelable(ctx.io) catch return tools.fail(arena, "no action", .{});
+    const Done = union(enum) {
+        action: (error{Closed} || std.Io.Cancelable)!u8,
+        stop: bool,
+    };
+    var buffer: [2]Done = undefined;
+    var select: std.Io.Select(Done) = .init(ctx.io, &buffer);
+    defer select.cancelDiscard();
+    select.concurrent(.action, tools.Actions.getOne, .{ ctx.actions.?, ctx.io }) catch
+        return tools.fail(arena, "no action", .{});
+    select.concurrent(.stop, Latch.wait, .{ ctx.abort, ctx.io, .none }) catch
+        return tools.fail(arena, "no action", .{});
+    const done = select.await() catch return tools.fail(arena, "no action", .{});
+    const index = switch (done) {
+        .action => |got| got catch return tools.fail(arena, "no action", .{}),
+        .stop => return tools.fail(arena, "aborted", .{}),
+    };
     return tools.plainResult(arena, arena.print("got {s}", .{tool.actions[index].name}) catch "", false);
 }
 
