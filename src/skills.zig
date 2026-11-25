@@ -75,7 +75,7 @@ pub fn find(
         var entries: std.ArrayList([]const u8) = .empty;
         var iterator = dir.iterate();
         while (iterator.next(io) catch null) |entry| {
-            if (entry.kind != .directory and entry.kind != .sym_link) continue;
+            if (entry.kind != .directory and entry.kind != .sym_link and entry.kind != .unknown) continue;
             try entries.append(arena, try arena.dupe(u8, entry.name));
         }
         std.sort.heap([]const u8, entries.items, {}, lessThan);
@@ -83,7 +83,11 @@ pub fn find(
             const path = try Io.Dir.path.join(arena, &.{ dir_path, entry, "SKILL.md" });
             const file = try cache.get(io, arena, path, readFront) orelse continue;
             const front = frontMatter(Front, file.bytes);
-            const skill: Skill = .{ .name = front.name orelse entry, .description = front.description orelse "", .path = path };
+            const skill: Skill = .{
+                .name = try utf8(arena, front.name orelse entry),
+                .description = front.description orelse "",
+                .path = try utf8(arena, path),
+            };
             const known = for (skills.items, 0..) |other, index| {
                 if (std.mem.eql(u8, other.name, skill.name)) break index;
             } else null;
@@ -113,9 +117,14 @@ fn readFront(io: Io, arena: Allocator, file: Io.File, _: Io.File.Stat) Allocator
         const room = text.unusedCapacitySlice();
         const length = file.readPositionalAll(io, room, text.items.len) catch return null;
         text.items.len += length;
-        if (length < room.len or frontEnd(text.items) != null) break;
+        if (length < room.len or frontEnd(text.items, true) != null) break;
     }
-    return text.items[0 .. frontEnd(text.items) orelse text.items.len];
+    return try utf8(arena, text.items[0 .. frontEnd(text.items, false) orelse text.items.len]);
+}
+
+fn utf8(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
+    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
+    return arena.print("{f}", .{std.unicode.fmtUtf8(bytes)});
 }
 
 /// Returns whether `a` and `b` resolve to the same file.
@@ -164,8 +173,9 @@ pub fn frontMatter(comptime Fields: type, text: []const u8) Fields {
         }
         if (block) |slot| slot.* = if (block_start == 0) "" else text[block_start..block_end];
         block = null;
+        if (line.len == 0 or line[0] == ' ' or line[0] == '\t') continue;
         const colon = std.mem.findScalar(u8, line, ':') orelse continue;
-        const key = std.mem.trim(u8, line[0..colon], " ");
+        const key = std.mem.trimEnd(u8, line[0..colon], " ");
         const slot = fieldOf(Fields, &front, key) orelse continue;
         const value = std.mem.trim(u8, line[colon + 1 ..], " ");
         if (value.len > 0 and (value[0] == '>' or value[0] == '|')) {
@@ -188,15 +198,19 @@ fn fieldOf(comptime Fields: type, front: *Fields, key: []const u8) ?*?[]const u8
 
 /// Returns the Markdown body after YAML front matter, or all of `text` if none.
 pub fn body(text: []const u8) []const u8 {
-    return text[frontEnd(text) orelse text.len ..];
+    return text[frontEnd(text, false) orelse text.len ..];
 }
 
 /// Returns the byte offset after front matter, 0 if absent, or null if unterminated.
-fn frontEnd(text: []const u8) ?usize {
+/// When `require_newline` is true, ignores a trailing `---` without a newline
+/// so chunked reads do not split `----` across buffers.
+fn frontEnd(text: []const u8, require_newline: bool) ?usize {
     var lines = std.mem.splitScalar(u8, text, '\n');
     const first = lines.next() orelse return 0;
+    if (require_newline and lines.index == null) return null;
     if (!std.mem.eql(u8, std.mem.trimEnd(u8, first, " \r"), "---")) return 0;
     while (lines.next()) |line| {
+        if (require_newline and lines.index == null) return null;
         if (std.mem.eql(u8, std.mem.trimEnd(u8, line, " \r"), "---")) {
             return lines.index orelse text.len;
         }
@@ -241,6 +255,39 @@ test "the front matter gives the name and the description, quoted, plain or as a
 
     const none = frontMatter(Front, "# No front matter\n");
     try testing.expectEqual(null, none.name);
+
+    const nested = frontMatter(Front, "---\nname: outer\nmetadata:\n  name: inner\n  description: nested\ndescription: top\n---\n");
+    try testing.expectEqualStrings("outer", nested.name.?);
+    try testing.expectEqualStrings("top", nested.description.?);
+}
+
+test "skills sanitize invalid UTF-8 and do not split --- across chunk boundaries" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    // Place "----" right across the 4096-byte readFront chunk boundary:
+    // "---" at bytes 4093..4096 and "-" at byte 4096.
+    var padded: std.ArrayList(u8) = .empty;
+    try padded.appendSlice(arena, "---\nname: split\npad: ");
+    const target_len = 4093;
+    try padded.appendNTimes(arena, 'a', target_len - padded.items.len - 1);
+    try padded.appendSlice(arena, "\n----\ndescription: kept\xffok\n---\nbody");
+    try tmp.dir.createDirPath(io, "split");
+    try tmp.dir.writeFile(io, .{ .sub_path = "split/SKILL.md", .data = padded.items });
+
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var cache: FileCache = .{ .gpa = testing.allocator };
+    defer cache.deinit();
+    const found = try find(io, arena, &cache, &.{root});
+    try testing.expectEqual(1, found.skills.len);
+    try testing.expectEqualStrings("split", found.skills[0].name);
+    try testing.expectEqualStrings("kept\u{FFFD}ok", found.skills[0].description);
+    try testing.expect(std.unicode.utf8ValidateSlice(found.skills[0].description));
 }
 
 test "higher-priority skill wins with notice for distinct files and sorts by name" {

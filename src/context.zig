@@ -34,16 +34,20 @@ pub fn find(
     var files: std.ArrayList(File) = .empty;
     var dirs: std.ArrayList([]const u8) = .empty;
     if (config_dir) |dir| try dirs.append(arena, dir);
-    const real = Io.Dir.cwd().realPathFileAlloc(io, cwd, arena) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => try arena.dupeSentinel(u8, cwd, 0),
-    };
-    try dirs.append(arena, "/");
-    var end: usize = 1;
-    while (end < real.len) {
-        end = std.mem.findScalarPos(u8, real, end, '/') orelse real.len;
-        try dirs.append(arena, real[0..end]);
-        end += 1;
+    if (cwd.len > 0) {
+        const real = Io.Dir.cwd().realPathFileAlloc(io, cwd, arena) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try arena.dupeSentinel(u8, cwd, 0),
+        };
+        if (real.len > 0 and real[0] == '/') {
+            try dirs.append(arena, "/");
+            var end: usize = 1;
+            while (end < real.len) {
+                end = std.mem.findScalarPos(u8, real, end, '/') orelse real.len;
+                try dirs.append(arena, real[0..end]);
+                end += 1;
+            }
+        }
     }
 
     var seen: std.ArrayList([]const u8) = .empty;
@@ -192,6 +196,18 @@ test "a context file is UTF-8 text, also when it holds other bytes or is cut ins
     try tree.write("config/sub/AGENTS.md", large);
     const stray = try tree.find("config", "config/sub", &.{"AGENTS.md"});
     try testing.expectEqual(max_bytes, stray[stray.len - 1].text.len);
+}
+
+test "empty or nonexistent relative cwd skips ancestor root probe" {
+    var tree: Tree = undefined;
+    try tree.init();
+    defer tree.deinit();
+    const arena = tree.arena_state.allocator();
+    // If find() probes "/", it would read /etc/hosts via name "etc/hosts" on POSIX.
+    const empty_cwd = try context.find(testing.io, arena, &tree.cache, null, "", &.{"etc/hosts"});
+    try testing.expectEqual(0, empty_cwd.len);
+    const missing_rel = try context.find(testing.io, arena, &tree.cache, null, "nonexistent-relative-dir", &.{"etc/hosts"});
+    try testing.expectEqual(0, missing_rel.len);
 }
 
 test "context section formats files under paths or stays empty without files" {

@@ -48,24 +48,29 @@ pub fn get(
 ) Allocator.Error!?Entry {
     const stat = Io.Dir.cwd().statFile(io, path, .{}) catch return null;
     if (stat.kind != .file) return null;
-    self.mutex.lockUncancelable(io);
-    defer self.mutex.unlock(io);
-    if (self.entries.get(path)) |known| {
-        if (known.stat.inode == stat.inode and known.stat.size == stat.size and
-            known.stat.mtime.nanoseconds == stat.mtime.nanoseconds)
-        {
-            return .{
-                .stat = stat,
-                .real = try arena.dupeSentinel(u8, known.real, 0),
-                .bytes = try arena.dupe(u8, known.bytes),
-            };
+    {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (self.entries.get(path)) |known| {
+            if (known.stat.inode == stat.inode and known.stat.size == stat.size and
+                known.stat.mtime.nanoseconds == stat.mtime.nanoseconds)
+            {
+                return .{
+                    .stat = stat,
+                    .real = try arena.dupeSentinel(u8, known.real, 0),
+                    .bytes = try arena.dupe(u8, known.bytes),
+                };
+            }
         }
     }
 
-    const bytes = bytes: {
+    const opened = opened: {
         const file = Io.Dir.cwd().openFile(io, path, .{}) catch return null;
         defer file.close(io);
-        break :bytes try read(io, arena, file, stat) orelse return null;
+        const file_stat = file.stat(io) catch return null;
+        if (file_stat.kind != .file) return null;
+        const bytes = try read(io, arena, file, file_stat) orelse return null;
+        break :opened .{ .stat = file_stat, .bytes = bytes };
     };
     const real = Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -73,8 +78,11 @@ pub fn get(
     };
     const owned_real = try self.gpa.dupeSentinel(u8, real, 0);
     errdefer self.gpa.free(owned_real);
-    const owned_bytes = try self.gpa.dupe(u8, bytes);
+    const owned_bytes = try self.gpa.dupe(u8, opened.bytes);
     errdefer self.gpa.free(owned_bytes);
+
+    self.mutex.lockUncancelable(io);
+    defer self.mutex.unlock(io);
     const slot = try self.entries.getOrPut(self.gpa, path);
     if (slot.found_existing) {
         self.gpa.free(slot.value_ptr.real);
@@ -85,8 +93,8 @@ pub fn get(
             return err;
         };
     }
-    slot.value_ptr.* = .{ .stat = stat, .real = owned_real, .bytes = owned_bytes };
-    return .{ .stat = stat, .real = real, .bytes = bytes };
+    slot.value_ptr.* = .{ .stat = opened.stat, .real = owned_real, .bytes = owned_bytes };
+    return .{ .stat = opened.stat, .real = real, .bytes = opened.bytes };
 }
 
 const testing = std.testing;
