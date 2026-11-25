@@ -8,6 +8,7 @@ when:
 dependencies:
   - extrepo
   - ca-certificates
+  - python3-minimal
 cache: true
 steps:
   - name: Install
