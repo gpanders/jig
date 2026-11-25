@@ -295,7 +295,7 @@ fn lastLines(text: []const u8, max: usize) []const u8 {
     return text[end + 1 ..];
 }
 
-fn findBash(io: std.Io, arena: std.mem.Allocator, path_env: []const u8) ![:0]const u8 {
+fn findBash(arena: std.mem.Allocator, io: std.Io, path_env: []const u8) ![:0]const u8 {
     var dirs = std.mem.tokenizeScalar(u8, path_env, ':');
     while (dirs.next()) |dir| {
         // The child runs in its own cwd, where a relative entry names another directory.
@@ -358,7 +358,7 @@ fn spawnSession(
     output: std.posix.fd_t,
     call: u64,
 ) !std.posix.pid_t {
-    const shell = try findBash(ctx.io, arena, ctx.environ.getPosix("PATH") orelse "/usr/bin:/bin");
+    const shell = try findBash(arena, ctx.io, ctx.environ.getPosix("PATH") orelse "/usr/bin:/bin");
     const script = try arena.dupeSentinel(u8, command, 0);
     var exe = shell;
     var argv_buffer: [4:null]?[*:0]const u8 = @splat(null);
@@ -1534,7 +1534,7 @@ test "bash runs its command inside the sandbox" {
 
     var problems: std.ArrayList([]const u8) = .empty;
     const readable = try std.Io.Dir.path.join(arena, &.{ dir.root, "secret/output" });
-    const policy = try sandbox.build(io, arena, &.{.{
+    const policy = try sandbox.build(arena, io, &.{.{
         .write = .{ .allow = &.{ "open", "/dev" }, .deny = &.{"open/fixed"} },
         .read = .{ .deny = &.{"secret"} },
         .network = .none,
@@ -1585,7 +1585,7 @@ test "bash result reports sandbox denials and which command is allowed" {
     _ = try dir.write("secret/s.txt", "x");
 
     var problems: std.ArrayList([]const u8) = .empty;
-    const policy = try sandbox.build(io, arena, &.{.{
+    const policy = try sandbox.build(arena, io, &.{.{
         .write = .{ .allow = &.{"open"} },
         .read = .{ .deny = &.{"secret"} },
     }}, .{ .cwd = dir.root }, &problems);

@@ -62,7 +62,7 @@ pub fn filePath(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, N
 pub const LoadError = error{ OutOfMemory, BadFile, Unreadable };
 
 /// The entries of the file at `path`. No file is no entries.
-pub fn load(io: Io, arena: Allocator, path: []const u8) LoadError!Store {
+pub fn load(arena: Allocator, io: Io, path: []const u8) LoadError!Store {
     const text = Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1024 * 1024)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound => return .{},
@@ -120,9 +120,9 @@ pub fn saveEntryLocked(
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var store = try load(io, arena, path);
+    var store = try load(arena, io, path);
     try store.map.put(arena, try arena.dupe(u8, key), entry);
-    try save(io, arena, path, store);
+    try save(arena, io, path, store);
 }
 
 /// Replaces the entry for `key` in the file at `path`. Serializes updates
@@ -147,15 +147,15 @@ pub fn removeEntry(gpa: Allocator, io: Io, path: []const u8, key: []const u8) !b
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var store = try load(io, arena, path);
+    var store = try load(arena, io, path);
     if (!store.map.orderedRemove(key)) return false;
-    try save(io, arena, path, store);
+    try save(arena, io, path, store);
     return true;
 }
 
 /// Replaces the file at `path` with `store`, readable by its owner alone.
 /// A crash leaves the old file.
-pub fn save(io: Io, arena: Allocator, path: []const u8, store: Store) !void {
+pub fn save(arena: Allocator, io: Io, path: []const u8, store: Store) !void {
     const dir_path = Io.Dir.path.dirname(path) orelse ".";
     _ = try Io.Dir.cwd().createDirPathStatus(io, dir_path, private_dir);
     var text: Io.Writer.Allocating = .init(arena);
@@ -185,28 +185,28 @@ pub const Options = struct {
 
 /// The credential of each provider that has a source or an entry in the
 /// file: from its command, else from the file, else from its variable.
-pub fn resolve(io: Io, arena: Allocator, options: Options) Allocator.Error![]const config.Credential {
+pub fn resolve(arena: Allocator, io: Io, options: Options) Allocator.Error![]const config.Credential {
     var found: std.ArrayList(config.Credential) = .empty;
     for (options.sources) |source| {
-        try found.append(arena, try resolveOne(io, arena, options, source.provider, source));
+        try found.append(arena, try resolveOne(arena, io, options, source.provider, source));
     }
     for (options.store.map.keys()) |provider| {
         const known = for (found.items) |credential| {
             if (std.mem.eql(u8, credential.provider, provider)) break true;
         } else false;
-        if (!known) try found.append(arena, try resolveOne(io, arena, options, provider, .{ .provider = provider }));
+        if (!known) try found.append(arena, try resolveOne(arena, io, options, provider, .{ .provider = provider }));
     }
     return found.items;
 }
 
 fn resolveOne(
-    io: Io,
     arena: Allocator,
+    io: Io,
     options: Options,
     provider: []const u8,
     source: Source,
 ) Allocator.Error!config.Credential {
-    if (source.command) |line| return run(io, arena, options, provider, line);
+    if (source.command) |line| return run(arena, io, options, provider, line);
     if (options.store.map.get(provider)) |stored| switch (stored.type) {
         .api_key => if (stored.key) |key| return .{ .provider = provider, .token = key },
         .oauth => if (stored.access) |access| {
@@ -226,7 +226,7 @@ fn resolveOne(
 fn absent(
     arena: Allocator,
     provider: []const u8,
-    comptime format: []const u8,
+    comptime format: []const u8, // ziglint-ignore: Z023
     args: anytype,
 ) Allocator.Error!config.Credential {
     var credential = try problem(arena, provider, format, args);
@@ -237,15 +237,15 @@ fn absent(
 fn problem(
     arena: Allocator,
     provider: []const u8,
-    comptime format: []const u8,
+    comptime format: []const u8, // ziglint-ignore: Z023
     args: anytype,
 ) Allocator.Error!config.Credential {
     return .{ .provider = provider, .problem = try arena.print(format, args) };
 }
 
 fn run(
-    io: Io,
     arena: Allocator,
+    io: Io,
     options: Options,
     provider: []const u8,
     line: []const u8,
@@ -304,8 +304,8 @@ pub const usage =
 /// file at `path`. `login` reads the key from one line of `input`. Returns
 /// the exit code: 2 for a wrong use.
 pub fn command(
-    io: Io,
     arena: Allocator,
+    io: Io,
     path: []const u8,
     args: []const []const u8,
     input: *Io.Reader,
@@ -316,7 +316,7 @@ pub fn command(
         return 2;
     }
     const provider = args[1];
-    var store = load(io, arena, path) catch |err| switch (err) {
+    var store = load(arena, io, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadFile => {
             try out.print("the credential file {s} is not valid; fix or remove it\n", .{path});
@@ -332,7 +332,7 @@ pub fn command(
             try out.print("no credential of {s} is stored\n", .{provider});
             return 1;
         }
-        try save(io, arena, path, store);
+        try save(arena, io, path, store);
         try out.print("removed the credential of {s}\n", .{provider});
         return 0;
     }
@@ -352,7 +352,7 @@ pub fn command(
         return 1;
     }
     try store.map.put(arena, try arena.dupe(u8, provider), .{ .type = .api_key, .key = try arena.dupe(u8, key) });
-    try save(io, arena, path, store);
+    try save(arena, io, path, store);
     try out.print("stored the key of {s} in {s}\n", .{ provider, path });
     return 0;
 }
@@ -391,7 +391,7 @@ test "credential resolution prioritizes command over file over env var" {
     try store.map.put(arena, "only-file", .{ .type = .oauth, .access = "access", .refresh = "r", .expires = 2000 });
     try store.map.put(arena, "expired", .{ .type = .oauth, .access = "old", .expires = 1000 });
 
-    const credentials = try resolve(testing.io, arena, .{
+    const credentials = try resolve(arena, testing.io, .{
         .sources = &.{
             .{ .provider = "commanded", .command = "printf 'from-command\\n'", .env = "CLOUD_TOKEN" },
             .{ .provider = "filed", .env = "CLOUD_TOKEN" },
@@ -421,7 +421,7 @@ test "both Cloudflare providers take CLOUDFLARE_API_TOKEN by default" {
     var env: Environ.Map = .init(testing.allocator);
     defer env.deinit();
     try env.put("CLOUDFLARE_API_TOKEN", "cf");
-    const credentials = try resolve(testing.io, arena_state.allocator(), .{ .env = &env, .now_ms = 0 });
+    const credentials = try resolve(arena_state.allocator(), testing.io, .{ .env = &env, .now_ms = 0 });
     try expectToken(credentials, "workers-ai", "cf");
     try expectToken(credentials, "cloudflare-ai-gateway", "cf");
 }
@@ -434,7 +434,7 @@ test "a command that fails, prints nothing or takes too long gives a problem and
     defer env.deinit();
     try env.put("PATH", "/usr/bin:/bin");
 
-    const credentials = try resolve(testing.io, arena, .{
+    const credentials = try resolve(arena, testing.io, .{
         .sources = &.{
             .{ .provider = "failed", .command = "echo 'no such item' >&2; exit 3" },
             .{ .provider = "silent", .command = "true" },
@@ -445,7 +445,7 @@ test "a command that fails, prints nothing or takes too long gives a problem and
     try expectProblem(credentials, "failed", "its auth command failed: no such item", false);
     try expectProblem(credentials, "silent", "its auth command printed nothing", false);
 
-    const timed_out = try resolve(testing.io, arena, .{
+    const timed_out = try resolve(arena, testing.io, .{
         .sources = &.{.{ .provider = "slow", .command = "sleep 5; echo late" }},
         .env = &env,
         .timeout = .fromMilliseconds(100),
@@ -464,13 +464,13 @@ test "credential file is private, round-trips entries and defaults to empty" {
     const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
     const path = try Io.Dir.path.join(arena, &.{ root, "state", "jig", "auth.json" });
 
-    try testing.expectEqual(0, (try load(testing.io, arena, path)).map.count());
+    try testing.expectEqual(0, (try load(arena, testing.io, path)).map.count());
     var store: Store = .{};
     try store.map.put(arena, "workers-ai", .{ .type = .api_key, .key = "secret" });
     try store.map.put(arena, "sub", .{ .type = .oauth, .access = "a", .refresh = "r", .expires = 42 });
-    try save(testing.io, arena, path, store);
+    try save(arena, testing.io, path, store);
 
-    const read = try load(testing.io, arena, path);
+    const read = try load(arena, testing.io, path);
     try testing.expectEqualStrings("secret", read.map.get("workers-ai").?.key.?);
     try testing.expectEqual(Stored.Kind.oauth, read.map.get("sub").?.type);
     try testing.expectEqual(42, read.map.get("sub").?.expires.?);
@@ -483,7 +483,7 @@ test "credential file is private, round-trips entries and defaults to empty" {
     }
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "state/jig/auth.json", .data = "{ not json" });
-    try testing.expectError(error.BadFile, load(testing.io, arena, path));
+    try testing.expectError(error.BadFile, load(arena, testing.io, path));
 }
 
 const Cli = struct {
@@ -511,11 +511,11 @@ const Cli = struct {
     fn run(self: *Cli, args: []const []const u8, typed: []const u8) !u8 {
         self.out.clearRetainingCapacity();
         var input: Io.Reader = .fixed(typed);
-        return command(testing.io, self.arena_state.allocator(), self.path, args, &input, &self.out.writer);
+        return command(self.arena_state.allocator(), testing.io, self.path, args, &input, &self.out.writer);
     }
 
     fn stored(self: *Cli) !Store {
-        return load(testing.io, self.arena_state.allocator(), self.path);
+        return load(self.arena_state.allocator(), testing.io, self.path);
     }
 };
 
@@ -582,7 +582,7 @@ test "saveEntry and removeEntry preserve sibling entries and OAuth metadata" {
         .scope = "read",
     });
 
-    const loaded = try load(testing.io, arena, path);
+    const loaded = try load(arena, testing.io, path);
     try testing.expectEqual(2, loaded.map.count());
     try testing.expectEqualStrings("k1", loaded.map.get("workers-ai").?.key.?);
     const mcp_entry = loaded.map.get("https://mcp.example/mcp").?;
@@ -592,7 +592,7 @@ test "saveEntry and removeEntry preserve sibling entries and OAuth metadata" {
 
     try testing.expect(try removeEntry(testing.allocator, testing.io, path, "https://mcp.example/mcp"));
     try testing.expect(!try removeEntry(testing.allocator, testing.io, path, "https://mcp.example/mcp"));
-    const after = try load(testing.io, arena, path);
+    const after = try load(arena, testing.io, path);
     try testing.expectEqual(1, after.map.count());
     try testing.expectEqualStrings("k1", after.map.get("workers-ai").?.key.?);
 }

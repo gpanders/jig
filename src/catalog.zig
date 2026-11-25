@@ -34,7 +34,7 @@ pub const Cached = struct {
 };
 
 /// The copy at `path`. Null when there is none or it cannot be read.
-pub fn load(io: Io, arena: Allocator, path: []const u8) error{OutOfMemory}!?Cached {
+pub fn load(arena: Allocator, io: Io, path: []const u8) error{OutOfMemory}!?Cached {
     const cwd = Io.Dir.cwd();
     const body = cwd.readFileAlloc(io, path, arena, .limited(max_bytes)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -49,7 +49,7 @@ pub fn load(io: Io, arena: Allocator, path: []const u8) error{OutOfMemory}!?Cach
 }
 
 /// Keeps `cached` at `path`. A reader gets the old copy or the new one.
-pub fn save(io: Io, arena: Allocator, path: []const u8, cached: Cached) !void {
+pub fn save(arena: Allocator, io: Io, path: []const u8, cached: Cached) !void {
     const cwd = Io.Dir.cwd();
     _ = try cwd.createDirPathStatus(io, Io.Dir.path.dirname(path) orelse ".", .default_dir);
     try writeAtomic(io, path, cached.body);
@@ -95,9 +95,9 @@ pub const FetchError = error{ Failed, OutOfMemory, Canceled };
 /// Asks for the catalog, with `etag` as the tag of the copy that jig has.
 /// The body lives in `arena`. With `error.Failed`, `reason` tells why.
 pub fn fetch(
-    io: Io,
     client: *http_client.Client,
     arena: Allocator,
+    io: Io,
     request: config.Provider.CatalogRequest,
     etag: ?[]const u8,
     progress: ?Progress,
@@ -130,7 +130,12 @@ pub fn fetch(
     };
 }
 
-fn fail(arena: Allocator, reason: *[]const u8, comptime format: []const u8, args: anytype) FetchError {
+fn fail(
+    arena: Allocator,
+    reason: *[]const u8,
+    comptime format: []const u8, // ziglint-ignore: Z023
+    args: anytype,
+) FetchError {
     reason.* = try arena.print(format, args);
     return error.Failed;
 }
@@ -265,14 +270,14 @@ test "saved catalog copy loads its etag and drops old tag when missing" {
     const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
     const path = try Io.Dir.path.join(arena, &.{ dir, "catalogs", "p.json" });
 
-    try testing.expectEqual(null, try load(testing.io, arena, path));
-    try save(testing.io, arena, path, .{ .body = "{\"data\":[]}", .etag = "\"v1\"" });
-    const first = (try load(testing.io, arena, path)).?;
+    try testing.expectEqual(null, try load(arena, testing.io, path));
+    try save(arena, testing.io, path, .{ .body = "{\"data\":[]}", .etag = "\"v1\"" });
+    const first = (try load(arena, testing.io, path)).?;
     try testing.expectEqualStrings("{\"data\":[]}", first.body);
     try testing.expectEqualStrings("\"v1\"", first.etag.?);
 
-    try save(testing.io, arena, path, .{ .body = "{}" });
-    const second = (try load(testing.io, arena, path)).?;
+    try save(arena, testing.io, path, .{ .body = "{}" });
+    const second = (try load(arena, testing.io, path)).?;
     try testing.expectEqualStrings("{}", second.body);
     try testing.expectEqual(null, second.etag);
 }
@@ -390,7 +395,7 @@ fn fetchFrom(
     };
     var client: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
     defer client.deinit();
-    return fetch(testing.io, &client, arena, request, etag, progress, .fromSeconds(5), reason);
+    return fetch(&client, arena, testing.io, request, etag, progress, .fromSeconds(5), reason);
 }
 
 test "catalog fetch sends credentials, headers and etag while reporting progress" {

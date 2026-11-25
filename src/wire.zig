@@ -137,8 +137,8 @@ pub fn readRequest(
         .press => .{ .press = try fromValue(u32, arena, envelope.params) },
         .run_action => .{
             .run_action = try own(
-                gpa,
                 @FieldType(Request.Method, "run_action"),
+                gpa,
                 try fromValue(@FieldType(Request.Method, "run_action"), arena, envelope.params),
             ),
         },
@@ -151,15 +151,15 @@ pub fn readRequest(
         .new_session => .new_session,
         .switch_session => .{
             .switch_session = try own(
-                gpa,
                 @FieldType(Request.Method, "switch_session"),
+                gpa,
                 try fromValue(@FieldType(Request.Method, "switch_session"), arena, envelope.params),
             ),
         },
         .sandbox_run => .{
             .sandbox_run = try own(
-                gpa,
                 protocol.ui.SandboxRun,
+                gpa,
                 try fromValue(protocol.ui.SandboxRun, arena, envelope.params),
             ),
         },
@@ -267,7 +267,7 @@ pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Invalid => return unreadable,
                 };
-                break :result @unionInit(Result, @tagName(tag), try own(gpa, Value, read));
+                break :result @unionInit(Result, @tagName(tag), try own(Value, gpa, read));
             },
         };
         return .{ .response = .{ .id = id, .outcome = .{ .result = result } } };
@@ -282,7 +282,7 @@ pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError
                 return @unionInit(Message, @tagName(known), {});
             }
             const payload = try fromValue(Payload, arena, envelope.params);
-            return @unionInit(Message, @tagName(known), try own(gpa, Payload, payload));
+            return @unionInit(Message, @tagName(known), try own(Payload, gpa, payload));
         },
     }
 }
@@ -305,7 +305,7 @@ fn readMethodFirst(gpa: Allocator, arena: Allocator, line: []const u8) ReadError
             const read = std.json.parseFromSliceLeaky(Line, arena, line, parse_options) catch |err| {
                 return if (err == error.OutOfMemory) error.OutOfMemory else null;
             };
-            return @unionInit(Message, @tagName(known), try own(gpa, Payload, read.params));
+            return @unionInit(Message, @tagName(known), try own(Payload, gpa, read.params));
         },
     }
 }
@@ -334,14 +334,14 @@ fn fromValue(comptime T: type, arena: Allocator, value: std.json.Value) ReadErro
 
 /// A copy of `value` in which `gpa` owns every slice, so that the `deinit`
 /// of a message can free each one.
-pub fn own(gpa: Allocator, comptime T: type, value: T) Allocator.Error!T {
+pub fn own(comptime T: type, gpa: Allocator, value: T) Allocator.Error!T {
     if (comptime mapValue(T)) |Value| {
         var copy: T = .{};
-        errdefer release(gpa, T, copy);
+        errdefer release(T, gpa, copy);
         try copy.map.ensureTotalCapacity(gpa, value.map.count());
         for (value.map.keys(), value.map.values()) |key, item| {
             const owned_key = try gpa.dupe(u8, key);
-            const owned = own(gpa, Value, item) catch |err| {
+            const owned = own(Value, gpa, item) catch |err| {
                 gpa.free(owned_key);
                 return err;
             };
@@ -351,26 +351,26 @@ pub fn own(gpa: Allocator, comptime T: type, value: T) Allocator.Error!T {
     }
     switch (@typeInfo(T)) {
         .void, .bool, .int, .float, .@"enum" => return value,
-        .optional => |optional| return if (value) |inner| try own(gpa, optional.child, inner) else null,
+        .optional => |optional| return if (value) |inner| try own(optional.child, gpa, inner) else null,
         .pointer => |pointer| {
             comptime std.debug.assert(pointer.size == .slice);
             const copy = try gpa.alloc(pointer.child, value.len);
             var done: usize = 0;
             errdefer {
-                for (copy[0..done]) |item| release(gpa, pointer.child, item);
+                for (copy[0..done]) |item| release(pointer.child, gpa, item);
                 gpa.free(copy);
             }
             while (done < value.len) : (done += 1) {
-                copy[done] = try own(gpa, pointer.child, value[done]);
+                copy[done] = try own(pointer.child, gpa, value[done]);
             }
             return copy;
         },
         .@"struct" => |info| {
             var copy: T = undefined;
             inline for (info.field_names, info.field_types, 0..) |name, Field, index| {
-                @field(copy, name) = own(gpa, Field, @field(value, name)) catch |err| {
+                @field(copy, name) = own(Field, gpa, @field(value, name)) catch |err| {
                     inline for (info.field_names[0..index], info.field_types[0..index]) |earlier, Earlier| {
-                        release(gpa, Earlier, @field(copy, earlier));
+                        release(Earlier, gpa, @field(copy, earlier));
                     }
                     return err;
                 };
@@ -380,18 +380,18 @@ pub fn own(gpa: Allocator, comptime T: type, value: T) Allocator.Error!T {
         .@"union" => |info| {
             comptime std.debug.assert(info.tag_type != null);
             return switch (value) {
-                inline else => |payload, tag| @unionInit(T, @tagName(tag), try own(gpa, @TypeOf(payload), payload)),
+                inline else => |payload, tag| @unionInit(T, @tagName(tag), try own(@TypeOf(payload), gpa, payload)),
             };
         },
         else => @compileError("the wire cannot carry " ++ @typeName(T)),
     }
 }
 
-fn release(gpa: Allocator, comptime T: type, value: T) void {
+fn release(comptime T: type, gpa: Allocator, value: T) void {
     if (comptime mapValue(T)) |Value| {
         for (value.map.keys(), value.map.values()) |key, item| {
             gpa.free(key);
-            release(gpa, Value, item);
+            release(Value, gpa, item);
         }
         var map = value.map;
         map.deinit(gpa);
@@ -399,16 +399,16 @@ fn release(gpa: Allocator, comptime T: type, value: T) void {
     }
     switch (@typeInfo(T)) {
         .void, .bool, .int, .float, .@"enum" => {},
-        .optional => |optional| if (value) |inner| release(gpa, optional.child, inner),
+        .optional => |optional| if (value) |inner| release(optional.child, gpa, inner),
         .pointer => |pointer| {
-            for (value) |item| release(gpa, pointer.child, item);
+            for (value) |item| release(pointer.child, gpa, item);
             gpa.free(value);
         },
         .@"struct" => |info| inline for (info.field_names, info.field_types) |name, Field| {
-            release(gpa, Field, @field(value, name));
+            release(Field, gpa, @field(value, name));
         },
         .@"union" => switch (value) {
-            inline else => |payload| release(gpa, @TypeOf(payload), payload),
+            inline else => |payload| release(@TypeOf(payload), gpa, payload),
         },
         else => comptime unreachable,
     }

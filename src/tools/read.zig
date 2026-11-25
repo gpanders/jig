@@ -216,7 +216,12 @@ fn reserve(line: usize) usize {
     return std.fmt.count("{d}│ \n", .{line}) + @max(cut_note, capped);
 }
 
-fn fail(ctx: tools.Context, arena: std.mem.Allocator, comptime fmt: []const u8, args: anytype) error{ReadFailed} {
+fn fail(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    comptime fmt: []const u8, // ziglint-ignore: Z023
+    args: anytype,
+) error{ReadFailed} {
     if (ctx.detail) |slot| {
         slot.* = arena.print(fmt, args) catch null;
     }

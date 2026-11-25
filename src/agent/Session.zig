@@ -617,7 +617,7 @@ fn runCall(
 /// `result` with a note at the end of its text, for the model, when files
 /// that the model read changed since it read them.
 fn noteChanges(self: *Session, arena: std.mem.Allocator, result: tools.Result) !tools.Result {
-    const note = try self.seen.check(self.agent.io, arena) orelse return result;
+    const note = try self.seen.check(arena, self.agent.io) orelse return result;
     var noted = result;
     const gap = if (result.text.len == 0) "" else if (std.mem.endsWith(u8, result.text, "\n")) "\n" else "\n\n";
     noted.text = try std.mem.concat(arena, u8, &.{ result.text, gap, note });

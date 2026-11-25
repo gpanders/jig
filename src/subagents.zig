@@ -156,7 +156,7 @@ pub const Found = struct {
 /// Loads subagent definitions from Markdown files in `dirs` (priority order)
 /// plus the built-in `general` agent. Earlier duplicates shadow later ones with
 /// a notice unless both resolve to the same file. A file can override `general`.
-pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!Found {
+pub fn find(arena: Allocator, io: Io, dirs: []const []const u8) Allocator.Error!Found {
     var definitions: std.ArrayList(Definition) = .empty;
     var notices: std.ArrayList([]const u8) = .empty;
     for (dirs) |dir_path| {
@@ -180,7 +180,7 @@ pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!
                 if (std.mem.eql(u8, other.name, definition.name)) break other;
             } else null;
             if (known) |other| {
-                if (try skills.samePlace(io, arena, other.path, path)) continue;
+                if (try skills.samePlace(arena, io, other.path, path)) continue;
                 try notices.append(
                     arena,
                     try arena.print(
@@ -348,7 +348,7 @@ test "higher-priority agent wins, general defaults unless overridden and list so
         try Io.Dir.path.join(arena, &.{ root, "project" }),
         try Io.Dir.path.join(arena, &.{ root, "global", "..", "project" }),
     };
-    const found = try find(io, arena, dirs);
+    const found = try find(arena, io, dirs);
     try testing.expectEqual(3, found.definitions.len);
     try testing.expectEqualStrings("a-writer", found.definitions[0].name);
     try testing.expectEqualStrings("general", found.definitions[1].name);
@@ -357,7 +357,7 @@ test "higher-priority agent wins, general defaults unless overridden and list so
     try testing.expectEqual(1, found.notices.len);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "project/general.md", .data = "---\ndescription: Mine.\n---\n" });
-    const replaced = try find(io, arena, dirs);
+    const replaced = try find(arena, io, dirs);
     try testing.expectEqual(3, replaced.definitions.len);
     try testing.expectEqualStrings("Mine.", replaced.definitions[1].description);
 }

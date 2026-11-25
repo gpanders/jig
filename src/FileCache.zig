@@ -19,8 +19,8 @@ pub const Entry = struct {
 
 /// Reads and returns the cached bytes from `file` into `arena`, or null to skip the file.
 pub const Read = *const fn (
-    io: Io,
     arena: Allocator,
+    io: Io,
     file: Io.File,
     stat: Io.File.Stat,
 ) Allocator.Error!?[]const u8;
@@ -41,8 +41,8 @@ pub fn deinit(self: *FileCache) void {
 /// file or cannot be read.
 pub fn get(
     self: *FileCache,
-    io: Io,
     arena: Allocator,
+    io: Io,
     path: []const u8,
     read: Read,
 ) Allocator.Error!?Entry {
@@ -69,7 +69,7 @@ pub fn get(
         defer file.close(io);
         const file_stat = file.stat(io) catch return null;
         if (file_stat.kind != .file) return null;
-        const bytes = try read(io, arena, file, file_stat) orelse return null;
+        const bytes = try read(arena, io, file, file_stat) orelse return null;
         break :opened .{ .stat = file_stat, .bytes = bytes };
     };
     const real = Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch |err| switch (err) {
@@ -99,7 +99,7 @@ pub fn get(
 
 const testing = std.testing;
 
-fn readAll(io: Io, arena: Allocator, file: Io.File, stat: Io.File.Stat) !?[]const u8 {
+fn readAll(arena: Allocator, io: Io, file: Io.File, stat: Io.File.Stat) !?[]const u8 {
     const buffer = try arena.alloc(u8, stat.size);
     return buffer[0 .. file.readPositionalAll(io, buffer, 0) catch return null];
 }
@@ -124,28 +124,28 @@ test "a file is read again only when its inode, its size or its modification tim
     defer cache.deinit();
 
     try tmp.dir.writeFile(io, .{ .sub_path = "notes", .data = "one" });
-    const first = (try cache.get(io, arena, path, readAll)).?;
+    const first = (try cache.get(arena, io, path, readAll)).?;
     try testing.expectEqualStrings("one", first.bytes);
     try testing.expectEqualStrings(path, first.real);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "notes", .data = "two" });
     try setTime(tmp.dir, "notes", first.stat.mtime);
-    try testing.expectEqualStrings("one", (try cache.get(io, arena, path, readAll)).?.bytes);
+    try testing.expectEqualStrings("one", (try cache.get(arena, io, path, readAll)).?.bytes);
 
     const second = std.time.ns_per_s;
     try setTime(tmp.dir, "notes", .{ .nanoseconds = first.stat.mtime.nanoseconds + second });
-    try testing.expectEqualStrings("two", (try cache.get(io, arena, path, readAll)).?.bytes);
+    try testing.expectEqualStrings("two", (try cache.get(arena, io, path, readAll)).?.bytes);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "notes", .data = "three" });
-    try testing.expectEqualStrings("three", (try cache.get(io, arena, path, readAll)).?.bytes);
+    try testing.expectEqualStrings("three", (try cache.get(arena, io, path, readAll)).?.bytes);
 
     const time = (try tmp.dir.statFile(io, "notes", .{})).mtime;
     try tmp.dir.writeFile(io, .{ .sub_path = "other", .data = "seven" });
     try setTime(tmp.dir, "other", time);
     try Io.Dir.rename(tmp.dir, "other", tmp.dir, "notes", io);
-    try testing.expectEqualStrings("seven", (try cache.get(io, arena, path, readAll)).?.bytes);
+    try testing.expectEqualStrings("seven", (try cache.get(arena, io, path, readAll)).?.bytes);
 
     try tmp.dir.deleteFile(io, "notes");
-    try testing.expectEqual(null, try cache.get(io, arena, path, readAll));
-    try testing.expectEqual(null, try cache.get(io, arena, root, readAll));
+    try testing.expectEqual(null, try cache.get(arena, io, path, readAll));
+    try testing.expectEqual(null, try cache.get(arena, io, root, readAll));
 }

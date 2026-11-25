@@ -351,7 +351,7 @@ const StdioClient = struct {
             if (self.sandbox_mode == .rules) {
                 const places = sb.places orelse return failHttp(diagnostics, "sandbox places unavailable", .{});
                 var problems: std.ArrayList([]const u8) = .empty;
-                policy = try sandbox.buildFor(io, arena, sb.specs, self.sandbox_mode.rules, places, &problems);
+                policy = try sandbox.buildFor(arena, io, sb.specs, self.sandbox_mode.rules, places, &problems);
                 if (self.owner.notify) |notify| {
                     for (problems.items) |text| notify.send(notify.ctx, .err, text);
                 }
@@ -1032,7 +1032,7 @@ const Connection = struct {
         const key = self.resource_key orelse return;
         var arena_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer arena_state.deinit();
-        const store = auth.load(self.owner.io, arena_state.allocator(), auth_path) catch return;
+        const store = auth.load(arena_state.allocator(), self.owner.io, auth_path) catch return;
         const stored = store.map.get(key) orelse return;
         const owned = StoredToken.init(self.owner.gpa, stored) catch return orelse return;
         self.token_lock.lockUncancelable(self.owner.io);
@@ -1560,7 +1560,7 @@ const Connection = struct {
         const key = self.resource_key orelse return false;
         var disk_arena: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer disk_arena.deinit();
-        const store = auth.load(self.owner.io, disk_arena.allocator(), path) catch |err| switch (err) {
+        const store = auth.load(disk_arena.allocator(), self.owner.io, path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadFile, error.Unreadable => return false,
         };
@@ -2604,7 +2604,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     const listed = try servers.dynamic().list(servers, arena);
     try testing.expectEqual(3, listed.len);
 
-    const saved = try auth.load(testing.io, arena, auth_path);
+    const saved = try auth.load(arena, testing.io, auth_path);
     try testing.expectEqualStrings("acc-1", saved.map.get(fake.url()).?.access.?);
 
     {
@@ -2618,7 +2618,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     try testing.expect(!refreshed_call.is_error);
     try testing.expectEqualStrings("found cats\n[image left out]", refreshed_call.text);
 
-    const saved2 = try auth.load(testing.io, arena, auth_path);
+    const saved2 = try auth.load(arena, testing.io, auth_path);
     try testing.expectEqualStrings("acc-2", saved2.map.get(fake.url()).?.access.?);
 
     const notice_count = blk: {

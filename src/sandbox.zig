@@ -229,8 +229,8 @@ pub const Sandbox = struct {
     hints: ?Hints = null,
 
     /// Whether the tools may have `access` to `path`. `path` can be relative.
-    pub fn permits(self: *const Sandbox, io: Io, arena: Allocator, access: Access, path: []const u8) !bool {
-        return self.policy.allows(access, try resolve(io, arena, self.cwd, path));
+    pub fn permits(self: *const Sandbox, arena: Allocator, io: Io, access: Access, path: []const u8) !bool {
+        return self.policy.allows(access, try resolve(arena, io, self.cwd, path));
     }
 };
 
@@ -426,8 +426,8 @@ pub fn spawnPiped(
 
 /// Runs `args` in the sandbox of the profile on `profile_fd`, in the place
 /// of this process. Returns only when it fails, with the reason in `detail`.
-pub fn launch(io: Io, arena: Allocator, args: []const []const u8, detail: *[]const u8) LaunchFailure {
-    const profile = readProfile(io, arena) catch |err| return .{ .stage = .sandbox, .err = err };
+pub fn launch(arena: Allocator, io: Io, args: []const []const u8, detail: *[]const u8) LaunchFailure {
+    const profile = readProfile(arena, io) catch |err| return .{ .stage = .sandbox, .err = err };
     if (args.len == 0) {
         return .{ .stage = .sandbox, .err = error.MissingProgram };
     }
@@ -435,7 +435,7 @@ pub fn launch(io: Io, arena: Allocator, args: []const []const u8, detail: *[]con
     return .{ .stage = .start, .err = std.process.replace(io, .{ .argv = args }) };
 }
 
-fn readProfile(io: Io, arena: Allocator) ![:0]const u8 {
+fn readProfile(arena: Allocator, io: Io) ![:0]const u8 {
     const file: Io.File = .{ .handle = profile_fd, .flags = .{ .nonblocking = false } };
     // The program must not inherit the profile's descriptor.
     defer file.close(io);
@@ -461,20 +461,20 @@ pub const essential: Spec = .{
 /// Makes the policy from `essential` and then `specs`, in order. A pattern
 /// that jig cannot use adds a line to `problems` and is left out.
 pub fn build(
-    io: Io,
     arena: Allocator,
+    io: Io,
     specs: []const Spec,
     places: Places,
     problems: *std.ArrayList([]const u8),
 ) Allocator.Error!Policy {
-    return buildFor(io, arena, specs, null, places, problems);
+    return buildFor(arena, io, specs, null, places, problems);
 }
 
 /// Like `build`, with the rules of one command after the base `specs`. Of
 /// two rules with fixed parts of the same length, the command's wins.
 pub fn buildFor(
-    io: Io,
     arena: Allocator,
+    io: Io,
     specs: []const Spec,
     command: ?Spec,
     places: Places,
@@ -496,10 +496,10 @@ pub fn buildFor(
     };
     for (layers) |layer| for (layer[0]) |spec| {
         const rank = layer[1];
-        try addRules(io, arena, &read, spec.read.allow, .allow, rank, places, problems);
-        try addRules(io, arena, &read, spec.read.deny, .deny, rank, places, problems);
-        try addRules(io, arena, &write, spec.write.allow, .allow, rank, places, problems);
-        try addRules(io, arena, &write, spec.write.deny, .deny, rank, places, problems);
+        try addRules(arena, io, &read, spec.read.allow, .allow, rank, places, problems);
+        try addRules(arena, io, &read, spec.read.deny, .deny, rank, places, problems);
+        try addRules(arena, io, &write, spec.write.allow, .allow, rank, places, problems);
+        try addRules(arena, io, &write, spec.write.deny, .deny, rank, places, problems);
         try env.appendSlice(arena, spec.env.allow);
         network = spec.network orelse network;
     };
@@ -509,8 +509,8 @@ pub fn buildFor(
 }
 
 fn addRules(
-    io: Io,
     arena: Allocator,
+    io: Io,
     rules: *std.ArrayList(Rule),
     patterns: []const []const u8,
     effect: Effect,
@@ -520,11 +520,11 @@ fn addRules(
 ) Allocator.Error!void {
     for (patterns) |given| {
         const resolved = if (rank == .fixed) resolve(
-            io,
             arena,
+            io,
             places.cwd,
             given,
-        ) else absolute(io, arena, given, places);
+        ) else absolute(arena, io, given, places);
         const pattern = resolved catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -567,7 +567,7 @@ fn weaker(_: void, a: Rule, b: Rule) bool {
 
 /// The pattern as an absolute path, with the directories before its first
 /// wildcard resolved.
-fn absolute(io: Io, arena: Allocator, given: []const u8, places: Places) ![]const u8 {
+fn absolute(arena: Allocator, io: Io, given: []const u8, places: Places) ![]const u8 {
     if (given.len == 0) {
         return error.Empty;
     }
@@ -584,10 +584,10 @@ fn absolute(io: Io, arena: Allocator, given: []const u8, places: Places) ![]cons
     }
     const fixed = fixedLength(text);
     if (fixed == text.len) {
-        return resolve(io, arena, places.cwd, text);
+        return resolve(arena, io, places.cwd, text);
     }
     const cut = std.mem.findScalarLast(u8, text[0..fixed], '/').?;
-    const head = try resolve(io, arena, places.cwd, if (cut == 0) "/" else text[0..cut]);
+    const head = try resolve(arena, io, places.cwd, if (cut == 0) "/" else text[0..cut]);
     return arena.print("{s}{s}", .{ if (head.len == 1) "" else head, text[cut..] });
 }
 
@@ -742,12 +742,12 @@ fn quote(arena: Allocator, out: *std.ArrayList(u8), text: []const u8) Allocator.
 
 /// Resolves all symlinks in `path`. Missing trailing components or dangling
 /// links resolve to their target path.
-pub fn resolve(io: Io, arena: Allocator, cwd: []const u8, path: []const u8) ![]const u8 {
+pub fn resolve(arena: Allocator, io: Io, cwd: []const u8, path: []const u8) ![]const u8 {
     const full = if (Io.Dir.path.isAbsolute(path)) path else try Io.Dir.path.join(arena, &.{ cwd, path });
-    return walk(io, arena, full, 0);
+    return walk(arena, io, full, 0);
 }
 
-fn walk(io: Io, arena: Allocator, full: []const u8, depth: usize) ![]const u8 {
+fn walk(arena: Allocator, io: Io, full: []const u8, depth: usize) ![]const u8 {
     if (depth > 32) {
         return error.SymLinkLoop;
     }
@@ -781,7 +781,7 @@ fn walk(io: Io, arena: Allocator, full: []const u8, depth: usize) ![]const u8 {
             const from = if (Io.Dir.path.isAbsolute(
                 target,
             )) try arena.dupe(u8, target) else try Io.Dir.path.join(arena, &.{ current, target });
-            current = try walk(io, arena, from, depth + 1);
+            current = try walk(arena, io, from, depth + 1);
         } else |_| {
             current = next;
         }
@@ -820,8 +820,8 @@ const Fixture = struct {
 
     fn policy(self: *Fixture, specs: []const Spec) !Policy {
         return build(
-            testing.io,
             self.arena(),
+            testing.io,
             specs,
             .{ .cwd = self.root, .home = try self.path("home") },
             &self.problems,
@@ -923,8 +923,8 @@ test "command rules beat base on ties, narrower denies hold and jig rules overri
     const shim = try Io.Dir.path.join(fixture.arena(), &.{ sealed, "bin/jj" });
     const jj: Spec = .{ .write = .{ .allow = &.{ "~/**/.jj", "~", shim } } };
     const policy = try buildFor(
-        testing.io,
         fixture.arena(),
+        testing.io,
         &.{base},
         jj,
         .{ .cwd = fixture.root, .home = home, .sealed = &.{sealed} },
@@ -939,8 +939,8 @@ test "command rules beat base on ties, narrower denies hold and jig rules overri
 
     // Without the command the base holds.
     const plain = try build(
-        testing.io,
         fixture.arena(),
+        testing.io,
         &.{base},
         .{ .cwd = fixture.root, .home = home },
         &fixture.problems,
@@ -1012,8 +1012,8 @@ test "a pattern that cannot be used is reported and left out" {
     defer fixture.deinit();
 
     const policy = try build(
-        testing.io,
         fixture.arena(),
+        testing.io,
         &.{.{ .write = .{ .allow = &.{ "", "a\"b", "~/x", "ok" } } }},
         .{ .cwd = fixture.root },
         &fixture.problems,
@@ -1092,8 +1092,8 @@ test "a closed place of jig stays closed to reads and writes, whatever the rules
         .write = .{ .allow = &.{ fixture.root, secret } },
     }};
     const policy = try build(
-        testing.io,
         fixture.arena(),
+        testing.io,
         &specs,
         .{ .cwd = fixture.root, .closed = &.{secret} },
         &fixture.problems,
@@ -1114,8 +1114,8 @@ test "a readable place of jig stays open to reads and closed to writes, whatever
         .write = .{ .allow = &.{output} },
     }};
     const policy = try build(
-        testing.io,
         fixture.arena(),
+        testing.io,
         &specs,
         .{ .cwd = fixture.root, .readable = &.{output} },
         &fixture.problems,
@@ -1149,13 +1149,13 @@ test "resolve follows links, also for a path that ends in nothing or in a link t
         .{ "./real/./inner", "real/inner" },
     };
     for (cases) |case| {
-        try testing.expectEqualStrings(try fixture.path(case[1]), try resolve(io, arena, fixture.root, case[0]));
+        try testing.expectEqualStrings(try fixture.path(case[1]), try resolve(arena, io, fixture.root, case[0]));
     }
     try testing.expectEqualStrings(
         try fixture.path("real/inner"),
-        try resolve(io, arena, "/nowhere", try fixture.path("link/inner")),
+        try resolve(arena, io, "/nowhere", try fixture.path("link/inner")),
     );
-    try testing.expect(std.meta.isError(resolve(io, arena, fixture.root, "loop-a/x")));
+    try testing.expect(std.meta.isError(resolve(arena, io, fixture.root, "loop-a/x")));
 }
 
 test "Seatbelt profile emits ordered rules, blocks ancestor renames and sets network" {

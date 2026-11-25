@@ -45,8 +45,8 @@ pub const Source = struct {
         var parts: std.ArrayList(Section) = .empty;
         if (with_agents) try add(arena, &parts, "agents", self.agents);
         const files = try context.find(
-            self.io,
             arena,
+            self.io,
             self.context_cache,
             self.config_dir,
             self.cwd,
@@ -58,7 +58,7 @@ pub const Source = struct {
         }
         try add(arena, &parts, "docs", self.docs);
         try add(arena, &parts, "sandbox", self.sandbox);
-        const found = try skills.find(self.io, arena, self.skill_cache, self.skills);
+        const found = try skills.find(arena, self.io, self.skill_cache, self.skills);
         try add(arena, &parts, "skills", try skills.section(arena, found.skills));
         return arena.dupe(
             Section,

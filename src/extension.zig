@@ -799,7 +799,7 @@ pub const Host = struct {
                         readServers(state, self.arena, index),
                     compaction.Settings => field.* = switch (kind) {
                         c.LUA_TNIL => .{},
-                        c.LUA_TTABLE => readAt(state, self.arena, index, compaction.Settings, who),
+                        c.LUA_TTABLE => readAt(state, compaction.Settings, self.arena, index, who),
                         else => lua.raise(state, who ++ " must be a table", .{}),
                     },
                     else => comptime unreachable,
@@ -813,7 +813,7 @@ pub const Host = struct {
         if (c.lua_type(state, index) != c.LUA_TTABLE) lua.raise(state, "jig.sandbox must be a table", .{});
         // The rules without `commands`, which is a table by name.
         const rules = copyWithout(state, index, "commands");
-        var spec = readAt(state, arena, rules, sandbox.Spec, "jig.sandbox");
+        var spec = readAt(state, sandbox.Spec, arena, rules, "jig.sandbox");
         c.lua_settop(state, -2);
         switch (c.lua_getfield(state, index, "commands")) {
             c.LUA_TNIL => {},
@@ -874,7 +874,7 @@ pub const Host = struct {
                     const Deny = struct { reason: ?[]const u8 = null };
                     const given: Deny = switch (c.lua_rawgeti(state, index, 2)) {
                         c.LUA_TNIL => .{},
-                        c.LUA_TTABLE => readAt(state, arena, c.lua_gettop(state), Deny, who),
+                        c.LUA_TTABLE => readAt(state, Deny, arena, c.lua_gettop(state), who),
                         else => lua.raise(
                             state,
                             "{s}: a deny takes a table such as {{ reason = \"...\" }} after it",
@@ -920,7 +920,7 @@ pub const Host = struct {
             lua.raise(state, "{s}: a command has no commands of its own", .{who});
         }
         c.lua_settop(state, -2);
-        return readAt(state, arena, index, sandbox.Spec, who);
+        return readAt(state, sandbox.Spec, arena, index, who);
     }
 
     /// The table of MCP servers at `index`, sorted by name.
@@ -953,7 +953,7 @@ pub const Host = struct {
             const who = arena.print("jig.mcp.{s}", .{name}) catch outOfMemory(state);
             if (name.len == 0) lua.raise(state, "jig.mcp: a server needs a name", .{});
             if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
-            const fields = readAt(state, arena, at, Fields, who);
+            const fields = readAt(state, Fields, arena, at, who);
             if (fields.url != null and fields.command != null) {
                 lua.raise(state, "{s}: give either url or command, not both", .{who});
             }
@@ -1045,7 +1045,7 @@ pub const Host = struct {
             const who = arena.print("jig.providers.{s}", .{name}) catch outOfMemory(state);
             if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
             const catalog = readCatalog(state, arena, at, who);
-            const fields = readAt(state, arena, copyWithout(state, at, "catalog"), Fields, who);
+            const fields = readAt(state, Fields, arena, copyWithout(state, at, "catalog"), who);
             providers.append(arena, .{
                 .name = name,
                 .shape = fields.shape,
@@ -1096,7 +1096,7 @@ pub const Host = struct {
             const name = keyAt(state, arena, at - 1, table_who);
             const who = arena.print("{s}.{s}", .{ table_who, name }) catch outOfMemory(state);
             if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
-            const fields = readAt(state, arena, at, Fields, who);
+            const fields = readAt(state, Fields, arena, at, who);
             list.append(arena, .{
                 .name = name,
                 .id = fields.id orelse name,
@@ -1129,7 +1129,7 @@ pub const Host = struct {
             headers: ?std.json.ArrayHashMap([]const u8) = null,
             credential: bool = false,
         };
-        const fields = readAt(state, arena, copyWithout(state, at, "parse"), Fields, who);
+        const fields = readAt(state, Fields, arena, copyWithout(state, at, "parse"), who);
         const parse: ?i32 = switch (c.lua_getfield(state, at, "parse")) {
             c.LUA_TNIL => null,
             c.LUA_TFUNCTION => c.luaL_ref(state, c.LUA_REGISTRYINDEX),
@@ -1264,7 +1264,7 @@ pub const Host = struct {
             const name = keyAt(state, arena, at - 1, "jig.auth");
             const who = arena.print("jig.auth.{s}", .{name}) catch outOfMemory(state);
             if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
-            const fields = readAt(state, arena, at, Fields, who);
+            const fields = readAt(state, Fields, arena, at, who);
             sources.append(
                 arena,
                 .{ .provider = name, .command = fields.command, .env = fields.env },
@@ -1822,8 +1822,8 @@ fn stringField(
     state: State,
     arena: Allocator,
     index: c_int,
-    comptime who: []const u8,
-    comptime key: [:0]const u8,
+    comptime who: []const u8, // ziglint-ignore: Z023
+    comptime key: [:0]const u8, // ziglint-ignore: Z023
     required: bool,
 ) ?[]const u8 {
     const kind = c.lua_getfield(state, index, key);
@@ -1842,8 +1842,8 @@ fn textField(
     state: State,
     arena: Allocator,
     index: c_int,
-    comptime who: []const u8,
-    comptime key: [:0]const u8,
+    comptime who: []const u8, // ziglint-ignore: Z023
+    comptime key: [:0]const u8, // ziglint-ignore: Z023
     required: bool,
 ) ?[]const u8 {
     const bytes = stringField(state, arena, index, who, key, required) orelse return null;
@@ -1856,8 +1856,8 @@ fn utf8Field(
     state: State,
     arena: Allocator,
     index: c_int,
-    comptime who: []const u8,
-    comptime key: [:0]const u8,
+    comptime who: []const u8, // ziglint-ignore: Z023
+    comptime key: [:0]const u8, // ziglint-ignore: Z023
     required: bool,
 ) ?[]const u8 {
     const bytes = stringField(state, arena, index, who, key, required) orelse return null;
@@ -2127,7 +2127,7 @@ fn returnedContent(
     state: State,
     arena: Allocator,
     index: c_int,
-    comptime who: []const u8,
+    comptime who: []const u8, // ziglint-ignore: Z023
     role: tools.content.Role,
 ) ?tools.content.Content {
     switch (c.lua_type(state, index)) {
@@ -2176,7 +2176,7 @@ fn luaTool(of: *const tools.Tool) ?*const LuaTool {
 fn renderFailure(
     arena: Allocator,
     name: []const u8,
-    comptime function: []const u8,
+    comptime function: []const u8, // ziglint-ignore: Z023
     message: []const u8,
 ) []const u8 {
     return arena.print(
@@ -4160,7 +4160,7 @@ fn checkFields(state: State, index: c_int, comptime T: type, who: []const u8) vo
 }
 
 /// The table at `index` as a `T`.
-fn readAt(state: State, arena: Allocator, index: c_int, comptime T: type, who: []const u8) T {
+fn readAt(state: State, comptime T: type, arena: Allocator, index: c_int, who: []const u8) T {
     checkFields(state, index, T, who);
     const text = encode(state, arena, index, who);
     return std.json.parseFromSliceLeaky(T, arena, text, .{}) catch |err| switch (err) {
@@ -4856,7 +4856,7 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
     _ = try t.dir.write("a.txt", "hello again\n");
     try testing.expectEqualStrings(
         "[1 file you read changed since you read it: a.txt. Read it again before you edit it.]",
-        (try seen.check(testing.io, t.dir.arena())) orelse "",
+        (try seen.check(t.dir.arena(), testing.io)) orelse "",
     );
 }
 

@@ -77,15 +77,15 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     const edits = args.edits.items;
     try tools.permit(ctx, arena, .read, path);
     try tools.permit(ctx, arena, .write, path);
-    var target = tools.Target.init(ctx.io, arena, path) catch |err| return tools.pathError(ctx, arena, path, err);
+    var target = tools.Target.init(arena, ctx.io, path) catch |err| return tools.pathError(ctx, arena, path, err);
     defer target.deinit(ctx.io);
     try tools.permit(ctx, arena, .read, target.path);
     try tools.permit(ctx, arena, .write, target.path);
     target.open(ctx.io) catch |err| return tools.pathError(ctx, arena, path, err);
     if (target.old == null) return tools.pathError(ctx, arena, path, error.FileNotFound);
     const data = target.read(
-        ctx.io,
         arena,
+        ctx.io,
         .limited(tools.max_file_bytes),
     ) catch |err| return tools.pathError(ctx, arena, path, err);
 
@@ -286,7 +286,7 @@ fn contextEnd(data: []const u8, end: usize) usize {
 fn fail(
     ctx: tools.Context,
     arena: std.mem.Allocator,
-    comptime fmt: []const u8,
+    comptime fmt: []const u8, // ziglint-ignore: Z023
     args: anytype,
 ) error{InvalidEdit} {
     if (ctx.detail) |slot| {

@@ -87,7 +87,7 @@ fn authCommand(
     var in = std.Io.File.stdin().readerStreaming(io, &in_buffer);
     const hidden = hideInput(io);
     defer if (hidden) |saved| showInput(saved);
-    return auth.command(io, arena, path, args, &in.interface, &out.interface);
+    return auth.command(arena, io, path, args, &in.interface, &out.interface);
 }
 
 fn mcpAuthCommand(
@@ -237,7 +237,7 @@ fn loadMcpSettings(
         exe_buffer[0..len]
     else |_|
         null;
-    const docs_dir: ?[]const u8 = if (exe) |program| try docs.dir(io, arena, program) else null;
+    const docs_dir: ?[]const u8 = if (exe) |program| try docs.dir(arena, io, program) else null;
     try lua_host.setPaths(.{
         .config = config_dir,
         .sessions = sessions.root(arena, env) catch |err| switch (err) {
@@ -263,7 +263,7 @@ fn loadMcpSettings(
     return settings.mcp;
 }
 
-fn docsCommand(io: std.Io, arena: std.mem.Allocator, args: []const []const u8) !u8 {
+fn docsCommand(arena: std.mem.Allocator, io: std.Io, args: []const []const u8) !u8 {
     var out_buffer: [4096]u8 = undefined;
     var out = std.Io.File.stdout().writerStreaming(io, &out_buffer);
     defer out.interface.flush() catch {};
@@ -272,7 +272,7 @@ fn docsCommand(io: std.Io, arena: std.mem.Allocator, args: []const []const u8) !
     defer err.interface.flush() catch {};
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
-    return docs.command(io, arena, try docs.dir(io, arena, exe), args, &out.interface, &err.interface);
+    return docs.command(arena, io, try docs.dir(arena, io, exe), args, &out.interface, &err.interface);
 }
 
 const Echo = if (builtin.os.tag == .windows) void else std.posix.termios;
@@ -299,8 +299,8 @@ const Found = struct { credentials: []const config.Credential, notice: ?[]const 
 
 /// The credentials of the providers, from `sources` and the credential file.
 fn credentialsFor(
-    io: std.Io,
     arena: std.mem.Allocator,
+    io: std.Io,
     env: *const std.process.Environ.Map,
     sources: []const auth.Source,
 ) !Found {
@@ -310,7 +310,7 @@ fn credentialsFor(
             error.OutOfMemory => return error.OutOfMemory,
             error.NoHome => break :store .{},
         };
-        break :store auth.load(io, arena, path) catch |err| switch (err) {
+        break :store auth.load(arena, io, path) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadFile => {
                 notice = try arena.print("the credential file {s} is not valid; it is not used", .{path});
@@ -324,8 +324,8 @@ fn credentialsFor(
     };
     const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
     const credentials = try auth.resolve(
-        io,
         arena,
+        io,
         .{ .sources = sources, .store = store, .env = env, .now_ms = now_ms },
     );
     return .{ .credentials = credentials, .notice = notice };
@@ -389,8 +389,8 @@ const SessionEnv = struct {
             next_agents_arena = .init(self.gpa);
             const agents_alloc = next_agents_arena.?.allocator();
             const found = try subagents.find(
-                self.io,
                 agents_alloc,
+                self.io,
                 try skills.expand(agents_alloc, self.environ, owned_cwd, self.agent_specs),
             );
             next_agents_text = try subagents.section(arena, found.definitions);
@@ -413,7 +413,7 @@ const SessionEnv = struct {
             else
                 &.{};
             var problems: std.ArrayList([]const u8) = .empty;
-            var policy = try sandbox.build(self.io, arena, limits.specs, next_places, &problems);
+            var policy = try sandbox.build(arena, self.io, limits.specs, next_places, &problems);
             if (self.policies != null) {
                 policy.shims = limits.policy.shims;
                 policy.blocked_exec = try dupeStrings(arena, limits.policy.blocked_exec);
@@ -818,7 +818,7 @@ pub fn main(init: std.process.Init) !void {
         for (shim_args, shim_argv[1..]) |*arg, given| arg.* = given;
         var err_buffer: [512]u8 = undefined;
         var err = std.Io.File.stderr().writerStreaming(io, &err_buffer);
-        std.process.exit(shims.run(io, shim_arena, image, shim_args, init.environ_map, &err.interface));
+        std.process.exit(shims.run(shim_arena, io, image, shim_args, init.environ_map, &err.interface));
     };
     trace.init();
 
@@ -834,11 +834,11 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(try authCommand(init.gpa, arena, io, init.environ_map, cwd, args[2..]));
     }
     if (args.len > 1 and std.mem.eql(u8, args[1], "docs")) {
-        std.process.exit(try docsCommand(io, arena, args[2..]));
+        std.process.exit(try docsCommand(arena, io, args[2..]));
     }
     if (std.mem.eql(u8, std.Io.Dir.path.basename(args[0]), sandbox.launcher_name)) {
         var detail: []const u8 = "";
-        const failure = sandbox.launch(io, arena, args[1..], &detail);
+        const failure = sandbox.launch(arena, io, args[1..], &detail);
         switch (failure.stage) {
             .sandbox => std.debug.print(
                 "jig: cannot apply the sandbox: {s}{s}{t}\n",
@@ -923,10 +923,10 @@ pub fn main(init: std.process.Init) !void {
     // A runtime directory for this process ID is from an earlier program in
     // this process, which a restart replaced, or from a process that ended.
     if (sandbox.supported) {
-        if (shims.rootPath(io, arena, init.environ_map)) |root| shims.removeRoot(io, root) else |_| {}
+        if (shims.rootPath(arena, io, init.environ_map)) |root| shims.removeRoot(io, root) else |_| {}
     }
 
-    const docs_dir = try docs.dir(io, arena, exe);
+    const docs_dir = try docs.dir(arena, io, exe);
     // The settings on `jig` before `init.lua` changes them, and all there is without one.
     const defaults: extension.Host.Settings = .{
         .context = &context.default_names,
@@ -981,10 +981,10 @@ pub fn main(init: std.process.Init) !void {
         lua_host.tool_registry = null;
     };
 
-    const known = try credentialsFor(io, arena, init.environ_map, settings.auth);
+    const known = try credentialsFor(arena, io, init.environ_map, settings.auth);
     var notices: std.ArrayList(protocol.core.Notice) = .empty;
     var catalogs: Catalogs = undefined;
-    try catalogs.init(gpa, io, arena, init.environ_map, host, &settings, known.credentials, &notices);
+    try catalogs.init(gpa, arena, io, init.environ_map, host, &settings, known.credentials, &notices);
     defer catalogs.deinit();
     var loaded = try config.build(arena, .{
         .providers = catalogs.merged,
@@ -1110,9 +1110,9 @@ pub fn main(init: std.process.Init) !void {
 
     const runtime: ?shims.Runtime = if (sandbox.supported and settings.sandbox != null)
         shims.Runtime.create(
-            io,
             gpa,
             arena,
+            io,
             init.environ_map,
             exe,
         ) catch |err| fail("cannot pin the sandbox launcher: {t}", .{err})
@@ -1121,7 +1121,7 @@ pub fn main(init: std.process.Init) !void {
     defer if (runtime) |staged| shims.removeRoot(io, staged.root);
     var shim_set: ?*shims.Shims = null;
     defer if (shim_set) |set| set.destroy();
-    var limits = try sandboxFor(io, gpa, arena, .{
+    var limits = try sandboxFor(gpa, arena, io, .{
         .cwd = cwd,
         .runtime = runtime,
         .environ = init.environ_map,
@@ -1148,12 +1148,12 @@ pub fn main(init: std.process.Init) !void {
     const skill_dirs = try skills.expand(arena, init.environ_map, cwd, settings.skills);
     var skill_cache: FileCache = .{ .gpa = gpa };
     defer skill_cache.deinit();
-    const found_skills = try skills.find(io, arena, &skill_cache, skill_dirs);
+    const found_skills = try skills.find(arena, io, &skill_cache, skill_dirs);
     for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
     const found_agents = try subagents.find(
-        io,
         arena,
+        io,
         try skills.expand(arena, init.environ_map, cwd, settings.agents),
     );
     for (found_agents.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
@@ -1294,9 +1294,9 @@ const SandboxInputs = struct {
 /// Problems go to `notices`. When commands have their own rules, makes
 /// their shims in `shim_set`.
 fn sandboxFor(
-    io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
+    io: std.Io,
     inputs: SandboxInputs,
     notices: *std.ArrayList(protocol.core.Notice),
     shim_set: *?*shims.Shims,
@@ -1322,7 +1322,7 @@ fn sandboxFor(
     for (inputs.specs) |spec| commands = try std.mem.concat(arena, sandbox.Command, &.{ commands, spec.commands });
     // Protect other cores that share the same runtime parent.
     if (inputs.runtime) |staged| places.sealed = try arena.dupe([]const u8, &.{std.Io.Dir.path.dirname(staged.root).?});
-    var policy = try sandbox.build(io, arena, base_specs, places, &problems);
+    var policy = try sandbox.build(arena, io, base_specs, places, &problems);
     for (problems.items) |text| try notices.append(arena, .{ .kind = .err, .text = text });
     if (!sandbox.supported) {
         try notices.append(
@@ -1415,7 +1415,7 @@ fn resolvePathOrKeep(
     cwd: []const u8,
     path: []const u8,
 ) std.mem.Allocator.Error![]const u8 {
-    return sandbox.resolve(io, arena, cwd, path) catch |err| switch (err) {
+    return sandbox.resolve(arena, io, cwd, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => path,
     };
@@ -1559,8 +1559,8 @@ const Catalogs = struct {
     fn init(
         self: *Catalogs,
         gpa: std.mem.Allocator,
-        io: std.Io,
         arena: std.mem.Allocator,
+        io: std.Io,
         env: *const std.process.Environ.Map,
         host: ?*extension.Host,
         settings: *const extension.Host.Settings,
@@ -1604,7 +1604,7 @@ const Catalogs = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NoHome => null,
             } };
-            if (state.path) |path| if (try catalog.load(io, arena, path)) |cached| {
+            if (state.path) |path| if (try catalog.load(arena, io, path)) |cached| {
                 var reason: []const u8 = "";
                 if (self.parse(arena, source.parse, cached.body, &reason)) |parsed| {
                     if (parsed.cut) try notices.append(
@@ -1733,9 +1733,9 @@ const Catalogs = struct {
 
         var reason: []const u8 = "";
         const fetched = catalog.fetch(
-            self.io,
             client,
             scratch,
+            self.io,
             request,
             state.etag,
             if (first) .{ .ctx = core, .report = report } else null,
@@ -1769,7 +1769,7 @@ const Catalogs = struct {
         };
         if (parsed.cut) notify.send(notify.ctx, .err, try cutText(scratch, name));
         state.remote = parsed.list;
-        if (state.path) |path| catalog.save(self.io, scratch, path, got) catch |err| {
+        if (state.path) |path| catalog.save(scratch, self.io, path, got) catch |err| {
             notify.send(
                 notify.ctx,
                 .err,
@@ -1958,7 +1958,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
     const arena = init.arena.allocator();
 
     // A TUI that started again keeps the log of the TUI before it.
-    const own_log = if (flags.log_file == null) logPath(io, gpa, arena, init.environ_map, adopted == null) else null;
+    const own_log = if (flags.log_file == null) logPath(gpa, arena, io, init.environ_map, adopted == null) else null;
     defer if (own_log) |path| shims.removeRoot(io, std.Io.Dir.path.dirname(path).?);
     const args = if (own_log) |path| try std.mem.concat(
         arena,
@@ -2076,17 +2076,17 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
 /// A file in a private directory of this process, or null when there is no
 /// place for one. A `fresh` directory is empty.
 fn logPath(
-    io: std.Io,
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
+    io: std.Io,
     env: *const std.process.Environ.Map,
     fresh: bool,
 ) ?[]const u8 {
-    const root = shims.rootPath(io, arena, env) catch return null;
+    const root = shims.rootPath(arena, io, env) catch return null;
     const parent = std.Io.Dir.path.dirname(root).?;
     shims.ensurePrivateParent(io, parent) catch return null;
     if (fresh) {
-        shims.removeStale(io, gpa, parent);
+        shims.removeStale(gpa, io, parent);
     }
     const cwd = std.Io.Dir.cwd();
     if (fresh) {
@@ -2574,14 +2574,14 @@ test "logPath wipes the process directory when fresh and keeps it when reused" {
     try env.put("TMPDIR", root);
     try env.put("XDG_RUNTIME_DIR", root);
 
-    const first = logPath(testing.io, testing.allocator, arena, &env, true).?;
+    const first = logPath(testing.allocator, arena, testing.io, &env, true).?;
     try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = first, .data = "old" });
-    const reused = logPath(testing.io, testing.allocator, arena, &env, false).?;
+    const reused = logPath(testing.allocator, arena, testing.io, &env, false).?;
     try testing.expectEqualStrings(first, reused);
     const kept_data = try std.Io.Dir.cwd().readFileAlloc(testing.io, reused, arena, .limited(64));
     try testing.expectEqualStrings("old", kept_data);
 
-    const reset = logPath(testing.io, testing.allocator, arena, &env, true).?;
+    const reset = logPath(testing.allocator, arena, testing.io, &env, true).?;
     try testing.expectEqualStrings(first, reset);
     try testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(testing.io, reset, .{}));
 }
@@ -2831,7 +2831,7 @@ test "fetched catalog updates running agent and caches copy for next start" {
     var notices: std.ArrayList(protocol.core.Notice) = .empty;
 
     var catalogs: Catalogs = undefined;
-    try catalogs.init(testing.allocator, testing.io, arena, &env, null, &settings, &.{}, &notices);
+    try catalogs.init(testing.allocator, arena, testing.io, &env, null, &settings, &.{}, &notices);
     defer catalogs.deinit();
     var loaded = try config.build(arena, .{ .providers = catalogs.merged, .model = settings.model }, &env);
     catalogs.loaded = &loaded;
@@ -2864,7 +2864,7 @@ test "fetched catalog updates running agent and caches copy for next start" {
     }
 
     var again: Catalogs = undefined;
-    try again.init(testing.allocator, testing.io, arena, &env, null, &settings, &.{}, &notices);
+    try again.init(testing.allocator, arena, testing.io, &env, null, &settings, &.{}, &notices);
     defer again.deinit();
     try testing.expectEqualStrings("m1", again.merged[0].models[0].id);
     try testing.expectEqualStrings("\"v1\"", again.states[0].etag.?);
@@ -2896,7 +2896,7 @@ const CatalogTest = struct {
         const arena = self.arena_state.allocator();
         self.env = .init(testing.allocator);
         try self.env.put("XDG_CACHE_HOME", try self.tmp.dir.realPathFileAlloc(testing.io, ".", arena));
-        if (copy) |cached| try catalog.save(testing.io, arena, try catalog.cachePath(arena, &self.env, "mock"), cached);
+        if (copy) |cached| try catalog.save(arena, testing.io, try catalog.cachePath(arena, &self.env, "mock"), cached);
         try self.server.start(response);
         self.settings = .{
             .providers = try arena.dupe(
@@ -2908,8 +2908,8 @@ const CatalogTest = struct {
         self.notices = .empty;
         try self.catalogs.init(
             testing.allocator,
-            testing.io,
             arena,
+            testing.io,
             &self.env,
             null,
             &self.settings,
@@ -3063,7 +3063,7 @@ test "a provider whose name would leave the directory of the copies gets no cata
     } };
     var notices: std.ArrayList(protocol.core.Notice) = .empty;
     var catalogs: Catalogs = undefined;
-    try catalogs.init(testing.allocator, testing.io, arena, &env, null, &settings, &.{}, &notices);
+    try catalogs.init(testing.allocator, arena, testing.io, &env, null, &settings, &.{}, &notices);
     defer catalogs.deinit();
     try testing.expectEqual(0, catalogs.states.len);
     try testing.expectEqual(2, notices.items.len);
@@ -3263,7 +3263,7 @@ test "sandbox seals launcher and checks command rules even without shims" {
     var environ: std.process.Environ.Map = .init(arena);
     try environ.put("TMPDIR", temp.root);
     try environ.put("PATH", "");
-    const runtime = try shims.Runtime.create(io, testing.allocator, arena, &environ, program);
+    const runtime = try shims.Runtime.create(testing.allocator, arena, io, &environ, program);
     defer shims.removeRoot(io, runtime.root);
 
     const cases = [_]struct { []const sandbox.Command, bool }{
@@ -3276,9 +3276,9 @@ test "sandbox seals launcher and checks command rules even without shims" {
         defer if (shim_set) |set| set.destroy();
         const spec: sandbox.Spec = .{ .write = .{ .allow = &.{"/"} }, .commands = case[0] };
         const limits = (try sandboxFor(
-            io,
             testing.allocator,
             arena,
+            io,
             .{ .cwd = temp.root, .runtime = runtime, .environ = &environ, .specs = &.{spec} },
             &notices,
             &shim_set,
@@ -3310,7 +3310,7 @@ test "sandbox allows reading sessions_root at base rank so user rules can overri
     var problems: std.ArrayList([]const u8) = .empty;
     const default_sessions: sandbox.Spec = .{ .read = .{ .allow = &.{root} } };
     // Default: reading another session is allowed, writing is denied unless user allows it.
-    const default_policy = try sandbox.build(io, arena, &.{ default_sessions, .{} }, .{
+    const default_policy = try sandbox.build(arena, io, &.{ default_sessions, .{} }, .{
         .cwd = temp.root,
         .readable = &.{spill_dir},
     }, &problems);
@@ -3323,7 +3323,7 @@ test "sandbox allows reading sessions_root at base rank so user rules can overri
         .read = .{ .deny = &.{root} },
         .write = .{ .allow = &.{root} },
     };
-    const custom_policy = try sandbox.build(io, arena, &.{ default_sessions, user_deny }, .{
+    const custom_policy = try sandbox.build(arena, io, &.{ default_sessions, user_deny }, .{
         .cwd = temp.root,
         .readable = &.{spill_dir},
     }, &problems);
@@ -3354,7 +3354,7 @@ test "resolveShims collects resolved executable paths for shimmed commands and s
 
     var problems: std.ArrayList([]const u8) = .empty;
     const spec: sandbox.Spec = .{ .write = .{ .allow = &.{rw} } };
-    const policy = try sandbox.build(io, arena, &.{spec}, .{ .cwd = temp.root }, &problems);
+    const policy = try sandbox.build(arena, io, &.{spec}, .{ .cwd = temp.root }, &problems);
     const commands: []const sandbox.Command = &.{
         .{ .name = "allowed_cmd", .decision = .{ .rules = .{} } },
         .{ .name = "denied_cmd", .decision = .{ .deny = "nope" } },

@@ -1604,8 +1604,8 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     defer child.stop();
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
-    const touch_path = (try shims.find(io, arena, environ.get("PATH") orelse "", "touch", null)).?;
-    const mkdir_path = (try shims.find(io, arena, environ.get("PATH") orelse "", "mkdir", null)).?;
+    const touch_path = (try shims.find(arena, io, environ.get("PATH") orelse "", "touch", null)).?;
+    const mkdir_path = (try shims.find(arena, io, environ.get("PATH") orelse "", "mkdir", null)).?;
     const script = try arena.print(
         \\$ touch {0s}/guarded/a; echo touch=$?;
         \\ mkdir {0s}/new; echo mkdir=$?;

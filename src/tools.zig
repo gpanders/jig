@@ -485,7 +485,7 @@ pub fn refusal(
     path: []const u8,
 ) Allocator.Error!?[]const u8 {
     const limits = ctx.sandbox orelse return null;
-    const allowed = limits.permits(ctx.io, arena, access, path) catch |err| switch (err) {
+    const allowed = limits.permits(arena, ctx.io, access, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         // A path that cannot be resolved cannot be checked.
         else => return @errorName(err),
@@ -513,7 +513,7 @@ pub fn permit(
     return error.SandboxDenied;
 }
 
-pub fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Result {
+pub fn fail(arena: Allocator, comptime fmt: []const u8, args: anytype) Result { // ziglint-ignore: Z023
     const text = arena.print(fmt, args) catch "out of memory";
     return plainResult(arena, text, true);
 }
@@ -566,7 +566,7 @@ pub const Target = struct {
     old: ?std.Io.File.Permissions = null,
 
     /// Follows the links in `path` to the file that it names.
-    pub fn init(io: std.Io, arena: Allocator, path: []const u8) !Target {
+    pub fn init(arena: Allocator, io: std.Io, path: []const u8) !Target {
         var current = path;
         for (0..32) |_| {
             // A trailing separator asks for a directory, which basename would drop.
@@ -636,7 +636,7 @@ pub const Target = struct {
     }
 
     /// The content of the file to replace.
-    pub fn read(self: *Target, io: std.Io, arena: Allocator, limit: std.Io.Limit) ![]u8 {
+    pub fn read(self: *Target, arena: Allocator, io: std.Io, limit: std.Io.Limit) ![]u8 {
         return self.dir.readFileAlloc(io, self.name, arena, limit);
     }
 
@@ -892,7 +892,7 @@ test "read, write and edit refuse a path that the sandbox closes, also through a
     var problems: std.ArrayList([]const u8) = .empty;
     const limits: sandbox.Sandbox = .{
         .cwd = dir.root,
-        .policy = try sandbox.build(io_for_tests, dir.arena(), &.{.{
+        .policy = try sandbox.build(dir.arena(), io_for_tests, &.{.{
             .write = .{ .allow = &.{"open"} },
             .read = .{ .deny = &.{"secret"} },
         }}, .{ .cwd = dir.root }, &problems),
@@ -1033,7 +1033,7 @@ test "write makes no parent directory that the sandbox closes, also when it open
     var problems: std.ArrayList([]const u8) = .empty;
     const limits: sandbox.Sandbox = .{
         .cwd = dir.root,
-        .policy = try sandbox.build(io_for_tests, dir.arena(), &.{.{
+        .policy = try sandbox.build(dir.arena(), io_for_tests, &.{.{
             .write = .{ .allow = &.{ "open", "open/closed/f.txt" }, .deny = &.{"open/closed"} },
         }}, .{ .cwd = dir.root }, &problems),
     };

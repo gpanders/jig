@@ -67,21 +67,21 @@ pub const Runtime = struct {
     launcher: [:0]const u8,
 
     pub fn create(
-        io: Io,
         gpa: Allocator,
         arena: Allocator,
+        io: Io,
         env: *const std.process.Environ.Map,
         program: []const u8,
     ) !Runtime {
-        const root = try rootPath(io, arena, env);
+        const root = try rootPath(arena, io, env);
         const parent = Io.Dir.path.dirname(root).?;
         try ensurePrivateParent(io, parent);
-        removeStale(io, gpa, parent);
+        removeStale(gpa, io, parent);
         try Io.Dir.cwd().deleteTree(io, root);
         try Io.Dir.cwd().createDir(io, root, .fromMode(0o700));
         errdefer removeRoot(io, root);
         const launcher = try arena.printSentinel("{s}/{s}", .{ root, sandbox.launcher_name }, 0);
-        try clone(io, gpa, program, launcher);
+        try clone(gpa, io, program, launcher);
         return .{ .root = root, .launcher = launcher };
     }
 };
@@ -150,7 +150,7 @@ pub const Shims = struct {
         for (names) |name| {
             const shim = try Io.Dir.path.join(gpa, &.{ bin, name });
             defer gpa.free(shim);
-            try clone(io, gpa, runtime.launcher, shim);
+            try clone(gpa, io, runtime.launcher, shim);
         }
 
         const socket = try Io.Dir.path.join(gpa, &.{ runtime.root, socket_name });
@@ -261,7 +261,7 @@ const darwin_user_temp_dir = 65537;
 
 /// Private runtime directory for this core (in `arena`): under
 /// `$XDG_RUNTIME_DIR` on Linux or `$TMPDIR` on macOS.
-pub fn rootPath(io: Io, arena: Allocator, env: *const std.process.Environ.Map) ![]const u8 {
+pub fn rootPath(arena: Allocator, io: Io, env: *const std.process.Environ.Map) ![]const u8 {
     const pid = std.c.getpid();
     if (builtin.os.tag.isDarwin()) {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -373,12 +373,12 @@ pub const Policies = struct {
         rules: sandbox.Spec,
         call: u64,
     ) Allocator.Error!Checked {
-        const path = try find(self.io, arena, self.env.get("PATH") orelse "", name, self.bin) orelse
+        const path = try find(arena, self.io, self.env.get("PATH") orelse "", name, self.bin) orelse
             return denied(arena, "{s}: command not found", .{name});
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
         var problems: std.ArrayList([]const u8) = .empty;
-        var policy = try sandbox.buildFor(self.io, arena, self.base, rules, self.places, &problems);
+        var policy = try sandbox.buildFor(arena, self.io, self.base, rules, self.places, &problems);
         policy.hidden_sockets = &.{self.root};
         var env: std.ArrayList([]const u8) = .empty;
         for (self.env.keys(), self.env.values()) |variable, value| {
@@ -416,14 +416,18 @@ pub const Policies = struct {
                 .deny, .function => continue,
             };
             var problems: std.ArrayList([]const u8) = .empty;
-            const policy = try sandbox.buildFor(self.io, arena, self.base, rules, self.places, &problems);
+            const policy = try sandbox.buildFor(arena, self.io, self.base, rules, self.places, &problems);
             if (policy.allows(access, path)) try names.append(arena, command.name);
         }
         return names.items;
     }
 };
 
-fn denied(arena: Allocator, comptime format: []const u8, args: anytype) Allocator.Error!Checked {
+fn denied(
+    arena: Allocator,
+    comptime format: []const u8, // ziglint-ignore: Z023
+    args: anytype,
+) Allocator.Error!Checked {
     return .{ .verdict = .deny, .reason = try arena.print(format, args) };
 }
 
@@ -450,7 +454,7 @@ fn commandLine(arena: Allocator, request: Check) Allocator.Error![]const u8 {
 }
 
 /// Removes runtime directories left behind by dead core processes.
-pub fn removeStale(io: Io, gpa: Allocator, parent: []const u8) void {
+pub fn removeStale(gpa: Allocator, io: Io, parent: []const u8) void {
     var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return;
     defer dir.close(io);
     var names: std.ArrayList([]const u8) = .empty;
@@ -475,7 +479,7 @@ fn alive(pid: std.posix.pid_t) bool {
 extern "c" fn clonefile(src: [*:0]const u8, dst: [*:0]const u8, flags: u32) c_int;
 
 /// Copies `from` to `to`, using copy-on-write (`clonefile`) on macOS when available.
-fn clone(io: Io, gpa: Allocator, from: []const u8, to: []const u8) !void {
+fn clone(gpa: Allocator, io: Io, from: []const u8, to: []const u8) !void {
     if (builtin.os.tag.isDarwin()) {
         const source = try gpa.dupeSentinel(u8, from, 0);
         defer gpa.free(source);
@@ -488,8 +492,8 @@ fn clone(io: Io, gpa: Allocator, from: []const u8, to: []const u8) !void {
 
 /// Finds the first executable `name` in `PATH` (`path`), skipping `skip`.
 pub fn find(
-    io: Io,
     arena: Allocator,
+    io: Io,
     path: []const u8,
     name: []const u8,
     skip: ?[]const u8,
@@ -554,14 +558,14 @@ pub fn isShim(io: Io, image: []const u8) bool {
 /// socket and execs the allowed command in place, or returns a non-zero exit
 /// code on denial or error.
 pub fn run(
-    io: Io,
     arena: Allocator,
+    io: Io,
     image: []const u8,
     args: []const []const u8,
     env: *std.process.Environ.Map,
     err: *Io.Writer,
 ) u8 {
-    return runOrFail(io, arena, image, args, env, err) catch |failure| {
+    return runOrFail(arena, io, image, args, env, err) catch |failure| {
         err.print("jig: cannot run {s}: {t}\n", .{ Io.Dir.path.basename(image), failure }) catch {};
         err.flush() catch {};
         return 126;
@@ -569,8 +573,8 @@ pub fn run(
 }
 
 fn runOrFail(
-    io: Io,
     arena: Allocator,
+    io: Io,
     image: []const u8,
     args: []const []const u8,
     env: *std.process.Environ.Map,
@@ -581,8 +585,8 @@ fn runOrFail(
     // Already inside a per-command sandbox; exec the real binary directly.
     if (comptime builtin.os.tag.isDarwin()) {
         if (sandbox_check(std.c.getpid(), null, 0) == 1) {
-            const path = try find(io, arena, env.get("PATH") orelse "", name, bin) orelse return error.CommandNotFound;
-            return exec(io, arena, path, args, env);
+            const path = try find(arena, io, env.get("PATH") orelse "", name, bin) orelse return error.CommandNotFound;
+            return exec(arena, io, path, args, env);
         }
     }
 
@@ -591,8 +595,8 @@ fn runOrFail(
     const cwd = cwd_buffer[0..try std.process.currentPath(io, &cwd_buffer)];
     const call = std.fmt.parseInt(u64, env.get(sandbox.call_variable) orelse "0", 10) catch 0;
     const outcome = ask(
-        io,
         arena,
+        io,
         socket,
         .{ .command = name, .args = args, .cwd = cwd, .call = call },
     ) catch |failure| {
@@ -630,14 +634,14 @@ fn runOrFail(
                 try err.flush();
                 return 126;
             };
-            return exec(io, arena, checked.path, args, env);
+            return exec(arena, io, checked.path, args, env);
         },
     }
 }
 
 /// Queries the core socket at `socket` for `check`, returning the outcome in
 /// `arena`.
-fn ask(io: Io, arena: Allocator, socket: []const u8, check: Check) !protocol.core.Response.Outcome {
+fn ask(arena: Allocator, io: Io, socket: []const u8, check: Check) !protocol.core.Response.Outcome {
     const stream = try (try net.UnixAddress.init(socket)).connect(io);
     defer stream.close(io);
     var out_buffer: [4096]u8 = undefined;
@@ -674,7 +678,7 @@ fn putAll(env: *std.process.Environ.Map, pairs: []const []const u8) !void {
     }
 }
 
-fn exec(io: Io, arena: Allocator, path: []const u8, args: []const []const u8, env: *const std.process.Environ.Map) !u8 {
+fn exec(arena: Allocator, io: Io, path: []const u8, args: []const []const u8, env: *const std.process.Environ.Map) !u8 {
     const argv = try arena.alloc([]const u8, args.len + 1);
     argv[0] = path;
     @memcpy(argv[1..], args);
@@ -709,13 +713,13 @@ test "find takes the first program in PATH outside the directory to skip" {
     const path = try arena.print("{s}:{s}/a:{s}/b", .{ shims, root, root });
     try testing.expectEqualStrings(
         try Io.Dir.path.join(arena, &.{ root, "a/tool" }),
-        (try find(testing.io, arena, path, "tool", shims)).?,
+        (try find(arena, testing.io, path, "tool", shims)).?,
     );
     try testing.expectEqualStrings(
         try Io.Dir.path.join(arena, &.{ shims, "tool" }),
-        (try find(testing.io, arena, path, "tool", null)).?,
+        (try find(arena, testing.io, path, "tool", null)).?,
     );
-    try testing.expectEqual(null, try find(testing.io, arena, path, "missing", shims));
+    try testing.expectEqual(null, try find(arena, testing.io, path, "missing", shims));
     try tmp.dir.createDirPath(testing.io, "c/tool");
     const with_dir = try arena.print("{s}/a:{s}/b:{s}/c", .{ root, root, root });
     const all = try findAll(arena, testing.io, with_dir, "tool");
@@ -765,7 +769,7 @@ test "shim ask entries run only on approval and respect abandonment" {
     const base: []const sandbox.Spec = &.{.{}};
     const places: sandbox.Places = .{ .cwd = "/work" };
     var problems: std.ArrayList([]const u8) = .empty;
-    var base_policy = try sandbox.build(testing.io, arena, base, places, &problems);
+    var base_policy = try sandbox.build(arena, testing.io, base, places, &problems);
     var policies: Policies = .{
         .io = testing.io,
         .base = base,
@@ -852,7 +856,7 @@ test "shim function entries decide each run dynamically" {
     const base: []const sandbox.Spec = &.{.{}};
     const places: sandbox.Places = .{ .cwd = "/work" };
     var problems: std.ArrayList([]const u8) = .empty;
-    var base_policy = try sandbox.build(testing.io, arena, base, places, &problems);
+    var base_policy = try sandbox.build(arena, testing.io, base, places, &problems);
     var policies: Policies = .{
         .io = testing.io,
         .base = base,
@@ -1099,7 +1103,7 @@ test "a shim reports a missing answer" {
         }
     };
     var answering = try io.concurrent(Answer.once, .{ &server, "" });
-    const asked = ask(io, arena, socket, .{ .command = "tool" });
+    const asked = ask(arena, io, socket, .{ .command = "tool" });
     answering.cancel(io) catch {};
     try testing.expectError(error.NoAnswer, asked);
 }

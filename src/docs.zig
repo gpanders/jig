@@ -10,7 +10,7 @@ const below_prefix = "share/jig/doc";
 
 /// Resolves the installed docs directory next to `program`, following symlinks.
 /// Returns null if the docs directory or `index.md` does not exist.
-pub fn dir(io: Io, arena: Allocator, program: []const u8) Allocator.Error!?[]const u8 {
+pub fn dir(arena: Allocator, io: Io, program: []const u8) Allocator.Error!?[]const u8 {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const real = if (Io.Dir.cwd().realPathFile(io, program, &buffer)) |len|
         buffer[0..len]
@@ -42,7 +42,7 @@ pub const Match = struct {
 };
 
 /// Case-insensitively searches Markdown files under `root` for `query`, sorted by path.
-pub fn search(io: Io, arena: Allocator, root: []const u8, query: []const u8) ![]const Match {
+pub fn search(arena: Allocator, io: Io, root: []const u8, query: []const u8) ![]const Match {
     var docs = try Io.Dir.cwd().openDir(io, root, .{ .iterate = true });
     defer docs.close(io);
     var pages: std.ArrayList([]const u8) = .empty;
@@ -78,8 +78,8 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 /// Implements `jig docs [text...]`: prints the docs path or matching `path:line: text`
 /// lines. Returns exit code 1 if docs are missing or no lines match.
 pub fn command(
-    io: Io,
     arena: Allocator,
+    io: Io,
     root: ?[]const u8,
     args: []const []const u8,
     out: *Io.Writer,
@@ -94,7 +94,7 @@ pub fn command(
         return 0;
     }
     const query = try std.mem.join(arena, " ", args);
-    const matches = try search(io, arena, path, query);
+    const matches = try search(arena, io, path, query);
     if (matches.len == 0) {
         try err.print("jig: no line of the docs holds \"{s}\"\n", .{query});
         return 1;
@@ -146,21 +146,21 @@ test "docs resolve under executable prefix including symlinks or return null if 
     const expected = try Io.Dir.path.join(arena, &.{ prefix.root, below_prefix });
     try testing.expectEqualStrings(
         expected,
-        (try dir(testing.io, arena, try Io.Dir.path.join(arena, &.{ prefix.root, "bin/jig" }))).?,
+        (try dir(arena, testing.io, try Io.Dir.path.join(arena, &.{ prefix.root, "bin/jig" }))).?,
     );
 
     try prefix.tmp.dir.createDirPath(testing.io, "elsewhere/bin");
     try prefix.tmp.dir.symLink(testing.io, "../../bin/jig", "elsewhere/bin/jig", .{});
     try testing.expectEqualStrings(
         expected,
-        (try dir(testing.io, arena, try Io.Dir.path.join(arena, &.{ prefix.root, "elsewhere/bin/jig" }))).?,
+        (try dir(arena, testing.io, try Io.Dir.path.join(arena, &.{ prefix.root, "elsewhere/bin/jig" }))).?,
     );
 
     try prefix.tmp.dir.createDirPath(testing.io, "bare/bin");
     try prefix.tmp.dir.writeFile(testing.io, .{ .sub_path = "bare/bin/jig", .data = "" });
     try testing.expectEqual(
         null,
-        try dir(testing.io, arena, try Io.Dir.path.join(arena, &.{ prefix.root, "bare/bin/jig" })),
+        try dir(arena, testing.io, try Io.Dir.path.join(arena, &.{ prefix.root, "bare/bin/jig" })),
     );
 }
 
@@ -174,25 +174,25 @@ test "jig docs prints the path, or the lines that hold the text in every page, w
 
     var out: Io.Writer.Allocating = .init(arena);
     var err: Io.Writer.Allocating = .init(arena);
-    try testing.expectEqual(@as(u8, 0), try command(testing.io, arena, root, &.{}, &out.writer, &err.writer));
+    try testing.expectEqual(@as(u8, 0), try command(arena, testing.io, root, &.{}, &out.writer, &err.writer));
     try testing.expectEqualStrings(try arena.print("{s}\n", .{root}), out.written());
 
     out.clearRetainingCapacity();
     try testing.expectEqual(
         @as(u8, 0),
-        try command(testing.io, arena, root, &.{"JIG.SANDBOX"}, &out.writer, &err.writer),
+        try command(arena, testing.io, root, &.{"JIG.SANDBOX"}, &out.writer, &err.writer),
     );
     try testing.expectEqualStrings(try arena.print("{s}/sandbox.md:3: jig.sandbox = {{}}\n", .{root}), out.written());
 
     out.clearRetainingCapacity();
     try testing.expectEqual(
         @as(u8, 0),
-        try command(testing.io, arena, root, &.{ "the", "sandbox" }, &out.writer, &err.writer),
+        try command(arena, testing.io, root, &.{ "the", "sandbox" }, &out.writer, &err.writer),
     );
     try testing.expectEqualStrings(try arena.print("{s}/index.md:3: See the Sandbox page.\n", .{root}), out.written());
 
     out.clearRetainingCapacity();
-    try testing.expectEqual(@as(u8, 0), try command(testing.io, arena, root, &.{"sandbox"}, &out.writer, &err.writer));
+    try testing.expectEqual(@as(u8, 0), try command(arena, testing.io, root, &.{"sandbox"}, &out.writer, &err.writer));
     try testing.expectEqualStrings(try arena.print(
         \\{0s}/index.md:3: See the Sandbox page.
         \\{0s}/sandbox.md:1: # Sandbox
@@ -201,13 +201,13 @@ test "jig docs prints the path, or the lines that hold the text in every page, w
     , .{root}), out.written());
 
     out.clearRetainingCapacity();
-    try testing.expectEqual(@as(u8, 0), try command(testing.io, arena, root, &.{"jig.bind"}, &out.writer, &err.writer));
+    try testing.expectEqual(@as(u8, 0), try command(arena, testing.io, root, &.{"jig.bind"}, &out.writer, &err.writer));
     try testing.expect(std.mem.endsWith(u8, out.written(), "/guide/keys.md:1: Bind a key with jig.bind.\n"));
 
-    try testing.expectEqual(@as(u8, 1), try command(testing.io, arena, root, &.{"missing"}, &out.writer, &err.writer));
+    try testing.expectEqual(@as(u8, 1), try command(arena, testing.io, root, &.{"missing"}, &out.writer, &err.writer));
     try testing.expectEqualStrings("jig: no line of the docs holds \"missing\"\n", err.written());
     err.clearRetainingCapacity();
-    try testing.expectEqual(@as(u8, 1), try command(testing.io, arena, null, &.{}, &out.writer, &err.writer));
+    try testing.expectEqual(@as(u8, 1), try command(arena, testing.io, null, &.{}, &out.writer, &err.writer));
     try testing.expectEqualStrings("jig: the docs are not installed next to this program\n", err.written());
 }
 

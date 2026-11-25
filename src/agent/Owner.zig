@@ -568,7 +568,7 @@ fn observe(self: *Owner, message: protocol.core.Message) void {
         .text_delta => |delta| self.streaming.text.appendSlice(self.agent.gpa, delta) catch return,
         .tool_call => |call| if (call.parent == null) {
             const gpa = self.agent.gpa;
-            const copy: protocol.core.Message = .{ .tool_call = wire.own(gpa, @TypeOf(call), call) catch return };
+            const copy: protocol.core.Message = .{ .tool_call = wire.own(@TypeOf(call), gpa, call) catch return };
             self.streaming.calls.append(gpa, copy) catch copy.deinit(gpa);
         },
         else => {},
@@ -1026,8 +1026,8 @@ fn replay(self: *Owner) void {
     const gpa = self.agent.gpa;
     for (self.pending_events.items) |event| {
         const copy = wire.own(
-            gpa,
             @FieldType(protocol.core.Message, "event"),
+            gpa,
             .{ .source = event.source, .text = event.text },
         ) catch continue;
         self.send(.{ .event = copy });
@@ -1043,7 +1043,7 @@ fn replay(self: *Owner) void {
     }
     for (streaming.calls.items) |call| {
         const shown = call.tool_call;
-        self.send(.{ .tool_call = wire.own(gpa, @TypeOf(shown), shown) catch return });
+        self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
     }
 }
 
@@ -1071,7 +1071,7 @@ fn replayFile(self: *Owner) !void {
                         continue;
                     },
                 };
-                self.send(.{ .tool_call = try wire.own(gpa, @FieldType(protocol.core.Message, "tool_call"), .{
+                self.send(.{ .tool_call = try wire.own(@FieldType(protocol.core.Message, "tool_call"), gpa, .{
                     .id = call.id,
                     .name = shown.name orelse call.name,
                     .summary = shown.summary,
@@ -1082,7 +1082,7 @@ fn replayFile(self: *Owner) !void {
         .tool_result => |result| {
             for (hidden.items) |id| {
                 if (std.mem.eql(u8, id, result.call_id)) break;
-            } else self.send(.{ .tool_result = try wire.own(gpa, @FieldType(protocol.core.Message, "tool_result"), .{
+            } else self.send(.{ .tool_result = try wire.own(@FieldType(protocol.core.Message, "tool_result"), gpa, .{
                 .call_id = result.call_id,
                 .is_error = result.is_error,
                 .summary = result.summary,
@@ -1092,8 +1092,8 @@ fn replayFile(self: *Owner) !void {
         .event => |event| self.send(
             .{
                 .event = try wire.own(
-                    gpa,
                     @FieldType(protocol.core.Message, "event"),
+                    gpa,
                     .{ .source = event.source, .text = event.text },
                 ),
             },

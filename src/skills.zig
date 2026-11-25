@@ -76,8 +76,8 @@ pub fn expand(
 /// duplicates with a notice unless both resolve to the same file. `cache`
 /// retains parsed front matter so files are re-read only when they change.
 pub fn find(
-    io: Io,
     arena: Allocator,
+    io: Io,
     cache: *FileCache,
     dirs: []const []const u8,
 ) Allocator.Error!Found {
@@ -95,7 +95,7 @@ pub fn find(
         std.sort.heap([]const u8, entries.items, {}, lessThan);
         for (entries.items) |entry| {
             const path = try Io.Dir.path.join(arena, &.{ dir_path, entry, "SKILL.md" });
-            const file = try cache.get(io, arena, path, readFront) orelse continue;
+            const file = try cache.get(arena, io, path, readFront) orelse continue;
             const front = frontMatter(Front, file.bytes);
             const skill: Skill = .{
                 .name = try utf8(arena, front.name orelse entry),
@@ -107,8 +107,8 @@ pub fn find(
             } else null;
             if (known) |index| {
                 if (!try samePlace(
-                    io,
                     arena,
+                    io,
                     skills.items[index].path,
                     path,
                 )) try also.items[index].append(arena, path);
@@ -135,7 +135,7 @@ pub fn find(
     return .{ .skills = skills.items, .notices = notices.items };
 }
 
-fn readFront(io: Io, arena: Allocator, file: Io.File, _: Io.File.Stat) Allocator.Error!?[]const u8 {
+fn readFront(arena: Allocator, io: Io, file: Io.File, _: Io.File.Stat) Allocator.Error!?[]const u8 {
     var text: std.ArrayList(u8) = .empty;
     while (text.items.len < 256 * 1024) {
         try text.ensureUnusedCapacity(arena, 4096);
@@ -153,14 +153,14 @@ fn utf8(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
 }
 
 /// Returns whether `a` and `b` resolve to the same file.
-pub fn samePlace(io: Io, arena: Allocator, a: []const u8, b: []const u8) Allocator.Error!bool {
+pub fn samePlace(arena: Allocator, io: Io, a: []const u8, b: []const u8) Allocator.Error!bool {
     if (std.mem.eql(u8, a, b)) return true;
-    const real_a = try realPath(io, arena, a) orelse return false;
-    const real_b = try realPath(io, arena, b) orelse return false;
+    const real_a = try realPath(arena, io, a) orelse return false;
+    const real_b = try realPath(arena, io, b) orelse return false;
     return std.mem.eql(u8, real_a, real_b);
 }
 
-fn realPath(io: Io, arena: Allocator, path: []const u8) Allocator.Error!?[]const u8 {
+fn realPath(arena: Allocator, io: Io, path: []const u8) Allocator.Error!?[]const u8 {
     return Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
@@ -318,7 +318,7 @@ test "skills sanitize invalid UTF-8 and do not split --- across chunk boundaries
     const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
     var cache: FileCache = .{ .gpa = testing.allocator };
     defer cache.deinit();
-    const found = try find(io, arena, &cache, &.{root});
+    const found = try find(arena, io, &cache, &.{root});
     try testing.expectEqual(1, found.skills.len);
     try testing.expectEqualStrings("split", found.skills[0].name);
     try testing.expectEqualStrings("kept\u{FFFD}ok", found.skills[0].description);
@@ -351,7 +351,7 @@ test "higher-priority skill wins with notice for distinct files and sorts by nam
     var cache: FileCache = .{ .gpa = testing.allocator };
     defer cache.deinit();
     const missing = try Io.Dir.path.join(arena, &.{ root, "missing" });
-    const found = try find(io, arena, &cache, &.{ project, missing, global, project, again });
+    const found = try find(arena, io, &cache, &.{ project, missing, global, project, again });
     try testing.expectEqual(2, found.skills.len);
     try testing.expectEqualStrings("pdf", found.skills[0].name);
     try testing.expectEqualStrings("PDF files.", found.skills[0].description);
@@ -389,7 +389,7 @@ test "a skill with a long body is listed" {
 
     var cache: FileCache = .{ .gpa = testing.allocator };
     defer cache.deinit();
-    const found = try find(io, arena, &cache, &.{root});
+    const found = try find(arena, io, &cache, &.{root});
     try testing.expectEqual(1, found.skills.len);
     try testing.expectEqualStrings("PDF files.", found.skills[0].description);
 }

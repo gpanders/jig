@@ -53,7 +53,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         error.SandboxDenied => return err,
         else => return tools.pathError(ctx, arena, path, err),
     };
-    var target = tools.Target.init(ctx.io, arena, path) catch |err| return tools.pathError(ctx, arena, path, err);
+    var target = tools.Target.init(arena, ctx.io, path) catch |err| return tools.pathError(ctx, arena, path, err);
     defer target.deinit(ctx.io);
     try tools.permit(ctx, arena, .write, target.path);
     target.open(ctx.io) catch |err| return tools.pathError(ctx, arena, path, err);

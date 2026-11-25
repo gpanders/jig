@@ -52,7 +52,7 @@ pub const Seen = struct {
 
     /// Removes the files that changed or are gone since they were recorded.
     /// Returns a note for the model that names them, or null when none did.
-    pub fn check(self: *Seen, io: std.Io, arena: Allocator) Allocator.Error!?[]const u8 {
+    pub fn check(self: *Seen, arena: Allocator, io: std.Io) Allocator.Error!?[]const u8 {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
         var names: std.ArrayList([]const u8) = .empty;
@@ -107,6 +107,6 @@ test "the note names the changed files in path order, whatever order they were r
     _ = try dir.write("c.txt", "new text\n");
     try std.testing.expectEqualStrings(
         "[2 files you read changed since you read them: a.txt, c.txt. Read them again before you edit them.]",
-        (try seen.check(std.testing.io, dir.arena())) orelse "",
+        (try seen.check(dir.arena(), std.testing.io)) orelse "",
     );
 }

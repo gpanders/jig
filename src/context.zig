@@ -24,8 +24,8 @@ pub const File = struct {
 /// `/` down to `cwd`, in `names` order per directory. Replaces invalid UTF-8
 /// with U+FFFD and reuses `cache` across requests.
 pub fn find(
-    io: Io,
     arena: Allocator,
+    io: Io,
     cache: *FileCache,
     config_dir: ?[]const u8,
     cwd: []const u8,
@@ -53,7 +53,7 @@ pub fn find(
     var seen: std.ArrayList([]const u8) = .empty;
     for (dirs.items) |dir| for (names) |name| {
         const path = try Io.Dir.path.join(arena, &.{ dir, name });
-        const entry = try cache.get(io, arena, path, read) orelse continue;
+        const entry = try cache.get(arena, io, path, read) orelse continue;
         const known = for (seen.items) |other| {
             if (std.mem.eql(u8, other, entry.real)) break true;
         } else false;
@@ -68,7 +68,7 @@ pub fn find(
     return files.items;
 }
 
-fn read(io: Io, arena: Allocator, file: Io.File, stat: Io.File.Stat) Allocator.Error!?[]const u8 {
+fn read(arena: Allocator, io: Io, file: Io.File, stat: Io.File.Stat) Allocator.Error!?[]const u8 {
     const buffer = try arena.alloc(u8, @min(stat.size, max_bytes + 1));
     var length = file.readPositionalAll(io, buffer, 0) catch return null;
     if (length > max_bytes) length = content.cut(buffer[0..length], max_bytes);
@@ -131,7 +131,7 @@ const Tree = struct {
 
     fn find(self: *Tree, config: []const u8, cwd: []const u8, names: []const []const u8) ![]const File {
         const arena = self.arena_state.allocator();
-        return context.find(testing.io, arena, &self.cache, try self.path(config), try self.path(cwd), names);
+        return context.find(arena, testing.io, &self.cache, try self.path(config), try self.path(cwd), names);
     }
 };
 
@@ -207,11 +207,11 @@ test "empty or nonexistent relative cwd skips ancestor root probe" {
     defer tree.deinit();
     const arena = tree.arena_state.allocator();
     // If find() probes "/", it would read /etc/hosts via name "etc/hosts" on POSIX.
-    const empty_cwd = try context.find(testing.io, arena, &tree.cache, null, "", &.{"etc/hosts"});
+    const empty_cwd = try context.find(arena, testing.io, &tree.cache, null, "", &.{"etc/hosts"});
     try testing.expectEqual(0, empty_cwd.len);
     const missing_rel = try context.find(
-        testing.io,
         arena,
+        testing.io,
         &tree.cache,
         null,
         "nonexistent-relative-dir",

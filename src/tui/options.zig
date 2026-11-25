@@ -181,7 +181,7 @@ fn readInto(
             gpa: std.mem.Allocator,
             slot: *[]const u8,
             where: []const u8,
-            comptime what: []const u8,
+            comptime what: []const u8, // ziglint-ignore: Z023
         ) error{ Invalid, OutOfMemory } {
             slot.* = try gpa.print("{s} must be {s}", .{ if (where.len == 0) "the options" else where, what });
             return error.Invalid;
