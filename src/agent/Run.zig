@@ -31,6 +31,10 @@ next: u32 = 0,
 retries: u8 = 0,
 /// Maximum automatic retries per request.
 max_retries: u8 = 3,
+/// Consecutive turns whose tool calls were truncated at the token limit.
+truncations: u8 = 0,
+/// Maximum consecutive truncated tool-call turns that ask again before ending.
+max_truncations: u8 = 2,
 
 /// The largest number of commands for one event.
 pub const max_commands = 8;
@@ -325,6 +329,7 @@ fn replied(self: *Run, reply: @FieldType(Streamed, "finished"), out: *Commands) 
         },
         .stop, .length, .tool_calls => {},
     }
+    if (reply.reason != .length) self.truncations = 0;
     if (reply.calls == 0) {
         if (reply.reason == .length) out.appendAssumeCapacity(.{ .notice = .token_limit });
         if (reply.wakes) return self.ask(out);
@@ -332,7 +337,12 @@ fn replied(self: *Run, reply: @FieldType(Streamed, "finished"), out: *Commands) 
     }
     if (reply.reason == .length) {
         out.appendAssumeCapacity(.{ .answer_calls = .truncated });
-        return self.ask(out);
+        if (self.truncations < self.max_truncations) {
+            self.truncations += 1;
+            return self.ask(out);
+        }
+        out.appendAssumeCapacity(.{ .notice = .token_limit });
+        return self.finish(.done, out);
     }
     self.state = .calling;
     self.calls = reply.calls;
@@ -448,6 +458,26 @@ test "calls get a result when the reply ends early or reaches the token limit" {
     try expectSteps(&cut, &to_stream ++ [_]Step{
         .{ finished(.length, 1), &(kept ++ [_]Command{ .{ .answer_calls = .truncated }, .take_wakes, .check_model }) },
     });
+}
+
+test "consecutive truncated replies stop after max_truncations and reset after a normal reply" {
+    const kept = [_]Command{ .record_usage, .keep_reply };
+    const truncated_retry = kept ++ [_]Command{ .{ .answer_calls = .truncated }, .take_wakes, .check_model };
+    const truncated_stop = kept ++ [_]Command{ .{ .answer_calls = .truncated }, .{ .notice = .token_limit }, .{ .end = .done } };
+
+    // Truncated turn followed by a normal tool turn resets the truncation count.
+    var resets: Run = .{ .max_truncations = 1 };
+    try expectSteps(&resets, &to_stream ++ [_]Step{
+        .{ finished(.length, 1), &truncated_retry },
+    } ++ to_stream ++ [_]Step{
+        .{ finished(.tool_calls, 1), &(kept ++ [_]Command{.{ .call = 0 }}) },
+        .{ .{ .called = 1 }, &.{ .take_wakes, .check_model } },
+    } ++ to_stream ++ [_]Step{
+        .{ finished(.length, 1), &truncated_retry },
+    } ++ to_stream ++ [_]Step{
+        .{ finished(.length, 1), &truncated_stop },
+    });
+    try testing.expectEqual(.done, resets.state);
 }
 
 test "a turn over the limit compacts first and does not retry after a failure" {
