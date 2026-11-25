@@ -5,16 +5,16 @@ local started
 
 jig.on("ui_attach", function(_, ui)
   if ui.name ~= "tui" then return end
-  ui.options.editor = function(ctx)
-    local editor = ui.defaults.editor(ctx)
+  local activity = ui.options.editor.top[1]
+  ui.options.editor.top[1] = function(ctx)
     if not ctx.activity then
       started = nil
-      return editor
+      return activity
     end
     started = started or ctx.now
     local seconds = math.floor(ctx.now - started)
-    editor.top[1] = editor.top[1] .. string.format("%d:%02d ", seconds // 60, seconds % 60)
     -- Call again when the shown second changes.
-    return editor, { expires = started + seconds + 1 }
+    return activity .. string.format("%d:%02d ", seconds // 60, seconds % 60),
+      { expires = started + seconds + 1 }
   end
 end)

@@ -1140,16 +1140,17 @@ test "built jig gives the values of the functions in UI options" {
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.model = "fake"
         \\jig.on("ui_attach", function(_, ui)
+        \\  local base = ui.options.footer[1][1]
         \\  ui.options.footer = function(ctx)
         \\    local usage = jig.usage().output == ctx.usage.output and "same" or "other"
-        \\    return { { ctx.model .. " " .. ui.defaults.footer(ctx)[1][1] .. " " .. usage } }
+        \\    return { { ctx.model .. " " .. base .. " " .. usage } }
         \\  end
         \\end)
     });
     const environ = try testEnviron(arena, tmp.dir);
 
     for ([_]struct { []const []const u8, []const u8 }{
-        .{ &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, "{\"footer\":null}" },
+        .{ &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, "{\"footer\":[[\"default\"]]}" },
         .{ &.{ exe, "--stdio", "--no-session" }, "{\"footer\":[[\"fake/fake default same\"]]}" },
     }) |case| {
         var messages: Messages = .{};
@@ -1158,9 +1159,8 @@ test "built jig gives the values of the functions in UI options" {
         defer ending.deinit();
         const child = try Child.start(testing.allocator, io, case[0], .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
         defer child.stop();
-        const options = try testing.allocator.dupe(u8, "{\"footer\":null}");
-        const defaults = try testing.allocator.dupe(u8, "return { footer = function() return { { 'default' } } end }");
-        const method: Request.Method = .{ .attach = .{ .options = options, .defaults = defaults } };
+        const options = try testing.allocator.dupe(u8, "{\"footer\":[[\"default\"]]}");
+        const method: Request.Method = .{ .attach = .{ .options = options } };
         const attach: Request = .{ .id = 0, .from = messages.sink(), .method = method };
         try testing.expect(child.sink().send(attach));
         try messages.waitFor(.response, 1);

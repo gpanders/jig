@@ -1011,22 +1011,15 @@ pub const Tui = struct {
             self.gpa.free(name);
             return err;
         };
-        const defaults = self.gpa.dupe(u8, tui_options.defaults) catch |err| {
-            self.gpa.free(name);
-            self.gpa.free(options);
-            return err;
-        };
         const own = actions.dupeUiActions(self.gpa, &own_actions) catch |err| {
             self.gpa.free(name);
             self.gpa.free(options);
-            self.gpa.free(defaults);
             return err;
         };
         const method: protocol.ui.Request.Method = .{ .attach = .{
             .replay = self.session == null or self.rebuild,
             .name = name,
             .options = options,
-            .defaults = defaults,
             .actions = own,
         } };
         if (!self.request(method, null)) {
@@ -1186,27 +1179,23 @@ pub const Tui = struct {
         try self.notify(busy);
     }
 
-    /// Shows the footer and the borders that the options give, or else the
-    /// ones that the TUI makes from what the core told it.
+    /// Expands the configured or default footer and editor border templates
+    /// against the current session status.
     fn showChrome(self: *Tui) !void {
         _ = self.chrome_arena.reset(.retain_capacity);
         const arena = self.chrome_arena.allocator();
         const status = try self.sessionStatus(arena);
-        if (self.options.footer) |rows| {
-            const made = try arena.alloc([]const protocol.core.Block, rows.len);
-            for (rows, made) |row, *blocks| blocks.* = try blockRow(arena, row.segments);
-            self.view.footer_rows = made;
-        } else {
-            const rows = try chrome.footer(arena, status);
-            const made = try arena.alloc([]const protocol.core.Block, rows.len);
-            for (rows, made) |row, *blocks| blocks.* = try blockRow(arena, row);
-            self.view.footer_rows = made;
+        const footer_rows = self.options.footer orelse tui_options.default_footer;
+        const made = try arena.alloc([]const protocol.core.Block, footer_rows.len);
+        for (footer_rows, made) |row, *blocks| {
+            blocks.* = try blockRow(arena, try chrome.expandRow(arena, row, status));
         }
-        const borders: [2]chrome.Row = if (self.options.editor) |editor|
-            .{ editor.top.segments, editor.bottom.segments }
-        else
-            try chrome.borders(arena, status);
-        self.view.borders = .{ try blockRow(arena, borders[0]), try blockRow(arena, borders[1]) };
+        self.view.footer_rows = made;
+        const editor = self.options.editor orelse tui_options.default_editor;
+        self.view.borders = .{
+            try blockRow(arena, try chrome.expandRow(arena, editor.top, status)),
+            try blockRow(arena, try chrome.expandRow(arena, editor.bottom, status)),
+        };
     }
 
     /// The session as the core told it, for the footer and the borders.
@@ -3500,7 +3489,6 @@ test "TUI attaches with default options and renders with core-returned options" 
     const attach = harness.sent.requests.items[0].method.attach;
     try testing.expectEqualStrings("tui", attach.name);
     try testing.expectEqualStrings(try std.json.Stringify.valueAlloc(tui.look_arena.allocator(), tui_options.Options{}, .{}), attach.options);
-    try testing.expectEqualStrings(tui_options.defaults, attach.defaults);
     // Oldest first, so that clear_prompt on the same key comes before quit.
     try testing.expectEqualStrings("quit", attach.actions[0].name);
     try testing.expectEqualStrings("clear_prompt", attach.actions[1].name);

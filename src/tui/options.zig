@@ -10,40 +10,77 @@ const themes = @import("view/theme.zig");
 /// UI identifier exposed as `ui.name` in Lua.
 pub const name = "tui";
 
-/// Lua chunk returning default footer and editor border functions (`ui.defaults`).
-pub const defaults = @embedFile("defaults.lua");
+/// Default footer template rows: cwd on row 1, usage and model on row 2.
+pub const default_footer: []const Row = &.{
+    .{ .segments = &.{&.{.{ .span = .{ .text = "$cwd" } }}} },
+    .{ .segments = &.{
+        &.{
+            .{ .span = .{
+                .text = "(↑$usage.input )(↓$usage.output )(R$usage.cache_read )" ++
+                    "(W$usage.cache_write )(\\$$usage.cost )",
+            } },
+            .{
+                .span = .{ .text = "($usage.context.percent%/$usage.context.window)" },
+                .role_template = "$usage.context.role",
+            },
+        },
+        &.{.{ .span = .{ .text = "$model( • $thinking)" } }},
+    } },
+};
+
+/// Default editor border templates: activity and action hints on top, empty bottom.
+pub const default_editor: Editor = .{
+    .top = .{ .segments = &.{
+        &.{.{ .span = .{ .text = "( $spinner $activity.text( \\($activity.progress%\\)) )" } }},
+        &.{.{ .span = .{ .text = "( $hints )", .style = .{ .role = .hint } } }},
+    } },
+    .bottom = .{},
+};
 
 pub const Options = struct {
     marks: Marks = .{},
     cursor: Cursor = .{},
     /// The most rows that the open body of a tool call shows. 0 shows all.
     open_call_rows: u16 = 20,
-    /// Rows below the editor. Null shows the session's directory, usage, and
-    /// model.
-    footer: ?[]const Row = null,
-    /// Editor borders. Null shows active status and available action keys.
-    editor: ?Editor = null,
+    /// Rows below the editor. Null falls back to `default_footer`.
+    footer: ?[]const Row = default_footer,
+    /// Editor borders. Null falls back to `default_editor`.
+    editor: ?Editor = default_editor,
 };
+
+/// Styled span with an optional `$var` role template resolved at render time.
+pub const Span = struct {
+    span: content.Span,
+    role_template: ?[]const u8 = null,
+};
+
+pub const Segment = []const Span;
 
 /// Segments laid out across a row. Accepts a string, span, or list of spans
 /// from Lua.
 pub const Row = struct {
-    segments: []const content.Content = &.{},
+    segments: []const Segment = &.{},
 
     pub fn jsonStringify(self: Row, jws: anytype) !void {
         try jws.beginArray();
         for (self.segments) |segment| {
-            try jws.beginArray();
-            for (segment) |span| try writeSpan(jws, span);
-            try jws.endArray();
+            if (segment.len == 0) {
+                try jws.write("");
+            } else if (segment.len == 1) {
+                try writeTemplateSpan(jws, segment[0]);
+            } else {
+                try jws.beginArray();
+                for (segment) |span| try writeTemplateSpan(jws, span);
+                try jws.endArray();
+            }
         }
         try jws.endArray();
     }
 };
 
 pub const Editor = struct {
-    top: Row = .{},
-    bottom: Row = .{},
+    top: Row = default_editor.top,
+    bottom: Row = default_editor.bottom,
 };
 
 /// The marks in the gutter, each one cell wide.
@@ -82,12 +119,19 @@ pub const Mark = struct {
 };
 
 fn writeSpan(jws: anytype, span: content.Span) !void {
-    const style = span.style;
-    if (std.meta.eql(style, content.Style{})) return jws.write(span.text);
+    return writeTemplateSpan(jws, .{ .span = span });
+}
+
+fn writeTemplateSpan(jws: anytype, item: Span) !void {
+    const style = item.span.style;
+    if (item.role_template == null and std.meta.eql(style, content.Style{})) return jws.write(item.span.text);
     try jws.beginArray();
-    try jws.write(span.text);
+    try jws.write(item.span.text);
     try jws.beginObject();
-    if (style.role != .normal) {
+    if (item.role_template) |role_tmpl| {
+        try jws.objectField("role");
+        try jws.write(role_tmpl);
+    } else if (style.role != .normal) {
         try jws.objectField("role");
         try jws.write(style.role.name());
     }
@@ -128,14 +172,15 @@ fn readInto(comptime T: type, arena: std.mem.Allocator, out: *T, value: std.json
     };
     switch (T) {
         Mark => {
-            out.* = .{ .span = try readSpan(value) orelse return bad.at(arena, problem, path, "a string or a span such as { \"x\", { role = \"accent\" } }") };
+            const parsed = try readSpan(value, false) orelse return bad.at(arena, problem, path, "a string or a span such as { \"x\", { role = \"accent\" } }");
+            out.* = .{ .span = parsed.span };
             for (try frames(arena, out.span)) |frame| {
                 if (vaxis.gwidth.gwidth(frame, .unicode) != 1) return bad.at(arena, problem, path, "one cell wide");
             }
         },
         Row => {
             const items = if (value == .array) value.array.items else return bad.at(arena, problem, path, row_shape);
-            const segments = try arena.alloc(content.Content, items.len);
+            const segments = try arena.alloc(Segment, items.len);
             for (items, segments) |item, *segment| {
                 segment.* = try readSegment(arena, item) orelse return bad.at(arena, problem, path, row_shape);
             }
@@ -191,11 +236,11 @@ fn initial(comptime T: type) T {
     return if (@typeInfo(T) == .@"struct") .{} else undefined;
 }
 
-fn readSegment(arena: std.mem.Allocator, value: std.json.Value) error{OutOfMemory}!?content.Content {
-    if (try readSpan(value)) |span| return try arena.dupe(content.Span, &.{span});
+fn readSegment(arena: std.mem.Allocator, value: std.json.Value) error{OutOfMemory}!?Segment {
+    if (try readSpan(value, true)) |span| return try arena.dupe(Span, &.{span});
     const items = if (value == .array) value.array.items else return null;
-    const spans = try arena.alloc(content.Span, items.len);
-    for (items, spans) |item, *span| span.* = try readSpan(item) orelse return null;
+    const spans = try arena.alloc(Span, items.len);
+    for (items, spans) |item, *span| span.* = try readSpan(item, true) orelse return null;
     return spans;
 }
 
@@ -208,13 +253,13 @@ fn choices(comptime names: []const [:0]const u8) []const u8 {
     return text;
 }
 
-fn readSpan(value: std.json.Value) error{OutOfMemory}!?content.Span {
+fn readSpan(value: std.json.Value, allow_role_template: bool) error{OutOfMemory}!?Span {
     switch (value) {
-        .string => |text| return .{ .text = text },
+        .string => |text| return .{ .span = .{ .text = text } },
         .array => |array| {
             if (array.items.len == 0 or array.items.len > 2 or array.items[0] != .string) return null;
-            var span: content.Span = .{ .text = array.items[0].string };
-            if (array.items.len == 1) return span;
+            var out: Span = .{ .span = .{ .text = array.items[0].string } };
+            if (array.items.len == 1) return out;
             const attrs = switch (array.items[1]) {
                 .object => |object| object,
                 else => return null,
@@ -224,10 +269,15 @@ fn readSpan(value: std.json.Value) error{OutOfMemory}!?content.Span {
                 const key = field.key_ptr.*;
                 const inner = field.value_ptr.*;
                 if (std.mem.eql(u8, key, "role")) {
-                    span.style.role = content.Role.parse(if (inner == .string) inner.string else "") orelse return null;
+                    const role_str = if (inner == .string) inner.string else return null;
+                    if (content.Role.parse(role_str)) |role| {
+                        out.span.style.role = role;
+                    } else if (allow_role_template and role_str.len > 1 and role_str[0] == '$') {
+                        out.role_template = role_str;
+                    } else return null;
                 } else if (std.mem.eql(u8, key, "bold") or std.mem.eql(u8, key, "italic")) {
                     if (inner != .bool) return null;
-                    if (key[0] == 'b') span.style.bold = inner.bool else span.style.italic = inner.bool;
+                    if (key[0] == 'b') out.span.style.bold = inner.bool else out.span.style.italic = inner.bool;
                 } else if (std.mem.eql(u8, key, "spinner")) {
                     const seconds: f64 = switch (inner) {
                         .float => |number| number,
@@ -235,10 +285,10 @@ fn readSpan(value: std.json.Value) error{OutOfMemory}!?content.Span {
                         else => return null,
                     };
                     if (!(seconds >= 0.05 and seconds <= 60)) return null;
-                    span.style.spinner = .{ .interval_ms = @intFromFloat(@round(seconds * std.time.ms_per_s)) };
+                    out.span.style.spinner = .{ .interval_ms = @intFromFloat(@round(seconds * std.time.ms_per_s)) };
                 } else return null;
             }
-            return span;
+            return out;
         },
         else => return null,
     }
@@ -420,22 +470,24 @@ test "the footer and the borders of the editor read as rows of segments" {
     , &problem);
     const footer = options.footer.?;
     try testing.expectEqual(2, footer.len);
-    try testing.expectEqualStrings("~/work", footer[0].segments[0][0].text);
+    try testing.expectEqualStrings("~/work", footer[0].segments[0][0].span.text);
     const second = footer[1].segments;
     try testing.expectEqual(3, second.len);
-    try testing.expectEqual(0, second[0][0].text.len);
-    try testing.expectEqual(content.Role.muted, second[1][0].style.role);
+    try testing.expectEqual(0, second[0][0].span.text.len);
+    try testing.expectEqual(content.Role.muted, second[1][0].span.style.role);
     try testing.expectEqual(2, second[2].len);
-    try testing.expect(second[2][0].style.bold);
-    try testing.expectEqualStrings("b", second[2][1].text);
+    try testing.expect(second[2][0].span.style.bold);
+    try testing.expectEqualStrings("b", second[2][1].span.text);
     const top = options.editor.?.top.segments;
     try testing.expectEqual(1, top.len);
-    try testing.expectEqual(100, top[0][1].style.spinner.?.interval_ms);
+    try testing.expectEqual(100, top[0][1].span.style.spinner.?.interval_ms);
     try testing.expectEqual(0, options.editor.?.bottom.segments.len);
 
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
     try testing.expectEqualDeep(options, try read(arena, written, &problem));
     try testing.expectEqual(null, (try read(arena, "{\"footer\":null}", &problem)).footer);
+    const dynamic = try read(arena, "{\"footer\":[[[\"$model\",{\"role\":\"$usage.context.role\"}]]]}", &problem);
+    try testing.expectEqualStrings("$usage.context.role", dynamic.footer.?[0].segments[0][0].role_template.?);
 }
 
 test "the interval of a spinner reads back as the milliseconds it was written from" {
@@ -461,8 +513,10 @@ test "an option of the wrong kind or a mark that is not one cell wide names the 
         .{ "{\"marks\":{\"running\":[\"a\\nbc\",{\"spinner\":0.1}]}}", "marks.running must be one cell wide" },
         .{ "{\"marks\":{\"failed\":[\"x\",{\"role\":\"loud\"}]}}", "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }" },
         .{ "{\"marks\":{\"failed\":[\"x\",{\"role\":\"err\"}]}}", "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }" },
+        .{ "{\"marks\":{\"failed\":[\"x\",{\"role\":\"$usage.context.role\"}]}}", "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }" },
         .{ "{\"marks\":3}", "marks must be a table" },
         .{ "{\"footer\":[[1]]}", "footer[1] must be a list of segments, each a string, a span or a list of spans" },
+        .{ "{\"footer\":[[[\"x\",{\"role\":\"loud\"}]]]}", "footer[1] must be " ++ row_shape },
         .{ "{\"footer\":{}}", "footer must be a list" },
         .{ "{\"editor\":{\"top\":\"x\"}}", "editor.top must be " ++ row_shape },
         .{ "{\"open_call_rows\":-1}", "open_call_rows must be a whole number from 0 to 65535" },

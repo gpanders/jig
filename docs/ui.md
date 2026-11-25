@@ -30,7 +30,7 @@ Supported `attrs` fields:
 
 ## Options
 
-Each UI declares its own options. When a UI attaches, `ui_attach` hooks receive `event = { name, options, defaults }` and change `event.options` in place:
+Each UI declares its own options. When a UI attaches, `ui_attach` hooks receive `event = { name, options }` and change `event.options` in place:
 
 ```lua
 jig.on("ui_attach", function(_, event)
@@ -55,8 +55,8 @@ Each hook sees changes made by earlier hooks. Unknown option keys emit a notice 
 | `cursor.style` | `"beam"` | Editor cursor shape: `"block"`, `"beam"`, or `"underline"`. |
 | `cursor.blink` | `true` | Whether the editor cursor blinks. |
 | `open_call_rows` | `20` | Maximum rows shown in an expanded tool call body (`0` shows all). |
-| `footer` | `nil` | Rows below the editor. `nil` shows the directory, the usage, and the model. |
-| `editor` | `nil` | Editor borders. `nil` shows active status and available action keys. |
+| `footer` | Template rows | Rows below the editor. Defaults to directory, usage, and model. `nil` resets to the default. |
+| `editor` | Template borders | Editor borders. Defaults to activity and action hints on top. `nil` resets to the default. |
 
 Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Only `marks.running` animates a spinner.
 
@@ -91,15 +91,49 @@ The TUI's `footer` option is a list of rows, where each row is a list of segment
 
 The `editor` option is `{ top = segments, bottom = segments }`. The TUI fills each border with `─` and keeps one cell of `─` at each end. Include leading and trailing spaces in segment text.
 
-Usually both are functions of `ctx`. `event.defaults.footer(ctx)` and `event.defaults.editor(ctx)` return the TUI's default values when the options are `nil`. Call them to extend the defaults:
+### Templates
+
+`footer` and `editor` start with plain template strings in `event.options`. The TUI expands them against the session state whenever it renders:
+
+- `$name` or `${name}` inserts a variable value (or empty when absent).
+- `(...)` is a conditional group. If it contains at least one variable, it renders only when at least one variable inside it is non-empty. A parenthesized group with no variable inside, such as `(12s)`, stays literal.
+- `\` escapes `$`, `(`, `)`, and `\`.
+- A span's `role` attribute can also be a `$name` variable, such as `{ "($usage.context.percent%/$usage.context.window)", { role = "$usage.context.role" } }`.
+
+Available template variables:
+
+| Variable | Value |
+| --- | --- |
+| `$cwd` | Working directory with `~` for `$HOME`. |
+| `$model` | Active model (`"provider/name"`). |
+| `$thinking` | Active thinking level, or empty when unsupported. |
+| `$usage.input`, `$usage.output`, `$usage.cache_read`, `$usage.cache_write` | Formatted session token counts, or empty when zero. |
+| `$usage.cache_hit` | Integer cache hit percentage, or empty with no prompt tokens. |
+| `$usage.cost` | Session USD cost (`"0.012"` or `"0.012+"` with unpriced turns), or empty when zero. |
+| `$usage.context.tokens`, `$usage.context.window`, `$usage.context.percent` | Last turn's context size, window, and percentage. |
+| `$usage.context.role` | `"normal"`, `"warning"` (>70%), or `"error"` (>90%). |
+| `$activity.text`, `$activity.progress` | Current activity label and integer progress percentage. |
+| `$spinner` | Default activity spinner while active, or empty when idle. |
+| `$hints` | Keyed action hints joined by ` · `. |
+
+Edit `event.options.footer` or `event.options.editor` directly to extend the defaults:
 
 ```lua
 jig.on("ui_attach", function(_, event)
   if event.name ~= "tui" then return end
-  event.options.footer = function(ctx)
-    local rows = event.defaults.footer(ctx)
-    table.insert(rows, { "", string.format("%d tokens out", ctx.usage.output) })
-    return rows
+  table.insert(event.options.footer[2], 2, { "(cache $usage.cache_hit%)", { role = "muted" } })
+end)
+```
+
+Combine templates with a Lua function when you need timers or custom state:
+
+```lua
+jig.on("ui_attach", function(_, event)
+  if event.name ~= "tui" then return end
+  local activity = event.options.editor.top[1]
+  event.options.editor.top[1] = function(ctx)
+    if not ctx.activity then return activity end
+    return activity .. "(busy) "
   end
 end)
 ```

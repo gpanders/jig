@@ -37,9 +37,6 @@ pub const Prompt = struct {
 pub const Ui = struct {
     name: []const u8,
     options_json: []const u8,
-    /// Lua chunk returning the UI's default option functions, exposed as
-    /// `ui.defaults` in `ui_attach` hooks.
-    defaults: []const u8 = "",
 };
 
 /// Lifecycle hook with optional callbacks. Errors emit a notice using

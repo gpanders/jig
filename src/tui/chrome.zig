@@ -1,9 +1,10 @@
-//! Default TUI footer rows and editor borders.
+//! Default TUI footer rows, editor borders, and chrome template expansion.
 
 const std = @import("std");
 
 const content = @import("../ui/content.zig");
 const ui_status = @import("../ui/status.zig");
+const tui_options = @import("options.zig");
 
 const Allocator = std.mem.Allocator;
 const Status = ui_status.Status;
@@ -12,36 +13,296 @@ const writeTokens = ui_status.writeTokens;
 /// Segments laid out across one row.
 pub const Row = []const content.Content;
 
-/// The footer: cwd on row 1, followed by usage, cost, context and model.
-/// Omits unknown values and zero usage or cost.
-pub fn footer(arena: Allocator, status: Status) Allocator.Error![]const Row {
-    const first = try arena.dupe(
-        content.Content,
-        &.{try content.text(arena, try tildePath(arena, status.cwd, status.home))},
-    );
+const max_group_depth: u8 = 16;
 
-    var used: std.ArrayList(content.Span) = try .initCapacity(arena, 3);
-    var out: std.Io.Writer.Allocating = .init(arena);
-    writeTotals(&out.writer, status) catch return error.OutOfMemory;
-    if (out.written().len > 0) used.appendAssumeCapacity(.{ .text = out.written() });
-    if (status.context) |context| {
-        std.debug.assert(context.window > 0);
-        const percent = @as(f64, @floatFromInt(context.tokens)) * 100 / @as(f64, @floatFromInt(context.window));
-        var full: std.Io.Writer.Allocating = .init(arena);
-        full.writer.print("{d:.1}%/", .{percent}) catch return error.OutOfMemory;
-        writeTokens(&full.writer, context.window) catch return error.OutOfMemory;
-        if (used.items.len > 0) used.appendAssumeCapacity(.{ .text = " " });
-        used.appendAssumeCapacity(.{
-            .text = full.written(),
-            .style = .{ .role = if (percent > 90) .err else if (percent > 70) .warning else .normal },
-        });
+/// Expands `row` templates against `status`.
+pub fn expandRow(arena: Allocator, row: tui_options.Row, status: Status) Allocator.Error!Row {
+    const out = try arena.alloc(content.Content, row.segments.len);
+    for (row.segments, out) |segment, *slot| {
+        slot.* = try expandSegment(arena, segment, status);
     }
-    const model = if (status.level) |level|
-        try arena.print("{s} • {t}", .{ status.model, level })
-    else
-        status.model;
-    const second = try arena.dupe(content.Content, &.{ used.items, try content.text(arena, model) });
-    return arena.dupe(Row, &.{ first, second });
+    return out;
+}
+
+/// Expands all template spans in `segment` against `status`.
+pub fn expandSegment(arena: Allocator, segment: tui_options.Segment, status: Status) Allocator.Error!content.Content {
+    var spans: std.ArrayList(content.Span) = .empty;
+    for (segment) |item| {
+        var style = item.span.style;
+        if (item.role_template) |role_tmpl| {
+            var role_spans: std.ArrayList(content.Span) = .empty;
+            try expandText(arena, role_tmpl, .{}, status, &role_spans);
+            const resolved = if (role_spans.items.len == 1) role_spans.items[0].text else "";
+            style.role = content.Role.parse(resolved) orelse .normal;
+        }
+        if (style.spinner != null) {
+            try spans.append(arena, .{ .text = item.span.text, .style = style });
+        } else {
+            try expandText(arena, item.span.text, style, status, &spans);
+        }
+    }
+    return spans.items;
+}
+
+/// Expands a chrome template string (`$var`, `${var}`, conditional `(...)`,
+/// `\` escapes) into `out` with `base_style`.
+pub fn expandText(
+    arena: Allocator,
+    template: []const u8,
+    base_style: content.Style,
+    status: Status,
+    out: *std.ArrayList(content.Span),
+) Allocator.Error!void {
+    const result = try evalSlice(arena, template, 0, false, base_style, status, max_group_depth);
+    try out.appendSlice(arena, result.spans);
+}
+
+/// Default footer expanded against `status`.
+pub fn footer(arena: Allocator, status: Status) Allocator.Error![]const Row {
+    const rows = try arena.alloc(Row, tui_options.default_footer.len);
+    for (tui_options.default_footer, rows) |row, *slot| {
+        slot.* = try expandRow(arena, row, status);
+    }
+    return rows;
+}
+
+/// Default editor borders expanded against `status`.
+pub fn borders(arena: Allocator, status: Status) Allocator.Error![2]Row {
+    return .{
+        try expandRow(arena, tui_options.default_editor.top, status),
+        try expandRow(arena, tui_options.default_editor.bottom, status),
+    };
+}
+
+const EvalResult = struct {
+    end: usize,
+    closed: bool,
+    has_var: bool,
+    truthy: bool,
+    spans: []const content.Span,
+};
+
+fn evalSlice(
+    arena: Allocator,
+    src: []const u8,
+    start: usize,
+    in_group: bool,
+    base_style: content.Style,
+    status: Status,
+    depth: u8,
+) Allocator.Error!EvalResult {
+    var spans: std.ArrayList(content.Span) = .empty;
+    var literal: std.ArrayList(u8) = .empty;
+    var has_var = false;
+    var truthy = false;
+    var i = start;
+
+    while (i < src.len) {
+        const ch = src[i];
+        if (ch == '\\' and i + 1 < src.len) {
+            const next = src[i + 1];
+            if (next == '$' or next == '(' or next == ')' or next == '\\') {
+                try literal.append(arena, next);
+                i += 2;
+                continue;
+            }
+        }
+        if (in_group and ch == ')') {
+            try flushLiteral(arena, &literal, base_style, &spans);
+            return .{ .end = i + 1, .closed = true, .has_var = has_var, .truthy = truthy, .spans = spans.items };
+        }
+        if (ch == '(' and depth > 0) {
+            const child = try evalSlice(arena, src, i + 1, true, base_style, status, depth - 1);
+            if (!child.closed) {
+                try literal.append(arena, '(');
+                i += 1;
+                continue;
+            }
+            i = child.end;
+            if (!child.has_var) {
+                try literal.append(arena, '(');
+                try appendSpans(arena, &literal, base_style, &spans, child.spans);
+                try literal.append(arena, ')');
+            } else {
+                has_var = true;
+                if (child.truthy) {
+                    truthy = true;
+                    try appendSpans(arena, &literal, base_style, &spans, child.spans);
+                }
+            }
+            continue;
+        }
+        if (ch == '$') {
+            if (parseVarName(src, i)) |parsed| {
+                has_var = true;
+                i = parsed.end;
+                switch (try resolveVar(arena, parsed.name, status)) {
+                    .empty => {},
+                    .text => |value| {
+                        truthy = true;
+                        try literal.appendSlice(arena, value);
+                    },
+                    .spinner => {
+                        truthy = true;
+                        try flushLiteral(arena, &literal, base_style, &spans);
+                        var spin = content.default_spinner;
+                        if (base_style.role != .normal) spin.style.role = base_style.role;
+                        spin.style.bold = spin.style.bold or base_style.bold;
+                        spin.style.italic = spin.style.italic or base_style.italic;
+                        try spans.append(arena, spin);
+                    },
+                }
+                continue;
+            }
+        }
+        try literal.append(arena, ch);
+        i += 1;
+    }
+
+    try flushLiteral(arena, &literal, base_style, &spans);
+    return .{ .end = i, .closed = false, .has_var = has_var, .truthy = truthy, .spans = spans.items };
+}
+
+fn flushLiteral(
+    arena: Allocator,
+    literal: *std.ArrayList(u8),
+    style: content.Style,
+    spans: *std.ArrayList(content.Span),
+) Allocator.Error!void {
+    if (literal.items.len == 0) return;
+    try spans.append(arena, .{ .text = try literal.toOwnedSlice(arena), .style = style });
+}
+
+fn appendSpans(
+    arena: Allocator,
+    literal: *std.ArrayList(u8),
+    base_style: content.Style,
+    spans: *std.ArrayList(content.Span),
+    added: []const content.Span,
+) Allocator.Error!void {
+    for (added) |span| {
+        if (std.meta.eql(span.style, base_style)) {
+            try literal.appendSlice(arena, span.text);
+        } else {
+            try flushLiteral(arena, literal, base_style, spans);
+            try spans.append(arena, span);
+        }
+    }
+}
+
+fn parseVarName(src: []const u8, dollar: usize) ?struct { name: []const u8, end: usize } {
+    if (dollar + 1 >= src.len) return null;
+    if (src[dollar + 1] == '{') {
+        const close = std.mem.findScalarPos(u8, src, dollar + 2, '}') orelse return null;
+        const name = src[dollar + 2 .. close];
+        if (!isValidVarName(name)) return null;
+        return .{ .name = name, .end = close + 1 };
+    }
+    const first = src[dollar + 1];
+    if (!std.ascii.isAlphabetic(first) and first != '_') return null;
+    var end = dollar + 2;
+    while (end < src.len) : (end += 1) {
+        const c = src[end];
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '.') break;
+    }
+    while (end > dollar + 1 and src[end - 1] == '.') end -= 1;
+    return .{ .name = src[dollar + 1 .. end], .end = end };
+}
+
+fn isValidVarName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return false;
+    if (name[name.len - 1] == '.') return false;
+    for (name[1..]) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '.') return false;
+    }
+    return true;
+}
+
+const VarValue = union(enum) {
+    empty,
+    text: []const u8,
+    spinner,
+};
+
+fn resolveVar(arena: Allocator, name: []const u8, status: Status) Allocator.Error!VarValue {
+    if (std.mem.eql(u8, name, "cwd")) {
+        if (status.cwd.len == 0) return .empty;
+        return .{ .text = try tildePath(arena, status.cwd, status.home) };
+    }
+    if (std.mem.eql(u8, name, "model")) {
+        return if (status.model.len > 0) .{ .text = status.model } else .empty;
+    }
+    if (std.mem.eql(u8, name, "thinking")) {
+        return if (status.level) |level| .{ .text = @tagName(level) } else .empty;
+    }
+    if (std.mem.eql(u8, name, "spinner")) {
+        return if (status.activity != null) .spinner else .empty;
+    }
+    if (std.mem.eql(u8, name, "activity.text")) {
+        return if (status.activity) |act| if (act.text.len > 0) .{ .text = act.text } else .empty else .empty;
+    }
+    if (std.mem.eql(u8, name, "activity.progress")) {
+        const act = status.activity orelse return .empty;
+        const progress = act.progress orelse return .empty;
+        return .{ .text = try arena.print("{d}", .{progress}) };
+    }
+    if (std.mem.eql(u8, name, "hints")) {
+        return resolveHints(arena, status.actions);
+    }
+    if (std.mem.startsWith(u8, name, "usage.")) {
+        return resolveUsageVar(arena, name["usage.".len..], status);
+    }
+    return .empty;
+}
+
+fn resolveHints(arena: Allocator, actions: []const ui_status.Hint) Allocator.Error!VarValue {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    for (actions) |action| {
+        const key = action.key orelse continue;
+        out.writer.writeAll(if (out.written().len == 0) "" else " \u{b7} ") catch return error.OutOfMemory;
+        out.writer.print("{s} {s}", .{ key, action.label }) catch return error.OutOfMemory;
+    }
+    return if (out.written().len > 0) .{ .text = out.written() } else .empty;
+}
+
+fn resolveUsageVar(arena: Allocator, field: []const u8, status: Status) Allocator.Error!VarValue {
+    if (std.mem.eql(u8, field, "input")) return formatTokens(arena, status.usage.input);
+    if (std.mem.eql(u8, field, "output")) return formatTokens(arena, status.usage.output);
+    if (std.mem.eql(u8, field, "cache_read")) return formatTokens(arena, status.usage.cache_read);
+    if (std.mem.eql(u8, field, "cache_write")) return formatTokens(arena, status.usage.cache_write);
+    if (std.mem.eql(u8, field, "cache_hit")) {
+        const hit = ui_status.cacheHit(status.usage) orelse return .empty;
+        return .{ .text = try arena.print("{d}", .{@as(u64, @intFromFloat(@floor(hit * 100)))}) };
+    }
+    if (std.mem.eql(u8, field, "cost")) {
+        if (!(status.cost.usd > 0)) return .empty;
+        const suffix = if (status.cost.unpriced > 0) "+" else "";
+        return .{ .text = try arena.print("{d:.3}{s}", .{ status.cost.usd, suffix }) };
+    }
+    if (std.mem.startsWith(u8, field, "context.")) {
+        const context = status.context orelse return .empty;
+        std.debug.assert(context.window > 0);
+        const sub = field["context.".len..];
+        if (std.mem.eql(u8, sub, "tokens")) return formatTokens(arena, context.tokens);
+        if (std.mem.eql(u8, sub, "window")) return formatTokens(arena, context.window);
+        const percent = @as(f64, @floatFromInt(context.tokens)) * 100 / @as(f64, @floatFromInt(context.window));
+        if (std.mem.eql(u8, sub, "percent")) {
+            return .{ .text = try arena.print("{d:.1}", .{percent}) };
+        }
+        if (std.mem.eql(u8, sub, "role")) {
+            const role: content.Role = if (percent > 90) .err else if (percent > 70) .warning else .normal;
+            return .{ .text = role.name() };
+        }
+    }
+    return .empty;
+}
+
+fn formatTokens(arena: Allocator, count: u64) Allocator.Error!VarValue {
+    if (count == 0) return .empty;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    writeTokens(&out.writer, count) catch return error.OutOfMemory;
+    return .{ .text = out.written() };
 }
 
 /// `path` with `~` in place of the home directory at its start.
@@ -52,50 +313,6 @@ fn tildePath(arena: Allocator, path: []const u8, home: ?[]const u8) Allocator.Er
     if (rest.len == 0) return "~";
     if (rest[0] != '/') return path;
     return std.mem.concat(arena, u8, &.{ "~", rest });
-}
-
-/// Default editor borders: activity and available action keys on top, empty on
-/// bottom.
-pub fn borders(arena: Allocator, status: Status) Allocator.Error![2]Row {
-    const working: content.Content = if (status.activity) |activity| working: {
-        const text = if (activity.progress) |percent|
-            try arena.print(" {s} ({d}%) ", .{ activity.text, percent })
-        else
-            try arena.print(" {s} ", .{activity.text});
-        break :working try content.spans(arena, &.{ .{ .text = " " }, content.default_spinner, .{ .text = text } });
-    } else try content.text(arena, "");
-    var hints: std.Io.Writer.Allocating = .init(arena);
-    for (status.actions) |action| {
-        const key = action.key orelse continue;
-        hints.writer.writeAll(if (hints.written().len == 0) " " else " \u{b7} ") catch return error.OutOfMemory;
-        hints.writer.print("{s} {s}", .{ key, action.label }) catch return error.OutOfMemory;
-    }
-    if (hints.written().len > 0) hints.writer.writeByte(' ') catch return error.OutOfMemory;
-    const top = try arena.dupe(content.Content, &.{ working, try content.role(arena, hints.written(), .hint) });
-    return .{ top, &.{} };
-}
-
-fn writeTotals(writer: *std.Io.Writer, status: Status) std.Io.Writer.Error!void {
-    const usage = status.usage;
-    const fields = [_]struct { []const u8, u64 }{
-        .{ "↑", usage.input },
-        .{ "↓", usage.output },
-        .{ "R", usage.cache_read },
-        .{ "W", usage.cache_write },
-    };
-    var first = true;
-    for (fields) |field| {
-        if (field[1] == 0) continue;
-        if (!first) try writer.writeByte(' ');
-        first = false;
-        try writer.writeAll(field[0]);
-        try writeTokens(writer, field[1]);
-    }
-    if (status.cost.usd > 0) {
-        if (!first) try writer.writeByte(' ');
-        try writer.print("${d:.3}", .{status.cost.usd});
-        if (status.cost.unpriced > 0) try writer.writeByte('+');
-    }
 }
 
 const testing = std.testing;
@@ -124,7 +341,6 @@ const sample: Status = .{
 
 test "the footer shows cwd, usage, context fullness, model and level" {
     try expectRows(&.{ &.{"/work"}, &.{ "", "fake/model" } }, .{ .model = "fake/model", .cwd = "/work" });
-    // The actions are in the editor.
     var acting = sample;
     acting.actions = &.{.{ .name = "interrupt", .label = "interrupt", .key = "esc" }};
     try expectRows(&.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } }, acting);
@@ -134,16 +350,14 @@ test "the footer shows cwd, usage, context fullness, model and level" {
     );
     try expectRows(&.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } }, sample);
 
-    // A cost without the requests of unknown price is at least that much.
     var status = sample;
     status.cost.unpriced = 2;
     try expectRows(&.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012+ 4.3%/1M", "fake/model" } }, status);
 
-    // A count of zero, an unknown cost and an unknown context are left out.
     status.usage = .{ .output = 7, .cache_write = 2_000_000 };
     status.cost = .{ .unpriced = 1 };
     status.context = null;
-    try expectRows(&.{ &.{"/work"}, &.{ "↓7 W2M", "fake/model" } }, status);
+    try expectRows(&.{ &.{"/work"}, &.{ "↓7 W2M ", "fake/model" } }, status);
     status.usage = .{};
     status.cost = .{};
     status.context = sample.context;
@@ -211,5 +425,27 @@ test "the footer warns about a context that is nearly full with the role of the 
         const used = (try footer(arena_state.allocator(), status))[1][0];
         try testing.expectEqual(case[1], used[used.len - 1].style.role);
         try testing.expectEqual(content.Role.normal, used[0].style.role);
+    }
+}
+
+test "chrome templates handle conditional groups, literal parens, escapes, braces, and cache hit" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "(12s) [prod] $5", "(12s) [prod] $5" },
+        .{ "${model}.", "fake/model." },
+        .{ "$model.", "fake/model." },
+        .{ "\\$model \\($model\\) \\\\", "$model (fake/model) \\" },
+        .{ "(cache $usage.cache_hit%)", "cache 40%" },
+        .{ "($unknown_var)", "" },
+        .{ "unmatched (paren $model", "unmatched (paren fake/model" },
+        .{ "( $spinner $activity.text )(12s) ", "(12s) " },
+    };
+    for (cases) |case| {
+        var spans: std.ArrayList(content.Span) = .empty;
+        try expandText(arena, case[0], .{}, sample, &spans);
+        try testing.expectEqualStrings(case[1], try content.plain(arena, spans.items));
     }
 }

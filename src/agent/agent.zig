@@ -231,7 +231,6 @@ pub const Agent = struct {
         seq: u32,
         name: []const u8,
         options: []const u8,
-        defaults: []const u8,
         actions: []const actions.UiAction,
         /// The state of the session, for the functions in the options.
         paint: *PaintJob,
@@ -239,7 +238,6 @@ pub const Agent = struct {
         pub fn deinit(self: Attach, gpa: std.mem.Allocator) void {
             gpa.free(self.name);
             gpa.free(self.options);
-            gpa.free(self.defaults);
             actions.freeUiActions(gpa, self.actions);
             self.paint.deinit(gpa);
         }
@@ -1009,7 +1007,7 @@ pub const Agent = struct {
         self.functions.clear();
         const changed = self.registry.uiAttach(
             notes.arena,
-            .{ .name = name, .options_json = attach.options, .defaults = attach.defaults },
+            .{ .name = name, .options_json = attach.options },
             notes.notify(),
         );
         const evaluated = self.functions.evaluate(notes.arena, changed.options_json, attach.paint.status) catch null;

@@ -1433,10 +1433,6 @@ pub const Host = struct {
         c.lua_setfield(vm.state, c.LUA_REGISTRYINDEX, functions_gen_key);
         c.lua_createtable(vm.state, 0, 0);
         c.lua_setfield(vm.state, c.LUA_REGISTRYINDEX, functions_key);
-        c.lua_pushnil(vm.state);
-        c.lua_setfield(vm.state, c.LUA_REGISTRYINDEX, defaults_key);
-        c.lua_pushnil(vm.state);
-        c.lua_setfield(vm.state, c.LUA_REGISTRYINDEX, defaults_source_key);
     }
 
     /// Dispatches key-bound and named Lua action functions asynchronously.
@@ -3381,8 +3377,6 @@ fn readStyle(state: State, who: []const u8) tools.content.Style {
 /// Lua registry key for the bidirectional table mapping UI option functions and IDs.
 const functions_key = "jig.ui.functions";
 const functions_gen_key = "jig.ui.functions_gen";
-const defaults_key = "jig.ui.defaults";
-const defaults_source_key = "jig.ui.defaults_source";
 
 /// Sentinel prefix encoding a UI option function ID as a JSON string.
 const function_mark = "\x00jig.function:";
@@ -3725,10 +3719,8 @@ const HookRun = struct {
 
     fn attachStart(self: *HookRun, state: State) u16 {
         const ui = self.ui.?;
-        c.lua_createtable(state, 0, 3);
+        c.lua_createtable(state, 0, 2);
         setString(state, "name", ui.name);
-        pushDefaults(state, ui.defaults);
-        c.lua_setfield(state, 1, "defaults");
         const options = std.json.parseFromSliceLeaky(std.json.Value, self.arena, ui.options_json, .{}) catch |err| switch (err) {
             error.OutOfMemory => outOfMemory(state),
             else => std.json.Value{ .object = .empty },
@@ -3738,32 +3730,6 @@ const HookRun = struct {
         self.function(state);
         c.lua_pushvalue(state, 1);
         return 2;
-    }
-
-    /// Pushes the compiled `ui.defaults` table for `source`, caching it for
-    /// subsequent `ui_attach` hooks until cleared or `source` changes.
-    fn pushDefaults(state: State, source: []const u8) void {
-        if (source.len == 0) return c.lua_createtable(state, 0, 0);
-        if (c.lua_getfield(state, c.LUA_REGISTRYINDEX, defaults_source_key) == c.LUA_TSTRING) {
-            const cached_src = lua.string(state, -1);
-            c.lua_settop(state, -2);
-            if (cached_src != null and std.mem.eql(u8, cached_src.?, source)) {
-                if (c.lua_getfield(state, c.LUA_REGISTRYINDEX, defaults_key) == c.LUA_TTABLE) return;
-                c.lua_settop(state, -2);
-            }
-        } else {
-            c.lua_settop(state, -2);
-        }
-        if (c.luaL_loadbufferx(state, source.ptr, source.len, "=ui.defaults", "t") != c.LUA_OK or
-            c.lua_pcallk(state, 0, 1, 0, 0, null) != c.LUA_OK)
-        {
-            lua.raise(state, "ui.defaults: {s}", .{lua.string(state, -1) orelse "not a string"});
-        }
-        if (c.lua_type(state, -1) != c.LUA_TTABLE) lua.raise(state, "ui.defaults: the chunk returns no table", .{});
-        _ = c.lua_pushlstring(state, source.ptr, source.len);
-        c.lua_setfield(state, c.LUA_REGISTRYINDEX, defaults_source_key);
-        c.lua_pushvalue(state, -1);
-        c.lua_setfield(state, c.LUA_REGISTRYINDEX, defaults_key);
     }
 
     fn attachFinish(self: *HookRun, state: State, _: c_int) void {
@@ -5238,49 +5204,6 @@ test "functions in UI options reach later ui_attach hooks and give their values 
     // The next UI's hooks make functions of their own.
     t.host.uiFunctions().clear();
     try testing.expectEqual(null, (try t.host.evaluateOptions(arena, ui.options_json, status)).?.expires_ms);
-}
-
-test "ui_attach hooks call the defaults of the UI as ui.defaults" {
-    var t: TestHost = undefined;
-    try t.init(.{});
-    defer t.deinit();
-    var notices: Notices = .{};
-    defer notices.deinit();
-    try t.loadClean(
-        \\local first_defaults
-        \\jig.on("ui_attach", function(_, ui)
-        \\  first_defaults = ui.defaults
-        \\  ui.options.footer = function(ctx)
-        \\    local rows = ui.defaults.footer and ui.defaults.footer(ctx) or { { "none" } }
-        \\    rows[1][2] = "more"
-        \\    return rows
-        \\  end
-        \\end)
-        \\jig.on("ui_attach", function(_, ui)
-        \\  if ui.defaults.footer and ui.defaults ~= first_defaults then
-        \\    error("defaults recompiled across hooks", 0)
-        \\  end
-        \\end)
-    );
-    const made = t.builder.registry();
-    const arena = t.dir.arena();
-    const status: ui_status.Status = .{ .model = "fake/model", .cwd = "/work" };
-    for ([_]struct { []const u8, []const u8 }{
-        .{
-            "return { footer = function(ctx) return { { ctx.model } } end }",
-            "{\"footer\":[[\"fake/model\",\"more\"]]}",
-        },
-        .{ "", "{\"footer\":[[\"none\",\"more\"]]}" },
-    }) |case| {
-        const ui = made.uiAttach(arena, .{ .name = "tui", .options_json = "{}", .defaults = case[0] }, notices.sink());
-        try testing.expectEqualStrings(case[1], (try t.host.evaluateOptions(arena, ui.options_json, status)).?.json);
-    }
-    try testing.expectEqual(0, notices.lines.items.len);
-
-    _ = made.uiAttach(arena, .{ .name = "tui", .options_json = "{}", .defaults = "return {" }, notices.sink());
-    try testing.expectEqual(2, notices.lines.items.len);
-    const failure = "the hook init.lua:2 failed in ui_attach: ui.defaults: ";
-    try testing.expectStringStartsWith(notices.lines.items[0].text, failure);
 }
 
 test "a hook waits for a command while other Lua code runs" {

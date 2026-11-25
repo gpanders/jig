@@ -9,8 +9,8 @@
 ---@field marks jig.ui.TuiMarks
 ---@field cursor jig.ui.TuiCursor
 ---@field open_call_rows integer Maximum rows shown in an expanded tool call body (`0` shows all).
----@field footer (jig.Segment[][]|jig.ui.TuiFooterFn)? Rows below the editor. Nil shows directory, usage, and model.
----@field editor (jig.ui.TuiEditor|jig.ui.TuiEditorFn)? Editor borders. Nil shows active status and available action keys.
+---@field footer (jig.Segment[][]|jig.ui.TuiFooterFn)? Rows below the editor. Defaults to template rows for directory, usage, and model. Strings expand `$var` and conditional `(...)` groups.
+---@field editor (jig.ui.TuiEditor|jig.ui.TuiEditorFn)? Editor borders. Defaults to template rows for activity and action hints. Strings expand `$var` and conditional `(...)` groups.
 
 ---@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. Only `running` animates a spinner.
 ---@field user jig.Span User prompt.

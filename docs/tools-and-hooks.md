@@ -184,7 +184,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `tool_call` | `name`, `args` | Return a reason or a dialog. |
 | `tool_result` | `call`, `text`, `is_error` | Change `text` or `is_error`. |
 | `run_end` | Empty | None. |
-| `ui_attach` | `name`, `options`, `defaults` | Change `options`. |
+| `ui_attach` | `name`, `options` | Change `options`. |
 
 ### `before_request`
 
@@ -270,7 +270,7 @@ end)
 
 ### `ui_attach`
 
-Runs when a UI attaches with options. `event.name` holds the UI's name. Change `event.options` in place. `event.defaults` holds functions returning the UI's default values. See [UI options](ui.md#options).
+Runs when a UI attaches with options. `event.name` holds the UI's name. Change `event.options` in place. See [UI options](ui.md#options).
 
 ### Hook errors and interrupts
 

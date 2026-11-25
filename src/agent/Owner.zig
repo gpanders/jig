@@ -1099,13 +1099,12 @@ fn attach(self: *Owner, reply: Reply, request: @FieldType(Request.Method, "attac
         defer self.budget = .limited;
         self.greet(request.replay);
     }
-    if (request.options.len > 0 or request.defaults.len > 0 or request.actions.len > 0) hooks: {
+    if (request.options.len > 0 or request.actions.len > 0) hooks: {
         const paint = self.makePaintJob() catch break :hooks;
         const hooks: Agent.Attach = .{
             .seq = seq,
             .name = request.name,
             .options = request.options,
-            .defaults = request.defaults,
             .actions = request.actions,
             .paint = paint,
         };
