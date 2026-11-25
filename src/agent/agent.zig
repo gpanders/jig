@@ -2409,7 +2409,7 @@ test "agent resumes earlier history and usage on next request" {
 
     try harness.send(.detach);
     try harness.sendFrom(replayed.sink(), .{ .attach = .{ .replay = true } });
-    try replayed.waitFor(.replay_end, 1);
+    try replayed.waitFor(.usage, 1);
     const resumed = for (replayed.events.items) |event| {
         if (event == .usage) break event.usage;
     } else return error.TestExpectedUsage;
