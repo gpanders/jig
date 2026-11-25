@@ -199,7 +199,13 @@ pub fn resolve(io: Io, arena: Allocator, options: Options) Allocator.Error![]con
     return found.items;
 }
 
-fn resolveOne(io: Io, arena: Allocator, options: Options, provider: []const u8, source: Source) Allocator.Error!config.Credential {
+fn resolveOne(
+    io: Io,
+    arena: Allocator,
+    options: Options,
+    provider: []const u8,
+    source: Source,
+) Allocator.Error!config.Credential {
     if (source.command) |line| return run(io, arena, options, provider, line);
     if (options.store.map.get(provider)) |stored| switch (stored.type) {
         .api_key => if (stored.key) |key| return .{ .provider = provider, .token = key },
@@ -217,18 +223,38 @@ fn resolveOne(io: Io, arena: Allocator, options: Options, provider: []const u8, 
     return absent(arena, provider, "it has no credential; run `jig auth login {s}`", .{provider});
 }
 
-fn absent(arena: Allocator, provider: []const u8, comptime format: []const u8, args: anytype) Allocator.Error!config.Credential {
+fn absent(
+    arena: Allocator,
+    provider: []const u8,
+    comptime format: []const u8,
+    args: anytype,
+) Allocator.Error!config.Credential {
     var credential = try problem(arena, provider, format, args);
     credential.missing = true;
     return credential;
 }
 
-fn problem(arena: Allocator, provider: []const u8, comptime format: []const u8, args: anytype) Allocator.Error!config.Credential {
+fn problem(
+    arena: Allocator,
+    provider: []const u8,
+    comptime format: []const u8,
+    args: anytype,
+) Allocator.Error!config.Credential {
     return .{ .provider = provider, .problem = try arena.print(format, args) };
 }
 
-fn run(io: Io, arena: Allocator, options: Options, provider: []const u8, line: []const u8) Allocator.Error!config.Credential {
-    const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{ "cmd.exe", "/c", line } else &.{ "/bin/sh", "-c", line };
+fn run(
+    io: Io,
+    arena: Allocator,
+    options: Options,
+    provider: []const u8,
+    line: []const u8,
+) Allocator.Error!config.Credential {
+    const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{
+        "cmd.exe",
+        "/c",
+        line,
+    } else &.{ "/bin/sh", "-c", line };
     const Done = union(enum) { ran: std.process.RunError!std.process.RunResult, late: Io.Cancelable!void };
     var buffer: [2]Done = undefined;
     var select: Io.Select(Done) = .init(io, &buffer);
@@ -244,7 +270,12 @@ fn run(io: Io, arena: Allocator, options: Options, provider: []const u8, line: [
         return problem(arena, provider, "its auth command cannot run", .{});
     const done = select.await() catch return problem(arena, provider, "its auth command was stopped", .{});
     const result = switch (done) {
-        .late => return problem(arena, provider, "its auth command did not end within {d} seconds", .{@as(f64, @floatFromInt(options.timeout.toMilliseconds())) / 1000}),
+        .late => return problem(
+            arena,
+            provider,
+            "its auth command did not end within {d} seconds",
+            .{@as(f64, @floatFromInt(options.timeout.toMilliseconds())) / 1000},
+        ),
         .ran => |ran| ran catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return problem(arena, provider, "its auth command cannot run: {t}", .{err}),
@@ -272,7 +303,14 @@ pub const usage =
 /// `jig auth` with `args`, the arguments after `auth`, on the credential
 /// file at `path`. `login` reads the key from one line of `input`. Returns
 /// the exit code: 2 for a wrong use.
-pub fn command(io: Io, arena: Allocator, path: []const u8, args: []const []const u8, input: *Io.Reader, out: *Io.Writer) !u8 {
+pub fn command(
+    io: Io,
+    arena: Allocator,
+    path: []const u8,
+    args: []const []const u8,
+    input: *Io.Reader,
+    out: *Io.Writer,
+) !u8 {
     if (args.len != 2 or !(std.mem.eql(u8, args[0], "login") or std.mem.eql(u8, args[0], "logout"))) {
         try out.writeAll(usage);
         return 2;

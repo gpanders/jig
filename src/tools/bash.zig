@@ -11,13 +11,18 @@ const OutputFile = @import("bash/OutputFile.zig");
 
 pub const definition = .{
     .name = "bash",
-    .description = "Run a command with bash. `cwd` defaults to the working directory and timeout to 120 seconds. Stdin is empty and stdout and stderr are merged. The process group is killed on timeout or on user interrupt. The result is the last 2000 lines or 50 KB of output, then a status line with the exit code and elapsed time. A non-zero exit code is a normal result, not an error. With `background=true` the command starts as a job and the call returns at once with its number.",
+    .description = "Run a command with bash. `cwd` defaults to the working directory and timeout to 120 seconds. " ++
+        "Stdin is empty and stdout and stderr are merged. The process group is killed on timeout or on user " ++
+        "interrupt. The result is the last 2000 lines or 50 KB of output, then a status line with the exit code and " ++
+        "elapsed time. A non-zero exit code is a normal result, not an error. With `background=true` the command " ++
+        "starts as a job and the call returns at once with its number.",
     .prompt = &.{
         "Use bash for commands. Commands run in cwd (default: session working directory).",
         "Bash commands are killed when their timeout expires (default: 120 seconds).",
         "Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.",
         "Run long bash commands with `background=true`, and check on them with job. An event arrives when a job ends.",
-        "Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and `JIG_THINKING`.",
+        "Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and " ++
+            "`JIG_THINKING`.",
     },
     .Args = Args,
     .execute = execute,
@@ -572,8 +577,16 @@ pub fn explain(
 
 pub fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []const u8 {
     return switch (status) {
-        .exited => |code| std.mem.print(buffer, "job {d} ended with exit code {d}, elapsed {d:.2}s", .{ id, code, seconds }),
-        .signal => |signal| std.mem.print(buffer, "job {d} was killed by signal {d}, elapsed {d:.2}s", .{ id, signal, seconds }),
+        .exited => |code| std.mem.print(
+            buffer,
+            "job {d} ended with exit code {d}, elapsed {d:.2}s",
+            .{ id, code, seconds },
+        ),
+        .signal => |signal| std.mem.print(
+            buffer,
+            "job {d} was killed by signal {d}, elapsed {d:.2}s",
+            .{ id, signal, seconds },
+        ),
         .stopped => std.mem.print(buffer, "job {d} was stopped after {d:.2}s", .{ id, seconds }),
     } catch buffer[0..0];
 }
@@ -918,7 +931,10 @@ test "stop action kills command process group and reports it in result" {
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.startsWith(u8, result.text, "before\n"));
     const elapsed = try expectStatus(result.text, "[stopped by user, elapsed ");
-    try testing.expectEqualStrings(try dir.arena().print("stopped after {d:.2}s", .{elapsed}), try tools.content.plain(dir.arena(), result.summary));
+    try testing.expectEqualStrings(
+        try dir.arena().print("stopped after {d:.2}s", .{elapsed}),
+        try tools.content.plain(dir.arena(), result.summary),
+    );
     try testing.expectEqual(tools.content.Role.warning, result.summary[0].style.role);
 }
 
@@ -942,7 +958,8 @@ test "a command gets the session, the model and the thinking level of its call" 
     try environ.put("JIG_THINKING", "max");
     try environ.put(sandbox.call_variable, "99");
     dir.environ = .{ .block = try environ.createPosixBlock(dir.arena(), .{}) };
-    const shown = "printf '%s|%s|%s|%s' \"${JIG_SESSION_ID-none}\" \"${JIG_MODEL-none}\" \"${JIG_THINKING-none}\" \"${JIG_CALL-none}\"";
+    const shown = "printf '%s|%s|%s|%s' \"${JIG_SESSION_ID-none}\" \"${JIG_MODEL-none}\" \"${JIG_THINKING-none}\" " ++
+        "\"${JIG_CALL-none}\"";
 
     dir.metadata = .{ .session = "s-1", .model = "fake/wide", .thinking = "high" };
     try testing.expectStringStartsWith(bash(&dir, shown, 10).text, "s-1|fake/wide|high|none\n");
@@ -1013,7 +1030,13 @@ test "bash keeps all of a long output in a file that its text names" {
     try testing.expectEqualStrings(expected, try dir.read("session/output/call_1.txt"));
     const note = try arena.print(", last 2000 lines kept; all output is in {s}]\n13001\n", .{path});
     try testing.expect(std.mem.find(u8, long.text, note) != null);
-    try testing.expect(std.mem.find(u8, long.details_json, try arena.print("\"file\":\"{s}\",\"file_bytes\":{d}", .{ path, expected.len })) != null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            long.details_json,
+            try arena.print("\"file\":\"{s}\",\"file_bytes\":{d}", .{ path, expected.len }),
+        ) != null,
+    );
     const shown = try tools.content.plain(arena, long.expanded);
     try testing.expect(std.mem.find(u8, shown, try arena.print("all output: {s}\n13001\n", .{path})) != null);
 
@@ -1038,7 +1061,10 @@ test "the file of a long output keeps its first bytes up to a cap" {
     const expected = try seqText(arena, 15000);
     const result = bash(&dir, "seq 1 15000", 10);
     try testing.expectEqualStrings(expected[0..1000], try dir.read("session/output/call_1.txt"));
-    const note = try arena.print("; the first 1000 bytes of {s} is in {s}/call_1.txt]", .{ try tools.sizeText(arena, expected.len), dir.spill.?.path });
+    const note = try arena.print(
+        "; the first 1000 bytes of {s} is in {s}/call_1.txt]",
+        .{ try tools.sizeText(arena, expected.len), dir.spill.?.path },
+    );
     try testing.expect(std.mem.find(u8, result.text, note) != null);
     const shown = try tools.content.plain(arena, result.expanded);
     try testing.expect(std.mem.find(u8, shown, "first 1000 bytes: ") != null);
@@ -1138,7 +1164,12 @@ test "bash removes terminal escape sequences from the output" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    const result = bash(&dir, "printf '\\033[1;31mred\\033[0m \\033]0;title\\007\\033]8;;http://x\\033\\\\link\\033]8;;\\033\\\\ \\033(Bdone\\n'", 10);
+    const result = bash(
+        &dir,
+        "printf '\\033[1;31mred\\033[0m \\033]0;title\\007\\033]8;;http://x\\033\\\\link\\033]8;;\\033\\\\ " ++
+            "\\033(Bdone\\n'",
+        10,
+    );
     try testing.expect(!result.is_error);
     try testing.expect(std.mem.startsWith(u8, result.text, "red link done\n[exit code 0, elapsed "));
 }
@@ -1335,7 +1366,11 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
         );
         try testing.expectEqual(tools.content.Role.warning, run.result.summary[0].style.role);
         try testing.expect(
-            std.mem.find(u8, run.result.details_json, if (interrupt) ",\"killed\":\"aborted\"," else ",\"killed\":\"timed_out\",") != null,
+            std.mem.find(
+                u8,
+                run.result.details_json,
+                if (interrupt) ",\"killed\":\"aborted\"," else ",\"killed\":\"timed_out\",",
+            ) != null,
         );
 
         if (index % commands.len != 3) {
@@ -1951,7 +1986,11 @@ test "bash and job validate arguments and require a Jobs instance" {
         .{ "bash", "{\"cwd\":\".\",\"timeout\":5}", "invalid arguments for bash: missing command" },
         .{ "job", "{\"action\":\"output\"}", "invalid arguments for job: missing id" },
         .{ "job", "{\"id\":1}", "invalid arguments for job: missing action" },
-        .{ "bash", "{\"command\":\"true\",\"cwd\":\".\",\"background\":true}", "background jobs are not available here" },
+        .{
+            "bash",
+            "{\"command\":\"true\",\"cwd\":\".\",\"background\":true}",
+            "background jobs are not available here",
+        },
         .{ "job", "{\"action\":\"output\",\"id\":1}", "background jobs are not available here" },
     };
     for (cases) |case| {

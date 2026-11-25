@@ -1654,7 +1654,11 @@ const Connection = struct {
             return oauth.refresh(arena, &self.client, stored, now_ms, diag);
         // If scheduling the timeout fails, still wait on the in-flight refresh
         // rather than starting a second concurrent call on the same arena.
-        select.concurrent(.late, Io.sleep, .{ self.owner.io, refresh_timeout, .awake }) catch {}; // ziglint-ignore: Z026
+        select.concurrent(
+            .late,
+            Io.sleep,
+            .{ self.owner.io, refresh_timeout, .awake },
+        ) catch {}; // ziglint-ignore: Z026
         return switch (try select.await()) {
             .refreshed => |res| res,
             .late => |res| {
@@ -2147,7 +2151,10 @@ const FakeServer = struct {
                     defer self.lock.unlock(testing.io);
                     break :blk .{ .reject = self.reject_refresh, .delay_ms = self.refresh_delay_ms };
                 };
-                if (cfg.delay_ms > 0) testing.io.sleep(.fromMilliseconds(cfg.delay_ms), .awake) catch {}; // ziglint-ignore: Z026
+                if (cfg.delay_ms > 0) testing.io.sleep(
+                    .fromMilliseconds(cfg.delay_ms),
+                    .awake,
+                ) catch {}; // ziglint-ignore: Z026
                 if (cfg.reject) {
                     try req.respond("{\"error\":\"invalid_grant\"}", .{ .status = .bad_request });
                 } else {
@@ -2724,7 +2731,9 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
     try testing.expect(fut_b.await(testing.io));
     try testing.expectEqual(@as(u32, 1), fake.refresh_count.load(.monotonic));
 
-    // Even after refresh_failed is latched on servers_a, adopting a fresh token from auth.json recovers without re-login.
+    // Even after refresh_failed is latched on servers_a, adopting a fresh token
+
+    // from auth.json recovers without re-login.
     {
         servers_a.connections[0].token_lock.lockUncancelable(testing.io);
         servers_a.connections[0].refresh_failed = true;

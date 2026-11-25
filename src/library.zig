@@ -161,7 +161,12 @@ fn luaLoadfile(state_or_null: ?State) callconv(.c) c_int {
         }
     }
     const limit = host.read_limit;
-    const data = Dir.cwd().readFileAlloc(host.io, fromCwd(state, path), arena, .limited(limit)) catch |err| switch (err) {
+    const data = Dir.cwd().readFileAlloc(
+        host.io,
+        fromCwd(state, path),
+        arena,
+        .limited(limit),
+    ) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
         error.StreamTooLong => {
             const size = tools.sizeText(arena, limit) catch outOfMemory(state);
@@ -195,7 +200,12 @@ fn luaDofile(state_or_null: ?State) callconv(.c) c_int {
         unreachable;
     }
     const limit = host.read_limit;
-    const data = Dir.cwd().readFileAlloc(host.io, fromCwd(state, path), arena, .limited(limit)) catch |err| switch (err) {
+    const data = Dir.cwd().readFileAlloc(
+        host.io,
+        fromCwd(state, path),
+        arena,
+        .limited(limit),
+    ) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
         error.StreamTooLong => {
             const size = tools.sizeText(arena, limit) catch outOfMemory(state);
@@ -231,7 +241,12 @@ fn fsRead(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     const path = checkString(state, 1);
     const limit = host.read_limit;
-    const text = Dir.cwd().readFileAlloc(host.io, fromCwd(state, path), host.jobArena(), .limited(limit)) catch |err| switch (err) {
+    const text = Dir.cwd().readFileAlloc(
+        host.io,
+        fromCwd(state, path),
+        host.jobArena(),
+        .limited(limit),
+    ) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
         error.StreamTooLong => {
             const size = tools.sizeText(host.jobArena(), limit) catch outOfMemory(state);
@@ -373,7 +388,11 @@ fn fsWrite(state_or_null: ?State) callconv(.c) c_int {
 
 fn statOf(state: State, follow: bool) c_int {
     const path = checkString(state, 1);
-    const found = Dir.cwd().statFile(Host.of(state).io, fromCwd(state, path), .{ .follow_symlinks = follow }) catch |err| switch (err) {
+    const found = Dir.cwd().statFile(
+        Host.of(state).io,
+        fromCwd(state, path),
+        .{ .follow_symlinks = follow },
+    ) catch |err| switch (err) {
         error.FileNotFound => {
             c.lua_pushnil(state);
             return 1;
@@ -410,7 +429,11 @@ fn fsList(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     const arena = host.jobArena();
     const path = checkString(state, 1);
-    var dir = Dir.cwd().openDir(host.io, fromCwd(state, path), .{ .iterate = true }) catch |err| return fail(state, path, err);
+    var dir = Dir.cwd().openDir(
+        host.io,
+        fromCwd(state, path),
+        .{ .iterate = true },
+    ) catch |err| return fail(state, path, err);
     var entries: std.ArrayList(Entry) = .empty;
     var iterator = dir.iterate();
     var read_err: ?anyerror = null;
@@ -481,7 +504,11 @@ fn fsRemove(state_or_null: ?State) callconv(.c) c_int {
     if (flag(state, 2, "recursive")) {
         Dir.cwd().deleteTree(io, full) catch |err| return fail(state, path, err);
     } else {
-        const found = Dir.cwd().statFile(io, full, .{ .follow_symlinks = false }) catch |err| return fail(state, path, err);
+        const found = Dir.cwd().statFile(
+            io,
+            full,
+            .{ .follow_symlinks = false },
+        ) catch |err| return fail(state, path, err);
         if (found.kind == .directory) {
             Dir.cwd().deleteDir(io, full) catch |err| return fail(state, path, err);
         } else {
@@ -497,7 +524,12 @@ fn fsRename(state_or_null: ?State) callconv(.c) c_int {
     const from = checkString(state, 1);
     const to = checkString(state, 2);
     const cwd = Dir.cwd();
-    cwd.rename(fromCwd(state, from), cwd, fromCwd(state, to), Host.of(state).io) catch |err| return fail(state, from, err);
+    cwd.rename(
+        fromCwd(state, from),
+        cwd,
+        fromCwd(state, to),
+        Host.of(state).io,
+    ) catch |err| return fail(state, from, err);
     c.lua_pushboolean(state, 1);
     return 1;
 }
@@ -1243,7 +1275,8 @@ test "run passes stdin, cwd and env and kills its process group on timeout" {
     try t.loadClean(
         \\local ok, err = jig.process.run("sleep 30 & echo $! > pid; wait", { timeout = 0.1 })
         \\assert(ok == nil and err:match(": timed out after 0%.1 s$"), err)
-        \\local gone = "for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $(cat pid) 2>/dev/null || exit 0; sleep 0.05; done; exit 1"
+        \\local gone =
+        \\  "for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $(cat pid) 2>/dev/null || exit 0; sleep 0.05; done; exit 1"
         \\assert(jig.process.run(gone).code == 0)
         \\ok, err = jig.process.run("set -m; sleep 30 & echo $! > pid", { timeout = 0.1 })
         \\jig.process.run("kill $(cat pid)")

@@ -81,7 +81,8 @@ pub fn cut(history: []const Message, keep_recent: u64) ?usize {
 
 /// Default prompt appended after the conversation to request a summary.
 pub const default_prompt =
-    \\Write a summary of the conversation above, so that the work can go on from the summary alone. Do not call a tool; reply with the summary only.
+    \\Write a summary of the conversation above, so that the work can go on from the summary alone.
+    \\Do not call a tool; reply with the summary only.
     \\
     \\Use these sections:
     \\
@@ -94,7 +95,8 @@ pub const default_prompt =
     \\## Files
     \\The paths of the files that were read, and of those that were changed.
     \\
-    \\Keep paths, names, commands and error messages exactly as they were. When the conversation starts with an earlier summary, keep what it holds that still matters.
+    \\Keep paths, names, commands and error messages exactly as they were. When the conversation
+    \\starts with an earlier summary, keep what it holds that still matters.
 ;
 
 /// Builds the compaction prompt text in `arena`, appending optional user
@@ -108,7 +110,11 @@ pub fn request(arena: std.mem.Allocator, settings: Settings, extra: []const u8) 
 /// The line that tells the user that a conversation was compacted, such as
 /// `compacted 182k to 9k tokens`.
 pub fn describe(buffer: []u8, before: u64, after: u64) []const u8 {
-    return std.mem.print(buffer, "compacted {d}k to {d}k tokens", .{ thousands(before), thousands(after) }) catch "compacted";
+    return std.mem.print(
+        buffer,
+        "compacted {d}k to {d}k tokens",
+        .{ thousands(before), thousands(after) },
+    ) catch "compacted";
 }
 
 fn thousands(tokens: u64) u64 {

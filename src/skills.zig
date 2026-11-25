@@ -21,12 +21,21 @@ pub const Found = struct {
 
 /// Default skill search directories in priority order: project `.agents/skills`,
 /// XDG data dir, config dir, and `~/.agents/skills`.
-pub fn defaults(arena: Allocator, env: *const std.process.Environ.Map, config_dir: ?[]const u8) Allocator.Error![]const []const u8 {
+pub fn defaults(
+    arena: Allocator,
+    env: *const std.process.Environ.Map,
+    config_dir: ?[]const u8,
+) Allocator.Error![]const []const u8 {
     return places(arena, env, config_dir, "skills");
 }
 
 /// Default search directories for `leaf` in the same priority order as `defaults`.
-pub fn places(arena: Allocator, env: *const std.process.Environ.Map, config_dir: ?[]const u8, leaf: []const u8) Allocator.Error![]const []const u8 {
+pub fn places(
+    arena: Allocator,
+    env: *const std.process.Environ.Map,
+    config_dir: ?[]const u8,
+    leaf: []const u8,
+) Allocator.Error![]const []const u8 {
     var dirs: std.ArrayList([]const u8) = .empty;
     try dirs.append(arena, try Io.Dir.path.join(arena, &.{ ".agents", leaf }));
     const home = env.get("HOME");
@@ -43,7 +52,12 @@ pub fn places(arena: Allocator, env: *const std.process.Environ.Map, config_dir:
 
 /// Resolves `paths` to absolute paths (`~` from HOME, relative from `cwd`).
 /// Drops `~` paths when HOME is unset.
-pub fn expand(arena: Allocator, env: *const std.process.Environ.Map, cwd: []const u8, paths: []const []const u8) Allocator.Error![]const []const u8 {
+pub fn expand(
+    arena: Allocator,
+    env: *const std.process.Environ.Map,
+    cwd: []const u8,
+    paths: []const []const u8,
+) Allocator.Error![]const []const u8 {
     var dirs: std.ArrayList([]const u8) = .empty;
     const home = env.get("HOME");
     for (paths) |path| {
@@ -92,7 +106,12 @@ pub fn find(
                 if (std.mem.eql(u8, other.name, skill.name)) break index;
             } else null;
             if (known) |index| {
-                if (!try samePlace(io, arena, skills.items[index].path, path)) try also.items[index].append(arena, path);
+                if (!try samePlace(
+                    io,
+                    arena,
+                    skills.items[index].path,
+                    path,
+                )) try also.items[index].append(arena, path);
             } else {
                 try skills.append(arena, skill);
                 try also.append(arena, .empty);
@@ -104,7 +123,13 @@ pub fn find(
     for (skills.items, also.items) |skill, others| {
         if (others.items.len == 0) continue;
         const list = try std.mem.join(arena, ", ", others.items);
-        try notices.append(arena, try arena.print("the skill {s} is in more than one place; using {s}, not {s}", .{ skill.name, skill.path, list }));
+        try notices.append(
+            arena,
+            try arena.print(
+                "the skill {s} is in more than one place; using {s}, not {s}",
+                .{ skill.name, skill.path, list },
+            ),
+        );
     }
     std.sort.heap(Skill, skills.items, {}, byName);
     return .{ .skills = skills.items, .notices = notices.items };
@@ -229,7 +254,11 @@ fn unquote(value: []const u8) []const u8 {
 pub fn section(arena: Allocator, skills: []const Skill) Allocator.Error![]const u8 {
     if (skills.len == 0) return "";
     var out: std.ArrayList(u8) = .empty;
-    try out.appendSlice(arena, "A skill tells how to do one kind of task. When a task matches the description of a skill, read its file first and follow it.\n");
+    try out.appendSlice(
+        arena,
+        "A skill tells how to do one kind of task. When a task matches the description of a skill, read its file " ++
+            "first and follow it.\n",
+    );
     for (skills) |skill| {
         var words = std.mem.tokenizeAny(u8, skill.description, " \n\t");
         try out.print(arena, "\n- {s} ({s}):", .{ skill.name, skill.path });
@@ -245,7 +274,10 @@ test "the front matter gives the name and the description, quoted, plain or as a
     try testing.expectEqualStrings("pdf", plain.name.?);
     try testing.expectEqualStrings("Read and write PDF files.", plain.description.?);
 
-    const quoted = frontMatter(Front, "---\r\nname: \"zig\"\r\ndescription: 'Zig: build and test'\r\nlicense: MIT\r\n---\r\n");
+    const quoted = frontMatter(
+        Front,
+        "---\r\nname: \"zig\"\r\ndescription: 'Zig: build and test'\r\nlicense: MIT\r\n---\r\n",
+    );
     try testing.expectEqualStrings("zig", quoted.name.?);
     try testing.expectEqualStrings("Zig: build and test", quoted.description.?);
 
@@ -256,7 +288,10 @@ test "the front matter gives the name and the description, quoted, plain or as a
     const none = frontMatter(Front, "# No front matter\n");
     try testing.expectEqual(null, none.name);
 
-    const nested = frontMatter(Front, "---\nname: outer\nmetadata:\n  name: inner\n  description: nested\ndescription: top\n---\n");
+    const nested = frontMatter(
+        Front,
+        "---\nname: outer\nmetadata:\n  name: inner\n  description: nested\ndescription: top\n---\n",
+    );
     try testing.expectEqualStrings("outer", nested.name.?);
     try testing.expectEqualStrings("top", nested.description.?);
 }
@@ -323,7 +358,13 @@ test "higher-priority skill wins with notice for distinct files and sorts by nam
     try testing.expectEqualStrings("zig", found.skills[1].name);
     try testing.expectEqualStrings("The project's own.", found.skills[1].description);
     try testing.expectEqual(1, found.notices.len);
-    try testing.expectEqualStrings(try arena.print("the skill zig is in more than one place; using {s}/zig/SKILL.md, not {s}/zig/SKILL.md", .{ project, global }), found.notices[0]);
+    try testing.expectEqualStrings(
+        try arena.print(
+            "the skill zig is in more than one place; using {s}/zig/SKILL.md, not {s}/zig/SKILL.md",
+            .{ project, global },
+        ),
+        found.notices[0],
+    );
 }
 
 test "a skill with a long body is listed" {
@@ -383,6 +424,9 @@ test "the section lists each skill with its path and its description on one line
     const arena = arena_state.allocator();
 
     try testing.expectEqualStrings("", try section(arena, &.{}));
-    const text = try section(arena, &.{.{ .name = "pdf", .description = "  Read PDF\n  files.", .path = "/s/pdf/SKILL.md" }});
+    const text = try section(
+        arena,
+        &.{.{ .name = "pdf", .description = "  Read PDF\n  files.", .path = "/s/pdf/SKILL.md" }},
+    );
     try testing.expect(std.mem.endsWith(u8, text, "\n- pdf (/s/pdf/SKILL.md): Read PDF files."));
 }

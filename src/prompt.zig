@@ -60,7 +60,10 @@ pub const Source = struct {
         try add(arena, &parts, "sandbox", self.sandbox);
         const found = try skills.find(self.io, arena, self.skill_cache, self.skills);
         try add(arena, &parts, "skills", try skills.section(arena, found.skills));
-        return arena.dupe(Section, &.{.{ .name = "jig", .lines = try arena.dupe([]const u8, &.{base_text}), .sections = parts.items }});
+        return arena.dupe(
+            Section,
+            &.{.{ .name = "jig", .lines = try arena.dupe([]const u8, &.{base_text}), .sections = parts.items }},
+        );
     }
 
     fn add(arena: Allocator, parts: *std.ArrayList(Section), name: []const u8, text: []const u8) Allocator.Error!void {
@@ -192,7 +195,10 @@ test "render orders jig first, sorts sections and subsections as headings, drops
         \\- p
         \\</section>
     , text);
-    try testing.expectEqualStrings("<section name=\"a&quot;&lt;b&amp;\">\nx\n</section>", try render(arena, &.{.{ .name = "a\"<b&", .lines = &.{"x"} }}));
+    try testing.expectEqualStrings(
+        "<section name=\"a&quot;&lt;b&amp;\">\nx\n</section>",
+        try render(arena, &.{.{ .name = "a\"<b&", .lines = &.{"x"} }}),
+    );
     // Markdown caps headings at level 6.
     var deep: Section = .{ .name = "8", .lines = &.{"deep"} };
     var level: u8 = 7;
@@ -209,10 +215,18 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
     const arena = arena_state.allocator();
 
     var offered: tools.Set = .empty;
-    try offered.put(arena, "second", .{ .description = "", .parameters_json = "{}", .prompt = &.{ "one", "", "two\n" } });
+    try offered.put(
+        arena,
+        "second",
+        .{ .description = "", .parameters_json = "{}", .prompt = &.{ "one", "", "two\n" } },
+    );
     try offered.put(arena, "quiet", .{ .description = "", .parameters_json = "{}" });
     try offered.put(arena, "first", .{ .description = "", .parameters_json = "{}", .prompt = &.{"Use it first."} });
-    const jig: Section = .{ .name = "jig", .lines = &.{"You help."}, .sections = &.{.{ .name = "tools", .lines = &.{"old"} }} };
+    const jig: Section = .{
+        .name = "jig",
+        .lines = &.{"You help."},
+        .sections = &.{.{ .name = "tools", .lines = &.{"old"} }},
+    };
     try testing.expectEqualStrings(
         \\<section name="jig">
         \\You help.
@@ -271,7 +285,9 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
         .sandbox = "A sandbox.",
     };
     const without = try render(arena, try source.sections(arena, "You help.", false));
-    try testing.expect(std.mem.startsWith(u8, without, "<section name=\"jig\">\nYou help.\n\n# directory\n\nWorking directory: "));
+    try testing.expect(
+        std.mem.startsWith(u8, without, "<section name=\"jig\">\nYou help.\n\n# directory\n\nWorking directory: "),
+    );
     for ([_][]const u8{ "agents", "context", "skills" }) |name| {
         try testing.expect(std.mem.find(u8, without, try arena.print("\n# {s}\n", .{name})) == null);
     }
@@ -279,9 +295,21 @@ test "jig section assembles base, optional agents, context, skills, docs, sandbo
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "jig-test-notes.md", .data = "Rules of the project.\n" });
     try tmp.dir.createDirPath(testing.io, "skills/pdf");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "skills/pdf/SKILL.md", .data = "---\nname: pdf\ndescription: PDF files.\n---\n" });
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "skills/pdf/SKILL.md", .data = "---\nname: pdf\ndescription: PDF files.\n---\n" },
+    );
     const with = try render(arena, try source.sections(arena, "You help.", true));
-    const order = [_][]const u8{ "\n# agents\n\nThe agents.", "\n# context\n", "Rules of the project.", "\n# directory\n", "\n# docs\n", "\n# sandbox\n", "\n# skills\n", "- pdf (" };
+    const order = [_][]const u8{
+        "\n# agents\n\nThe agents.",
+        "\n# context\n",
+        "Rules of the project.",
+        "\n# directory\n",
+        "\n# docs\n",
+        "\n# sandbox\n",
+        "\n# skills\n",
+        "- pdf (",
+    };
     var at: usize = 0;
     for (order) |part| {
         errdefer std.debug.print("missing or out of order: {s}\n{s}\n", .{ part, with });
@@ -296,7 +324,11 @@ test "the built-in tools have their guidelines, one bullet each" {
 
     var offered: tools.Set = .empty;
     for (tools.builtin) |tool| {
-        try offered.put(arena, tool.name, .{ .description = tool.description, .parameters_json = tool.parameters_json, .prompt = tool.prompt });
+        try offered.put(
+            arena,
+            tool.name,
+            .{ .description = tool.description, .parameters_json = tool.parameters_json, .prompt = tool.prompt },
+        );
     }
     try testing.expectEqualStrings(
         \\<section name="jig">
@@ -308,7 +340,8 @@ test "the built-in tools have their guidelines, one bullet each" {
         \\- Bash commands are killed when their timeout expires (default: 120 seconds).
         \\- Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.
         \\- Run long bash commands with `background=true`, and check on them with job. An event arrives when a job ends.
-        \\- Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and `JIG_THINKING`.
+    ++ "\n- Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and " ++
+        "`JIG_THINKING`.\n" ++
         \\
         \\## edit
         \\

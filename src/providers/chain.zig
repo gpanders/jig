@@ -107,7 +107,14 @@ fn scanLink(scanner: *std.json.Scanner, json: []const u8, kind: []const u8) !?Li
 /// the request fields that the server keeps with a stored reply.
 /// `writeMessage(scratch, json, message, model)` writes the parts of a
 /// message as the full history sends them.
-pub fn find(scratch: Allocator, request: provider.Request, chain: *Chain, kind: []const u8, fixed: []const u8, comptime writeMessage: anytype) Error!usize {
+pub fn find(
+    scratch: Allocator,
+    request: provider.Request,
+    chain: *Chain,
+    kind: []const u8,
+    fixed: []const u8,
+    comptime writeMessage: anytype,
+) Error!usize {
     var buffer: [1024]u8 = undefined;
     var hashing: std.Io.Writer.Hashing(Sha256) = .initHasher(.init(.{}), &buffer);
     hashPart(&hashing.hasher, &chain.account);
@@ -192,10 +199,23 @@ const testing = std.testing;
 
 test "a link is read only from the last item of a state, with the items before it" {
     const cases = [_]struct { json: []const u8, kind: []const u8, link: ?Link }{
-        .{ .json = "[{\"type\":\"thinking\",\"thinking\":\"x\"},{\"type\":\"thread\",\"id\":\"m1\",\"digest\":\"ab\"}]", .kind = "thread", .link = .{ .id = "m1", .digest = "ab", .before = "{\"type\":\"thinking\",\"thinking\":\"x\"}" } },
-        .{ .json = "[{\"type\":\"thread\",\"id\":\"m1\",\"digest\":\"ab\"}]", .kind = "thread", .link = .{ .id = "m1", .digest = "ab", .before = "" } },
+        .{
+            .json = "[{\"type\":\"thinking\",\"thinking\":\"x\"},{\"type\":\"thread\",\"id\":\"m1\"," ++
+                "\"digest\":\"ab\"}]",
+            .kind = "thread",
+            .link = .{ .id = "m1", .digest = "ab", .before = "{\"type\":\"thinking\",\"thinking\":\"x\"}" },
+        },
+        .{
+            .json = "[{\"type\":\"thread\",\"id\":\"m1\",\"digest\":\"ab\"}]",
+            .kind = "thread",
+            .link = .{ .id = "m1", .digest = "ab", .before = "" },
+        },
         .{ .json = "[{\"type\":\"thread\",\"id\":\"m1\",\"digest\":\"ab\"}]", .kind = "response", .link = null },
-        .{ .json = "[{\"type\":\"thread\",\"id\":\"m1\",\"digest\":\"ab\"},{\"type\":\"thinking\"}]", .kind = "thread", .link = null },
+        .{
+            .json = "[{\"type\":\"thread\",\"id\":\"m1\",\"digest\":\"ab\"},{\"type\":\"thinking\"}]",
+            .kind = "thread",
+            .link = null,
+        },
         .{ .json = "[{\"type\":\"thread\",\"id\":\"m1\",\"digest\":\"ab\"}", .kind = "thread", .link = null },
         .{ .json = "[]", .kind = "thread", .link = null },
     };

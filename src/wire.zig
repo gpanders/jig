@@ -135,7 +135,11 @@ pub fn readRequest(
         },
         .press => .{ .press = try fromValue(u32, arena, envelope.params) },
         .run_action => .{
-            .run_action = try own(gpa, @FieldType(Request.Method, "run_action"), try fromValue(@FieldType(Request.Method, "run_action"), arena, envelope.params)),
+            .run_action = try own(
+                gpa,
+                @FieldType(Request.Method, "run_action"),
+                try fromValue(@FieldType(Request.Method, "run_action"), arena, envelope.params),
+            ),
         },
         .dialog_reply => .{
             .dialog_reply = try (try fromValue(dialogs.Reply, arena, envelope.params)).dupe(gpa),
@@ -145,10 +149,18 @@ pub fn readRequest(
         },
         .new_session => .new_session,
         .switch_session => .{
-            .switch_session = try own(gpa, @FieldType(Request.Method, "switch_session"), try fromValue(@FieldType(Request.Method, "switch_session"), arena, envelope.params)),
+            .switch_session = try own(
+                gpa,
+                @FieldType(Request.Method, "switch_session"),
+                try fromValue(@FieldType(Request.Method, "switch_session"), arena, envelope.params),
+            ),
         },
         .sandbox_run => .{
-            .sandbox_run = try own(gpa, protocol.ui.SandboxRun, try fromValue(protocol.ui.SandboxRun, arena, envelope.params)),
+            .sandbox_run = try own(
+                gpa,
+                protocol.ui.SandboxRun,
+                try fromValue(protocol.ui.SandboxRun, arena, envelope.params),
+            ),
         },
         .interrupt => .interrupt,
         .restart => .restart,
@@ -223,12 +235,24 @@ pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError
         const result_value = value.object.get("result");
         if (value.object.get("error")) |error_value| {
             if (result_value != null) return unreadable;
-            const failure = fromValue(struct { code: []const u8, message: []const u8 = "" }, arena, error_value) catch |err| switch (err) {
+            const failure = fromValue(
+                struct { code: []const u8, message: []const u8 = "" },
+                arena,
+                error_value,
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Invalid => return unreadable,
             };
-            const code = std.meta.stringToEnum(protocol.core.Response.Error.Code, failure.code) orelse return unreadable;
-            return .{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = code, .message = try gpa.dupe(u8, failure.message) } } } };
+            const code = std.meta.stringToEnum(
+                protocol.core.Response.Error.Code,
+                failure.code,
+            ) orelse return unreadable;
+            return .{
+                .response = .{
+                    .id = id,
+                    .outcome = .{ .err = .{ .code = code, .message = try gpa.dupe(u8, failure.message) } },
+                },
+            };
         }
         const given = result_value orelse return unreadable;
         const result: Result = switch (of) {
@@ -458,13 +482,74 @@ test "every message is one line and reads back as the same message" {
         },
     };
     const messages = [_]Message{
-        .{ .response = .{ .id = 7, .outcome = .{ .result = .{ .attach = .{ .model = "kimi", .level = .high, .cwd = "/work dir", .home = "/home/u", .options = "{\"cursor\":{\"blink\":false}}" } } } } },
-        .{ .response = .{ .id = 8, .outcome = .{ .result = .{ .attach = .{ .model = "plain", .level = null, .cwd = "/", .models = &.{ .{ .name = "fake/plain" }, .{ .name = "fake/wide", .levels = &.{ .off, .high }, .cost = .{ .input = 1.5, .output = 6 } } } } } } } },
+        .{
+            .response = .{
+                .id = 7,
+                .outcome = .{
+                    .result = .{
+                        .attach = .{
+                            .model = "kimi",
+                            .level = .high,
+                            .cwd = "/work dir",
+                            .home = "/home/u",
+                            .options = "{\"cursor\":{\"blink\":false}}",
+                        },
+                    },
+                },
+            },
+        },
+        .{
+            .response = .{
+                .id = 8,
+                .outcome = .{
+                    .result = .{
+                        .attach = .{
+                            .model = "plain",
+                            .level = null,
+                            .cwd = "/",
+                            .models = &.{
+                                .{ .name = "fake/plain" },
+                                .{
+                                    .name = "fake/wide",
+                                    .levels = &.{ .off, .high },
+                                    .cost = .{ .input = 1.5, .output = 6 },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
         .{ .response = .{ .id = 2, .outcome = .{ .result = .submit } } },
-        .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_run = .{ .verdict = .allow, .path = "/usr/bin/jj", .profile = "(version 1)", .env = &.{"JJ_EDITOR=vi"} } } } } },
-        .{ .response = .{ .id = 13, .outcome = .{ .result = .{ .sandbox_run = .{ .verdict = .deny, .reason = tricky } } } } },
+        .{
+            .response = .{
+                .id = 12,
+                .outcome = .{
+                    .result = .{
+                        .sandbox_run = .{
+                            .verdict = .allow,
+                            .path = "/usr/bin/jj",
+                            .profile = "(version 1)",
+                            .env = &.{"JJ_EDITOR=vi"},
+                        },
+                    },
+                },
+            },
+        },
+        .{
+            .response = .{
+                .id = 13,
+                .outcome = .{ .result = .{ .sandbox_run = .{ .verdict = .deny, .reason = tricky } } },
+            },
+        },
         .{ .response = .{ .id = 14, .outcome = .{ .result = .{ .list_sessions = &.{
-            .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir", .mtime_ms = 1_794_000_000_000, .preview = tricky, .locked = false },
+            .{
+                .id = "20260102T030405-0123abcd",
+                .cwd = "/work dir",
+                .mtime_ms = 1_794_000_000_000,
+                .preview = tricky,
+                .locked = false,
+            },
             .{ .id = "20260102T030406-00000000", .cwd = "/", .mtime_ms = 0, .preview = "", .locked = true },
         } } } } },
         .{ .response = .{ .id = 15, .outcome = .{ .result = .new_session } } },
@@ -482,10 +567,26 @@ test "every message is one line and reads back as the same message" {
         .{ .thinking_delta = "hm" },
         .{ .tool_call = .{ .id = "call-1", .name = "bash", .summary = block, .expanded = block } },
         .{ .tool_call = .{ .id = "", .name = "", .summary = .{} } },
-        .{ .tool_start = .{ .call_id = "call-1", .started_ms = 1_794_000_000_123, .actions = &.{ .{ .name = "bash.stop", .label = "stop" }, .{ .name = "bash.background", .label = "run in background" } } } },
+        .{
+            .tool_start = .{
+                .call_id = "call-1",
+                .started_ms = 1_794_000_000_123,
+                .actions = &.{
+                    .{ .name = "bash.stop", .label = "stop" },
+                    .{ .name = "bash.background", .label = "run in background" },
+                },
+            },
+        },
         .{ .tool_start = .{ .call_id = "call-2", .started_ms = 0, .actions = &.{} } },
         .{ .tool_output = .{ .call_id = "call-1", .text = "line 1\n" } },
-        .{ .tool_result = .{ .call_id = "call-1", .is_error = true, .summary = .{ .text = "short" }, .expanded = block } },
+        .{
+            .tool_result = .{
+                .call_id = "call-1",
+                .is_error = true,
+                .summary = .{ .text = "short" },
+                .expanded = block,
+            },
+        },
         .{ .notice = .{ .kind = .err, .text = tricky } },
         .{ .notice = .{ .kind = .interrupted, .text = "interrupted" } },
         .{ .notice = .{ .kind = .info, .text = "kimi" } },
@@ -493,9 +594,19 @@ test "every message is one line and reads back as the same message" {
         .{ .session = .{ .id = "", .cwd = "/" } },
         .{ .selection = .{ .model = "kimi", .level = .off } },
         .{ .selection = .{ .model = "plain", .level = null } },
-        .{ .bindings = &.{ .{ .id = 1, .key = "ctrl+y", .action = "tui:copy_to_prompt", .args = "{\"as\":\"rendered\"}" }, .{ .id = 4_000_000_000, .key = "f5", .action = "" } } },
+        .{
+            .bindings = &.{
+                .{ .id = 1, .key = "ctrl+y", .action = "tui:copy_to_prompt", .args = "{\"as\":\"rendered\"}" },
+                .{ .id = 4_000_000_000, .key = "f5", .action = "" },
+            },
+        },
         .{ .bindings = &.{} },
-        .{ .actions = &.{ .{ .name = "bash.stop", .label = "stop" }, .{ .name = "interrupt", .label = "interrupt", .description = tricky } } },
+        .{
+            .actions = &.{
+                .{ .name = "bash.stop", .label = "stop" },
+                .{ .name = "interrupt", .label = "interrupt", .description = tricky },
+            },
+        },
         .{ .actions = &.{} },
         .{ .options = "{\"footer\":[[\"~\"]]}" },
         .{ .status = .idle },
@@ -576,15 +687,27 @@ test "every request is one line and reads back as the same request, with the cha
         .{ .id = 5, .from = other, .method = .{ .set_model = "kimi-k2.6" } },
         .{ .id = 15, .from = other, .method = .{ .set_thinking = .high } },
         .{ .id = 7, .from = other, .method = .{ .press = 4_000_000_000 } },
-        .{ .id = 20, .from = other, .method = .{ .run_action = .{ .name = "compact", .args_json = "{\"instructions\":\"short\"}" } } },
+        .{
+            .id = 20,
+            .from = other,
+            .method = .{ .run_action = .{ .name = "compact", .args_json = "{\"instructions\":\"short\"}" } },
+        },
         .{ .id = 8, .from = other, .method = .{ .dialog_reply = .{ .id = 4, .answer = .{ .confirm = true } } } },
         .{ .id = 10, .from = other, .method = .{ .dialog_reply = .{ .id = 5, .answer = .{ .select = 1 } } } },
         .{ .id = 12, .from = other, .method = .{ .dialog_reply = .{ .id = 6, .answer = .{ .input = tricky } } } },
         .{ .id = 13, .from = other, .method = .{ .dialog_reply = .{ .id = 7, .answer = .cancel } } },
         .{ .id = 17, .from = other, .method = .{ .list_sessions = .{ .all = true } } },
         .{ .id = 18, .from = other, .method = .new_session },
-        .{ .id = 19, .from = other, .method = .{ .switch_session = .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir" } } },
-        .{ .id = 11, .from = other, .method = .{ .sandbox_run = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } } },
+        .{
+            .id = 19,
+            .from = other,
+            .method = .{ .switch_session = .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir" } },
+        },
+        .{
+            .id = 11,
+            .from = other,
+            .method = .{ .sandbox_run = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } },
+        },
         .{ .id = std.math.maxInt(protocol.RequestId), .from = other, .method = .interrupt },
     };
     for (requests) |request| {
@@ -736,8 +859,18 @@ test "a failed allocation while a message is read leaks nothing" {
     const block: protocol.core.Block = .{ .text = "ab", .runs = &.{.{ .start = 0, .len = 2, .style = .{} }} };
     const messages = [_]Message{
         .{ .tool_result = .{ .call_id = "call-1", .is_error = false, .summary = block, .expanded = block } },
-        .{ .response = .{ .id = 1, .outcome = .{ .result = .{ .attach = .{ .model = "m", .level = .low, .cwd = "/w" } } } } },
-        .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_run = .{ .verdict = .allow, .path = "/p", .env = &.{"A=b"} } } } } },
+        .{
+            .response = .{
+                .id = 1,
+                .outcome = .{ .result = .{ .attach = .{ .model = "m", .level = .low, .cwd = "/w" } } },
+            },
+        },
+        .{
+            .response = .{
+                .id = 12,
+                .outcome = .{ .result = .{ .sandbox_run = .{ .verdict = .allow, .path = "/p", .env = &.{"A=b"} } } },
+            },
+        },
         .{ .response = .{ .id = 2, .outcome = .{ .err = .{ .code = .busy, .message = "later" } } } },
     };
     for (messages) |message| {
@@ -749,7 +882,9 @@ test "a failed allocation while a message is read leaks nothing" {
 /// The methods of requests that wait, by their id. A response takes its
 /// request away.
 const Waiting = struct {
-    methods: [11]?std.meta.Tag(Request.Method) = .{ .submit, .attach, .interrupt, .restart, .restart, .submit, .submit, .attach, .restart, .submit, .submit },
+    methods: [11]?std.meta.Tag(
+        Request.Method,
+    ) = .{ .submit, .attach, .interrupt, .restart, .restart, .submit, .submit, .attach, .restart, .submit, .submit },
 
     fn of(ctx: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
         const self: *Waiting = @ptrCast(@alignCast(ctx.?));
@@ -776,7 +911,19 @@ test "wire response settles request once and fails on unreadable result" {
         "{\"id\":9,\"result\":null}",
         "{\"id\":10,\"result\":null,\"error\":null}",
     };
-    const codes = [_]?protocol.core.Response.Error.Code{ .busy, .unreadable, .unreadable, .unreadable, null, .unreadable, .unreadable, .unreadable, .unreadable, null, .unreadable };
+    const codes = [_]?protocol.core.Response.Error.Code{
+        .busy,
+        .unreadable,
+        .unreadable,
+        .unreadable,
+        null,
+        .unreadable,
+        .unreadable,
+        .unreadable,
+        .unreadable,
+        null,
+        .unreadable,
+    };
     for (lines, codes, 0..) |line, code, id| {
         const message = try readMessage(testing.allocator, line, methods);
         defer message.deinit(testing.allocator);

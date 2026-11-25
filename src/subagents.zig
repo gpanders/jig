@@ -48,7 +48,14 @@ pub const general_prompt =
 /// points into `arena`.
 pub const Spawner = struct {
     ctx: *anyopaque,
-    run: *const fn (ctx: *anyopaque, arena: Allocator, call_id: []const u8, hidden: bool, definition: *const Definition, task: []const u8) tools.Result,
+    run: *const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        call_id: []const u8,
+        hidden: bool,
+        definition: *const Definition,
+        task: []const u8,
+    ) tools.Result,
 };
 
 /// The definitions that the `agent` tool can start. `spawner` is set
@@ -87,7 +94,9 @@ const description =
 ;
 
 const guidelines: []const []const u8 = &.{
-    "Hand a task to a subagent when it needs many reads or searches whose output you do not need to keep, or when parts of the work do not depend on each other. Call agent several times in one reply to run them at the same time.",
+    "Hand a task to a subagent when it needs many reads or searches whose output you do not need to keep, or when " ++
+        "parts of the work do not depend on each other. Call agent several times in one reply to run them at the " ++
+        "same time.",
     "Say in the prompt all that the subagent needs: the goal, the files and what to return.",
     "The section Agents lists the agents you can start.",
 };
@@ -111,7 +120,12 @@ fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, a
     return spawner.run(spawner.ctx, arena, ctx.call_id, ctx.hidden, definition, args.prompt.value);
 }
 
-fn render(_: *const tools.Tool, _: tools.RenderContext, arena: Allocator, args_json: []const u8) Allocator.Error!?tools.RenderedCall {
+fn render(
+    _: *const tools.Tool,
+    _: tools.RenderContext,
+    arena: Allocator,
+    args_json: []const u8,
+) Allocator.Error!?tools.RenderedCall {
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return .{ .summary = try tools.content.text(arena, args_json) };
     const name = if (args.agent) |agent| agent.value else general.name;
@@ -124,7 +138,11 @@ fn render(_: *const tools.Tool, _: tools.RenderContext, arena: Allocator, args_j
 /// The places of agents when `init.lua` does not change them, highest
 /// priority first: the project's `.agents/agents`, then the data directory,
 /// the config directory and `~/.agents/agents`.
-pub fn defaults(arena: Allocator, env: *const std.process.Environ.Map, config_dir: ?[]const u8) Allocator.Error![]const []const u8 {
+pub fn defaults(
+    arena: Allocator,
+    env: *const std.process.Environ.Map,
+    config_dir: ?[]const u8,
+) Allocator.Error![]const []const u8 {
     return skills.places(arena, env, config_dir, "agents");
 }
 
@@ -163,7 +181,13 @@ pub fn find(io: Io, arena: Allocator, dirs: []const []const u8) Allocator.Error!
             } else null;
             if (known) |other| {
                 if (try skills.samePlace(io, arena, other.path, path)) continue;
-                try notices.append(arena, try arena.print("the agent {s} is in more than one place; using {s}, not {s}", .{ other.name, other.path, path }));
+                try notices.append(
+                    arena,
+                    try arena.print(
+                        "the agent {s} is in more than one place; using {s}, not {s}",
+                        .{ other.name, other.path, path },
+                    ),
+                );
                 continue;
             }
             try definitions.append(arena, definition);
@@ -186,7 +210,13 @@ const Front = struct {
 };
 
 /// The agent of one file. `stem` names it when the file does not.
-fn parse(arena: Allocator, text: []const u8, stem: []const u8, path: []const u8, notices: *std.ArrayList([]const u8)) Allocator.Error!Definition {
+fn parse(
+    arena: Allocator,
+    text: []const u8,
+    stem: []const u8,
+    path: []const u8,
+    notices: *std.ArrayList([]const u8),
+) Allocator.Error!Definition {
     const front = skills.frontMatter(Front, text);
     var definition: Definition = .{
         .name = front.name orelse stem,
@@ -198,7 +228,13 @@ fn parse(arena: Allocator, text: []const u8, stem: []const u8, path: []const u8,
     if (front.tools) |list| definition.tools = try toolList(arena, list);
     if (front.thinking) |level| {
         definition.thinking = std.meta.stringToEnum(models.Level, level) orelse thinking: {
-            try notices.append(arena, try arena.print("the agent {s} has the thinking level {s}, which is not known; it uses the level of the session", .{ definition.name, level }));
+            try notices.append(
+                arena,
+                try arena.print(
+                    "the agent {s} has the thinking level {s}, which is not known; it uses the level of the session",
+                    .{ definition.name, level },
+                ),
+            );
             break :thinking null;
         };
     }

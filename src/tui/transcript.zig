@@ -383,10 +383,22 @@ fn freeActions(gpa: std.mem.Allocator, actions: []const protocol.core.Action) vo
 const testing = std.testing;
 
 fn makeCall(gpa: std.mem.Allocator, id: []const u8) !protocol.core.Message {
-    return .{ .tool_call = .{ .id = try gpa.dupe(u8, id), .name = try gpa.dupe(u8, "bash"), .summary = try .init(gpa, &.{.{ .text = id }}) } };
+    return .{
+        .tool_call = .{
+            .id = try gpa.dupe(u8, id),
+            .name = try gpa.dupe(u8, "bash"),
+            .summary = try .init(gpa, &.{.{ .text = id }}),
+        },
+    };
 }
 
-fn makeResult(gpa: std.mem.Allocator, id: []const u8, summary: []const u8, expanded: []const u8, is_error: bool) !protocol.core.Message {
+fn makeResult(
+    gpa: std.mem.Allocator,
+    id: []const u8,
+    summary: []const u8,
+    expanded: []const u8,
+    is_error: bool,
+) !protocol.core.Message {
     return .{ .tool_result = .{
         .call_id = try gpa.dupe(u8, id),
         .is_error = is_error,
@@ -526,7 +538,9 @@ test "tool start keeps start time and actions until result or frees strings if u
     try testing.expectEqual(null, transcript.items.items[0].tool.started_ms);
     const actions = try gpa.alloc(protocol.core.Action, 1);
     actions[0] = .{ .name = try gpa.dupe(u8, "stop"), .label = try gpa.dupe(u8, "Stop") };
-    transcript.apply(.{ .tool_start = .{ .call_id = try gpa.dupe(u8, "call-1"), .started_ms = 1000, .actions = actions } });
+    transcript.apply(
+        .{ .tool_start = .{ .call_id = try gpa.dupe(u8, "call-1"), .started_ms = 1000, .actions = actions } },
+    );
     const tool = transcript.items.items[0].tool;
     try testing.expectEqual(@as(?i64, 1000), tool.started_ms);
     try testing.expectEqualStrings("stop", tool.actions[0].name);
@@ -534,7 +548,15 @@ test "tool start keeps start time and actions until result or frees strings if u
     transcript.apply(try makeResult(gpa, "call-1", "done", "out", false));
     try testing.expectEqual(0, transcript.items.items[0].tool.actions.len);
 
-    transcript.apply(.{ .tool_start = .{ .call_id = try gpa.dupe(u8, "gone"), .started_ms = 1, .actions = try gpa.alloc(protocol.core.Action, 0) } });
+    transcript.apply(
+        .{
+            .tool_start = .{
+                .call_id = try gpa.dupe(u8, "gone"),
+                .started_ms = 1,
+                .actions = try gpa.alloc(protocol.core.Action, 0),
+            },
+        },
+    );
 }
 
 fn makeOutput(gpa: std.mem.Allocator, id: []const u8, text: []const u8) !protocol.core.Message {

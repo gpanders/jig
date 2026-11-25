@@ -96,7 +96,15 @@ pub const Record = struct {
         };
         if (found.denials.items.len == max_denials) return;
         for (found.denials.items) |known| {
-            if (std.mem.eql(u8, known.operation, denial.operation) and std.mem.eql(u8, known.target, denial.target) and std.mem.eql(u8, known.process, denial.process)) return;
+            if (std.mem.eql(
+                u8,
+                known.operation,
+                denial.operation,
+            ) and std.mem.eql(
+                u8,
+                known.target,
+                denial.target,
+            ) and std.mem.eql(u8, known.process, denial.process)) return;
         }
         const arena = found.arena.allocator();
         const copy: Denial = .{
@@ -160,7 +168,11 @@ pub const Watch = struct {
         if (!builtin.os.tag.isDarwin()) return error.Unsupported;
         const pid = std.c.getpid();
         var buffer: [128]u8 = undefined;
-        const predicate = try std.mem.print(&buffer, "sender == \"Sandbox\" AND eventMessage CONTAINS \"jig-{d}-\"", .{pid});
+        const predicate = try std.mem.print(
+            &buffer,
+            "sender == \"Sandbox\" AND eventMessage CONTAINS \"jig-{d}-\"",
+            .{pid},
+        );
         var process = try spawnLog(io, predicate);
         errdefer {
             process.stdin.?.close(io);
@@ -250,7 +262,12 @@ pub const Watch = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const Entry = struct { eventMessage: []const u8 = "" };
-        const entry = std.json.parseFromSliceLeaky(Entry, arena_state.allocator(), line, .{ .ignore_unknown_fields = true }) catch return;
+        const entry = std.json.parseFromSliceLeaky(
+            Entry,
+            arena_state.allocator(),
+            line,
+            .{ .ignore_unknown_fields = true },
+        ) catch return;
         const found = parse(entry.eventMessage, self.pid) orelse return;
         self.record.add(found.call, found.denial);
     }
@@ -284,7 +301,11 @@ test "log stream ends on EOF when parent writer closes" {
 
     var waited: usize = 0;
     while (waited < 2000) : (waited += 50) {
-        const found = try std.process.run(testing.allocator, io, .{ .argv = &.{ "/usr/bin/pgrep", "-f", "jig-test-input-closed" } });
+        const found = try std.process.run(
+            testing.allocator,
+            io,
+            .{ .argv = &.{ "/usr/bin/pgrep", "-f", "jig-test-input-closed" } },
+        );
         testing.allocator.free(found.stderr);
         testing.allocator.free(found.stdout);
         if (found.stdout.len == 0) return;

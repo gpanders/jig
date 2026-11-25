@@ -46,7 +46,12 @@ pub const Copy = enum {
 };
 
 /// `child` as a region of `source`.
-pub fn region(arena: Allocator, source: []const u8, child: vxfw.Widget, rendered: ?Rendered) Allocator.Error!vxfw.Widget {
+pub fn region(
+    arena: Allocator,
+    source: []const u8,
+    child: vxfw.Widget,
+    rendered: ?Rendered,
+) Allocator.Error!vxfw.Widget {
     const out = try arena.create(Region);
     out.* = .{ .source = source, .child = child, .rendered = rendered };
     return out.widget();
@@ -248,7 +253,10 @@ pub const Frame = struct {
                 if (next.pieces.len == 0) continue;
                 const start = source_map.startIn(next.pieces, part.start);
                 const end = source_map.endIn(next.pieces, part.end);
-                span = if (span) |found| .{ .start = @min(found.start, start), .end = @max(found.end, end) } else .{ .start = start, .end = end };
+                span = if (span) |found| .{
+                    .start = @min(found.start, start),
+                    .end = @max(found.end, end),
+                } else .{ .start = start, .end = end };
             }
             const found = span orelse continue;
             const widened = source_map.widen(from.origin.nodes, found);
@@ -262,7 +270,13 @@ pub const Frame = struct {
 
     /// Shows the cells that `selection` takes in reverse, where they are
     /// within `bounds` of `win`.
-    pub fn highlight(self: Frame, arena: Allocator, win: vaxis.Window, selection: Selection, bounds: Bounds) Allocator.Error!void {
+    pub fn highlight(
+        self: Frame,
+        arena: Allocator,
+        win: vaxis.Window,
+        selection: Selection,
+        bounds: Bounds,
+    ) Allocator.Error!void {
         for (try self.parts(arena, selection)) |part| {
             const placed = self.regions[part.region];
             if (placed.first() >= bounds.rows or placed.final() < 0) continue;
@@ -411,7 +425,9 @@ fn map(arena: Allocator, placed: Placed, through: i32) Allocator.Error!Mapped {
         while (list.items.len > 0 and blank(graphemes.items[list.items.len - 1])) _ = list.pop();
         for (list.items, graphemes.items[0..list.items.len]) |*cell, grapheme| {
             // A wrap leaves out the spaces and the newline where it broke.
-            while (at < source.len and std.ascii.isWhitespace(source[at]) and !std.mem.startsWith(u8, source[at..], grapheme)) at += 1;
+            while (at < source.len and std.ascii.isWhitespace(
+                source[at],
+            ) and !std.mem.startsWith(u8, source[at..], grapheme)) at += 1;
             cell.start = at;
             if (std.mem.startsWith(u8, source[at..], grapheme)) at += grapheme.len;
             cell.end = at;
@@ -453,7 +469,9 @@ const Drawn = struct {
     fn init(self: *Drawn, arena: Allocator, widget: vxfw.Widget, rows: u16, cols: u16) !void {
         vxfw.DrawContext.init(.wcwidth);
         try self.fixture.init(rows, cols);
-        const surface = try widget.draw(.{ .arena = arena, .min = .{}, .max = .{ .width = cols, .height = rows }, .cell_size = .{} });
+        const surface = try widget.draw(
+            .{ .arena = arena, .min = .{}, .max = .{ .width = cols, .height = rows }, .cell_size = .{} },
+        );
         surface.render(self.fixture.win, widget);
         self.frame = try .init(arena, &.{.{ .surface = surface }});
     }
@@ -465,7 +483,12 @@ const Drawn = struct {
 };
 
 fn textRegion(arena: Allocator, source: []const u8) !vxfw.Widget {
-    return region(arena, source, try view_text.text(arena, try arena.dupe(vaxis.Segment, &.{.{ .text = source }}), .{}, true), null);
+    return region(
+        arena,
+        source,
+        try view_text.text(arena, try arena.dupe(vaxis.Segment, &.{.{ .text = source }}), .{}, true),
+        null,
+    );
 }
 
 test "a selection inside one region copies its text as it was before it wrapped" {
@@ -477,11 +500,20 @@ test "a selection inside one region copies its text as it was before it wrapped"
     defer drawn.deinit();
 
     // "the quick" / "brown fox" / "jumps" / "over"
-    try testing.expectEqualStrings("quick brown fox jumps\nov", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 4 }, .head = .{ .row = 3, .col = 1 } }, .source));
+    try testing.expectEqualStrings(
+        "quick brown fox jumps\nov",
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 4 }, .head = .{ .row = 3, .col = 1 } }, .source),
+    );
     // Backwards gives the same text.
-    try testing.expectEqualStrings("quick brown", try drawn.frame.text(arena, .{ .anchor = .{ .row = 1, .col = 4 }, .head = .{ .row = 0, .col = 4 } }, .source));
+    try testing.expectEqualStrings(
+        "quick brown",
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 1, .col = 4 }, .head = .{ .row = 0, .col = 4 } }, .source),
+    );
     // Past the end of a row takes the rest of the row.
-    try testing.expectEqualStrings("fox jumps", try drawn.frame.text(arena, .{ .anchor = .{ .row = 1, .col = 6 }, .head = .{ .row = 2, .col = 9 } }, .source));
+    try testing.expectEqualStrings(
+        "fox jumps",
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 1, .col = 6 }, .head = .{ .row = 2, .col = 9 } }, .source),
+    );
 }
 
 test "word selection spans wrapped whitespace while region selection takes all text" {
@@ -493,10 +525,19 @@ test "word selection spans wrapped whitespace while region selection takes all t
     defer drawn.deinit();
 
     // "the quick" / "brown fox" / "jumps" / "over abcde" / "fghijkl"
-    try testing.expectEqualStrings("brown", try drawn.frame.text(arena, (try drawn.frame.word(arena, .{ .row = 1, .col = 2 })).?, .source));
-    try testing.expectEqualStrings("abcdefghijkl", try drawn.frame.text(arena, (try drawn.frame.word(arena, .{ .row = 4, .col = 0 })).?, .source));
+    try testing.expectEqualStrings(
+        "brown",
+        try drawn.frame.text(arena, (try drawn.frame.word(arena, .{ .row = 1, .col = 2 })).?, .source),
+    );
+    try testing.expectEqualStrings(
+        "abcdefghijkl",
+        try drawn.frame.text(arena, (try drawn.frame.word(arena, .{ .row = 4, .col = 0 })).?, .source),
+    );
     try testing.expect(try drawn.frame.word(arena, .{ .row = 0, .col = 3 }) == null);
-    try testing.expectEqualStrings("the quick brown fox jumps\nover abcdefghijkl", try drawn.frame.text(arena, drawn.frame.whole(.{ .row = 2, .col = 1 }).?, .source));
+    try testing.expectEqualStrings(
+        "the quick brown fox jumps\nover abcdefghijkl",
+        try drawn.frame.text(arena, drawn.frame.whole(.{ .row = 2, .col = 1 }).?, .source),
+    );
 }
 
 test "selection across regions copies each region in order without gaps" {
@@ -513,9 +554,15 @@ test "selection across regions copies each region in order without gaps" {
     try drawn.init(arena, column.widget(), 2, 20);
     defer drawn.deinit();
 
-    try testing.expectEqualStrings("two\nthree", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 6 }, .head = .{ .row = 1, .col = 6 } }, .source));
+    try testing.expectEqualStrings(
+        "two\nthree",
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 6 }, .head = .{ .row = 1, .col = 6 } }, .source),
+    );
     // From a mark, the selection starts with the region beside it.
-    try testing.expectEqualStrings("one two\nthree four", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 1, .col = 19 } }, .source));
+    try testing.expectEqualStrings(
+        "one two\nthree four",
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 1, .col = 19 } }, .source),
+    );
 }
 
 test "a selection inside one of two regions side by side stays in it" {
@@ -529,7 +576,10 @@ test "a selection inside one of two regions side by side stays in it" {
     defer drawn.deinit();
 
     // "aaa" / "bbb" in the left four columns, "zzz" in the right four.
-    try testing.expectEqualStrings("aaa bbb", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 1, .col = 2 } }, .source));
+    try testing.expectEqualStrings(
+        "aaa bbb",
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 1, .col = 2 } }, .source),
+    );
 }
 
 test "prefix spans indent wrapped rows and stay excluded from selection" {
@@ -549,7 +599,10 @@ test "prefix spans indent wrapped rows and stay excluded from selection" {
     try testing.expectEqualStrings("1\u{2502} aaa", try drawn.fixture.row(0, arena));
     try testing.expectEqualStrings("   bbb", try drawn.fixture.row(1, arena));
     try testing.expectEqualStrings("2\u{2502} ccc", try drawn.fixture.row(2, arena));
-    try testing.expectEqualStrings("aaa bbb\nccc", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 2, .col = 5 } }, .source));
+    try testing.expectEqualStrings(
+        "aaa bbb\nccc",
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 2, .col = 5 } }, .source),
+    );
 }
 
 fn markdownWidget(arena: Allocator, text: []const u8) !vxfw.Widget {
@@ -565,9 +618,22 @@ test "a cell of a table that fits is a region of its own" {
     defer drawn.deinit();
 
     // "a.zig │   12"
-    try testing.expectEqualStrings("a.zig", try drawn.frame.text(arena, .{ .anchor = .{ .row = 2, .col = 0 }, .head = .{ .row = 2, .col = 4 } }, .source));
-    try testing.expectEqualStrings("| a.zig | 12 |", try drawn.frame.text(arena, .{ .anchor = .{ .row = 2, .col = 0 }, .head = .{ .row = 2, .col = 12 } }, .source));
-    try testing.expectEqualStrings("a.zig\n12", try drawn.frame.text(arena, .{ .anchor = .{ .row = 2, .col = 0 }, .head = .{ .row = 2, .col = 12 } }, .rendered));
+    try testing.expectEqualStrings(
+        "a.zig",
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 2, .col = 0 }, .head = .{ .row = 2, .col = 4 } }, .source),
+    );
+    try testing.expectEqualStrings(
+        "| a.zig | 12 |",
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 2, .col = 0 }, .head = .{ .row = 2, .col = 12 } }, .source),
+    );
+    try testing.expectEqualStrings(
+        "a.zig\n12",
+        try drawn.frame.text(
+            arena,
+            .{ .anchor = .{ .row = 2, .col = 0 }, .head = .{ .row = 2, .col = 12 } },
+            .rendered,
+        ),
+    );
 }
 
 test "a blank line separates the source of rendered text from other text" {
@@ -601,14 +667,63 @@ test "a selection of rendered markdown copies its source" {
         try drawn.init(arena, try markdownWidget(arena, md), 2, 80);
         defer drawn.deinit();
         // "Some bold, it, code, del and a link."
-        try testing.expectEqualStrings(md, try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 0, .col = 79 } }, .source));
-        try testing.expectEqualStrings("**bold**", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 5 }, .head = .{ .row = 0, .col = 8 } }, .source));
-        try testing.expectEqualStrings("ol", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 6 }, .head = .{ .row = 0, .col = 7 } }, .source));
-        try testing.expectEqualStrings("`code`", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 15 }, .head = .{ .row = 0, .col = 18 } }, .source));
-        try testing.expectEqualStrings("[a link](https://example.com)", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 29 }, .head = .{ .row = 0, .col = 34 } }, .source));
+        try testing.expectEqualStrings(
+            md,
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 0, .col = 79 } },
+                .source,
+            ),
+        );
+        try testing.expectEqualStrings(
+            "**bold**",
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 0, .col = 5 }, .head = .{ .row = 0, .col = 8 } },
+                .source,
+            ),
+        );
+        try testing.expectEqualStrings(
+            "ol",
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 0, .col = 6 }, .head = .{ .row = 0, .col = 7 } },
+                .source,
+            ),
+        );
+        try testing.expectEqualStrings(
+            "`code`",
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 0, .col = 15 }, .head = .{ .row = 0, .col = 18 } },
+                .source,
+            ),
+        );
+        try testing.expectEqualStrings(
+            "[a link](https://example.com)",
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 0, .col = 29 }, .head = .{ .row = 0, .col = 34 } },
+                .source,
+            ),
+        );
         // Part of one construct and all of another.
-        try testing.expectEqualStrings("ld**, *it*", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 7 }, .head = .{ .row = 0, .col = 12 } }, .source));
-        try testing.expectEqualStrings("bold, it", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 5 }, .head = .{ .row = 0, .col = 12 } }, .rendered));
+        try testing.expectEqualStrings(
+            "ld**, *it*",
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 0, .col = 7 }, .head = .{ .row = 0, .col = 12 } },
+                .source,
+            ),
+        );
+        try testing.expectEqualStrings(
+            "bold, it",
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 0, .col = 5 }, .head = .{ .row = 0, .col = 12 } },
+                .rendered,
+            ),
+        );
     }
 
     {
@@ -617,8 +732,22 @@ test "a selection of rendered markdown copies its source" {
         try drawn.init(arena, try markdownWidget(arena, md), 2, 80);
         defer drawn.deinit();
         // "bold link"
-        try testing.expectEqualStrings("**bold**", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 0, .col = 3 } }, .source));
-        try testing.expectEqualStrings(md, try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 0, .col = 8 } }, .source));
+        try testing.expectEqualStrings(
+            "**bold**",
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 0, .col = 3 } },
+                .source,
+            ),
+        );
+        try testing.expectEqualStrings(
+            md,
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 0, .col = 8 } },
+                .source,
+            ),
+        );
     }
 
     {
@@ -641,20 +770,68 @@ test "a selection of rendered markdown copies its source" {
         try drawn.init(arena, try markdownWidget(arena, md), 20, 80);
         defer drawn.deinit();
         // Title / blank / item / item / blank / quote / blank / rule / blank / zig / code / code
-        try testing.expectEqualStrings(md, try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 19, .col = 79 } }, .source));
-        try testing.expectEqualStrings("# Title", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 0, .col = 4 } }, .source));
-        try testing.expectEqualStrings("- first **item**\n- second `item`", try drawn.frame.text(arena, .{ .anchor = .{ .row = 2, .col = 0 }, .head = .{ .row = 3, .col = 20 } }, .source));
-        try testing.expectEqualStrings("> quoted line", try drawn.frame.text(arena, .{ .anchor = .{ .row = 5, .col = 0 }, .head = .{ .row = 5, .col = 20 } }, .source));
-        try testing.expectEqualStrings("const x = 1;", try drawn.frame.text(arena, .{ .anchor = .{ .row = 10, .col = 2 }, .head = .{ .row = 10, .col = 13 } }, .source));
-        try testing.expectEqualStrings("```zig\nconst x = 1;\nconst y = 2;\n```", try drawn.frame.text(arena, .{ .anchor = .{ .row = 9, .col = 0 }, .head = .{ .row = 11, .col = 13 } }, .source));
+        try testing.expectEqualStrings(
+            md,
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 19, .col = 79 } },
+                .source,
+            ),
+        );
+        try testing.expectEqualStrings(
+            "# Title",
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 0, .col = 4 } },
+                .source,
+            ),
+        );
+        try testing.expectEqualStrings(
+            "- first **item**\n- second `item`",
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 2, .col = 0 }, .head = .{ .row = 3, .col = 20 } },
+                .source,
+            ),
+        );
+        try testing.expectEqualStrings(
+            "> quoted line",
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 5, .col = 0 }, .head = .{ .row = 5, .col = 20 } },
+                .source,
+            ),
+        );
+        try testing.expectEqualStrings(
+            "const x = 1;",
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 10, .col = 2 }, .head = .{ .row = 10, .col = 13 } },
+                .source,
+            ),
+        );
+        try testing.expectEqualStrings(
+            "```zig\nconst x = 1;\nconst y = 2;\n```",
+            try drawn.frame.text(
+                arena,
+                .{ .anchor = .{ .row = 9, .col = 0 }, .head = .{ .row = 11, .col = 13 } },
+                .source,
+            ),
+        );
     }
 }
 
 /// Examples of the CommonMark spec whose start or end a selection cannot
 /// reach, so that copying all that they show leaves it out.
 const unreachable_ends = [_]struct { why: enum { rule, nothing_shown, tab_after_marker }, examples: []const u32 }{
-    .{ .why = .rule, .examples = &.{ 11, 43, 47, 50, 51, 52, 53, 54, 61, 77, 85, 88, 92, 94, 96, 98, 99, 100, 101, 115, 234 } },
-    .{ .why = .nothing_shown, .examples = &.{ 40, 79, 126, 129, 130, 138, 237, 239, 240, 280, 284, 334, 484, 487, 581 } },
+    .{
+        .why = .rule,
+        .examples = &.{ 11, 43, 47, 50, 51, 52, 53, 54, 61, 77, 85, 88, 92, 94, 96, 98, 99, 100, 101, 115, 234 },
+    },
+    .{
+        .why = .nothing_shown,
+        .examples = &.{ 40, 79, 126, 129, 130, 138, 237, 239, 240, 280, 284, 334, 484, 487, 581 },
+    },
     .{ .why = .tab_after_marker, .examples = &.{6} },
 };
 
@@ -663,13 +840,22 @@ test "a selection of all of rendered markdown copies all of its source" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const Example = struct { markdown: []const u8, example: u32 };
-    const examples = try std.json.parseFromSliceLeaky([]const Example, arena, @embedFile("../testdata/commonmark/spec.json"), .{ .ignore_unknown_fields = true });
+    const examples = try std.json.parseFromSliceLeaky(
+        []const Example,
+        arena,
+        @embedFile("../testdata/commonmark/spec.json"),
+        .{ .ignore_unknown_fields = true },
+    );
     var failed: usize = 0;
     for (examples) |example| {
         var drawn: Drawn = undefined;
         try drawn.init(arena, try markdownWidget(arena, example.markdown), 60, 80);
         defer drawn.deinit();
-        const copied = try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 59, .col = 79 } }, .source);
+        const copied = try drawn.frame.text(
+            arena,
+            .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 59, .col = 79 } },
+            .source,
+        );
         const want = std.mem.trim(u8, example.markdown, " \t\n");
         const matches = std.mem.eql(u8, want, std.mem.trim(u8, copied, " \t\n"));
         const listed = for (unreachable_ends) |group| {
@@ -677,7 +863,10 @@ test "a selection of all of rendered markdown copies all of its source" {
         } else false;
         if (matches == listed) {
             failed += 1;
-            std.debug.print("example {d} (listed: {}):\n{s}\n--- copied:\n{s}\n", .{ example.example, listed, example.markdown, copied });
+            std.debug.print(
+                "example {d} (listed: {}):\n{s}\n--- copied:\n{s}\n",
+                .{ example.example, listed, example.markdown, copied },
+            );
         }
     }
     try testing.expectEqual(0, failed);
@@ -693,7 +882,10 @@ test "a cell of a table that does not fit wraps after its head and copies as one
 
     try testing.expectEqualStrings("name: a", std.mem.trimEnd(u8, try drawn.fixture.row(0, arena), " "));
     try testing.expectEqualStrings("      long", std.mem.trimEnd(u8, try drawn.fixture.row(1, arena), " "));
-    try testing.expectEqualStrings("a long name", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 6 }, .head = .{ .row = 2, .col = 10 } }, .source));
+    try testing.expectEqualStrings(
+        "a long name",
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 6 }, .head = .{ .row = 2, .col = 10 } }, .source),
+    );
 }
 
 test "a selection takes only the rows of a clipped surface that show" {
@@ -701,7 +893,9 @@ test "a selection takes only the rows of a clipped surface that show" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const inner = try arena.create(view_text.Column);
-    inner.* = .{ .children = try arena.dupe(vxfw.Widget, &.{ try textRegion(arena, "x"), try textRegion(arena, "a\nb\nc\nd") }) };
+    inner.* = .{
+        .children = try arena.dupe(vxfw.Widget, &.{ try textRegion(arena, "x"), try textRegion(arena, "a\nb\nc\nd") }),
+    };
     const clipped = try arena.create(Clipped);
     clipped.* = .{ .child = inner.widget(), .rows = 2, .offset = 2 };
     const column = try arena.create(view_text.Column);
@@ -711,9 +905,18 @@ test "a selection takes only the rows of a clipped surface that show" {
     defer drawn.deinit();
 
     // "b" and "c" show, then "after".
-    try testing.expectEqualStrings("b\nc", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 1, .col = 9 } }, .source));
-    try testing.expectEqualStrings("b\nc\nafter", try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 2, .col = 9 } }, .source));
-    try testing.expectEqualDeep(Selection{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 1, .col = 9 } }, drawn.frame.whole(.{ .row = 1, .col = 0 }).?);
+    try testing.expectEqualStrings(
+        "b\nc",
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 1, .col = 9 } }, .source),
+    );
+    try testing.expectEqualStrings(
+        "b\nc\nafter",
+        try drawn.frame.text(arena, .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 2, .col = 9 } }, .source),
+    );
+    try testing.expectEqualDeep(
+        Selection{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 1, .col = 9 } },
+        drawn.frame.whole(.{ .row = 1, .col = 0 }).?,
+    );
 }
 
 /// `child` from its row `offset`, in `rows` rows that clip it.
@@ -744,7 +947,12 @@ test "the cells of a selection show in reverse" {
     try drawn.init(arena, try textRegion(arena, "abc def"), 1, 10);
     defer drawn.deinit();
 
-    try drawn.frame.highlight(arena, drawn.fixture.win, .{ .anchor = .{ .row = 0, .col = 1 }, .head = .{ .row = 0, .col = 4 } }, .{ .rows = 1, .cols = 10 });
+    try drawn.frame.highlight(
+        arena,
+        drawn.fixture.win,
+        .{ .anchor = .{ .row = 0, .col = 1 }, .head = .{ .row = 0, .col = 4 } },
+        .{ .rows = 1, .cols = 10 },
+    );
     for (0..8, [_]bool{ false, true, true, true, true, false, false, false }) |col, reversed| {
         try testing.expectEqual(reversed, drawn.fixture.style(@intCast(col), 0).reverse);
     }
@@ -762,11 +970,19 @@ const Pair = struct {
     fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
         const self: *const Pair = @ptrCast(@alignCast(ptr));
         const half = ctx.max.width.? / 2;
-        const half_ctx = ctx.withConstraints(.{ .width = half, .height = 0 }, .{ .width = half, .height = ctx.max.height });
+        const half_ctx = ctx.withConstraints(
+            .{ .width = half, .height = 0 },
+            .{ .width = half, .height = ctx.max.height },
+        );
         const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
             .{ .origin = .{ .row = 0, .col = 0 }, .surface = try self.left.draw(half_ctx) },
             .{ .origin = .{ .row = 0, .col = half }, .surface = try self.right.draw(half_ctx) },
         });
-        return .{ .size = .{ .width = ctx.max.width.?, .height = 2 }, .widget = self.widget(), .buffer = &.{}, .children = children };
+        return .{
+            .size = .{ .width = ctx.max.width.?, .height = 2 },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children,
+        };
     }
 };

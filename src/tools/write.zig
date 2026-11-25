@@ -110,7 +110,10 @@ test "write creates parents, follows parent symlinks, overwrites and rejects dir
     try testing.expect(!created.is_error);
     try testing.expectEqualStrings(try dir.arena().print("wrote 2 bytes to {s}", .{path}), created.text);
     try testing.expectEqualStrings("2 bytes", try tools.content.plain(dir.arena(), created.summary));
-    try testing.expectEqualStrings(try dir.arena().print("{{\"path\":\"{s}\",\"bytes\":2}}", .{path}), created.details_json);
+    try testing.expectEqualStrings(
+        try dir.arena().print("{{\"path\":\"{s}\",\"bytes\":2}}", .{path}),
+        created.details_json,
+    );
     try testing.expectEqualStrings("hi", try dir.read("a/b/c.txt"));
 
     const overwritten = dir.call("write", .{ .path = path, .content = "yo" });
@@ -161,7 +164,11 @@ test "write displays written content when open or error on failure" {
 
 /// Renders the target path in the summary and line-numbered content when open
 /// (capped at `tools.max_output_lines` or `tools.max_output_bytes`).
-pub fn renderCall(arena: std.mem.Allocator, ctx: tools.RenderContext, args: Args) std.mem.Allocator.Error!tools.RenderedCall {
+pub fn renderCall(
+    arena: std.mem.Allocator,
+    ctx: tools.RenderContext,
+    args: Args,
+) std.mem.Allocator.Error!tools.RenderedCall {
     const text = args.content.value;
     var end: usize = 0;
     var lines: usize = 0;
@@ -189,6 +196,10 @@ pub fn renderCall(arena: std.mem.Allocator, ctx: tools.RenderContext, args: Args
 /// How many bytes were written. The open call shows the content.
 pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
     return .{
-        .summary = try tools.content.role(arena, try arena.print("{d} byte{s}", .{ data.bytes, if (data.bytes == 1) "" else "s" }), .muted),
+        .summary = try tools.content.role(
+            arena,
+            try arena.print("{d} byte{s}", .{ data.bytes, if (data.bytes == 1) "" else "s" }),
+            .muted,
+        ),
     };
 }

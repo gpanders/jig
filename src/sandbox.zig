@@ -183,11 +183,21 @@ pub const Policy = struct {
         try list(arena, &out, "- Reads are not allowed below: ", self.read, .deny);
         try list(arena, &out, "- But reads are allowed below: ", self.read, .allow);
         try out.print(arena, "- Network: {s}.\n", .{if (self.network == .open) "allowed" else "not allowed"});
-        try out.appendSlice(arena, "- \"Operation not permitted\" from a command is the sandbox, and the result of the command lists what the sandbox denied. Do not try to go around it; tell the user what you need.\n");
+        try out.appendSlice(
+            arena,
+            "- \"Operation not permitted\" from a command is the sandbox, and the result of the command lists what " ++
+                "the sandbox denied. Do not try to go around it; tell the user what you need.\n",
+        );
         return out.items;
     }
 
-    fn list(arena: Allocator, out: *std.ArrayList(u8), title: []const u8, rules: []const Rule, effect: Effect) Allocator.Error!void {
+    fn list(
+        arena: Allocator,
+        out: *std.ArrayList(u8),
+        title: []const u8,
+        rules: []const Rule,
+        effect: Effect,
+    ) Allocator.Error!void {
         var count: usize = 0;
         for (rules) |rule| {
             // Fixed rules hold internal/per-session paths (credentials, shim runtime, session output).
@@ -244,7 +254,12 @@ pub fn tagged(arena: Allocator, profile: []const u8, tag: []const u8) Allocator.
 /// Lists commands whose per-command rules allow an access the base denies.
 pub const Hints = struct {
     ctx: *anyopaque,
-    may: *const fn (ctx: *anyopaque, arena: Allocator, access: Access, path: []const u8) Allocator.Error![]const []const u8,
+    may: *const fn (
+        ctx: *anyopaque,
+        arena: Allocator,
+        access: Access,
+        path: []const u8,
+    ) Allocator.Error![]const []const u8,
 };
 
 /// Whether this system has a kernel sandbox that jig can use.
@@ -271,7 +286,11 @@ pub fn enter(profile: [:0]const u8, detail: *[]const u8) error{ Unsupported, Ref
 }
 
 /// The environment of a command: the variables of `env` that the policy lets through.
-pub fn environ(arena: Allocator, env: *const std.process.Environ.Map, policy: *const Policy) Allocator.Error!std.process.Environ {
+pub fn environ(
+    arena: Allocator,
+    env: *const std.process.Environ.Map,
+    policy: *const Policy,
+) Allocator.Error!std.process.Environ {
     var shown: std.process.Environ.Map = .init(arena);
     for (env.keys(), env.values()) |name, value| {
         if (policy.passes(name)) {
@@ -500,7 +519,12 @@ fn addRules(
     problems: *std.ArrayList([]const u8),
 ) Allocator.Error!void {
     for (patterns) |given| {
-        const resolved = if (rank == .fixed) resolve(io, arena, places.cwd, given) else absolute(io, arena, given, places);
+        const resolved = if (rank == .fixed) resolve(
+            io,
+            arena,
+            places.cwd,
+            given,
+        ) else absolute(io, arena, given, places);
         const pattern = resolved catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -510,7 +534,10 @@ fn addRules(
                     error.NoHome => "HOME is not set",
                     else => @errorName(err),
                 };
-                try problems.append(arena, try arena.print("the sandbox pattern {s} is not used: {s}", .{ given, why }));
+                try problems.append(
+                    arena,
+                    try arena.print("the sandbox pattern {s} is not used: {s}", .{ given, why }),
+                );
                 continue;
             },
         };
@@ -678,7 +705,10 @@ fn profileRule(arena: Allocator, out: *std.ArrayList(u8), rule: Rule, operation:
             switch (rest[0]) {
                 '*' => try out.appendSlice(arena, "[^/]*"),
                 '?' => try out.appendSlice(arena, "[^/]"),
-                '.', '[', ']', '(', ')', '+', '^', '$', '|', '{', '}', '\\' => |byte| try out.appendSlice(arena, &.{ '\\', byte }),
+                '.', '[', ']', '(', ')', '+', '^', '$', '|', '{', '}', '\\' => |byte| try out.appendSlice(
+                    arena,
+                    &.{ '\\', byte },
+                ),
                 else => |byte| try out.append(arena, byte),
             }
             index += 1;
@@ -748,7 +778,9 @@ fn walk(io: Io, arena: Allocator, full: []const u8, depth: usize) ![]const u8 {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         if (Io.Dir.readLinkAbsolute(io, next, &buffer)) |length| {
             const target = buffer[0..length];
-            const from = if (Io.Dir.path.isAbsolute(target)) try arena.dupe(u8, target) else try Io.Dir.path.join(arena, &.{ current, target });
+            const from = if (Io.Dir.path.isAbsolute(
+                target,
+            )) try arena.dupe(u8, target) else try Io.Dir.path.join(arena, &.{ current, target });
             current = try walk(io, arena, from, depth + 1);
         } else |_| {
             current = next;
@@ -787,7 +819,13 @@ const Fixture = struct {
     }
 
     fn policy(self: *Fixture, specs: []const Spec) !Policy {
-        return build(testing.io, self.arena(), specs, .{ .cwd = self.root, .home = try self.path("home") }, &self.problems);
+        return build(
+            testing.io,
+            self.arena(),
+            specs,
+            .{ .cwd = self.root, .home = try self.path("home") },
+            &self.problems,
+        );
     }
 };
 
@@ -849,7 +887,10 @@ test "longer fixed prefix wins and deny wins ties over allow" {
         .allow = &.{ ".", "keep/hole", "same" },
         .deny = &.{ "keep", "same", "**/.env" },
     } }};
-    const backward = [_]Spec{ .{ .write = .{ .deny = &.{ "**/.env", "same", "keep" } } }, .{ .write = .{ .allow = &.{ "same", "keep/hole", "." } } } };
+    const backward = [_]Spec{
+        .{ .write = .{ .deny = &.{ "**/.env", "same", "keep" } } },
+        .{ .write = .{ .allow = &.{ "same", "keep/hole", "." } } },
+    };
     for ([_][]const Spec{ &forward, &backward }) |specs| {
         const policy = try fixture.policy(specs);
         const cases = [_]struct { []const u8, bool }{
@@ -862,7 +903,10 @@ test "longer fixed prefix wins and deny wins ties over allow" {
         };
         for (cases) |case| {
             errdefer std.debug.print("{s}\n", .{case[0]});
-            try testing.expectEqual(case[1], policy.allows(.write, try Io.Dir.path.join(fixture.arena(), &.{ root, case[0] })));
+            try testing.expectEqual(
+                case[1],
+                policy.allows(.write, try Io.Dir.path.join(fixture.arena(), &.{ root, case[0] })),
+            );
         }
         try testing.expect(!policy.allows(.write, "/etc/hosts"));
     }
@@ -878,7 +922,14 @@ test "command rules beat base on ties, narrower denies hold and jig rules overri
     const sealed = try fixture.path("runtime/jig");
     const shim = try Io.Dir.path.join(fixture.arena(), &.{ sealed, "bin/jj" });
     const jj: Spec = .{ .write = .{ .allow = &.{ "~/**/.jj", "~", shim } } };
-    const policy = try buildFor(testing.io, fixture.arena(), &.{base}, jj, .{ .cwd = fixture.root, .home = home, .sealed = &.{sealed} }, &fixture.problems);
+    const policy = try buildFor(
+        testing.io,
+        fixture.arena(),
+        &.{base},
+        jj,
+        .{ .cwd = fixture.root, .home = home, .sealed = &.{sealed} },
+        &fixture.problems,
+    );
 
     try testing.expect(policy.allows(.write, try Io.Dir.path.join(fixture.arena(), &.{ home, "repo/.jj/store" })));
     try testing.expect(!policy.allows(.write, try Io.Dir.path.join(fixture.arena(), &.{ home, ".ssh/id" })));
@@ -887,7 +938,13 @@ test "command rules beat base on ties, narrower denies hold and jig rules overri
     try testing.expect(policy.allows(.read, shim));
 
     // Without the command the base holds.
-    const plain = try build(testing.io, fixture.arena(), &.{base}, .{ .cwd = fixture.root, .home = home }, &fixture.problems);
+    const plain = try build(
+        testing.io,
+        fixture.arena(),
+        &.{base},
+        .{ .cwd = fixture.root, .home = home },
+        &fixture.problems,
+    );
     try testing.expect(!plain.allows(.write, try Io.Dir.path.join(fixture.arena(), &.{ home, "repo/.jj/store" })));
 }
 
@@ -911,7 +968,13 @@ test "the profile lets the shims start outside the sandbox and keeps the sandbox
     ) orelse return error.TestUnexpectedResult;
     try testing.expect(deny_exec < allow_shims);
     try testing.expect(std.mem.find(u8, profile, "/bad") == null);
-    try testing.expect(std.mem.find(u8, profile, "(deny network-outbound (remote unix-socket (subpath \"/run/jig/1\")) (with message jig-call))") != null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            profile,
+            "(deny network-outbound (remote unix-socket (subpath \"/run/jig/1\")) (with message jig-call))",
+        ) != null,
+    );
     const plain: Policy = .{};
     const without = try plain.profile(testing.allocator);
     defer testing.allocator.free(without);
@@ -948,12 +1011,21 @@ test "a pattern that cannot be used is reported and left out" {
     try fixture.init();
     defer fixture.deinit();
 
-    const policy = try build(testing.io, fixture.arena(), &.{.{ .write = .{ .allow = &.{ "", "a\"b", "~/x", "ok" } } }}, .{ .cwd = fixture.root }, &fixture.problems);
+    const policy = try build(
+        testing.io,
+        fixture.arena(),
+        &.{.{ .write = .{ .allow = &.{ "", "a\"b", "~/x", "ok" } } }},
+        .{ .cwd = fixture.root },
+        &fixture.problems,
+    );
     // The rule of `essential`, and "ok".
     try testing.expectEqual(2, policy.write.len);
     try testing.expectEqual(3, fixture.problems.items.len);
     try testing.expectEqualStrings("the sandbox pattern  is not used: it is empty", fixture.problems.items[0]);
-    try testing.expectEqualStrings("the sandbox pattern a\"b is not used: it has a quote or a control character", fixture.problems.items[1]);
+    try testing.expectEqualStrings(
+        "the sandbox pattern a\"b is not used: it has a quote or a control character",
+        fixture.problems.items[1],
+    );
     try testing.expectEqualStrings("the sandbox pattern ~/x is not used: HOME is not set", fixture.problems.items[2]);
 }
 
@@ -972,7 +1044,9 @@ test "sandbox passes only allow-listed env vars with additive calls" {
     try fixture.init();
     defer fixture.deinit();
 
-    const policy = try fixture.policy(&.{ .{ .env = .{ .allow = &.{ "PATH", "XDG_*" } } }, .{ .env = .{ .allow = &.{"HOME"} } } });
+    const policy = try fixture.policy(
+        &.{ .{ .env = .{ .allow = &.{ "PATH", "XDG_*" } } }, .{ .env = .{ .allow = &.{"HOME"} } } },
+    );
     try testing.expect(policy.passes("PATH"));
     try testing.expect(policy.passes("XDG_CONFIG_HOME"));
     try testing.expect(policy.passes("HOME"));
@@ -989,7 +1063,15 @@ test "a sandbox always lets the variables and the writes through that commands c
     defer fixture.deinit();
 
     const policy = try fixture.policy(&.{.{}});
-    for ([_][]const u8{ "PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "LC_TIME" }) |name| try testing.expect(policy.passes(name));
+    for ([_][]const u8{
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_TIME",
+    }) |name| try testing.expect(policy.passes(name));
     // Only the real locale settings.
     try testing.expect(!policy.passes("LC_SECRET"));
     try testing.expect(policy.allows(.write, "/dev/null"));
@@ -1009,7 +1091,13 @@ test "a closed place of jig stays closed to reads and writes, whatever the rules
         .read = .{ .allow = &.{ "/", secret } },
         .write = .{ .allow = &.{ fixture.root, secret } },
     }};
-    const policy = try build(testing.io, fixture.arena(), &specs, .{ .cwd = fixture.root, .closed = &.{secret} }, &fixture.problems);
+    const policy = try build(
+        testing.io,
+        fixture.arena(),
+        &specs,
+        .{ .cwd = fixture.root, .closed = &.{secret} },
+        &fixture.problems,
+    );
     try testing.expect(!policy.allows(.read, secret));
     try testing.expect(!policy.allows(.write, secret));
     try testing.expect(policy.allows(.read, try fixture.path("state/jig/other")));
@@ -1025,7 +1113,13 @@ test "a readable place of jig stays open to reads and closed to writes, whatever
         .read = .{ .deny = &.{try fixture.path("state")} },
         .write = .{ .allow = &.{output} },
     }};
-    const policy = try build(testing.io, fixture.arena(), &specs, .{ .cwd = fixture.root, .readable = &.{output} }, &fixture.problems);
+    const policy = try build(
+        testing.io,
+        fixture.arena(),
+        &specs,
+        .{ .cwd = fixture.root, .readable = &.{output} },
+        &fixture.problems,
+    );
     const file = try fixture.path("state/jig/s/output/call.txt");
     try testing.expect(policy.allows(.read, file));
     try testing.expect(!policy.allows(.write, file));
@@ -1057,7 +1151,10 @@ test "resolve follows links, also for a path that ends in nothing or in a link t
     for (cases) |case| {
         try testing.expectEqualStrings(try fixture.path(case[1]), try resolve(io, arena, fixture.root, case[0]));
     }
-    try testing.expectEqualStrings(try fixture.path("real/inner"), try resolve(io, arena, "/nowhere", try fixture.path("link/inner")));
+    try testing.expectEqualStrings(
+        try fixture.path("real/inner"),
+        try resolve(io, arena, "/nowhere", try fixture.path("link/inner")),
+    );
     try testing.expect(std.meta.isError(resolve(io, arena, fixture.root, "loop-a/x")));
 }
 

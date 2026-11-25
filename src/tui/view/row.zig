@@ -39,7 +39,14 @@ const Piece = struct {
 /// edges, 3+ evenly spaced. Empty segments reserve their slot. Overflowing
 /// segments drop from the right; an overflowing first segment truncates. Shows
 /// only each segment's first line.
-pub fn row(ctx: vxfw.DrawContext, owner: vxfw.Widget, theme: *const Theme, full: u16, segments: []const Block, frame: Frame) std.mem.Allocator.Error!vxfw.Surface {
+pub fn row(
+    ctx: vxfw.DrawContext,
+    owner: vxfw.Widget,
+    theme: *const Theme,
+    full: u16,
+    segments: []const Block,
+    frame: Frame,
+) std.mem.Allocator.Error!vxfw.Surface {
     const arena = ctx.arena;
     const pad = @min(frame.pad, full / 2);
     const width = full - 2 * pad;
@@ -97,7 +104,13 @@ fn blank(arena: std.mem.Allocator, width: usize) std.mem.Allocator.Error![]const
     return room;
 }
 
-fn pieceOf(ctx: vxfw.DrawContext, theme: *const Theme, block: Block, now_ms: i64, base: vaxis.Style) std.mem.Allocator.Error!Piece {
+fn pieceOf(
+    ctx: vxfw.DrawContext,
+    theme: *const Theme,
+    block: Block,
+    now_ms: i64,
+    base: vaxis.Style,
+) std.mem.Allocator.Error!Piece {
     // A spinner can take two segments: its frame, and the room it pads.
     var text: std.ArrayList(vaxis.Segment) = try .initCapacity(ctx.arena, 2 * block.runs.len);
     var width: usize = 0;
@@ -137,10 +150,22 @@ test "spinner span renders current frame in widest-frame width" {
     var theme = @import("theme.zig").default;
     theme.spinner = .{ .fg = .{ .index = 2 } };
     const working: Block = try .init(arena, &.{ content.spinner("x\nyy", 100), .{ .text = " Working" } });
-    const ctx: vxfw.DrawContext = .{ .arena = arena, .min = .{}, .max = .{ .width = 20, .height = 1 }, .cell_size = .{} };
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 20, .height = 1 },
+        .cell_size = .{},
+    };
     const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
 
-    const surface = try row(ctx, owner, &theme, 20, &.{working}, .{ .now_ms = 1_000, .style = .{ .fg = .{ .index = 5 } } });
+    const surface = try row(
+        ctx,
+        owner,
+        &theme,
+        20,
+        &.{working},
+        .{ .now_ms = 1_000, .style = .{ .fg = .{ .index = 5 } } },
+    );
     const drawn = surface.children[0].surface;
 
     try testing.expectEqualStrings("x", drawn.readCell(0, 0).char.grapheme);
@@ -159,8 +184,16 @@ test "a spinner whose frames differ widely in width keeps the text after it in p
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
     const theme = @import("theme.zig").default;
-    const working: Block = try .init(arena, &.{ content.spinner("x\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", 100), .{ .text = " Working" } });
-    const ctx: vxfw.DrawContext = .{ .arena = arena, .min = .{}, .max = .{ .width = 60, .height = 1 }, .cell_size = .{} };
+    const working: Block = try .init(
+        arena,
+        &.{ content.spinner("x\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", 100), .{ .text = " Working" } },
+    );
+    const ctx: vxfw.DrawContext = .{
+        .arena = arena,
+        .min = .{},
+        .max = .{ .width = 60, .height = 1 },
+        .cell_size = .{},
+    };
     const owner: vxfw.Widget = .{ .userdata = undefined, .drawFn = undefined };
 
     const surface = try row(ctx, owner, &theme, 60, &.{working}, .{ .now_ms = 1_000 });

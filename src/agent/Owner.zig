@@ -398,7 +398,9 @@ fn showActivity(self: *Owner) void {
     const agent = self.agent;
     const wanted: ?ui_status.Activity = switch (self.catalog) {
         .loading => |progress| .{ .text = "Downloading model catalog", .progress = progress },
-        .idle => if (self.compacting) .{ .text = "Compacting" } else if (self.running) .{ .text = self.activity_text orelse "Working" } else null,
+        .idle => if (self.compacting) .{
+            .text = "Compacting",
+        } else if (self.running) .{ .text = self.activity_text orelse "Working" } else null,
     };
     const now = std.Io.Clock.awake.now(agent.io).toMilliseconds();
     const outcome = self.display.update(now, wanted);
@@ -883,7 +885,11 @@ fn handle(self: *Owner, request: Request) void {
             if (current.isNone()) return self.fail(reply, .no_model);
             self.agent.wanted_level = level;
             const entry = &self.agent.models[current.model];
-            self.select(reply, .set_thinking, .{ .model = current.model, .level = models.clamp(entry, level), .wanted = level });
+            self.select(
+                reply,
+                .set_thinking,
+                .{ .model = current.model, .level = models.clamp(entry, level), .wanted = level },
+            );
         },
     }
 }
@@ -930,7 +936,12 @@ fn selectable(self: *Owner, index: usize) bool {
 }
 
 /// Takes the place of the models with `entries`, as `Agent.replaceModels` says.
-fn replaceModels(self: *Owner, entries: []const models.Entry, full_names: []const []const u8, fallback: []const u8) void {
+fn replaceModels(
+    self: *Owner,
+    entries: []const models.Entry,
+    full_names: []const []const u8,
+    fallback: []const u8,
+) void {
     const agent = self.agent;
     if (entries.len > std.math.maxInt(u16)) return self.sendNotice(.err, "the new list has too many models");
     const old_name, const kept, const selected = swap: {
@@ -942,11 +953,18 @@ fn replaceModels(self: *Owner, entries: []const models.Entry, full_names: []cons
         const kept = for (full_names, entries, 0..) |name, *entry, at| {
             if (std.mem.eql(u8, name, old_name)) break if (agent.providerOf(entry) != null) at else null;
         } else null;
-        const given = if (models.indexOf(entries, fallback)) |at| if (agent.usable(&entries[at])) at else null else null;
+        const given = if (models.indexOf(
+            entries,
+            fallback,
+        )) |at| if (agent.usable(&entries[at])) at else null else null;
         const index = kept orelse given orelse for (entries, 0..) |*entry, at| {
             if (agent.usable(entry)) break at;
         } else break :swap .{ old_name, kept, null };
-        const selected: Agent.Selection = .{ .model = @intCast(index), .level = models.clamp(&entries[index], now.wanted), .wanted = now.wanted };
+        const selected: Agent.Selection = .{
+            .model = @intCast(index),
+            .level = models.clamp(&entries[index], now.wanted),
+            .wanted = now.wanted,
+        };
         agent.models = entries;
         agent.full_names = full_names;
         agent.selection.store(selected.pack(), .release);
@@ -955,7 +973,14 @@ fn replaceModels(self: *Owner, entries: []const models.Entry, full_names: []cons
     const now = selected orelse return self.sendNotice(.err, "the new list of models has none that can be used");
     if (kept == null and old_name.len > 0) {
         var buffer: [512]u8 = undefined;
-        self.sendNotice(.err, std.mem.print(&buffer, "the model {s} is not known any more; using {s}", .{ old_name, full_names[now.model] }) catch "the model is not known any more");
+        self.sendNotice(
+            .err,
+            std.mem.print(
+                &buffer,
+                "the model {s} is not known any more; using {s}",
+                .{ old_name, full_names[now.model] },
+            ) catch "the model is not known any more",
+        );
     }
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
     self.announce(now);
@@ -993,7 +1018,10 @@ fn replay(self: *Owner) void {
     defer self.send(.replay_end);
     self.replayFile() catch |err| {
         var text: [128]u8 = undefined;
-        self.sendNotice(.err, std.mem.print(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
+        self.sendNotice(
+            .err,
+            std.mem.print(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable,
+        );
     };
     const gpa = self.agent.gpa;
     for (self.pending_events.items) |event| {
@@ -1061,7 +1089,15 @@ fn replayFile(self: *Owner) !void {
                 .expanded = result.expanded,
             }) });
         },
-        .event => |event| self.send(.{ .event = try wire.own(gpa, @FieldType(protocol.core.Message, "event"), .{ .source = event.source, .text = event.text }) }),
+        .event => |event| self.send(
+            .{
+                .event = try wire.own(
+                    gpa,
+                    @FieldType(protocol.core.Message, "event"),
+                    .{ .source = event.source, .text = event.text },
+                ),
+            },
+        ),
         .compaction => |done| {
             var buffer: [64]u8 = undefined;
             self.sendNotice(.info, compaction.describe(&buffer, done.tokens_before, done.tokens_after));
@@ -1591,7 +1627,12 @@ fn startCompact(self: *Owner, args_json: []const u8) bool {
     const Args = struct { instructions: []const u8 = "" };
     var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
     defer arena_state.deinit();
-    const args: Args = if (args_json.len == 0) .{} else std.json.parseFromSliceLeaky(Args, arena_state.allocator(), args_json, .{ .ignore_unknown_fields = true }) catch .{};
+    const args: Args = if (args_json.len == 0) .{} else std.json.parseFromSliceLeaky(
+        Args,
+        arena_state.allocator(),
+        args_json,
+        .{ .ignore_unknown_fields = true },
+    ) catch .{};
     const instructions = agent.gpa.dupe(u8, args.instructions) catch return false;
     agent.abort.reset();
     self.conversation.ctx = .{
@@ -1757,7 +1798,8 @@ fn listSessionsWorker(agent: *Agent, reply: Reply, root: []u8, cwd: ?[]u8) void 
 }
 
 fn canSwitchSession(self: *Owner) bool {
-    return !self.busy() and self.keys == 0 and self.deliveries == 0 and self.pending == null and self.restarting == null;
+    return !self.busy() and
+        self.keys == 0 and self.deliveries == 0 and self.pending == null and self.restarting == null;
 }
 
 const PreparedSession = struct {
@@ -1789,7 +1831,11 @@ fn prepareNewSession(self: *Owner, err_buf: *[192]u8, err_msg: *[]const u8) !Pre
     errdefer if (own_dir) |dir| dir.close(agent.io);
     const dir: std.Io.Dir = if (agent.sessions_root) |root| blk: {
         const opened = sessions.openDir(agent.io, root, agent.cwd) catch |err| {
-            err_msg.* = std.mem.print(err_buf, "cannot open sessions directory: {t}", .{err}) catch "cannot open sessions directory";
+            err_msg.* = std.mem.print(
+                err_buf,
+                "cannot open sessions directory: {t}",
+                .{err},
+            ) catch "cannot open sessions directory";
             return err;
         };
         own_dir = opened;
@@ -1805,28 +1851,53 @@ fn prepareNewSession(self: *Owner, err_buf: *[192]u8, err_msg: *[]const u8) !Pre
     const new_journal = try gpa.create(sessions.Journal);
     errdefer gpa.destroy(new_journal);
     new_journal.create(agent.io, dir, new_id, new_cwd) catch |err| {
-        err_msg.* = std.mem.print(err_buf, "cannot start a session file: {t}", .{err}) catch "cannot start a session file";
+        err_msg.* = std.mem.print(
+            err_buf,
+            "cannot start a session file: {t}",
+            .{err},
+        ) catch "cannot start a session file";
         return err;
     };
     errdefer new_journal.close();
 
     const new_spill = try spillFor(gpa, agent.io, dir, new_id);
-    return .{ .id = new_id, .cwd = new_cwd, .journal = new_journal, .dir = dir, .own_dir = own_dir, .spill = new_spill };
+    return .{
+        .id = new_id,
+        .cwd = new_cwd,
+        .journal = new_journal,
+        .dir = dir,
+        .own_dir = own_dir,
+        .spill = new_spill,
+    };
 }
 
-fn prepareSwitchSession(self: *Owner, id: []const u8, target_cwd: []const u8, err_buf: *[192]u8, err_msg: *[]const u8) !PreparedSession {
+fn prepareSwitchSession(
+    self: *Owner,
+    id: []const u8,
+    target_cwd: []const u8,
+    err_buf: *[192]u8,
+    err_msg: *[]const u8,
+) !PreparedSession {
     const agent = self.agent;
     const gpa = agent.gpa;
 
     const new_cwd: []const u8 = if (target_cwd.len > 0 and !std.mem.eql(u8, target_cwd, agent.cwd)) blk: {
         const opened = std.Io.Dir.cwd().openDir(agent.io, target_cwd, .{}) catch |err| {
-            err_msg.* = std.mem.print(err_buf, "cannot open directory {s}: {t}", .{ target_cwd, err }) catch "cannot open session directory";
+            err_msg.* = std.mem.print(
+                err_buf,
+                "cannot open directory {s}: {t}",
+                .{ target_cwd, err },
+            ) catch "cannot open session directory";
             return err;
         };
         defer opened.close(agent.io);
         var real_buf: [std.fs.max_path_bytes]u8 = undefined;
         const real = real_buf[0 .. opened.realPath(agent.io, &real_buf) catch |err| {
-            err_msg.* = std.mem.print(err_buf, "cannot resolve directory {s}: {t}", .{ target_cwd, err }) catch "cannot resolve session directory";
+            err_msg.* = std.mem.print(
+                err_buf,
+                "cannot resolve directory {s}: {t}",
+                .{ target_cwd, err },
+            ) catch "cannot resolve session directory";
             return err;
         }];
         break :blk try gpa.dupe(u8, real);
@@ -1839,7 +1910,11 @@ fn prepareSwitchSession(self: *Owner, id: []const u8, target_cwd: []const u8, er
         const opened = sessions.openDirExisting(agent.io, root, new_cwd) catch |err| {
             err_msg.* = switch (err) {
                 error.FileNotFound, error.NotDir => "session not found",
-                else => std.mem.print(err_buf, "cannot open sessions directory: {t}", .{err}) catch "cannot open sessions directory",
+                else => std.mem.print(
+                    err_buf,
+                    "cannot open sessions directory: {t}",
+                    .{err},
+                ) catch "cannot open sessions directory",
             };
             return err;
         };
@@ -1862,7 +1937,11 @@ fn prepareSwitchSession(self: *Owner, id: []const u8, target_cwd: []const u8, er
         err_msg.* = switch (err) {
             error.WouldBlock => "session is already in use",
             error.FileNotFound, error.InvalidSessionId => "session not found",
-            error.Invalid => std.mem.print(err_buf, "session file is not valid (line {d})", .{damage.line}) catch "session file is not valid",
+            error.Invalid => std.mem.print(
+                err_buf,
+                "session file is not valid (line {d})",
+                .{damage.line},
+            ) catch "session file is not valid",
             error.UnsupportedVersion => "session file is from a newer jig",
             else => std.mem.print(err_buf, "cannot open session: {t}", .{err}) catch "cannot open session",
         };
@@ -1872,7 +1951,15 @@ fn prepareSwitchSession(self: *Owner, id: []const u8, target_cwd: []const u8, er
     errdefer loaded.deinit(gpa);
 
     const new_spill = try spillFor(gpa, agent.io, dir, new_id);
-    return .{ .id = new_id, .cwd = new_cwd, .journal = new_journal, .dir = dir, .own_dir = own_dir, .spill = new_spill, .loaded = loaded };
+    return .{
+        .id = new_id,
+        .cwd = new_cwd,
+        .journal = new_journal,
+        .dir = dir,
+        .own_dir = own_dir,
+        .spill = new_spill,
+        .loaded = loaded,
+    };
 }
 
 fn newSession(self: *Owner, reply: Reply) void {
@@ -1898,7 +1985,11 @@ fn newSession(self: *Owner, reply: Reply) void {
     if (agent.on_session) |hook| {
         hook.changed(hook.ctx, prepared.id, prepared.cwd, prepared.spill.path) catch |err| {
             prepared.deinit(agent.gpa, agent.io);
-            const msg = std.mem.print(&err_buf, "cannot update session environment: {t}", .{err}) catch "cannot update session environment";
+            const msg = std.mem.print(
+                &err_buf,
+                "cannot update session environment: {t}",
+                .{err},
+            ) catch "cannot update session environment";
             return self.failMessage(reply, .session_failed, msg);
         };
     }
@@ -1925,7 +2016,11 @@ fn switchSession(self: *Owner, reply: Reply, id: []const u8, target_cwd: []const
     if (agent.on_session) |hook| {
         hook.changed(hook.ctx, prepared.id, prepared.cwd, prepared.spill.path) catch |err| {
             prepared.deinit(gpa, agent.io);
-            const msg = std.mem.print(&err_buf, "cannot switch to directory {s}: {t}", .{ prepared.cwd, err }) catch "cannot switch directory";
+            const msg = std.mem.print(
+                &err_buf,
+                "cannot switch to directory {s}: {t}",
+                .{ prepared.cwd, err },
+            ) catch "cannot switch directory";
             return self.failMessage(reply, .session_failed, msg);
         };
     }
@@ -2032,7 +2127,11 @@ fn finishSessionSwitch(self: *Owner, selection_changed: ?Agent.Selection, unknow
     if (self.agent.usageReport()) |report| self.send(.{ .usage = report });
     if (unknown_model) |name| {
         var buf: [256]u8 = undefined;
-        const msg = std.mem.print(&buf, "the model {s} of the session is not known", .{name}) catch "the model of the session is not known";
+        const msg = std.mem.print(
+            &buf,
+            "the model {s} of the session is not known",
+            .{name},
+        ) catch "the model of the session is not known";
         self.sendNotice(.err, msg);
     }
     self.repaint();

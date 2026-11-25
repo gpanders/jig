@@ -107,7 +107,10 @@ const Tree = struct {
         self.arena_state = .init(testing.allocator);
         self.cache = .{ .gpa = testing.allocator };
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        self.root = try self.arena_state.allocator().dupe(u8, buffer[0..try self.tmp.dir.realPath(testing.io, &buffer)]);
+        self.root = try self.arena_state.allocator().dupe(
+            u8,
+            buffer[0..try self.tmp.dir.realPath(testing.io, &buffer)],
+        );
     }
 
     fn deinit(self: *Tree) void {
@@ -206,7 +209,14 @@ test "empty or nonexistent relative cwd skips ancestor root probe" {
     // If find() probes "/", it would read /etc/hosts via name "etc/hosts" on POSIX.
     const empty_cwd = try context.find(testing.io, arena, &tree.cache, null, "", &.{"etc/hosts"});
     try testing.expectEqual(0, empty_cwd.len);
-    const missing_rel = try context.find(testing.io, arena, &tree.cache, null, "nonexistent-relative-dir", &.{"etc/hosts"});
+    const missing_rel = try context.find(
+        testing.io,
+        arena,
+        &tree.cache,
+        null,
+        "nonexistent-relative-dir",
+        &.{"etc/hosts"},
+    );
     try testing.expectEqual(0, missing_rel.len);
 }
 
@@ -216,7 +226,13 @@ test "context section formats files under paths or stays empty without files" {
     const arena = arena_state.allocator();
 
     try testing.expectEqualStrings("", try section(arena, &.{}));
-    const text = try section(arena, &.{ .{ .path = "/c/AGENTS.md", .text = "# Rules\n\nBe kind.\n" }, .{ .path = "/w/AGENTS.md", .text = "x", .cut = true } });
+    const text = try section(
+        arena,
+        &.{
+            .{ .path = "/c/AGENTS.md", .text = "# Rules\n\nBe kind.\n" },
+            .{ .path = "/w/AGENTS.md", .text = "x", .cut = true },
+        },
+    );
     try testing.expectEqualStrings(
         \\Notes from the user and the project, nearest last. Follow them.
         \\

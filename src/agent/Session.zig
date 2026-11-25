@@ -151,7 +151,10 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, metadata: tools.C
     const sections = if (agent.prompt) |source|
         try source.sections(arena, self.base_prompt, self.parent == null)
     else
-        try arena.dupe(system_prompt.Section, &.{.{ .name = "jig", .lines = try arena.dupe([]const u8, &.{self.base_prompt}) }});
+        try arena.dupe(
+            system_prompt.Section,
+            &.{.{ .name = "jig", .lines = try arena.dupe([]const u8, &.{self.base_prompt}) }},
+        );
     const shown = agent.registry.beforeRequest(
         arena,
         .{ .sections = sections, .tools = try self.toolSet(arena), .run = metadata },
@@ -384,7 +387,10 @@ fn waitRetry(self: *Session, ctx: *const RunContext, attempt: u8) void {
         activity.set(activity.ctx, "");
     };
     if (delay_ms > 0) {
-        _ = agent.abort.wait(agent.io, .{ .duration = .{ .raw = .fromMilliseconds(@intCast(delay_ms)), .clock = .awake } });
+        _ = agent.abort.wait(
+            agent.io,
+            .{ .duration = .{ .raw = .fromMilliseconds(@intCast(delay_ms)), .clock = .awake } },
+        );
     }
 }
 
@@ -410,7 +416,11 @@ fn tell(self: *Session, ctx: *const RunContext, problem: Run.Problem) void {
     }
 }
 
-fn hiddenCalls(arena: std.mem.Allocator, calls: []const ToolCall, shown: []const ?sessions.Assistant.Shown) ![]const []const u8 {
+fn hiddenCalls(
+    arena: std.mem.Allocator,
+    calls: []const ToolCall,
+    shown: []const ?sessions.Assistant.Shown,
+) ![]const []const u8 {
     var hidden: std.ArrayList([]const u8) = .empty;
     for (calls, 0..) |call, index| if (showsNothing(shown, index)) try hidden.append(arena, call.id);
     return hidden.items;
@@ -654,7 +664,13 @@ fn recordUsage(self: *Session, model: *const models.Entry, name: []const u8, usa
 /// Adds the usage of one request to the session. The UI shows the
 /// context of the conversation with the user, so a subagent leaves it as
 /// it is.
-fn reportUsage(self: *Session, model: *const models.Entry, name: []const u8, usage: provider.Usage, context_tokens: u64) void {
+fn reportUsage(
+    self: *Session,
+    model: *const models.Entry,
+    name: []const u8,
+    usage: provider.Usage,
+    context_tokens: u64,
+) void {
     const agent = self.agent;
     if (self.journal) |journal| self.keep(journal.usage(name, usage));
     const main = &agent.conversation;
@@ -733,10 +749,17 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
         if (reply) |_| break else |err| {
             if (agent.abort.isSet() or err == error.OutOfMemory or !diagnostics.retryable) break;
             if (attempt >= agent.retry.max_retries) break;
-            const delay_ms = agent.retry.delayMs(@intCast(attempt + 1), diagnostics.retry_after_ms, agent.io) orelse break;
+            const delay_ms = agent.retry.delayMs(
+                @intCast(attempt + 1),
+                diagnostics.retry_after_ms,
+                agent.io,
+            ) orelse break;
             const bounded_ms = @min(delay_ms, std.math.maxInt(i64));
             if (bounded_ms > 0) {
-                if (agent.abort.wait(agent.io, .{ .duration = .{ .raw = .fromMilliseconds(@intCast(bounded_ms)), .clock = .awake } })) break;
+                if (agent.abort.wait(
+                    agent.io,
+                    .{ .duration = .{ .raw = .fromMilliseconds(@intCast(bounded_ms)), .clock = .awake } },
+                )) break;
             }
         }
     }
@@ -875,7 +898,9 @@ fn showResult(
     const summary: Block = try .init(gpa, result.summary);
     errdefer summary.deinit(gpa);
     const expanded: Block = try .init(gpa, result.expanded);
-    if (self.journal) |journal| self.keep(journal.toolResult(call_id, result.is_error, text, result.images, summary, expanded));
+    if (self.journal) |journal| self.keep(
+        journal.toolResult(call_id, result.is_error, text, result.images, summary, expanded),
+    );
     const message: protocol.core.Message = .{
         .tool_result = .{
             .call_id = id,

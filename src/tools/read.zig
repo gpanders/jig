@@ -33,7 +33,9 @@ pub const definition = .{
 pub const Args = struct {
     path: schema.String(.{ .description = "File path, relative to the working directory or absolute." }),
     offset: ?schema.Integer(.{ .description = "The first line to read, 1-based.", .min = 1 }) = null,
-    limit: ?schema.Integer(.{ .description = std.fmt.comptimePrint("How many lines to read. Default: {d}.", .{default_limit}), .min = 1 }) = null,
+    limit: ?schema.Integer(
+        .{ .description = std.fmt.comptimePrint("How many lines to read. Default: {d}.", .{default_limit}), .min = 1 },
+    ) = null,
 };
 
 pub const Details = struct {
@@ -91,11 +93,21 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     if (imageType(in.buffered())) |media_type| {
         if (stat.size > max_image_bytes) {
             const megabytes = @as(f64, @floatFromInt(stat.size)) / (1024 * 1024);
-            return fail(ctx, arena, "{s}: the image has {d:.1} MB, more than the {d} MB a model takes; make it smaller first", .{ path, megabytes, max_image_bytes / (1024 * 1024) });
+            return fail(
+                ctx,
+                arena,
+                "{s}: the image has {d:.1} MB, more than the {d} MB a model takes; make it smaller first",
+                .{ path, megabytes, max_image_bytes / (1024 * 1024) },
+            );
         }
         const bytes = in.allocRemaining(arena, .limited(max_image_bytes + 1)) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            error.StreamTooLong => return fail(ctx, arena, "{s}: the image grew past {d} MB while it was read", .{ path, max_image_bytes / (1024 * 1024) }),
+            error.StreamTooLong => return fail(
+                ctx,
+                arena,
+                "{s}: the image grew past {d} MB while it was read",
+                .{ path, max_image_bytes / (1024 * 1024) },
+            ),
             error.ReadFailed => return tools.pathError(ctx, arena, path, reader.err orelse error.ReadFailed),
         };
         const encoder = std.base64.standard.Encoder;
@@ -160,7 +172,10 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         try out.print(arena, "[continue with offset={d}]\n", .{line});
     }
     if (ctx.seen) |seen| seen.record(ctx.io, path, stat) catch {};
-    return .{ .text = out.items, .details = .{ .first = first, .last = last, .newline = newline, .truncated = cut or more } };
+    return .{
+        .text = out.items,
+        .details = .{ .first = first, .last = last, .newline = newline, .truncated = cut or more },
+    };
 }
 
 /// The media type of an image that starts with `bytes`, or null.
@@ -168,7 +183,11 @@ fn imageType(bytes: []const u8) ?[]const u8 {
     if (std.mem.startsWith(u8, bytes, "\x89PNG\r\n\x1a\n")) return "image/png";
     if (std.mem.startsWith(u8, bytes, "\xff\xd8\xff")) return "image/jpeg";
     if (std.mem.startsWith(u8, bytes, "GIF87a") or std.mem.startsWith(u8, bytes, "GIF89a")) return "image/gif";
-    if (bytes.len >= 12 and std.mem.eql(u8, bytes[0..4], "RIFF") and std.mem.eql(u8, bytes[8..12], "WEBP")) return "image/webp";
+    if (bytes.len >= 12 and std.mem.eql(
+        u8,
+        bytes[0..4],
+        "RIFF",
+    ) and std.mem.eql(u8, bytes[8..12], "WEBP")) return "image/webp";
     return null;
 }
 
@@ -242,7 +261,10 @@ test "read returns the lines with their numbers" {
     const result = dir.call("read", .{ .path = path });
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("1│ one\n2│ two\n3│ three\n", result.text);
-    try testing.expectEqualStrings("{\"content\":\"one\\ntwo\\nthree\\n\",\"offset\":1,\"last\":3,\"truncated\":false}", result.details_json);
+    try testing.expectEqualStrings(
+        "{\"content\":\"one\\ntwo\\nthree\\n\",\"offset\":1,\"last\":3,\"truncated\":false}",
+        result.details_json,
+    );
     try testing.expectEqualStrings("3 lines", try tools.content.plain(dir.arena(), result.summary));
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
 }
@@ -255,11 +277,17 @@ test "read returns limit lines from offset and says where to continue" {
     const middle = dir.call("read", .{ .path = path, .offset = @as(u32, 2), .limit = @as(u32, 2) });
     try testing.expect(!middle.is_error);
     try testing.expectEqualStrings("2│ bb\n3│ ccc\n[continue with offset=4]\n", middle.text);
-    try testing.expectEqualStrings("{\"content\":\"bb\\nccc\\n\",\"offset\":2,\"last\":3,\"truncated\":true}", middle.details_json);
+    try testing.expectEqualStrings(
+        "{\"content\":\"bb\\nccc\\n\",\"offset\":2,\"last\":3,\"truncated\":true}",
+        middle.details_json,
+    );
 
     const end = dir.call("read", .{ .path = path, .offset = @as(u32, 4), .limit = @as(u32, 2) });
     try testing.expectEqualStrings("4│ dddd\n5│ eeeee\n", end.text);
-    try testing.expectEqualStrings("{\"content\":\"dddd\\neeeee\\n\",\"offset\":4,\"last\":5,\"truncated\":false}", end.details_json);
+    try testing.expectEqualStrings(
+        "{\"content\":\"dddd\\neeeee\\n\",\"offset\":4,\"last\":5,\"truncated\":false}",
+        end.details_json,
+    );
 }
 
 test "read returns a last line without a newline" {
@@ -270,7 +298,10 @@ test "read returns a last line without a newline" {
     const result = dir.call("read", .{ .path = path });
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("1│ hello\n2│ world\n", result.text);
-    try testing.expectEqualStrings("{\"content\":\"hello\\nworld\",\"offset\":1,\"last\":2,\"truncated\":false}", result.details_json);
+    try testing.expectEqualStrings(
+        "{\"content\":\"hello\\nworld\",\"offset\":1,\"last\":2,\"truncated\":false}",
+        result.details_json,
+    );
 }
 
 test "read says when a file is empty" {
@@ -281,7 +312,10 @@ test "read says when a file is empty" {
     const result = dir.call("read", .{ .path = path });
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("[empty file]\n", result.text);
-    try testing.expectEqualStrings("{\"content\":\"\",\"offset\":1,\"last\":0,\"truncated\":false}", result.details_json);
+    try testing.expectEqualStrings(
+        "{\"content\":\"\",\"offset\":1,\"last\":0,\"truncated\":false}",
+        result.details_json,
+    );
 }
 
 test "read returns 2000 lines by default" {
@@ -312,7 +346,10 @@ test "read output capped in bytes names the line to continue from" {
     try testing.expect(!result.is_error);
     try testing.expect(result.text.len <= tools.max_output_bytes);
     const shown = std.mem.count(u8, result.text, "│ ");
-    const note = try dir.arena().print("{d}│ {s}\n[output capped at 50 KB; continue with offset={d}]\n", .{ shown, &row, shown + 1 });
+    const note = try dir.arena().print(
+        "{d}│ {s}\n[output capped at 50 KB; continue with offset={d}]\n",
+        .{ shown, &row, shown + 1 },
+    );
     try testing.expectStringEndsWith(result.text, note);
 }
 
@@ -345,7 +382,12 @@ test "read cuts a last line without a line to continue from" {
     const result = dir.call("read", .{ .path = path });
     try testing.expect(!result.is_error);
     try testing.expectStringEndsWith(result.text, "x\n[line 1 was cut]\n");
-    const data = try std.json.parseFromSliceLeaky(struct { content: []const u8, truncated: bool }, dir.arena(), result.details_json, .{ .ignore_unknown_fields = true });
+    const data = try std.json.parseFromSliceLeaky(
+        struct { content: []const u8, truncated: bool },
+        dir.arena(),
+        result.details_json,
+        .{ .ignore_unknown_fields = true },
+    );
     try testing.expect(data.truncated);
     try testing.expectEqual(result.text.len - "1│ ".len - "\n[line 1 was cut]\n".len, data.content.len);
     try testing.expectEqual(data.content.len, std.mem.countScalar(u8, data.content, 'x'));
@@ -388,7 +430,10 @@ test "read fails for an offset past the end of the file" {
 
     const result = dir.call("read", .{ .path = path, .offset = @as(u32, 4) });
     try testing.expect(result.is_error);
-    try testing.expectEqualStrings(try dir.arena().print("{s}: offset 4 is past the last line 3", .{path}), result.text);
+    try testing.expectEqualStrings(
+        try dir.arena().print("{s}: offset 4 is past the last line 3", .{path}),
+        result.text,
+    );
 }
 
 test "read fails for a missing file" {
@@ -428,12 +473,21 @@ test "read detects images by content and returns type and size text" {
         try testing.expect(!result.is_error);
         try testing.expectEqual(@as(usize, 1), result.images.len);
         try testing.expectEqualStrings(media_type, result.images[0].media_type);
-        const decoded = try dir.arena().alloc(u8, try std.base64.standard.Decoder.calcSizeForSlice(result.images[0].data));
+        const decoded = try dir.arena().alloc(
+            u8,
+            try std.base64.standard.Decoder.calcSizeForSlice(result.images[0].data),
+        );
         try std.base64.standard.Decoder.decode(decoded, result.images[0].data);
         try testing.expectEqualStrings(bytes, decoded);
         try testing.expect(std.mem.find(u8, result.text, media_type) != null);
-        try testing.expectEqualStrings(try dir.arena().print("{{\"media_type\":\"{s}\",\"bytes\":{d}}}", .{ media_type, bytes.len }), result.details_json);
-        try testing.expectEqualStrings(try dir.arena().print("{s}, {d} bytes", .{ media_type, bytes.len }), try tools.content.plain(dir.arena(), result.summary));
+        try testing.expectEqualStrings(
+            try dir.arena().print("{{\"media_type\":\"{s}\",\"bytes\":{d}}}", .{ media_type, bytes.len }),
+            result.details_json,
+        );
+        try testing.expectEqualStrings(
+            try dir.arena().print("{s}, {d} bytes", .{ media_type, bytes.len }),
+            try tools.content.plain(dir.arena(), result.summary),
+        );
     }
 }
 
@@ -454,7 +508,9 @@ test "read fails for an image larger than a model takes" {
 test "read fails for a file that is not a regular file" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
-    try testing.expect(!dir.call("bash", .{ .command = "mkfifo pipe", .timeout = @as(u32, 10), .cwd = dir.root }).is_error);
+    try testing.expect(
+        !dir.call("bash", .{ .command = "mkfifo pipe", .timeout = @as(u32, 10), .cwd = dir.root }).is_error,
+    );
 
     for ([_][]const u8{ try dir.path("pipe"), dir.root }) |path| {
         const result = dir.call("read", .{ .path = path });
@@ -470,7 +526,10 @@ test "read shows line numbers aligned and muted once expanded" {
 
     const result = dir.call("read", .{ .path = path, .offset = @as(u32, 9), .limit = @as(u32, 2) });
     try testing.expectEqualStrings("9│ i\n10│ j\n[continue with offset=11]\n", result.text);
-    try testing.expectEqualStrings(" 9  i\n10  j\n[continue with offset=11]\n", try tools.content.plain(dir.arena(), result.expanded));
+    try testing.expectEqualStrings(
+        " 9  i\n10  j\n[continue with offset=11]\n",
+        try tools.content.plain(dir.arena(), result.expanded),
+    );
     try testing.expectEqualStrings(" 9  ", result.expanded[0].text);
     try testing.expectEqual(tools.content.Role.muted, result.expanded[0].style.role);
     try testing.expectEqualStrings("i\n", result.expanded[1].text);
@@ -505,7 +564,11 @@ pub fn renderCall(
 
 /// Renders the line count summary and aligned line-numbered content (or image
 /// type and size for images).
-pub fn renderResult(arena: std.mem.Allocator, text: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
+pub fn renderResult(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    data: Data,
+) std.mem.Allocator.Error!tools.RenderedResult {
     if (data.media_type) |media_type| {
         const about = try arena.print("{s}, {s}", .{ media_type, try tools.sizeText(arena, data.bytes orelse 0) });
         return .{ .summary = try tools.content.role(arena, about, .muted) };
@@ -526,7 +589,11 @@ pub fn renderResult(arena: std.mem.Allocator, text: []const u8, data: Data) std.
         try spans.append(arena, .{ .text = note, .style = .{ .role = .muted } });
     }
     return .{
-        .summary = try tools.content.role(arena, try arena.print("{d} line{s}", .{ lines, if (lines == 1) "" else "s" }), .muted),
+        .summary = try tools.content.role(
+            arena,
+            try arena.print("{d} line{s}", .{ lines, if (lines == 1) "" else "s" }),
+            .muted,
+        ),
         .expanded = spans.items,
     };
 }

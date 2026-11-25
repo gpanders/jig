@@ -802,7 +802,9 @@ fn postTokenRequest(
         const msg = extractOAuthError(arena, resp.body) orelse std.mem.trim(u8, resp.body, &std.ascii.whitespace);
         const code = @backingInt(resp.status);
         diagnostics.print("token endpoint HTTP {d}: {s}", .{ code, msg });
-        if (code == 408 or code == 429 or (code >= 500 and code <= 504) or (code >= 520 and code <= 524) or code == 529) {
+        if (code == 408 or
+            code == 429 or (code >= 500 and code <= 504) or (code >= 520 and code <= 524) or code == 529)
+        {
             return error.Transient;
         }
         return error.OAuth;

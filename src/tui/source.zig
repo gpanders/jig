@@ -86,7 +86,10 @@ pub const Builder = struct {
     /// Appends `bytes` mapped to source span `src`.
     pub fn append(self: *Builder, arena: Allocator, bytes: []const u8, src: Span) Allocator.Error!void {
         try self.text.appendSlice(arena, bytes);
-        try self.add(arena, .{ .at = self.len() - @as(u32, @intCast(bytes.len)), .len = @intCast(bytes.len), .src = src });
+        try self.add(
+            arena,
+            .{ .at = self.len() - @as(u32, @intCast(bytes.len)), .len = @intCast(bytes.len), .src = src },
+        );
     }
 
     /// Appends `from.text[start..end]` with its source pieces.
@@ -100,7 +103,14 @@ pub const Builder = struct {
 
     /// Copies pieces covering `[start, end)`, shifted to `shift`. Non-identity
     /// pieces are kept whole.
-    pub fn addPieces(self: *Builder, arena: Allocator, pieces: []const Piece, start: usize, end: usize, shift: u32) Allocator.Error!void {
+    pub fn addPieces(
+        self: *Builder,
+        arena: Allocator,
+        pieces: []const Piece,
+        start: usize,
+        end: usize,
+        shift: u32,
+    ) Allocator.Error!void {
         for (pieces[firstAt(pieces, start)..]) |piece| {
             if (piece.at >= end) break;
             const from = @max(piece.at, start);
@@ -110,7 +120,10 @@ pub const Builder = struct {
                 .start = piece.src.start + @as(u32, @intCast(from - piece.at)),
                 .end = piece.src.start + @as(u32, @intCast(to - piece.at)),
             } else piece.src;
-            try self.add(arena, .{ .at = shift + @as(u32, @intCast(from - start)), .len = @intCast(to - from), .src = src });
+            try self.add(
+                arena,
+                .{ .at = shift + @as(u32, @intCast(from - start)), .len = @intCast(to - from), .src = src },
+            );
         }
     }
 
@@ -119,7 +132,9 @@ pub const Builder = struct {
         if (piece.len == 0 and piece.src.len() == 0) return;
         if (self.pieces.items.len > 0) {
             const last = &self.pieces.items[self.pieces.items.len - 1];
-            if (last.identity() and piece.identity() and last.at + last.len == piece.at and last.src.end == piece.src.start) {
+            if (last.identity() and
+                piece.identity() and last.at + last.len == piece.at and last.src.end == piece.src.start)
+            {
                 last.len += piece.len;
                 last.src.end = piece.src.end;
                 return;

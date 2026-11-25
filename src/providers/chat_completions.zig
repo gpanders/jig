@@ -25,7 +25,11 @@ pub const credential_header = models.defaultCredentialHeader(.chat_completions);
 /// Writes the JSON body of a streaming chat completions request. Because tool
 /// messages cannot carry images or be interleaved with other roles, images from
 /// trailing tool results are appended in a follow-up user message.
-fn writeImages(json: *std.json.Stringify, messages: []const provider.Message, model: *const models.Entry) std.Io.Writer.Error!void {
+fn writeImages(
+    json: *std.json.Stringify,
+    messages: []const provider.Message,
+    model: *const models.Entry,
+) std.Io.Writer.Error!void {
     var first = messages.len;
     while (first > 0 and messages[first - 1] == .tool_result) first -= 1;
     const results = messages[first..];
@@ -111,7 +115,10 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
             try json.objectField("tool_call_id");
             try json.write(result.call_id);
             try json.objectField("content");
-            if (provider.sendsImages(result, request.model)) try json.write(result.text) else try http.writeString(&json, &provider.textParts(result));
+            if (provider.sendsImages(
+                result,
+                request.model,
+            )) try json.write(result.text) else try http.writeString(&json, &provider.textParts(result));
             try json.endObject();
             const next = index + 1;
             if (next == request.messages.len or request.messages[next] != .tool_result) {
@@ -234,7 +241,12 @@ pub const Parser = struct {
 
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
-        const chunk = std.json.parseFromSliceLeaky(Chunk, arena, payload, .{ .ignore_unknown_fields = true }) catch |err| {
+        const chunk = std.json.parseFromSliceLeaky(
+            Chunk,
+            arena,
+            payload,
+            .{ .ignore_unknown_fields = true },
+        ) catch |err| {
             if (err == error.OutOfMemory) {
                 return error.OutOfMemory;
             }
@@ -245,7 +257,10 @@ pub const Parser = struct {
             return self.diagnostics.fail("{s}", .{try http.errorMessage(arena, value)});
         }
         if (chunk.usage) |usage| {
-            const cached = if (usage.prompt_tokens_details) |details| @min(details.cached_tokens, usage.prompt_tokens) else 0;
+            const cached = if (usage.prompt_tokens_details) |details| @min(
+                details.cached_tokens,
+                usage.prompt_tokens,
+            ) else 0;
             const seen: provider.Usage = .{
                 .input = usage.prompt_tokens - cached,
                 .output = usage.completion_tokens,
@@ -282,7 +297,10 @@ pub const Parser = struct {
 
     fn addCall(self: *Parser, delta: CallDelta) provider.StreamError!void {
         if (delta.index > self.calls.items.len) {
-            return self.diagnostics.fail("tool call {d} arrived before call {d}", .{ delta.index, self.calls.items.len });
+            return self.diagnostics.fail(
+                "tool call {d} arrived before call {d}",
+                .{ delta.index, self.calls.items.len },
+            );
         }
         if (delta.index == self.calls.items.len) {
             try self.calls.append(self.gpa, .{});
@@ -304,7 +322,10 @@ pub const Parser = struct {
     pub fn end(self: *Parser, out: provider.StreamSink) provider.StreamError!provider.Finish {
         // A reply that ended badly was billed too.
         self.usage.report(out);
-        const finish = self.finish orelse return self.diagnostics.failRetryable("the stream ended before the reply finished", .{});
+        const finish = self.finish orelse return self.diagnostics.failRetryable(
+            "the stream ended before the reply finished",
+            .{},
+        );
         for (self.calls.items) |call| {
             const args = if (call.args.items.len > 0) call.args.items else "{}";
             out.toolCall(.{ .id = call.id.items, .name = call.name.items, .args_json = args });
@@ -329,7 +350,10 @@ test "tool result images follow in a user message or become notes without vision
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const images = [_]tools.Image{.{ .media_type = "image/png", .data = "iVBO" }};
-    const calls = [_]provider.ToolCall{ .{ .id = "call_1", .name = "read", .args_json = "{}" }, .{ .id = "call_2", .name = "read", .args_json = "{}" } };
+    const calls = [_]provider.ToolCall{
+        .{ .id = "call_1", .name = "read", .args_json = "{}" },
+        .{ .id = "call_2", .name = "read", .args_json = "{}" },
+    };
     const messages = [_]provider.Message{
         .{ .user = "look" },
         .{ .assistant = .{ .text = "", .tool_calls = &calls } },
@@ -342,9 +366,17 @@ test "tool result images follow in a user message or become notes without vision
 
     var body: std.Io.Writer.Allocating = .init(arena);
     try writeBody(&body.writer, .{ .system = "", .messages = &messages, .tools = .empty, .model = &seeing });
-    const sent = (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object.get("messages").?.array.items;
+    const sent = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        body.written(),
+        .{},
+    )).object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 6), sent.len);
-    try http.expectJson("{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"a.png: image/png, 3 bytes\"}", sent[3]);
+    try http.expectJson(
+        "{\"role\":\"tool\",\"tool_call_id\":\"call_1\",\"content\":\"a.png: image/png, 3 bytes\"}",
+        sent[3],
+    );
     try http.expectJson("{\"role\":\"tool\",\"tool_call_id\":\"call_2\",\"content\":\"b.txt\"}", sent[4]);
     try http.expectJson(
         "{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"The images of the result of call_1:\"}," ++
@@ -354,9 +386,17 @@ test "tool result images follow in a user message or become notes without vision
 
     var plain: std.Io.Writer.Allocating = .init(arena);
     try writeBody(&plain.writer, .{ .system = "", .messages = &messages, .tools = .empty, .model = &blind });
-    const unseen = (try std.json.parseFromSliceLeaky(std.json.Value, arena, plain.written(), .{})).object.get("messages").?.array.items;
+    const unseen = (try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        plain.written(),
+        .{},
+    )).object.get("messages").?.array.items;
     try testing.expectEqual(@as(usize, 5), unseen.len);
-    try testing.expectEqualStrings("a.png: image/png, 3 bytes\n" ++ provider.image_left_out, unseen[3].object.get("content").?.string);
+    try testing.expectEqualStrings(
+        "a.png: image/png, 3 bytes\n" ++ provider.image_left_out,
+        unseen[3].object.get("content").?.string,
+    );
 }
 
 test "the body holds the model, the system prompt, each message and the tools" {
@@ -373,7 +413,15 @@ test "the body holds the model, the system prompt, each message and the tools" {
         .{ .event = .{ .source = "bash", .text = "job 1 \"x\" ended" } },
     };
     var body: std.Io.Writer.Allocating = .init(arena);
-    try writeBody(&body.writer, .{ .system = "be brief", .messages = &messages, .tools = try tools.definitionsOf(arena, &tools.builtin), .model = &test_model });
+    try writeBody(
+        &body.writer,
+        .{
+            .system = "be brief",
+            .messages = &messages,
+            .tools = try tools.definitionsOf(arena, &tools.builtin),
+            .model = &test_model,
+        },
+    );
 
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{});
     const object = root.object;
@@ -386,7 +434,10 @@ test "the body holds the model, the system prompt, each message and the tools" {
     try testing.expectEqual(@as(usize, 6), sent.len);
     // An event goes as a user message that says where it came from.
     try testing.expectEqualStrings("user", sent[5].object.get("role").?.string);
-    try testing.expectEqualStrings("<event source=\"bash\">job 1 \"x\" ended</event>", sent[5].object.get("content").?.string);
+    try testing.expectEqualStrings(
+        "<event source=\"bash\">job 1 \"x\" ended</event>",
+        sent[5].object.get("content").?.string,
+    );
     try testing.expectEqualStrings("system", sent[0].object.get("role").?.string);
     try testing.expectEqualStrings("be brief", sent[0].object.get("content").?.string);
     try testing.expectEqualStrings("user", sent[1].object.get("role").?.string);
@@ -423,7 +474,10 @@ test "a recorded text reply reaches the sink and ends with stop" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
-    try testing.expectEqual(provider.Finish.stop, try http.replay(Parser, &recorder, @embedFile("testdata/workers_ai_text.sse")));
+    try testing.expectEqual(
+        provider.Finish.stop,
+        try http.replay(Parser, &recorder, @embedFile("testdata/workers_ai_text.sse")),
+    );
     try testing.expectEqualStrings("Hello there, friend!", recorder.text.items);
     try testing.expectEqualStrings("", recorder.thinking.items);
 }
@@ -432,7 +486,10 @@ test "recorded parallel tool call fragments join by index and reach the sink whe
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
-    try testing.expectEqual(provider.Finish.tool_calls, try http.replay(Parser, &recorder, @embedFile("testdata/workers_ai_tools.sse")));
+    try testing.expectEqual(
+        provider.Finish.tool_calls,
+        try http.replay(Parser, &recorder, @embedFile("testdata/workers_ai_tools.sse")),
+    );
     try testing.expectEqual(@as(usize, 2), recorder.calls.items.len);
     try testing.expectEqualStrings("chatcmpl-tool-9a7d87ebf664f0ee", recorder.calls.items[0].id);
     try testing.expectEqualStrings("bash", recorder.calls.items[0].name);
@@ -475,7 +532,12 @@ test "recorded replies of the other Workers AI models give the same text, calls,
             .usage = .{ .input = 31, .output = 118 },
         },
         // This model sends each thinking delta in two fields. It must arrive once.
-        .{ .events = @embedFile("testdata/gpt_oss_text.sse"), .text = "Pong!", .thinking = "Need to respond \"pong\".", .usage = .{ .input = 74, .output = 19 } },
+        .{
+            .events = @embedFile("testdata/gpt_oss_text.sse"),
+            .text = "Pong!",
+            .thinking = "Need to respond \"pong\".",
+            .usage = .{ .input = 74, .output = 19 },
+        },
         .{
             .events = @embedFile("testdata/gpt_oss_tools.sse"),
             .thinking = "We need to call read twice.",
@@ -500,7 +562,10 @@ test "recorded replies of the other Workers AI models give the same text, calls,
         try testing.expectEqual(case.calls.len, recorder.calls.items.len);
         for (case.calls, recorder.calls.items) |want, got| {
             var buffer: [256]u8 = undefined;
-            try testing.expectEqualStrings(want, try std.mem.print(&buffer, "{s} {s} {s}", .{ got.id, got.name, got.args_json }));
+            try testing.expectEqualStrings(
+                want,
+                try std.mem.print(&buffer, "{s} {s} {s}", .{ got.id, got.name, got.args_json }),
+            );
         }
         try testing.expectEqual(case.usage, recorder.usage.?);
     }
@@ -521,7 +586,11 @@ test "finish reasons map to Finish variants and unknown ones report their name" 
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
         var buffer: [128]u8 = undefined;
-        const event = try std.mem.print(&buffer, "{{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}", .{case[0]});
+        const event = try std.mem.print(
+            &buffer,
+            "{{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"{s}\"}}]}}",
+            .{case[0]},
+        );
 
         _ = try parser.apply(event, recorder.sink());
         try testing.expectEqual(case[1], try parser.end(recorder.sink()));
@@ -659,7 +728,8 @@ test "cached prompt tokens are reported apart from the other input" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
     _ = try http.replay(Parser, &recorder,
-        \\data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5,"prompt_tokens_details":{"cached_tokens":40}}}
+        \\data: {"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":100,"completion_tokens":5,
+        \\data: "prompt_tokens_details":{"cached_tokens":40}}}
         \\
         \\data: [DONE]
         \\
@@ -700,7 +770,8 @@ test "a stream that ends before the reply finished is an error" {
     defer recorder.deinit();
 
     try testing.expectError(error.Provider, http.replay(Parser, &recorder,
-        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"read","arguments":"{"}}]}}]}
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"read",
+        \\data: "arguments":"{"}}]}}]}
         \\
         \\
     ));

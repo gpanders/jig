@@ -45,7 +45,14 @@ pub fn deinit(self: *Stream) void {
 }
 
 pub fn sink(self: *Stream) provider.StreamSink {
-    return .{ .ctx = self, .text_delta = onText, .thinking_delta = onThinking, .tool_call = onCall, .usage = onUsage, .state = onState };
+    return .{
+        .ctx = self,
+        .text_delta = onText,
+        .thinking_delta = onThinking,
+        .tool_call = onCall,
+        .usage = onUsage,
+        .state = onState,
+    };
 }
 
 fn onUsage(ctx: *anyopaque, usage: provider.Usage) void {
@@ -128,11 +135,19 @@ fn show(self: *Stream, call: ToolCall, shown: sessions.Assistant.View) !void {
 }
 
 /// How a UI shows a call of the tool `name`.
-fn renderCall(arena: std.mem.Allocator, session: *const Session, name: []const u8, args_json: []const u8) !sessions.Assistant.Shown {
+fn renderCall(
+    arena: std.mem.Allocator,
+    session: *const Session,
+    name: []const u8,
+    args_json: []const u8,
+) !sessions.Assistant.Shown {
     const span = trace.begin("agent.render_call");
     defer span.end();
     const agent = session.agent;
-    const ctx: tools.RenderContext = .{ .cwd = agent.cwd, .tools = .{ .registry = agent.registry, .ctx = session, .allows = Session.allows } };
+    const ctx: tools.RenderContext = .{
+        .cwd = agent.cwd,
+        .tools = .{ .registry = agent.registry, .ctx = session, .allows = Session.allows },
+    };
     const rendered = try agent.registry.renderCall(arena, ctx, name, args_json) orelse return .nothing;
     const renamed = if (rendered.name) |shown| !std.mem.eql(u8, shown, name) else false;
     return .{ .view = .{

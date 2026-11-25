@@ -49,7 +49,12 @@ fn split(arena: Allocator, text: []const u8) Allocator.Error![]const []const u8 
 
 /// Appends the shortest edit script from `a` to `b` into `out`. Returns false
 /// without appending if the edit distance exceeds `max_cost`.
-fn myers(arena: Allocator, a: []const []const u8, b: []const []const u8, out: *std.ArrayList(Line)) Allocator.Error!bool {
+fn myers(
+    arena: Allocator,
+    a: []const []const u8,
+    b: []const []const u8,
+    out: *std.ArrayList(Line),
+) Allocator.Error!bool {
     const n: isize = @intCast(a.len);
     const m: isize = @intCast(b.len);
     const max: isize = @min(n + m, max_cost);
@@ -144,8 +149,14 @@ fn expectScript(old: []const u8, new: []const u8) ![3]usize {
         if (line.op != .added) try before.print(arena, "{s}\n", .{line.text});
         if (line.op != .removed) try after.print(arena, "{s}\n", .{line.text});
     }
-    try testing.expectEqualStrings(std.mem.cutSuffix(u8, old, "\n") orelse old, std.mem.cutSuffix(u8, before.items, "\n") orelse before.items);
-    try testing.expectEqualStrings(std.mem.cutSuffix(u8, new, "\n") orelse new, std.mem.cutSuffix(u8, after.items, "\n") orelse after.items);
+    try testing.expectEqualStrings(
+        std.mem.cutSuffix(u8, old, "\n") orelse old,
+        std.mem.cutSuffix(u8, before.items, "\n") orelse before.items,
+    );
+    try testing.expectEqualStrings(
+        std.mem.cutSuffix(u8, new, "\n") orelse new,
+        std.mem.cutSuffix(u8, after.items, "\n") orelse after.items,
+    );
     return counts;
 }
 
@@ -155,9 +166,15 @@ test "a diff keeps the lines that both texts have and gives back both texts" {
     try testing.expectEqual([3]usize{ 1, 1, 0 }, try expectScript("a\n\n", "a\n"));
     try testing.expectEqual([3]usize{ 0, 0, 2 }, try expectScript("", "a\nb\n"));
     try testing.expectEqual([3]usize{ 0, 2, 0 }, try expectScript("a\nb\n", ""));
-    try testing.expectEqual([3]usize{ 9, 1, 1 }, try expectScript("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n", "a\nb\nc\nd\nE\nf\ng\nh\ni\nj\n"));
+    try testing.expectEqual(
+        [3]usize{ 9, 1, 1 },
+        try expectScript("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n", "a\nb\nc\nd\nE\nf\ng\nh\ni\nj\n"),
+    );
     // A line removed near the start, and a line added near the end.
-    try testing.expectEqual([3]usize{ 9, 1, 1 }, try expectScript("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n", "a\nc\nd\ne\nf\ng\nh\nx\ni\nj\n"));
+    try testing.expectEqual(
+        [3]usize{ 9, 1, 1 },
+        try expectScript("a\nb\nc\nd\ne\nf\ng\nh\ni\nj\n", "a\nc\nd\ne\nf\ng\nh\nx\ni\nj\n"),
+    );
     try testing.expectEqual([3]usize{ 1, 1, 1 }, try expectScript("a\nb\n", "b\na\n"));
     try testing.expectEqual([3]usize{ 2, 0, 0 }, try expectScript("a\nb", "a\nb\n"));
 }

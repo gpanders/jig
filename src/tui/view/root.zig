@@ -126,7 +126,11 @@ fn firstShownColumn(surface: vxfw.Surface, col: i32) ?struct { width: u16, col: 
     return null;
 }
 
-fn shownItems(arena: std.mem.Allocator, surface: vxfw.Surface, transcript: *const transcripts.Transcript) ![]const Shown {
+fn shownItems(
+    arena: std.mem.Allocator,
+    surface: vxfw.Surface,
+    transcript: *const transcripts.Transcript,
+) ![]const Shown {
     var out: std.ArrayList(Shown) = .empty;
     try collectShown(arena, surface, 0, 0, transcript, &out);
     return out.items;
@@ -238,8 +242,14 @@ pub const View = struct {
         .scroll_view = .{ .children = .{ .slice = &.{} } },
         .draw_horizontal_scrollbar = false,
         .vertical_scrollbar_thumb = .{ .char = .{ .grapheme = scrollbar_thumb, .width = 1 }, .style = theme.scrollbar },
-        .vertical_scrollbar_hover_thumb = .{ .char = .{ .grapheme = scrollbar_hover, .width = 1 }, .style = theme.scrollbar },
-        .vertical_scrollbar_drag_thumb = .{ .char = .{ .grapheme = scrollbar_hover, .width = 1 }, .style = theme.scrollbar_drag },
+        .vertical_scrollbar_hover_thumb = .{
+            .char = .{ .grapheme = scrollbar_hover, .width = 1 },
+            .style = theme.scrollbar,
+        },
+        .vertical_scrollbar_drag_thumb = .{
+            .char = .{ .grapheme = scrollbar_hover, .width = 1 },
+            .style = theme.scrollbar_drag,
+        },
     },
     builder: transcript_view.Builder,
     memo: Memo,
@@ -346,7 +356,10 @@ pub const View = struct {
         switch (mouse.type) {
             .press => {
                 const inside = mouse.row >= 0 and mouse.row < area.rows and mouse.col >= 0 and mouse.col < area.cols;
-                if (inside and (mouse.mods.ctrl or mouse.mods.alt)) if (spotAt(shown, point)) |spot| if (self.fold(spot.item, null)) |open| {
+                if (inside and (mouse.mods.ctrl or mouse.mods.alt)) if (spotAt(
+                    shown,
+                    point,
+                )) |spot| if (self.fold(spot.item, null)) |open| {
                     self.folding = open;
                     self.selection = null;
                     self.pressed = null;
@@ -390,7 +403,14 @@ pub const View = struct {
                     return ctx.consumeEvent();
                 }
                 const selection = self.selection orelse return;
-                const copied = if (shown.len == 0) "" else try self.copy(arena, shown[0].width, shown[0].col, selection.anchor, selection.head, .source);
+                const copied = if (shown.len == 0) "" else try self.copy(
+                    arena,
+                    shown[0].width,
+                    shown[0].col,
+                    selection.anchor,
+                    selection.head,
+                    .source,
+                );
                 if (copied.len > 0) try ctx.addCmd(.{ .copy_to_clipboard = copied });
                 ctx.consumeEvent();
             },
@@ -414,7 +434,8 @@ pub const View = struct {
     fn countPress(self: *View, mouse: vaxis.Mouse) u2 {
         const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
         const count: u2 = if (self.last_press) |last|
-            if (now - last.at_ms <= double_click_ms and last.row == mouse.row and last.col == mouse.col) last.count +| 1 else 1
+            if (now - last.at_ms <= double_click_ms and
+                last.row == mouse.row and last.col == mouse.col) last.count +| 1 else 1
         else
             1;
         self.last_press = .{ .at_ms = now, .row = mouse.row, .col = mouse.col, .count = count };
@@ -423,7 +444,13 @@ pub const View = struct {
 
     /// Selects the word at `point` for a second press, or its whole region
     /// for a third. Returns whether it selected.
-    fn selectClicked(self: *View, arena: std.mem.Allocator, shown: []const Shown, point: selections.Point, count: u2) !bool {
+    fn selectClicked(
+        self: *View,
+        arena: std.mem.Allocator,
+        shown: []const Shown,
+        point: selections.Point,
+        count: u2,
+    ) !bool {
         if (count < 2) return false;
         const frame = try selections.Frame.init(arena, &.{.{ .surface = self.last orelse return false }});
         const chosen = (if (count == 2) try frame.word(arena, point) else frame.whole(point)) orelse return false;
@@ -440,12 +467,27 @@ pub const View = struct {
     pub fn selectedText(self: *View, how: selections.Copy) !?[]const u8 {
         const selection = self.selection orelse return null;
         const column = firstShownColumn(self.last orelse return null, 0) orelse return null;
-        const copied = try self.copy(self.arena.allocator(), column.width, column.col, selection.anchor, selection.head, how);
+        const copied = try self.copy(
+            self.arena.allocator(),
+            column.width,
+            column.col,
+            selection.anchor,
+            selection.head,
+            how,
+        );
         return if (copied.len == 0) null else copied;
     }
 
     /// Copies text from `anchor` to `head`, including off-screen items.
-    fn copy(self: *View, arena: std.mem.Allocator, width: u16, col: i32, anchor: Spot, head: Spot, how: selections.Copy) ![]const u8 {
+    fn copy(
+        self: *View,
+        arena: std.mem.Allocator,
+        width: u16,
+        col: i32,
+        anchor: Spot,
+        head: Spot,
+        how: selections.Copy,
+    ) ![]const u8 {
         const low = @min(anchor.item, head.item);
         const high = @max(anchor.item, head.item);
         // Each open call shows all of its body, so the rows of the spots hold.
@@ -489,7 +531,9 @@ pub const View = struct {
         }
 
         const footer_height: u16 = @intCast(std.math.clamp(self.footer_rows.len, 1, size.height - 4));
-        const prompt_rows: u16 = @intCast(@min(try self.prompt.editor.height(ctx.arena, size.width), size.height - 3 - footer_height));
+        const prompt_rows: u16 = @intCast(
+            @min(try self.prompt.editor.height(ctx.arena, size.width), size.height - 3 - footer_height),
+        );
         self.prompt.rows = prompt_rows;
         const bottom_row = size.height - 1 - footer_height;
         const prompt_row = bottom_row - prompt_rows;
@@ -507,7 +551,12 @@ pub const View = struct {
         ));
         const list = bars.children[0].surface;
         self.follow = self.atBottom(list, list_rows);
-        const border: row_view.Frame = .{ .fill = "─", .pad = 1, .now_ms = self.builder.now_ms, .style = theme.editor_border };
+        const border: row_view.Frame = .{
+            .fill = "─",
+            .pad = 1,
+            .now_ms = self.builder.now_ms,
+            .style = theme.editor_border,
+        };
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = bars });
@@ -517,7 +566,11 @@ pub const View = struct {
             });
             const text: *vxfw.RichText = try ctx.arena.create(vxfw.RichText);
             text.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
-            const marked = try gutters.gutter(ctx.arena, .{ .glyph = "\u{21b3}", .style = theme.queued }, text.widget());
+            const marked = try gutters.gutter(
+                ctx.arena,
+                .{ .glyph = "\u{21b3}", .style = theme.queued },
+                text.widget(),
+            );
             try children.append(ctx.arena, .{
                 .origin = .{ .row = @intCast(row), .col = 0 },
                 .surface = try marked.draw(rowContext(ctx, size.width, 1)),
@@ -539,11 +592,21 @@ pub const View = struct {
             const segments = if (index < self.footer_rows.len) self.footer_rows[index] else &.{};
             try children.append(ctx.arena, .{
                 .origin = .{ .row = @intCast(bottom_row + 1 + index), .col = 0 },
-                .surface = try row_view.row(ctx, self.widget(), theme, size.width, segments, .{ .now_ms = self.builder.now_ms, .style = theme.footer }),
+                .surface = try row_view.row(
+                    ctx,
+                    self.widget(),
+                    theme,
+                    size.width,
+                    segments,
+                    .{ .now_ms = self.builder.now_ms, .style = theme.footer },
+                ),
             });
         }
 
-        if (self.dialogs) |set| try children.appendSlice(ctx.arena, try set.draw(ctx, self.widget(), theme, self.look.cursor, size));
+        if (self.dialogs) |set| try children.appendSlice(
+            ctx.arena,
+            try set.draw(ctx, self.widget(), theme, self.look.cursor, size),
+        );
         surface.children = children.items;
         return surface;
     }
@@ -742,7 +805,10 @@ const Draw = struct {
 
     fn thinking(self: *Draw, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
-        self.transcript.items.append(testing.allocator, .{ .thinking = .{ .text = .fromOwnedSlice(copy), .open = true } }) catch unreachable;
+        self.transcript.items.append(
+            testing.allocator,
+            .{ .thinking = .{ .text = .fromOwnedSlice(copy), .open = true } },
+        ) catch unreachable;
     }
 
     fn tool(
@@ -768,7 +834,10 @@ const Draw = struct {
 
     fn notice(self: *Draw, kind: protocol.core.Notice.Kind, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
-        self.transcript.items.append(testing.allocator, .{ .notice = .{ .kind = kind, .text = copy } }) catch unreachable;
+        self.transcript.items.append(
+            testing.allocator,
+            .{ .notice = .{ .kind = kind, .text = copy } },
+        ) catch unreachable;
     }
 };
 
@@ -887,15 +956,24 @@ test "a click on a tool block expands only that block" {
         .cmds = .empty,
     };
     defer ctx.cmds.deinit(testing.allocator);
-    try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .release } });
+    try target.widget.handleEvent(
+        &ctx,
+        .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .release } },
+    );
 
     try testing.expect(ctx.redraw);
     try testing.expect(draw_state.transcript.items.items[0].tool.open);
     try testing.expect(!draw_state.transcript.items.items[1].tool.open);
 
     // A press or a right button must not toggle.
-    try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } });
-    try target.widget.handleEvent(&ctx, .{ .mouse = .{ .row = 0, .col = 2, .button = .right, .mods = .{}, .type = .release } });
+    try target.widget.handleEvent(
+        &ctx,
+        .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .press } },
+    );
+    try target.widget.handleEvent(
+        &ctx,
+        .{ .mouse = .{ .row = 0, .col = 2, .button = .right, .mods = .{}, .type = .release } },
+    );
     try testing.expect(draw_state.transcript.items.items[0].tool.open);
 }
 
@@ -1068,16 +1146,31 @@ test "prompt borders render segments over a rule with spinner frames" {
     var draw_state: Draw = undefined;
     try draw_state.init(10, 40);
     defer draw_state.deinit();
-    const working: protocol.core.Block = try .init(arena, &.{ .{ .text = " " }, content.spinner("*", 100), .{ .text = " Working " } });
-    const hints: protocol.core.Block = try .init(arena, &.{.{ .text = " esc interrupt ", .style = .{ .role = .hint } }});
+    const working: protocol.core.Block = try .init(
+        arena,
+        &.{ .{ .text = " " }, content.spinner("*", 100), .{ .text = " Working " } },
+    );
+    const hints: protocol.core.Block = try .init(
+        arena,
+        &.{.{ .text = " esc interrupt ", .style = .{ .role = .hint } }},
+    );
     const tight: protocol.core.Block = try .init(arena, &.{.{ .text = "[x]" }});
-    draw_state.view.borders = .{ try arena.dupe(protocol.core.Block, &.{ working, hints }), try arena.dupe(protocol.core.Block, &.{ .{}, tight }) };
+    draw_state.view.borders = .{
+        try arena.dupe(protocol.core.Block, &.{ working, hints }),
+        try arena.dupe(protocol.core.Block, &.{ .{}, tight }),
+    };
 
     try draw_state.redraw();
-    try testing.expectEqualStrings("─ * Working ──────────── esc interrupt ─", try draw_state.fixture.row(6, arena));
+    try testing.expectEqualStrings(
+        "─ * Working ──────────── esc interrupt ─",
+        try draw_state.fixture.row(6, arena),
+    );
     try testing.expectEqual(theme.editor_border.fg, draw_state.fixture.style(4, 6).fg);
     try testing.expectEqual(theme.role(.hint).fg, draw_state.fixture.style(26, 6).fg);
-    try testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ try rule(arena, 36), "[x]─" }), try draw_state.fixture.row(8, arena));
+    try testing.expectEqualStrings(
+        try std.mem.concat(arena, u8, &.{ try rule(arena, 36), "[x]─" }),
+        try draw_state.fixture.row(8, arena),
+    );
 }
 
 test "a footer without content is one empty row" {
@@ -1174,7 +1267,10 @@ test "footer span uses its role style and segments show only their first line" {
     defer draw_state.deinit();
     const segments = try arena.alloc(protocol.core.Block, 2);
     segments[0] = try .init(arena, &.{.{ .text = "left\nbelow" }});
-    segments[1] = try .init(arena, &.{ .{ .text = "$1 " }, .{ .text = "95%", .style = .{ .role = .err, .bold = true } } });
+    segments[1] = try .init(
+        arena,
+        &.{ .{ .text = "$1 " }, .{ .text = "95%", .style = .{ .role = .err, .bold = true } } },
+    );
     draw_state.view.footer_rows = &.{segments};
 
     try draw_state.redraw();
@@ -1198,7 +1294,10 @@ test "a footer too narrow for its segments leaves out the last ones and cuts the
     try draw_state.redraw();
     try testing.expectEqualStrings("fake · /tmp         ↑12k ↓1.2k", try draw_state.fixture.row(9, arena));
 
-    draw_state.view.footer_rows = try footerRows(arena, &.{&.{ "a model with a long name · /tmp/and/more", "4.3%/1M" }});
+    draw_state.view.footer_rows = try footerRows(
+        arena,
+        &.{&.{ "a model with a long name · /tmp/and/more", "4.3%/1M" }},
+    );
     try draw_state.redraw();
     try testing.expectEqualStrings("a model with a long name · /tm", try draw_state.fixture.row(9, arena));
 }
@@ -1339,7 +1438,11 @@ test "a scrollbar at the right shows where the view is once the transcript is ta
 fn thumbRows(draw_state: *Draw) usize {
     var rows: usize = 0;
     for (0..draw_state.view.viewport) |row| {
-        if (std.mem.eql(u8, scrollbar_thumb, draw_state.fixture.win.readCell(19, @intCast(row)).?.char.grapheme)) rows += 1;
+        if (std.mem.eql(
+            u8,
+            scrollbar_thumb,
+            draw_state.fixture.win.readCell(19, @intCast(row)).?.char.grapheme,
+        )) rows += 1;
     }
     return rows;
 }
@@ -1530,7 +1633,10 @@ test "selection tracks text across scrolling and copies off-screen rows" {
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = last, .col = 4, .button = .left, .mods = .{}, .type = .drag } });
     try draw_state.redraw();
     try testing.expect(draw_state.fixture.style(2, 0).reverse);
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = last, .col = 4, .button = .left, .mods = .{}, .type = .release } });
+    try root.captureEvent(
+        &ctx,
+        .{ .mouse = .{ .row = last, .col = 4, .button = .left, .mods = .{}, .type = .release } },
+    );
     try testing.expectEqual(@as(usize, 1), ctx.cmds.items.len);
     try testing.expectEqualStrings(
         "0\n\nline 1\n\nline 2\n\nline 3\n\nline 4\n\nline 5\n\nline 6\n\nline 7\n\nline 8\n\nline 9\n\nline 10\n\nlin",

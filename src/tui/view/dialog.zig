@@ -460,7 +460,12 @@ const Drawer = struct {
         return @intCast(col);
     }
 
-    fn field(self: *Drawer, editor: *const editors.Editor, placeholder: []const u8, width: u16) Allocator.Error!vxfw.Surface {
+    fn field(
+        self: *Drawer,
+        editor: *const editors.Editor,
+        placeholder: []const u8,
+        width: u16,
+    ) Allocator.Error!vxfw.Surface {
         const arena = self.ctx.arena;
         const value = editor.slice();
         const segments = if (value.len == 0 and placeholder.len > 0)
@@ -547,7 +552,14 @@ const Drawer = struct {
             try appendHighlighted(arena, &segments, entry.label, filter, mark, label_match);
             if (entry.detail.len > 0) {
                 try segments.append(arena, .{ .text = "  " });
-                try appendHighlighted(arena, &segments, entry.detail, filter, self.theme.role(.muted), .{ .bold = true });
+                try appendHighlighted(
+                    arena,
+                    &segments,
+                    entry.detail,
+                    filter,
+                    self.theme.role(.muted),
+                    .{ .bold = true },
+                );
             }
             try rows.append(arena, .{
                 .origin = .{ .row = row, .col = 0 },
@@ -705,7 +717,10 @@ test "select filter supports readline editing, cursor placement, padding and bol
     var set: Dialogs = .init(testing.allocator);
     defer set.deinit();
     try set.show(try owned(fruit), .session_picker);
-    try testing.expectEqual(Outcome.toggle_sessions_scope, try press(&set, .{ .codepoint = 'a', .mods = .{ .alt = true } }));
+    try testing.expectEqual(
+        Outcome.toggle_sessions_scope,
+        try press(&set, .{ .codepoint = 'a', .mods = .{ .alt = true } }),
+    );
 
     // Type "foo yellow", delete word with ctrl+w, clear with ctrl+u.
     for ("foo yellow") |ch| {

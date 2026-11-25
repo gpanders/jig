@@ -83,7 +83,11 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     try tools.permit(ctx, arena, .write, target.path);
     target.open(ctx.io) catch |err| return tools.pathError(ctx, arena, path, err);
     if (target.old == null) return tools.pathError(ctx, arena, path, error.FileNotFound);
-    const data = target.read(ctx.io, arena, .limited(tools.max_file_bytes)) catch |err| return tools.pathError(ctx, arena, path, err);
+    const data = target.read(
+        ctx.io,
+        arena,
+        .limited(tools.max_file_bytes),
+    ) catch |err| return tools.pathError(ctx, arena, path, err);
 
     const starts = try arena.alloc(usize, edits.len);
     for (edits, starts, 1..) |edit, *start, number| {
@@ -91,7 +95,12 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         start.* = std.mem.find(u8, data, old) orelse
             return fail(ctx, arena, "edit {d}: old was not found in the file", .{number});
         if (std.mem.findPos(u8, data, start.* + 1, old) != null) {
-            return fail(ctx, arena, "edit {d}: old occurs more than once in the file; include more of the surrounding text", .{number});
+            return fail(
+                ctx,
+                arena,
+                "edit {d}: old occurs more than once in the file; include more of the surrounding text",
+                .{number},
+            );
         }
     }
 
@@ -109,7 +118,12 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         if (rank > 0) {
             const before = order[rank - 1];
             if (starts[before] + edits[before].old.value.len > starts[index]) {
-                return fail(ctx, arena, "edits {d} and {d} overlap", .{ @min(before, index) + 1, @max(before, index) + 1 });
+                return fail(
+                    ctx,
+                    arena,
+                    "edits {d} and {d} overlap",
+                    .{ @min(before, index) + 1, @max(before, index) + 1 },
+                );
             }
         }
         size = size - edits[index].old.value.len + edits[index].new.value.len;
@@ -212,13 +226,23 @@ fn hunksOf(
     return hunks.items;
 }
 
-fn finish(arena: std.mem.Allocator, hunks: *std.ArrayList(Hunk), lines: *std.ArrayList([]const u8), hunk: *Hunk) std.mem.Allocator.Error!void {
+fn finish(
+    arena: std.mem.Allocator,
+    hunks: *std.ArrayList(Hunk),
+    lines: *std.ArrayList([]const u8),
+    hunk: *Hunk,
+) std.mem.Allocator.Error!void {
     hunk.lines = try lines.toOwnedSlice(arena);
     try hunks.append(arena, hunk.*);
 }
 
 /// Adds the whole lines of `text` to the hunk as context.
-fn appendContext(arena: std.mem.Allocator, lines: *std.ArrayList([]const u8), text: []const u8, hunk: *Hunk) std.mem.Allocator.Error!void {
+fn appendContext(
+    arena: std.mem.Allocator,
+    lines: *std.ArrayList([]const u8),
+    text: []const u8,
+    hunk: *Hunk,
+) std.mem.Allocator.Error!void {
     if (text.len == 0) return;
     var parts = std.mem.splitScalar(u8, std.mem.cutSuffix(u8, text, "\n") orelse text, '\n');
     while (parts.next()) |part| {
@@ -311,7 +335,15 @@ test "the edit result counts the changed lines and shows them in a hunk with thr
     try testing.expectEqualStrings("+1/-1", try tools.content.plain(arena, result.summary));
     try testing.expectEqual(.added, result.summary[0].style.role);
     try testing.expectEqual(.removed, result.summary[result.summary.len - 1].style.role);
-    try testing.expectEqualStrings(try arena.print("{{\"path\":\"{s}\",\"added\":1,\"removed\":1,\"hunks\":[{{\"old_start\":7,\"new_start\":7,\"old_lines\":7,\"new_lines\":7,\"lines\":[\" l7\",\" l8\",\" l9\",\"-l10\",\"+L10\",\" l11\",\" l12\",\" l13\"]}}]}}", .{path}), result.details_json);
+    try testing.expectEqualStrings(
+        try arena.print(
+            "{{\"path\":\"{s}\",\"added\":1,\"removed\":1,\"hunks\":[{{\"old_start\":7,\"new_start\":7," ++
+                "\"old_lines\":7,\"new_lines\":7,\"lines\":[\" l7\",\" l8\",\" l9\",\"-l10\",\"+L10\",\" l11\",\" " ++
+                "l12\",\" l13\"]}}]}}",
+            .{path},
+        ),
+        result.details_json,
+    );
     try testing.expectEqualStrings(
         "@@ -7,7 +7,7 @@\n 7   l7\n 8   l8\n 9   l9\n10 - l10\n10 + L10\n11   l11\n12   l12\n13   l13",
         try tools.content.plain(arena, result.expanded),
@@ -344,7 +376,10 @@ test "nearby edits share a hunk while distant edits get separate hunks" {
     const result = dir.call("edit", .{ .path = path, .edits = edits });
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("+4/-3", try tools.content.plain(arena, result.summary));
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "@@ -2,11 +2,12 @@", "@@ -27,7 +28,7 @@" }), try headers(arena, result));
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "@@ -2,11 +2,12 @@", "@@ -27,7 +28,7 @@" }),
+        try headers(arena, result),
+    );
     try testing.expect(std.mem.find(u8, try tools.content.plain(arena, result.expanded), "\n\n@@ -27") != null);
 }
 
@@ -357,7 +392,10 @@ test "an edit at an end of the file has less context" {
     const edits = &.{ .{ .old = "l1\n", .new = "x\n" }, .{ .old = "l10", .new = "y" } };
     const result = dir.call("edit", .{ .path = path, .edits = edits });
     try testing.expect(!result.is_error);
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "@@ -1,4 +1,4 @@", "@@ -7,4 +7,4 @@" }), try headers(arena, result));
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "@@ -1,4 +1,4 @@", "@@ -7,4 +7,4 @@" }),
+        try headers(arena, result),
+    );
     try testing.expectStringEndsWith(try tools.content.plain(arena, result.expanded), "\n10 - l10\n10 + y");
 }
 
@@ -391,9 +429,15 @@ test "a changed line shows the part that changed in bold, when it pairs with one
 
     const paired = dir.call("edit", .{ .path = path, .edits = &.{.{ .old = "big", .new = "red" }} });
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "big", "red" }), try boldTexts(arena, paired));
-    try testing.expectEqualStrings("@@ -1,2 +1,2 @@\n1 - a big dog\n1 + a red dog\n2   x", try tools.content.plain(arena, paired.expanded));
+    try testing.expectEqualStrings(
+        "@@ -1,2 +1,2 @@\n1 - a big dog\n1 + a red dog\n2   x",
+        try tools.content.plain(arena, paired.expanded),
+    );
 
-    const unpaired = dir.call("edit", .{ .path = path, .edits = &.{.{ .old = "a red dog", .new = "a tan dog\nmore" }} });
+    const unpaired = dir.call(
+        "edit",
+        .{ .path = path, .edits = &.{.{ .old = "a red dog", .new = "a tan dog\nmore" }} },
+    );
     try testing.expectEqual(@as(usize, 0), (try boldTexts(arena, unpaired)).len);
 
     // Multi-byte UTF-8 pairs sharing lead or continuation bytes stay valid UTF-8.
@@ -435,7 +479,10 @@ test "deleting a line's trailing newline merges with the next line in the hunk a
     const joined = dir.call("edit", .{ .path = partial, .edits = &.{.{ .old = "o\n", .new = "" }} });
     try testing.expectEqualStrings("fobar\n", try dir.read("p.txt"));
     try testing.expectEqualStrings("+1/-2", try tools.content.plain(arena, joined.summary));
-    try testing.expectEqualStrings("@@ -1,2 +1,1 @@\n1 - foo\n2 - bar\n1 + fobar", try tools.content.plain(arena, joined.expanded));
+    try testing.expectEqualStrings(
+        "@@ -1,2 +1,1 @@\n1 - foo\n2 - bar\n1 + fobar",
+        try tools.content.plain(arena, joined.expanded),
+    );
 }
 
 test "edits match the original file, so two edits can swap text" {
@@ -520,7 +567,10 @@ pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem
     var spans: std.ArrayList(tools.content.Span) = .empty;
     for (data.hunks, 0..) |hunk, index| {
         if (index > 0) try spans.append(arena, .{ .text = "\n\n" });
-        const header = try arena.print("@@ -{d},{d} +{d},{d} @@", .{ hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines });
+        const header = try arena.print(
+            "@@ -{d},{d} +{d},{d} @@",
+            .{ hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines },
+        );
         try spans.append(arena, .{ .text = header, .style = .{ .role = .muted } });
         const partners = try partnersOf(arena, hunk.lines);
         var old_number = hunk.old_start;

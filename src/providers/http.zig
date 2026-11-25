@@ -63,7 +63,13 @@ pub const Http = struct {
         return .{ .ctx = self, .streamFn = stream };
     }
 
-    fn stream(ctx: *anyopaque, request: provider.Request, out: provider.StreamSink, abort: *Latch, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
+    fn stream(
+        ctx: *anyopaque,
+        request: provider.Request,
+        out: provider.StreamSink,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+    ) provider.StreamError!provider.Finish {
         const self: *Http = @ptrCast(@alignCast(ctx));
 
         // A blocked socket read ignores both the abort and the idle timeout, so
@@ -77,9 +83,21 @@ pub const Http = struct {
         var done_buffer: [3]Done = undefined;
         var select: std.Io.Select(Done) = .init(self.io, &done_buffer);
         defer select.cancelDiscard();
-        select.concurrent(.stop, Latch.wait, .{ abort, self.io, .none }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
-        select.concurrent(.idle, Progress.waitIdle, .{ &progress, self.io, self.options.idle_timeout }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
-        select.concurrent(.reply, receive, .{ self, request, out, abort, diagnostics, &progress }) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
+        select.concurrent(
+            .stop,
+            Latch.wait,
+            .{ abort, self.io, .none },
+        ) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
+        select.concurrent(
+            .idle,
+            Progress.waitIdle,
+            .{ &progress, self.io, self.options.idle_timeout },
+        ) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
+        select.concurrent(
+            .reply,
+            receive,
+            .{ self, request, out, abort, diagnostics, &progress },
+        ) catch |err| return diagnostics.fail("{s}", .{@errorName(err)});
         while (true) switch (select.await() catch return error.Aborted) {
             .reply => |result| return result,
             .stop => |set| if (set) {
@@ -95,15 +113,25 @@ pub const Http = struct {
         };
     }
 
-    fn receive(self: *Http, request: provider.Request, out: provider.StreamSink, abort: *Latch, diagnostics: *Diagnostics, progress: *Progress) provider.StreamError!provider.Finish {
+    fn receive(
+        self: *Http,
+        request: provider.Request,
+        out: provider.StreamSink,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+        progress: *Progress,
+    ) provider.StreamError!provider.Finish {
         return switch (request.model.shape) {
             inline else => |shape| {
                 const api = Api(shape);
-                if (comptime !chains(api)) return self.receiveAs(api, request, out, abort, diagnostics, progress, {}) else {
+                if (comptime !chains(
+                    api,
+                )) return self.receiveAs(api, request, out, abort, diagnostics, progress, {}) else {
                     var chain: chaining.Chain = .{};
                     return self.receiveAs(api, request, out, abort, diagnostics, progress, &chain) catch |err| {
                         if (err != error.Provider or !chain.rejected) return err;
-                        // The server refused the stored reply before it generated anything, so the full history goes once.
+                        // The server refused the stored reply before it generated anything,
+                        // so the full history goes once.
                         chain.allowed = false;
                         diagnostics.* = .{};
                         return self.receiveAs(api, request, out, abort, diagnostics, progress, &chain);
@@ -113,9 +141,20 @@ pub const Http = struct {
         };
     }
 
-    fn receiveAs(self: *Http, comptime api: type, request: provider.Request, out: provider.StreamSink, abort: *Latch, diagnostics: *Diagnostics, progress: *Progress, chain: ChainOf(api)) provider.StreamError!provider.Finish {
+    fn receiveAs(
+        self: *Http,
+        comptime api: type,
+        request: provider.Request,
+        out: provider.StreamSink,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+        progress: *Progress,
+        chain: ChainOf(api),
+    ) provider.StreamError!provider.Finish {
         const uri: std.Uri = if (request.model.url.len > 0)
-            std.Uri.parse(request.model.url) catch return diagnostics.fail("the url of {s} is not valid", .{request.model.name})
+            std.Uri.parse(
+                request.model.url,
+            ) catch return diagnostics.fail("the url of {s} is not valid", .{request.model.name})
         else
             self.uri;
         var credential: ?[]const u8 = null;
@@ -129,7 +168,10 @@ pub const Http = struct {
         if (self.options.token) |token| if (token.len > 0) {
             const placement = self.options.credential_header orelse api.credential_header;
             if (!self.given(placement.name)) {
-                credential = if (placement.scheme) |scheme| try self.gpa.print("{s} {s}", .{ scheme, token }) else try self.gpa.dupe(u8, token);
+                credential = if (placement.scheme) |scheme| try self.gpa.print(
+                    "{s} {s}",
+                    .{ scheme, token },
+                ) else try self.gpa.dupe(u8, token);
                 try headers.append(self.gpa, .{ .name = placement.name, .value = credential.? });
             }
         };
@@ -161,7 +203,13 @@ pub const Http = struct {
             defer span.end();
             if (abort.isSet()) return error.Aborted;
             progress.mark(self.io);
-            self.send(&req, &response, uri, body.written(), headers.items) catch |err| return diagnostics.httpError(err);
+            self.send(
+                &req,
+                &response,
+                uri,
+                body.written(),
+                headers.items,
+            ) catch |err| return diagnostics.httpError(err);
             progress.mark(self.io);
         }
         defer req.deinit();
@@ -175,12 +223,17 @@ pub const Http = struct {
             defer arena_state.deinit();
             const arena = arena_state.allocator();
             var error_buffer: [max_error_bytes]u8 = undefined;
-            const raw = error_buffer[0 .. reader.readSliceShort(&error_buffer) catch return diagnostics.httpError(bodyError(&req, &response))];
+            const raw = error_buffer[0 .. reader.readSliceShort(
+                &error_buffer,
+            ) catch return diagnostics.httpError(bodyError(&req, &response))];
             const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch null;
             if (comptime chains(api)) if (value) |parsed| {
                 chain.rejected = chain.previous.len > 0 and api.rejectsPrevious(status, parsed);
             };
-            const message = if (value) |parsed| try errorMessage(arena, parsed) else try cleanErrorBody(arena, status, raw);
+            const message = if (value) |parsed| try errorMessage(
+                arena,
+                parsed,
+            ) else try cleanErrorBody(arena, status, raw);
             const overflow = contextOverflow(status, raw);
             diagnostics.retryable = !overflow and isRetryableStatus(status);
             if (retry_after) |seconds| {
@@ -201,9 +254,15 @@ pub const Http = struct {
         var events: sse.Events = .{};
         defer events.deinit(self.gpa);
         while (true) {
-            const text = (events.readLine(self.gpa, reader) catch |err| return eventError(err, &req, &response, diagnostics)) orelse break;
+            const text = (events.readLine(
+                self.gpa,
+                reader,
+            ) catch |err| return eventError(err, &req, &response, diagnostics)) orelse break;
             progress.mark(self.io);
-            const data = (events.apply(self.gpa, text) catch |err| return eventError(err, &req, &response, diagnostics)) orelse continue;
+            const data = (events.apply(
+                self.gpa,
+                text,
+            ) catch |err| return eventError(err, &req, &response, diagnostics)) orelse continue;
             // Some servers send an empty event to keep the stream alive.
             if (data.len == 0) continue;
             if (abort.isSet()) return error.Aborted;
@@ -226,7 +285,14 @@ pub const Http = struct {
 
     /// Sends the request and reads the response head. On failure, `req` is
     /// freed and its connection is not reused.
-    fn send(self: *Http, req: *http_client.Request, response: *http_client.Response, uri: std.Uri, body: []u8, headers: []const std.http.Header) anyerror!void {
+    fn send(
+        self: *Http,
+        req: *http_client.Request,
+        response: *http_client.Response,
+        uri: std.Uri,
+        body: []u8,
+        headers: []const std.http.Header,
+    ) anyerror!void {
         req.* = try self.client.request(.POST, uri, .{
             .content_type = "application/json",
             .extra_headers = headers,
@@ -242,7 +308,12 @@ pub const Http = struct {
     }
 };
 
-fn eventError(err: sse.Error, req: *http_client.Request, response: *http_client.Response, diagnostics: *Diagnostics) provider.StreamError {
+fn eventError(
+    err: sse.Error,
+    req: *http_client.Request,
+    response: *http_client.Response,
+    diagnostics: *Diagnostics,
+) provider.StreamError {
     return switch (err) {
         error.ReadFailed => diagnostics.httpError(bodyError(req, response)),
         error.OutOfMemory => error.OutOfMemory,
@@ -536,7 +607,10 @@ pub fn feed(parser: anytype, out: provider.StreamSink, events: []const u8) provi
     var reader: std.Io.Reader = .fixed(events);
     var framing: sse.Events = .{};
     defer framing.deinit(testing.allocator);
-    while (framing.next(testing.allocator, &reader) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Provider) |data| {
+    while (framing.next(
+        testing.allocator,
+        &reader,
+    ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Provider) |data| {
         if (data.len > 0 and try parser.apply(data, out)) return;
     }
 }
@@ -544,7 +618,11 @@ pub fn feed(parser: anytype, out: provider.StreamSink, events: []const u8) provi
 /// The body that the shape `api` writes for `request`, parsed.
 pub fn bodyOf(comptime api: type, arena: Allocator, request: provider.Request) !std.json.ObjectMap {
     var body: std.Io.Writer.Allocating = .init(arena);
-    if (api == openai_responses) try api.writeBody(arena, &body.writer, request) else try api.writeBody(&body.writer, request);
+    if (api == openai_responses) try api.writeBody(
+        arena,
+        &body.writer,
+        request,
+    ) else try api.writeBody(&body.writer, request);
     return (try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{})).object;
 }
 
@@ -577,7 +655,14 @@ pub const Recorder = struct {
     }
 
     pub fn sink(self: *Recorder) provider.StreamSink {
-        return .{ .ctx = self, .text_delta = onText, .thinking_delta = onThinking, .tool_call = onCall, .usage = onUsage, .state = onState };
+        return .{
+            .ctx = self,
+            .text_delta = onText,
+            .thinking_delta = onThinking,
+            .tool_call = onCall,
+            .usage = onUsage,
+            .state = onState,
+        };
     }
 
     fn onState(ctx: *anyopaque, state: provider.State) void {
@@ -650,7 +735,11 @@ const TestServer = struct {
     }
 
     fn url(self: *TestServer) []const u8 {
-        return std.mem.print(&self.url_buffer, "http://127.0.0.1:{d}/chat", .{self.server.socket.address.getPort()}) catch unreachable;
+        return std.mem.print(
+            &self.url_buffer,
+            "http://127.0.0.1:{d}/chat",
+            .{self.server.socket.address.getPort()},
+        ) catch unreachable;
     }
 
     fn respond(self: *TestServer) anyerror!void {
@@ -713,16 +802,31 @@ fn dropSecondReply(server: *std.Io.net.Server, response: []const u8, requests: *
 const stream_head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
 
 /// Streams one request with a user prompt to `url`.
-fn ask(recorder: *Recorder, url: []const u8, abort: *Latch, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
+fn ask(
+    recorder: *Recorder,
+    url: []const u8,
+    abort: *Latch,
+    diagnostics: *Diagnostics,
+) provider.StreamError!provider.Finish {
     return askWithin(recorder, .{ .url = url, .token = "secret" }, abort, diagnostics);
 }
 
-fn askWithin(recorder: *Recorder, options: Options, abort: *Latch, diagnostics: *Diagnostics) provider.StreamError!provider.Finish {
+fn askWithin(
+    recorder: *Recorder,
+    options: Options,
+    abort: *Latch,
+    diagnostics: *Diagnostics,
+) provider.StreamError!provider.Finish {
     var chat = Http.init(testing.allocator, testing.io, options) catch unreachable;
     defer chat.deinit();
     const client = chat.asProvider();
     const messages = [_]provider.Message{.{ .user = "hi" }};
-    return client.stream(.{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model }, recorder.sink(), abort, diagnostics);
+    return client.stream(
+        .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model },
+        recorder.sink(),
+        abort,
+        diagnostics,
+    );
 }
 
 test "a streamed reply reaches the sink and the request carries the token and the body" {
@@ -730,7 +834,8 @@ test "a streamed reply reaches the sink and the request carries the token and th
     try server.start(stream_head ++
         \\data: {"choices":[{"delta":{"content":"hi"}}]}
         \\
-        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"bash","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-a","function":{"name":"bash",
+        \\data: "arguments":"{}"}}]},"finish_reason":"tool_calls"}]}
         \\
         \\data: [DONE]
         \\
@@ -749,12 +854,22 @@ test "a streamed reply reaches the sink and the request carries the token and th
     const request = try server.received();
     try testing.expect(std.mem.startsWith(u8, request, "POST /chat HTTP/1.1\r\n"));
     try testing.expect(std.mem.find(u8, request, "\r\nauthorization: Bearer secret\r\n") != null);
-    try testing.expect(std.mem.endsWith(u8, request, "\"reasoning_effort\":\"none\",\"max_completion_tokens\":4096,\"messages\":[{\"role\":\"system\",\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[]}"));
+    try testing.expect(
+        std.mem.endsWith(
+            u8,
+            request,
+            "\"reasoning_effort\":\"none\",\"max_completion_tokens\":4096,\"messages\":[{\"role\":\"system\"," ++
+                "\"content\":\"\"},{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[]}",
+        ),
+    );
 }
 
 test "a redirect of a generation request is not followed, so the credential stays with the server" {
     var server: TestServer = undefined;
-    try server.start("HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:1/elsewhere\r\ncontent-length: 0\r\n\r\n", false);
+    try server.start(
+        "HTTP/1.1 307 Temporary Redirect\r\nlocation: http://127.0.0.1:1/elsewhere\r\ncontent-length: 0\r\n\r\n",
+        false,
+    );
     defer server.deinit();
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
@@ -784,7 +899,12 @@ test "a model with a url of its own is asked there" {
     var model = test_model;
     model.url = server.url();
     const messages = [_]provider.Message{.{ .user = "hi" }};
-    _ = try chat.asProvider().stream(.{ .system = "", .messages = &messages, .tools = .empty, .model = &model }, recorder.sink(), &abort, &diagnostics);
+    _ = try chat.asProvider().stream(
+        .{ .system = "", .messages = &messages, .tools = .empty, .model = &model },
+        recorder.sink(),
+        &abort,
+        &diagnostics,
+    );
     try testing.expectEqualStrings("hi", recorder.text.items);
     try testing.expect(std.mem.startsWith(u8, try server.received(), "POST /chat HTTP/1.1\r\n"));
 }
@@ -829,7 +949,15 @@ test "a model of the Anthropic shape is asked with its API version and the token
     var model = test_model;
     model.shape = .anthropic_messages;
     const messages = [_]provider.Message{.{ .user = "hi" }};
-    try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = .empty, .model = &model }, recorder.sink(), &abort, &diagnostics));
+    try testing.expectEqual(
+        provider.Finish.stop,
+        try client.asProvider().stream(
+            .{ .system = "", .messages = &messages, .tools = .empty, .model = &model },
+            recorder.sink(),
+            &abort,
+            &diagnostics,
+        ),
+    );
     const request = try server.received();
     try testing.expect(std.mem.find(u8, request, "\r\nx-api-key: secret\r\n") != null);
     try testing.expect(std.mem.find(u8, request, "\r\nanthropic-version: ") != null);
@@ -855,14 +983,22 @@ test "a provider header replaces the header of the shape with the same name" {
     const options: Options = .{
         .url = server.url(),
         .token = "secret",
-        .headers = &.{ .{ .name = "Anthropic-Version", .value = "2099-01-01" }, .{ .name = "X-API-Key", .value = "other" } },
+        .headers = &.{
+            .{ .name = "Anthropic-Version", .value = "2099-01-01" },
+            .{ .name = "X-API-Key", .value = "other" },
+        },
     };
     var client = try Http.init(testing.allocator, testing.io, options);
     defer client.deinit();
     var model = test_model;
     model.shape = .anthropic_messages;
     const messages = [_]provider.Message{.{ .user = "hi" }};
-    _ = try client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = .empty, .model = &model }, recorder.sink(), &abort, &diagnostics);
+    _ = try client.asProvider().stream(
+        .{ .system = "", .messages = &messages, .tools = .empty, .model = &model },
+        recorder.sink(),
+        &abort,
+        &diagnostics,
+    );
     const request = try server.received();
     try testing.expect(std.mem.find(u8, request, "\r\nAnthropic-Version: 2099-01-01\r\n") != null);
     try testing.expect(std.mem.find(u8, request, "\r\nX-API-Key: other\r\n") != null);
@@ -875,14 +1011,63 @@ test "credential header uses provider override, shape default or winning extra h
     const custom: models.CredentialHeader = .{ .name = "x-gateway-key" };
     const bearer: models.CredentialHeader = .{ .name = "authorization", .scheme = "Bearer" };
     const cases = [_]Case{
-        .{ .shape = .anthropic_messages, .options = .{ .url = "", .token = "secret", .credential_header = bearer }, .sent = "\r\nauthorization: Bearer secret\r\n", .unsent = &.{"x-api-key"} },
-        .{ .shape = .openai_responses, .options = .{ .url = "", .token = "secret", .credential_header = bearer }, .sent = "\r\nauthorization: Bearer secret\r\n", .unsent = &.{} },
-        .{ .shape = .openai_responses, .options = .{ .url = "", .token = "secret" }, .sent = "\r\nauthorization: Bearer secret\r\n", .unsent = &.{} },
-        .{ .shape = .chat_completions, .options = .{ .url = "", .token = "secret", .credential_header = custom }, .sent = "\r\nx-gateway-key: secret\r\n", .unsent = &.{"uthorization"} },
-        .{ .shape = .anthropic_messages, .options = .{ .url = "", .token = "secret", .credential_header = custom }, .sent = "\r\nx-gateway-key: secret\r\n", .unsent = &.{"x-api-key"} },
-        .{ .shape = .chat_completions, .options = .{ .url = "", .token = "secret", .headers = &.{.{ .name = "Authorization", .value = "Basic abc" }} }, .sent = "\r\nAuthorization: Basic abc\r\n", .unsent = &.{"secret"} },
-        .{ .shape = .chat_completions, .options = .{ .url = "", .token = "secret", .credential_header = custom, .headers = &.{.{ .name = "X-Gateway-Key", .value = "mine" }} }, .sent = "\r\nX-Gateway-Key: mine\r\n", .unsent = &.{"secret"} },
-        .{ .shape = .anthropic_messages, .options = .{ .url = "", .token = "" }, .sent = "\r\naccept: text/event-stream\r\n", .unsent = &.{"x-api-key"} },
+        .{
+            .shape = .anthropic_messages,
+            .options = .{ .url = "", .token = "secret", .credential_header = bearer },
+            .sent = "\r\nauthorization: Bearer secret\r\n",
+            .unsent = &.{"x-api-key"},
+        },
+        .{
+            .shape = .openai_responses,
+            .options = .{ .url = "", .token = "secret", .credential_header = bearer },
+            .sent = "\r\nauthorization: Bearer secret\r\n",
+            .unsent = &.{},
+        },
+        .{
+            .shape = .openai_responses,
+            .options = .{ .url = "", .token = "secret" },
+            .sent = "\r\nauthorization: Bearer secret\r\n",
+            .unsent = &.{},
+        },
+        .{
+            .shape = .chat_completions,
+            .options = .{ .url = "", .token = "secret", .credential_header = custom },
+            .sent = "\r\nx-gateway-key: secret\r\n",
+            .unsent = &.{"uthorization"},
+        },
+        .{
+            .shape = .anthropic_messages,
+            .options = .{ .url = "", .token = "secret", .credential_header = custom },
+            .sent = "\r\nx-gateway-key: secret\r\n",
+            .unsent = &.{"x-api-key"},
+        },
+        .{
+            .shape = .chat_completions,
+            .options = .{
+                .url = "",
+                .token = "secret",
+                .headers = &.{.{ .name = "Authorization", .value = "Basic abc" }},
+            },
+            .sent = "\r\nAuthorization: Basic abc\r\n",
+            .unsent = &.{"secret"},
+        },
+        .{
+            .shape = .chat_completions,
+            .options = .{
+                .url = "",
+                .token = "secret",
+                .credential_header = custom,
+                .headers = &.{.{ .name = "X-Gateway-Key", .value = "mine" }},
+            },
+            .sent = "\r\nX-Gateway-Key: mine\r\n",
+            .unsent = &.{"secret"},
+        },
+        .{
+            .shape = .anthropic_messages,
+            .options = .{ .url = "", .token = "" },
+            .sent = "\r\naccept: text/event-stream\r\n",
+            .unsent = &.{"x-api-key"},
+        },
         .{
             .shape = .gemini,
             .options = .{ .url = "", .token = "secret" },
@@ -900,7 +1085,8 @@ test "credential header uses provider override, shape default or winning extra h
         var server: TestServer = undefined;
         try server.start(stream_head ++ switch (case.shape) {
             .chat_completions => "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
-            .anthropic_messages => "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
+            .anthropic_messages => "data: {\"type\":\"message_delta\"," ++
+                "\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n",
             .openai_responses => "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n",
             .gemini => "data: {\"candidates\":[{\"finishReason\":\"STOP\"}]}\n\n",
         }, false);
@@ -916,7 +1102,15 @@ test "credential header uses provider override, shape default or winning extra h
         var model = test_model;
         model.shape = case.shape;
         const messages = [_]provider.Message{.{ .user = "hi" }};
-        try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = .empty, .model = &model }, recorder.sink(), &abort, &diagnostics));
+        try testing.expectEqual(
+            provider.Finish.stop,
+            try client.asProvider().stream(
+                .{ .system = "", .messages = &messages, .tools = .empty, .model = &model },
+                recorder.sink(),
+                &abort,
+                &diagnostics,
+            ),
+        );
         const request = try server.received();
         try testing.expect(std.mem.find(u8, request, case.sent) != null);
         for (case.unsent) |text| try testing.expectEqual(null, std.ascii.findIgnoreCase(request, text));
@@ -927,12 +1121,47 @@ test "credential header uses provider override, shape default or winning extra h
 test "every shape parses SSE framing, skips empty events and rejects truncated streams" {
     const Case = struct { shape: models.Shape, events: []const u8, finish: ?provider.Finish };
     const cases = [_]Case{
-        .{ .shape = .chat_completions, .events = ": ping\r\n\r\nevent: message\r\ndata: {\"choices\":[{\"delta\":\r\ndata: {\"content\":\"hi\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\rdata: [DONE]\r\r", .finish = .stop },
-        .{ .shape = .anthropic_messages, .events = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\n: keep-alive\ndata: \"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\ndata:\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n", .finish = .stop },
-        .{ .shape = .openai_responses, .events = "\xEF\xBB\xBFdata: {\"type\":\"response.output_text.delta\",\r\ndata: \"output_index\":0,\"delta\":\"hi\"}\r\n\r\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n", .finish = .stop },
-        .{ .shape = .chat_completions, .events = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n", .finish = null },
-        .{ .shape = .anthropic_messages, .events = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}", .finish = null },
-        .{ .shape = .openai_responses, .events = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hi\"}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n", .finish = null },
+        .{
+            .shape = .chat_completions,
+            .events = ": ping\r\n\r\nevent: message\r\ndata: {\"choices\":[{\"delta\":\r\ndata: " ++
+                "{\"content\":\"hi\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{}," ++
+                "\"finish_reason\":\"stop\"}]}\r\rdata: [DONE]\r\r",
+            .finish = .stop,
+        },
+        .{
+            .shape = .anthropic_messages,
+            .events = "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\n: " ++
+                "keep-alive\ndata: \"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\ndata:\n\ndata: " ++
+                "{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: " ++
+                "{\"type\":\"message_stop\"}\n\n",
+            .finish = .stop,
+        },
+        .{
+            .shape = .openai_responses,
+            .events = "\xEF\xBB\xBFdata: {\"type\":\"response.output_text.delta\",\r\ndata: \"output_index\":0," ++
+                "\"delta\":\"hi\"}\r\n\r\ndata: {\"type\":\"response.completed\"," ++
+                "\"response\":{\"status\":\"completed\"}}\n\n",
+            .finish = .stop,
+        },
+        .{
+            .shape = .chat_completions,
+            .events = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\ndata: {\"choices\":[{\"delta\":{}," ++
+                "\"finish_reason\":\"stop\"}]}\n",
+            .finish = null,
+        },
+        .{
+            .shape = .anthropic_messages,
+            .events = "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"," ++
+                "\"text\":\"hi\"}}\n\ndata: {\"type\":\"message_delta\"," ++
+                "\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}",
+            .finish = null,
+        },
+        .{
+            .shape = .openai_responses,
+            .events = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hi\"}\n\ndata: " ++
+                "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n",
+            .finish = null,
+        },
         .{
             .shape = .gemini,
             .events = "data: {\"candidates\":[{\"content\":{\"parts\":[{\"text\":\"h\"}]}}]}\r\n\r\n" ++
@@ -959,7 +1188,12 @@ test "every shape parses SSE framing, skips empty events and rejects truncated s
         var model = test_model;
         model.shape = case.shape;
         const messages = [_]provider.Message{.{ .user = "hi" }};
-        const result = client.asProvider().stream(.{ .system = "", .messages = &messages, .tools = .empty, .model = &model }, recorder.sink(), &abort, &diagnostics);
+        const result = client.asProvider().stream(
+            .{ .system = "", .messages = &messages, .tools = .empty, .model = &model },
+            recorder.sink(),
+            &abort,
+            &diagnostics,
+        );
         try testing.expectEqualStrings("hi", recorder.text.items);
         if (case.finish) |finish| {
             try testing.expectEqual(finish, try result);
@@ -1001,7 +1235,10 @@ test "the request carries the extra headers" {
 test "an error status gives the message from the error body" {
     const body = @embedFile("testdata/workers_ai_error.json");
     var server: TestServer = undefined;
-    try server.start(std.fmt.comptimePrint("HTTP/1.1 400 Bad Request\r\ncontent-length: {d}\r\n\r\n", .{body.len}) ++ body, false);
+    try server.start(
+        std.fmt.comptimePrint("HTTP/1.1 400 Bad Request\r\ncontent-length: {d}\r\n\r\n", .{body.len}) ++ body,
+        false,
+    );
     defer server.deinit();
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
@@ -1009,20 +1246,27 @@ test "an error status gives the message from the error body" {
     var diagnostics: Diagnostics = .{};
 
     try testing.expectError(error.Provider, ask(&recorder, server.url(), &abort, &diagnostics));
-    try testing.expect(std.mem.startsWith(u8, diagnostics.message(), "HTTP 400: AiError: No such model: No such model @cf/nope/nope"));
+    try testing.expect(
+        std.mem.startsWith(u8, diagnostics.message(), "HTTP 400: AiError: No such model: No such model @cf/nope/nope"),
+    );
 }
 
 test "a refusal of a context that is too long is a context overflow, with the message of the server" {
     const bodies = [_][]const u8{
-        "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 tokens > 200000 maximum\"}}",
-        "{\"error\":{\"message\":\"Your input exceeds the context window of this model.\",\"code\":\"context_length_exceeded\"}}",
+        "{\"type\":\"error\",\"error\":{\"type\":\"invalid_request_error\",\"message\":\"prompt is too long: 210000 " ++
+            "tokens > 200000 maximum\"}}",
+        "{\"error\":{\"message\":\"Your input exceeds the context window of this model.\"," ++
+            "\"code\":\"context_length_exceeded\"}}",
         "{\"error\":{\"code\":400,\"message\":" ++
             "\"The input token count exceeds the maximum number of tokens allowed (1048576).\"," ++
             "\"status\":\"INVALID_ARGUMENT\"}}",
     };
     inline for (bodies) |body| {
         var server: TestServer = undefined;
-        try server.start(std.fmt.comptimePrint("HTTP/1.1 400 Bad Request\r\ncontent-length: {d}\r\n\r\n", .{body.len}) ++ body, false);
+        try server.start(
+            std.fmt.comptimePrint("HTTP/1.1 400 Bad Request\r\ncontent-length: {d}\r\n\r\n", .{body.len}) ++ body,
+            false,
+        );
         defer server.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
@@ -1055,7 +1299,8 @@ test "an abort ends a stream that the server keeps open" {
 test "an abort stops the events that are already buffered and the calls at the end of the reply" {
     var server: TestServer = undefined;
     try server.start(stream_head ++
-        \\data: {"choices":[{"delta":{"content":"a","tool_calls":[{"index":0,"id":"c","function":{"name":"bash","arguments":"{}"}}]}}]}
+        \\data: {"choices":[{"delta":{"content":"a","tool_calls":[{"index":0,"id":"c","function":{"name":"bash",
+        \\data: "arguments":"{}"}}]}}]}
         \\
         \\data: {"choices":[{"delta":{"content":"b"},"finish_reason":"tool_calls"}]}
         \\
@@ -1087,25 +1332,45 @@ test "a reply that is complete does not wait for the rest of a body that stays o
     var abort: Latch = .{};
     var diagnostics: Diagnostics = .{};
 
-    try testing.expectEqual(provider.Finish.stop, try askWithin(&recorder, .{ .url = server.url(), .token = null, .idle_timeout = .fromMilliseconds(300) }, &abort, &diagnostics));
+    try testing.expectEqual(
+        provider.Finish.stop,
+        try askWithin(
+            &recorder,
+            .{ .url = server.url(), .token = null, .idle_timeout = .fromMilliseconds(300) },
+            &abort,
+            &diagnostics,
+        ),
+    );
     try testing.expectEqualStrings("a", recorder.text.items);
 }
 
 test "complete reply returns without waiting for an incomplete trailing chunk" {
-    const events = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+    const events = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"},\"finish_reason\":\"stop\"}]}\n\ndata: " ++
+        "[DONE]\n\n";
     const cases = [_][]const u8{
         std.fmt.comptimePrint("{x}\r\n", .{events.len}) ++ events ++ "\r\n100\r\nab0\r\n\r\n",
         std.fmt.comptimePrint("{x}\r\n", .{events.len + 0x100}) ++ events ++ "ab0\r\n\r\n",
     };
     inline for (cases) |body| {
         var server: TestServer = undefined;
-        try server.start("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n" ++ body, true);
+        try server.start(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n" ++ body,
+            true,
+        );
         defer server.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
         var abort: Latch = .{};
         var diagnostics: Diagnostics = .{};
-        try testing.expectEqual(provider.Finish.stop, try askWithin(&recorder, .{ .url = server.url(), .token = null, .idle_timeout = .fromMilliseconds(300) }, &abort, &diagnostics));
+        try testing.expectEqual(
+            provider.Finish.stop,
+            try askWithin(
+                &recorder,
+                .{ .url = server.url(), .token = null, .idle_timeout = .fromMilliseconds(300) },
+                &abort,
+                &diagnostics,
+            ),
+        );
         try testing.expectEqualStrings("a", recorder.text.items);
     }
 }
@@ -1203,7 +1468,10 @@ test "a generation request reuses the connection without resending after a lost 
         \\
         \\
     ;
-    const response = std.fmt.comptimePrint("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{x}\r\n", .{events.len}) ++ events ++ "\r\n0\r\n\r\n";
+    const response = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n{x}\r\n",
+        .{events.len},
+    ) ++ events ++ "\r\n0\r\n\r\n";
     var server = try listen();
     defer server.deinit(testing.io);
     var requests: usize = 0;
@@ -1212,7 +1480,11 @@ test "a generation request reuses the connection without resending after a lost 
     var url_buffer: [64]u8 = undefined;
     const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/chat", .{server.socket.address.getPort()});
 
-    var chat = try Http.init(testing.allocator, testing.io, .{ .url = url, .token = "secret", .idle_timeout = .fromSeconds(2) });
+    var chat = try Http.init(
+        testing.allocator,
+        testing.io,
+        .{ .url = url, .token = "secret", .idle_timeout = .fromSeconds(2) },
+    );
     defer chat.deinit();
     const client = chat.asProvider();
     const messages = [_]provider.Message{.{ .user = "hi" }};
@@ -1279,7 +1551,8 @@ test "retryAfter parses numeric Retry-After only on retryable statuses" {
 }
 
 test "HTTP 429 reports retryable diagnostics and numeric Retry-After without sleeping" {
-    const limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nconnection: close\r\ncontent-length: 4\r\n\r\nwait";
+    const limited = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 5\r\nconnection: close\r\ncontent-length: " ++
+        "4\r\n\r\nwait";
     var server = try listen();
     defer server.deinit(testing.io);
     var requests: usize = 0;
@@ -1317,19 +1590,28 @@ fn serveKept(server: *std.Io.net.Server, responses: []const []const u8, requests
 }
 
 fn rejection(comptime status: []const u8, comptime body: []const u8) []const u8 {
-    return std.fmt.comptimePrint("HTTP/1.1 {s}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {d}\r\n\r\n{s}", .{ status, body.len, body });
+    return std.fmt.comptimePrint(
+        "HTTP/1.1 {s}\r\ncontent-type: application/json\r\nconnection: close\r\ncontent-length: {d}\r\n\r\n{s}",
+        .{ status, body.len, body },
+    );
 }
 
 test "a thread that the server cannot continue is created again, with the beta header on each request" {
     const created = stream_head ++
         "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\"}}\n\n" ++
-        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"hi\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"," ++
+        "\"text\":\"hi\"}}\n\n" ++
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
         "data: {\"type\":\"message_stop\"}\n\n";
-    const gone = rejection("404 Not Found", "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"gone\",\"details\":{\"error_code\":\"thread_not_found\"}}}");
+    const gone = rejection(
+        "404 Not Found",
+        "{\"type\":\"error\",\"error\":{\"type\":\"not_found_error\",\"message\":\"gone\"," ++
+            "\"details\":{\"error_code\":\"thread_not_found\"}}}",
+    );
     const success = stream_head ++
         "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\"}}\n\n" ++
-        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"ok\"}}\n\n" ++
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\"," ++
+        "\"text\":\"ok\"}}\n\n" ++
         "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n" ++
         "data: {\"type\":\"message_stop\"}\n\n";
     var server = try listen();
@@ -1354,27 +1636,60 @@ test "a thread that the server cannot continue is created again, with the beta h
     var first: Recorder = .{ .gpa = testing.allocator };
     defer first.deinit();
     const prompt = [_]provider.Message{.{ .user = "hello" }};
-    try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &prompt, .tools = .empty, .model = &model }, first.sink(), &abort, &diagnostics));
+    try testing.expectEqual(
+        provider.Finish.stop,
+        try client.asProvider().stream(
+            .{ .system = "", .messages = &prompt, .tools = .empty, .model = &model },
+            first.sink(),
+            &abort,
+            &diagnostics,
+        ),
+    );
     var state = first.state.?;
     state.model = "fake/model";
 
     var second: Recorder = .{ .gpa = testing.allocator };
     defer second.deinit();
-    const history = [_]provider.Message{ prompt[0], .{ .assistant = .{ .text = "hi", .tool_calls = &.{}, .state = state } }, .{ .user = "next" } };
-    try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &history, .tools = .empty, .model = &model }, second.sink(), &abort, &diagnostics));
+    const history = [_]provider.Message{
+        prompt[0],
+        .{ .assistant = .{ .text = "hi", .tool_calls = &.{}, .state = state } },
+        .{ .user = "next" },
+    };
+    try testing.expectEqual(
+        provider.Finish.stop,
+        try client.asProvider().stream(
+            .{ .system = "", .messages = &history, .tools = .empty, .model = &model },
+            second.sink(),
+            &abort,
+            &diagnostics,
+        ),
+    );
     try testing.expectEqualStrings("ok", second.text.items);
 
     var plain = model;
     plain.anthropic = .{};
     var third: Recorder = .{ .gpa = testing.allocator };
     defer third.deinit();
-    _ = try client.asProvider().stream(.{ .system = "", .messages = &prompt, .tools = .empty, .model = &plain }, third.sink(), &abort, &diagnostics);
+    _ = try client.asProvider().stream(
+        .{ .system = "", .messages = &prompt, .tools = .empty, .model = &plain },
+        third.sink(),
+        &abort,
+        &diagnostics,
+    );
 
     task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
     try testing.expectEqual(4, requests.items.len);
-    for (requests.items[0..3]) |request| try testing.expect(std.mem.find(u8, request, "\r\nanthropic-beta: message-threads-2026-08-12\r\n") != null);
+    for (requests.items[0..3]) |request| try testing.expect(
+        std.mem.find(u8, request, "\r\nanthropic-beta: message-threads-2026-08-12\r\n") != null,
+    );
     try testing.expectEqual(null, std.mem.find(u8, requests.items[3], "anthropic-beta"));
-    try testing.expect(std.mem.find(u8, requests.items[1], "\"thread\":{\"type\":\"continue\",\"previous_message_id\":\"msg_1\"}") != null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            requests.items[1],
+            "\"thread\":{\"type\":\"continue\",\"previous_message_id\":\"msg_1\"}",
+        ) != null,
+    );
     try testing.expectEqual(null, std.mem.find(u8, requests.items[1], "hello"));
     try testing.expect(std.mem.find(u8, requests.items[2], "\"thread\":{\"type\":\"create\"}") != null);
     try testing.expect(std.mem.find(u8, requests.items[2], "hello") != null);
@@ -1384,21 +1699,38 @@ test "a thread that the server cannot continue is created again, with the beta h
 test "rejected continuation retries full history once" {
     const stored = stream_head ++
         "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hi\"}\n\n" ++
-        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"store\":true,\"previous_response_id\":null}}\n\n";
+        "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"," ++
+        "\"store\":true,\"previous_response_id\":null}}\n\n";
     const success = stream_head ++
         "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ok\"}\n\n" ++
         "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
-    const gone = "{\"error\":{\"message\":\"gone\",\"type\":\"invalid_request_error\",\"param\":\"previous_response_id\",\"code\":\"previous_response_not_found\"}}";
+    const gone = "{\"error\":{\"message\":\"gone\",\"type\":\"invalid_request_error\"," ++
+        "\"param\":\"previous_response_id\",\"code\":\"previous_response_not_found\"}}";
     const unknown = rejection("400 Bad Request", gone);
     // `full` is the request that carries the full history, if any.
-    const cases = [_]struct { second: []const u8, third: []const u8 = "", requests: usize, full: ?usize = null, err: ?[]const u8 = null }{
+    const cases = [_]struct {
+        second: []const u8,
+        third: []const u8 = "",
+        requests: usize,
+        full: ?usize = null,
+        err: ?[]const u8 = null,
+    }{
         .{ .second = unknown, .third = success, .requests = 3, .full = 2 },
         .{ .second = rejection("404 Not Found", gone), .third = success, .requests = 3, .full = 2 },
         .{ .second = unknown, .third = unknown, .requests = 3, .full = 2, .err = "HTTP 400: gone" },
         .{ .second = rejection("429 Too Many Requests", gone), .requests = 2, .err = "HTTP 429: gone" },
         .{ .second = rejection("500 Internal Server Error", gone), .requests = 2, .err = "HTTP 500: gone" },
-        .{ .second = rejection("400 Bad Request", "{\"error\":{\"message\":\"Bad input\",\"param\":\"input\"}}"), .requests = 2, .err = "HTTP 400: Bad input" },
-        .{ .second = stream_head ++ "data: {\"type\":\"error\",\"code\":\"previous_response_not_found\",\"message\":\"gone\",\"param\":\"previous_response_id\"}\n\n", .requests = 2, .err = "gone" },
+        .{
+            .second = rejection("400 Bad Request", "{\"error\":{\"message\":\"Bad input\",\"param\":\"input\"}}"),
+            .requests = 2,
+            .err = "HTTP 400: Bad input",
+        },
+        .{
+            .second = stream_head ++ "data: {\"type\":\"error\",\"code\":\"previous_response_not_found\"," ++
+                "\"message\":\"gone\",\"param\":\"previous_response_id\"}\n\n",
+            .requests = 2,
+            .err = "gone",
+        },
     };
     for (cases) |case| {
         var server = try listen();
@@ -1411,7 +1743,11 @@ test "rejected continuation retries full history once" {
         var task = try testing.io.concurrent(serveKept, .{ &server, &.{ stored, case.second, case.third }, &requests });
         defer task.cancel(testing.io) catch {};
         var url_buffer: [64]u8 = undefined;
-        const url = try std.mem.print(&url_buffer, "http://127.0.0.1:{d}/responses", .{server.socket.address.getPort()});
+        const url = try std.mem.print(
+            &url_buffer,
+            "http://127.0.0.1:{d}/responses",
+            .{server.socket.address.getPort()},
+        );
         var client = try Http.init(testing.allocator, testing.io, .{ .url = url, .token = "secret" });
         defer client.deinit();
         var model = test_model;
@@ -1423,15 +1759,32 @@ test "rejected continuation retries full history once" {
         var first: Recorder = .{ .gpa = testing.allocator };
         defer first.deinit();
         const prompt = [_]provider.Message{.{ .user = "hello" }};
-        try testing.expectEqual(provider.Finish.stop, try client.asProvider().stream(.{ .system = "", .messages = &prompt, .tools = .empty, .model = &model }, first.sink(), &abort, &diagnostics));
+        try testing.expectEqual(
+            provider.Finish.stop,
+            try client.asProvider().stream(
+                .{ .system = "", .messages = &prompt, .tools = .empty, .model = &model },
+                first.sink(),
+                &abort,
+                &diagnostics,
+            ),
+        );
         var state = first.state.?;
         try testing.expectEqual(null, std.mem.find(u8, state.json, "secret"));
         state.model = "fake/model";
 
         var second: Recorder = .{ .gpa = testing.allocator };
         defer second.deinit();
-        const history = [_]provider.Message{ prompt[0], .{ .assistant = .{ .text = "hi", .tool_calls = &.{}, .state = state } }, .{ .user = "next" } };
-        const result = client.asProvider().stream(.{ .system = "", .messages = &history, .tools = .empty, .model = &model }, second.sink(), &abort, &diagnostics);
+        const history = [_]provider.Message{
+            prompt[0],
+            .{ .assistant = .{ .text = "hi", .tool_calls = &.{}, .state = state } },
+            .{ .user = "next" },
+        };
+        const result = client.asProvider().stream(
+            .{ .system = "", .messages = &history, .tools = .empty, .model = &model },
+            second.sink(),
+            &abort,
+            &diagnostics,
+        );
         if (case.err) |detail| {
             try testing.expectError(error.Provider, result);
             try testing.expectEqualStrings(detail, diagnostics.message());
@@ -1447,7 +1800,14 @@ test "rejected continuation retries full history once" {
             try testing.expectEqual(!full, std.mem.find(u8, request, "\"previous_response_id\":\"resp_1\",") != null);
         }
         if (case.full) |at| {
-            try testing.expect(std.mem.find(u8, requests.items[at], "\"input\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\",\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"next\"}]") != null);
+            try testing.expect(
+                std.mem.find(
+                    u8,
+                    requests.items[at],
+                    "\"input\":[{\"role\":\"user\",\"content\":\"hello\"},{\"role\":\"assistant\"," ++
+                        "\"content\":\"hi\"},{\"role\":\"user\",\"content\":\"next\"}]",
+                ) != null,
+            );
         }
         try testing.expectEqual(null, std.mem.find(u8, diagnostics.message(), "secret"));
     }
@@ -1470,19 +1830,23 @@ test "a refused connection is an HTTP error with a detail" {
 }
 
 test "retryable HTTP statuses, HTML error body cleanup, and transient SSE errors set diagnostics" {
-    const html_524 = "<!DOCTYPE html><html><head><title>gateway.example | 524: A timeout occurred</title></head><body><h1>Timeout</h1></body>";
+    const html_524 = "<!DOCTYPE html><html><head><title>gateway.example | 524: A timeout " ++
+        "occurred</title></head><body><h1>Timeout</h1></body>";
     const timeout_524 = std.fmt.comptimePrint(
-        "HTTP/1.1 524 Origin Time-out\r\ncontent-type: text/html\r\nconnection: close\r\ncontent-length: {d}\r\n\r\n{s}",
+        "HTTP/1.1 524 Origin Time-out\r\ncontent-type: text/html\r\nconnection: close\r\ncontent-length: " ++
+            "{d}\r\n\r\n{s}",
         .{ html_524.len, html_524 },
     );
     const busy_503 =
         "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 7\r\nconnection: close\r\ncontent-length: 4\r\n\r\nbusy";
     const huge_retry_after =
-        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 99999999999999999\r\nconnection: close\r\ncontent-length: 4\r\n\r\nslow";
+        "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 99999999999999999\r\nconnection: close\r\ncontent-length: " ++
+        "4\r\n\r\nslow";
     const bad_400 =
         "HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 9\r\n\r\nbad input";
     const truncated =
-        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n" ++
+        "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\nconnection: " ++
+        "close\r\n\r\n" ++
         "20\r\ndata: {\"choices\":";
     const premature_body = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
     const premature = std.fmt.comptimePrint(
@@ -1503,12 +1867,34 @@ test "retryable HTTP statuses, HTML error body cleanup, and transient SSE errors
         contains: []const u8,
     };
     const cases = [_]Case{
-        .{ .response = timeout_524, .err = error.Provider, .retryable = true, .contains = "HTTP 524: gateway.example | 524: A timeout occurred" },
-        .{ .response = busy_503, .err = error.Provider, .retryable = true, .retry_after_ms = 7000, .contains = "HTTP 503 (retry after 7s): busy" },
-        .{ .response = huge_retry_after, .err = error.Provider, .retryable = true, .retry_after_ms = std.math.maxInt(u64), .contains = "HTTP 429 (retry after 99999999999999999s): slow" },
+        .{
+            .response = timeout_524,
+            .err = error.Provider,
+            .retryable = true,
+            .contains = "HTTP 524: gateway.example | 524: A timeout occurred",
+        },
+        .{
+            .response = busy_503,
+            .err = error.Provider,
+            .retryable = true,
+            .retry_after_ms = 7000,
+            .contains = "HTTP 503 (retry after 7s): busy",
+        },
+        .{
+            .response = huge_retry_after,
+            .err = error.Provider,
+            .retryable = true,
+            .retry_after_ms = std.math.maxInt(u64),
+            .contains = "HTTP 429 (retry after 99999999999999999s): slow",
+        },
         .{ .response = bad_400, .err = error.Provider, .retryable = false, .contains = "HTTP 400: bad input" },
         .{ .response = truncated, .err = error.Http, .retryable = true, .contains = "HttpChunkTruncated" },
-        .{ .response = premature, .err = error.Provider, .retryable = true, .contains = "the stream ended before the reply finished" },
+        .{
+            .response = premature,
+            .err = error.Provider,
+            .retryable = true,
+            .contains = "the stream ended before the reply finished",
+        },
         .{ .response = overloaded, .err = error.Provider, .retryable = true, .contains = "model overloaded" },
     };
     for (cases) |case| {

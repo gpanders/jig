@@ -107,7 +107,10 @@ pub fn Array(comptime Item: type, comptime options: ArrayOptions) type {
         const Self = @This();
 
         pub const Element = Item;
-        pub const expected = "an array" ++ if (options.min_items) |min| std.fmt.comptimePrint(" of at least {d} item(s)", .{min}) else "";
+        pub const expected = "an array" ++ if (options.min_items) |min| std.fmt.comptimePrint(
+            " of at least {d} item(s)",
+            .{min},
+        ) else "";
 
         pub fn jsonParse(
             allocator: std.mem.Allocator,
@@ -266,7 +269,12 @@ fn writeConstraints(jw: *Stringify, comptime options: anytype) WriterError!void 
     try writeOption(jw, options, "max_length", "maxLength");
 }
 
-fn writeOption(jw: *Stringify, comptime options: anytype, comptime field: []const u8, comptime key: []const u8) WriterError!void {
+fn writeOption(
+    jw: *Stringify,
+    comptime options: anytype,
+    comptime field: []const u8,
+    comptime key: []const u8,
+) WriterError!void {
     if (!@hasField(@TypeOf(options), field)) {
         return;
     }
@@ -282,7 +290,8 @@ const Limited = struct {
 
 test "string length limits appear in the schema and the expected text" {
     try std.testing.expectEqualStrings(
-        "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"description\":\"d\",\"minLength\":2,\"maxLength\":3}},\"required\":[\"value\"]}",
+        "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"description\":\"d\",\"minLength\":2," ++
+            "\"maxLength\":3}},\"required\":[\"value\"]}",
         schemaJson(Limited),
     );
     try std.testing.expectEqualStrings("a string of 2 to 3 character(s)", @FieldType(Limited, "value").expected);
@@ -294,7 +303,10 @@ test "string length limits count characters, not bytes" {
     const arena = arena_state.allocator();
     for ([_][]const u8{ "\u{e9}\u{e9}", "\u{e9}\u{e9}\u{e9}" }) |value| {
         const json = try arena.print("{{\"value\":\"{s}\"}}", .{value});
-        try std.testing.expectEqualStrings(value, (try std.json.parseFromSliceLeaky(Limited, arena, json, .{})).value.value);
+        try std.testing.expectEqualStrings(
+            value,
+            (try std.json.parseFromSliceLeaky(Limited, arena, json, .{})).value.value,
+        );
     }
     for ([_][]const u8{ "\u{e9}", "abcd" }) |value| {
         const json = try arena.print("{{\"value\":\"{s}\"}}", .{value});
@@ -307,7 +319,8 @@ test "schema descriptions are JSON escaped" {
         value: String(.{ .description = "a \"quoted\"\nline" }),
     };
     try std.testing.expectEqualStrings(
-        "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"description\":\"a \\\"quoted\\\"\\nline\"}},\"required\":[\"value\"]}",
+        "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"description\":\"a " ++
+            "\\\"quoted\\\"\\nline\"}},\"required\":[\"value\"]}",
         schemaJson(Escaped),
     );
 }
@@ -319,10 +332,15 @@ test "schema enum lists values, parses valid entries and rejects others" {
         quiet: ?Boolean(.{ .description = "Say less." }) = null,
     };
     try std.testing.expectEqualStrings(
-        "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"What to do.\",\"enum\":[\"run\",\"output\",\"stop\"]},\"quiet\":{\"type\":\"boolean\",\"description\":\"Say less.\"}},\"required\":[]}",
+        "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"What to do.\"," ++
+            "\"enum\":[\"run\",\"output\",\"stop\"]},\"quiet\":{\"type\":\"boolean\",\"description\":\"Say " ++
+            "less.\"}},\"required\":[]}",
         schemaJson(Args),
     );
-    try std.testing.expectEqualStrings("one of run, output, stop", @typeInfo(@FieldType(Args, "action")).optional.child.expected);
+    try std.testing.expectEqualStrings(
+        "one of run, output, stop",
+        @typeInfo(@FieldType(Args, "action")).optional.child.expected,
+    );
     try std.testing.expectEqualStrings("true or false", @typeInfo(@FieldType(Args, "quiet")).optional.child.expected);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -331,5 +349,8 @@ test "schema enum lists values, parses valid entries and rejects others" {
     const parsed = try std.json.parseFromSliceLeaky(Args, arena, "{\"action\":\"output\",\"quiet\":true}", .{});
     try std.testing.expectEqual(Mode.output, parsed.action.?.value);
     try std.testing.expect(parsed.quiet.?.value);
-    try std.testing.expectError(error.InvalidEnumTag, std.json.parseFromSliceLeaky(Args, arena, "{\"action\":\"fly\"}", .{}));
+    try std.testing.expectError(
+        error.InvalidEnumTag,
+        std.json.parseFromSliceLeaky(Args, arena, "{\"action\":\"fly\"}", .{}),
+    );
 }

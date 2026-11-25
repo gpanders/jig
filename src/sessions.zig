@@ -72,7 +72,11 @@ pub const Assistant = struct {
         nothing,
         view: View,
 
-        pub fn jsonParse(allocator: Allocator, source: anytype, options: std.json.ParseOptions) std.json.ParseError(@TypeOf(source.*))!Shown {
+        pub fn jsonParse(
+            allocator: Allocator,
+            source: anytype,
+            options: std.json.ParseOptions,
+        ) std.json.ParseError(@TypeOf(source.*))!Shown {
             if (try source.peekNextTokenType() == .false) {
                 _ = try source.next();
                 return .nothing;
@@ -346,7 +350,12 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
 
 /// The token counts of a usage record.
 pub fn tokens(record: Usage) provider.Usage {
-    return .{ .input = record.input, .output = record.output, .cache_read = record.cache_read, .cache_write = record.cache_write };
+    return .{
+        .input = record.input,
+        .output = record.output,
+        .cache_read = record.cache_read,
+        .cache_write = record.cache_write,
+    };
 }
 
 /// Parses session file text into state needed to resume a conversation.
@@ -372,11 +381,34 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
         .user => |record| try appendOwned(gpa, &history, .{ .user = record.text }),
         .assistant => |record| {
             const calls = try arena.alloc(provider.ToolCall, record.calls.len);
-            for (calls, record.calls) |*call, saved| call.* = .{ .id = saved.id, .name = saved.name, .args_json = saved.args };
-            try appendOwned(gpa, &history, .{ .assistant = .{ .text = record.text, .thinking = record.thinking, .tool_calls = calls, .state = record.state } });
+            for (calls, record.calls) |*call, saved| call.* = .{
+                .id = saved.id,
+                .name = saved.name,
+                .args_json = saved.args,
+            };
+            try appendOwned(
+                gpa,
+                &history,
+                .{
+                    .assistant = .{
+                        .text = record.text,
+                        .thinking = record.thinking,
+                        .tool_calls = calls,
+                        .state = record.state,
+                    },
+                },
+            );
         },
-        .tool_result => |record| try appendOwned(gpa, &history, .{ .tool_result = .{ .call_id = record.call_id, .text = record.text, .images = record.images } }),
-        .event => |record| try appendOwned(gpa, &history, .{ .event = .{ .source = record.source, .text = record.text } }),
+        .tool_result => |record| try appendOwned(
+            gpa,
+            &history,
+            .{ .tool_result = .{ .call_id = record.call_id, .text = record.text, .images = record.images } },
+        ),
+        .event => |record| try appendOwned(
+            gpa,
+            &history,
+            .{ .event = .{ .source = record.source, .text = record.text } },
+        ),
         .compaction => |record| try compact(gpa, &history, record),
         .selection => |record| selection = record,
         .usage => {},
@@ -455,7 +487,13 @@ fn appendOwned(gpa: Allocator, history: *std.ArrayList(Message), message: Messag
             errdefer gpa.free(call_id);
             const text = try gpa.dupe(u8, result.text);
             errdefer gpa.free(text);
-            break :copy .{ .tool_result = .{ .call_id = call_id, .text = text, .images = try provider.dupeImages(gpa, result.images) } };
+            break :copy .{
+                .tool_result = .{
+                    .call_id = call_id,
+                    .text = text,
+                    .images = try provider.dupeImages(gpa, result.images),
+                },
+            };
         },
         .event => |event| .{ .event = try event.dupe(gpa) },
         .summary => |text| .{ .summary = try gpa.dupe(u8, text) },
@@ -540,7 +578,17 @@ pub const Journal = struct {
     /// the journal after this.
     pub fn create(self: *Journal, io: Io, dir: Io.Dir, id: []const u8, cwd: []const u8) !void {
         var name_buffer: [id_len + extension.len]u8 = undefined;
-        const file = try dir.createFile(io, try fileName(&name_buffer, id), .{ .exclusive = true, .read = true, .lock = .exclusive, .lock_nonblocking = true, .permissions = private_file });
+        const file = try dir.createFile(
+            io,
+            try fileName(&name_buffer, id),
+            .{
+                .exclusive = true,
+                .read = true,
+                .lock = .exclusive,
+                .lock_nonblocking = true,
+                .permissions = private_file,
+            },
+        );
         errdefer file.close(io);
         self.start(io, file, 0, null);
         try self.write(Header{ .type = "session", .version = version, .id = id, .cwd = cwd, .time = self.now() });
@@ -550,7 +598,14 @@ pub const Journal = struct {
     /// session `session_id`: `<session id>/agents/<call id>.jsonl`. A byte of
     /// the call id that is not a letter, a digit, `-` or `_` becomes `_`. Do
     /// not move the journal after this.
-    pub fn createAgent(self: *Journal, io: Io, dir: Io.Dir, session_id: []const u8, call_id: []const u8, cwd: []const u8) !void {
+    pub fn createAgent(
+        self: *Journal,
+        io: Io,
+        dir: Io.Dir,
+        session_id: []const u8,
+        call_id: []const u8,
+        cwd: []const u8,
+    ) !void {
         var name_buffer: [id_len + extension.len]u8 = undefined;
         const session = (try fileName(&name_buffer, session_id))[0..id_len];
         var path_buffer: [id_len + "/agents/".len + max_safe_name + extension.len]u8 = undefined;
@@ -562,7 +617,11 @@ pub const Journal = struct {
         var safe_buffer: [max_safe_name]u8 = undefined;
         path.appendSliceAssumeCapacity(safeName(&safe_buffer, call_id));
         path.appendSliceAssumeCapacity(extension);
-        const file = try dir.createFile(io, path.items, .{ .exclusive = true, .read = true, .permissions = private_file });
+        const file = try dir.createFile(
+            io,
+            path.items,
+            .{ .exclusive = true, .read = true, .permissions = private_file },
+        );
         errdefer file.close(io);
         self.start(io, file, 0, null);
         try self.write(Header{ .type = "session", .version = version, .id = call_id, .cwd = cwd, .time = self.now() });
@@ -593,7 +652,14 @@ pub const Journal = struct {
         }
         self.start(io, file, loaded.valid_len, loaded.leaf);
         for (loaded.history[loaded.history.len - loaded.added ..]) |message| {
-            try self.toolResult(message.tool_result.call_id, true, result_unknown, &.{}, .{ .text = "interrupted" }, .{ .text = result_unknown });
+            try self.toolResult(
+                message.tool_result.call_id,
+                true,
+                result_unknown,
+                &.{},
+                .{ .text = "interrupted" },
+                .{ .text = result_unknown },
+            );
         }
         return loaded;
     }
@@ -628,7 +694,9 @@ pub const Journal = struct {
     }
 
     pub fn event(self: *Journal, source: []const u8, text: []const u8) Error!void {
-        return self.record(Event{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .source = source, .text = text });
+        return self.record(
+            Event{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .source = source, .text = text },
+        );
     }
 
     pub fn user(self: *Journal, text: []const u8) Error!void {
@@ -637,7 +705,12 @@ pub const Journal = struct {
 
     /// Appends an assistant reply for `model`. `shown` carries per-call UI
     /// display metadata in call order (null or out-of-range means none).
-    pub fn assistant(self: *Journal, model: []const u8, reply: provider.Assistant, shown: []const ?Assistant.Shown) Error!void {
+    pub fn assistant(
+        self: *Journal,
+        model: []const u8,
+        reply: provider.Assistant,
+        shown: []const ?Assistant.Shown,
+    ) Error!void {
         return self.record(.{
             .type = "assistant",
             .id = self.next_id,
@@ -651,7 +724,15 @@ pub const Journal = struct {
         });
     }
 
-    pub fn toolResult(self: *Journal, call_id: []const u8, is_error: bool, text: []const u8, images: []const tools.Image, summary: content.Block, expanded: content.Block) Error!void {
+    pub fn toolResult(
+        self: *Journal,
+        call_id: []const u8,
+        is_error: bool,
+        text: []const u8,
+        images: []const tools.Image,
+        summary: content.Block,
+        expanded: content.Block,
+    ) Error!void {
         return self.record(ToolResult{
             .id = self.next_id,
             .parent = self.leaf,
@@ -667,10 +748,19 @@ pub const Journal = struct {
 
     /// `level` is the level the user asked for.
     pub fn selection(self: *Journal, model: []const u8, level: models.Level) Error!void {
-        return self.record(Selection{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .model = model, .level = level });
+        return self.record(
+            Selection{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .model = model, .level = level },
+        );
     }
 
-    pub fn compaction(self: *Journal, summary: []const u8, kept: usize, tokens_before: u64, tokens_after: u64, model: []const u8) Error!void {
+    pub fn compaction(
+        self: *Journal,
+        summary: []const u8,
+        kept: usize,
+        tokens_before: u64,
+        tokens_after: u64,
+        model: []const u8,
+    ) Error!void {
         return self.record(Compaction{
             .id = self.next_id,
             .parent = self.leaf,
@@ -904,7 +994,11 @@ fn summarizeFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocato
     for (0..max_scan_lines) |_| {
         line.clearRetainingCapacity();
         const complete = blk: {
-            _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(max_preview_line)) catch |err| switch (err) {
+            _ = reader.interface.streamDelimiterLimit(
+                &line.writer,
+                '\n',
+                .limited(max_preview_line),
+            ) catch |err| switch (err) {
                 error.StreamTooLong => break :blk false,
                 error.ReadFailed => break,
                 error.WriteFailed => return error.OutOfMemory,
@@ -1022,7 +1116,8 @@ pub fn lastUsed(gpa: Allocator, io: Io, dir: Io.Dir) !?[id_len]u8 {
 
 /// The longest header that `Journal.create` writes: JSON escapes a byte of
 /// the cwd as at most 6 bytes.
-const max_header_len = "{\"type\":\"session\",\"version\":4294967295,\"id\":\"\",\"cwd\":\"\",\"time\":-9223372036854775808}\n".len +
+const max_header_len = ("{\"type\":\"session\",\"version\":4294967295,\"id\":\"\",\"cwd\":\"\"," ++
+    "\"time\":-9223372036854775808}\n").len +
     id_len + 6 * std.fs.max_path_bytes;
 
 /// Whether the session file holds only a valid header. A file that is in
@@ -1054,8 +1149,20 @@ fn setModified(io: Io, dir: Io.Dir, id: []const u8, seconds: i64) !void {
 }
 
 const test_entries = [_]models.Entry{
-    .{ .name = "kimi-k2.6", .id = "k", .provider = "p", .max_output = 0, .cost = .{ .input = 0.95, .output = 4.00, .cache_read = 0.16 } },
-    .{ .name = "gpt-oss-120b", .id = "g", .provider = "p", .max_output = 0, .cost = .{ .input = 0.35, .output = 0.75, .cache_read = 0.35 } },
+    .{
+        .name = "kimi-k2.6",
+        .id = "k",
+        .provider = "p",
+        .max_output = 0,
+        .cost = .{ .input = 0.95, .output = 4.00, .cache_read = 0.16 },
+    },
+    .{
+        .name = "gpt-oss-120b",
+        .id = "g",
+        .provider = "p",
+        .max_output = 0,
+        .cost = .{ .input = 0.35, .output = 0.75, .cache_read = 0.35 },
+    },
 };
 const test_id = "20260102T030405-0123abcd";
 
@@ -1077,8 +1184,24 @@ test "a session that was written loads with the same history, selection and tota
     try journal.selection("kimi-k2.6", .high);
     try journal.user("read \"a\"\nplease");
     try journal.usage("kimi-k2.6", .{ .input = 1_000_000, .output = 10, .cache_read = 5 });
-    try journal.assistant("kimi-k2.6", .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call}, .state = .{ .shape = .anthropic_messages, .model = "p/m", .json = "[{\"type\":\"thinking\"}]" } }, &.{});
-    try journal.toolResult("call-1", false, "content", &.{.{ .media_type = "image/png", .data = "iVBO" }}, .{ .text = "1 line" }, .{ .text = "content", .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }} });
+    try journal.assistant(
+        "kimi-k2.6",
+        .{
+            .text = "ok",
+            .thinking = "hm",
+            .tool_calls = &.{call},
+            .state = .{ .shape = .anthropic_messages, .model = "p/m", .json = "[{\"type\":\"thinking\"}]" },
+        },
+        &.{},
+    );
+    try journal.toolResult(
+        "call-1",
+        false,
+        "content",
+        &.{.{ .media_type = "image/png", .data = "iVBO" }},
+        .{ .text = "1 line" },
+        .{ .text = "content", .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }} },
+    );
     try journal.selection("gpt-oss-120b", .low);
     try journal.usage("gpt-oss-120b", .{ .input = 2_000_000 });
     try journal.usage("gone", .{ .input = 3 });
@@ -1094,8 +1217,21 @@ test "a session that was written loads with the same history, selection and tota
     try testing.expectEqualStrings(test_id, loaded.id);
     try expectHistory(&.{
         .{ .user = "read \"a\"\nplease" },
-        .{ .assistant = .{ .text = "ok", .thinking = "hm", .tool_calls = &.{call}, .state = .{ .shape = .anthropic_messages, .model = "p/m", .json = "[{\"type\":\"thinking\"}]" } } },
-        .{ .tool_result = .{ .call_id = "call-1", .text = "content", .images = &.{.{ .media_type = "image/png", .data = "iVBO" }} } },
+        .{
+            .assistant = .{
+                .text = "ok",
+                .thinking = "hm",
+                .tool_calls = &.{call},
+                .state = .{ .shape = .anthropic_messages, .model = "p/m", .json = "[{\"type\":\"thinking\"}]" },
+            },
+        },
+        .{
+            .tool_result = .{
+                .call_id = "call-1",
+                .text = "content",
+                .images = &.{.{ .media_type = "image/png", .data = "iVBO" }},
+            },
+        },
         .{ .assistant = .{ .text = "done", .tool_calls = &.{} } },
         .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
     }, loaded.history);
@@ -1103,8 +1239,14 @@ test "a session that was written loads with the same history, selection and tota
     try testing.expectEqualStrings("gpt-oss-120b", loaded.selection.?.model);
     try testing.expectEqual(models.Level.low, loaded.selection.?.level);
     try testing.expectEqual(3, loaded.used.map.count());
-    try testing.expectEqual(provider.Usage{ .input = 1_000_000, .output = 10, .cache_read = 5 }, loaded.used.map.get("kimi-k2.6").?);
-    try testing.expectEqual(provider.Usage{ .input = 3_000_003, .output = 10, .cache_read = 5 }, models.totalOf(loaded.used));
+    try testing.expectEqual(
+        provider.Usage{ .input = 1_000_000, .output = 10, .cache_read = 5 },
+        loaded.used.map.get("kimi-k2.6").?,
+    );
+    try testing.expectEqual(
+        provider.Usage{ .input = 3_000_003, .output = 10, .cache_read = 5 },
+        models.totalOf(loaded.used),
+    );
     // kimi: 0.95 + 10 * 4.00 / 1M + 5 * 0.16 / 1M. gpt-oss: 2 * 0.35. A model without a price adds none.
     const spent: models.Spent = .of(&test_entries, loaded.used);
     try testing.expectApproxEqAbs(@as(f64, 0.95 + 0.00004 + 0.0000008 + 0.70), spent.usd, 1e-9);
@@ -1179,7 +1321,8 @@ test "a compaction that keeps more messages than the conversation has is not val
     const text =
         \\{"type":"session","version":1,"id":"20260102T030405-0123abcd","cwd":"/","time":0}
         \\{"type":"user","id":0,"parent":null,"time":0,"text":"one"}
-        \\{"type":"compaction","id":1,"parent":0,"time":0,"summary":"s","kept":2,"tokens_before":1,"tokens_after":1,"model":"m"}
+    ++ "\n{\"type\":\"compaction\",\"id\":1,\"parent\":0,\"time\":0,\"summary\":\"s\",\"kept\":2," ++
+        "\"tokens_before\":1,\"tokens_after\":1,\"model\":\"m\"}\n" ++
         \\
     ;
     try testing.expectError(error.Invalid, parse(testing.allocator, text));
@@ -1228,7 +1371,12 @@ test "the file of a subagent goes below its session, named after its call" {
     try journal.user("find x");
     journal.close();
 
-    const text = try tmp.dir.readFileAlloc(io, test_id ++ "/agents/toolu_01_a.jsonl", testing.allocator, .limited(4096));
+    const text = try tmp.dir.readFileAlloc(
+        io,
+        test_id ++ "/agents/toolu_01_a.jsonl",
+        testing.allocator,
+        .limited(4096),
+    );
     defer testing.allocator.free(text);
     try testing.expect(std.mem.find(u8, text, "\"id\":\"toolu/01:a\"") != null);
     try testing.expect(std.mem.find(u8, text, "find x") != null);
@@ -1312,17 +1460,30 @@ test "dangling tool calls get synthetic error results persisted on reopen" {
 test "invalid complete record fails open with line number without altering file" {
     const header = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n";
     const user = "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2,\"text\":\"one\"}\n";
-    const calls = "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":3,\"model\":\"fake\",\"text\":\"\",\"calls\":[{\"id\":\"c1\",\"name\":\"bash\",\"args\":\"{}\"},{\"id\":\"c2\",\"name\":\"bash\",\"args\":\"{}\"}]}\n";
-    const usage = "{\"type\":\"usage\",\"id\":2,\"parent\":1,\"time\":3,\"model\":\"fake\",\"input\":1,\"output\":1,\"cache_read\":0,\"cache_write\":0}\n";
+    const calls = "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":3,\"model\":\"fake\",\"text\":\"\"," ++
+        "\"calls\":[{\"id\":\"c1\",\"name\":\"bash\",\"args\":\"{}\"},{\"id\":\"c2\",\"name\":\"bash\"," ++
+        "\"args\":\"{}\"}]}\n";
+    const usage = "{\"type\":\"usage\",\"id\":2,\"parent\":1,\"time\":3,\"model\":\"fake\",\"input\":1,\"output\":1," ++
+        "\"cache_read\":0,\"cache_write\":0}\n";
     const cases = [_]struct { usize, []const u8 }{
         .{ 3, header ++ user ++ "not json\n" ++ "{\"type\":\"user\",\"id\":2,\"parent\":1,\"time\":3,\"text\":\"cu" },
         .{ 1, "{\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n" ++ user },
         .{ 3, header ++ user ++ "{\"type\":\"user\",\"id\":1,\"parent\":0,\"time\":3,\"text\":\"cut\"\n" },
-        .{ 3, header ++ user ++ "{\"type\":\"tool_result\",\"id\":1,\"parent\":0,\"time\":3,\"call_id\":\"c1\",\"is_error\":false,\"text\":\"\",\"expanded\":{}}\n" },
-        .{ 5, header ++ user ++ calls ++ usage ++ "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3,\"call_id\":\"c2\",\"is_error\":false,\"text\":\"\",\"expanded\":{}}\n" },
+        .{
+            3,
+            header ++ user ++ "{\"type\":\"tool_result\",\"id\":1,\"parent\":0,\"time\":3,\"call_id\":\"c1\"," ++
+                "\"is_error\":false,\"text\":\"\",\"expanded\":{}}\n",
+        },
+        .{
+            5,
+            header ++ user ++ calls ++ usage ++ "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3," ++
+                "\"call_id\":\"c2\",\"is_error\":false,\"text\":\"\",\"expanded\":{}}\n",
+        },
         .{ 6, header ++ user ++ calls ++ usage ++
-            "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3,\"call_id\":\"c1\",\"is_error\":false,\"text\":\"\",\"expanded\":{}}\n" ++
-            "{\"type\":\"tool_result\",\"id\":4,\"parent\":3,\"time\":3,\"call_id\":\"c1\",\"is_error\":false,\"text\":\"\",\"expanded\":{}}\n" },
+            "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3,\"call_id\":\"c1\",\"is_error\":false," ++
+            "\"text\":\"\",\"expanded\":{}}\n" ++
+            "{\"type\":\"tool_result\",\"id\":4,\"parent\":3,\"time\":3,\"call_id\":\"c1\",\"is_error\":false," ++
+            "\"text\":\"\",\"expanded\":{}}\n" },
     };
     for (cases) |case| {
         var tmp = testing.tmpDir(.{});
@@ -1385,7 +1546,10 @@ test "text that is not a session file of this version is refused" {
         .{ error.Invalid, header ++ "not json\n" },
         .{ error.Invalid, header ++ "\n" },
         .{ error.Invalid, header ++ "{\"type\":\"summary\",\"id\":0,\"parent\":null,\"time\":2}\n" },
-        .{ error.Invalid, header ++ "{\"type\":\"user\",\"id\":1,\"parent\":null,\"time\":2,\"text\":\"skipped an id\"}\n" },
+        .{
+            error.Invalid,
+            header ++ "{\"type\":\"user\",\"id\":1,\"parent\":null,\"time\":2,\"text\":\"skipped an id\"}\n",
+        },
         .{ error.Invalid, header ++ "{\"type\":\"user\",\"id\":0,\"parent\":0,\"time\":2,\"text\":\"own parent\"}\n" },
         .{ error.Invalid, header ++ "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2}\n" },
     };
@@ -1403,7 +1567,8 @@ test "a state written without its model loads with no model, so no model reads i
     const text =
         \\{"type":"session","version":1,"id":"20260102T030405-0123abcd","cwd":"/work","time":1}
         \\{"type":"user","id":0,"parent":null,"time":2,"text":"a"}
-        \\{"type":"assistant","id":1,"parent":0,"time":3,"model":"fake","text":"b","state":{"shape":"anthropic_messages","json":"[1]"}}
+    ++ "\n{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":3,\"model\":\"fake\",\"text\":\"b\"," ++
+        "\"state\":{\"shape\":\"anthropic_messages\",\"json\":\"[1]\"}}\n" ++
         \\
     ;
     const loaded = try parse(testing.allocator, text);
@@ -1419,8 +1584,11 @@ test "a failed allocation while a session loads leaks nothing" {
         \\{"type":"session","version":1,"id":"20260102T030405-0123abcd","cwd":"/work","time":1}
         \\{"type":"selection","id":0,"parent":null,"time":2,"model":"fake","level":"off"}
         \\{"type":"user","id":1,"parent":0,"time":2,"text":"root"}
-        \\{"type":"assistant","id":2,"parent":1,"time":3,"model":"fake","text":"a","thinking":"t","calls":[{"id":"c1","name":"read","args":"{}"},{"id":"c2","name":"read","args":"{}"}]}
-        \\{"type":"tool_result","id":3,"parent":2,"time":3,"call_id":"c1","is_error":false,"text":"r","summary":{"text":"r","runs":[]},"expanded":{"text":"r","runs":[]}}
+    ++ "\n{\"type\":\"assistant\",\"id\":2,\"parent\":1,\"time\":3,\"model\":\"fake\",\"text\":\"a\"," ++
+        "\"thinking\":\"t\",\"calls\":[{\"id\":\"c1\",\"name\":\"read\",\"args\":\"{}\"},{\"id\":\"c2\"," ++
+        "\"name\":\"read\",\"args\":\"{}\"}]}\n" ++
+        "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3,\"call_id\":\"c1\",\"is_error\":false," ++
+        "\"text\":\"r\",\"summary\":{\"text\":\"r\",\"runs\":[]},\"expanded\":{\"text\":\"r\",\"runs\":[]}}\n" ++
         \\
     ;
     try testing.checkAllAllocationFailures(testing.allocator, parseAndFree, .{text});
@@ -1438,7 +1606,10 @@ test "a session id that could name another file is refused" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var journal: Journal = undefined;
-    try testing.expectError(error.InvalidSessionId, journal.create(testing.io, tmp.dir, "../../../../etc/passwd-0123", "/work"));
+    try testing.expectError(
+        error.InvalidSessionId,
+        journal.create(testing.io, tmp.dir, "../../../../etc/passwd-0123", "/work"),
+    );
     try testing.expectError(error.InvalidSessionId, journal.create(testing.io, tmp.dir, "short", "/work"));
 }
 
@@ -1479,7 +1650,11 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         defer dir.close(io);
         try testing.expectEqual(null, try lastUsed(testing.allocator, io, dir));
         // Files written one after the other can have the same time, so each one gets its own.
-        for ([_][]const u8{ "20260102T030405-0123abcd", "20260102T030406-00000000", "20260101T235959-ffffffff" }, 1..) |id, second| {
+        for ([_][]const u8{
+            "20260102T030405-0123abcd",
+            "20260102T030406-00000000",
+            "20260101T235959-ffffffff",
+        }, 1..) |id, second| {
             try journal.create(io, dir, id, project);
             try journal.user("hi");
             journal.close();
@@ -1520,7 +1695,8 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         // A damaged session is not skipped, so that opening it says what is wrong.
         const newer = "20260102T120000-00000000";
         const long_cwd: [max_header_len]u8 = @splat('w');
-        const long_header = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ newer ++ "\",\"cwd\":\"/" ++ long_cwd ++ "\",\"time\":1}\n";
+        const long_header = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ newer ++
+            "\",\"cwd\":\"/" ++ long_cwd ++ "\",\"time\":1}\n";
         for ([_][]const u8{
             "{\"type\":\"session\"}\nnot json\n",
             "not json\n",
@@ -1555,7 +1731,10 @@ test "equivalent cwd paths map to same session directory while distinct paths di
     }
 
     const name = dirName(project);
-    try testing.expectEqualStrings(project, try tmp.dir.readFileAlloc(io, try Io.Dir.path.join(arena, &.{ "state", &name, "path" }), arena, .limited(4096)));
+    try testing.expectEqualStrings(
+        project,
+        try tmp.dir.readFileAlloc(io, try Io.Dir.path.join(arena, &.{ "state", &name, "path" }), arena, .limited(4096)),
+    );
 }
 
 test "journal snapshot captures written records including UI display metadata" {
@@ -1570,7 +1749,14 @@ test "journal snapshot captures written records including UI display metadata" {
     defer journal.close();
     try journal.user("go");
     try journal.usage("fake", .{ .input = 3 });
-    try journal.assistant("fake", .{ .text = "", .tool_calls = &.{ helpers.toolCall("call-1", "read", "{}"), helpers.toolCall("call-2", "read", "{}"), helpers.toolCall("call-3", "read", "{}") } }, &.{
+    try journal.assistant("fake", .{
+        .text = "",
+        .tool_calls = &.{
+            helpers.toolCall("call-1", "read", "{}"),
+            helpers.toolCall("call-2", "read", "{}"),
+            helpers.toolCall("call-3", "read", "{}"),
+        },
+    }, &.{
         .{ .view = .{ .name = "Read", .summary = .{ .text = "a file" }, .expanded = .{ .text = "all of it" } } },
         .nothing,
     });

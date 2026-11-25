@@ -285,7 +285,10 @@ test "short model name prefers static model over catalog model from another prov
 test "the full names of a list are in its order" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const list = [_]Entry{ .{ .name = "a", .id = "a", .provider = "p", .max_output = 0 }, .{ .name = "b", .id = "b", .provider = "q", .max_output = 0 } };
+    const list = [_]Entry{
+        .{ .name = "a", .id = "a", .provider = "p", .max_output = 0 },
+        .{ .name = "b", .id = "b", .provider = "q", .max_output = 0 },
+    };
     const names = try fullNames(arena_state.allocator(), &list);
     try testing.expectEqualStrings("p/a", names[0]);
     try testing.expectEqualStrings("q/b", names[1]);
@@ -302,7 +305,11 @@ test "the cost is each token count at its price per million" {
     const prices: Cost = .{ .input = 2, .output = 10, .cache_read = 1, .cache_write = 4 };
     try testing.expectEqual(@as(f64, 0), cost(prices, .{}));
     try testing.expectApproxEqAbs(@as(f64, 2), cost(prices, .{ .input = 1_000_000 }), 1e-9);
-    try testing.expectApproxEqAbs(@as(f64, 3.7), cost(prices, .{ .input = 1_000_000, .output = 100_000, .cache_read = 500_000, .cache_write = 50_000 }), 1e-9);
+    try testing.expectApproxEqAbs(
+        @as(f64, 3.7),
+        cost(prices, .{ .input = 1_000_000, .output = 100_000, .cache_read = 500_000, .cache_write = 50_000 }),
+        1e-9,
+    );
     try testing.expectApproxEqAbs(@as(f64, 0.000012), cost(prices, .{ .cache_read = 12 }), 1e-12);
 }
 
@@ -345,6 +352,12 @@ test "the next level skips what the model lacks and wraps around" {
     try testing.expectEqual(Level.off, nextLevel(&plain, .off));
     try testing.expect(!reasons(&plain));
 
-    const only_off: Entry = .{ .name = "o", .id = "o", .provider = "fake", .levels = .init(.{ .off = "none", .low = null, .medium = null, .high = null, .max = null }), .max_output = 0 };
+    const only_off: Entry = .{
+        .name = "o",
+        .id = "o",
+        .provider = "fake",
+        .levels = .init(.{ .off = "none", .low = null, .medium = null, .high = null, .max = null }),
+        .max_output = 0,
+    };
     try testing.expect(!reasons(&only_off));
 }

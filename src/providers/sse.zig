@@ -119,12 +119,18 @@ test "an event is the data of its lines up to a blank line, joined by LF, with o
 }
 
 test "SSE skips comments and data-less events while empty data yields an event" {
-    try expectEvents("a||b", ": ping\n\nevent: message\nid: 7\nretry: 10\nfield: z\ndata: a\n\n\n\nevent: only\n\ndata:\n\ndata: b\n\n");
+    try expectEvents(
+        "a||b",
+        ": ping\n\nevent: message\nid: 7\nretry: 10\nfield: z\ndata: a\n\n\n\nevent: only\n\ndata:\n\ndata: b\n\n",
+    );
 }
 
 test "lines end in LF, CRLF or CR, also when a CRLF spans two reads" {
     try expectEvents("a|b|c\nd", "data: a\r\n\r\ndata: b\r\rdata: c\ndata: d\r\n\n");
-    const got = try collect(&.{ .{ .buffer = "data: a\r" }, .{ .buffer = "\n" }, .{ .buffer = "\r" }, .{ .buffer = "\ndata: b\r\n\r\n" } }, 8);
+    const got = try collect(
+        &.{ .{ .buffer = "data: a\r" }, .{ .buffer = "\n" }, .{ .buffer = "\r" }, .{ .buffer = "\ndata: b\r\n\r\n" } },
+        8,
+    );
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("a|b", got);
     const tiny = try collect(&.{.{ .buffer = "data: a\r\n\r\ndata: b\r\rdata: c\n\n" }}, 1);
@@ -135,7 +141,10 @@ test "lines end in LF, CRLF or CR, also when a CRLF spans two reads" {
 test "one byte order mark at the start of the stream is dropped, also when it spans reads" {
     try expectEvents("a", "\xEF\xBB\xBFdata: a\n\n");
     try expectEvents("", "\xEF\xBB\xBF\xEF\xBB\xBFdata: a\n\n");
-    const got = try collect(&.{ .{ .buffer = "\xEF" }, .{ .buffer = "\xBB\xBF" }, .{ .buffer = "data: \xEF\xBB\xBFb\n\n" } }, 1);
+    const got = try collect(
+        &.{ .{ .buffer = "\xEF" }, .{ .buffer = "\xBB\xBF" }, .{ .buffer = "data: \xEF\xBB\xBFb\n\n" } },
+        1,
+    );
     defer testing.allocator.free(got);
     try testing.expectEqualStrings("\xEF\xBB\xBFb", got);
     const short = try collect(&.{ .{ .buffer = "\n" }, .{ .buffer = "data: c\r\n\r\n" } }, 1);

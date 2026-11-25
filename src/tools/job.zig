@@ -8,7 +8,9 @@ const Jobs = @import("bash/jobs.zig").Jobs;
 
 pub const definition = .{
     .name = "job",
-    .description = "Read or stop a background job of bash. action=output returns what the job wrote since the last output and its status. If the output pipe does not close soon after the command exits, the job ends and the result warns that output may be incomplete. action=stop ends the job.",
+    .description = "Read or stop a background job of bash. action=output returns what the job wrote since the last " ++
+        "output and its status. If the output pipe does not close soon after the command exits, the job ends and " ++
+        "the result warns that output may be incomplete. action=stop ends the job.",
     .prompt = &.{
         "Use job to read what a background command wrote since the last time, or to stop it.",
     },
@@ -77,7 +79,11 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !bash.O
 }
 
 /// Action performed on the target background job.
-pub fn renderCall(arena: std.mem.Allocator, _: tools.RenderContext, args: Args) std.mem.Allocator.Error!tools.RenderedCall {
+pub fn renderCall(
+    arena: std.mem.Allocator,
+    _: tools.RenderContext,
+    args: Args,
+) std.mem.Allocator.Error!tools.RenderedCall {
     const verb = if (args.action.value == .output) "output of job" else "stop job";
     return .{ .summary = try tools.content.text(arena, try arena.print("{s} {d}", .{ verb, args.id.value })) };
 }

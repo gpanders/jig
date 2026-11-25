@@ -277,7 +277,14 @@ const Job = struct {
 
     fn run(self: *Job) void {
         const io = self.jobs.io;
-        var child: std.process.Child = .{ .id = self.pid, .thread_handle = {}, .stdin = null, .stdout = null, .stderr = null, .request_resource_usage_statistics = false };
+        var child: std.process.Child = .{
+            .id = self.pid,
+            .thread_handle = {},
+            .stdin = null,
+            .stdout = null,
+            .stderr = null,
+            .request_resource_usage_statistics = false,
+        };
         const term = child.wait(io);
         std.posix.kill(-self.pid, .KILL) catch {};
         self.drained.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
@@ -312,7 +319,11 @@ const Job = struct {
             const seconds = @as(f64, @floatFromInt(self.ended.?.nanoseconds)) / std.time.ns_per_s;
             const description = describe(&line_buffer, self.id, self.command, status, seconds);
             if (!incomplete) break :line description;
-            const suffix = std.mem.print(line_buffer[description.len..], Jobs.incomplete_note, .{}) catch break :line description;
+            const suffix = std.mem.print(
+                line_buffer[description.len..],
+                Jobs.incomplete_note,
+                .{},
+            ) catch break :line description;
             break :line line_buffer[0 .. description.len + suffix.len];
         };
         const ended = listener orelse return;
@@ -389,8 +400,20 @@ pub fn describe(buffer: []u8, id: u32, command: []const u8, status: Jobs.Status,
     const shown = command[0..content.cut(command, 80)];
     const ellipsis = if (shown.len < command.len) "\u{2026}" else "";
     return switch (status) {
-        .exited => |code| std.mem.print(buffer, "job {d} (`{s}{s}`) ended with exit code {d} after {d:.1}s", .{ id, shown, ellipsis, code, seconds }),
-        .signal => |signal| std.mem.print(buffer, "job {d} (`{s}{s}`) was killed by signal {d} after {d:.1}s", .{ id, shown, ellipsis, signal, seconds }),
-        .stopped => std.mem.print(buffer, "job {d} (`{s}{s}`) was stopped after {d:.1}s", .{ id, shown, ellipsis, seconds }),
+        .exited => |code| std.mem.print(
+            buffer,
+            "job {d} (`{s}{s}`) ended with exit code {d} after {d:.1}s",
+            .{ id, shown, ellipsis, code, seconds },
+        ),
+        .signal => |signal| std.mem.print(
+            buffer,
+            "job {d} (`{s}{s}`) was killed by signal {d} after {d:.1}s",
+            .{ id, shown, ellipsis, signal, seconds },
+        ),
+        .stopped => std.mem.print(
+            buffer,
+            "job {d} (`{s}{s}`) was stopped after {d:.1}s",
+            .{ id, shown, ellipsis, seconds },
+        ),
     } catch buffer[0..0];
 }

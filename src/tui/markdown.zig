@@ -203,7 +203,10 @@ const Parser = struct {
         if (self.map == null) {
             const start = self.startOf(bytes.ptr);
             const len: u32 = @intCast(bytes.len);
-            const pieces = try self.arena.dupe(Piece, &.{.{ .at = 0, .len = len, .src = .{ .start = start, .end = start + len } }});
+            const pieces = try self.arena.dupe(
+                Piece,
+                &.{.{ .at = 0, .len = len, .src = .{ .start = start, .end = start + len } }},
+            );
             return .{ .text = bytes, .pieces = pieces };
         }
         var out = self.builder();
@@ -436,7 +439,10 @@ fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(us
             const unescaped = try unescape(arena, info);
             const info_text: Text = if (unescaped.ptr == info.ptr) try p.text(info) else .{
                 .text = unescaped,
-                .pieces = if (p.sources) try arena.dupe(Piece, &.{.{ .at = 0, .len = @intCast(unescaped.len), .src = p.span(info) }}) else &.{},
+                .pieces = if (p.sources) try arena.dupe(
+                    Piece,
+                    &.{.{ .at = 0, .len = @intCast(unescaped.len), .src = p.span(info) }},
+                ) else &.{},
             };
             const last = if (end < lines.len) std.mem.trimEnd(u8, lines[end], " ") else lines[end - 1];
             const outer: Span = .{ .start = line_start, .end = p.lineEnd(last) };
@@ -478,7 +484,9 @@ fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(us
                     if (stripped.len > 0 and stripped[0] == ' ') stripped = stripped[1..];
                     try inner.append(arena, stripped);
                     lazy_ok = !isBlank(stripped) and openFence(stripped) == null and indentOf(stripped) < 4;
-                } else if (lazy_ok and !isBlank(quoted) and !interruptsParagraph(quoted) and setextLevel(quoted) == null) {
+                } else if (lazy_ok and !isBlank(
+                    quoted,
+                ) and !interruptsParagraph(quoted) and setextLevel(quoted) == null) {
                     try inner.append(arena, quoted);
                 } else break;
             }
@@ -515,7 +523,11 @@ fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(us
                 break;
             }
             if (interruptsParagraph(lines[end])) break;
-            if (std.mem.findScalar(u8, lines[end], '|') != null and end + 1 < lines.len and isDelimiterRow(lines[end + 1])) break;
+            if (std.mem.findScalar(
+                u8,
+                lines[end],
+                '|',
+            ) != null and end + 1 < lines.len and isDelimiterRow(lines[end + 1])) break;
         }
         const input = if (end == index + 1)
             try p.text(std.mem.trimEnd(u8, std.mem.trimStart(u8, line, " "), " \t"))
@@ -557,7 +569,11 @@ fn paragraphText(p: *Parser, lines: []const []const u8) Allocator.Error!Text {
     var text = p.builder();
     for (lines, 0..) |line, at| {
         const trimmed = std.mem.trimStart(u8, line, " ");
-        if (at > 0) try text.append(p.arena, "\n", .{ .start = p.lineEnd(lines[at - 1]), .end = p.startOf(trimmed.ptr) });
+        if (at > 0) try text.append(
+            p.arena,
+            "\n",
+            .{ .start = p.lineEnd(lines[at - 1]), .end = p.startOf(trimmed.ptr) },
+        );
         try p.append(&text, trimmed);
     }
     text.truncate(std.mem.trimEnd(u8, text.text.items, " \t").len);
@@ -591,7 +607,9 @@ fn parseList(p: *Parser, lines: []const []const u8, begin: usize, first: Marker)
             }
             if (indentOf(next) >= marker.content) {
                 try item.append(arena, next[marker.content..]);
-            } else if (!previous_blank and !interruptsParagraph(next) and listMarker(next) == null and lastIsParagraph(item.items)) {
+            } else if (!previous_blank and !interruptsParagraph(
+                next,
+            ) and listMarker(next) == null and lastIsParagraph(item.items)) {
                 try item.append(arena, next);
             } else break;
             previous_blank = false;
@@ -697,7 +715,8 @@ const Row = struct {
 fn splitRow(line: []const u8) Row {
     var text = std.mem.trim(u8, line, " ");
     if (text.len > 0 and text[0] == '|') text = text[1..];
-    if (text.len > 0 and text[text.len - 1] == '|' and (text.len < 2 or text[text.len - 2] != '\\')) text = text[0 .. text.len - 1];
+    if (text.len > 0 and
+        text[text.len - 1] == '|' and (text.len < 2 or text[text.len - 2] != '\\')) text = text[0 .. text.len - 1];
     var count: usize = 1;
     var index: usize = 0;
     while (index < text.len) : (index += 1) {
@@ -732,7 +751,9 @@ fn parseTable(p: *Parser, lines: []const []const u8, begin: usize) Allocator.Err
     var index = begin + 2;
     while (index < lines.len) : (index += 1) {
         const line = lines[index];
-        if (isBlank(line) or openFence(line) != null or atxHeading(line) != null or isRule(line) or startsQuote(line)) break;
+        if (isBlank(
+            line,
+        ) or openFence(line) != null or atxHeading(line) != null or isRule(line) or startsQuote(line)) break;
         const row = try parseCells(p, line, columns);
         try rows.append(arena, row.cells);
         extent.end = row.outer.end;
@@ -755,7 +776,10 @@ fn parseCells(p: *Parser, line: []const u8, columns: usize) Allocator.Error!Cell
         inner = join(inner, p.span(text));
         cell.* = try p.inlines(try cellText(p, text));
     }
-    const outer: Span = .{ .start = p.startOf(line.ptr + indentOf(line)), .end = p.lineEnd(std.mem.trimEnd(u8, line, " ")) };
+    const outer: Span = .{
+        .start = p.startOf(line.ptr + indentOf(line)),
+        .end = p.lineEnd(std.mem.trimEnd(u8, line, " ")),
+    };
     if (inner) |found| try p.node(outer, found);
     return .{ .cells = cells, .outer = outer };
 }
@@ -838,8 +862,22 @@ fn classOf(code: u21) Class {
     return switch (code) {
         0xa0, 0x1680, 0x2000...0x200a, 0x202f, 0x205f, 0x3000 => .space,
         0xa1...0xa9, 0xab, 0xac, 0xae...0xb1, 0xb4, 0xb6...0xb8, 0xbb, 0xbf, 0xd7, 0xf7 => .punctuation,
-        0x2010...0x2027, 0x2030...0x205e, 0x20a0...0x20c0, 0x2190...0x245f, 0x2500...0x2775, 0x2794...0x2bff, 0x2e00...0x2e7f => .punctuation,
-        0x3001...0x3003, 0x3008...0x3011, 0x3014...0x301f, 0xff01...0xff0f, 0xff1a...0xff20, 0xff3b...0xff40, 0xff5b...0xff65 => .punctuation,
+        0x2010...0x2027,
+        0x2030...0x205e,
+        0x20a0...0x20c0,
+        0x2190...0x245f,
+        0x2500...0x2775,
+        0x2794...0x2bff,
+        0x2e00...0x2e7f,
+        => .punctuation,
+        0x3001...0x3003,
+        0x3008...0x3011,
+        0x3014...0x301f,
+        0xff01...0xff0f,
+        0xff1a...0xff20,
+        0xff3b...0xff40,
+        0xff5b...0xff65,
+        => .punctuation,
         0x1f000...0x1faff => .punctuation,
         else => .other,
     };
@@ -866,7 +904,12 @@ const Inlines = struct {
                 '\\' => {
                     if (index + 1 < text.len and isPunctuation(text[index + 1])) {
                         try self.flush(plain_start, index);
-                        try self.tokens.append(arena, .{ .replaced = .{ .text = text[index + 1 .. index + 2], .range = range(index, index + 2) } });
+                        try self.tokens.append(
+                            arena,
+                            .{
+                                .replaced = .{ .text = text[index + 1 .. index + 2], .range = range(index, index + 2) },
+                            },
+                        );
                         index += 2;
                         plain_start = index;
                         continue;
@@ -896,7 +939,9 @@ const Inlines = struct {
                     continue;
                 },
                 '*', '_', '~' => {
-                    const run_len: u32 = @intCast(std.mem.findNone(u8, text[index..], &.{char}) orelse text.len - index);
+                    const run_len: u32 = @intCast(
+                        std.mem.findNone(u8, text[index..], &.{char}) orelse text.len - index,
+                    );
                     try self.flush(plain_start, index);
                     const before = classBefore(text, index);
                     const after = classAt(text, index + run_len);
@@ -904,7 +949,14 @@ const Inlines = struct {
                     const right = before != .space and (before != .punctuation or after != .other);
                     const before_punctuation = before == .punctuation;
                     const after_punctuation = after == .punctuation;
-                    var delimiter: Delimiter = .{ .char = char, .at = @intCast(index), .len = run_len, .original = run_len, .can_open = left, .can_close = right };
+                    var delimiter: Delimiter = .{
+                        .char = char,
+                        .at = @intCast(index),
+                        .len = run_len,
+                        .original = run_len,
+                        .can_open = left,
+                        .can_close = right,
+                    };
                     switch (char) {
                         '_' => {
                             delimiter.can_open = left and (!right or before_punctuation);
@@ -938,8 +990,14 @@ const Inlines = struct {
                     if (autolink(text[index..])) |link| {
                         try self.flush(plain_start, index);
                         const label = text[index + 1 .. index + link.len - 1];
-                        const url = try encodeUrl(arena, if (link.email) try std.mem.concat(arena, u8, &.{ "mailto:", label }) else label);
-                        const content = try arena.dupe(Inline, &.{.{ .text = try self.input.slice(arena, index + 1, index + link.len - 1) }});
+                        const url = try encodeUrl(
+                            arena,
+                            if (link.email) try std.mem.concat(arena, u8, &.{ "mailto:", label }) else label,
+                        );
+                        const content = try arena.dupe(
+                            Inline,
+                            &.{.{ .text = try self.input.slice(arena, index + 1, index + link.len - 1) }},
+                        );
                         try self.node(index, index + link.len, index + 1, index + link.len - 1);
                         try self.tokens.append(arena, .{ .node = .{ .link = .{ .url = url, .content = content } } });
                         index += link.len;
@@ -950,7 +1008,10 @@ const Inlines = struct {
                 '&' => {
                     if (try entity(arena, text[index..])) |found| {
                         try self.flush(plain_start, index);
-                        try self.tokens.append(arena, .{ .replaced = .{ .text = found.text, .range = range(index, index + found.len) } });
+                        try self.tokens.append(
+                            arena,
+                            .{ .replaced = .{ .text = found.text, .range = range(index, index + found.len) } },
+                        );
                         index += found.len;
                         plain_start = index;
                         continue;
@@ -964,7 +1025,10 @@ const Inlines = struct {
                     index += 1;
                     while (index < text.len and text[index] == ' ') index += 1;
                     const line_end = self.between(kept, index);
-                    try self.tokens.append(arena, .{ .node = if (hard) .{ .hard_break = line_end } else .{ .soft_break = line_end } });
+                    try self.tokens.append(
+                        arena,
+                        .{ .node = if (hard) .{ .hard_break = line_end } else .{ .soft_break = line_end } },
+                    );
                     plain_start = index;
                     continue;
                 },
@@ -997,7 +1061,13 @@ const Inlines = struct {
 
     /// Records a construct with content trimmed to non-whitespace bytes inside
     /// `[inner_start, inner_end)`.
-    fn node(self: *Inlines, outer_start: usize, outer_end: usize, inner_start: usize, inner_end: usize) Allocator.Error!void {
+    fn node(
+        self: *Inlines,
+        outer_start: usize,
+        outer_end: usize,
+        inner_start: usize,
+        inner_end: usize,
+    ) Allocator.Error!void {
         if (!self.parser.sources) return;
         const inner = self.input.text[inner_start..inner_end];
         const first = std.mem.findNone(u8, inner, " \t\n") orelse return;
@@ -1034,7 +1104,10 @@ const Inlines = struct {
         const content = try self.toInlines(tokens.items[open + 1 ..]);
         try self.node(bracket.at, found.end, bracket.at + 1, index);
         tokens.shrinkRetainingCapacity(open);
-        try tokens.append(arena, .{ .node = .{ .link = .{ .url = found.url, .title = found.title, .content = content } } });
+        try tokens.append(
+            arena,
+            .{ .node = .{ .link = .{ .url = found.url, .title = found.title, .content = content } } },
+        );
         // A link holds no other link.
         for (tokens.items[0..open]) |*token| {
             if (token.* == .bracket) token.bracket.active = false;
@@ -1071,7 +1144,10 @@ const Inlines = struct {
                 if (opening.char != closing.char or !opening.can_open) continue;
                 if (closing.char == '~') {
                     if (opening.len != closing.len) continue;
-                } else if ((opening.can_close or closing.can_open) and (opening.original + closing.original) % 3 == 0 and !(opening.original % 3 == 0 and closing.original % 3 == 0)) {
+                } else if ((opening.can_close or closing.can_open) and
+                    (opening.original + closing.original) % 3 == 0 and !(opening.original % 3 == 0 and
+                    closing.original % 3 == 0))
+                {
                     continue;
                 }
                 opener = at;
@@ -1082,9 +1158,12 @@ const Inlines = struct {
                 continue;
             };
             const opening = tokens.items[open].delimiter;
-            const used: u32 = if (closing.char == '~') closing.len else if (opening.len >= 2 and closing.len >= 2) 2 else 1;
+            const used: u32 = if (closing.char == '~') closing.len else if (opening.len >= 2 and
+                closing.len >= 2) 2 else 1;
             const inner = try self.toInlines(tokens.items[open + 1 .. closer]);
-            const node_value: Inline = if (closing.char == '~') .{ .strike = inner } else if (used == 2) .{ .strong = inner } else .{ .emphasis = inner };
+            const node_value: Inline = if (closing.char == '~') .{
+                .strike = inner,
+            } else if (used == 2) .{ .strong = inner } else .{ .emphasis = inner };
             try self.node(opening.at + opening.len - used, closing.at + used, opening.at + opening.len, closing.at);
 
             var replacement: std.ArrayList(Token) = .empty;
@@ -1135,12 +1214,20 @@ const Inlines = struct {
 
     fn joinText(self: *Inlines, tokens: []const Token, len: usize) Allocator.Error!Text {
         const arena = self.parser.arena;
-        if (tokens.len == 1 and tokens[0] == .text) return self.input.slice(arena, tokens[0].text.start, tokens[0].text.end);
+        if (tokens.len == 1 and tokens[0] == .text) return self.input.slice(
+            arena,
+            tokens[0].text.start,
+            tokens[0].text.end,
+        );
         var out = self.parser.builder();
         try out.text.ensureTotalCapacityPrecise(arena, len);
         for (tokens) |token| switch (token) {
             .text => |text| try out.appendFrom(arena, self.input, text.start, text.end),
-            .replaced => |replaced| try out.append(arena, replaced.text, self.span(replaced.range.start, replaced.range.end)),
+            .replaced => |replaced| try out.append(
+                arena,
+                replaced.text,
+                self.span(replaced.range.start, replaced.range.end),
+            ),
             .delimiter => |delimiter| try out.appendFrom(arena, self.input, delimiter.at, delimiter.at + delimiter.len),
             .bracket => |bracket| try out.appendFrom(arena, self.input, bracket.at, bracket.at + 1),
             .node => unreachable,
@@ -1182,12 +1269,16 @@ fn autolink(text: []const u8) ?Autolink {
     if (std.mem.findScalar(u8, inside, ':')) |colon| {
         const scheme = inside[0..colon];
         if (scheme.len < 2 or scheme.len > 32 or !std.ascii.isAlphabetic(scheme[0])) return null;
-        for (scheme) |char| if (!std.ascii.isAlphanumeric(char) and char != '+' and char != '.' and char != '-') return null;
+        for (scheme) |char| if (!std.ascii.isAlphanumeric(
+            char,
+        ) and char != '+' and char != '.' and char != '-') return null;
         return .{ .len = close + 1, .email = false };
     }
     const at = std.mem.findScalar(u8, inside, '@') orelse return null;
     if (at == 0 or at + 1 == inside.len or std.mem.findScalar(u8, inside[at + 1 ..], '.') == null) return null;
-    for (inside[0..at]) |char| if (!std.ascii.isAlphanumeric(char) and std.mem.findScalar(u8, ".!#$%&'*+/=?^_`{|}~-", char) == null) return null;
+    for (inside[0..at]) |char| if (!std.ascii.isAlphanumeric(
+        char,
+    ) and std.mem.findScalar(u8, ".!#$%&'*+/=?^_`{|}~-", char) == null) return null;
     for (inside[at + 1 ..]) |char| if (!std.ascii.isAlphanumeric(char) and char != '.' and char != '-') return null;
     return .{ .len = close + 1, .email = true };
 }
@@ -1210,7 +1301,10 @@ fn entity(arena: Allocator, text: []const u8) Allocator.Error!?Entity {
         const digits = name[if (hex) 2 else 1..];
         if (digits.len == 0 or digits.len > (if (hex) @as(usize, 6) else 7)) return null;
         const parsed = std.fmt.parseInt(u32, digits, if (hex) 16 else 10) catch return null;
-        const code: u21 = if (parsed == 0 or parsed > 0x10ffff or (parsed >= 0xd800 and parsed <= 0xdfff)) 0xfffd else @intCast(parsed);
+        const code: u21 = if (parsed == 0 or
+            parsed > 0x10ffff or (parsed >= 0xd800 and parsed <= 0xdfff)) 0xfffd else @intCast(
+            parsed,
+        );
         const bytes = try arena.alloc(u8, 4);
         const len = std.unicode.utf8Encode(code, bytes[0..4]) catch return null;
         return .{ .text = bytes[0..len], .len = semicolon + 1 };
@@ -1255,7 +1349,9 @@ fn linkDestination(arena: Allocator, text: []const u8, start: usize) Allocator.E
     var title: []const u8 = "";
     const before_title = index;
     index = skipSpace(text, index);
-    if (index < text.len and index > before_title and (text[index] == '"' or text[index] == '\'' or text[index] == '(')) {
+    if (index < text.len and
+        index > before_title and (text[index] == '"' or text[index] == '\'' or text[index] == '('))
+    {
         const close_char: u8 = if (text[index] == '(') ')' else text[index];
         var end = index + 1;
         while (end < text.len and text[end] != close_char) : (end += 1) {
@@ -1266,7 +1362,11 @@ fn linkDestination(arena: Allocator, text: []const u8, start: usize) Allocator.E
         index = skipSpace(text, end + 1);
     }
     if (index >= text.len or text[index] != ')') return null;
-    return .{ .url = try encodeUrl(arena, try unescape(arena, url)), .title = try unescape(arena, title), .end = index + 1 };
+    return .{
+        .url = try encodeUrl(arena, try unescape(arena, url)),
+        .title = try unescape(arena, title),
+        .end = index + 1,
+    };
 }
 
 /// `url` with each byte that may not stand in a URL written as %XX, so that
@@ -1275,7 +1375,9 @@ fn encodeUrl(arena: Allocator, url: []const u8) Allocator.Error![]const u8 {
     const safe = ";/?:@&=+$,-_.!~*'()#";
     var out: std.ArrayList(u8) = .empty;
     for (url, 0..) |char, index| {
-        const escaped = char == '%' and index + 2 < url.len + 0 and std.ascii.isHex(url[index + 1]) and std.ascii.isHex(url[index + 2]);
+        const escaped = char == '%' and index + 2 < url.len + 0 and std.ascii.isHex(
+            url[index + 1],
+        ) and std.ascii.isHex(url[index + 2]);
         if (std.ascii.isAlphanumeric(char) or std.mem.findScalar(u8, safe, char) != null or escaped) {
             try out.append(arena, char);
         } else {
@@ -1404,7 +1506,13 @@ fn htmlBlocks(arena: Allocator, out: *std.ArrayList(u8), blocks: []const Block, 
     };
 }
 
-fn htmlCell(arena: Allocator, out: *std.ArrayList(u8), tag: []const u8, cell: []const Inline, alignment: Align) Allocator.Error!void {
+fn htmlCell(
+    arena: Allocator,
+    out: *std.ArrayList(u8),
+    tag: []const u8,
+    cell: []const Inline,
+    alignment: Align,
+) Allocator.Error!void {
     if (alignment == .none) {
         try out.print(arena, "<{s}>", .{tag});
     } else {
@@ -1506,7 +1614,10 @@ const conformance = [_]Case{
     .{ "```\n```", "<pre><code></code></pre>\n" },
     .{ "```", "<pre><code></code></pre>\n" },
     .{ " ```\n aaa\naaa\n```", "<pre><code>aaa\naaa\n</code></pre>\n" },
-    .{ "```ruby\ndef foo(x)\n  return 3\nend\n```", "<pre><code class=\"language-ruby\">def foo(x)\n  return 3\nend\n</code></pre>\n" },
+    .{
+        "```ruby\ndef foo(x)\n  return 3\nend\n```",
+        "<pre><code class=\"language-ruby\">def foo(x)\n  return 3\nend\n</code></pre>\n",
+    },
     .{ "```zig startline=3\nx\n```", "<pre><code class=\"language-zig\">x\n</code></pre>\n" },
     .{ "foo\n```\nbar\n```\nbaz", "<p>foo</p>\n<pre><code>bar\n</code></pre>\n<p>baz</p>\n" },
     // Block quotes
@@ -1517,21 +1628,33 @@ const conformance = [_]Case{
     .{ ">", "<blockquote>\n</blockquote>\n" },
     .{ "> foo\n\n> bar", "<blockquote>\n<p>foo</p>\n</blockquote>\n<blockquote>\n<p>bar</p>\n</blockquote>\n" },
     .{ "> foo\n>\n> bar", "<blockquote>\n<p>foo</p>\n<p>bar</p>\n</blockquote>\n" },
-    .{ "> > > foo\nbar", "<blockquote>\n<blockquote>\n<blockquote>\n<p>foo\nbar</p>\n</blockquote>\n</blockquote>\n</blockquote>\n" },
+    .{
+        "> > > foo\nbar",
+        "<blockquote>\n<blockquote>\n<blockquote>\n<p>foo\nbar</p>\n</blockquote>\n</blockquote>\n</blockquote>\n",
+    },
     // Lists
     .{ "- one\n- two", "<ul>\n<li>one</li>\n<li>two</li>\n</ul>\n" },
     .{ "- one\n\n- two", "<ul>\n<li>\n<p>one</p>\n</li>\n<li>\n<p>two</p>\n</li>\n</ul>\n" },
     .{ "- one\n\n  two", "<ul>\n<li>\n<p>one</p>\n<p>two</p>\n</li>\n</ul>\n" },
     .{ "- one\n\n two", "<ul>\n<li>one</li>\n</ul>\n<p>two</p>\n" },
     .{ "1.  A paragraph\n    with two lines.", "<ol>\n<li>A paragraph\nwith two lines.</li>\n</ol>\n" },
-    .{ "- foo\n  - bar\n    - baz", "<ul>\n<li>foo\n<ul>\n<li>bar\n<ul>\n<li>baz</li>\n</ul>\n</li>\n</ul>\n</li>\n</ul>\n" },
+    .{
+        "- foo\n  - bar\n    - baz",
+        "<ul>\n<li>foo\n<ul>\n<li>bar\n<ul>\n<li>baz</li>\n</ul>\n</li>\n</ul>\n</li>\n</ul>\n",
+    },
     .{ "- foo\n- bar\n+ baz", "<ul>\n<li>foo</li>\n<li>bar</li>\n</ul>\n<ul>\n<li>baz</li>\n</ul>\n" },
     .{ "1. foo\n2. bar\n3) baz", "<ol>\n<li>foo</li>\n<li>bar</li>\n</ol>\n<ol start=\"3\">\n<li>baz</li>\n</ol>\n" },
     .{ "3. foo\n4. bar", "<ol start=\"3\">\n<li>foo</li>\n<li>bar</li>\n</ol>\n" },
     .{ "Foo\n- bar\n- baz", "<p>Foo</p>\n<ul>\n<li>bar</li>\n<li>baz</li>\n</ul>\n" },
-    .{ "The number of windows in my house is\n14.  The number of doors is 6.", "<p>The number of windows in my house is\n14.  The number of doors is 6.</p>\n" },
+    .{
+        "The number of windows in my house is\n14.  The number of doors is 6.",
+        "<p>The number of windows in my house is\n14.  The number of doors is 6.</p>\n",
+    },
     .{ "- a\n- b\n\n- c", "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n<li>\n<p>c</p>\n</li>\n</ul>\n" },
-    .{ "- a\n  > b\n  ```\n  c\n  ```\n- d", "<ul>\n<li>a\n<blockquote>\n<p>b</p>\n</blockquote>\n<pre><code>c\n</code></pre>\n</li>\n<li>d</li>\n</ul>\n" },
+    .{
+        "- a\n  > b\n  ```\n  c\n  ```\n- d",
+        "<ul>\n<li>a\n<blockquote>\n<p>b</p>\n</blockquote>\n<pre><code>c\n</code></pre>\n</li>\n<li>d</li>\n</ul>\n",
+    },
     .{ "-\n  foo\n-\n  ```\n  bar\n  ```", "<ul>\n<li>foo</li>\n<li>\n<pre><code>bar\n</code></pre>\n</li>\n</ul>\n" },
     .{ "- foo\n-\n- bar", "<ul>\n<li>foo</li>\n<li></li>\n<li>bar</li>\n</ul>\n" },
     .{ "- a\nlazy", "<ul>\n<li>a\nlazy</li>\n</ul>\n" },
@@ -1568,7 +1691,11 @@ const conformance = [_]Case{
     .{ "*foo**", "<p><em>foo</em>*</p>\n" },
     .{ "foo *\\**", "<p>foo <em>*</em></p>\n" },
     .{ "*(*foo*)*", "<p><em>(<em>foo</em>)</em></p>\n" },
-    .{ "**Gomphocarpus (*Gomphocarpus physocarpus*, syn.\n*Asclepias physocarpa*)**", "<p><strong>Gomphocarpus (<em>Gomphocarpus physocarpus</em>, syn.\n<em>Asclepias physocarpa</em>)</strong></p>\n" },
+    .{
+        "**Gomphocarpus (*Gomphocarpus physocarpus*, syn.\n*Asclepias physocarpa*)**",
+        "<p><strong>Gomphocarpus (<em>Gomphocarpus physocarpus</em>, syn.\n<em>Asclepias " ++
+            "physocarpa</em>)</strong></p>\n",
+    },
     // Strikethrough (GFM)
     .{ "~~Hi~~ Hello, world!", "<p><del>Hi</del> Hello, world!</p>\n" },
     .{ "~one~ ~~two~~", "<p><del>one</del> <del>two</del></p>\n" },
@@ -1580,7 +1707,10 @@ const conformance = [_]Case{
     .{ "[link]()", "<p><a href=\"\">link</a></p>\n" },
     .{ "[link](<my uri>)", "<p><a href=\"my%20uri\">link</a></p>\n" },
     .{ "[link](foo(and(bar)))", "<p><a href=\"foo(and(bar))\">link</a></p>\n" },
-    .{ "[link *foo **bar** `#`*](/uri)", "<p><a href=\"/uri\">link <em>foo <strong>bar</strong> <code>#</code></em></a></p>\n" },
+    .{
+        "[link *foo **bar** `#`*](/uri)",
+        "<p><a href=\"/uri\">link <em>foo <strong>bar</strong> <code>#</code></em></a></p>\n",
+    },
     .{ "[foo [bar](/uri)](/uri)", "<p>[foo <a href=\"/uri\">bar</a>](/uri)</p>\n" },
     .{ "[link] (/uri)", "<p>[link] (/uri)</p>\n" },
     .{ "*[foo*](/uri)", "<p>*<a href=\"/uri\">foo*</a></p>\n" },
@@ -1598,14 +1728,42 @@ const conformance = [_]Case{
     .{ "`&amp;`", "<p><code>&amp;amp;</code></p>\n" },
     .{ "a < b > c & d", "<p>a &lt; b &gt; c &amp; d</p>\n" },
     // Tables (GFM)
-    .{ "| foo | bar |\n| --- | --- |\n| baz | bim |", "<table>\n<thead>\n<tr>\n<th>foo</th>\n<th>bar</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>baz</td>\n<td>bim</td>\n</tr>\n</tbody>\n</table>\n" },
-    .{ "| abc | defghi |\n:-: | -----------:\nbar | baz", "<table>\n<thead>\n<tr>\n<th align=\"center\">abc</th>\n<th align=\"right\">defghi</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"center\">bar</td>\n<td align=\"right\">baz</td>\n</tr>\n</tbody>\n</table>\n" },
-    .{ "| f\\|oo  |\n| ------ |\n| b `\\|` az |\n| b **\\|** im |", "<table>\n<thead>\n<tr>\n<th>f|oo</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>b <code>|</code> az</td>\n</tr>\n<tr>\n<td>b <strong>|</strong> im</td>\n</tr>\n</tbody>\n</table>\n" },
-    .{ "| abc | def |\n| --- | --- |\n| bar | baz |\n> bar", "<table>\n<thead>\n<tr>\n<th>abc</th>\n<th>def</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>bar</td>\n<td>baz</td>\n</tr>\n</tbody>\n</table>\n<blockquote>\n<p>bar</p>\n</blockquote>\n" },
+    .{
+        "| foo | bar |\n| --- | --- |\n| baz | bim |",
+        "<table>\n<thead>\n<tr>\n<th>foo</th>\n<th>bar</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>baz</td>\n<td>bim</" ++
+            "td>\n</tr>\n</tbody>\n</table>\n",
+    },
+    .{
+        "| abc | defghi |\n:-: | -----------:\nbar | baz",
+        "<table>\n<thead>\n<tr>\n<th align=\"center\">abc</th>\n<th " ++
+            "align=\"right\">defghi</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td align=\"center\">bar</td>\n<td " ++
+            "align=\"right\">baz</td>\n</tr>\n</tbody>\n</table>\n",
+    },
+    .{
+        "| f\\|oo  |\n| ------ |\n| b `\\|` az |\n| b **\\|** im |",
+        "<table>\n<thead>\n<tr>\n<th>f|oo</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>b <code>|</code> " ++
+            "az</td>\n</tr>\n<tr>\n<td>b <strong>|</strong> im</td>\n</tr>\n</tbody>\n</table>\n",
+    },
+    .{
+        "| abc | def |\n| --- | --- |\n| bar | baz |\n> bar",
+        "<table>\n<thead>\n<tr>\n<th>abc</th>\n<th>def</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>bar</td>\n<td>baz</" ++
+            "td>\n</tr>\n</tbody>\n</table>\n<blockquote>\n<p>bar</p>\n</blockquote>\n",
+    },
     .{ "| abc | def |\n| --- |\n| bar |", "<p>| abc | def |\n| --- |\n| bar |</p>\n" },
-    .{ "| abc | def |\n| --- | --- |\n| bar |\n| bar | baz | boo |", "<table>\n<thead>\n<tr>\n<th>abc</th>\n<th>def</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>bar</td>\n<td></td>\n</tr>\n<tr>\n<td>bar</td>\n<td>baz</td>\n</tr>\n</tbody>\n</table>\n" },
-    .{ "| abc | def |\n| --- | --- |", "<table>\n<thead>\n<tr>\n<th>abc</th>\n<th>def</th>\n</tr>\n</thead>\n</table>\n" },
-    .{ "intro\n| a | b |\n| - | - |\n| 1 | 2 |", "<p>intro</p>\n<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<td>2</td>\n</tr>\n</tbody>\n</table>\n" },
+    .{
+        "| abc | def |\n| --- | --- |\n| bar |\n| bar | baz | boo |",
+        "<table>\n<thead>\n<tr>\n<th>abc</th>\n<th>def</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>bar</td>\n<td></td>" ++
+            "\n</tr>\n<tr>\n<td>bar</td>\n<td>baz</td>\n</tr>\n</tbody>\n</table>\n",
+    },
+    .{
+        "| abc | def |\n| --- | --- |",
+        "<table>\n<thead>\n<tr>\n<th>abc</th>\n<th>def</th>\n</tr>\n</thead>\n</table>\n",
+    },
+    .{
+        "intro\n| a | b |\n| - | - |\n| 1 | 2 |",
+        "<p>intro</p>\n<table>\n<thead>\n<tr>\n<th>a</th>\n<th>b</th>\n</tr>\n</thead>\n<tbody>\n<tr>\n<td>1</td>\n<" ++
+            "td>2</td>\n</tr>\n</tbody>\n</table>\n",
+    },
 };
 
 test "the parse matches CommonMark and GFM for each supported construct" {
@@ -1725,7 +1883,12 @@ test "the parse matches every example of the CommonMark spec that needs only wha
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const Example = struct { markdown: []const u8, html: []const u8, example: u32, section: []const u8 };
-    const examples = try std.json.parseFromSliceLeaky([]const Example, arena, @embedFile("testdata/commonmark/spec.json"), .{ .ignore_unknown_fields = true });
+    const examples = try std.json.parseFromSliceLeaky(
+        []const Example,
+        arena,
+        @embedFile("testdata/commonmark/spec.json"),
+        .{ .ignore_unknown_fields = true },
+    );
 
     var passed: usize = 0;
     var wrong: usize = 0;
@@ -1741,7 +1904,10 @@ test "the parse matches every example of the CommonMark spec that needs only wha
             std.debug.print("example {d} passes, but is listed as needing {t}\n", .{ example.example, why.? });
             wrong += 1;
         } else if (!matches and why == null) {
-            std.debug.print("example {d} ({s})\n{s}\n--- expected:\n{s}--- got:\n{s}\n", .{ example.example, example.section, example.markdown, example.html, html });
+            std.debug.print(
+                "example {d} ({s})\n{s}\n--- expected:\n{s}--- got:\n{s}\n",
+                .{ example.example, example.section, example.markdown, example.html, html },
+            );
             wrong += 1;
         } else if (matches) passed += 1;
     }
@@ -1823,7 +1989,12 @@ test "shown text maps to the source it shows in every example" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const Example = struct { markdown: []const u8, example: u32 };
-    const examples = try std.json.parseFromSliceLeaky([]const Example, arena, @embedFile("testdata/commonmark/spec.json"), .{ .ignore_unknown_fields = true });
+    const examples = try std.json.parseFromSliceLeaky(
+        []const Example,
+        arena,
+        @embedFile("testdata/commonmark/spec.json"),
+        .{ .ignore_unknown_fields = true },
+    );
     for (examples) |example| {
         errdefer std.debug.print("example {d}:\n{s}\n", .{ example.example, example.markdown });
         try expectMapped(example.markdown, try parse(arena, example.markdown, .{}));
@@ -1876,14 +2047,21 @@ test "a parse gives each construct the source of its markup and its content" {
         "> - **a\n> b**\n>\n> lazy ~~s~~\nline <- - **a\n> b**\n>\n> lazy ~~s~~\nline\n" ++
         "<http://x> <- http://x\n" ++
         "Setext <http://x>\r\n=== <- Setext <http://x>\n" ++
-        "\tcode\r\n\tmore <- code\r\n\tmore\n", try nodeSources(arena, "> - **a\n> b**\n>\n> lazy ~~s~~\nline\n\nSetext <http://x>\r\n===\r\n\n\tcode\r\n\tmore\n"));
+        "\tcode\r\n\tmore <- code\r\n\tmore\n", try nodeSources(
+        arena,
+        "> - **a\n> b**\n>\n> lazy ~~s~~\nline\n\nSetext <http://x>\r\n===\r\n\n\tcode\r\n\tmore\n",
+    ));
 }
 
 /// Each construct of `text` as its source and its content's source, a line each.
 fn nodeSources(arena: Allocator, text: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for ((try parse(arena, text, .{})).nodes) |node| {
-        try out.print(arena, "{s} <- {s}\n", .{ text[node.outer.start..node.outer.end], text[node.inner.start..node.inner.end] });
+        try out.print(
+            arena,
+            "{s} <- {s}\n",
+            .{ text[node.outer.start..node.outer.end], text[node.inner.start..node.inner.end] },
+        );
     }
     return out.items;
 }

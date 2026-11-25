@@ -27,7 +27,10 @@ pub fn dir(io: Io, arena: Allocator, program: []const u8) Allocator.Error!?[]con
 /// Builds the `docs` system prompt subsection pointing the model to `path`.
 pub fn section(arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
     return arena.print(
-        \\You run inside jig, a coding agent that the user can change with Lua. Its docs are in {s}: start with index.md. Read them when the user asks about jig, its settings or its extensions, or wants to change how jig works. `jig docs <text>` prints the lines of the docs that hold the text.
+        \\You run inside jig, a coding agent that the user can change with Lua.
+        \\Its docs are in {s}: start with index.md. Read them when the user asks about jig,
+        \\its settings or its extensions, or wants to change how jig works.
+        \\`jig docs <text>` prints the lines of the docs that hold the text.
     , .{path});
 }
 
@@ -59,7 +62,10 @@ pub fn search(io: Io, arena: Allocator, root: []const u8, query: []const u8) ![]
         while (lines.next()) |line| {
             number += 1;
             if (std.ascii.findIgnoreCase(line, query) == null) continue;
-            try matches.append(arena, .{ .path = try Io.Dir.path.join(arena, &.{ root, page }), .line = number, .text = line });
+            try matches.append(
+                arena,
+                .{ .path = try Io.Dir.path.join(arena, &.{ root, page }), .line = number, .text = line },
+            );
         }
     }
     return matches.items;
@@ -71,7 +77,14 @@ fn lessThan(_: void, a: []const u8, b: []const u8) bool {
 
 /// Implements `jig docs [text...]`: prints the docs path or matching `path:line: text`
 /// lines. Returns exit code 1 if docs are missing or no lines match.
-pub fn command(io: Io, arena: Allocator, root: ?[]const u8, args: []const []const u8, out: *Io.Writer, err: *Io.Writer) !u8 {
+pub fn command(
+    io: Io,
+    arena: Allocator,
+    root: ?[]const u8,
+    args: []const []const u8,
+    out: *Io.Writer,
+    err: *Io.Writer,
+) !u8 {
     const path = root orelse {
         try err.writeAll("jig: the docs are not installed next to this program\n");
         return 1;
@@ -86,7 +99,10 @@ pub fn command(io: Io, arena: Allocator, root: ?[]const u8, args: []const []cons
         try err.print("jig: no line of the docs holds \"{s}\"\n", .{query});
         return 1;
     }
-    for (matches) |match| try out.print("{s}:{d}: {s}\n", .{ match.path, match.line, std.mem.trim(u8, match.text, " \t\r") });
+    for (matches) |match| try out.print(
+        "{s}:{d}: {s}\n",
+        .{ match.path, match.line, std.mem.trim(u8, match.text, " \t\r") },
+    );
     return 0;
 }
 
@@ -102,9 +118,18 @@ const Prefix = struct {
         try tmp.dir.createDirPath(testing.io, "bin");
         try tmp.dir.createDirPath(testing.io, below_prefix ++ "/guide");
         try tmp.dir.writeFile(testing.io, .{ .sub_path = "bin/jig", .data = "" });
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = below_prefix ++ "/index.md", .data = "# Docs\n\nSee the Sandbox page.\n" });
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = below_prefix ++ "/sandbox.md", .data = "# Sandbox\n\n  jig.sandbox = {}\nnothing here\n" });
-        try tmp.dir.writeFile(testing.io, .{ .sub_path = below_prefix ++ "/guide/keys.md", .data = "Bind a key with jig.bind.\n" });
+        try tmp.dir.writeFile(
+            testing.io,
+            .{ .sub_path = below_prefix ++ "/index.md", .data = "# Docs\n\nSee the Sandbox page.\n" },
+        );
+        try tmp.dir.writeFile(
+            testing.io,
+            .{ .sub_path = below_prefix ++ "/sandbox.md", .data = "# Sandbox\n\n  jig.sandbox = {}\nnothing here\n" },
+        );
+        try tmp.dir.writeFile(
+            testing.io,
+            .{ .sub_path = below_prefix ++ "/guide/keys.md", .data = "Bind a key with jig.bind.\n" },
+        );
         try tmp.dir.writeFile(testing.io, .{ .sub_path = below_prefix ++ "/notes.txt", .data = "sandbox\n" });
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         return .{ .tmp = tmp, .root = try arena.dupe(u8, buffer[0..try tmp.dir.realPath(testing.io, &buffer)]) };
@@ -119,15 +144,24 @@ test "docs resolve under executable prefix including symlinks or return null if 
     defer prefix.tmp.cleanup();
 
     const expected = try Io.Dir.path.join(arena, &.{ prefix.root, below_prefix });
-    try testing.expectEqualStrings(expected, (try dir(testing.io, arena, try Io.Dir.path.join(arena, &.{ prefix.root, "bin/jig" }))).?);
+    try testing.expectEqualStrings(
+        expected,
+        (try dir(testing.io, arena, try Io.Dir.path.join(arena, &.{ prefix.root, "bin/jig" }))).?,
+    );
 
     try prefix.tmp.dir.createDirPath(testing.io, "elsewhere/bin");
     try prefix.tmp.dir.symLink(testing.io, "../../bin/jig", "elsewhere/bin/jig", .{});
-    try testing.expectEqualStrings(expected, (try dir(testing.io, arena, try Io.Dir.path.join(arena, &.{ prefix.root, "elsewhere/bin/jig" }))).?);
+    try testing.expectEqualStrings(
+        expected,
+        (try dir(testing.io, arena, try Io.Dir.path.join(arena, &.{ prefix.root, "elsewhere/bin/jig" }))).?,
+    );
 
     try prefix.tmp.dir.createDirPath(testing.io, "bare/bin");
     try prefix.tmp.dir.writeFile(testing.io, .{ .sub_path = "bare/bin/jig", .data = "" });
-    try testing.expectEqual(null, try dir(testing.io, arena, try Io.Dir.path.join(arena, &.{ prefix.root, "bare/bin/jig" })));
+    try testing.expectEqual(
+        null,
+        try dir(testing.io, arena, try Io.Dir.path.join(arena, &.{ prefix.root, "bare/bin/jig" })),
+    );
 }
 
 test "jig docs prints the path, or the lines that hold the text in every page, whatever the case" {
@@ -144,11 +178,17 @@ test "jig docs prints the path, or the lines that hold the text in every page, w
     try testing.expectEqualStrings(try arena.print("{s}\n", .{root}), out.written());
 
     out.clearRetainingCapacity();
-    try testing.expectEqual(@as(u8, 0), try command(testing.io, arena, root, &.{"JIG.SANDBOX"}, &out.writer, &err.writer));
+    try testing.expectEqual(
+        @as(u8, 0),
+        try command(testing.io, arena, root, &.{"JIG.SANDBOX"}, &out.writer, &err.writer),
+    );
     try testing.expectEqualStrings(try arena.print("{s}/sandbox.md:3: jig.sandbox = {{}}\n", .{root}), out.written());
 
     out.clearRetainingCapacity();
-    try testing.expectEqual(@as(u8, 0), try command(testing.io, arena, root, &.{ "the", "sandbox" }, &out.writer, &err.writer));
+    try testing.expectEqual(
+        @as(u8, 0),
+        try command(testing.io, arena, root, &.{ "the", "sandbox" }, &out.writer, &err.writer),
+    );
     try testing.expectEqualStrings(try arena.print("{s}/index.md:3: See the Sandbox page.\n", .{root}), out.written());
 
     out.clearRetainingCapacity();
@@ -201,7 +241,10 @@ test "every name of the Lua API in the docs is in its types" {
     const io = testing.io;
     var names: std.ArrayList([]const u8) = .empty;
     for ([_][]const u8{ "src/jig.lua", "src/tui/options.lua" }) |path| {
-        try names.appendSlice(arena, try declared(arena, try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20))));
+        try names.appendSlice(
+            arena,
+            try declared(arena, try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(1 << 20))),
+        );
     }
     try testing.expect(names.items.len > 20);
     // Dynamic or user-defined namespaces whose keys cannot be listed statically.
@@ -218,11 +261,17 @@ test "every name of the Lua API in the docs is in its types" {
         var index: usize = 0;
         while (std.mem.findPos(u8, text, index, "jig.")) |at| {
             var end = at + "jig.".len;
-            while (end < text.len and (std.ascii.isAlphanumeric(text[end]) or text[end] == '_' or text[end] == '.')) end += 1;
+            while (end < text.len and (std.ascii.isAlphanumeric(
+                text[end],
+            ) or text[end] == '_' or text[end] == '.')) end += 1;
             index = end;
             const name = std.mem.trimEnd(u8, text[at..end], ".");
             if (at > 0 and (std.ascii.isAlphanumeric(text[at - 1]) or text[at - 1] == '/')) continue;
-            if (std.mem.endsWith(u8, name, ".lua") or std.mem.endsWith(u8, name, ".md") or std.mem.eql(u8, name, "jig")) continue;
+            if (std.mem.endsWith(
+                u8,
+                name,
+                ".lua",
+            ) or std.mem.endsWith(u8, name, ".md") or std.mem.eql(u8, name, "jig")) continue;
             const known = for (names.items) |declared_name| {
                 if (std.mem.eql(u8, declared_name, name)) break true;
             } else for (open) |prefix| {

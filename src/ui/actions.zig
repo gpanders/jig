@@ -127,9 +127,17 @@ fn freeUiAction(gpa: Allocator, action: UiAction) void {
 
 pub const interrupt: Available = .{ .name = "interrupt", .label = "Interrupt", .description = "Stop the active run" };
 /// Returns queued prompts to the editor while the current run continues.
-pub const recall: Available = .{ .name = "recall", .label = "Recall queued", .description = "Return queued prompts to the editor" };
+pub const recall: Available = .{
+    .name = "recall",
+    .label = "Recall queued",
+    .description = "Return queued prompts to the editor",
+};
 /// Accepts `{ instructions = "..." }` as JSON arguments.
-pub const compact: Available = .{ .name = "compact", .label = "Compact session", .description = "Summarize earlier conversation" };
+pub const compact: Available = .{
+    .name = "compact",
+    .label = "Compact session",
+    .description = "Summarize earlier conversation",
+};
 
 /// Default core key bindings, oldest first (newer bindings take precedence).
 pub const defaults = [_]struct { []const u8, []const u8 }{

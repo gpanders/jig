@@ -151,7 +151,12 @@ fn writeTemplateSpan(jws: anytype, item: Span) !void {
 /// unknown options are ignored. Writes an error description to `problem` on
 /// failure.
 pub fn read(arena: std.mem.Allocator, json: []const u8, problem: *[]const u8) error{ Invalid, OutOfMemory }!Options {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{ .allocate = .alloc_always }) catch |err| switch (err) {
+    const value = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        json,
+        .{ .allocate = .alloc_always },
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             problem.* = "the options are not JSON";
@@ -163,16 +168,31 @@ pub fn read(arena: std.mem.Allocator, json: []const u8, problem: *[]const u8) er
     return options;
 }
 
-fn readInto(comptime T: type, arena: std.mem.Allocator, out: *T, value: std.json.Value, path: []const u8, problem: *[]const u8) error{ Invalid, OutOfMemory }!void {
+fn readInto(
+    comptime T: type,
+    arena: std.mem.Allocator,
+    out: *T,
+    value: std.json.Value,
+    path: []const u8,
+    problem: *[]const u8,
+) error{ Invalid, OutOfMemory }!void {
     const bad = struct {
-        fn at(gpa: std.mem.Allocator, slot: *[]const u8, where: []const u8, comptime what: []const u8) error{ Invalid, OutOfMemory } {
+        fn at(
+            gpa: std.mem.Allocator,
+            slot: *[]const u8,
+            where: []const u8,
+            comptime what: []const u8,
+        ) error{ Invalid, OutOfMemory } {
             slot.* = try gpa.print("{s} must be {s}", .{ if (where.len == 0) "the options" else where, what });
             return error.Invalid;
         }
     };
     switch (T) {
         Mark => {
-            const parsed = try readSpan(value, false) orelse return bad.at(arena, problem, path, "a string or a span such as { \"x\", { role = \"accent\" } }");
+            const parsed = try readSpan(
+                value,
+                false,
+            ) orelse return bad.at(arena, problem, path, "a string or a span such as { \"x\", { role = \"accent\" } }");
             out.* = .{ .span = parsed.span };
             for (try frames(arena, out.span)) |frame| {
                 if (vaxis.gwidth.gwidth(frame, .unicode) != 1) return bad.at(arena, problem, path, "one cell wide");
@@ -433,7 +453,8 @@ test "mark parses string or span while omitted options keep defaults" {
     const arena = arena_state.allocator();
     var problem: []const u8 = "";
     const options = try read(arena,
-        \\{"marks":{"user":">","done":["+",{"role":"added","bold":true}],"failed":["!",{"role":"error"}],"running":["a\nb",{"spinner":0.2}]},
+        \\{"marks":{"user":">","done":["+",{"role":"added","bold":true}],"failed":["!",{"role":"error"}],
+        \\ "running":["a\nb",{"spinner":0.2}]},
         \\ "cursor":{"style":"block","blink":false},"unknown":1,"open_call_rows":8}
     , &problem);
     try testing.expectEqual(@as(u16, 8), options.open_call_rows);
@@ -511,9 +532,18 @@ test "an option of the wrong kind or a mark that is not one cell wide names the 
         .{ "{\"cursor\":{\"blink\":1}}", "cursor.blink must be true or false" },
         .{ "{\"marks\":{\"done\":\"ok\"}}", "marks.done must be one cell wide" },
         .{ "{\"marks\":{\"running\":[\"a\\nbc\",{\"spinner\":0.1}]}}", "marks.running must be one cell wide" },
-        .{ "{\"marks\":{\"failed\":[\"x\",{\"role\":\"loud\"}]}}", "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }" },
-        .{ "{\"marks\":{\"failed\":[\"x\",{\"role\":\"err\"}]}}", "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }" },
-        .{ "{\"marks\":{\"failed\":[\"x\",{\"role\":\"$usage.context.role\"}]}}", "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }" },
+        .{
+            "{\"marks\":{\"failed\":[\"x\",{\"role\":\"loud\"}]}}",
+            "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }",
+        },
+        .{
+            "{\"marks\":{\"failed\":[\"x\",{\"role\":\"err\"}]}}",
+            "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }",
+        },
+        .{
+            "{\"marks\":{\"failed\":[\"x\",{\"role\":\"$usage.context.role\"}]}}",
+            "marks.failed must be a string or a span such as { \"x\", { role = \"accent\" } }",
+        },
         .{ "{\"marks\":3}", "marks must be a table" },
         .{ "{\"footer\":[[1]]}", "footer[1] must be a list of segments, each a string, a span or a list of spans" },
         .{ "{\"footer\":[[[\"x\",{\"role\":\"loud\"}]]]}", "footer[1] must be " ++ row_shape },

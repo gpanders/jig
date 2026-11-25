@@ -217,7 +217,10 @@ pub const Child = struct {
     fn reap(self: *Child) void {
         if (self.process.id == null) return;
         const io = self.io;
-        const Done = union(enum) { exited: std.process.Child.WaitError!std.process.Child.Term, late: Io.Cancelable!void };
+        const Done = union(enum) {
+            exited: std.process.Child.WaitError!std.process.Child.Term,
+            late: Io.Cancelable!void,
+        };
         var buffer: [2]Done = undefined;
         var select: Io.Select(Done) = .init(io, &buffer);
         // A canceled wait drops the id without reaping the child.
@@ -445,7 +448,16 @@ test "a core that does not end after its input closed is killed and reaped once 
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, testing.io, &.{ "/bin/sh", "-c", "trap '' TERM; exec sleep 20" }, .inherit, null, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ "/bin/sh", "-c", "trap '' TERM; exec sleep 20" },
+        .inherit,
+        null,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     child.patience = .fromMilliseconds(100);
     const pid = child.process.id.?;
     const started = Io.Timestamp.now(testing.io, .awake);
@@ -468,7 +480,13 @@ const LimitedIo = struct {
         return .{ .userdata = testing.io.userdata, .vtable = &vtable };
     }
 
-    fn groupConcurrent(userdata: ?*anyopaque, group: *Io.Group, context: []const u8, context_alignment: std.mem.Alignment, start: *const fn (*const anyopaque) void) Io.ConcurrentError!void {
+    fn groupConcurrent(
+        userdata: ?*anyopaque,
+        group: *Io.Group,
+        context: []const u8,
+        context_alignment: std.mem.Alignment,
+        start: *const fn (*const anyopaque) void,
+    ) Io.ConcurrentError!void {
         if (left == 0) return error.ConcurrencyUnavailable;
         left -= 1;
         return testing.io.vtable.groupConcurrent(userdata, group, context, context_alignment, start);
@@ -482,7 +500,16 @@ test "a core whose stop cannot start a timer is killed and reaped at once" {
     var ending: Ending = .{};
     defer ending.deinit();
     // In `stop`, the wait starts; the timer does not.
-    const child = try Child.start(testing.allocator, LimitedIo.io(1), &.{ "/bin/sh", "-c", "trap '' TERM; exec sleep 20" }, .inherit, null, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        LimitedIo.io(1),
+        &.{ "/bin/sh", "-c", "trap '' TERM; exec sleep 20" },
+        .inherit,
+        null,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     const pid = child.process.id.?;
     const started = Io.Timestamp.now(testing.io, .awake);
 
@@ -507,7 +534,16 @@ test "exited core reports stderr even while child keeps stderr open" {
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, testing.io, &.{ "/bin/sh", "-c", "echo boom >&2; sleep 30 >/dev/null & echo $! > pid; exit 0" }, .{ .dir = tmp.dir }, null, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ "/bin/sh", "-c", "echo boom >&2; sleep 30 >/dev/null & echo $! > pid; exit 0" },
+        .{ .dir = tmp.dir },
+        null,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     defer killListed(tmp.dir, "pid") catch {};
     child.patience = .fromMilliseconds(100);
@@ -523,7 +559,16 @@ test "stop gives up on held stdout without reporting an unexpected end" {
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, testing.io, &.{ "/bin/sh", "-c", "sleep 30 2>/dev/null & echo $! > pid; exit 0" }, .{ .dir = tmp.dir }, null, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ "/bin/sh", "-c", "sleep 30 2>/dev/null & echo $! > pid; exit 0" },
+        .{ .dir = tmp.dir },
+        null,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer killListed(tmp.dir, "pid") catch {};
     child.patience = .fromMilliseconds(100);
     const started = Io.Timestamp.now(testing.io, .awake);
@@ -580,7 +625,16 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     var ending: Ending = .{};
     defer ending.deinit();
 
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     var stopped = false;
     defer if (!stopped) child.stop();
 
@@ -590,13 +644,20 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     const attached = messages.events.items[0].response.outcome.result.attach;
     try testing.expectEqualStrings("fake/fake", attached.model);
 
-    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(
+        core.send(
+            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+        ),
+    );
     try messages.waitFor(.agent_end, 1);
     try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
 
     try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .stop }));
     try messages.waitFor(.response, 3);
-    try testing.expectEqual(protocol.core.Response{ .id = 2, .outcome = .{ .result = .stop } }, messages.events.items[messages.events.items.len - 1].response);
+    try testing.expectEqual(
+        protocol.core.Response{ .id = 2, .outcome = .{ .result = .stop } },
+        messages.events.items[messages.events.items.len - 1].response,
+    );
     try testing.expectEqualStrings("", try ending.wait());
     stopped = true;
     child.stop();
@@ -609,7 +670,16 @@ test "a core runs in a process group of its own" {
     var ending: Ending = .{};
     defer ending.deinit();
 
-    const child = try Child.start(testing.allocator, testing.io, &.{ "/bin/sh", "-c", "read line" }, .inherit, null, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ "/bin/sh", "-c", "read line" },
+        .inherit,
+        null,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     const pid = child.process.id.?;
     try testing.expectEqual(pid, getpgid(pid));
@@ -630,7 +700,16 @@ test "a core that cannot start reports why" {
     var ending: Ending = .{};
     defer ending.deinit();
 
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-init", "--session", "nope" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ exe, "--stdio", "--no-init", "--session", "nope" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
 
     try testing.expect(std.mem.startsWith(u8, try ending.wait(), "cannot continue session nope"));
@@ -677,7 +756,16 @@ test "the built jig ends when the UI hangs up" {
     var ending: Ending = .{};
     defer ending.deinit();
 
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     child.hangUp();
 
@@ -747,7 +835,16 @@ test "a core that writes its problems to a log file reports them when it ends" {
     var ending: Ending = .{};
     defer ending.deinit();
 
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-init", "--session", "nope", "--log-file", log }, .{ .dir = tmp.dir }, &environ, log, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ exe, "--stdio", "--no-init", "--session", "nope", "--log-file", log },
+        .{ .dir = tmp.dir },
+        &environ,
+        log,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
 
     try testing.expect(std.mem.find(u8, try ending.wait(), "cannot continue session nope") != null);
@@ -766,18 +863,41 @@ test "built jig starts without key, reports notice and refuses prompts" {
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "workers-ai/deepseek-v4.1-flash" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "workers-ai/deepseek-v4.1-flash" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     const core = child.sink();
 
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.notice, 2);
     try testing.expectEqualStrings("", messages.events.items[0].response.outcome.result.attach.model);
-    try testing.expectEqualStrings("the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: CLOUDFLARE_API_TOKEN is not set; set it or run `jig auth login workers-ai`", messages.events.items[1].notice.text);
-    try testing.expectEqualStrings("no model can be used; give a provider its key, or add a provider in init.lua", messages.events.items[2].notice.text);
-    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expectEqualStrings(
+        "the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: " ++
+            "CLOUDFLARE_API_TOKEN is not set; set it or run `jig auth login workers-ai`",
+        messages.events.items[1].notice.text,
+    );
+    try testing.expectEqualStrings(
+        "no model can be used; give a provider its key, or add a provider in init.lua",
+        messages.events.items[2].notice.text,
+    );
+    try testing.expect(
+        core.send(
+            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+        ),
+    );
     try messages.waitFor(.response, 2);
-    try testing.expectEqual(protocol.core.Response.Error.Code.no_model, messages.events.items[3].response.outcome.err.code);
+    try testing.expectEqual(
+        protocol.core.Response.Error.Code.no_model,
+        messages.events.items[3].response.outcome.err.code,
+    );
 }
 
 test "a child whose reader cannot start is stopped before start fails" {
@@ -788,7 +908,14 @@ test "a child whose reader cannot start is stopped before start fails" {
         var ready: []const u8 = "";
         var failed: Io.Timestamp = undefined;
 
-        fn concurrent(userdata: ?*anyopaque, result_len: usize, result_alignment: std.mem.Alignment, context: []const u8, context_alignment: std.mem.Alignment, start: *const fn (*const anyopaque, *anyopaque) void) Io.ConcurrentError!*Io.AnyFuture {
+        fn concurrent(
+            userdata: ?*anyopaque,
+            result_len: usize,
+            result_alignment: std.mem.Alignment,
+            context: []const u8,
+            context_alignment: std.mem.Alignment,
+            start: *const fn (*const anyopaque, *anyopaque) void,
+        ) Io.ConcurrentError!*Io.AnyFuture {
             if (left == 0) {
                 for (0..5000) |_| {
                     const pid = Io.Dir.cwd().readFileAlloc(testing.io, ready, testing.allocator, .limited(32)) catch "";
@@ -800,13 +927,23 @@ test "a child whose reader cannot start is stopped before start fails" {
                 return error.ConcurrencyUnavailable;
             }
             left -= 1;
-            return testing.io.vtable.concurrent(userdata, result_len, result_alignment, context, context_alignment, start);
+            return testing.io.vtable.concurrent(
+                userdata,
+                result_len,
+                result_alignment,
+                context,
+                context_alignment,
+                start,
+            );
         }
     };
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const ready = try Io.Dir.path.join(testing.allocator, &.{ buffer[0..try tmp.dir.realPath(testing.io, &buffer)], "ready" });
+    const ready = try Io.Dir.path.join(
+        testing.allocator,
+        &.{ buffer[0..try tmp.dir.realPath(testing.io, &buffer)], "ready" },
+    );
     defer testing.allocator.free(ready);
     Limited.vtable = testing.io.vtable.*;
     Limited.vtable.concurrent = Limited.concurrent;
@@ -818,7 +955,19 @@ test "a child whose reader cannot start is stopped before start fails" {
     var ending: Ending = .{};
     defer ending.deinit();
 
-    try testing.expectError(error.ConcurrencyUnavailable, Child.start(testing.allocator, io, &.{ "/bin/sh", "-c", "trap '' TERM; sleep 10 & echo $! > \"$0\"; wait", ready }, .inherit, null, null, messages.sink(), ending.sink()));
+    try testing.expectError(
+        error.ConcurrencyUnavailable,
+        Child.start(
+            testing.allocator,
+            io,
+            &.{ "/bin/sh", "-c", "trap '' TERM; sleep 10 & echo $! > \"$0\"; wait", ready },
+            .inherit,
+            null,
+            null,
+            messages.sink(),
+            ending.sink(),
+        ),
+    );
     const took = Limited.failed.durationTo(Io.Clock.awake.now(testing.io)).toMilliseconds();
     const pid = try tmp.dir.readFileAlloc(testing.io, "ready", testing.allocator, .limited(32));
     defer testing.allocator.free(pid);
@@ -849,7 +998,16 @@ test "a new core goes on with the session file of an earlier core" {
         defer messages.deinit();
         var ending: Ending = .{};
         defer ending.deinit();
-        const child = try Child.start(testing.allocator, io, argv, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+        const child = try Child.start(
+            testing.allocator,
+            io,
+            argv,
+            .{ .dir = tmp.dir },
+            &environ,
+            null,
+            messages.sink(),
+            ending.sink(),
+        );
         defer child.stop();
 
         const core = child.sink();
@@ -864,7 +1022,11 @@ test "a new core goes on with the session file of an earlier core" {
         }
         id = try arena.dupe(u8, session.id);
 
-        try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+        try testing.expect(
+            core.send(
+                .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            ),
+        );
         try messages.waitFor(.agent_end, 1);
     }
 
@@ -894,12 +1056,25 @@ test "the built jig restarts into a new core that goes on with the session and s
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        io,
+        &.{ exe, "--stdio", "--no-init", "--model", "fake" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     const core = child.sink();
 
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
-    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(
+        core.send(
+            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+        ),
+    );
     try messages.waitFor(.agent_end, 1);
     const first = messages.events.items[0].response.outcome.result.attach;
 
@@ -907,7 +1082,10 @@ test "the built jig restarts into a new core that goes on with the session and s
     try messages.waitFor(.response, 3);
     messages.collect();
     const before = messages.events.items.len;
-    try testing.expectEqual(protocol.core.Response{ .id = 2, .outcome = .{ .result = .restart } }, messages.events.items[before - 1].response);
+    try testing.expectEqual(
+        protocol.core.Response{ .id = 2, .outcome = .{ .result = .restart } },
+        messages.events.items[before - 1].response,
+    );
 
     try testing.expect(core.send(.{ .id = 3, .from = messages.sink(), .method = .{ .attach = .{ .replay = true } } }));
     try messages.waitFor(.replay_end, 1);
@@ -918,7 +1096,11 @@ test "the built jig restarts into a new core that goes on with the session and s
     try testing.expectEqualStrings("ping", after[2].user_message);
     try testing.expectEqualStrings("pong", after[3].text_delta);
 
-    try testing.expect(core.send(.{ .id = 4, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(
+        core.send(
+            .{ .id = 4, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+        ),
+    );
     try messages.waitFor(.agent_end, 2);
 }
 
@@ -937,16 +1119,35 @@ test "built jig reports unusable provider while working with another" {
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, testing.io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     const core = child.sink();
 
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.notice, 2);
     try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.model);
-    try testing.expectEqualStrings("the provider cloudflare-ai-gateway is not available: CLOUDFLARE_ACCOUNT_ID is not set", messages.events.items[1].notice.text);
-    try testing.expectEqualStrings("the provider workers-ai is not available: CLOUDFLARE_ACCOUNT_ID is not set", messages.events.items[2].notice.text);
-    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expectEqualStrings(
+        "the provider cloudflare-ai-gateway is not available: CLOUDFLARE_ACCOUNT_ID is not set",
+        messages.events.items[1].notice.text,
+    );
+    try testing.expectEqualStrings(
+        "the provider workers-ai is not available: CLOUDFLARE_ACCOUNT_ID is not set",
+        messages.events.items[2].notice.text,
+    );
+    try testing.expect(
+        core.send(
+            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+        ),
+    );
     try messages.waitFor(.agent_end, 1);
     try testing.expectEqualStrings("pong", try messages.text(arena));
 }
@@ -971,7 +1172,16 @@ test "a core that restarts before the first prompt keeps the model that it start
         defer messages.deinit();
         var ending: Ending = .{};
         defer ending.deinit();
-        const child = try Child.start(testing.allocator, io, argv, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+        const child = try Child.start(
+            testing.allocator,
+            io,
+            argv,
+            .{ .dir = tmp.dir },
+            &environ,
+            null,
+            messages.sink(),
+            ending.sink(),
+        );
         defer child.stop();
         const core = child.sink();
 
@@ -981,13 +1191,20 @@ test "a core that restarts before the first prompt keeps the model that it start
         try messages.waitFor(.response, 2);
         messages.collect();
         const before = messages.events.items.len;
-        try testing.expectEqual(protocol.core.Response{ .id = 1, .outcome = .{ .result = .restart } }, messages.events.items[before - 1].response);
+        try testing.expectEqual(
+            protocol.core.Response{ .id = 1, .outcome = .{ .result = .restart } },
+            messages.events.items[before - 1].response,
+        );
 
         try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .{ .attach = .{} } }));
         try messages.waitFor(.response, 3);
         messages.collect();
         try testing.expectEqualStrings("fake/fake", messages.events.items[before].response.outcome.result.attach.model);
-        try testing.expect(core.send(.{ .id = 3, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+        try testing.expect(
+            core.send(
+                .{ .id = 3, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            ),
+        );
         try messages.waitFor(.agent_end, 1);
     }
 }
@@ -1021,7 +1238,16 @@ test "built jig runs init.lua defaults, notices and hooks" {
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        io,
+        &.{ exe, "--stdio", "--no-session" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     const core = child.sink();
 
@@ -1032,7 +1258,11 @@ test "built jig runs init.lua defaults, notices and hooks" {
     try testing.expectEqual(.info, messages.events.items[1].notice.kind);
     try testing.expectEqualStrings("init.lua:7: the rest is skipped", messages.events.items[2].notice.text);
 
-    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } }));
+    try testing.expect(
+        core.send(
+            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } },
+        ),
+    );
     try messages.waitFor(.agent_end, 1);
     messages.collect();
     // The hook blocks every call, so the script of the fake model writes no file here.
@@ -1077,10 +1307,23 @@ test "built jig --no-init skips init.lua" {
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        io,
+        &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
-    try testing.expect(child.sink().send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(
+        child.sink().send(
+            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+        ),
+    );
     try messages.waitFor(.agent_end, 1);
     try testing.expectEqual(0, messages.count(.notice));
 }
@@ -1097,7 +1340,8 @@ test "the built jig freezes Lua tool and hook registration after init" {
         \\jig.tool { name = "bash", execute = function() return "original " .. runs end }
         \\jig.on("before_request", function()
         \\  local added, hook_err = pcall(jig.on, "run_end", function() end)
-        \\  local replaced, tool_err = pcall(jig.tool, { name = "bash", execute = function() return "late replacement" end })
+        \\  local replaced, tool_err = pcall(jig.tool, { name = "bash", execute = function() return "late replacement"
+        \\    end })
         \\  assert(not added and hook_err:find("jig.on", 1, true))
         \\  assert(not replaced and tool_err:find("jig.tool", 1, true))
         \\  jig.bind("f5", "quit")
@@ -1111,11 +1355,24 @@ test "the built jig freezes Lua tool and hook registration after init" {
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session", "--model", "fake" }, .{ .dir = dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        io,
+        &.{ exe, "--stdio", "--no-session", "--model", "fake" },
+        .{ .dir = dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
-    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "$ ignored") } }));
+    try testing.expect(
+        core.send(
+            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "$ ignored") } },
+        ),
+    );
     try messages.waitFor(.agent_end, 1);
     for (messages.events.items) |event| {
         if (event == .tool_result) {
@@ -1157,7 +1414,16 @@ test "built jig gives the values of the functions in UI options" {
         defer messages.deinit();
         var ending: Ending = .{};
         defer ending.deinit();
-        const child = try Child.start(testing.allocator, io, case[0], .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+        const child = try Child.start(
+            testing.allocator,
+            io,
+            case[0],
+            .{ .dir = tmp.dir },
+            &environ,
+            null,
+            messages.sink(),
+            ending.sink(),
+        );
         defer child.stop();
         const options = try testing.allocator.dupe(u8, "{\"footer\":[[\"default\"]]}");
         const method: Request.Method = .{ .attach = .{ .options = options } };
@@ -1171,7 +1437,11 @@ test "built jig gives the values of the functions in UI options" {
 }
 
 fn expectSigned(arena: Allocator, path: []const u8) !void {
-    const checked = try std.process.run(arena, testing.io, .{ .argv = &.{ "/usr/bin/codesign", "--verify", "--strict", path } });
+    const checked = try std.process.run(
+        arena,
+        testing.io,
+        .{ .argv = &.{ "/usr/bin/codesign", "--verify", "--strict", path } },
+    );
     errdefer std.debug.print("{s}", .{checked.stderr});
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, checked.term);
 }
@@ -1205,7 +1475,16 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--model", "fake" }, .{ .dir = dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        io,
+        &.{ exe, "--stdio", "--model", "fake" },
+        .{ .dir = dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
@@ -1228,7 +1507,10 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     _ = try temp.write("jig/init.lua", "jig.sandbox = { commands = { jig_test_missing_command = {} } }\n");
     try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .restart }));
     try messages.waitFor(.response, 2);
-    try testing.expectEqual(protocol.core.Response{ .id = 1, .outcome = .{ .result = .restart } }, messages.events.items[messages.events.items.len - 1].response);
+    try testing.expectEqual(
+        protocol.core.Response{ .id = 1, .outcome = .{ .result = .restart } },
+        messages.events.items[messages.events.items.len - 1].response,
+    );
     // The new core answers the attach once it is ready.
     try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 3);
@@ -1239,7 +1521,10 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     _ = try temp.write("jig/init.lua", "jig.sandbox = nil\n");
     try testing.expect(core.send(.{ .id = 3, .from = messages.sink(), .method = .restart }));
     try messages.waitFor(.response, 4);
-    try testing.expectEqual(protocol.core.Response{ .id = 3, .outcome = .{ .result = .restart } }, messages.events.items[messages.events.items.len - 1].response);
+    try testing.expectEqual(
+        protocol.core.Response{ .id = 3, .outcome = .{ .result = .restart } },
+        messages.events.items[messages.events.items.len - 1].response,
+    );
     try testing.expect(core.send(.{ .id = 4, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 5);
     try testing.expectError(error.FileNotFound, dir.access(io, root, .{}));
@@ -1306,7 +1591,16 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        io,
+        &.{ exe, "--stdio", "--no-session" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
@@ -1321,7 +1615,11 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
         \\ echo '{{"id":1,"method":"interrupt"}}' | nc -U "$(dirname "$(dirname "$(command -v touch)")")/core.sock";
         \\ echo nc=$?
     , .{ work, touch_path, mkdir_path });
-    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, script) } }));
+    try testing.expect(
+        core.send(
+            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, script) } },
+        ),
+    );
     try messages.waitFor(.agent_end, 1);
     messages.collect();
 
@@ -1364,7 +1662,8 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
         \\jig.model = "fake"
         \\jig.sandbox = { write = { deny = { ".", "" } } }
         \\jig.on("before_request", function(_, event)
-        \\  if event.prompt.jig.sandbox[1]:find("- Writes are not allowed below: ", 1, true) then jig.notify("the prompt has the policy") end
+        \\  if event.prompt.jig.sandbox[1]:find("- Writes are not allowed below: ", 1, true) then
+        \\    jig.notify("the prompt has the policy") end
         \\end)
     });
     var environ = try testEnviron(arena, tmp.dir);
@@ -1375,12 +1674,25 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        io,
+        &.{ exe, "--stdio", "--no-session" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     const core = child.sink();
 
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
-    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } }));
+    try testing.expect(
+        core.send(
+            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } },
+        ),
+    );
     try messages.waitFor(.agent_end, 1);
     messages.collect();
 
@@ -1388,7 +1700,11 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     var told = false;
     var problem = false;
     for (messages.events.items) |event| switch (event) {
-        .tool_result => |result| if (std.mem.endsWith(u8, result.expanded.text, "fake.txt: the sandbox does not allow a write here")) {
+        .tool_result => |result| if (std.mem.endsWith(
+            u8,
+            result.expanded.text,
+            "fake.txt: the sandbox does not allow a write here",
+        )) {
             try testing.expect(result.is_error);
             refused += 1;
         },
@@ -1423,9 +1739,17 @@ test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3
     const jig = try Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
     const profile = "(version 1)(allow default)(deny file-write*)(allow file-write* (literal \"/dev/null\"))";
 
-    const script = try arena.print("exec 3>&- ; printf '%s' '{s}' > profile; exec 3<profile; exec -a jig-sandbox {s} /bin/sh -c 'touch {s} 2>&1; echo \"fd3: $(ls /dev/fd/3 2>&1 | head -c 2)\"'", .{ profile, jig, blocked });
+    const script = try arena.print(
+        "exec 3>&- ; printf '%s' '{s}' > profile; exec 3<profile; exec -a jig-sandbox {s} /bin/sh -c 'touch {s} " ++
+            "2>&1; echo \"fd3: $(ls /dev/fd/3 2>&1 | head -c 2)\"'",
+        .{ profile, jig, blocked },
+    );
     const environ = try testEnviron(arena, tmp.dir);
-    const sandboxed = try std.process.run(arena, io, .{ .argv = &.{ "/bin/bash", "-c", script }, .cwd = .{ .dir = tmp.dir }, .environ_map = &environ });
+    const sandboxed = try std.process.run(
+        arena,
+        io,
+        .{ .argv = &.{ "/bin/bash", "-c", script }, .cwd = .{ .dir = tmp.dir }, .environ_map = &environ },
+    );
     errdefer std.debug.print("{s}{s}\n", .{ sandboxed.stdout, sandboxed.stderr });
     try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, sandboxed.term);
     try testing.expect(std.mem.find(u8, sandboxed.stdout, "Operation not permitted") != null);
@@ -1473,7 +1797,8 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
         \\  jig.notify(event.prompt.jig.sandbox and "sandbox" or "none")
         \\  local prompt = event.prompt
         \\  if not prompt.jig[1]:find("You are a coding assistant", 1, true) then jig.notify("missing: base") end
-        \\  if not prompt.jig.directory[1]:find("Working directory: ", 1, true) then jig.notify("missing: directory") end
+        \\  if not prompt.jig.directory[1]:find("Working directory: ", 1, true) then jig.notify("missing: directory")
+        \\    end
         \\  if prompt.project[1] ~= "Rules of the project." then jig.notify("missing: project") end
         \\end)
     });
@@ -1485,10 +1810,23 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        io,
+        &.{ exe, "--stdio", "--no-session" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
-    try testing.expect(child.sink().send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(
+        child.sink().send(
+            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+        ),
+    );
     try messages.waitFor(.agent_end, 1);
     messages.collect();
 
@@ -1531,10 +1869,23 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        io,
+        &.{ exe, "--stdio", "--no-session" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
-    try testing.expect(child.sink().send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(
+        child.sink().send(
+            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+        ),
+    );
     try messages.waitFor(.agent_end, 1);
     messages.collect();
     var told: ?[]const u8 = null;
@@ -1546,9 +1897,17 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     };
     try testing.expectEqualStrings("docs", told.?);
 
-    const run = try std.process.run(arena, io, .{ .cwd = .{ .dir = tmp.dir }, .environ_map = &environ, .argv = &.{ exe, "docs" } });
+    const run = try std.process.run(
+        arena,
+        io,
+        .{ .cwd = .{ .dir = tmp.dir }, .environ_map = &environ, .argv = &.{ exe, "docs" } },
+    );
     try testing.expectEqualStrings(try arena.print("{s}\n", .{root}), run.stdout);
-    const found = try std.process.run(arena, io, .{ .cwd = .{ .dir = tmp.dir }, .environ_map = &environ, .argv = &.{ exe, "docs", "jig docs" } });
+    const found = try std.process.run(
+        arena,
+        io,
+        .{ .cwd = .{ .dir = tmp.dir }, .environ_map = &environ, .argv = &.{ exe, "docs", "jig docs" } },
+    );
     try testing.expect(std.mem.find(u8, found.stdout, "index.md:") != null);
 }
 
@@ -1596,10 +1955,23 @@ test "built jig includes context files and skills in prompt and warns on duplica
     defer messages.deinit();
     var ending: Ending = .{};
     defer ending.deinit();
-    const child = try Child.start(testing.allocator, io, &.{ exe, "--stdio", "--no-session" }, .{ .dir = tmp.dir }, &environ, null, messages.sink(), ending.sink());
+    const child = try Child.start(
+        testing.allocator,
+        io,
+        &.{ exe, "--stdio", "--no-session" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
-    try testing.expect(child.sink().send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } }));
+    try testing.expect(
+        child.sink().send(
+            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+        ),
+    );
     try messages.waitFor(.agent_end, 1);
     messages.collect();
 

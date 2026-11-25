@@ -20,7 +20,14 @@ pub fn deinit(self: *Summary) void {
 }
 
 pub fn sink(self: *Summary) provider.StreamSink {
-    return .{ .ctx = self, .text_delta = textDelta, .thinking_delta = ignore, .tool_call = takeCall, .usage = reportUsage, .state = dropState };
+    return .{
+        .ctx = self,
+        .text_delta = textDelta,
+        .thinking_delta = ignore,
+        .tool_call = takeCall,
+        .usage = reportUsage,
+        .state = dropState,
+    };
 }
 
 fn textDelta(ctx: *anyopaque, delta: []const u8) void {

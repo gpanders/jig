@@ -84,7 +84,11 @@ fn keyOf(
         .notice => |notice| key.texts[0] = notice.text,
         .event => |event| key.texts = .{ event.source, event.text, "" },
         .tool => |tool| {
-            key.texts = .{ tool.call.text, tool.summary.text, if (tool.streams()) tool.output.items else tool.expanded.text };
+            key.texts = .{
+                tool.call.text,
+                tool.summary.text,
+                if (tool.streams()) tool.output.items else tool.expanded.text,
+            };
             key.revision = tool.revision;
             key.open = tool.open;
             key.scroll = tool.scroll;
@@ -286,7 +290,11 @@ const Item = struct {
 
     /// A running call with the frame of its spinner as its mark. It goes over
     /// the surface, so the call is not laid out again for each frame.
-    fn withSpinner(self: *const Item, arena: std.mem.Allocator, surface: vxfw.Surface) std.mem.Allocator.Error!vxfw.Surface {
+    fn withSpinner(
+        self: *const Item,
+        arena: std.mem.Allocator,
+        surface: vxfw.Surface,
+    ) std.mem.Allocator.Error!vxfw.Surface {
         const tool = switch (self.item()) {
             .tool => |tool| tool,
             else => return surface,
@@ -362,7 +370,12 @@ const Item = struct {
                     .interrupted => theme.notice_interrupted,
                     .info => theme.notice_info,
                 };
-                const segments = try view_text.linkSegments(arena, notice.text, style, view_theme.merge(style, theme.link));
+                const segments = try view_text.linkSegments(
+                    arena,
+                    notice.text,
+                    style,
+                    view_theme.merge(style, theme.link),
+                );
                 return try gutters.gutter(
                     arena,
                     null,
@@ -370,7 +383,21 @@ const Item = struct {
                 );
             },
             .tool => |*tool| {
-                return try nest(arena, try gutters.gutter(arena, view_tool.mark(tool, self.look), try view_tool.widget(arena, tool, theme, self.now_ms, .{ .rows = self.look.open_call_rows, .scope = scope, .place = place, .whole = self.whole })), self.depth);
+                return try nest(
+                    arena,
+                    try gutters.gutter(
+                        arena,
+                        view_tool.mark(tool, self.look),
+                        try view_tool.widget(
+                            arena,
+                            tool,
+                            theme,
+                            self.now_ms,
+                            .{ .rows = self.look.open_call_rows, .scope = scope, .place = place, .whole = self.whole },
+                        ),
+                    ),
+                    self.depth,
+                );
             },
             .event => |event| {
                 const segments = try arena.dupe(vaxis.Segment, &.{
@@ -433,8 +460,14 @@ test "items after the first start with a blank separator row" {
 
     var transcript = transcripts.Transcript.init(testing.allocator);
     defer transcript.deinit();
-    try transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "one")) });
-    try transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "two")) });
+    try transcript.items.append(
+        testing.allocator,
+        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "one")) },
+    );
+    try transcript.items.append(
+        testing.allocator,
+        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "two")) },
+    );
 
     const builder: Builder = .{ .transcript = &transcript, .arena = arena };
     const source = builder.source();
@@ -458,7 +491,10 @@ test "prompts preserve line breaks behind prompt mark while replies use reply ma
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
     try owned.items.append(testing.allocator, .{ .user = try testing.allocator.dupe(u8, "hi\nthere") });
-    try owned.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "pong")) });
+    try owned.items.append(
+        testing.allocator,
+        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "pong")) },
+    );
 
     const prompt: Item = .{ .transcript = &owned, .index = 0, .separator = false };
     const prompt_surface = try prompt.widget().draw(context(arena, 10));
@@ -499,20 +535,30 @@ test "tool calls in a row have no blank row between them" {
 
     var transcript = transcripts.Transcript.init(testing.allocator);
     defer transcript.deinit();
-    try transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "one")) });
+    try transcript.items.append(
+        testing.allocator,
+        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "one")) },
+    );
     for (0..2) |_| try transcript.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
         .call = try .init(testing.allocator, &.{.{ .text = "ls" }}),
     } });
-    try transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "two")) });
+    try transcript.items.append(
+        testing.allocator,
+        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "two")) },
+    );
 
     const builder: Builder = .{ .transcript = &transcript, .arena = arena };
     const source = builder.source();
     var heights: [4]u16 = undefined;
     for (&heights, 0..) |*height, index| {
-        height.* = (try source.builder.buildFn(source.builder.userdata, index, 0).?.draw(context(arena, 20))).size.height;
+        height.* = (try source.builder.buildFn(
+            source.builder.userdata,
+            index,
+            0,
+        ).?.draw(context(arena, 20))).size.height;
     }
     try testing.expectEqualSlices(u16, &.{ 1, 2, 1, 2 }, &heights);
 }
@@ -605,7 +651,10 @@ test "scrolling an open call lays out its row again and not its body" {
 
     owned.items.items[0].tool.scroll = 3;
     try testing.expectEqualStrings("4", cellAt(try tool.widget().draw(context(arena, 20)), 4, 2).?.char.grapheme);
-    try testing.expectEqual(body.children.ptr, memo.entries.get(.{ .item = 0, .part = view_tool.body_part }).?.surface.children.ptr);
+    try testing.expectEqual(
+        body.children.ptr,
+        memo.entries.get(.{ .item = 0, .part = view_tool.body_part }).?.surface.children.ptr,
+    );
 }
 
 /// The text of row `row` of `surface`, without the spaces at its end.
@@ -713,7 +762,10 @@ test "running tool call relays once per second without extra work between" {
 
     const first = try item.widget().draw(context(arena, 30));
     item.now_ms = 10_900;
-    try testing.expectEqual(first.children[0].surface.children.ptr, (try item.widget().draw(context(arena, 30))).children[0].surface.children.ptr);
+    try testing.expectEqual(
+        first.children[0].surface.children.ptr,
+        (try item.widget().draw(context(arena, 30))).children[0].surface.children.ptr,
+    );
     item.now_ms = 11_000;
     const later = try item.widget().draw(context(arena, 30));
     try testing.expectEqualStrings("1", cellAt(later, 18, 0).?.char.grapheme);
@@ -743,7 +795,10 @@ test "running call updates spinner mark without re-laying out its body" {
     try testing.expectEqualStrings(ui_content.frameAt(running.text, spin, 0), cellAt(first, 0, 0).?.char.grapheme);
     item.now_ms = spin.interval_ms;
     const next = try item.widget().draw(context(arena, 30));
-    try testing.expectEqualStrings(ui_content.frameAt(running.text, spin, spin.interval_ms), cellAt(next, 0, 0).?.char.grapheme);
+    try testing.expectEqualStrings(
+        ui_content.frameAt(running.text, spin, spin.interval_ms),
+        cellAt(next, 0, 0).?.char.grapheme,
+    );
     try testing.expect(!std.mem.eql(u8, cellAt(first, 0, 0).?.char.grapheme, cellAt(next, 0, 0).?.char.grapheme));
     try testing.expectEqual(first.children[0].surface.children.ptr, next.children[0].surface.children.ptr);
 }
@@ -756,12 +811,23 @@ test "an event is a row with its mark, its source and its text" {
 
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
-    try owned.items.append(testing.allocator, .{ .event = .{ .source = try testing.allocator.dupe(u8, "bash"), .text = try testing.allocator.dupe(u8, "job 1 ended") } });
+    try owned.items.append(
+        testing.allocator,
+        .{
+            .event = .{
+                .source = try testing.allocator.dupe(u8, "bash"),
+                .text = try testing.allocator.dupe(u8, "job 1 ended"),
+            },
+        },
+    );
     const item: Item = .{ .transcript = &owned, .index = 0, .separator = false };
     const surface = try item.widget().draw(context(arena, 30));
     var row: std.ArrayList(u8) = .empty;
     var col: u16 = 0;
-    while (col < 30) : (col += 1) try row.appendSlice(arena, if (cellAt(surface, col, 0)) |cell| cell.char.grapheme else " ");
+    while (col < 30) : (col += 1) try row.appendSlice(
+        arena,
+        if (cellAt(surface, col, 0)) |cell| cell.char.grapheme else " ",
+    );
     try testing.expectEqualStrings("\u{25c6} bash  job 1 ended", std.mem.trimEnd(u8, row.items, " "));
     try testing.expectEqual(theme.event.fg, cellAt(surface, 0, 0).?.style.fg);
     try testing.expect(cellAt(surface, 2, 0).?.style.bold);
@@ -824,7 +890,8 @@ test "a notice wraps across lines and links URLs with OSC 8" {
 
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
-    const url = "https://example.com/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcallback";
+    const url = "https://example.com/oauth/authorize?client_id=abc&redirect_uri=http%3A%2F%2F127.0.0.1%3A9999%2Fcall" ++
+        "back";
     try owned.items.append(testing.allocator, .{
         .notice = .{ .kind = .err, .text = try testing.allocator.dupe(u8, "a long message\nsecond line") },
     });
@@ -884,7 +951,10 @@ test "a long reply and an expanded long tool result draw every line" {
 
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
-    try owned.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, text.items)) });
+    try owned.items.append(
+        testing.allocator,
+        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, text.items)) },
+    );
     try owned.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
@@ -892,7 +962,10 @@ test "a long reply and an expanded long tool result draw every line" {
         .open = true,
         .full = true,
         .call = try .init(testing.allocator, &.{.{ .text = "ls" }}),
-        .expanded = try .init(testing.allocator, &.{ .{ .text = text.items[0..1000] }, .{ .text = text.items[1000..] } }),
+        .expanded = try .init(
+            testing.allocator,
+            &.{ .{ .text = text.items[0..1000] }, .{ .text = text.items[1000..] } },
+        ),
     } });
 
     const reply = try arena.create(Item);
@@ -920,7 +993,10 @@ test "a long line without newlines draws every character" {
     for ([_][]const u8{ "x", "€" }) |char| {
         var text: std.ArrayList(u8) = .empty;
         for (0..100_000) |_| try text.appendSlice(arena, char);
-        try owned.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, text.items)) });
+        try owned.items.append(
+            testing.allocator,
+            .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, text.items)) },
+        );
     }
 
     for ([_][]const u8{ "x", "€" }, 0..) |char, index| {
@@ -954,7 +1030,10 @@ test "lines that cross a chunk boundary stay whole" {
     }
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
-    try owned.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, text.items)) });
+    try owned.items.append(
+        testing.allocator,
+        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, text.items)) },
+    );
 
     const reply = try arena.create(Item);
     reply.* = .{ .transcript = &owned, .index = 0, .separator = false };

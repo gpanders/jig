@@ -20,7 +20,14 @@ const cellAt = @import("testing.zig").cellAt;
 
 /// Renders `text` blocks separated by blank rows with plain-text style `base`.
 /// When `sources` is true, selections can copy the Markdown source.
-pub fn widget(arena: Allocator, text: []const u8, theme: *const Theme, base: vaxis.Style, breaks: Breaks, sources: bool) Allocator.Error!vxfw.Widget {
+pub fn widget(
+    arena: Allocator,
+    text: []const u8,
+    theme: *const Theme,
+    base: vaxis.Style,
+    breaks: Breaks,
+    sources: bool,
+) Allocator.Error!vxfw.Widget {
     const document = try markdown.parse(arena, text, .{ .sources = sources });
     var ctx: Context = .{ .theme = theme, .base = base, .breaks = breaks };
     if (sources) {
@@ -124,7 +131,13 @@ const Runs = struct {
     pieces: std.ArrayList(source.Piece) = .empty,
     len: u32 = 0,
 
-    fn append(self: *Runs, arena: Allocator, segment: vaxis.Segment, pieces: []const source.Piece, ctx: Context) Allocator.Error!void {
+    fn append(
+        self: *Runs,
+        arena: Allocator,
+        segment: vaxis.Segment,
+        pieces: []const source.Piece,
+        ctx: Context,
+    ) Allocator.Error!void {
         try self.segments.append(arena, segment);
         if (ctx.origin != null) {
             for (pieces) |piece| {
@@ -137,13 +150,31 @@ const Runs = struct {
     }
 };
 
-fn textWidget(arena: Allocator, segments: []const vaxis.Segment, pieces: []const source.Piece, softwrap: bool, ctx: Context) Allocator.Error!vxfw.Widget {
+fn textWidget(
+    arena: Allocator,
+    segments: []const vaxis.Segment,
+    pieces: []const source.Piece,
+    softwrap: bool,
+    ctx: Context,
+) Allocator.Error!vxfw.Widget {
     const origin = ctx.origin orelse return view_text.text(arena, segments, .{}, softwrap);
     return view_text.renderedText(arena, segments, .{}, softwrap, .{ .origin = origin, .pieces = pieces });
 }
 
-fn shown(arena: Allocator, text: source.Text, style: vaxis.Style, softwrap: bool, ctx: Context) Allocator.Error!vxfw.Widget {
-    return textWidget(arena, try arena.dupe(vaxis.Segment, &.{.{ .text = text.text, .style = style }}), text.pieces, softwrap, ctx);
+fn shown(
+    arena: Allocator,
+    text: source.Text,
+    style: vaxis.Style,
+    softwrap: bool,
+    ctx: Context,
+) Allocator.Error!vxfw.Widget {
+    return textWidget(
+        arena,
+        try arena.dupe(vaxis.Segment, &.{.{ .text = text.text, .style = style }}),
+        text.pieces,
+        softwrap,
+        ctx,
+    );
 }
 
 fn column(arena: Allocator, blocks: []const Block, ctx: Context, spaced: bool) Allocator.Error!vxfw.Widget {
@@ -166,12 +197,18 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
     switch (block) {
         .paragraph => |content| return inlineText(arena, content, ctx.base, ctx),
         .heading => |heading| {
-            const style = if (heading.level <= 2) merge(ctx.base, theme.heading) else merge(ctx.base, .{ .bold = true });
+            const style = if (heading.level <= 2) merge(
+                ctx.base,
+                theme.heading,
+            ) else merge(ctx.base, .{ .bold = true });
             return inlineText(arena, heading.content, style, ctx);
         },
         .code => |code| {
             const end = std.mem.trimEnd(u8, code.text.text, "\n").len;
-            const text: source.Text = if (end == 0) .{ .text = " ", .pieces = &.{} } else try code.text.slice(arena, 0, end);
+            const text: source.Text = if (end == 0) .{
+                .text = " ",
+                .pieces = &.{},
+            } else try code.text.slice(arena, 0, end);
             const body = try shown(arena, text, merge(ctx.base, theme.code_block), true, ctx);
             const indented = try arena.create(vxfw.Padding);
             indented.* = .{ .child = body, .padding = .{ .left = 2 } };
@@ -183,7 +220,11 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
         },
         .quote => |inner| {
             const gutter = try arena.create(view_text.Prefixed);
-            gutter.* = .{ .prefix = "\u{2502} ", .style = theme.decoration, .child = try column(arena, inner, ctx, true) };
+            gutter.* = .{
+                .prefix = "\u{2502} ",
+                .style = theme.decoration,
+                .child = try column(arena, inner, ctx, true),
+            };
             return gutter.widget();
         },
         .list => |list| {
@@ -229,17 +270,46 @@ fn inlineText(arena: Allocator, content: []const Inline, style: vaxis.Style, ctx
 }
 
 /// The segments of `content` in `style`.
-fn appendInlines(arena: Allocator, runs: *Runs, content: []const Inline, style: vaxis.Style, link: vaxis.Cell.Hyperlink, ctx: Context) Allocator.Error!void {
+fn appendInlines(
+    arena: Allocator,
+    runs: *Runs,
+    content: []const Inline,
+    style: vaxis.Style,
+    link: vaxis.Cell.Hyperlink,
+    ctx: Context,
+) Allocator.Error!void {
     const theme = ctx.theme;
     for (content) |piece| switch (piece) {
         .text => |text| try runs.append(arena, .{ .text = text.text, .style = style, .link = link }, text.pieces, ctx),
-        .code => |code| try runs.append(arena, .{ .text = code.text, .style = merge(style, theme.code), .link = link }, code.pieces, ctx),
+        .code => |code| try runs.append(
+            arena,
+            .{ .text = code.text, .style = merge(style, theme.code), .link = link },
+            code.pieces,
+            ctx,
+        ),
         .emphasis => |inner| try appendInlines(arena, runs, inner, merge(style, theme.emphasis), link, ctx),
         .strong => |inner| try appendInlines(arena, runs, inner, merge(style, theme.strong), link, ctx),
         .strike => |inner| try appendInlines(arena, runs, inner, merge(style, theme.strike), link, ctx),
-        .link => |target| try appendInlines(arena, runs, target.content, merge(style, theme.link), .{ .uri = target.url }, ctx),
-        .soft_break => |span| try runs.append(arena, .{ .text = if (ctx.breaks == .keep) "\n" else " ", .style = style }, &.{.{ .at = 0, .len = 1, .src = span }}, ctx),
-        .hard_break => |span| try runs.append(arena, .{ .text = "\n", .style = style }, &.{.{ .at = 0, .len = 1, .src = span }}, ctx),
+        .link => |target| try appendInlines(
+            arena,
+            runs,
+            target.content,
+            merge(style, theme.link),
+            .{ .uri = target.url },
+            ctx,
+        ),
+        .soft_break => |span| try runs.append(
+            arena,
+            .{ .text = if (ctx.breaks == .keep) "\n" else " ", .style = style },
+            &.{.{ .at = 0, .len = 1, .src = span }},
+            ctx,
+        ),
+        .hard_break => |span| try runs.append(
+            arena,
+            .{ .text = "\n", .style = style },
+            &.{.{ .at = 0, .len = 1, .src = span }},
+            ctx,
+        ),
     };
 }
 
@@ -255,7 +325,11 @@ const Rule = struct {
         const self: *const Rule = @ptrCast(@alignCast(ptr));
         const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
         const surface = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = width, .height = 1 });
-        for (0..width) |col| surface.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = self.style });
+        for (0..width) |col| surface.writeCell(
+            @intCast(col),
+            0,
+            .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = self.style },
+        );
         return surface;
     }
 };
@@ -318,7 +392,12 @@ const Table = struct {
     }
 
     /// One row of cells for each row of the table, each cell its own region.
-    fn inColumns(self: *const Table, ctx: vxfw.DrawContext, rows: []const []const Runs, widths: []const usize) Allocator.Error!vxfw.Widget {
+    fn inColumns(
+        self: *const Table,
+        ctx: vxfw.DrawContext,
+        rows: []const []const Runs,
+        widths: []const usize,
+    ) Allocator.Error!vxfw.Widget {
         const arena = ctx.arena;
         const decoration = self.ctx.theme.decoration;
         const separator = try arena.dupe(vaxis.Segment, &.{.{ .text = " \u{2502} ", .style = decoration }});
@@ -338,7 +417,14 @@ const Table = struct {
                     .center => pad / 2,
                     else => 0,
                 };
-                if (cell_width > 0) try placed.append(arena, .{ .col = col + left, .width = cell_width, .child = try textWidget(arena, cell.segments.items, cell.pieces.items, false, self.ctx) });
+                if (cell_width > 0) try placed.append(
+                    arena,
+                    .{
+                        .col = col + left,
+                        .width = cell_width,
+                        .child = try textWidget(arena, cell.segments.items, cell.pieces.items, false, self.ctx),
+                    },
+                );
                 col += column_width;
             }
             try children.append(arena, try cellRow(arena, placed.items));
@@ -346,7 +432,10 @@ const Table = struct {
                 var rule: std.ArrayList(vaxis.Segment) = .empty;
                 for (widths, 0..) |column_width, at| {
                     if (at > 0) try rule.append(arena, .{ .text = "\u{2500}\u{253c}\u{2500}", .style = decoration });
-                    try rule.append(arena, .{ .text = try repeat(arena, "\u{2500}", column_width), .style = decoration });
+                    try rule.append(
+                        arena,
+                        .{ .text = try repeat(arena, "\u{2500}", column_width), .style = decoration },
+                    );
                 }
                 try children.append(arena, try plain(arena, rule.items));
             }
@@ -368,7 +457,10 @@ const Table = struct {
                 @memcpy(prefix[0..head_segments.len], head_segments);
                 prefix[head_segments.len] = .{ .text = ": ", .style = self.ctx.theme.decoration };
                 const hanging = try arena.create(view_text.Hanging);
-                hanging.* = .{ .prefix = prefix, .child = try textWidget(arena, cell.segments.items, cell.pieces.items, true, self.ctx) };
+                hanging.* = .{
+                    .prefix = prefix,
+                    .child = try textWidget(arena, cell.segments.items, cell.pieces.items, true, self.ctx),
+                };
                 try children.append(arena, hanging.widget());
             }
         }
@@ -407,10 +499,17 @@ const CellRow = struct {
             const cell_width: u16 = @intCast(@min(cell.width, width -| @min(cell.col, width)));
             child.* = .{
                 .origin = .{ .row = 0, .col = @intCast(@min(cell.col, width)) },
-                .surface = try cell.child.draw(ctx.withConstraints(.{ .width = cell_width, .height = 1 }, .{ .width = cell_width, .height = 1 })),
+                .surface = try cell.child.draw(
+                    ctx.withConstraints(.{ .width = cell_width, .height = 1 }, .{ .width = cell_width, .height = 1 }),
+                ),
             };
         }
-        return .{ .size = .{ .width = width, .height = 1 }, .widget = self.widget(), .buffer = &.{}, .children = children };
+        return .{
+            .size = .{ .width = width, .height = 1 },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children,
+        };
     }
 };
 
@@ -548,7 +647,11 @@ test "markup shows as styles, not as its characters" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    const surface = try drawText(arena, "# Title\n\nSome **bold**, *it*, `code` and [a link](https://example.com).", 80);
+    const surface = try drawText(
+        arena,
+        "# Title\n\nSome **bold**, *it*, `code` and [a link](https://example.com).",
+        80,
+    );
     try testing.expectEqualStrings("Title", try rowText(arena, surface, 0));
     try testing.expect(cellAt(surface, 0, 0).?.style.bold);
     try testing.expectEqual(default_theme.heading.fg, cellAt(surface, 0, 0).?.style.fg);
@@ -618,7 +721,10 @@ test "table renders in columns when wide enough or row by row when narrow" {
     const wide = try drawText(arena, text, 40);
     try testing.expectEqualStrings("name  \u{2502} size", try rowText(arena, wide, 0));
     try testing.expect(cellAt(wide, 0, 0).?.style.bold);
-    try testing.expectEqualStrings("\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{253c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}", try rowText(arena, wide, 1));
+    try testing.expectEqualStrings(
+        "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{253c}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}",
+        try rowText(arena, wide, 1),
+    );
     try testing.expectEqualStrings("a.zig \u{2502}   12", try rowText(arena, wide, 2));
     try testing.expectEqualStrings("b     \u{2502}    3", try rowText(arena, wide, 3));
 
@@ -707,7 +813,12 @@ test "a streamed reply parses to the same blocks as all of it" {
         \\-x
     ++ "\n\n\tcode\n\nlast line";
     const Example = struct { markdown: []const u8 };
-    const examples = try std.json.parseFromSliceLeaky([]const Example, arena, @embedFile("../testdata/commonmark/spec.json"), .{ .ignore_unknown_fields = true });
+    const examples = try std.json.parseFromSliceLeaky(
+        []const Example,
+        arena,
+        @embedFile("../testdata/commonmark/spec.json"),
+        .{ .ignore_unknown_fields = true },
+    );
     const texts = try arena.alloc([]const u8, examples.len + 1);
     texts[0] = reply;
     for (examples, texts[1..]) |example, *text| text.* = example.markdown;
@@ -721,7 +832,10 @@ test "a streamed reply parses to the same blocks as all of it" {
             const frame = frame_state.allocator();
             const prefix = text[0..end];
             errdefer std.debug.print("at {d}, stable {d}:\n{s}\n", .{ end, parse.stable_text.items.len, prefix });
-            try testing.expectEqualStrings(try toHtmlOf(frame, prefix), try markdown.toHtml(frame, try parse.blocks(frame, prefix)));
+            try testing.expectEqualStrings(
+                try toHtmlOf(frame, prefix),
+                try markdown.toHtml(frame, try parse.blocks(frame, prefix)),
+            );
         }
     }
 }

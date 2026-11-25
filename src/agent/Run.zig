@@ -221,7 +221,9 @@ fn interrupt(self: *Run, out: *Commands) void {
 fn fail(self: *Run, out: *Commands) void {
     switch (self.state) {
         .waiting_model, .waiting_tools, .done => {},
-        .compacting, .preparing, .streaming, .retrying, .calling => if (!self.interrupted) out.appendAssumeCapacity(.cancel),
+        .compacting, .preparing, .streaming, .retrying, .calling => if (!self.interrupted) out.appendAssumeCapacity(
+            .cancel,
+        ),
     }
     if (self.state == .streaming or self.unkept_reply) out.appendAssumeCapacity(.drop_shown);
     self.unkept_reply = false;
@@ -465,7 +467,11 @@ test "calls get a result when the reply ends early or reaches the token limit" {
 test "consecutive truncated replies stop after max_truncations and reset after a normal reply" {
     const kept = [_]Command{ .record_usage, .keep_reply };
     const truncated_retry = kept ++ [_]Command{ .{ .answer_calls = .truncated }, .add_events, .check_model };
-    const truncated_stop = kept ++ [_]Command{ .{ .answer_calls = .truncated }, .{ .notice = .token_limit }, .{ .end = .done } };
+    const truncated_stop = kept ++ [_]Command{
+        .{ .answer_calls = .truncated },
+        .{ .notice = .token_limit },
+        .{ .end = .done },
+    };
 
     // Truncated turn followed by a normal tool turn resets the truncation count.
     var resets: Run = .{ .max_truncations = 1 };

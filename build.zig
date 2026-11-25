@@ -76,7 +76,8 @@ pub fn build(b: *std.Build) void {
             &.{
                 "/bin/sh",
                 "-c",
-                "cp \"$1\" \"$3\" && out=$(/usr/bin/codesign --force --sign - --options runtime --entitlements \"$2\" \"$3\" 2>&1) || { echo \"$out\" >&2; exit 1; }",
+                "cp \"$1\" \"$3\" && out=$(/usr/bin/codesign --force --sign - --options runtime --entitlements " ++
+                    "\"$2\" \"$3\" 2>&1) || { echo \"$out\" >&2; exit 1; }",
                 "sign",
             },
         );

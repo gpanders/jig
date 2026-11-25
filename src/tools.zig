@@ -760,7 +760,10 @@ test "numbered lines are aligned behind a muted prefix" {
 
 test "the read schema matches its expected JSON" {
     try testing.expectEqualStrings(
-        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative to the working directory or absolute.\"},\"offset\":{\"type\":\"integer\",\"description\":\"The first line to read, 1-based.\",\"minimum\":1},\"limit\":{\"type\":\"integer\",\"description\":\"How many lines to read. Default: 2000.\",\"minimum\":1}},\"required\":[\"path\"]}",
+        "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\",\"description\":\"File path, relative " ++
+            "to the working directory or absolute.\"},\"offset\":{\"type\":\"integer\",\"description\":\"The first " ++
+            "line to read, 1-based.\",\"minimum\":1},\"limit\":{\"type\":\"integer\",\"description\":\"How many " ++
+            "lines to read. Default: 2000.\",\"minimum\":1}},\"required\":[\"path\"]}",
         builtin[0].parameters_json,
     );
 }
@@ -829,12 +832,28 @@ test "bad calls are error results" {
         .{ "read", "[]", "invalid arguments for read: the arguments must be an object" },
         .{ "read", "{}", "invalid arguments for read: missing path" },
         .{ "read", "{\"path\":[\"a\"]}", "invalid arguments for read: path must be a string" },
-        .{ "read", "{\"path\":\"a\",\"offset\":0}", "invalid arguments for read: offset must be an integer of at least 1" },
-        .{ "read", "{\"path\":\"a\",\"limit\":0}", "invalid arguments for read: limit must be an integer of at least 1" },
+        .{
+            "read",
+            "{\"path\":\"a\",\"offset\":0}",
+            "invalid arguments for read: offset must be an integer of at least 1",
+        },
+        .{
+            "read",
+            "{\"path\":\"a\",\"limit\":0}",
+            "invalid arguments for read: limit must be an integer of at least 1",
+        },
         .{ "write", "{\"path\":\"a.txt\"}", "invalid arguments for write: missing content" },
         .{ "write", "{\"path\":5,\"content\":\"x\"}", "invalid arguments for write: path must be a string" },
-        .{ "edit", "{\"path\":\"a\",\"edits\":[{\"old\":\"\",\"new\":\"x\"}]}", "invalid arguments for edit: edits[0].old must be a string of at least 1 character(s)" },
-        .{ "bash", "{\"command\":\"true\",\"timeout\":1801,\"cwd\":\".\"}", "invalid arguments for bash: timeout must be an integer from 1 to 1800" },
+        .{
+            "edit",
+            "{\"path\":\"a\",\"edits\":[{\"old\":\"\",\"new\":\"x\"}]}",
+            "invalid arguments for edit: edits[0].old must be a string of at least 1 character(s)",
+        },
+        .{
+            "bash",
+            "{\"command\":\"true\",\"timeout\":1801,\"cwd\":\".\"}",
+            "invalid arguments for bash: timeout must be an integer from 1 to 1800",
+        },
     };
     for (calls) |call| {
         const result = dir.callJson(call[0], call[1]);

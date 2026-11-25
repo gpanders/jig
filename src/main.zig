@@ -41,7 +41,14 @@ fn panicHandler(message: []const u8, ret_addr: ?usize) noreturn {
     std.debug.defaultPanic(message, ret_addr);
 }
 
-pub const FlagError = error{ MissingModel, MissingLevel, UnknownLevel, MissingSession, MissingLogFile, UnknownArgument };
+pub const FlagError = error{
+    MissingModel,
+    MissingLevel,
+    UnknownLevel,
+    MissingSession,
+    MissingLogFile,
+    UnknownArgument,
+};
 const StartError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable };
 
 /// The model of jig's scripted provider. It is known only when a session
@@ -288,7 +295,12 @@ fn showInput(saved: Echo) void {
 const Found = struct { credentials: []const config.Credential, notice: ?[]const u8 = null };
 
 /// The credentials of the providers, from `sources` and the credential file.
-fn credentialsFor(io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, sources: []const auth.Source) !Found {
+fn credentialsFor(
+    io: std.Io,
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    sources: []const auth.Source,
+) !Found {
     var notice: ?[]const u8 = null;
     const store: auth.Store = store: {
         const path = auth.filePath(arena, env) catch |err| switch (err) {
@@ -308,7 +320,11 @@ fn credentialsFor(io: std.Io, arena: std.mem.Allocator, env: *const std.process.
         };
     };
     const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
-    const credentials = try auth.resolve(io, arena, .{ .sources = sources, .store = store, .env = env, .now_ms = now_ms });
+    const credentials = try auth.resolve(
+        io,
+        arena,
+        .{ .sources = sources, .store = store, .env = env, .now_ms = now_ms },
+    );
     return .{ .credentials = credentials, .notice = notice };
 }
 
@@ -369,7 +385,11 @@ const SessionEnv = struct {
         if (cwd_changed) {
             next_agents_arena = .init(self.gpa);
             const agents_alloc = next_agents_arena.?.allocator();
-            const found = try subagents.find(self.io, agents_alloc, try skills.expand(agents_alloc, self.environ, owned_cwd, self.agent_specs));
+            const found = try subagents.find(
+                self.io,
+                agents_alloc,
+                try skills.expand(agents_alloc, self.environ, owned_cwd, self.agent_specs),
+            );
             next_agents_text = try subagents.section(arena, found.definitions);
             next_agent_defs = try subagentPrompts(agents_alloc, found.definitions);
         } else {
@@ -513,7 +533,10 @@ pub fn parseFlagsNaming(args: []const []const u8, unknown: *[]const u8) FlagErro
             flags.model = value orelse return error.MissingModel;
             index += 1;
         } else if (std.mem.eql(u8, arg, "--thinking")) {
-            flags.level = std.meta.stringToEnum(models.Level, value orelse return error.MissingLevel) orelse return error.UnknownLevel;
+            flags.level = std.meta.stringToEnum(
+                models.Level,
+                value orelse return error.MissingLevel,
+            ) orelse return error.UnknownLevel;
             index += 1;
         } else if (std.mem.eql(u8, arg, "--session")) {
             flags.session = .{ .id = value orelse return error.MissingSession };
@@ -556,10 +579,18 @@ pub const Start = struct {
 
 /// The model `name`, or the first model that can be used when `name` is
 /// empty or cannot be used.
-pub fn startModel(arena: std.mem.Allocator, loaded: *const config.Config, entries: []const models.Entry, name: []const u8) !Start {
+pub fn startModel(
+    arena: std.mem.Allocator,
+    loaded: *const config.Config,
+    entries: []const models.Entry,
+    name: []const u8,
+) !Start {
     if (name.len > 0) {
         if (findModel(loaded, entries, name)) |index| return .{ .model = index } else |err| {
-            return .{ .model = firstUsable(loaded, entries), .notice = try explainStart(arena, loaded, entries, name, err) };
+            return .{
+                .model = firstUsable(loaded, entries),
+                .notice = try explainStart(arena, loaded, entries, name, err),
+            };
         }
     }
     return .{ .model = firstUsable(loaded, entries) };
@@ -603,7 +634,13 @@ pub fn pendingModel(loaded: *const config.Config, waiting: []const []const u8, n
         if (found != null) return null;
         found = provider;
     }
-    return .{ .name = name, .id = name, .provider = found orelse return null, .pending = true, .max_output = max_output };
+    return .{
+        .name = name,
+        .id = name,
+        .provider = found orelse return null,
+        .pending = true,
+        .max_output = max_output,
+    };
 }
 
 fn prefixed(name: []const u8, provider: []const u8) bool {
@@ -611,7 +648,13 @@ fn prefixed(name: []const u8, provider: []const u8) bool {
 }
 
 /// Says why the model `name` cannot start a session.
-fn explainStart(arena: std.mem.Allocator, loaded: *const config.Config, entries: []const models.Entry, name: []const u8, err: StartError) ![]const u8 {
+fn explainStart(
+    arena: std.mem.Allocator,
+    loaded: *const config.Config,
+    entries: []const models.Entry,
+    name: []const u8,
+    err: StartError,
+) ![]const u8 {
     switch (err) {
         error.UnknownModel => {
             var known: std.ArrayList(u8) = .empty;
@@ -624,7 +667,11 @@ fn explainStart(arena: std.mem.Allocator, loaded: *const config.Config, entries:
             var known: std.ArrayList(u8) = .empty;
             for (entries) |entry| {
                 if (!std.mem.eql(u8, entry.name, name)) continue;
-                try known.print(arena, "{s}{s}/{s}", .{ if (known.items.len == 0) "" else ", ", entry.provider, entry.name });
+                try known.print(
+                    arena,
+                    "{s}{s}/{s}",
+                    .{ if (known.items.len == 0) "" else ", ", entry.provider, entry.name },
+                );
             }
             return arena.print("the model {s} is in more than one provider; name one of {s}", .{ name, known.items });
         },
@@ -675,19 +722,36 @@ pub const Selected = struct { model: []const u8, level: ?models.Level };
 /// before it. With an `id`, the new core goes on with that session. With
 /// `selected`, it starts with that model and level, whatever the arguments
 /// or the session say.
-pub fn coreArgs(arena: std.mem.Allocator, exe: []const u8, args: []const []const u8, id: []const u8, selected: ?Selected) ![]const []const u8 {
+pub fn coreArgs(
+    arena: std.mem.Allocator,
+    exe: []const u8,
+    args: []const []const u8,
+    id: []const u8,
+    selected: ?Selected,
+) ![]const []const u8 {
     return argsOf(arena, &.{ exe, "--stdio" }, args, id, selected);
 }
 
 /// The arguments of a UI that starts again and attaches to the core on
 /// `fd`. The core tells the UI its session and selection, so they are left
 /// out.
-pub fn uiArgs(arena: std.mem.Allocator, exe: []const u8, fd: std.Io.File.Handle, args: []const []const u8) ![]const []const u8 {
+pub fn uiArgs(
+    arena: std.mem.Allocator,
+    exe: []const u8,
+    fd: std.Io.File.Handle,
+    args: []const []const u8,
+) ![]const []const u8 {
     const start = .{ exe, "attach", try arena.print("fd://{d}", .{fd}) };
     return (try kept(arena, &start, args, true, true)).items;
 }
 
-fn argsOf(arena: std.mem.Allocator, start: []const []const u8, args: []const []const u8, id: []const u8, selected: ?Selected) ![]const []const u8 {
+fn argsOf(
+    arena: std.mem.Allocator,
+    start: []const []const u8,
+    args: []const []const u8,
+    id: []const u8,
+    selected: ?Selected,
+) ![]const []const u8 {
     var out = try kept(arena, start, args, id.len > 0, selected != null);
     if (id.len > 0) {
         try out.appendSlice(arena, &.{ "--session", id });
@@ -703,7 +767,13 @@ fn argsOf(arena: std.mem.Allocator, start: []const []const u8, args: []const []c
 
 /// Builds argv starting with `start` followed by `args` (excluding argv[0],
 /// `--stdio` and dropped session/selection flags).
-fn kept(arena: std.mem.Allocator, start: []const []const u8, args: []const []const u8, drop_session: bool, drop_selection: bool) !std.ArrayList([]const u8) {
+fn kept(
+    arena: std.mem.Allocator,
+    start: []const []const u8,
+    args: []const []const u8,
+    drop_session: bool,
+    drop_selection: bool,
+) !std.ArrayList([]const u8) {
     var out: std.ArrayList([]const u8) = .empty;
     try out.appendSlice(arena, start);
     var index: usize = 1;
@@ -767,7 +837,10 @@ pub fn main(init: std.process.Init) !void {
         var detail: []const u8 = "";
         const failure = sandbox.launch(io, arena, args[1..], &detail);
         switch (failure.stage) {
-            .sandbox => std.debug.print("jig: cannot apply the sandbox: {s}{s}{t}\n", .{ detail, if (detail.len == 0) "" else ": ", failure.err }),
+            .sandbox => std.debug.print(
+                "jig: cannot apply the sandbox: {s}{s}{t}\n",
+                .{ detail, if (detail.len == 0) "" else ": ", failure.err },
+            ),
             .start => std.debug.print("jig: cannot start {s}: {t}\n", .{ args[1], failure.err }),
         }
         std.process.exit(126);
@@ -827,8 +900,16 @@ pub fn main(init: std.process.Init) !void {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => null,
     };
-    const init_path: ?[]const u8 = if (config_dir != null and !flags.no_init) try std.Io.Dir.path.join(arena, &.{ config_dir.?, "init.lua" }) else null;
-    const init_source: ?[]const u8 = if (init_path) |path| std.Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(16 * 1024 * 1024)) catch |err| switch (err) {
+    const init_path: ?[]const u8 = if (config_dir != null and !flags.no_init) try std.Io.Dir.path.join(
+        arena,
+        &.{ config_dir.?, "init.lua" },
+    ) else null;
+    const init_source: ?[]const u8 = if (init_path) |path| std.Io.Dir.cwd().readFileAlloc(
+        io,
+        path,
+        arena,
+        .limited(16 * 1024 * 1024),
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.FileNotFound => null,
         else => fail("cannot read {s}: {t}", .{ path, err }),
@@ -926,18 +1007,29 @@ pub fn main(init: std.process.Init) !void {
     defer if (session_dir) |dir| dir.close(io);
     const sessions_root: ?[]const u8 = sessions.root(arena, init.environ_map) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.NoHome => if (flags.session != .none) fail("cannot find the directory for sessions: {t}", .{err}) else null,
+        error.NoHome => if (flags.session != .none) fail(
+            "cannot find the directory for sessions: {t}",
+            .{err},
+        ) else null,
     };
     if (flags.session != .none) {
         const root = sessions_root.?;
-        const dir = sessions.openDir(io, root, cwd) catch |err| fail("cannot open the directory for sessions below {s}: {t}", .{ root, err });
+        const dir = sessions.openDir(
+            io,
+            root,
+            cwd,
+        ) catch |err| fail("cannot open the directory for sessions below {s}: {t}", .{ root, err });
         session_dir = dir;
         const wanted: ?[]const u8 = switch (flags.session) {
             .none => unreachable,
             .new => null,
             .id => |id| id,
             .last_used => id: {
-                const last = sessions.lastUsed(gpa, io, dir) catch |err| fail("cannot read the sessions of this directory: {t}", .{err});
+                const last = sessions.lastUsed(
+                    gpa,
+                    io,
+                    dir,
+                ) catch |err| fail("cannot read the sessions of this directory: {t}", .{err});
                 new_id = last orelse fail("this directory has no session to continue", .{});
                 break :id &new_id;
             },
@@ -949,7 +1041,10 @@ pub fn main(init: std.process.Init) !void {
                 error.Invalid, error.UnsupportedVersion => {
                     const name = try arena.print("{s}{s}", .{ id, sessions.extension });
                     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-                    const path = if (dir.realPath(io, &path_buffer)) |len| try std.Io.Dir.path.join(arena, &.{ path_buffer[0..len], name }) else |_| name;
+                    const path = if (dir.realPath(
+                        io,
+                        &path_buffer,
+                    )) |len| try std.Io.Dir.path.join(arena, &.{ path_buffer[0..len], name }) else |_| name;
                     fail("cannot continue session {s}: line {d} of {s} is {s}; jig did not change the file", .{
                         id,
                         damage.line,
@@ -981,7 +1076,13 @@ pub fn main(init: std.process.Init) !void {
             if (models.indexOf(loaded.models, selection.model) != null or isFake(selection.model)) {
                 name = try arena.dupe(u8, selection.model);
             } else {
-                try notices.append(arena, .{ .kind = .err, .text = try arena.print("the model {s} of the session is not known", .{selection.model}) });
+                try notices.append(
+                    arena,
+                    .{
+                        .kind = .err,
+                        .text = try arena.print("the model {s} of the session is not known", .{selection.model}),
+                    },
+                );
             }
             gpa.free(selection.model);
         }
@@ -998,11 +1099,20 @@ pub fn main(init: std.process.Init) !void {
         if (loaded.provider(provider) != null) break true;
     } else false;
     if (started.model == null and !catalog_waits) {
-        try notices.append(arena, .{ .kind = .err, .text = "no model can be used; give a provider its key, or add a provider in init.lua" });
+        try notices.append(
+            arena,
+            .{ .kind = .err, .text = "no model can be used; give a provider its key, or add a provider in init.lua" },
+        );
     }
 
     const runtime: ?shims.Runtime = if (sandbox.supported and settings.sandbox != null)
-        shims.Runtime.create(io, gpa, arena, init.environ_map, exe) catch |err| fail("cannot pin the sandbox launcher: {t}", .{err})
+        shims.Runtime.create(
+            io,
+            gpa,
+            arena,
+            init.environ_map,
+            exe,
+        ) catch |err| fail("cannot pin the sandbox launcher: {t}", .{err})
     else
         null;
     defer if (runtime) |staged| shims.removeRoot(io, staged.root);
@@ -1038,7 +1148,11 @@ pub fn main(init: std.process.Init) !void {
     const found_skills = try skills.find(io, arena, &skill_cache, skill_dirs);
     for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
-    const found_agents = try subagents.find(io, arena, try skills.expand(arena, init.environ_map, cwd, settings.agents));
+    const found_agents = try subagents.find(
+        io,
+        arena,
+        try skills.expand(arena, init.environ_map, cwd, settings.agents),
+    );
     for (found_agents.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
     var context_cache: FileCache = .{ .gpa = gpa };
@@ -1114,7 +1228,12 @@ pub fn main(init: std.process.Init) !void {
         .cwd = cwd,
         .home = init.environ_map.get("HOME"),
         .sandbox = if (limits) |*found| found else null,
-        .environ = if (limits) |*found| try commandEnviron(arena, init.environ_map, &found.policy, if (shim_set) |set| set.bin else null) else init.minimal.environ,
+        .environ = if (limits) |*found| try commandEnviron(
+            arena,
+            init.environ_map,
+            &found.policy,
+            if (shim_set) |set| set.bin else null,
+        ) else init.minimal.environ,
         .prompt = &prompt_source,
         .sessions_root = sessions_root,
         .session_id = session_id,
@@ -1171,12 +1290,22 @@ const SandboxInputs = struct {
 /// The limits of the agent, from `init.lua` alone, or null when it set none.
 /// Problems go to `notices`. When commands have their own rules, makes
 /// their shims in `shim_set`.
-fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inputs: SandboxInputs, notices: *std.ArrayList(protocol.core.Notice), shim_set: *?*shims.Shims) !?sandbox.Sandbox {
+fn sandboxFor(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    inputs: SandboxInputs,
+    notices: *std.ArrayList(protocol.core.Notice),
+    shim_set: *?*shims.Shims,
+) !?sandbox.Sandbox {
     if (inputs.specs.len == 0) {
         return null;
     }
     var problems: std.ArrayList([]const u8) = .empty;
-    const closed: []const []const u8 = if (auth.filePath(arena, inputs.environ)) |path| try arena.dupe([]const u8, &.{path}) else |err| switch (err) {
+    const closed: []const []const u8 = if (auth.filePath(
+        arena,
+        inputs.environ,
+    )) |path| try arena.dupe([]const u8, &.{path}) else |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => &.{},
     };
@@ -1193,7 +1322,13 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
     var policy = try sandbox.build(io, arena, base_specs, places, &problems);
     for (problems.items) |text| try notices.append(arena, .{ .kind = .err, .text = text });
     if (!sandbox.supported) {
-        try notices.append(arena, .{ .kind = .info, .text = "this system has no sandbox for commands yet; the limits hold only for read, write and edit" });
+        try notices.append(
+            arena,
+            .{
+                .kind = .info,
+                .text = "this system has no sandbox for commands yet; the limits hold only for read, write and edit",
+            },
+        );
         return .{ .policy = policy, .cwd = inputs.cwd, .specs = base_specs, .places = places };
     }
     const staged = inputs.runtime.?;
@@ -1228,12 +1363,30 @@ fn sandboxFor(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, inpu
             policy.blocked_exec = resolved.blocked_exec;
             policy.hidden_sockets = try arena.dupe([]const u8, &.{dir});
         } else |err| {
-            try notices.append(arena, .{ .kind = .err, .text = try arena.print("the commands of the sandbox get no rules of their own: cannot make their shims in {s}: {t}", .{ dir, err }) });
+            try notices.append(
+                arena,
+                .{
+                    .kind = .err,
+                    .text = try arena.print(
+                        "the commands of the sandbox get no rules of their own: cannot make their shims in {s}: {t}",
+                        .{ dir, err },
+                    ),
+                },
+            );
         }
     }
     const profile = try policy.profile(arena);
     const watch = denials.Watch.start(gpa, io) catch |err| watch: {
-        try notices.append(arena, .{ .kind = .err, .text = try arena.print("the results of commands do not say what the sandbox denied: cannot read the system log: {t}", .{err}) });
+        try notices.append(
+            arena,
+            .{
+                .kind = .err,
+                .text = try arena.print(
+                    "the results of commands do not say what the sandbox denied: cannot read the system log: {t}",
+                    .{err},
+                ),
+            },
+        );
         break :watch null;
     };
     return .{
@@ -1322,7 +1475,12 @@ fn resolveShims(
 
 /// The environment of commands: the variables that the policy lets through,
 /// with the shims first on PATH.
-fn commandEnviron(arena: std.mem.Allocator, env: *const std.process.Environ.Map, policy: *const sandbox.Policy, bin: ?[]const u8) !std.process.Environ {
+fn commandEnviron(
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    policy: *const sandbox.Policy,
+    bin: ?[]const u8,
+) !std.process.Environ {
     const dir = bin orelse return sandbox.environ(arena, env, policy);
     var copy = try env.clone(arena);
     const path = env.get("PATH") orelse "";
@@ -1395,7 +1553,17 @@ const Catalogs = struct {
     const timeout: std.Io.Duration = .fromSeconds(30);
 
     /// Reads the copy of each catalog. Problems go to `notices`.
-    fn init(self: *Catalogs, gpa: std.mem.Allocator, io: std.Io, arena: std.mem.Allocator, env: *const std.process.Environ.Map, host: ?*extension.Host, settings: *const extension.Host.Settings, credentials: []const config.Credential, notices: *std.ArrayList(protocol.core.Notice)) !void {
+    fn init(
+        self: *Catalogs,
+        gpa: std.mem.Allocator,
+        io: std.Io,
+        arena: std.mem.Allocator,
+        env: *const std.process.Environ.Map,
+        host: ?*extension.Host,
+        settings: *const extension.Host.Settings,
+        credentials: []const config.Credential,
+        notices: *std.ArrayList(protocol.core.Notice),
+    ) !void {
         self.* = .{
             .gpa = gpa,
             .io = io,
@@ -1413,24 +1581,49 @@ const Catalogs = struct {
         for (self.given, self.merged, 0..) |entry, *merged, index| {
             const source = entry.catalog orelse continue;
             if (std.mem.findAny(u8, entry.name, "/\\") != null or std.mem.find(u8, entry.name, "..") != null) {
-                try notices.append(arena, .{ .kind = .err, .text = try arena.print("the catalog of {s} is not used: the name of its provider cannot name a file", .{entry.name}) });
+                try notices.append(
+                    arena,
+                    .{
+                        .kind = .err,
+                        .text = try arena.print(
+                            "the catalog of {s} is not used: the name of its provider cannot name a file",
+                            .{entry.name},
+                        ),
+                    },
+                );
                 continue;
             }
-            var state: State = .{ .index = index, .path = catalog.cachePath(arena, env, entry.name) catch |err| switch (err) {
+            var state: State = .{ .index = index, .path = catalog.cachePath(
+                arena,
+                env,
+                entry.name,
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NoHome => null,
             } };
             if (state.path) |path| if (try catalog.load(io, arena, path)) |cached| {
                 var reason: []const u8 = "";
                 if (self.parse(arena, source.parse, cached.body, &reason)) |parsed| {
-                    if (parsed.cut) try notices.append(arena, .{ .kind = .err, .text = try cutText(arena, entry.name) });
+                    if (parsed.cut) try notices.append(
+                        arena,
+                        .{ .kind = .err, .text = try cutText(arena, entry.name) },
+                    );
                     state.remote = parsed.list;
                     state.etag = cached.etag;
                     state.copied = true;
                     merged.models = try catalog.merge(arena, entry.models, parsed.list);
                 } else |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
-                    error.Invalid => try notices.append(arena, .{ .kind = .err, .text = try arena.print("the copy of the catalog of {s} cannot be read: {s}", .{ entry.name, reason }) }),
+                    error.Invalid => try notices.append(
+                        arena,
+                        .{
+                            .kind = .err,
+                            .text = try arena.print(
+                                "the copy of the catalog of {s} cannot be read: {s}",
+                                .{ entry.name, reason },
+                            ),
+                        },
+                    ),
                 }
             };
             try states.append(arena, state);
@@ -1461,7 +1654,13 @@ const Catalogs = struct {
     /// The models of a catalog, at most `catalog.max_models` of them.
     const Parsed = struct { list: []const config.Model, cut: bool };
 
-    fn parse(self: *Catalogs, arena: std.mem.Allocator, function: ?i32, body: []const u8, reason: *[]const u8) error{ Invalid, OutOfMemory }!Parsed {
+    fn parse(
+        self: *Catalogs,
+        arena: std.mem.Allocator,
+        function: ?i32,
+        body: []const u8,
+        reason: *[]const u8,
+    ) error{ Invalid, OutOfMemory }!Parsed {
         const list = if (function != null and self.host != null)
             try self.host.?.parseCatalog(arena, function.?, body, reason)
         else
@@ -1470,7 +1669,10 @@ const Catalogs = struct {
     }
 
     fn cutText(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
-        return arena.print("the catalog of {s} has more than {d} models; jig keeps the first {d}", .{ name, catalog.max_models, catalog.max_models });
+        return arena.print(
+            "the catalog of {s} has more than {d} models; jig keeps the first {d}",
+            .{ name, catalog.max_models, catalog.max_models },
+        );
     }
 
     /// Fetches each provider catalog (uncached providers first) and pushes
@@ -1496,12 +1698,25 @@ const Catalogs = struct {
         const notify = core.notifier();
         var buffer: [256]u8 = undefined;
         for (self.pending.items) |entry| {
-            notify.send(notify.ctx, .err, std.mem.print(&buffer, "the catalog of {s} could not be fetched: {s}; it has no models yet", .{ entry.provider, reason }) catch "a catalog could not be fetched");
+            notify.send(
+                notify.ctx,
+                .err,
+                std.mem.print(
+                    &buffer,
+                    "the catalog of {s} could not be fetched: {s}; it has no models yet",
+                    .{ entry.provider, reason },
+                ) catch "a catalog could not be fetched",
+            );
         }
         self.give(core, null) catch {};
     }
 
-    fn refresh(self: *Catalogs, core: *agent.Agent, client: *http_client.Client, state: *State) error{ OutOfMemory, Canceled }!void {
+    fn refresh(
+        self: *Catalogs,
+        core: *agent.Agent,
+        client: *http_client.Client,
+        state: *State,
+    ) error{ OutOfMemory, Canceled }!void {
         const name = self.given[state.index].name;
         const request = (self.loaded.provider(name) orelse return).catalog.?;
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
@@ -1514,9 +1729,22 @@ const Catalogs = struct {
         defer if (first) core.catalogProgress(.idle);
 
         var reason: []const u8 = "";
-        const fetched = catalog.fetch(self.io, client, scratch, request, state.etag, if (first) .{ .ctx = core, .report = report } else null, timeout, &reason) catch |err| switch (err) {
+        const fetched = catalog.fetch(
+            self.io,
+            client,
+            scratch,
+            request,
+            state.etag,
+            if (first) .{ .ctx = core, .report = report } else null,
+            timeout,
+            &reason,
+        ) catch |err| switch (err) {
             error.Failed => {
-                notify.send(notify.ctx, .err, try scratch.print("the catalog of {s} could not be fetched: {s}; {s}", .{ name, reason, after }));
+                notify.send(
+                    notify.ctx,
+                    .err,
+                    try scratch.print("the catalog of {s} could not be fetched: {s}; {s}", .{ name, reason, after }),
+                );
                 return if (first) self.give(core, name) else {};
             },
             else => |e| return e,
@@ -1528,14 +1756,22 @@ const Catalogs = struct {
         const parsed = self.parse(self.kept.allocator(), request.parse, got.body, &reason) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Invalid => {
-                notify.send(notify.ctx, .err, try scratch.print("the catalog of {s} cannot be read: {s}; {s}", .{ name, reason, after }));
+                notify.send(
+                    notify.ctx,
+                    .err,
+                    try scratch.print("the catalog of {s} cannot be read: {s}; {s}", .{ name, reason, after }),
+                );
                 return if (first) self.give(core, name) else {};
             },
         };
         if (parsed.cut) notify.send(notify.ctx, .err, try cutText(scratch, name));
         state.remote = parsed.list;
         if (state.path) |path| catalog.save(self.io, scratch, path, got) catch |err| {
-            notify.send(notify.ctx, .err, try scratch.print("cannot keep a copy of the catalog of {s}: {t}", .{ name, err }));
+            notify.send(
+                notify.ctx,
+                .err,
+                try scratch.print("cannot keep a copy of the catalog of {s}: {t}", .{ name, err }),
+            );
         };
         try self.give(core, name);
     }
@@ -1551,14 +1787,26 @@ const Catalogs = struct {
         const arena = self.kept.allocator();
         var index: usize = 0;
         while (index < self.pending.items.len) {
-            if (done == null or std.mem.eql(u8, self.pending.items[index].provider, done.?)) _ = self.pending.orderedRemove(index) else index += 1;
+            if (done == null or std.mem.eql(
+                u8,
+                self.pending.items[index].provider,
+                done.?,
+            )) _ = self.pending.orderedRemove(index) else index += 1;
         }
         const entries = try arena.dupe(config.ProviderEntry, self.given);
         for (self.states) |state| if (state.remote) |list| {
             entries[state.index].models = try catalog.merge(arena, self.given[state.index].models, list);
         };
-        const built = try config.build(arena, .{ .providers = entries, .credentials = self.credentials, .model = self.model, .level = self.level }, self.env);
-        const list = try std.mem.concat(arena, models.Entry, &.{ built.models, self.pending.items, if (self.fake) &.{fake_model} else &.{} });
+        const built = try config.build(
+            arena,
+            .{ .providers = entries, .credentials = self.credentials, .model = self.model, .level = self.level },
+            self.env,
+        );
+        const list = try std.mem.concat(
+            arena,
+            models.Entry,
+            &.{ built.models, self.pending.items, if (self.fake) &.{fake_model} else &.{} },
+        );
         core.replaceModels(list, try models.fullNames(arena, list), self.model);
     }
 };
@@ -1683,7 +1931,9 @@ fn runCore(init: std.process.Init, options: Core) !void {
     if (options.servers) |servers| servers.start(core.notifier());
     // Before the core stops, so that no server tells a core that is gone.
     defer if (options.servers) |servers| servers.stop();
-    var refresh: ?std.Io.Future(void) = if (options.catalogs) |catalogs| io.concurrent(Catalogs.run, .{ catalogs, core }) catch |err| no: {
+    var refresh: ?std.Io.Future(
+        void,
+    ) = if (options.catalogs) |catalogs| io.concurrent(Catalogs.run, .{ catalogs, core }) catch |err| no: {
         catalogs.abandon(core, @errorName(err));
         break :no null;
     } else null;
@@ -1707,7 +1957,11 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
     // A TUI that started again keeps the log of the TUI before it.
     const own_log = if (flags.log_file == null) logPath(io, gpa, arena, init.environ_map, adopted == null) else null;
     defer if (own_log) |path| shims.removeRoot(io, std.Io.Dir.path.dirname(path).?);
-    const args = if (own_log) |path| try std.mem.concat(arena, []const u8, &.{ ui_args, &.{ "--log-file", path } }) else ui_args;
+    const args = if (own_log) |path| try std.mem.concat(
+        arena,
+        []const u8,
+        &.{ ui_args, &.{ "--log-file", path } },
+    ) else ui_args;
 
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
@@ -1818,7 +2072,13 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
 
 /// A file in a private directory of this process, or null when there is no
 /// place for one. A `fresh` directory is empty.
-fn logPath(io: std.Io, gpa: std.mem.Allocator, arena: std.mem.Allocator, env: *const std.process.Environ.Map, fresh: bool) ?[]const u8 {
+fn logPath(
+    io: std.Io,
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    fresh: bool,
+) ?[]const u8 {
     const root = shims.rootPath(io, arena, env) catch return null;
     const parent = std.Io.Dir.path.dirname(root).?;
     shims.ensurePrivateParent(io, parent) catch return null;
@@ -2067,7 +2327,10 @@ test "why jig stops names what the core wrote and keeps the prompt that was not 
     try testing.expectEqualStrings("the core did not start", plain);
     const full = try stopReason(arena, "the core stopped, and the session was not saved", "boom\n", "one\n\ntwo");
     defer arena.free(full);
-    try testing.expectEqualStrings("the core stopped, and the session was not saved: boom\nthe prompt that was not sent:\none\n\ntwo", full);
+    try testing.expectEqualStrings(
+        "the core stopped, and the session was not saved: boom\nthe prompt that was not sent:\none\n\ntwo",
+        full,
+    );
 }
 
 test "writeResumeHint prints the resume command only when a session id is present" {
@@ -2086,7 +2349,12 @@ test "writeResumeHint prints the resume command only when a session id is presen
 
     var styled: std.Io.Writer.Allocating = .init(testing.allocator);
     defer styled.deinit();
-    try writeResumeHint(.{ .writer = &styled.writer, .mode = .escape_codes }, "20261124T140607-e3b1d764", "/work", "/work");
+    try writeResumeHint(
+        .{ .writer = &styled.writer, .mode = .escape_codes },
+        "20261124T140607-e3b1d764",
+        "/work",
+        "/work",
+    );
     try testing.expectEqualStrings(
         "\x1b[2mResume this session with:\x1b[0m\njig --session 20261124T140607-e3b1d764\n",
         styled.written(),
@@ -2094,7 +2362,12 @@ test "writeResumeHint prints the resume command only when a session id is presen
 
     var moved: std.Io.Writer.Allocating = .init(testing.allocator);
     defer moved.deinit();
-    try writeResumeHint(.{ .writer = &moved.writer, .mode = .no_color }, "20261124T140607-e3b1d764", "/other/my app", "/work");
+    try writeResumeHint(
+        .{ .writer = &moved.writer, .mode = .no_color },
+        "20261124T140607-e3b1d764",
+        "/other/my app",
+        "/work",
+    );
     try testing.expectEqualStrings(
         "Resume this session with:\ncd '/other/my app' && jig --session 20261124T140607-e3b1d764\n",
         moved.written(),
@@ -2177,8 +2450,14 @@ test "a model flag without a name is reported" {
 
 test "the thinking flag sets the level" {
     try testing.expectEqual(null, (try parseFlags(&.{ "jig", "--model", "fake" })).level);
-    try testing.expectEqual(models.Level.max, (try parseFlags(&.{ "jig", "--thinking", "max", "--model", "fake" })).level.?);
-    try testing.expectEqual(models.Level.off, (try parseFlags(&.{ "jig", "--model", "fake", "--thinking", "off" })).level.?);
+    try testing.expectEqual(
+        models.Level.max,
+        (try parseFlags(&.{ "jig", "--thinking", "max", "--model", "fake" })).level.?,
+    );
+    try testing.expectEqual(
+        models.Level.off,
+        (try parseFlags(&.{ "jig", "--model", "fake", "--thinking", "off" })).level.?,
+    );
 }
 
 test "a thinking flag without a level or with an unknown level is reported" {
@@ -2223,14 +2502,26 @@ test "jig attach takes the address of a core and the flags of jig" {
     try testing.expectEqual(3, attach.connection.handle);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "jig", "--no-init" }), attach.args);
     try testing.expectError(error.MissingAddress, attachArgs(testing.allocator, &.{ "jig", "attach" }));
-    for ([_][]const u8{ "fd://", "fd://x", "fd://-1", "fd://2", "/tmp/core.sock", "unix:///tmp/core.sock", "localhost:7000", "tcp://localhost:7000" }) |address| {
+    for ([_][]const u8{
+        "fd://",
+        "fd://x",
+        "fd://-1",
+        "fd://2",
+        "/tmp/core.sock",
+        "unix:///tmp/core.sock",
+        "localhost:7000",
+        "tcp://localhost:7000",
+    }) |address| {
         try testing.expectError(error.UnknownAddress, attachArgs(testing.allocator, &.{ "jig", "attach", address }));
     }
 }
 
 test "an argument that jig does not know is an error that names it" {
     var unknown: []const u8 = "";
-    try testing.expectError(error.UnknownArgument, parseFlagsNaming(&.{ "jig", "--model", "fake", "-x", "--continue" }, &unknown));
+    try testing.expectError(
+        error.UnknownArgument,
+        parseFlagsNaming(&.{ "jig", "--model", "fake", "-x", "--continue" }, &unknown),
+    );
     try testing.expectEqualStrings("-x", unknown);
     try testing.expectError(error.UnknownArgument, parseFlagsNaming(&.{ "jig", "--contineu" }, &unknown));
     try testing.expectEqualStrings("--contineu", unknown);
@@ -2248,7 +2539,13 @@ test "a restart that cannot start the program lets the core's end read on" {
     var log: std.Io.Writer.Allocating = .init(testing.allocator);
     defer log.deinit();
     var end: remote.CoreEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer, .log = &log.writer };
-    var replacer: Replacer = .{ .io = testing.io, .arena = arena_state.allocator(), .exe = "/nonexistent/jig", .args = &.{"jig"}, .end = &end };
+    var replacer: Replacer = .{
+        .io = testing.io,
+        .arena = arena_state.allocator(),
+        .exe = "/nonexistent/jig",
+        .args = &.{"jig"},
+        .end = &end,
+    };
 
     try testing.expectEqual(error.FileNotFound, Replacer.run(&replacer, "", null, .low));
     try testing.expect(end.settled.isSet());
@@ -2290,22 +2587,56 @@ test "initial core gets UI flags while restarted core resumes session and select
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const args = [_][]const u8{ "jig", "--model", "fake", "--continue", "--thinking", "high", "--session", "old", "--no-session" };
+    const args = [_][]const u8{
+        "jig",
+        "--model",
+        "fake",
+        "--continue",
+        "--thinking",
+        "high",
+        "--session",
+        "old",
+        "--no-session",
+    };
 
     const first = try coreArgs(arena, "/bin/jig", &args, "", null);
-    try testing.expectEqualStrings("/bin/jig --stdio --model fake --continue --thinking high --session old --no-session", try std.mem.join(arena, " ", first));
+    try testing.expectEqualStrings(
+        "/bin/jig --stdio --model fake --continue --thinking high --session old --no-session",
+        try std.mem.join(arena, " ", first),
+    );
 
     // A core makes the arguments of the core after it from its own.
-    const from_core = try coreArgs(arena, "/bin/jig", &.{ "/bin/jig", "--stdio", "--session", "old", "--model", "fake" }, "new", .{ .model = "kimi", .level = .low });
-    try testing.expectEqualStrings("/bin/jig --stdio --session new --model kimi --thinking low", try std.mem.join(arena, " ", from_core));
+    const from_core = try coreArgs(
+        arena,
+        "/bin/jig",
+        &.{ "/bin/jig", "--stdio", "--session", "old", "--model", "fake" },
+        "new",
+        .{ .model = "kimi", .level = .low },
+    );
+    try testing.expectEqualStrings(
+        "/bin/jig --stdio --session new --model kimi --thinking low",
+        try std.mem.join(arena, " ", from_core),
+    );
 
     // A model that does not reason has no level to pass on.
     const next = try coreArgs(arena, "/bin/jig", &args, "new", .{ .model = "plain", .level = null });
-    try testing.expectEqualStrings("/bin/jig --stdio --no-session --session new --model plain", try std.mem.join(arena, " ", next));
+    try testing.expectEqualStrings(
+        "/bin/jig --stdio --no-session --session new --model plain",
+        try std.mem.join(arena, " ", next),
+    );
 
     // Without a session file, the selection is all that the next core gets.
-    const no_session = try coreArgs(arena, "/bin/jig", &.{ "jig", "--no-session", "--model", "fake", "-c" }, "", .{ .model = "kimi", .level = .max });
-    try testing.expectEqualStrings("/bin/jig --stdio --no-session -c --model kimi --thinking max", try std.mem.join(arena, " ", no_session));
+    const no_session = try coreArgs(
+        arena,
+        "/bin/jig",
+        &.{ "jig", "--no-session", "--model", "fake", "-c" },
+        "",
+        .{ .model = "kimi", .level = .max },
+    );
+    try testing.expectEqualStrings(
+        "/bin/jig --stdio --no-session -c --model kimi --thinking max",
+        try std.mem.join(arena, " ", no_session),
+    );
 
     // A UI that starts again goes on in the same way, as a UI.
     // Without a model that can be used, there is none to pass on.
@@ -2350,12 +2681,26 @@ test "fake model is enabled only when requested at startup without env vars" {
     try loaded.init(&.{}, .{});
     defer loaded.deinit();
     try testing.expectEqualStrings("fake", (try loaded.start("fake")).id);
-    try testing.expectEqual(null, models.indexOf(try entriesFor(loaded.arena_state.allocator(), &loaded.config, "deepseek-v4.1-flash"), "fake"));
+    try testing.expectEqual(
+        null,
+        models.indexOf(try entriesFor(loaded.arena_state.allocator(), &loaded.config, "deepseek-v4.1-flash"), "fake"),
+    );
 }
 
 test "unknown model warns with known names and selects first usable model" {
     var loaded: Loaded = undefined;
-    try loaded.init(&.{}, .{ .providers = &.{.{ .name = "local", .url = "http://localhost/v1", .models = &.{ .{ .name = "a", .id = "a" }, .{ .name = "b", .id = "b" } } }} });
+    try loaded.init(
+        &.{},
+        .{
+            .providers = &.{
+                .{
+                    .name = "local",
+                    .url = "http://localhost/v1",
+                    .models = &.{ .{ .name = "a", .id = "a" }, .{ .name = "b", .id = "b" } },
+                },
+            },
+        },
+    );
     defer loaded.deinit();
     const started = try loaded.start("gpt");
     try testing.expectEqualStrings("unknown model gpt; known models: local/a, local/b", started.notice);
@@ -2386,7 +2731,10 @@ test "ambiguous short model name lists full names while full name selects it" {
         .{ .name = "gateway", .url = "http://localhost/v2", .models = &.{.{ .name = "kimi", .id = "gateway-kimi" }} },
     } });
     defer loaded.deinit();
-    try testing.expectEqualStrings("the model kimi is in more than one provider; name one of gateway/kimi, local/kimi", (try loaded.start("kimi")).notice);
+    try testing.expectEqualStrings(
+        "the model kimi is in more than one provider; name one of gateway/kimi, local/kimi",
+        (try loaded.start("kimi")).notice,
+    );
     try testing.expectEqualStrings("local-kimi", (try loaded.start("local/kimi")).id);
     try testing.expectEqualStrings("gateway-kimi", (try loaded.start("gateway/kimi")).id);
 }
@@ -2396,23 +2744,47 @@ test "model whose provider lacks env var or key reports why and starts without a
     try loaded.init(&.{.{ "CLOUDFLARE_API_TOKEN", "t" }}, .{});
     defer loaded.deinit();
     const unset = try loaded.start("workers-ai/deepseek-v4.1-flash");
-    try testing.expectEqualStrings("the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: CLOUDFLARE_ACCOUNT_ID is not set", unset.notice);
+    try testing.expectEqualStrings(
+        "the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: " ++
+            "CLOUDFLARE_ACCOUNT_ID is not set",
+        unset.notice,
+    );
     try testing.expectEqualStrings("", unset.id);
 
     const arena = loaded.arena_state.allocator();
-    loaded.config = try config.build(arena, .{ .credentials = &.{.{ .provider = "workers-ai", .problem = "CLOUDFLARE_API_TOKEN is not set", .missing = true }} }, &loaded.env);
-    try testing.expectEqualStrings("the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: CLOUDFLARE_API_TOKEN is not set", (try loaded.start("workers-ai/deepseek-v4.1-flash")).notice);
+    loaded.config = try config.build(
+        arena,
+        .{
+            .credentials = &.{
+                .{ .provider = "workers-ai", .problem = "CLOUDFLARE_API_TOKEN is not set", .missing = true },
+            },
+        },
+        &loaded.env,
+    );
+    try testing.expectEqualStrings(
+        "the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: " ++
+            "CLOUDFLARE_API_TOKEN is not set",
+        (try loaded.start("workers-ai/deepseek-v4.1-flash")).notice,
+    );
 
     try loaded.env.put("CLOUDFLARE_ACCOUNT_ID", "1");
     loaded.config = try config.build(arena, .{}, &loaded.env);
-    try testing.expectEqualStrings("@cf/deepseek-ai/deepseek-v4.1-flash-1017", (try loaded.start("workers-ai/deepseek-v4.1-flash")).id);
+    try testing.expectEqualStrings(
+        "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+        (try loaded.start("workers-ai/deepseek-v4.1-flash")).id,
+    );
 }
 
 test "pending catalog model uses placeholder by full name or unique short name" {
     var loaded: Loaded = undefined;
     try loaded.init(&.{}, .{ .providers = &.{
         .{ .name = "gw", .url = "https://gw.example/", .catalog = .{ .url = "models" } },
-        .{ .name = "other", .url = "https://other.example/", .catalog = .{ .url = "models" }, .models = &.{.{ .name = "known", .id = "k" }} },
+        .{
+            .name = "other",
+            .url = "https://other.example/",
+            .catalog = .{ .url = "models" },
+            .models = &.{.{ .name = "known", .id = "k" }},
+        },
         .{ .name = "away", .url = "https://${AWAY_HOST}/", .catalog = .{ .url = "models" } },
     } });
     defer loaded.deinit();
@@ -2442,7 +2814,12 @@ test "fetched catalog updates running agent and caches copy for next start" {
     try env.put("XDG_CACHE_HOME", try tmp.dir.realPathFileAlloc(testing.io, ".", arena));
     const body = "{\"data\":[{\"id\":\"m1\"}]}";
     var server: catalog.TestServer = undefined;
-    try server.start(std.fmt.comptimePrint("HTTP/1.1 200 OK\r\netag: \"v1\"\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ body.len, body }));
+    try server.start(
+        std.fmt.comptimePrint(
+            "HTTP/1.1 200 OK\r\netag: \"v1\"\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}",
+            .{ body.len, body },
+        ),
+    );
     defer server.deinit();
     const settings: extension.Host.Settings = .{
         .providers = &.{.{ .name = "mock", .url = server.url(), .catalog = .{ .url = "models" } }},
@@ -2519,12 +2896,28 @@ const CatalogTest = struct {
         if (copy) |cached| try catalog.save(testing.io, arena, try catalog.cachePath(arena, &self.env, "mock"), cached);
         try self.server.start(response);
         self.settings = .{
-            .providers = try arena.dupe(config.ProviderEntry, &.{.{ .name = "mock", .url = self.server.url(), .catalog = .{ .url = "models" }, .models = &given }}),
+            .providers = try arena.dupe(
+                config.ProviderEntry,
+                &.{.{ .name = "mock", .url = self.server.url(), .catalog = .{ .url = "models" }, .models = &given }},
+            ),
             .model = "mock/s1",
         };
         self.notices = .empty;
-        try self.catalogs.init(testing.allocator, testing.io, arena, &self.env, null, &self.settings, &.{}, &self.notices);
-        self.loaded = try config.build(arena, .{ .providers = self.catalogs.merged, .model = self.settings.model }, &self.env);
+        try self.catalogs.init(
+            testing.allocator,
+            testing.io,
+            arena,
+            &self.env,
+            null,
+            &self.settings,
+            &.{},
+            &self.notices,
+        );
+        self.loaded = try config.build(
+            arena,
+            .{ .providers = self.catalogs.merged, .model = self.settings.model },
+            &self.env,
+        );
         self.catalogs.loaded = &self.loaded;
         const name = if (copy == null) "mock/late" else "mock/s1";
         try self.catalogs.addPending(arena, &self.loaded, name);
@@ -2565,7 +2958,10 @@ const CatalogTest = struct {
         if (count == 0) try testing.io.sleep(.fromMilliseconds(50), .awake) else try self.log.waitFor(.notice, count);
         self.log.collect();
         var texts: std.ArrayList([]const u8) = .empty;
-        for (self.log.events.items) |event| if (event == .notice) try texts.append(self.arena_state.allocator(), event.notice.text);
+        for (self.log.events.items) |event| if (event == .notice) try texts.append(
+            self.arena_state.allocator(),
+            event.notice.text,
+        );
         return texts.items;
     }
 };
@@ -2579,7 +2975,10 @@ test "failed catalog fetch clears pending wait or falls back to cached copy" {
         try t.init(failing_head, null);
         defer t.deinit();
         const texts = try t.noticesAfterRun(2);
-        try testing.expectEqualStrings("the catalog of mock could not be fetched: HTTP 500; it has no models yet", texts[0]);
+        try testing.expectEqualStrings(
+            "the catalog of mock could not be fetched: HTTP 500; it has no models yet",
+            texts[0],
+        );
         try testing.expectEqualStrings("the model mock/late is not known any more; using mock/s1", texts[1]);
         try testing.expectEqualStrings("mock/s1", t.core.current().model);
     }
@@ -2600,14 +2999,20 @@ test "a catalog whose body cannot be read, or a 304 without a copy, ends the wai
         try t.init("HTTP/1.1 200 OK\r\ncontent-length: 8\r\nconnection: close\r\n\r\nnot json", null);
         defer t.deinit();
         const texts = try t.noticesAfterRun(2);
-        try testing.expectEqualStrings("the catalog of mock cannot be read: it is not a list of models in the OpenAI form; it has no models yet", texts[0]);
+        try testing.expectEqualStrings(
+            "the catalog of mock cannot be read: it is not a list of models in the OpenAI form; it has no models yet",
+            texts[0],
+        );
     }
     {
         var t: CatalogTest = undefined;
         try t.init("HTTP/1.1 304 Not Modified\r\nconnection: close\r\n\r\n", null);
         defer t.deinit();
         const texts = try t.noticesAfterRun(2);
-        try testing.expectEqualStrings("the catalog of mock could not be fetched: HTTP 304 without a copy; it has no models yet", texts[0]);
+        try testing.expectEqualStrings(
+            "the catalog of mock could not be fetched: HTTP 304 without a copy; it has no models yet",
+            texts[0],
+        );
         try testing.expectEqualStrings("mock/s1", t.core.current().model);
     }
 }
@@ -2627,11 +3032,18 @@ test "a catalog keeps at most its first models, with a notice" {
     var body: std.ArrayList(u8) = .empty;
     defer body.deinit(testing.allocator);
     try body.appendSlice(testing.allocator, "{\"data\":[");
-    for (0..catalog.max_models + 10) |index| try body.print(testing.allocator, "{s}{{\"id\":\"m{d}\"}}", .{ if (index == 0) "" else ",", index });
+    for (0..catalog.max_models + 10) |index| try body.print(
+        testing.allocator,
+        "{s}{{\"id\":\"m{d}\"}}",
+        .{ if (index == 0) "" else ",", index },
+    );
     try body.appendSlice(testing.allocator, "]}");
     try t.init(failing_head, .{ .body = body.items });
     defer t.deinit();
-    try testing.expectEqualStrings("the catalog of mock has more than 4096 models; jig keeps the first 4096", t.notices.items[0].text);
+    try testing.expectEqualStrings(
+        "the catalog of mock has more than 4096 models; jig keeps the first 4096",
+        t.notices.items[0].text,
+    );
     try testing.expectEqual(catalog.max_models + 1, t.catalogs.merged[0].models.len);
 }
 
@@ -2652,12 +3064,22 @@ test "a provider whose name would leave the directory of the copies gets no cata
     defer catalogs.deinit();
     try testing.expectEqual(0, catalogs.states.len);
     try testing.expectEqual(2, notices.items.len);
-    try testing.expectEqualStrings("the catalog of ../up is not used: the name of its provider cannot name a file", notices.items[0].text);
+    try testing.expectEqualStrings(
+        "the catalog of ../up is not used: the name of its provider cannot name a file",
+        notices.items[0].text,
+    );
 }
 
 test "a model with the name fake that the config has is the one that starts" {
     var loaded: Loaded = undefined;
-    try loaded.init(&.{}, .{ .providers = &.{.{ .name = "local", .url = "http://localhost/v1", .models = &.{.{ .name = "fake", .id = "mine" }} }} });
+    try loaded.init(
+        &.{},
+        .{
+            .providers = &.{
+                .{ .name = "local", .url = "http://localhost/v1", .models = &.{.{ .name = "fake", .id = "mine" }} },
+            },
+        },
+    );
     defer loaded.deinit();
     try testing.expectEqualStrings("mine", (try loaded.start("fake")).id);
 }
@@ -2758,7 +3180,8 @@ fn shownRows(arena: std.mem.Allocator, core: *agent.Agent, prompt: ?[]const u8) 
         var ended = false;
         while (!ended) {
             const event = try ui.loop.queue.pop();
-            ended = ended or event == .core and if (prompt == null) event.core == .replay_end else event.core == .agent_end;
+            ended = ended or
+                event == .core and if (prompt == null) event.core == .replay_end else event.core == .agent_end;
             _ = try ui.handle(event);
         }
     }
@@ -2849,7 +3272,14 @@ test "sandbox seals launcher and checks command rules even without shims" {
         var shim_set: ?*shims.Shims = null;
         defer if (shim_set) |set| set.destroy();
         const spec: sandbox.Spec = .{ .write = .{ .allow = &.{"/"} }, .commands = case[0] };
-        const limits = (try sandboxFor(io, testing.allocator, arena, .{ .cwd = temp.root, .runtime = runtime, .environ = &environ, .specs = &.{spec} }, &notices, &shim_set)).?;
+        const limits = (try sandboxFor(
+            io,
+            testing.allocator,
+            arena,
+            .{ .cwd = temp.root, .runtime = runtime, .environ = &environ, .specs = &.{spec} },
+            &notices,
+            &shim_set,
+        )).?;
         defer if (limits.watch) |watch| watch.stop();
         try testing.expectEqualStrings(runtime.launcher, limits.launcher.?);
         try testing.expect(!limits.policy.allows(.write, runtime.launcher));

@@ -1742,7 +1742,12 @@ pub const Host = struct {
         }
     }
 
-    fn note(self: *Host, level: tools.Notify.Level, comptime format: []const u8, args: anytype) error{OutOfMemory}!void {
+    fn note(
+        self: *Host,
+        level: tools.Notify.Level,
+        comptime format: []const u8,
+        args: anytype,
+    ) error{OutOfMemory}!void {
         const arena = self.kept.allocator();
         try self.notices.append(arena, .{ .level = level, .text = try arena.print(format, args) });
     }
@@ -1877,7 +1882,13 @@ fn boolField(state: State, index: c_int, comptime who: []const u8, comptime key:
 
 /// A reference to the function in the field `key` of the table at `index`,
 /// or null for nil when the field is not required.
-fn functionField(state: State, index: c_int, comptime who: []const u8, comptime key: [:0]const u8, required: bool) ?c_int {
+fn functionField(
+    state: State,
+    index: c_int,
+    comptime who: []const u8,
+    comptime key: [:0]const u8,
+    required: bool,
+) ?c_int {
     const kind = c.lua_getfield(state, index, key);
     if (kind == c.LUA_TNIL and !required) {
         c.lua_settop(state, -2);
@@ -2088,7 +2099,12 @@ const ResultShow = struct {
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
         pushBase(state, self.host, .{}, 1);
         setTools(state, self.host, self.of, .render_result);
-        const details = if (self.details_json.len == 0) .null else std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.details_json, .{}) catch |err| switch (err) {
+        const details = if (self.details_json.len == 0) .null else std.json.parseFromSliceLeaky(
+            std.json.Value,
+            self.arena,
+            self.details_json,
+            .{},
+        ) catch |err| switch (err) {
             error.OutOfMemory => outOfMemory(state),
             else => .null,
         };
@@ -2297,7 +2313,11 @@ fn findTool(state_or_null: ?State) callconv(.c) c_int {
         return 1;
     };
     c.lua_createtable(state, 0, 3);
-    inline for (.{ .{ "execute", executeTool }, .{ "rendercall", renderToolCall }, .{ "renderresult", renderToolResult } }) |entry| {
+    inline for (.{
+        .{ "execute", executeTool },
+        .{ "rendercall", renderToolCall },
+        .{ "renderresult", renderToolResult },
+    }) |entry| {
         c.lua_pushlightuserdata(state, host);
         c.lua_pushlightuserdata(state, @constCast(target));
         c.lua_pushboolean(state, @intFromBool(target == own.previous));
@@ -2399,7 +2419,12 @@ fn renderToolCall(state_or_null: ?State) callconv(.c) c_int {
         },
         .tool => |found| {
             const args = if (c.lua_type(state, 1) <= c.LUA_TNIL) "{}" else encode(state, arena, 1, who);
-            const shown = (found.render_call.?(found, host.renderContext(), arena, args) catch outOfMemory(state)) orelse return 0;
+            const shown = (found.render_call.?(
+                found,
+                host.renderContext(),
+                arena,
+                args,
+            ) catch outOfMemory(state)) orelse return 0;
             pushContent(state, shown.summary);
             pushShown(state, shown.expanded);
             return 2;
@@ -2436,7 +2461,11 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
         },
         .tool => |found| {
             const text = stringField(state, arena, 1, who ++ ": result", "text", true).?;
-            const details = if (c.lua_getfield(state, 1, "details") <= c.LUA_TNIL) "" else encode(state, arena, -1, who);
+            const details = if (c.lua_getfield(
+                state,
+                1,
+                "details",
+            ) <= c.LUA_TNIL) "" else encode(state, arena, -1, who);
             const shown = found.render_result.?(found, arena, text, details) catch outOfMemory(state);
             pushShown(state, shown.summary);
             pushShown(state, shown.expanded);
@@ -2617,7 +2646,10 @@ const CallShow = struct {
         c.lua_callk(state, 2, 2, 0, null);
         const who = "rendercall";
         const summary = returnedContent(state, self.arena, -2, who, .normal) orelse return;
-        self.shown = .{ .summary = summary, .expanded = returnedContent(state, self.arena, -1, who, .normal) orelse &.{} };
+        self.shown = .{
+            .summary = summary,
+            .expanded = returnedContent(state, self.arena, -1, who, .normal) orelse &.{},
+        };
     }
 };
 
@@ -2636,7 +2668,14 @@ fn showCall(
     const args = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch {
         return try rawCall(arena, args_json);
     };
-    var show: CallShow = .{ .host = host, .function = renderer.function, .of = renderer.of, .ctx = ctx, .arena = arena, .args = args };
+    var show: CallShow = .{
+        .host = host,
+        .function = renderer.function,
+        .of = renderer.of,
+        .ctx = ctx,
+        .arena = arena,
+        .args = args,
+    };
     var work: Host.Job = undefined;
     work.init(host, .render, null);
     defer work.deinit();
@@ -2763,7 +2802,11 @@ fn uiSpinner(state_or_null: ?State) callconv(.c) c_int {
     }
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
     var spin = default.style.spinner.?;
-    if (c.lua_getfield(state, 1, "interval") != c.LUA_TNIL) spin.interval_ms = spinnerInterval(state, -1, "jig.ui.spinner");
+    if (c.lua_getfield(
+        state,
+        1,
+        "interval",
+    ) != c.LUA_TNIL) spin.interval_ms = spinnerInterval(state, -1, "jig.ui.spinner");
     c.lua_settop(state, -2);
     switch (c.lua_getfield(state, 1, "frames")) {
         c.LUA_TNIL => lua.pushString(state, default.text),
@@ -2775,8 +2818,16 @@ fn uiSpinner(state_or_null: ?State) callconv(.c) c_int {
             var index: c_int = 1;
             while (index <= count) : (index += 1) {
                 if (index > 1) lua.pushString(state, "\n");
-                if (c.lua_rawgeti(state, list, index) != c.LUA_TSTRING) lua.raise(state, "jig.ui.spinner: frame {d} must be a string", .{index});
-                if (std.mem.findScalar(u8, lua.string(state, -1).?, '\n') != null) lua.raise(state, "jig.ui.spinner: frame {d} has a newline", .{index});
+                if (c.lua_rawgeti(
+                    state,
+                    list,
+                    index,
+                ) != c.LUA_TSTRING) lua.raise(state, "jig.ui.spinner: frame {d} must be a string", .{index});
+                if (std.mem.findScalar(
+                    u8,
+                    lua.string(state, -1).?,
+                    '\n',
+                ) != null) lua.raise(state, "jig.ui.spinner: frame {d} has a newline", .{index});
             }
             c.lua_concat(state, 2 * count - 1);
         },
@@ -2788,9 +2839,16 @@ fn uiSpinner(state_or_null: ?State) callconv(.c) c_int {
 
 /// How often a spinner turns, from a number of seconds at `index`.
 fn spinnerInterval(state: State, index: c_int, who: []const u8) u16 {
-    if (c.lua_type(state, index) != c.LUA_TNUMBER) lua.raise(state, "{s}: the interval of a spinner must be a number", .{who});
+    if (c.lua_type(
+        state,
+        index,
+    ) != c.LUA_TNUMBER) lua.raise(state, "{s}: the interval of a spinner must be a number", .{who});
     const seconds = c.lua_tonumberx(state, index, null);
-    if (!(seconds >= 0.05 and seconds <= 60)) lua.raise(state, "{s}: the interval of a spinner must be from 0.05 to 60 seconds", .{who});
+    if (!(seconds >= 0.05 and seconds <= 60)) lua.raise(
+        state,
+        "{s}: the interval of a spinner must be from 0.05 to 60 seconds",
+        .{who},
+    );
     return @intFromFloat(@round(seconds * std.time.ms_per_s));
 }
 
@@ -2959,7 +3017,12 @@ fn bindingList(state_or_null: ?State) callconv(.c) c_int {
         }
         c.lua_setfield(state, -2, "action");
         if (binding.args_json.len > 0) {
-            const args = std.json.parseFromSliceLeaky(std.json.Value, arena, binding.args_json, .{}) catch outOfMemory(state);
+            const args = std.json.parseFromSliceLeaky(
+                std.json.Value,
+                arena,
+                binding.args_json,
+                .{},
+            ) catch outOfMemory(state);
             lua.pushJson(state, args);
             c.lua_setfield(state, -2, "args");
         }
@@ -3011,7 +3074,13 @@ fn registerAction(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
-fn storeCustomAction(host: *Host, name: []const u8, label: []const u8, description: []const u8, ref: i32) Allocator.Error!void {
+fn storeCustomAction(
+    host: *Host,
+    name: []const u8,
+    label: []const u8,
+    description: []const u8,
+    ref: i32,
+) Allocator.Error!void {
     const owned_name = try host.gpa.dupe(u8, name);
     errdefer host.gpa.free(owned_name);
     const owned_label = try host.gpa.dupe(u8, label);
@@ -3479,7 +3548,12 @@ const OptionsRun = struct {
                 value.* = self.call(state, ref, path);
             },
             .array => |array| for (array.items, 1..) |*item, position| {
-                self.evaluate(state, item, self.arena.print("{s}[{d}]", .{ path, position }) catch outOfMemory(state), depth - 1);
+                self.evaluate(
+                    state,
+                    item,
+                    self.arena.print("{s}[{d}]", .{ path, position }) catch outOfMemory(state),
+                    depth - 1,
+                );
             },
             .object => |object| {
                 var fields = object.iterator();
@@ -3554,7 +3628,12 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     const builder = host.builder orelse lua.raise(state, "jig.on: only available during init", .{});
     const arena = host.kept.allocator();
-    const event = c.luaL_checkoption(state, 1, null, &[_:null][*c]const u8{ events[0], events[1], events[2], events[3], events[4] });
+    const event = c.luaL_checkoption(
+        state,
+        1,
+        null,
+        &[_:null][*c]const u8{ events[0], events[1], events[2], events[3], events[4] },
+    );
     c.luaL_checktype(state, 2, c.LUA_TFUNCTION);
 
     // The hook has the name of the place that added it.
@@ -3636,7 +3715,12 @@ const HookRun = struct {
         for (prompt.tools.keys(), prompt.tools.values(), given) |name, definition, *json| {
             c.lua_createtable(state, 0, 3);
             setString(state, "description", definition.description);
-            const parameters = std.json.parseFromSliceLeaky(std.json.Value, self.arena, definition.parameters_json, .{}) catch |err| switch (err) {
+            const parameters = std.json.parseFromSliceLeaky(
+                std.json.Value,
+                self.arena,
+                definition.parameters_json,
+                .{},
+            ) catch |err| switch (err) {
                 error.OutOfMemory => outOfMemory(state),
                 else => std.json.Value{ .object = .empty },
             };
@@ -3721,7 +3805,12 @@ const HookRun = struct {
         const ui = self.ui.?;
         c.lua_createtable(state, 0, 2);
         setString(state, "name", ui.name);
-        const options = std.json.parseFromSliceLeaky(std.json.Value, self.arena, ui.options_json, .{}) catch |err| switch (err) {
+        const options = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            self.arena,
+            ui.options_json,
+            .{},
+        ) catch |err| switch (err) {
             error.OutOfMemory => outOfMemory(state),
             else => std.json.Value{ .object = .empty },
         };
@@ -3865,9 +3954,17 @@ const PromptRead = struct {
         if (c.lua_getfield(state, -1, "prompt") != c.LUA_TTABLE) return;
         const added = readSections(state, self.arena, c.lua_gettop(state), "jig.prompt", 0, 0);
         for (added) |section| {
-            if (std.mem.eql(u8, section.name, "jig")) lua.raise(state, "jig.prompt cannot hold a section named jig", .{});
+            if (std.mem.eql(
+                u8,
+                section.name,
+                "jig",
+            )) lua.raise(state, "jig.prompt cannot hold a section named jig", .{});
         }
-        self.prompt.sections = std.mem.concat(self.arena, system_prompt.Section, &.{ self.prompt.sections, added }) catch outOfMemory(state);
+        self.prompt.sections = std.mem.concat(
+            self.arena,
+            system_prompt.Section,
+            &.{ self.prompt.sections, added },
+        ) catch outOfMemory(state);
     }
 };
 
@@ -3887,7 +3984,14 @@ fn pushSections(state: State, sections: []const system_prompt.Section) void {
 
 const max_depth = 16;
 
-fn readSections(state: State, arena: Allocator, index: c_int, who: []const u8, depth: usize, lines: usize) []const system_prompt.Section {
+fn readSections(
+    state: State,
+    arena: Allocator,
+    index: c_int,
+    who: []const u8,
+    depth: usize,
+    lines: usize,
+) []const system_prompt.Section {
     if (depth == max_depth) lua.raise(state, "{s} is nested too deep", .{who});
     var out: std.ArrayList(system_prompt.Section) = .empty;
     c.lua_pushnil(state);
@@ -3901,12 +4005,22 @@ fn readSections(state: State, arena: Allocator, index: c_int, who: []const u8, d
         }
         const name = utf8Text(state, arena, lua.string(state, -2).?);
         const inner = arena.print("{s}.{s}", .{ who, name }) catch outOfMemory(state);
-        out.append(arena, readSection(state, arena, c.lua_gettop(state), name, inner, depth + 1)) catch outOfMemory(state);
+        out.append(
+            arena,
+            readSection(state, arena, c.lua_gettop(state), name, inner, depth + 1),
+        ) catch outOfMemory(state);
     }
     return out.items;
 }
 
-fn readSection(state: State, arena: Allocator, index: c_int, name: []const u8, who: []const u8, depth: usize) system_prompt.Section {
+fn readSection(
+    state: State,
+    arena: Allocator,
+    index: c_int,
+    name: []const u8,
+    who: []const u8,
+    depth: usize,
+) system_prompt.Section {
     switch (c.lua_type(state, index)) {
         c.LUA_TSTRING => {
             const line = utf8Text(state, arena, lua.string(state, index).?);
@@ -3999,7 +4113,12 @@ fn notify(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     var len: usize = 0;
     const text = c.luaL_checklstring(state, 1, &len)[0..len];
-    const level: tools.Notify.Level = switch (c.luaL_checkoption(state, 2, "info", &[_:null][*c]const u8{ "info", "error" })) {
+    const level: tools.Notify.Level = switch (c.luaL_checkoption(
+        state,
+        2,
+        "info",
+        &[_:null][*c]const u8{ "info", "error" },
+    )) {
         0 => .info,
         else => .err,
     };
@@ -4019,7 +4138,10 @@ fn checkFields(state: State, index: c_int, comptime T: type, who: []const u8) vo
     c.lua_pushnil(state);
     while (c.lua_next(state, index) != 0) {
         c.lua_settop(state, -2);
-        const key = if (c.lua_type(state, -1) == c.LUA_TSTRING) lua.string(state, -1).? else lua.raise(state, "{s}: a field name must be a string", .{who});
+        const key = if (c.lua_type(
+            state,
+            -1,
+        ) == c.LUA_TSTRING) lua.string(state, -1).? else lua.raise(state, "{s}: a field name must be a string", .{who});
         const known = inline for (info.field_names) |name| {
             if (std.mem.eql(u8, key, name)) break true;
         } else false;
@@ -4098,7 +4220,11 @@ fn jigNewIndex(state_or_null: ?State) callconv(.c) c_int {
         const name = model orelse "";
         switch (err) {
             error.UnknownModel => lua.raise(state, "jig.model: unknown model {s}", .{name}),
-            error.AmbiguousModel => lua.raise(state, "jig.model: the model {s} is in more than one provider; name it as provider/name", .{name}),
+            error.AmbiguousModel => lua.raise(
+                state,
+                "jig.model: the model {s} is in more than one provider; name it as provider/name",
+                .{name},
+            ),
             error.ProviderUnavailable => lua.raise(state, "jig.model: the provider of {s} is not available", .{name}),
             error.NoModel => lua.raise(state, "jig.thinking: no model can be used yet", .{}),
         }
@@ -4286,7 +4412,10 @@ test "Lua tool exposes schema, receives table args and returns text" {
     const greet = definitions.values()[5];
     try testing.expectEqualStrings("Greets.", greet.description);
     const schema = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), greet.parameters_json, .{});
-    try testing.expectEqualStrings("string", schema.object.get("properties").?.object.get("who").?.object.get("type").?.string);
+    try testing.expectEqualStrings(
+        "string",
+        schema.object.get("properties").?.object.get("who").?.object.get("type").?.string,
+    );
     try testing.expectEqualStrings("who", schema.object.get("required").?.array.items[0].string);
     try testing.expectEqualStrings("{\"type\":\"object\",\"properties\":{}}", definitions.values()[6].parameters_json);
 
@@ -4305,7 +4434,8 @@ test "execute returns nil with message/details on soft failure and forwards ctx.
     defer t.deinit();
     try t.loadClean(
         \\jig.tool { name = "refuse", execute = function() return nil, "no todo 9", { id = 9 } end }
-        \\jig.tool { name = "pass", execute = function(ctx, args) return ctx.tools.read.execute({ path = "missing.txt" }) end }
+        \\jig.tool { name = "pass", execute = function(ctx, args) return ctx.tools.read.execute({ path = "missing.txt"
+        \\  }) end }
     );
     const refused = t.call("refuse", "{}");
     try testing.expect(refused.is_error);
@@ -4369,7 +4499,10 @@ test "a wrong argument to a jig function is an error that names the function and
     const cases = [_][2][]const u8{
         .{ "jig.tool { execute = function() end }", "init.lua:1: jig.tool: name must be a string" },
         .{ "jig.tool { name = 'x' }", "init.lua:1: jig.tool: execute must be a function" },
-        .{ "jig.tool { name = 'x', execute = function() end, parameters = { f = print } }", "init.lua:1: jig.tool: a function, a thread or a userdata has no JSON form" },
+        .{
+            "jig.tool { name = 'x', execute = function() end, parameters = { f = print } }",
+            "init.lua:1: jig.tool: a function, a thread or a userdata has no JSON form",
+        },
         .{ "jig.json.decode('{')", "init.lua:1: jig.json.decode: the text is not JSON" },
     };
     for (cases) |case| {
@@ -4439,7 +4572,8 @@ test "jig.json round-trips Lua values and JSON text" {
         \\assert(json.encode({ a = { 1.5 } }) == '{"a":[1.5]}')
         \\assert(json.encode("x") == '"x"')
         \\assert(json.encode({ json.null }) == "[null]")
-        \\for _, text in ipairs({ "{}", "[]", '[1,"a",false,null]', '{"a":[]}', '{"a":{"b":[{}]}}', "3", '"s"', "true", "null" }) do
+        \\for _, text in ipairs({ "{}", "[]", '[1,"a",false,null]', '{"a":[]}', '{"a":{"b":[{}]}}', "3", '"s"', "true",
+        \\  "null" }) do
         \\  assert(json.encode(json.decode(text)) == text, text)
         \\end
         \\local value = json.decode('{"list":[1,null,3],"gone":null}')
@@ -4617,18 +4751,28 @@ test "ctx.tools in a render function blocks execute and filters to allowed tools
         \\  execute = function() return "ok" end,
         \\  rendercall = function(ctx) return tostring(ctx.tools.read ~= nil and ctx.tools.edit == nil) end,
         \\}
-        \\jig.tool { name = "runs", execute = function() return "ok" end, rendercall = function(ctx) ctx.tools.read.execute({}) end }
-        \\jig.tool { name = "late", execute = function() return "ok" end, renderresult = function(ctx) ctx.tools.read.execute({}) end }
+        \\jig.tool { name = "runs", execute = function() return "ok" end, rendercall = function(ctx)
+        \\  ctx.tools.read.execute({}) end }
+        \\jig.tool { name = "late", execute = function() return "ok" end, renderresult = function(ctx)
+        \\  ctx.tools.read.execute({}) end }
     );
     const arena = t.dir.arena();
     const made = t.builder.registry();
-    const masked = (try made.renderCall(arena, .{ .tools = .{ .registry = &made, .allows = Native.allows } }, "masked", "{}")).?;
+    const masked = (try made.renderCall(
+        arena,
+        .{ .tools = .{ .registry = &made, .allows = Native.allows } },
+        "masked",
+        "{}",
+    )).?;
     try testing.expectEqualStrings("true", try tools.content.plain(arena, masked.summary));
 
     _ = try made.renderCall(arena, .{}, "runs", "{}");
     try testing.expectStringEndsWith(t.lastNotice(), "ctx.tools.read.execute works only in execute, not in rendercall");
     _ = t.call("late", "{}");
-    try testing.expectStringEndsWith(t.lastNotice(), "ctx.tools.read.execute works only in execute, not in renderresult");
+    try testing.expectStringEndsWith(
+        t.lastNotice(),
+        "ctx.tools.read.execute works only in execute, not in renderresult",
+    );
 }
 
 test "replacement Lua tool runs in place of read and calls original via ctx.tools" {
@@ -4673,7 +4817,11 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
     const path = try t.dir.write("a.txt", "hello\n");
     const Native = struct {
         fn seen(_: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
-            return tools.plainResult(arena, arena.print("{s} {s}", .{ if (ctx.hidden) "hidden" else "shown", args_json }) catch "", false);
+            return tools.plainResult(
+                arena,
+                arena.print("{s} {s}", .{ if (ctx.hidden) "hidden" else "shown", args_json }) catch "",
+                false,
+            );
         }
         fn allows(_: ?*const anyopaque, name: []const u8) bool {
             return !std.mem.eql(u8, name, "edit");
@@ -4706,7 +4854,10 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
     try testing.expectEqualStrings("ok", result.text);
     try testing.expectEqualStrings("hello\n", try t.dir.read("a.txt"));
     _ = try t.dir.write("a.txt", "hello again\n");
-    try testing.expectEqualStrings("[1 file you read changed since you read it: a.txt. Read it again before you edit it.]", (try seen.check(testing.io, t.dir.arena())) orelse "");
+    try testing.expectEqualStrings(
+        "[1 file you read changed since you read it: a.txt. Read it again before you edit it.]",
+        (try seen.check(testing.io, t.dir.arena())) orelse "",
+    );
 }
 
 test "ctx.activity updates run activity text and is a no-op outside runs" {
@@ -4759,14 +4910,21 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\assert(jig.tools.lookup.read_only == true and jig.tools.lookup.annotations.read_only == true)
         \\jig.tool { name = "plain", execute = function() return "ok" end }
         \\assert(jig.tools.plain.read_only == false and next(jig.tools.plain.annotations) == nil)
-        \\jig.tool { name = "bash", description = bash.description, prompt = bash.prompt, parameters = parameters, actions = bash.actions,
+        \\jig.tool { name = "bash", description = bash.description, prompt = bash.prompt, parameters = parameters,
+        \\  actions = bash.actions,
         \\  execute = function(ctx, args)
         \\    args.reason = nil
         \\    return ctx.tools.bash.execute(args)
         \\  end }
         \\assert(jig.tools.bash.parameters.properties.reason.type == "string")
     );
-    const ran = t.call("bash", try t.dir.arena().print("{{\"command\":\"echo hi\",\"timeout\":5,\"cwd\":\"{s}\",\"reason\":\"greet\"}}", .{t.dir.root}));
+    const ran = t.call(
+        "bash",
+        try t.dir.arena().print(
+            "{{\"command\":\"echo hi\",\"timeout\":5,\"cwd\":\"{s}\",\"reason\":\"greet\"}}",
+            .{t.dir.root},
+        ),
+    );
     try testing.expect(!ran.is_error);
     try testing.expect(std.mem.find(u8, ran.text, "hi") != null);
     try testing.expect(std.mem.find(u8, ran.details_json, "\"code\":0") != null);
@@ -4822,9 +4980,12 @@ test "rendercall and renderresult customize collapsed, open, nil and default too
         \\  renderresult = function(_, result) return result.details.lines .. " lines", "all: " .. result.text end,
         \\}
         \\jig.tool { name = "plain", execute = function() return "a\nb" end }
-        \\jig.tool { name = "both", execute = function() return "" end, rendercall = function(_, args) return "a query", "SELECT " .. args.q end }
-        \\jig.tool { name = "short", execute = function() return "x" end, renderresult = function(_, result) return result.details == nil and "1 line" end }
-        \\jig.tool { name = "quiet", execute = function() return "y" end, rendercall = function() end, renderresult = function() end }
+        \\jig.tool { name = "both", execute = function() return "" end, rendercall = function(_, args) return
+        \\  "a query", "SELECT " .. args.q end }
+        \\jig.tool { name = "short", execute = function() return "x" end, renderresult = function(_, result) return
+        \\  result.details == nil and "1 line" end }
+        \\jig.tool { name = "quiet", execute = function() return "y" end, rendercall = function() end, renderresult =
+        \\  function() end }
     );
     const made = t.builder.registry();
     const arena = t.dir.arena();
@@ -4862,12 +5023,17 @@ test "a render function that fails shows as a tool without one, with a notice" {
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.tool { name = "broken", execute = function() return "ok" end, rendercall = function() error("no call") end, renderresult = function() error("no result") end }
-        \\jig.tool { name = "odd", execute = function() return "ok" end, rendercall = function() return true end, renderresult = function() return "fine", true end }
+        \\jig.tool { name = "broken", execute = function() return "ok" end, rendercall = function() error("no call")
+        \\  end, renderresult = function() error("no result") end }
+        \\jig.tool { name = "odd", execute = function() return "ok" end, rendercall = function() return true end,
+        \\  renderresult = function() return "fine", true end }
     );
     const made = t.builder.registry();
     const arena = t.dir.arena();
-    try testing.expectEqualStrings("{\"a\":1}", (try made.renderCall(arena, .{}, "broken", "{\"a\":1}")).?.summary[0].text);
+    try testing.expectEqualStrings(
+        "{\"a\":1}",
+        (try made.renderCall(arena, .{}, "broken", "{\"a\":1}")).?.summary[0].text,
+    );
     try testing.expectStringStartsWith(t.lastNotice(), "the tool broken failed in rendercall: ");
     try testing.expectStringEndsWith(t.lastNotice(), "no call");
     const broken = t.call("broken", "{}");
@@ -4912,13 +5078,19 @@ test "rendercall runs while a Lua tool waits in a call of ctx.tools" {
     const Inner = struct {
         var made: registry.Registry = undefined;
         fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-            const shown = (made.renderCall(arena, .{}, "inner", "{}") catch null) orelse return tools.plainResult(arena, "nothing", true);
+            const shown = (made.renderCall(
+                arena,
+                .{},
+                "inner",
+                "{}",
+            ) catch null) orelse return tools.plainResult(arena, "nothing", true);
             return tools.plainResult(arena, shown.summary[0].text, false);
         }
     };
     try t.builder.register(.{ .name = "inner", .description = "", .parameters_json = "{}", .execute = Inner.execute });
     try t.loadClean(
-        \\jig.tool { name = "inner", execute = function(ctx, args) return "[" .. ctx.tools.inner.execute(args) .. "]" end, rendercall = function() return "inner call" end }
+        \\jig.tool { name = "inner", execute = function(ctx, args) return "[" .. ctx.tools.inner.execute(args) .. "]"
+        \\  end, rendercall = function() return "inner call" end }
     );
     Inner.made = t.builder.registry();
     try testing.expectEqualStrings("[inner call]", t.call("inner", "{}").text);
@@ -5041,12 +5213,17 @@ test "Lua tool hook runs while another Lua tool waits in ctx.tools" {
         fn elsewhere(ctx: tools.Context) void {
             var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena_state.deinit();
-            if (std.mem.eql(u8, made.call(ctx, arena_state.allocator(), "leaf", "{}").text, "LEAF")) done.store(true, .release);
+            if (std.mem.eql(
+                u8,
+                made.call(ctx, arena_state.allocator(), "leaf", "{}").text,
+                "LEAF",
+            )) done.store(true, .release);
         }
     };
     try t.builder.register(.{ .name = "outer", .description = "", .parameters_json = "{}", .execute = Native.outer });
     try t.loadClean(
-        \\jig.on("tool_result", function(_, event) if event.call.name == "leaf" then event.text = event.text:upper() end end)
+        \\jig.on("tool_result", function(_, event) if event.call.name == "leaf" then event.text = event.text:upper()
+        \\  end end)
         \\jig.tool { name = "outer", execute = function(ctx, args) return ctx.tools.outer.execute(args) end }
         \\jig.tool { name = "leaf", execute = function() return "leaf" end }
     );
@@ -5065,7 +5242,10 @@ const Notices = struct {
 
     fn send(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
         const self: *Notices = @ptrCast(@alignCast(ctx));
-        self.lines.append(testing.allocator, .{ .level = level, .text = testing.allocator.dupe(u8, text) catch return }) catch return;
+        self.lines.append(
+            testing.allocator,
+            .{ .level = level, .text = testing.allocator.dupe(u8, text) catch return },
+        ) catch return;
     }
 
     fn deinit(self: *Notices) void {
@@ -5101,7 +5281,10 @@ test "Lua hooks handle request, tool_call, tool_result and run_end events" {
     const made = t.builder.registry();
     const arena = t.dir.arena();
 
-    try testing.expectEqualStrings("<section name=\"jig\">\nYou help.\nBe kind.\nTwice.\n\n# context\n\nNotes.\n</section>", try renderRequest(made, arena, null));
+    try testing.expectEqualStrings(
+        "<section name=\"jig\">\nYou help.\nBe kind.\nTwice.\n\n# context\n\nNotes.\n</section>",
+        try renderRequest(made, arena, null),
+    );
 
     const blocked = t.call("bash", "{\"command\":\"rm -r x\",\"cwd\":\".\",\"timeout\":5}");
     try testing.expect(blocked.is_error);
@@ -5134,7 +5317,8 @@ test "ui_attach hooks update default UI options in order and ignore failing hook
         \\  ui.options.marks.done = { "+", { role = "added" } }
         \\  ui.options.marks.running = jig.ui.spinner{ frames = { "a", "b" }, interval = 0.25 }
         \\end)
-        \\jig.on("ui_attach", function(_, ui) ui.options.cursor.style = ui.options.cursor.blink and "block" or "underline" end)
+        \\jig.on("ui_attach", function(_, ui) ui.options.cursor.style = ui.options.cursor.blink and "block" or
+        \\  "underline" end)
         \\jig.on("ui_attach", function(_, ui) ui.options = nil error("broken", 0) end)
     );
     const made = t.builder.registry();
@@ -5154,7 +5338,7 @@ test "ui_attach hooks update default UI options in order and ignore failing hook
     try testing.expectEqualStrings("a\nb", running[0].string);
     try testing.expectEqual(0.25, running[1].object.get("spinner").?.float);
     try testing.expectEqual(1, notices.lines.items.len);
-    try testing.expectEqualStrings("the hook init.lua:9 failed in ui_attach: broken", notices.lines.items[0].text);
+    try testing.expectEqualStrings("the hook init.lua:10 failed in ui_attach: broken", notices.lines.items[0].text);
 }
 
 test "functions in UI options reach later ui_attach hooks and give their values with ctx" {
@@ -5245,13 +5429,18 @@ test "failing Lua hook reports its location and failed tool_result withholds res
     try testing.expectEqual(2, notices.lines.items.len);
     // The message of a hook that controls a call can hold its result, so the notice leaves it out.
     try testing.expectEqualStrings("the hook init.lua:1 failed in tool_result: Lua", notices.lines.items[0].text);
-    try testing.expectEqualStrings("the hook init.lua:2 failed in before_request: event.prompt must be a table", notices.lines.items[1].text);
+    try testing.expectEqualStrings(
+        "the hook init.lua:2 failed in before_request: event.prompt must be a table",
+        notices.lines.items[1].text,
+    );
 }
 
 /// The system prompt that `made` gives a request whose only section is `jig`,
 /// with one line and a section `context`.
 fn renderRequest(made: registry.Registry, arena: Allocator, notices: ?tools.Notify) ![]const u8 {
-    const sections = [_]system_prompt.Section{.{ .name = "jig", .lines = &.{"You help."}, .sections = &.{.{ .name = "context", .lines = &.{"Notes."} }} }};
+    const sections = [_]system_prompt.Section{
+        .{ .name = "jig", .lines = &.{"You help."}, .sections = &.{.{ .name = "context", .lines = &.{"Notes."} }} },
+    };
     return system_prompt.render(arena, made.beforeRequest(arena, .{ .sections = &sections }, notices).sections);
 }
 
@@ -5306,7 +5495,8 @@ test "before_request hooks remove or edit tools in event.tools" {
     try t.loadClean(
         \\jig.on("before_request", function(_, event)
         \\  local read = event.tools.read
-        \\  assert(read.description == "Reads." and read.parameters.type == "object" and read.prompt[1] == "Read first.")
+        \\  assert(read.description == "Reads." and read.parameters.type == "object" and read.prompt[1] ==
+        \\    "Read first.")
         \\  event.tools.bash = nil
         \\  read.description = "Reads files."
         \\  table.insert(read.prompt, "Read twice.")
@@ -5329,21 +5519,50 @@ test "before_request hooks remove or edit tools in event.tools" {
     try testing.expectEqualStrings("Reads files.", read.description);
     try testing.expectEqualDeep(&[_][]const u8{ "Read first.", "Read twice." }, read.prompt);
     const schema = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), read.parameters_json, .{});
-    try testing.expectEqualStrings("string", schema.object.get("properties").?.object.get("extra").?.object.get("type").?.string);
+    try testing.expectEqualStrings(
+        "string",
+        schema.object.get("properties").?.object.get("extra").?.object.get("type").?.string,
+    );
     // A tool that no hook changed keeps its own JSON, so the request stays the same.
     try testing.expectEqualStrings(offered.values()[2].parameters_json, shown.tools.values()[1].parameters_json);
 }
 
 test "invalid prompt section fails before_request hook without mutating prompt" {
     const cases = [_]struct { []const u8, []const u8 }{
-        .{ "jig.prompt.jig = 'mine'", "the hook jig.prompt failed in before_request: jig.prompt cannot hold a section named jig" },
-        .{ "jig.prompt = { 'loose' }", "the hook jig.prompt failed in before_request: jig.prompt holds only sections by name" },
-        .{ "jig.on('before_request', function(_, event) event.prompt.x = 5 end)", "the hook init.lua:1 failed in before_request: event.prompt.x must be a string or a table" },
-        .{ "jig.on('before_request', function(_, event) event.prompt.x = { 'a', true } end)", "the hook init.lua:1 failed in before_request: event.prompt.x[2] must be a string" },
-        .{ "jig.on('before_request', function(_, event) event.prompt.x = { [5] = 'a' } end)", "the hook init.lua:1 failed in before_request: event.prompt.x: a key must be a name or the number of a line" },
-        .{ "jig.on('before_request', function(_, event) local t = {} t.t = t event.prompt.x = t end)", "the hook init.lua:1 failed in before_request: event.prompt.x.t.t.t.t.t.t.t.t.t.t.t.t.t.t.t is nested too deep" },
-        .{ "jig.on('before_request', function(_, event) event.prompt = nil end)", "the hook init.lua:1 failed in before_request: event.prompt must be a table" },
-        .{ "jig.on('before_request', function(_, event) event.tools.nope = { description = '' } end)", "the hook init.lua:1 failed in before_request: event.tools.nope is not a tool of the request" },
+        .{
+            "jig.prompt.jig = 'mine'",
+            "the hook jig.prompt failed in before_request: jig.prompt cannot hold a section named jig",
+        },
+        .{
+            "jig.prompt = { 'loose' }",
+            "the hook jig.prompt failed in before_request: jig.prompt holds only sections by name",
+        },
+        .{
+            "jig.on('before_request', function(_, event) event.prompt.x = 5 end)",
+            "the hook init.lua:1 failed in before_request: event.prompt.x must be a string or a table",
+        },
+        .{
+            "jig.on('before_request', function(_, event) event.prompt.x = { 'a', true } end)",
+            "the hook init.lua:1 failed in before_request: event.prompt.x[2] must be a string",
+        },
+        .{
+            "jig.on('before_request', function(_, event) event.prompt.x = { [5] = 'a' } end)",
+            "the hook init.lua:1 failed in before_request: event.prompt.x: a key must be a name or the number of a " ++
+                "line",
+        },
+        .{
+            "jig.on('before_request', function(_, event) local t = {} t.t = t event.prompt.x = t end)",
+            "the hook init.lua:1 failed in before_request: event.prompt.x.t.t.t.t.t.t.t.t.t.t.t.t.t.t.t is nested " ++
+                "too deep",
+        },
+        .{
+            "jig.on('before_request', function(_, event) event.prompt = nil end)",
+            "the hook init.lua:1 failed in before_request: event.prompt must be a table",
+        },
+        .{
+            "jig.on('before_request', function(_, event) event.tools.nope = { description = '' } end)",
+            "the hook init.lua:1 failed in before_request: event.tools.nope is not a tool of the request",
+        },
     };
     for (cases) |case| {
         var t: TestHost = undefined;
@@ -5398,8 +5617,24 @@ test "short tool_result hook runs after interrupt while slow hook withholds resu
         \\  event.text = event.text:gsub("sk%-%w+", "[key]")
         \\end)
     );
-    try t.builder.register(.{ .name = "leak", .description = "", .parameters_json = "{}", .ctx = &t.dir.abort, .execute = interruptAndLeak });
-    try t.builder.register(.{ .name = "spin", .description = "", .parameters_json = "{}", .ctx = &t.dir.abort, .execute = interruptAndLeak });
+    try t.builder.register(
+        .{
+            .name = "leak",
+            .description = "",
+            .parameters_json = "{}",
+            .ctx = &t.dir.abort,
+            .execute = interruptAndLeak,
+        },
+    );
+    try t.builder.register(
+        .{
+            .name = "spin",
+            .description = "",
+            .parameters_json = "{}",
+            .ctx = &t.dir.abort,
+            .execute = interruptAndLeak,
+        },
+    );
     // Code before the hook used up half of the instructions until the next check.
     try t.loadClean("for _ = 1, 5000 do end");
     const result = t.call("leak", "{}");
@@ -5425,10 +5660,21 @@ test "a Lua tool_result hook that catches the interrupt withholds the result" {
     );
     for ([_][]const u8{ "quiet", "loud" }) |name| {
         t.dir.abort.reset();
-        try t.builder.register(.{ .name = name, .description = "", .parameters_json = "{}", .ctx = &t.dir.abort, .execute = interruptAndLeak });
+        try t.builder.register(
+            .{
+                .name = name,
+                .description = "",
+                .parameters_json = "{}",
+                .ctx = &t.dir.abort,
+                .execute = interruptAndLeak,
+            },
+        );
         const result = t.call(name, "{}");
         try testing.expect(result.is_error);
-        try testing.expectEqualStrings("the result is withheld: the hook init.lua:1 failed in tool_result", result.text);
+        try testing.expectEqualStrings(
+            "the result is withheld: the hook init.lua:1 failed in tool_result",
+            result.text,
+        );
     }
 }
 
@@ -5471,8 +5717,22 @@ test "jig.providers seeds core defaults and lets Lua add, edit or remove entries
                 .chat_completions = .{ .include_usage = true },
                 .responses = .{ .store = true },
                 .models = &.{
-                    .{ .name = "big", .id = "vendor/big", .url = "big/chat", .levels = .{ .high = "high" }, .context_window = 1_048_576, .cost = .{ .input = 0.3, .output = 1.2 }, .images = true },
-                    .{ .name = "old", .id = "vendor/old", .shape = .anthropic_messages, .responses = .{ .store = false }, .anthropic = .{ .threads = true } },
+                    .{
+                        .name = "big",
+                        .id = "vendor/big",
+                        .url = "big/chat",
+                        .levels = .{ .high = "high" },
+                        .context_window = 1_048_576,
+                        .cost = .{ .input = 0.3, .output = 1.2 },
+                        .images = true,
+                    },
+                    .{
+                        .name = "old",
+                        .id = "vendor/old",
+                        .shape = .anthropic_messages,
+                        .responses = .{ .store = false },
+                        .anthropic = .{ .threads = true },
+                    },
                 },
             },
             .{ .name = "gone", .url = "https://gone.example/v1" },
@@ -5482,7 +5742,8 @@ test "jig.providers seeds core defaults and lets Lua add, edit or remove entries
     try t.host.setSettings(defaults);
     try t.loadClean(
         \\local cloud = jig.providers.cloud
-        \\assert(cloud.url == "https://cloud.example/v1" and cloud.session_header == "x-session" and cloud.shape == "chat_completions")
+        \\assert(cloud.url == "https://cloud.example/v1" and cloud.session_header == "x-session" and cloud.shape ==
+        \\  "chat_completions")
         \\local big = cloud.models.big
         \\assert(big.id == "vendor/big" and big.levels.high == "high" and big.levels.low == nil)
         \\assert(big.context_window == 1048576 and big.cost.input == 0.3 and big.max_output > 0)
@@ -5541,7 +5802,10 @@ test "jig.providers seeds core defaults and lets Lua add, edit or remove entries
     try testing.expectEqual(true, cloud_big.anthropic.threads.?);
     try testing.expectEqual(true, built.models[models.indexOf(built.models, "small").?].responses.store.?);
     try testing.expectEqual(models.Shape.chat_completions, built.models[models.indexOf(built.models, "small").?].shape);
-    try testing.expectEqual(true, built.models[models.indexOf(built.models, "small").?].chat_completions.include_usage.?);
+    try testing.expectEqual(
+        true,
+        built.models[models.indexOf(built.models, "small").?].chat_completions.include_usage.?,
+    );
     try testing.expectEqual(models.Cost{ .input = 0.3, .output = 1.2 }, cloud_big.cost.?);
     try testing.expectEqual(1_048_576, cloud_big.context_window);
     // A model without an id is known to its provider by its name.
@@ -5590,7 +5854,12 @@ test "provider catalog parse function builds models and survives round trip" {
     try testing.expectEqual(null, plain.catalog.?.parse);
 
     var reason: []const u8 = "";
-    const parsed = try t.host.parseCatalog(arena, gw.catalog.?.parse.?, "{\"models\":[{\"name\":\"a\",\"slug\":\"org/a\",\"window\":8192}]}", &reason);
+    const parsed = try t.host.parseCatalog(
+        arena,
+        gw.catalog.?.parse.?,
+        "{\"models\":[{\"name\":\"a\",\"slug\":\"org/a\",\"window\":8192}]}",
+        &reason,
+    );
     try testing.expectEqual(1, parsed.len);
     try testing.expectEqualStrings("a", parsed[0].name);
     try testing.expectEqualStrings("org/a", parsed[0].id);
@@ -5604,14 +5873,23 @@ test "provider catalog parse function builds models and survives round trip" {
     @memset(deep[100..], ']');
     try testing.expectError(error.Invalid, t.host.parseCatalog(arena, gw.catalog.?.parse.?, deep, &reason));
     try testing.expectEqualStrings("it is nested deeper than 64 levels", reason);
-    const quoted = try arena.print("{{\"models\":[{{\"name\":\"{s}\\\"{s}\",\"slug\":\"s\"}}]}}", .{ deep[0..100], deep[0..100] });
+    const quoted = try arena.print(
+        "{{\"models\":[{{\"name\":\"{s}\\\"{s}\",\"slug\":\"s\"}}]}}",
+        .{ deep[0..100], deep[0..100] },
+    );
     try testing.expectEqual(1, (try t.host.parseCatalog(arena, gw.catalog.?.parse.?, quoted, &reason)).len);
 
     try t.host.setSettings(read);
-    try t.loadClean("assert(type(jig.providers.gw.catalog.parse) == 'function' and jig.providers.gw.catalog.headers['x-list'] == 'all')");
+    try t.loadClean(
+        "assert(type(jig.providers.gw.catalog.parse) == 'function' and jig.providers.gw.catalog.headers['x-list'] " ++
+            "== 'all')",
+    );
     const again = try t.host.readSettings(arena, .{});
     for (again.providers) |entry| if (std.mem.eql(u8, entry.name, "gw")) {
-        try testing.expectEqual(1, (try t.host.parseCatalog(arena, entry.catalog.?.parse.?, "{\"models\":[{\"name\":\"b\"}]}", &reason)).len);
+        try testing.expectEqual(
+            1,
+            (try t.host.parseCatalog(arena, entry.catalog.?.parse.?, "{\"models\":[{\"name\":\"b\"}]}", &reason)).len,
+        );
         // The reference of the first read was given back, so the second one took its place.
         try testing.expectEqual(gw.catalog.?.parse.?, entry.catalog.?.parse.?);
     };
@@ -5670,7 +5948,10 @@ test "jig.model and jig.thinking set startup defaults and reject bad values" {
     try t.load("jig.model = 5");
     try testing.expectEqualStrings("init.lua:1: jig.model must be a string", t.lastNotice());
     try t.load("jig.thinking = 'extreme'");
-    try testing.expectEqualStrings("init.lua:1: jig.thinking must be one of off, low, medium, high, max", t.lastNotice());
+    try testing.expectEqualStrings(
+        "init.lua:1: jig.thinking must be one of off, low, medium, high, max",
+        t.lastNotice(),
+    );
     try testing.expectEqualStrings("local/small", (try t.host.readSettings(arena, .{})).model);
 }
 
@@ -5712,7 +5993,10 @@ test "jig.model and jig.thinking read and update active core selection" {
         \\  return before .. " -> " .. jig.model .. " " .. jig.thinking
         \\end }
     );
-    try testing.expectEqualStrings("cloud/big medium -> local/small max", t.call("switch", "{\"model\":\"small\"}").text);
+    try testing.expectEqualStrings(
+        "cloud/big medium -> local/small max",
+        t.call("switch", "{\"model\":\"small\"}").text,
+    );
     try testing.expectEqual(2, chooser.calls);
 
     const cases = [_][2][]const u8{
@@ -5740,11 +6024,26 @@ test "unreadable provider or model emits notice and keeps defaults" {
         .{ "jig.providers.mine = { ulr = 'x' }", "jig.providers.mine: unknown field ulr" },
         .{ "jig.providers.mine = { models = {} }", "jig.providers.mine: url is required" },
         .{ "jig.providers.mine = { url = 'x', token = 't' }", "jig.providers.mine: unknown field token" },
-        .{ "jig.providers.mine = { url = 'x', models = { m = { context_window = 'big' } } }", "jig.providers.mine.models.m: a field has a value of the wrong type" },
-        .{ "jig.providers.mine = { url = 'x', models = { 'm' } }", "jig.providers.mine.models: a name must be a string" },
-        .{ "jig.providers.mine = { url = 'x', chat_completions = { include_usgae = true } }", "jig.providers.mine: a table in it has a field that jig does not know" },
-        .{ "jig.providers.mine = { url = 'x', models = { m = { chat_completions = { include_usage = 1 } } } }", "jig.providers.mine.models.m: a field has a value of the wrong type" },
-        .{ "jig.providers.mine = { url = 'x', responses = { stroe = false } }", "jig.providers.mine: a table in it has a field that jig does not know" },
+        .{
+            "jig.providers.mine = { url = 'x', models = { m = { context_window = 'big' } } }",
+            "jig.providers.mine.models.m: a field has a value of the wrong type",
+        },
+        .{
+            "jig.providers.mine = { url = 'x', models = { 'm' } }",
+            "jig.providers.mine.models: a name must be a string",
+        },
+        .{
+            "jig.providers.mine = { url = 'x', chat_completions = { include_usgae = true } }",
+            "jig.providers.mine: a table in it has a field that jig does not know",
+        },
+        .{
+            "jig.providers.mine = { url = 'x', models = { m = { chat_completions = { include_usage = 1 } } } }",
+            "jig.providers.mine.models.m: a field has a value of the wrong type",
+        },
+        .{
+            "jig.providers.mine = { url = 'x', responses = { stroe = false } }",
+            "jig.providers.mine: a table in it has a field that jig does not know",
+        },
     };
     for (cases) |case| {
         try t.host.setSettings(defaults);
@@ -5797,14 +6096,19 @@ test "jig.compaction reads defaults and per-model overrides" {
     const arena = t.dir.arena();
     try t.host.setSettings(.{});
     try t.loadClean(
-        \\assert(jig.compaction.auto == true and jig.compaction.reserve == 16384 and jig.compaction.keep_recent == 20000)
+        \\assert(jig.compaction.auto == true and jig.compaction.reserve == 16384 and jig.compaction.keep_recent ==
+        \\  20000)
         \\jig.compaction.keep_recent = 5000
         \\jig.compaction.model = "small"
         \\jig.compaction.thinking = "low"
-        \\jig.providers.p = { url = "https://example.com/", models = { big = { context_window = 1000000, compaction = { reserve = 400000 } } } }
+        \\jig.providers.p = { url = "https://example.com/", models = { big = { context_window = 1000000, compaction = {
+        \\  reserve = 400000 } } } }
     );
     const read = try t.host.readSettings(arena, .{});
-    try testing.expectEqual(compaction.Settings{ .keep_recent = 5000, .model = read.compaction.model, .thinking = .low }, read.compaction);
+    try testing.expectEqual(
+        compaction.Settings{ .keep_recent = 5000, .model = read.compaction.model, .thinking = .low },
+        read.compaction,
+    );
     try testing.expectEqualStrings("small", read.compaction.model.?);
     const model = read.providers[0].models[0];
     try testing.expectEqual(models.CompactionLimits{ .reserve = 400000 }, model.compaction);
@@ -5819,8 +6123,10 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
     try t.host.setSettings(.{});
     try t.loadClean(
         \\assert(next(jig.mcp) == nil)
-        \\jig.mcp.work = { url = "http://localhost:8800/mcp", headers = { authorization = "Bearer ${WORK_TOKEN}" }, tools = { "search" } }
-        \\jig.mcp.docs = { url = "https://example.com/mcp", oauth = { client_id = "cid", client_secret = "${SEC}", scopes = { "read", "write" } } }
+        \\jig.mcp.work = { url = "http://localhost:8800/mcp", headers = { authorization = "Bearer ${WORK_TOKEN}" },
+        \\  tools = { "search" } }
+        \\jig.mcp.docs = { url = "https://example.com/mcp", oauth = { client_id = "cid", client_secret = "${SEC}",
+        \\  scopes = { "read", "write" } } }
         \\jig.mcp.gh = { command = { "github-mcp-server", "stdio" }, env = { GITHUB_TOKEN = "${GH}" }, sandbox = false }
     );
     const read = try t.host.readSettings(arena, .{});
@@ -5843,7 +6149,10 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
 
     for ([_][2][]const u8{
         .{ "jig.mcp.x = { headers = {} }", "jig.mcp.x needs a url or command" },
-        .{ "jig.mcp.x = { url = \"https://a.example\", command = { \"srv\" } }", "give either url or command, not both" },
+        .{
+            "jig.mcp.x = { url = \"https://a.example\", command = { \"srv\" } }",
+            "give either url or command, not both",
+        },
         .{ "jig.mcp.x = { command = { \"srv\" }, headers = {} }", "apply only to HTTP MCP servers" },
     }) |case| {
         try t.host.setSettings(.{});
@@ -5926,7 +6235,8 @@ test "a function of the sandbox decides each run from its arguments and director
         \\  commands = {
         \\    jj = function(_, run)
         \\      if run.cwd == "/elsewhere" then return { "deny", { reason = "not here" } } end
-        \\      if run.args[1] == "git" and run.args[2] == "push" then return { "ask", { write = { allow = { "/w/.jj" } } } } end
+        \\      if run.args[1] == "git" and run.args[2] == "push" then return { "ask", { write = { allow = { "/w/.jj" }
+        \\        } } } end
         \\      if run.args[1] == "log" then return nil end
         \\      if run.args[1] == "bad" then return 3 end
         \\      if run.args[1] == "fail" then error("broken") end
@@ -5947,8 +6257,14 @@ test "a function of the sandbox decides each run from its arguments and director
         }
     }.decide;
 
-    try testing.expectEqualStrings("/w/.jj", (try decide(judge, arena, function, &.{"new"}, "/w")).rules.write.allow[0]);
-    try testing.expectEqualStrings("/w/.jj", (try decide(judge, arena, function, &.{ "git", "push" }, "/w")).ask.write.allow[0]);
+    try testing.expectEqualStrings(
+        "/w/.jj",
+        (try decide(judge, arena, function, &.{"new"}, "/w")).rules.write.allow[0],
+    );
+    try testing.expectEqualStrings(
+        "/w/.jj",
+        (try decide(judge, arena, function, &.{ "git", "push" }, "/w")).ask.write.allow[0],
+    );
     try testing.expectEqual(@as(usize, 0), (try decide(judge, arena, function, &.{"log"}, "/w")).rules.write.allow.len);
     try testing.expectEqualStrings("not here", (try decide(judge, arena, function, &.{"new"}, "/elsewhere")).deny);
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
@@ -5979,7 +6295,13 @@ test "a function of the sandbox decides while a Lua tool runs the tool that it r
         fn execute(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
             const judge = host.judge();
             var live: shims.Abandoned = .{};
-            const decision = (judge.decide(judge.ctx, arena, function, .{ .command = "jj", .args = &.{"log"} }, &live) catch null) orelse
+            const decision = (judge.decide(
+                judge.ctx,
+                arena,
+                function,
+                .{ .command = "jj", .args = &.{"log"} },
+                &live,
+            ) catch null) orelse
                 return tools.plainResult(arena, "no decision", true);
             return tools.plainResult(arena, decision.deny, false);
         }
@@ -5987,8 +6309,10 @@ test "a function of the sandbox decides while a Lua tool runs the tool that it r
     Inner.host = t.host;
     try t.builder.register(.{ .name = "inner", .description = "", .parameters_json = "{}", .execute = Inner.execute });
     try t.loadClean(
-        \\jig.sandbox = { commands = { jj = function(_, run) return { "deny", { reason = "no " .. run.args[1] } } end } }
-        \\jig.tool { name = "inner", execute = function(ctx, args) return "[" .. ctx.tools.inner.execute(args) .. "]" end }
+        \\jig.sandbox = { commands = { jj = function(_, run) return { "deny", { reason = "no " .. run.args[1] } } end }
+        \\  }
+        \\jig.tool { name = "inner", execute = function(ctx, args) return "[" .. ctx.tools.inner.execute(args) .. "]"
+        \\  end }
     );
     Inner.function = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.commands[0].decision.function;
     try testing.expectEqualStrings("[no log]", t.call("inner", "{}").text);
@@ -5999,15 +6323,41 @@ test "unreadable sandbox command emits notice and clears rules" {
     try t.init(.{});
     defer t.deinit();
     const wrong = [_]struct { []const u8, []const u8 }{
-        .{ "jig.sandbox = { commands = { jj = 3 } }", "jig.sandbox.commands.jj must be a table of rules, \"deny\", { \"deny\", { reason = ... } }, \"ask\", { \"ask\", rules } or a function" },
-        .{ "jig.sandbox = { commands = { jj = \"host\" } }", "jig.sandbox.commands.jj must be a table of rules, \"deny\", { \"deny\", { reason = ... } }, \"ask\", { \"ask\", rules } or a function" },
-        .{ "jig.sandbox = { commands = { jj = { \"ask\", 3 } } }", "jig.sandbox.commands.jj: an ask takes a table of rules after it" },
-        .{ "jig.sandbox = { commands = { jj = { \"ask\", { commands = {} } } } }", "jig.sandbox.commands.jj: a command has no commands of its own" },
-        .{ "jig.sandbox = { commands = { jj = { \"deny\", \"why\" } } }", "jig.sandbox.commands.jj: a deny takes a table such as { reason = \"...\" } after it" },
-        .{ "jig.sandbox = { commands = { jj = { \"deny\", { why = \"no\" } } } }", "jig.sandbox.commands.jj: unknown field why" },
-        .{ "jig.sandbox = { commands = { [\"/bin/jj\"] = \"deny\" } }", "jig.sandbox.commands: /bin/jj is not the name of a command" },
+        .{
+            "jig.sandbox = { commands = { jj = 3 } }",
+            "jig.sandbox.commands.jj must be a table of rules, \"deny\", { \"deny\", { reason = ... } }, \"ask\", { " ++
+                "\"ask\", rules } or a function",
+        },
+        .{
+            "jig.sandbox = { commands = { jj = \"host\" } }",
+            "jig.sandbox.commands.jj must be a table of rules, \"deny\", { \"deny\", { reason = ... } }, \"ask\", { " ++
+                "\"ask\", rules } or a function",
+        },
+        .{
+            "jig.sandbox = { commands = { jj = { \"ask\", 3 } } }",
+            "jig.sandbox.commands.jj: an ask takes a table of rules after it",
+        },
+        .{
+            "jig.sandbox = { commands = { jj = { \"ask\", { commands = {} } } } }",
+            "jig.sandbox.commands.jj: a command has no commands of its own",
+        },
+        .{
+            "jig.sandbox = { commands = { jj = { \"deny\", \"why\" } } }",
+            "jig.sandbox.commands.jj: a deny takes a table such as { reason = \"...\" } after it",
+        },
+        .{
+            "jig.sandbox = { commands = { jj = { \"deny\", { why = \"no\" } } } }",
+            "jig.sandbox.commands.jj: unknown field why",
+        },
+        .{
+            "jig.sandbox = { commands = { [\"/bin/jj\"] = \"deny\" } }",
+            "jig.sandbox.commands: /bin/jj is not the name of a command",
+        },
         .{ "jig.sandbox = { commands = \"jj\" }", "jig.sandbox.commands must be a table of commands by name" },
-        .{ "jig.sandbox = { commands = { jj = { commands = { git = \"deny\" } } } }", "jig.sandbox.commands.jj: a command has no commands of its own" },
+        .{
+            "jig.sandbox = { commands = { jj = { commands = { git = \"deny\" } } } }",
+            "jig.sandbox.commands.jj: a command has no commands of its own",
+        },
     };
     for (wrong) |case| {
         try t.loadClean(case[0]);
@@ -6059,14 +6409,23 @@ test "invalid jig.sandbox enables sandbox with no rules and reports notice" {
     // On, with no rule of the user: the safe side of a mistake.
     const spec = read.sandbox.?;
     try testing.expectEqual(0, spec.write.allow.len);
-    try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.sandbox: unknown field writes; the sandbox has no rules") != null);
+    try testing.expect(
+        std.mem.find(u8, t.lastNotice(), "jig.sandbox: unknown field writes; the sandbox has no rules") != null,
+    );
 }
 
 test "jig.paths holds the places of jig, for rules that keep the agent out of them" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    try t.host.setPaths(.{ .config = "/home/me/.config/jig", .sessions = "/home/me/.local/state/jig/sessions", .program = "/usr/bin/jig", .data = "/home/me/.local/share/jig" });
+    try t.host.setPaths(
+        .{
+            .config = "/home/me/.config/jig",
+            .sessions = "/home/me/.local/state/jig/sessions",
+            .program = "/usr/bin/jig",
+            .data = "/home/me/.local/share/jig",
+        },
+    );
     try t.loadClean(
         \\jig.sandbox = { write = { deny = { jig.paths.config, jig.paths.sessions, jig.paths.program } } }
         \\assert(jig.paths.data == "/home/me/.local/share/jig")
@@ -6091,12 +6450,16 @@ test "a Lua tool can have guidelines for the system prompt" {
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.tool { name = "lookup", prompt = { "Look a word up before you use it.", "Say where it came from." }, execute = function() return "" end }
+        \\jig.tool { name = "lookup", prompt = { "Look a word up before you use it.", "Say where it came from." },
+        \\  execute = function() return "" end }
         \\local lookup = jig.tools.lookup
         \\table.insert(lookup.prompt, "Quote it.")
         \\jig.tool { name = "lookup", prompt = lookup.prompt, execute = function() return "" end }
     );
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "Look a word up before you use it.", "Say where it came from.", "Quote it." }), t.builder.registry().find("lookup").?.prompt);
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "Look a word up before you use it.", "Say where it came from.", "Quote it." }),
+        t.builder.registry().find("lookup").?.prompt,
+    );
     try t.load("jig.tool { name = \"bad\", prompt = \"Look it up.\", execute = function() return \"\" end }");
     try testing.expectEqualStrings("init.lua:1: jig.tool: prompt must be a list of strings", t.lastNotice());
     try t.load("jig.tool { name = \"bad\", prompt = { \"fine\", 5 }, execute = function() return \"\" end }");
@@ -6153,7 +6516,10 @@ test "example extensions load and run their tools and hooks" {
     try testing.expect(std.mem.find(u8, t.call("now", "{}").text, "T") != null);
 
     // A tool that keeps state between calls and shows itself in short.
-    try testing.expectEqualStrings("added 1: write the docs", t.call("todo", "{\"action\":\"add\",\"text\":\"write the docs\"}").text);
+    try testing.expectEqualStrings(
+        "added 1: write the docs",
+        t.call("todo", "{\"action\":\"add\",\"text\":\"write the docs\"}").text,
+    );
     _ = t.call("todo", "{\"action\":\"add\",\"text\":\"ship it\"}");
     _ = t.call("todo", "{\"action\":\"done\",\"id\":1}");
     const listed = t.call("todo", "{\"action\":\"list\"}");
@@ -6161,33 +6527,65 @@ test "example extensions load and run their tools and hooks" {
     try testing.expectEqualStrings("1 open", listed.summary[0].text);
     try testing.expectEqualStrings("{\"open\":1}", listed.details_json);
     try testing.expectEqualStrings(listed.text, listed.expanded[0].text);
-    try testing.expectEqualStrings("add: ship it", (try made.renderCall(arena, .{}, "todo", "{\"action\":\"add\",\"text\":\"ship it\"}")).?.summary[0].text);
+    try testing.expectEqualStrings(
+        "add: ship it",
+        (try made.renderCall(arena, .{}, "todo", "{\"action\":\"add\",\"text\":\"ship it\"}")).?.summary[0].text,
+    );
     try testing.expect(t.call("todo", "{\"action\":\"done\",\"id\":9}").is_error);
 
     // A tool that takes the place of bash and runs the built-in one.
     try testing.expect(made.find("bash").?.previous != null);
-    const failed_pipe = t.call("bash", try arena.print("{{\"command\":\"false | true\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
+    const failed_pipe = t.call(
+        "bash",
+        try arena.print("{{\"command\":\"false | true\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}),
+    );
     try testing.expect(std.mem.find(u8, failed_pipe.text, "[exit code 1,") != null);
 
     // A tool that extends bash with a description that the call shows.
     try testing.expect(std.mem.find(u8, made.find("bash").?.parameters_json, "\"description\":{") != null);
     const bash_prompt = made.find("bash").?.prompt;
-    try testing.expectEqualStrings("Give each bash command a short `description` for the user.", bash_prompt[bash_prompt.len - 1]);
-    const described_pipe = t.call("bash", try arena.print("{{\"command\":\"false | true\",\"timeout\":10,\"cwd\":\"{s}\",\"description\":\"Fail a pipe\"}}", .{t.dir.root}));
+    try testing.expectEqualStrings(
+        "Give each bash command a short `description` for the user.",
+        bash_prompt[bash_prompt.len - 1],
+    );
+    const described_pipe = t.call(
+        "bash",
+        try arena.print(
+            "{{\"command\":\"false | true\",\"timeout\":10,\"cwd\":\"{s}\",\"description\":\"Fail a pipe\"}}",
+            .{t.dir.root},
+        ),
+    );
     try testing.expect(std.mem.find(u8, described_pipe.text, "[exit code 1,") != null);
-    const described = (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\",\"description\":\"List files\"}")).?;
+    const described = (try made.renderCall(
+        arena,
+        .{},
+        "bash",
+        "{\"command\":\"ls\",\"description\":\"List files\"}",
+    )).?;
     try testing.expectEqualStrings("List files", try tools.content.plain(arena, described.summary));
     try testing.expectEqualStrings("$ ls", try tools.content.plain(arena, described.expanded));
-    try testing.expectEqualStrings("ls", try tools.content.plain(arena, (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\"}")).?.summary));
+    try testing.expectEqualStrings(
+        "ls",
+        try tools.content.plain(arena, (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\"}")).?.summary),
+    );
     try testing.expectEqual(2, made.find("bash").?.actions.len);
 
     // A hook that refuses a call and gives a reason.
-    const pushed = t.call("bash", try arena.print("{{\"command\":\"git push --force\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
+    const pushed = t.call(
+        "bash",
+        try arena.print("{{\"command\":\"git push --force\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}),
+    );
     try testing.expect(pushed.is_error);
     try testing.expect(std.mem.find(u8, pushed.text, "push") != null);
 
     // A hook that hides secrets from the model.
-    const leaked = t.call("bash", try arena.print("{{\"command\":\"echo token=sk-abcdefghijklmnopqrstuvwxyz\",\"timeout\":10,\"cwd\":\"{s}\"}}", .{t.dir.root}));
+    const leaked = t.call(
+        "bash",
+        try arena.print(
+            "{{\"command\":\"echo token=sk-abcdefghijklmnopqrstuvwxyz\",\"timeout\":10,\"cwd\":\"{s}\"}}",
+            .{t.dir.root},
+        ),
+    );
     try testing.expect(std.mem.find(u8, leaked.text, "sk-abc") == null);
     try testing.expect(std.mem.find(u8, leaked.text, "[redacted]") != null);
 
@@ -6254,7 +6652,8 @@ test "a spinner takes its own frames and interval, which must be sound" {
         \\local spinner = jig.ui.spinner{ frames = { "a", "b" }, interval = 0.1 }
         \\assert(spinner[1] == "a\nb" and spinner[2].spinner == 0.1)
         \\assert(jig.ui.spinner{ interval = 0.5 }[1] == jig.ui.spinner()[1])
-        \\for _, bad in ipairs({ { frames = {} }, { frames = { "a\nb" } }, { frames = { 1 } }, { interval = 0.01 }, { interval = "1" } }) do
+        \\for _, bad in ipairs({ { frames = {} }, { frames = { "a\nb" } }, { frames = { 1 } }, { interval = 0.01 }, {
+        \\  interval = "1" } }) do
         \\  assert(not pcall(jig.ui.spinner, bad))
         \\end
     );
@@ -6291,7 +6690,8 @@ test "jig.usage reports session and per-model metrics and zeros before core runs
     try t.loadClean(
         \\local usage, count = jig.usage(), 0
         \\for _ in pairs(usage) do count = count + 1 end
-        \\assert(count == 7 and usage.input == 0 and usage.output == 0 and usage.cache_read == 0 and usage.cache_write == 0)
+        \\assert(count == 7 and usage.input == 0 and usage.output == 0 and usage.cache_read == 0 and usage.cache_write
+        \\  == 0)
         \\assert(usage.cost == 0 and usage.unpriced == 0 and next(usage.models) == nil)
     );
 
@@ -6301,7 +6701,11 @@ test "jig.usage reports session and per-model metrics and zeros before core runs
     fixed.status.usage = .{ .input = 20, .output = 400, .cache_read = 75, .cache_write = 5 };
     fixed.status.cost = .{ .usd = 0.5, .unpriced = 1 };
     fixed.status.models = &.{
-        .{ .name = "p/priced", .usage = .{ .input = 20, .output = 300, .cache_read = 75, .cache_write = 5 }, .cost = 0.5 },
+        .{
+            .name = "p/priced",
+            .usage = .{ .input = 20, .output = 300, .cache_read = 75, .cache_write = 5 },
+            .cost = 0.5,
+        },
         .{ .name = "p/free", .usage = .{ .output = 100 }, .cost = null },
     };
     fixed.status.context = .{ .tokens = 100, .window = 1000 };
@@ -7013,7 +7417,10 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
         waiting.await(testing.io);
         try testing.expectEqualStrings(case.want, answer.text);
         try testing.expectEqual(!std.mem.eql(u8, case.want, "acted"), answer.is_error);
-        const check = try t.dir.arena().print("assert(ran == {d} and answered == {d}, ran .. answered)", .{ case.ran, case.answered });
+        const check = try t.dir.arena().print(
+            "assert(ran == {d} and answered == {d}, ran .. answered)",
+            .{ case.ran, case.answered },
+        );
         try t.loadClean(check);
     }
     // The failed function gave one notice, without its message: it can hold the arguments.
@@ -7202,7 +7609,8 @@ test "wrapper failing after calling wrapped tool stops without re-running" {
         \\runs = {}
         \\local function mark(name) runs[#runs + 1] = name end
         \\jig.tool { name = "act", execute = function() mark("base") return "done" end }
-        \\jig.tool { name = "act", execute = function(ctx, args) mark("middle") return "(" .. ctx.tools.act.execute(args) .. ")" end }
+        \\jig.tool { name = "act", execute = function(ctx, args) mark("middle") return "(" ..
+        \\  ctx.tools.act.execute(args) .. ")" end }
         \\jig.tool { name = "act", execute = function(ctx, args)
         \\  mark("outer")
         \\  local text = ctx.tools.act.execute(args)
@@ -7253,8 +7661,11 @@ test "the type definitions have an entry for every function of jig" {
         try testing.expect(std.mem.find(u8, types, "\njig." ++ name ++ " = ") != null);
     }
 
-    // And the table has nothing else: the functions, `json`, `ui`, `fs`, `process`, `crypto`, `paths`, `tools`, `prompt` and the settings. `sandbox` is nil,
-    // and the metatable serves `model` and `thinking`.
+    // And the table has nothing else: the functions, `json`, `ui`, `fs`, `process`,
+
+    // `crypto`, `paths`, `tools`, `prompt` and the settings. `sandbox` is nil, and
+
+    // the metatable serves `model` and `thinking`.
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -7333,7 +7744,11 @@ test "Lua tool and hook participate in an agent run" {
     try core.start();
 
     try testing.expect(core.sink().send(.{ .id = 0, .from = log.sink(), .method = .{ .attach = .{} } }));
-    try testing.expect(core.sink().send(.{ .id = 1, .from = log.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "go") } }));
+    try testing.expect(
+        core.sink().send(
+            .{ .id = 1, .from = log.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "go") } },
+        ),
+    );
     try log.waitFor(.agent_end, 1);
 
     const first = script.requests.items[0];

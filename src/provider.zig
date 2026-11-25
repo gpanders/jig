@@ -319,13 +319,25 @@ pub const Diagnostics = struct {
 
 pub const Provider = struct {
     ctx: *anyopaque,
-    streamFn: *const fn (ctx: *anyopaque, request: Request, out: StreamSink, abort: *Latch, diagnostics: *Diagnostics) StreamError!Finish,
+    streamFn: *const fn (
+        ctx: *anyopaque,
+        request: Request,
+        out: StreamSink,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+    ) StreamError!Finish,
 
     /// Streams one reply to `out` and returns how it ended. Once `abort` is
     /// set, it should return `error.Aborted` soon; `out` may already have
     /// received part of the reply. After `error.Http`, `error.Provider` or an
     /// `other` finish, `diagnostics` may explain why.
-    pub fn stream(self: Provider, request: Request, out: StreamSink, abort: *Latch, diagnostics: *Diagnostics) StreamError!Finish {
+    pub fn stream(
+        self: Provider,
+        request: Request,
+        out: StreamSink,
+        abort: *Latch,
+        diagnostics: *Diagnostics,
+    ) StreamError!Finish {
         return self.streamFn(self.ctx, request, out, abort, diagnostics);
     }
 };

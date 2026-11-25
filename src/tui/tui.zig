@@ -110,12 +110,45 @@ const tui_actions = [_]TuiActionSpec{
     .{ .name = "page_down", .keys = &.{"pagedown"} },
     .{ .name = "new_session", .label = "New session", .description = "Start a fresh conversation" },
     .{ .name = "resume_session", .label = "Resume session", .description = "Switch to a saved session" },
-    .{ .name = "pick_model", .keys = &.{"ctrl+l"}, .label = "Change model", .description = "Select active model", .when = .has_models },
-    .{ .name = "pick_thinking", .label = "Change thinking level", .description = "Select reasoning effort", .when = .has_levels },
-    .{ .name = "toggle_expanded", .keys = &.{"ctrl+o"}, .label = "Toggle tool details", .description = "Expand or collapse tool calls" },
-    .{ .name = "toggle_thinking", .keys = &.{"shift+tab"}, .label = "Toggle thinking", .description = "Show or hide model thinking" },
-    .{ .name = "cycle_model", .keys = &.{"ctrl+p"}, .label = "Cycle model", .description = "Switch to next model", .when = .multi_models },
-    .{ .name = "cycle_level", .keys = &.{"ctrl+t"}, .label = "Cycle thinking level", .description = "Switch to next reasoning level", .when = .multi_levels },
+    .{
+        .name = "pick_model",
+        .keys = &.{"ctrl+l"},
+        .label = "Change model",
+        .description = "Select active model",
+        .when = .has_models,
+    },
+    .{
+        .name = "pick_thinking",
+        .label = "Change thinking level",
+        .description = "Select reasoning effort",
+        .when = .has_levels,
+    },
+    .{
+        .name = "toggle_expanded",
+        .keys = &.{"ctrl+o"},
+        .label = "Toggle tool details",
+        .description = "Expand or collapse tool calls",
+    },
+    .{
+        .name = "toggle_thinking",
+        .keys = &.{"shift+tab"},
+        .label = "Toggle thinking",
+        .description = "Show or hide model thinking",
+    },
+    .{
+        .name = "cycle_model",
+        .keys = &.{"ctrl+p"},
+        .label = "Cycle model",
+        .description = "Switch to next model",
+        .when = .multi_models,
+    },
+    .{
+        .name = "cycle_level",
+        .keys = &.{"ctrl+t"},
+        .label = "Cycle thinking level",
+        .description = "Switch to next reasoning level",
+        .when = .multi_levels,
+    },
     .{ .name = "command_palette", .keys = &.{"ctrl+shift+p"} },
     .{ .name = "restart", .keys = &.{"ctrl+shift+r"}, .label = "Restart", .description = "Restart the core process" },
     .{ .name = "suspend", .keys = &.{"ctrl+z"}, .label = "Suspend", .description = "Background jig" },
@@ -265,7 +298,11 @@ const PasteBuffer = struct {
         preview.scroll = editor.scroll;
         const text = self.text.items[0 .. self.text.items.len - (self.end -| 1)];
         const lines = self.newlines + @intFromBool(!std.mem.endsWith(u8, text, "\n"));
-        const label = try editor.pasteLabel(preview.gpa, text.len + 3 * self.tabs, lines) orelse return preview.insertPaste(text);
+        const label = try editor.pasteLabel(
+            preview.gpa,
+            text.len + 3 * self.tabs,
+            lines,
+        ) orelse return preview.insertPaste(text);
         defer preview.gpa.free(label);
         try preview.insert(label);
     }
@@ -274,7 +311,9 @@ const PasteBuffer = struct {
 /// The key that types `text`, a grapheme.
 fn keyOf(text: []const u8) vaxis.Key {
     const len = std.unicode.utf8ByteSequenceLength(text[0]) catch 1;
-    const codepoint = if (len == text.len) std.unicode.utf8Decode(text) catch std.unicode.replacement_character else vaxis.Key.multicodepoint;
+    const codepoint = if (len == text.len) std.unicode.utf8Decode(
+        text,
+    ) catch std.unicode.replacement_character else vaxis.Key.multicodepoint;
     return .{ .codepoint = codepoint, .text = text };
 }
 
@@ -806,7 +845,10 @@ pub const Tui = struct {
                         self.replaying = false;
                         if (self.ended_notice) |text| {
                             self.ended_notice = null;
-                            self.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .err, .text = text } }) catch |err| {
+                            self.transcript.items.append(
+                                self.gpa,
+                                .{ .notice = .{ .kind = .err, .text = text } },
+                            ) catch |err| {
                                 self.gpa.free(text);
                                 return err;
                             };
@@ -856,7 +898,10 @@ pub const Tui = struct {
                     } else update.deinit(self.gpa),
                     .notice => |notice| {
                         if (notice.kind == .err and self.view.working and self.failure == null) {
-                            self.failure = try self.gpa.dupe(u8, notice.text[0 .. std.mem.findScalar(u8, notice.text, '\n') orelse notice.text.len]);
+                            self.failure = try self.gpa.dupe(
+                                u8,
+                                notice.text[0 .. std.mem.findScalar(u8, notice.text, '\n') orelse notice.text.len],
+                            );
                         }
                         self.transcript.apply(update);
                     },
@@ -890,7 +935,17 @@ pub const Tui = struct {
                     else => {},
                 }
                 switch (tag) {
-                    .response, .session, .selection, .models, .usage, .bindings, .actions, .status, .options, .replay_end => {
+                    .response,
+                    .session,
+                    .selection,
+                    .models,
+                    .usage,
+                    .bindings,
+                    .actions,
+                    .status,
+                    .options,
+                    .replay_end,
+                    => {
                         try self.showChrome();
                         try self.animate();
                     },
@@ -946,7 +1001,9 @@ pub const Tui = struct {
                     .busy => try self.notify(busy),
                     // The core sent a notice with the reason.
                     .restart_failed => {},
-                    .session_failed => try self.notify(if (err.message.len > 0) err.message else "session operation failed"),
+                    .session_failed => try self.notify(
+                        if (err.message.len > 0) err.message else "session operation failed",
+                    ),
                     .unreadable => try self.notify("the core sent an answer that this UI cannot read"),
                     .not_primary => try self.notify("only the primary UI of the session can do that"),
                     // The action or the dialog ended before the key reached the core.
@@ -1149,7 +1206,11 @@ pub const Tui = struct {
         for (self.ctx.cmds.items) |command| switch (command) {
             .tick => |next| try self.timers.arm(next),
             .set_mouse_shape => |shape| self.next_shape = shape,
-            .copy_to_clipboard => |text| if (self.opened) try self.vx.copyToSystemClipboard(self.tty.writer(), text, self.gpa),
+            .copy_to_clipboard => |text| if (self.opened) try self.vx.copyToSystemClipboard(
+                self.tty.writer(),
+                text,
+                self.gpa,
+            ),
             else => {},
         };
     }
@@ -1288,7 +1349,11 @@ pub const Tui = struct {
         var next_arena: std.heap.ArenaAllocator = .init(self.gpa);
         errdefer next_arena.deinit();
         var problem: []const u8 = "";
-        const options = if (json.len == 0) tui_options.Options{} else tui_options.read(next_arena.allocator(), json, &problem) catch |err| switch (err) {
+        const options = if (json.len == 0) tui_options.Options{} else tui_options.read(
+            next_arena.allocator(),
+            json,
+            &problem,
+        ) catch |err| switch (err) {
             error.OutOfMemory => return err,
             error.Invalid => blk: {
                 try self.notify(try next_arena.allocator().print("the TUI's options: {s}", .{problem}));
@@ -1574,7 +1639,10 @@ pub const Tui = struct {
                         const id = try self.gpa.dupe(u8, choice.id);
                         errdefer self.gpa.free(id);
                         const cwd = try self.gpa.dupe(u8, choice.cwd);
-                        if (!self.canRequest() or !self.request(.{ .switch_session = .{ .id = id, .cwd = cwd } }, null)) {
+                        if (!self.canRequest() or !self.request(
+                            .{ .switch_session = .{ .id = id, .cwd = cwd } },
+                            null,
+                        )) {
                             self.gpa.free(id);
                             self.gpa.free(cwd);
                             try self.notify(busy);
@@ -1621,7 +1689,10 @@ pub const Tui = struct {
         const owned_name = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(owned_name);
         const owned_args = try self.gpa.dupe(u8, args_json);
-        if (!self.canRequest() or !self.request(.{ .run_action = .{ .name = owned_name, .args_json = owned_args } }, null)) {
+        if (!self.canRequest() or !self.request(
+            .{ .run_action = .{ .name = owned_name, .args_json = owned_args } },
+            null,
+        )) {
             self.gpa.free(owned_name);
             self.gpa.free(owned_args);
             try self.notify(busy);
@@ -1678,7 +1749,11 @@ pub const Tui = struct {
                     const is_compact = std.mem.eql(u8, action.name, actions.compact.name);
                     const label = try self.gpa.dupe(u8, action.label);
                     errdefer self.gpa.free(label);
-                    const detail = try formatPaletteDetail(self.gpa, self.keyForAction(action.name), action.description);
+                    const detail = try formatPaletteDetail(
+                        self.gpa,
+                        self.keyForAction(action.name),
+                        action.description,
+                    );
                     errdefer self.gpa.free(detail);
                     try items.append(self.gpa, .{ .label = label, .detail = detail });
                     if (is_compact) {
@@ -2068,7 +2143,11 @@ const Timers = struct {
             const due = self.armed.items[first];
             if (std.Io.Timestamp.now(self.io, .awake).durationTo(due.deadline).nanoseconds > 0) {
                 // Wakes early when a timer changes; a spurious wakeup only loops.
-                self.changed.waitTimeout(self.io, &self.mutex, .{ .deadline = .{ .raw = due.deadline, .clock = .awake } }) catch |err| switch (err) {
+                self.changed.waitTimeout(
+                    self.io,
+                    &self.mutex,
+                    .{ .deadline = .{ .raw = due.deadline, .clock = .awake } },
+                ) catch |err| switch (err) {
                     error.Canceled => return error.Canceled,
                     error.Timeout => {},
                 };
@@ -2235,14 +2314,22 @@ test "an open paste shows in the prompt before it ends" {
     try testing.expect(tui.dirty);
     try tui.draw(screen.win);
     var found = false;
-    for (0..10) |row| found = found or std.mem.startsWith(u8, try screen.row(@intCast(row), arena), "say hello    there ");
+    for (0..10) |row| found = found or std.mem.startsWith(
+        u8,
+        try screen.row(@intCast(row), arena),
+        "say hello    there ",
+    );
     try testing.expect(found);
     try testing.expectEqualStrings("say ", tui.editor.slice());
 
     try feed(tui, &.{"\r\r\r\r\r\r\r\r\r\r\r"});
     try tui.draw(screen.win);
     found = false;
-    for (0..10) |row| found = found or std.mem.startsWith(u8, try screen.row(@intCast(row), arena), "say [paste #1 +11 lines] ");
+    for (0..10) |row| found = found or std.mem.startsWith(
+        u8,
+        try screen.row(@intCast(row), arena),
+        "say [paste #1 +11 lines] ",
+    );
     try testing.expect(found);
 
     try feed(tui, &.{"\x1b[201~"});
@@ -2495,11 +2582,17 @@ fn defaultBindings() !protocol.core.Message {
     for (own_actions) |action| {
         for (action.keys) |key| {
             const name = try testing.allocator.print("tui:{s}", .{action.name});
-            try list.append(testing.allocator, .{ .id = @intCast(list.items.len + 1), .key = try dupe(key), .action = name });
+            try list.append(
+                testing.allocator,
+                .{ .id = @intCast(list.items.len + 1), .key = try dupe(key), .action = name },
+            );
         }
     }
     for (actions.defaults) |entry| {
-        try list.append(testing.allocator, .{ .id = @intCast(list.items.len + 1), .key = try dupe(entry[0]), .action = try dupe(entry[1]) });
+        try list.append(
+            testing.allocator,
+            .{ .id = @intCast(list.items.len + 1), .key = try dupe(entry[0]), .action = try dupe(entry[1]) },
+        );
     }
     return .{ .bindings = try list.toOwnedSlice(testing.allocator) };
 }
@@ -2590,7 +2683,10 @@ test "core bindings replace prior ones, latest key wins and function bindings fi
     try testing.expect(try tui.handle(ctrl('g')));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f5 } }));
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "mine.go", "" }), try harness.pressed(arena));
-    try testing.expectEqual(@as(u32, 52), harness.sent.requests.items[harness.sent.requests.items.len - 1].method.press);
+    try testing.expectEqual(
+        @as(u32, 52),
+        harness.sent.requests.items[harness.sent.requests.items.len - 1].method.press,
+    );
 }
 
 fn dialogOpen(dialog: dialogs_ui.Dialog) !protocol.core.Message {
@@ -2670,11 +2766,15 @@ test "an open dialog takes a paste, clicks and prompt keys without changing the 
     try screen.init(12, 40);
     defer screen.deinit();
     try tui.draw(screen.win);
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } }),
+    );
     try testing.expect(!tui.transcript.items.items[0].tool.open);
     const scroll = tui.view.bars.scroll_view.scroll;
     for ([_]vaxis.Mouse.Button{ .wheel_up, .wheel_down }) |button| {
-        try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = button, .mods = .{}, .type = .press } }));
+        try testing.expect(
+            try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = button, .mods = .{}, .type = .press } }),
+        );
     }
     try testing.expectEqualDeep(scroll, tui.view.bars.scroll_view.scroll);
     try testing.expect(tui.view.follow);
@@ -2863,7 +2963,10 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "new session");
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqual(std.meta.Tag(protocol.ui.Request.Method).new_session, std.meta.activeTag(lastMethod(&harness)));
+    try testing.expectEqual(
+        std.meta.Tag(protocol.ui.Request.Method).new_session,
+        std.meta.activeTag(lastMethod(&harness)),
+    );
     try harness.respond(.ok);
 }
 
@@ -3020,9 +3123,26 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     try harness.apply(.{ .options = try dupe("{\"editor\":{}}") });
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
 
-    try harness.apply(.{ .tool_call = .{ .id = try dupe("call"), .name = try dupe("bash"), .summary = try .init(gpa, &.{.{ .text = "ls" }}) } });
+    try harness.apply(
+        .{
+            .tool_call = .{
+                .id = try dupe("call"),
+                .name = try dupe("bash"),
+                .summary = try .init(gpa, &.{.{ .text = "ls" }}),
+            },
+        },
+    );
     try testing.expectEqual(@as(?u16, running_ms), animation.interval_ms);
-    try harness.apply(.{ .tool_result = .{ .call_id = try dupe("call"), .is_error = false, .summary = try .init(gpa, &.{}), .expanded = try .init(gpa, &.{}) } });
+    try harness.apply(
+        .{
+            .tool_result = .{
+                .call_id = try dupe("call"),
+                .is_error = false,
+                .summary = try .init(gpa, &.{}),
+                .expanded = try .init(gpa, &.{}),
+            },
+        },
+    );
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
 }
 
@@ -3247,7 +3367,10 @@ test "a prompt that the core has no room or no model for goes back to the editor
     try tui.editor.insert("draft");
     try harness.respond(.{ .err = .refused });
     try testing.expectEqualStrings("go\n\ndraft", tui.editor.slice());
-    try testing.expectEqualStrings("too many queued prompts; try again later", tui.transcript.items.items[1].notice.text);
+    try testing.expectEqualStrings(
+        "too many queued prompts; try again later",
+        tui.transcript.items.items[1].notice.text,
+    );
     try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
 
     tui.editor.clear();
@@ -3318,7 +3441,10 @@ test "an attach that finds another UI attached ends the TUI" {
     try tui.attach(sent.sink());
 
     const id = sent.requests.items[0].id;
-    try testing.expectError(error.AlreadyAttached, tui.handle(.{ .core = .{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = .already_attached } } } } }));
+    try testing.expectError(
+        error.AlreadyAttached,
+        tui.handle(.{ .core = .{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = .already_attached } } } } }),
+    );
 }
 
 test "full inbox refuses interrupt while preserving prompt and detach slot" {
@@ -3377,7 +3503,15 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try testing.expectEqual(1, next.count(.attach));
     try testing.expect(next.requests.items[0].method.attach.replay);
     const session: protocol.core.Session = .{ .model = try dupe("next"), .cwd = try dupe("/tmp") };
-    try testing.expect(try tui.handle(.{ .core = .{ .response = .{ .id = next.requests.items[0].id, .outcome = .{ .result = .{ .attach = session } } } } }));
+    try testing.expect(
+        try tui.handle(
+            .{
+                .core = .{
+                    .response = .{ .id = next.requests.items[0].id, .outcome = .{ .result = .{ .attach = session } } },
+                },
+            },
+        ),
+    );
     try testing.expectEqualStrings("next", tui.session.?.model);
     try harness.apply(.replay_start);
     try harness.apply(.{ .user_message = try dupe("earlier") });
@@ -3455,7 +3589,9 @@ test "ctrl+shift+r requests restart and exits TUI once answered" {
     try testing.expectEqual(1, harness.sent.count(.restart));
     try testing.expect(tui.outcome != .restart);
     const sent = harness.sent.requests.items[harness.sent.requests.items.len - 1];
-    try testing.expect(!try tui.handle(.{ .core = .{ .response = .{ .id = sent.id, .outcome = .{ .result = .restart } } } }));
+    try testing.expect(
+        !try tui.handle(.{ .core = .{ .response = .{ .id = sent.id, .outcome = .{ .result = .restart } } } }),
+    );
     try testing.expectEqual(.restart, tui.outcome);
 
     // If the core dies while a restart is in flight, restart_id clears so the next core accepts requests.
@@ -3488,7 +3624,10 @@ test "TUI attaches with default options and renders with core-returned options" 
     const tui = harness.tui;
     const attach = harness.sent.requests.items[0].method.attach;
     try testing.expectEqualStrings("tui", attach.name);
-    try testing.expectEqualStrings(try std.json.Stringify.valueAlloc(tui.look_arena.allocator(), tui_options.Options{}, .{}), attach.options);
+    try testing.expectEqualStrings(
+        try std.json.Stringify.valueAlloc(tui.look_arena.allocator(), tui_options.Options{}, .{}),
+        attach.options,
+    );
     // Oldest first, so that clear_prompt on the same key comes before quit.
     try testing.expectEqualStrings("quit", attach.actions[0].name);
     try testing.expectEqualStrings("clear_prompt", attach.actions[1].name);
@@ -3499,7 +3638,15 @@ test "TUI attaches with default options and renders with core-returned options" 
     try testing.expectEqualStrings("ctrl+z", suspends.keys[0]);
 
     try tui.attach(harness.sent.sink());
-    try harness.respond(.{ .attach = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp"), .options = try dupe("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"}}") } });
+    try harness.respond(
+        .{
+            .attach = .{
+                .model = try dupe("fake"),
+                .cwd = try dupe("/tmp"),
+                .options = try dupe("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"}}"),
+            },
+        },
+    );
     try testing.expectEqualStrings(">", tui.view.look.user.glyph);
     try testing.expectEqual(vaxis.Cell.CursorShape.block_blink, tui.view.look.cursor);
 
@@ -3509,16 +3656,29 @@ test "TUI attaches with default options and renders with core-returned options" 
     defer screen.deinit();
     try tui.draw(screen.win);
     try testing.expect(tui.view.last != null);
-    try harness.apply(.{ .options = try dupe("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"},\"footer\":[[\"ok\"]]}") });
+    try harness.apply(
+        .{ .options = try dupe("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"},\"footer\":[[\"ok\"]]}") },
+    );
     try testing.expect(tui.view.last != null);
     try testing.expectEqualStrings(">", tui.view.look.user.glyph);
     try testing.expect(tui.options.footer != null);
 
     try tui.attach(harness.sent.sink());
-    try harness.respond(.{ .attach = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp"), .options = try dupe("{\"cursor\":{\"style\":\"square\"}}") } });
+    try harness.respond(
+        .{
+            .attach = .{
+                .model = try dupe("fake"),
+                .cwd = try dupe("/tmp"),
+                .options = try dupe("{\"cursor\":{\"style\":\"square\"}}"),
+            },
+        },
+    );
     try testing.expectEqualStrings("\u{25b6}", tui.view.look.user.glyph);
     const items = tui.transcript.items.items;
-    try testing.expectEqualStrings("the TUI's options: cursor.style must be \"block\", \"beam\" or \"underline\"", items[items.len - 1].notice.text);
+    try testing.expectEqualStrings(
+        "the TUI's options: cursor.style must be \"block\", \"beam\" or \"underline\"",
+        items[items.len - 1].notice.text,
+    );
 }
 
 test "refused restart reports reason without exiting TUI" {
@@ -3538,7 +3698,10 @@ test "refused restart reports reason without exiting TUI" {
     try testing.expectEqual(1, harness.sent.count(.submit));
     try testing.expect(try tui.handle(restart_key));
     try harness.respond(.{ .err = .not_primary });
-    try testing.expectEqualStrings("only the primary UI of the session can do that", items.items[items.items.len - 1].notice.text);
+    try testing.expectEqualStrings(
+        "only the primary UI of the session can do that",
+        items.items[items.items.len - 1].notice.text,
+    );
     try testing.expect(tui.outcome != .restart);
 }
 
@@ -3770,7 +3933,9 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
     try harness.apply(.{ .status = .idle });
     try testing.expectEqual(ProgramStatus.State.working, tui.programStatus().state);
 
-    try harness.apply(.{ .notice = .{ .kind = .err, .text = try testing.allocator.dupe(u8, "rate limited\nretry later") } });
+    try harness.apply(
+        .{ .notice = .{ .kind = .err, .text = try testing.allocator.dupe(u8, "rate limited\nretry later") } },
+    );
     try harness.apply(.agent_end);
     try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .@"error", .msg = "rate limited" }));
 
@@ -3803,8 +3968,12 @@ test "a status with a long message goes to the terminal once" {
 }
 
 fn click(tui: *Tui, row: i16, col: i16) !void {
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = .{}, .type = .press } }));
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = .{}, .type = .release } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = .{}, .type = .press } }),
+    );
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = .{}, .type = .release } }),
+    );
 }
 
 test "clicking tool call header toggles it while clicks or drags in output do not" {
@@ -3821,9 +3990,15 @@ test "clicking tool call header toggles it while clicks or drags in output do no
     try testing.expect(tui.transcript.items.items[0].tool.open);
     try tui.draw(screen.win);
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 1, .button = .left, .mods = .{}, .type = .press } }));
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 6, .row = 1, .button = .left, .mods = .{}, .type = .drag } }));
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 6, .row = 1, .button = .left, .mods = .{}, .type = .release } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 4, .row = 1, .button = .left, .mods = .{}, .type = .press } }),
+    );
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 6, .row = 1, .button = .left, .mods = .{}, .type = .drag } }),
+    );
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 6, .row = 1, .button = .left, .mods = .{}, .type = .release } }),
+    );
     try testing.expect(tui.transcript.items.items[0].tool.open);
     try testing.expect(tui.view.selection != null);
     try tui.draw(screen.win);
@@ -3841,8 +4016,12 @@ test "clicking tool call header toggles it while clicks or drags in output do no
 }
 
 fn modClick(tui: *Tui, row: i16, col: i16, mods: vaxis.Mouse.Modifiers) !void {
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = mods, .type = .press } }));
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = mods, .type = .release } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = mods, .type = .press } }),
+    );
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = col, .row = row, .button = .left, .mods = mods, .type = .release } }),
+    );
 }
 
 test "a click with ctrl or alt held opens or closes a tool call from any of its rows" {
@@ -3879,17 +4058,25 @@ test "a drag with ctrl held gives each tool call it moves over the state that th
 
     // a; b and the box of its output; c
     const held: vaxis.Mouse.Modifiers = .{ .ctrl = true };
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = held, .type = .press } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = held, .type = .press } }),
+    );
     try testing.expect(items[0].tool.open);
     try tui.draw(screen.win);
     // a and its box; b and its box; c
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 4, .button = .left, .mods = held, .type = .drag } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 2, .row = 4, .button = .left, .mods = held, .type = .drag } }),
+    );
     try testing.expect(items[1].tool.open);
     try tui.draw(screen.win);
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 8, .button = .left, .mods = held, .type = .drag } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 2, .row = 8, .button = .left, .mods = held, .type = .drag } }),
+    );
     try testing.expect(items[2].tool.open);
     try tui.draw(screen.win);
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 8, .button = .left, .mods = held, .type = .release } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 2, .row = 8, .button = .left, .mods = held, .type = .release } }),
+    );
     for (items) |item| try testing.expect(item.tool.open);
     try testing.expect(tui.view.selection == null);
 }
@@ -3914,9 +4101,15 @@ test "wheel scrolling and key input preserve selection" {
     defer screen.deinit();
     try tui.draw(screen.win);
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 1, .button = .left, .mods = .{}, .type = .press } }));
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 6, .row = 1, .button = .left, .mods = .{}, .type = .drag } }));
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 6, .row = 1, .button = .wheel_up, .mods = .{}, .type = .press } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 4, .row = 1, .button = .left, .mods = .{}, .type = .press } }),
+    );
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 6, .row = 1, .button = .left, .mods = .{}, .type = .drag } }),
+    );
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 6, .row = 1, .button = .wheel_up, .mods = .{}, .type = .press } }),
+    );
     try testing.expect(tui.view.selection != null);
 
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'x' } }));
@@ -3929,7 +4122,10 @@ test "the selection stays on its items when a nested call comes in before them" 
     defer harness.deinit();
     const tui = harness.tui;
     try appendTool(tui);
-    try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "reply")) });
+    try tui.transcript.items.append(
+        testing.allocator,
+        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "reply")) },
+    );
     var screen: Fixture = undefined;
     try screen.init(12, 40);
     defer screen.deinit();
@@ -3938,7 +4134,16 @@ test "the selection stays on its items when a nested call comes in before them" 
     _ = try tui.handle(.{ .mouse = .{ .col = 6, .row = 2, .button = .left, .mods = .{}, .type = .drag } });
     try testing.expectEqual(1, tui.view.selection.?.anchor.item);
 
-    try harness.apply(.{ .tool_call = .{ .id = try dupe("child"), .parent = try dupe("call"), .name = try dupe("read"), .summary = .{} } });
+    try harness.apply(
+        .{
+            .tool_call = .{
+                .id = try dupe("child"),
+                .parent = try dupe("call"),
+                .name = try dupe("read"),
+                .summary = .{},
+            },
+        },
+    );
     try testing.expectEqual(3, tui.transcript.items.items.len);
     try testing.expect(tui.transcript.items.items[1] == .tool);
     try testing.expectEqual(2, tui.view.selection.?.anchor.item);
@@ -3956,20 +4161,32 @@ test "opening or closing items clears the selection" {
     defer screen.deinit();
     try tui.draw(screen.win);
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 0, .button = .left, .mods = .{}, .type = .press } }));
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 6, .row = 0, .button = .left, .mods = .{}, .type = .drag } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 4, .row = 0, .button = .left, .mods = .{}, .type = .press } }),
+    );
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 6, .row = 0, .button = .left, .mods = .{}, .type = .drag } }),
+    );
     try testing.expect(tui.view.selection != null);
     try testing.expect(try tui.handle(ctrl('o')));
     try testing.expect(tui.view.selection == null);
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 0, .button = .left, .mods = .{}, .type = .press } }));
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 6, .row = 0, .button = .left, .mods = .{}, .type = .drag } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 4, .row = 0, .button = .left, .mods = .{}, .type = .press } }),
+    );
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 6, .row = 0, .button = .left, .mods = .{}, .type = .drag } }),
+    );
     try testing.expect(tui.view.selection != null);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } } }));
     try testing.expect(tui.view.selection == null);
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 0, .button = .left, .mods = .{}, .type = .press } }));
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 6, .row = 0, .button = .left, .mods = .{}, .type = .drag } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 4, .row = 0, .button = .left, .mods = .{}, .type = .press } }),
+    );
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 6, .row = 0, .button = .left, .mods = .{}, .type = .drag } }),
+    );
     try testing.expect(tui.view.selection != null);
     tui.view.setLook(tui.view.look);
     try testing.expect(tui.view.selection == null);
@@ -3993,14 +4210,20 @@ test "pointer shape switches between hand, text cursor and arrow by target" {
         .{ 9, 4, .text },
     };
     for (cases) |case| {
-        try testing.expect(try tui.handle(.{ .mouse = .{ .row = case[0], .col = case[1], .button = .none, .mods = .{}, .type = .motion } }));
+        try testing.expect(
+            try tui.handle(
+                .{ .mouse = .{ .row = case[0], .col = case[1], .button = .none, .mods = .{}, .type = .motion } },
+            ),
+        );
         try testing.expectEqual(case[2], tui.mouse_shape);
         // A frame sends the new shape.
         try testing.expect(tui.dirty);
         try tui.draw(screen.win);
     }
     // Motion that keeps the shape needs no frame.
-    try testing.expect(try tui.handle(.{ .mouse = .{ .row = 9, .col = 6, .button = .none, .mods = .{}, .type = .motion } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .row = 9, .col = 6, .button = .none, .mods = .{}, .type = .motion } }),
+    );
     try testing.expect(!tui.dirty);
 }
 
@@ -4041,7 +4264,10 @@ test "the wheel scrolls the transcript" {
     defer tui.deinit();
     // Two spaces end a line in Markdown.
     const lines = "0  \n1  \n2  \n3  \n4  \n5  \n6  \n7  \n8  \n9  \n10  \n11  \n12  \n13  \n14  \n15";
-    try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) });
+    try tui.transcript.items.append(
+        testing.allocator,
+        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) },
+    );
     var screen: Fixture = undefined;
     try screen.init(12, 40);
     defer screen.deinit();
@@ -4049,12 +4275,16 @@ test "the wheel scrolls the transcript" {
     try tui.draw(screen.win);
     try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  9 "));
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_up, .mods = .{}, .type = .press } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_up, .mods = .{}, .type = .press } }),
+    );
     try testing.expect(tui.dirty);
     try tui.draw(screen.win);
     try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  6 "));
 
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_down, .mods = .{}, .type = .press } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_down, .mods = .{}, .type = .press } }),
+    );
     try tui.draw(screen.win);
     try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  9 "));
 }
@@ -4069,7 +4299,10 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     look.open_call_rows = 4;
     tui.view.setLook(look);
     const lines = "0  \n1  \n2  \n3  \n4  \n5  \n6  \n7  \n8  \n9  \n10  \n11  \n12  \n13  \n14  \n15";
-    try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) });
+    try tui.transcript.items.append(
+        testing.allocator,
+        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) },
+    );
     try tui.transcript.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
@@ -4107,7 +4340,9 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     for (turns) |turn| {
         if (tui.wheel) |*wheel| wheel.at_ms -= Tui.Wheel.gap_ms + 1;
         for (turn) |step| {
-            try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = step[0], .mods = .{}, .type = .press } }));
+            try testing.expect(
+                try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = step[0], .mods = .{}, .type = .press } }),
+            );
             try tui.draw(screen.win);
             try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), step[1]));
             try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), step[2]));
@@ -4118,7 +4353,9 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     tui.transcript.items.items[1].tool.scroll = 6;
     try tui.draw(screen.win);
     if (tui.wheel) |*wheel| wheel.at_ms -= Tui.Wheel.gap_ms + 1;
-    try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = .wheel_down, .mods = .{}, .type = .press } }));
+    try testing.expect(
+        try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = .wheel_down, .mods = .{}, .type = .press } }),
+    );
     try tui.draw(screen.win);
     try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  12 "));
     try testing.expectEqual(@as(u32, 6), tui.transcript.items.items[1].tool.scroll);
@@ -4137,7 +4374,9 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
         .{ .wheel_down, "  \u{2502} 7 ", std.math.maxInt(u32) },
     }) |step| {
         tui.wheel = null;
-        try testing.expect(try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = step[0], .mods = .{}, .type = .press } }));
+        try testing.expect(
+            try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = step[0], .mods = .{}, .type = .press } }),
+        );
         try tui.draw(screen.win);
         try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), step[1]));
         try testing.expectEqual(step[2], tool.scroll);
@@ -4200,7 +4439,10 @@ test "tool action key triggers action when offered and goes to editor otherwise"
     try testing.expect(try harness.tui.handle(stop_key));
     try harness.respond(.{ .err = .unknown_action });
     try testing.expectEqualStrings("one Xtwo", harness.tui.editor.slice());
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "bash.background", "bash.stop" }), try harness.pressed(arena_state.allocator()));
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "bash.background", "bash.stop" }),
+        try harness.pressed(arena_state.allocator()),
+    );
     try testing.expectEqual(@as(usize, 0), harness.tui.transcript.items.items.len);
 }
 
@@ -4209,7 +4451,12 @@ fn withBinding(oldest: bool, key: []const u8, action: []const u8, args: []const 
     const defaults = (try defaultBindings()).bindings;
     defer testing.allocator.free(defaults);
     const list = try testing.allocator.alloc(protocol.core.Binding, defaults.len + 1);
-    const extra: protocol.core.Binding = .{ .id = 1000, .key = try dupe(key), .action = try dupe(action), .args = try dupe(args) };
+    const extra: protocol.core.Binding = .{
+        .id = 1000,
+        .key = try dupe(key),
+        .action = try dupe(action),
+        .args = try dupe(args),
+    };
     if (oldest) {
         list[0] = extra;
         @memcpy(list[1..], defaults);
@@ -4223,7 +4470,10 @@ fn withBinding(oldest: bool, key: []const u8, action: []const u8, args: []const 
 /// Shows a reply of two paragraphs and selects both.
 fn selectReply(tui: *Tui, screen: *Fixture) !void {
     const md = "First **bold** line\r\n\r\nSecond `code` line";
-    try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, md)) });
+    try tui.transcript.items.append(
+        testing.allocator,
+        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, md)) },
+    );
     try tui.draw(screen.win);
     _ = try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } });
     _ = try tui.handle(.{ .mouse = .{ .col = 30, .row = 2, .button = .left, .mods = .{}, .type = .drag } });
@@ -4295,7 +4545,10 @@ test "copy_to_prompt expands tabs in quoted text" {
     try screen.init(14, 50);
     defer screen.deinit();
     const md = "```go\n\tfmt.Println()\n```";
-    try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, md)) });
+    try tui.transcript.items.append(
+        testing.allocator,
+        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, md)) },
+    );
     try tui.draw(screen.win);
     _ = try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } });
     _ = try tui.handle(.{ .mouse = .{ .col = 30, .row = 1, .button = .left, .mods = .{}, .type = .drag } });

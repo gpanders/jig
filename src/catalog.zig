@@ -14,7 +14,11 @@ pub const max_bytes = 16 * 1024 * 1024;
 pub const max_models = 4096;
 
 /// Where the copy of the catalog of `provider` is kept.
-pub fn cachePath(arena: Allocator, env: *const std.process.Environ.Map, provider: []const u8) error{ OutOfMemory, NoHome }![]const u8 {
+pub fn cachePath(
+    arena: Allocator,
+    env: *const std.process.Environ.Map,
+    provider: []const u8,
+) error{ OutOfMemory, NoHome }![]const u8 {
     const name = try arena.print("{s}.json", .{provider});
     if (env.get("XDG_CACHE_HOME")) |home| if (home.len > 0) {
         return Io.Dir.path.join(arena, &.{ home, "jig", "catalogs", name });
@@ -51,7 +55,11 @@ pub fn save(io: Io, arena: Allocator, path: []const u8, cached: Cached) !void {
     try writeAtomic(io, path, cached.body);
     // An old tag with a new body only costs one more download.
     const etag_path = try etagPath(arena, path);
-    if (cached.etag) |etag| try writeAtomic(io, etag_path, etag) else cwd.deleteFile(io, etag_path) catch |err| switch (err) {
+    if (cached.etag) |etag| try writeAtomic(
+        io,
+        etag_path,
+        etag,
+    ) else cwd.deleteFile(io, etag_path) catch |err| switch (err) {
         error.FileNotFound => {},
         else => return err,
     };
@@ -103,8 +111,16 @@ pub fn fetch(
     var buffer: [2]Done = undefined;
     var select: Io.Select(Done) = .init(io, &buffer);
     defer select.cancelDiscard();
-    select.concurrent(.timeout, Io.sleep, .{ io, timeout, .awake }) catch |err| return fail(arena, reason, "{t}", .{err});
-    select.concurrent(.reply, receive, .{ client, arena, request, etag, progress, reason }) catch |err| return fail(arena, reason, "{t}", .{err});
+    select.concurrent(
+        .timeout,
+        Io.sleep,
+        .{ io, timeout, .awake },
+    ) catch |err| return fail(arena, reason, "{t}", .{err});
+    select.concurrent(
+        .reply,
+        receive,
+        .{ client, arena, request, etag, progress, reason },
+    ) catch |err| return fail(arena, reason, "{t}", .{err});
     return switch (try select.await()) {
         .reply => |result| result,
         .timeout => {
@@ -185,9 +201,18 @@ fn receive(
 
 /// The models of a body in the OpenAI form, `{"data":[{"id":...}]}`, each
 /// with its id as its name. With `error.Invalid`, `reason` tells why.
-pub fn parseOpenAi(arena: Allocator, body: []const u8, reason: *[]const u8) error{ Invalid, OutOfMemory }![]const config.Model {
+pub fn parseOpenAi(
+    arena: Allocator,
+    body: []const u8,
+    reason: *[]const u8,
+) error{ Invalid, OutOfMemory }![]const config.Model {
     const Form = struct { data: []const struct { id: []const u8 } };
-    const form = std.json.parseFromSliceLeaky(Form, arena, body, .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch |err| switch (err) {
+    const form = std.json.parseFromSliceLeaky(
+        Form,
+        arena,
+        body,
+        .{ .ignore_unknown_fields = true, .allocate = .alloc_always },
+    ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
             reason.* = "it is not a list of models in the OpenAI form";
@@ -200,7 +225,11 @@ pub fn parseOpenAi(arena: Allocator, body: []const u8, reason: *[]const u8) erro
 }
 
 /// `static` and the models of `remote` whose names are not in `static`.
-pub fn merge(arena: Allocator, static: []const config.Model, remote: []const config.Model) error{OutOfMemory}![]const config.Model {
+pub fn merge(
+    arena: Allocator,
+    static: []const config.Model,
+    remote: []const config.Model,
+) error{OutOfMemory}![]const config.Model {
     var list: std.ArrayList(config.Model) = .empty;
     try list.appendSlice(arena, static);
     outer: for (remote) |model| {
@@ -253,7 +282,8 @@ test "OpenAI catalog parser extracts models by id and rejects invalid shapes" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var reason: []const u8 = "";
-    var body = "{\"object\":\"list\",\"data\":[{\"id\":\"org/a\",\"object\":\"model\",\"max_model_len\":8192},{\"id\":\"b\"}]}".*;
+    var body = ("{\"object\":\"list\",\"data\":[{\"id\":\"org/a\",\"object\":\"model\",\"max_model_len\":8192}," ++
+        "{\"id\":\"b\"}]}").*;
     const list = try parseOpenAi(arena, &body, &reason);
     @memset(&body, ' ');
     try testing.expectEqual(2, list.len);
@@ -268,7 +298,11 @@ test "OpenAI catalog parser extracts models by id and rejects invalid shapes" {
 test "a model that is given wins over a remote one with the same name" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const merged = try merge(arena_state.allocator(), &.{.{ .name = "a", .id = "mine", .context_window = 10 }}, &.{ .{ .name = "a", .id = "a" }, .{ .name = "b", .id = "b" } });
+    const merged = try merge(
+        arena_state.allocator(),
+        &.{.{ .name = "a", .id = "mine", .context_window = 10 }},
+        &.{ .{ .name = "a", .id = "a" }, .{ .name = "b", .id = "b" } },
+    );
     try testing.expectEqual(2, merged.len);
     try testing.expectEqualStrings("mine", merged[0].id);
     try testing.expect(!merged[0].remote);
@@ -308,7 +342,11 @@ pub const TestServer = struct {
     }
 
     pub fn url(self: *TestServer) []const u8 {
-        return std.mem.print(&self.url_buffer, "http://127.0.0.1:{d}/v1/models", .{self.server.socket.address.getPort()}) catch unreachable;
+        return std.mem.print(
+            &self.url_buffer,
+            "http://127.0.0.1:{d}/v1/models",
+            .{self.server.socket.address.getPort()},
+        ) catch unreachable;
     }
 
     fn respond(self: *TestServer) anyerror!void {
@@ -337,8 +375,19 @@ const Percents = struct {
     }
 };
 
-fn fetchFrom(arena: Allocator, server: *TestServer, etag: ?[]const u8, progress: ?Progress, reason: *[]const u8) FetchError!Fetched {
-    const request: config.Provider.CatalogRequest = .{ .url = server.url(), .credential = .{ .name = "authorization", .value = "Bearer secret" }, .headers = &.{.{ .name = "x-list", .value = "all" }}, .parse = null };
+fn fetchFrom(
+    arena: Allocator,
+    server: *TestServer,
+    etag: ?[]const u8,
+    progress: ?Progress,
+    reason: *[]const u8,
+) FetchError!Fetched {
+    const request: config.Provider.CatalogRequest = .{
+        .url = server.url(),
+        .credential = .{ .name = "authorization", .value = "Bearer secret" },
+        .headers = &.{.{ .name = "x-list", .value = "all" }},
+        .parse = null,
+    };
     var client: http_client.Client = .{ .allocator = testing.allocator, .io = testing.io };
     defer client.deinit();
     return fetch(testing.io, &client, arena, request, etag, progress, .fromSeconds(5), reason);
@@ -347,7 +396,12 @@ fn fetchFrom(arena: Allocator, server: *TestServer, etag: ?[]const u8, progress:
 test "catalog fetch sends credentials, headers and etag while reporting progress" {
     const body = "{\"data\":[{\"id\":\"a\"}]}";
     var server: TestServer = undefined;
-    try server.start(std.fmt.comptimePrint("HTTP/1.1 200 OK\r\netag: \"v2\"\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}", .{ body.len, body }));
+    try server.start(
+        std.fmt.comptimePrint(
+            "HTTP/1.1 200 OK\r\netag: \"v2\"\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}",
+            .{ body.len, body },
+        ),
+    );
     defer server.deinit();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -355,7 +409,13 @@ test "catalog fetch sends credentials, headers and etag while reporting progress
     defer percents.seen.deinit(testing.allocator);
     var reason: []const u8 = "";
 
-    const fetched = try fetchFrom(arena_state.allocator(), &server, "\"v1\"", .{ .ctx = &percents, .report = Percents.report }, &reason);
+    const fetched = try fetchFrom(
+        arena_state.allocator(),
+        &server,
+        "\"v1\"",
+        .{ .ctx = &percents, .report = Percents.report },
+        &reason,
+    );
     try testing.expectEqualStrings(body, fetched.new.body);
     try testing.expectEqualStrings("\"v2\"", fetched.new.etag.?);
     try testing.expectEqualSlices(u8, &.{100}, percents.seen.items);
@@ -398,7 +458,10 @@ test "a fetch does not follow a redirect, which would take the credential to ano
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var server: TestServer = undefined;
-    try server.start("HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/elsewhere\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
+    try server.start(
+        "HTTP/1.1 302 Found\r\nlocation: http://127.0.0.1:1/elsewhere\r\ncontent-length: 0\r\nconnection: " ++
+            "close\r\n\r\n",
+    );
     defer server.deinit();
     var reason: []const u8 = "";
     try testing.expectError(error.Failed, fetchFrom(arena_state.allocator(), &server, null, null, &reason));

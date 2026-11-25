@@ -27,7 +27,11 @@ pub fn segmentsOf(arena: std.mem.Allocator, block: Block, theme: *const Theme) s
     for (block.runs, segments) |run, *segment| {
         const whole = block.slice(run);
         // Only a row animates a spinner. Elsewhere it shows its first frame.
-        const shown = if (run.style.spinner != null) whole[0 .. std.mem.findScalar(u8, whole, '\n') orelse whole.len] else whole;
+        const shown = if (run.style.spinner != null) whole[0 .. std.mem.findScalar(
+            u8,
+            whole,
+            '\n',
+        ) orelse whole.len] else whole;
         segment.* = .{ .text = shown, .style = styleOf(theme, run.style) };
     }
     return segments;
@@ -124,7 +128,9 @@ pub const Hanging = struct {
         columns = @min(columns, width -| 1);
         const rich = try ctx.arena.create(vxfw.RichText);
         rich.* = .{ .text = self.prefix, .softwrap = false, .overflow = .clip, .width_basis = .parent };
-        const prefix = try rich.widget().draw(ctx.withConstraints(.{ .width = columns, .height = 1 }, .{ .width = columns, .height = 1 }));
+        const prefix = try rich.widget().draw(
+            ctx.withConstraints(.{ .width = columns, .height = 1 }, .{ .width = columns, .height = 1 }),
+        );
         const child = try self.child.draw(ctx.withConstraints(
             .{ .width = width - columns, .height = 0 },
             .{ .width = width - columns, .height = ctx.max.height },
@@ -133,7 +139,12 @@ pub const Hanging = struct {
             .{ .origin = .{ .row = 0, .col = 0 }, .surface = prefix },
             .{ .origin = .{ .row = 0, .col = columns }, .surface = child },
         });
-        return .{ .size = .{ .width = width, .height = @max(child.size.height, 1) }, .widget = self.widget(), .buffer = &.{}, .children = children };
+        return .{
+            .size = .{ .width = width, .height = @max(child.size.height, 1) },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children,
+        };
     }
 };
 
@@ -174,7 +185,11 @@ pub const Prefixed = struct {
         const children = try ctx.arena.alloc(vxfw.SubSurface, bands + 1);
         for (children[0..bands], 0..) |*band, index| {
             const row: u16 = @intCast(index * band_rows);
-            const gutter = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = gutter_width, .height = @min(band_rows, gutter_height - row) });
+            const gutter = try vxfw.Surface.init(
+                ctx.arena,
+                self.widget(),
+                .{ .width = gutter_width, .height = @min(band_rows, gutter_height - row) },
+            );
             for (0..gutter.size.height) |offset| {
                 var col: u16 = 0;
                 var iterator = ctx.graphemeIterator(self.prefix);
@@ -182,14 +197,23 @@ pub const Prefixed = struct {
                     if (col >= columns) break;
                     const bytes = grapheme.bytes(self.prefix);
                     const cell_width: u8 = @intCast(@max(ctx.stringWidth(bytes), 1));
-                    gutter.writeCell(col, @intCast(offset), .{ .char = .{ .grapheme = bytes, .width = cell_width }, .style = self.style });
+                    gutter.writeCell(
+                        col,
+                        @intCast(offset),
+                        .{ .char = .{ .grapheme = bytes, .width = cell_width }, .style = self.style },
+                    );
                     col += cell_width;
                 }
             }
             band.* = .{ .origin = .{ .row = row, .col = 0 }, .surface = gutter };
         }
         children[bands] = .{ .origin = .{ .row = 0, .col = columns }, .surface = child };
-        return .{ .size = .{ .width = width, .height = height }, .widget = self.widget(), .buffer = &.{}, .children = children };
+        return .{
+            .size = .{ .width = width, .height = height },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children,
+        };
     }
 };
 
@@ -284,7 +308,11 @@ pub fn linkSegments(
     var pos: usize = 0;
     var plain_start: usize = 0;
     while (findUrlStart(source, pos)) |start| {
-        const scheme_len: usize = if (std.mem.startsWith(u8, source[start..], "https://")) "https://".len else "http://".len;
+        const scheme_len: usize = if (std.mem.startsWith(
+            u8,
+            source[start..],
+            "https://",
+        )) "https://".len else "http://".len;
         const end = start + urlEnd(source[start..]);
         if (end <= start + scheme_len) {
             pos = start + scheme_len;
@@ -360,7 +388,12 @@ fn urlEnd(slice: []const u8) usize {
     return end;
 }
 
-fn richText(arena: std.mem.Allocator, segments: []const vaxis.Segment, base: vaxis.Style, softwrap: bool) std.mem.Allocator.Error!vxfw.Widget {
+fn richText(
+    arena: std.mem.Allocator,
+    segments: []const vaxis.Segment,
+    base: vaxis.Style,
+    softwrap: bool,
+) std.mem.Allocator.Error!vxfw.Widget {
     const rich = try arena.create(vxfw.RichText);
     rich.* = .{ .text = segments, .base_style = base, .softwrap = softwrap, .width_basis = .parent };
     return rich.widget();
@@ -488,7 +521,12 @@ test "linkSegments links http and https URLs while trimming trailing punctuation
     const base: vaxis.Style = .{ .dim = true };
     const link: vaxis.Style = .{ .fg = .{ .index = 4 }, .ul_style = .single };
 
-    const segs = try linkSegments(arena, "see (https://example.com/a_(b)), or http://127.0.0.1:8080/cb. foohttps://skip", base, link);
+    const segs = try linkSegments(
+        arena,
+        "see (https://example.com/a_(b)), or http://127.0.0.1:8080/cb. foohttps://skip",
+        base,
+        link,
+    );
     try testing.expectEqual(@as(usize, 5), segs.len);
     try testing.expectEqualStrings("see (", segs[0].text);
     try testing.expectEqualStrings("", segs[0].link.uri);

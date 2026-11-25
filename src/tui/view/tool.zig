@@ -160,7 +160,11 @@ const Body = struct {
             }
         }
         if (part != .call) {
-            if (try view_text.layout(arena, try shownResult(arena, tool), theme)) |expanded| try out.append(arena, expanded);
+            if (try view_text.layout(
+                arena,
+                try shownResult(arena, tool),
+                theme,
+            )) |expanded| try out.append(arena, expanded);
         }
     }
 
@@ -177,7 +181,12 @@ const Body = struct {
         return .{ .text = copy, .runs = runs };
     }
 
-    pub fn layout(self: *const Body, ctx: vxfw.DrawContext, width: u16, _: ?Memo.Scope) std.mem.Allocator.Error!vxfw.Surface {
+    pub fn layout(
+        self: *const Body,
+        ctx: vxfw.DrawContext,
+        width: u16,
+        _: ?Memo.Scope,
+    ) std.mem.Allocator.Error!vxfw.Surface {
         var children: std.ArrayList(vxfw.Widget) = .empty;
         try append(ctx.arena, self.tool, self.theme, self.part, &children);
         const column = try ctx.arena.create(Column);
@@ -479,7 +488,9 @@ const Region = struct {
     /// The rows of the box that mark the `visible` rows from `scroll` of
     /// `height` rows.
     fn thumbOf(visible: u16, height: u16, scroll: u16) struct { top: u16, len: u16 } {
-        const len: u16 = @intCast(@max(1, std.math.divCeil(u32, @as(u32, visible) * visible, height) catch unreachable));
+        const len: u16 = @intCast(
+            @max(1, std.math.divCeil(u32, @as(u32, visible) * visible, height) catch unreachable),
+        );
         const max: u32 = height - visible;
         const top: u16 = @intCast((2 * @as(u32, scroll) * (visible - len) + max) / (2 * max));
         return .{ .top = top, .len = len };
@@ -495,7 +506,12 @@ pub fn expandable(tool: *const transcripts.ToolResult) bool {
     return tool.call_expanded.runs.len > 0 or longCall(tool) or tool.expanded.runs.len > 0 or tool.streams();
 }
 
-fn stack(arena: std.mem.Allocator, width: u16, top: vxfw.Surface, bottom: vxfw.Surface) std.mem.Allocator.Error!vxfw.Surface {
+fn stack(
+    arena: std.mem.Allocator,
+    width: u16,
+    top: vxfw.Surface,
+    bottom: vxfw.Surface,
+) std.mem.Allocator.Error!vxfw.Surface {
     const drawn = try arena.create(Drawn);
     const height: u16 = @intCast(@min(@as(u32, top.size.height) + bottom.size.height, Region.max_box_height));
     drawn.* = .{ .surface = .{
@@ -630,7 +646,9 @@ const Header = struct {
 
         const rich = try arena.create(vxfw.RichText);
         rich.* = .{ .text = segments.items, .softwrap = false, .width_basis = .parent };
-        const row = try rich.widget().draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
+        const row = try rich.widget().draw(
+            ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }),
+        );
         const found = self.icon orelse return row;
         const place = found.place orelse return row;
         if (icon_col == 0 or icon_col > width) return row;
@@ -640,7 +658,12 @@ const Header = struct {
             .{ .origin = .{ .row = 0, .col = 0 }, .surface = row },
             .{
                 .origin = .{ .row = 0, .col = @intCast(icon_col - 1) },
-                .surface = .{ .size = .{ .width = 1, .height = 1 }, .widget = toggle.widget(), .buffer = &.{}, .children = &.{} },
+                .surface = .{
+                    .size = .{ .width = 1, .height = 1 },
+                    .widget = toggle.widget(),
+                    .buffer = &.{},
+                    .children = &.{},
+                },
             },
         });
         return .{ .size = row.size, .widget = self.widget(), .buffer = &.{}, .children = children };
@@ -661,7 +684,10 @@ fn oneLine(arena: std.mem.Allocator, block: Block) std.mem.Allocator.Error!Block
     var runs: std.ArrayList(Block.Run) = .empty;
     for (block.runs) |run| {
         if (run.start >= end) break;
-        try runs.append(arena, .{ .start = run.start, .len = @min(run.len, @as(u32, @intCast(end)) - run.start), .style = run.style });
+        try runs.append(
+            arena,
+            .{ .start = run.start, .len = @min(run.len, @as(u32, @intCast(end)) - run.start), .style = run.style },
+        );
     }
     return .{ .text = block.text[0..end], .runs = runs.items };
 }
@@ -701,7 +727,14 @@ const TestTool = struct {
     now_ms: i64 = 0,
     rows: u16 = 0,
 
-    fn init(arena: std.mem.Allocator, state: transcripts.State, call: []const u8, summary: []const content.Span, expanded: []const u8, open: bool) !TestTool {
+    fn init(
+        arena: std.mem.Allocator,
+        state: transcripts.State,
+        call: []const u8,
+        summary: []const content.Span,
+        expanded: []const u8,
+        open: bool,
+    ) !TestTool {
         return .{ .tool = .{
             .id = "call",
             .name = "bash",
@@ -743,7 +776,14 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    const done = try TestTool.init(arena, .ok, "echo hi", &.{.{ .text = "1.23s", .style = .{ .role = .muted } }}, "hi", false);
+    const done = try TestTool.init(
+        arena,
+        .ok,
+        "echo hi",
+        &.{.{ .text = "1.23s", .style = .{ .role = .muted } }},
+        "hi",
+        false,
+    );
     const surface = try done.draw(arena, 30);
     try testing.expectEqual(@as(u16, 1), surface.size.height);
     try testing.expectEqualStrings("\u{2713} bash  echo hi \u{25b8}  1.23s", try rowText(arena, surface, 0));
@@ -789,11 +829,17 @@ test "a call too long for its row ends in an ellipsis and keeps the summary" {
     vxfw.DrawContext.init(.wcwidth);
 
     const long = try TestTool.init(arena, .ok, "grep -rn needle src docs build.zig", &.{.{ .text = "2s" }}, "", false);
-    try testing.expectEqualStrings("\u{2713} bash  grep -rn nee\u{2026}  2s", try rowText(arena, try long.draw(arena, 25), 0));
+    try testing.expectEqualStrings(
+        "\u{2713} bash  grep -rn nee\u{2026}  2s",
+        try rowText(arena, try long.draw(arena, 25), 0),
+    );
 
     // A call of more lines shows its first line and an ellipsis.
     const lines = try TestTool.init(arena, .ok, "cd src\nls", &.{}, "", false);
-    try testing.expectEqualStrings("\u{2713} bash  cd src\u{2026} \u{25b8}", try rowText(arena, try lines.draw(arena, 25), 0));
+    try testing.expectEqualStrings(
+        "\u{2713} bash  cd src\u{2026} \u{25b8}",
+        try rowText(arena, try lines.draw(arena, 25), 0),
+    );
 }
 
 test "an open call shows in a box, with its call in a part above its result, also when it fits" {
@@ -807,28 +853,46 @@ test "an open call shows in a box, with its call in a part above its result, als
     const surface = try short.draw(arena, 20);
     try testing.expectEqual(@as(u16, 5), surface.size.height);
     try testing.expectEqualStrings("\u{2713} bash  seq 2 \u{25be}", try rowText(arena, surface, 0));
-    try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, surface, 1));
+    try testing.expectEqualStrings(
+        "  \u{256d}────────────────\u{256e}",
+        try rowText(arena, surface, 1),
+    );
     try testing.expectEqualStrings("  \u{2502} 1              \u{2502}", try rowText(arena, surface, 2));
     try testing.expectEqualStrings("  \u{2502} 2              \u{2502}", try rowText(arena, surface, 3));
-    try testing.expectEqualStrings("  \u{2570}────────────────\u{256f}", try rowText(arena, surface, 4));
+    try testing.expectEqualStrings(
+        "  \u{2570}────────────────\u{256f}",
+        try rowText(arena, surface, 4),
+    );
     try testing.expect(cellAt(surface, 2, 1).?.style.dim);
 
     // Without a limit, the box holds all rows.
     var lines = try TestTool.init(arena, .ok, "cd src\nls", &.{}, "a.zig", true);
     const both = try lines.draw(arena, 20);
     try testing.expectEqual(@as(u16, 7), both.size.height);
-    try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, both, 1));
+    try testing.expectEqualStrings(
+        "  \u{256d}────────────────\u{256e}",
+        try rowText(arena, both, 1),
+    );
     try testing.expectEqualStrings("  \u{2502} cd src         \u{2502}", try rowText(arena, both, 2));
     try testing.expectEqualStrings("  \u{2502} ls             \u{2502}", try rowText(arena, both, 3));
-    try testing.expectEqualStrings("  \u{251c}────────────────\u{2524}", try rowText(arena, both, 4));
+    try testing.expectEqualStrings(
+        "  \u{251c}────────────────\u{2524}",
+        try rowText(arena, both, 4),
+    );
     try testing.expectEqualStrings("  \u{2502} a.zig          \u{2502}", try rowText(arena, both, 5));
-    try testing.expectEqualStrings("  \u{2570}────────────────\u{256f}", try rowText(arena, both, 6));
+    try testing.expectEqualStrings(
+        "  \u{2570}────────────────\u{256f}",
+        try rowText(arena, both, 6),
+    );
 
     // A call with no result shows in the box.
     var bare = try TestTool.init(arena, .ok, "cd src\nls", &.{}, "", true);
     bare.rows = 4;
     const alone = try bare.draw(arena, 20);
-    try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, alone, 1));
+    try testing.expectEqualStrings(
+        "  \u{256d}────────────────\u{256e}",
+        try rowText(arena, alone, 1),
+    );
     try testing.expectEqualStrings("  \u{2502} cd src         \u{2502}", try rowText(arena, alone, 2));
 }
 
@@ -853,21 +917,30 @@ test "an open call taller than its limit shows the rows from its offset in a box
         try testing.expect(cellAt(surface, 17, 0).?.style.dim);
         const thumb: u16 = @intCast(std.mem.findScalar(bool, &case[2], true).?);
         try testing.expectEqual(default_theme.scrollbar.fg, cellAt(surface, 18, 2 + thumb).?.style.fg);
-        try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, surface, 1));
+        try testing.expectEqualStrings(
+            "  \u{256d}────────────────\u{256e}",
+            try rowText(arena, surface, 1),
+        );
         // The marks are inside the box, against its right side.
         for (case[2], 0..) |marked, row| {
             const mark_text = if (marked) "\u{2590}" else " ";
             const expected = try arena.print("  \u{2502} {d: <14}{s}\u{2502}", .{ case[1] + row, mark_text });
             try testing.expectEqualStrings(expected, try rowText(arena, surface, @intCast(row + 2)));
         }
-        try testing.expectEqualStrings("  \u{2570}────────────────\u{256f}", try rowText(arena, surface, 6));
+        try testing.expectEqualStrings(
+            "  \u{2570}────────────────\u{256f}",
+            try rowText(arena, surface, 6),
+        );
     }
 
     long.tool.full = true;
     const full = try long.draw(arena, 20);
     try testing.expectEqual(@as(u16, 13), full.size.height);
     try testing.expectEqualStrings("  \u{2502} 10             \u{2502}", try rowText(arena, full, 11));
-    try testing.expectEqualStrings("  \u{2570}────────────────\u{256f}", try rowText(arena, full, 12));
+    try testing.expectEqualStrings(
+        "  \u{2570}────────────────\u{256f}",
+        try rowText(arena, full, 12),
+    );
     try testing.expectEqualStrings("\u{2713} bash  seq 10 \u{25be} \u{2195}", try rowText(arena, full, 0));
     try testing.expectEqual(default_theme.role(.accent).fg, cellAt(full, 17, 0).?.style.fg);
 
@@ -896,7 +969,10 @@ test "an open call taller than its limit shows the rows from its offset in a box
     running.tool.state = .ok;
     running.tool.expanded = try .init(arena, &.{.{ .text = "done" }});
     running.tool.scroll = 0;
-    try testing.expectEqualStrings("  \u{2502} done           \u{2502}", try rowText(arena, try running.draw(arena, 20), 2));
+    try testing.expectEqualStrings(
+        "  \u{2502} done           \u{2502}",
+        try rowText(arena, try running.draw(arena, 20), 2),
+    );
 }
 
 test "the call of a body in a box keeps its part of the box while the result scrolls" {
@@ -913,10 +989,16 @@ test "the call of a body in a box keeps its part of the box while the result scr
         const surface = try long.draw(arena, 20);
         try testing.expectEqual(@as(u16, 10), surface.size.height);
         try testing.expectEqualStrings("\u{2713} bash  seq 10 \u{25be} \u{2195}", try rowText(arena, surface, 0));
-        try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, surface, 1));
+        try testing.expectEqualStrings(
+            "  \u{256d}────────────────\u{256e}",
+            try rowText(arena, surface, 1),
+        );
         try testing.expectEqualStrings("  \u{2502} cd src         \u{2502}", try rowText(arena, surface, 2));
         try testing.expectEqualStrings("  \u{2502} seq 10         \u{2502}", try rowText(arena, surface, 3));
-        try testing.expectEqualStrings("  \u{251c}────────────────\u{2524}", try rowText(arena, surface, 4));
+        try testing.expectEqualStrings(
+            "  \u{251c}────────────────\u{2524}",
+            try rowText(arena, surface, 4),
+        );
         for (0..4) |row| {
             const marked = if (scroll == 0) row < 2 else row >= 2;
             const expected = try arena.print("  \u{2502} {d: <14}{s}\u{2502}", .{
@@ -925,7 +1007,10 @@ test "the call of a body in a box keeps its part of the box while the result scr
             });
             try testing.expectEqualStrings(expected, try rowText(arena, surface, @intCast(row + 5)));
         }
-        try testing.expectEqualStrings("  \u{2570}────────────────\u{256f}", try rowText(arena, surface, 9));
+        try testing.expectEqualStrings(
+            "  \u{2570}────────────────\u{256f}",
+            try rowText(arena, surface, 9),
+        );
     }
 
     // A call that takes more than half of the rows scrolls with the result.
@@ -933,7 +1018,10 @@ test "the call of a body in a box keeps its part of the box while the result scr
     long.tool.scroll = 0;
     const tall = try long.draw(arena, 20);
     try testing.expectEqual(@as(u16, 9), tall.size.height);
-    try testing.expectEqualStrings("  \u{256d}────────────────\u{256e}", try rowText(arena, tall, 1));
+    try testing.expectEqualStrings(
+        "  \u{256d}────────────────\u{256e}",
+        try rowText(arena, tall, 1),
+    );
     try testing.expectEqualStrings("  \u{2502} a", (try rowText(arena, tall, 2))[0..7]);
     try testing.expectEqualStrings("  \u{2502} 1", (try rowText(arena, tall, 6))[0..7]);
 }

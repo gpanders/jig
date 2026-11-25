@@ -156,16 +156,35 @@ pub const Registry = struct {
 
     /// Executes tool `name` through hooks. Allocates into `arena` and returns
     /// slices backed by it.
-    pub fn call(self: *const Registry, ctx: tools.Context, arena: Allocator, name: []const u8, args_json: []const u8) tools.Result {
+    pub fn call(
+        self: *const Registry,
+        ctx: tools.Context,
+        arena: Allocator,
+        name: []const u8,
+        args_json: []const u8,
+    ) tools.Result {
         return self.run(ctx, arena, name, self.find(name), args_json);
     }
 
     /// Executes `tool` through hooks directly without looking it up by name.
-    pub fn callTool(self: *const Registry, ctx: tools.Context, arena: Allocator, tool: *const Tool, args_json: []const u8) tools.Result {
+    pub fn callTool(
+        self: *const Registry,
+        ctx: tools.Context,
+        arena: Allocator,
+        tool: *const Tool,
+        args_json: []const u8,
+    ) tools.Result {
         return self.run(ctx, arena, tool.name, tool, args_json);
     }
 
-    fn run(self: *const Registry, ctx: tools.Context, arena: Allocator, name: []const u8, found: ?*const Tool, args_json: []const u8) tools.Result {
+    fn run(
+        self: *const Registry,
+        ctx: tools.Context,
+        arena: Allocator,
+        name: []const u8,
+        found: ?*const Tool,
+        args_json: []const u8,
+    ) tools.Result {
         const made: Call = .{ .name = name, .args_json = args_json, .run = ctx.metadata };
         for (self.hooks) |hook| {
             const check = hook.tool_call orelse continue;
@@ -268,7 +287,10 @@ pub const Registry = struct {
         var writer: std.Io.Writer = .fixed(&buffer);
         const detail = if (diagnostics) |d| d.message() else "";
         // ziglint-ignore: Z026
-        writer.print("the hook {s} failed in " ++ function ++ ": {s}", .{ hook.name, if (detail.len > 0) detail else @errorName(err) }) catch {};
+        writer.print(
+            "the hook {s} failed in " ++ function ++ ": {s}",
+            .{ hook.name, if (detail.len > 0) detail else @errorName(err) },
+        ) catch {};
         sink.send(sink.ctx, .err, writer.buffered());
     }
 
@@ -351,7 +373,9 @@ test "a registered tool is listed after the built-in ones and runs" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     var builder: Registry.Builder = try .init(dir.arena());
-    try builder.register(.{ .name = "shout", .description = "Shouts.", .parameters_json = "{\"type\":\"object\"}", .execute = shout });
+    try builder.register(
+        .{ .name = "shout", .description = "Shouts.", .parameters_json = "{\"type\":\"object\"}", .execute = shout },
+    );
     const registry = builder.registry();
 
     const definitions = try registry.definitions(dir.arena());
@@ -382,8 +406,24 @@ test "a tool that replaces read keeps its place, runs in its stead and can run t
     var count: usize = 0;
 
     var builder: Registry.Builder = try .init(dir.arena());
-    try builder.register(.{ .name = "read", .description = "Reads and counts.", .parameters_json = "{}", .ctx = &count, .execute = countingRead });
-    try builder.register(.{ .name = "read", .description = "Reads and counts twice.", .parameters_json = "{}", .ctx = &count, .execute = countingRead });
+    try builder.register(
+        .{
+            .name = "read",
+            .description = "Reads and counts.",
+            .parameters_json = "{}",
+            .ctx = &count,
+            .execute = countingRead,
+        },
+    );
+    try builder.register(
+        .{
+            .name = "read",
+            .description = "Reads and counts twice.",
+            .parameters_json = "{}",
+            .ctx = &count,
+            .execute = countingRead,
+        },
+    );
     const registry = builder.registry();
 
     try testing.expectEqual(5, registry.tools.count());
@@ -405,7 +445,14 @@ const TestHook = struct {
     ended: usize = 0,
 
     fn hook(self: *TestHook) Hook {
-        return .{ .name = "test", .ctx = self, .before_request = before, .tool_call = check, .tool_result = change, .run_end = end };
+        return .{
+            .name = "test",
+            .ctx = self,
+            .before_request = before,
+            .tool_call = check,
+            .tool_result = change,
+            .run_end = end,
+        };
     }
 
     fn before(_: ?*anyopaque, arena: Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
@@ -501,16 +548,28 @@ test "a hook changes the prompt of a request, blocks a call, changes a result an
     try builder.hook(state.hook());
     const registry = builder.registry();
 
-    const prompt = registry.beforeRequest(dir.arena(), .{ .sections = &.{.{ .name = "jig", .lines = &.{"system."} }} }, null);
+    const prompt = registry.beforeRequest(
+        dir.arena(),
+        .{ .sections = &.{.{ .name = "jig", .lines = &.{"system."} }} },
+        null,
+    );
     try testing.expectEqualDeep(&[_][]const u8{ "system.", "Be kind." }, prompt.sections[0].lines);
 
-    const blocked = registry.call(dir.context(), dir.arena(), "bash", "{\"command\":\"touch made\",\"cwd\":\".\",\"timeout\":5}");
+    const blocked = registry.call(
+        dir.context(),
+        dir.arena(),
+        "bash",
+        "{\"command\":\"touch made\",\"cwd\":\".\",\"timeout\":5}",
+    );
     try testing.expect(blocked.is_error);
     // The reason is all that the caller gets: no hook changes it, and the tool did not run.
     try testing.expectEqualStrings("bash is not allowed here", blocked.text);
     try testing.expectEqual(1, state.blocked);
 
-    try testing.expectEqualStrings("shout said: shout!{}", registry.call(dir.context(), dir.arena(), "shout", "{}").text);
+    try testing.expectEqualStrings(
+        "shout said: shout!{}",
+        registry.call(dir.context(), dir.arena(), "shout", "{}").text,
+    );
 
     registry.runEnd(null);
     try testing.expectEqual(1, state.ended);
@@ -532,10 +591,17 @@ test "hooks run in registration order while failing request/end hooks emit notic
     var ctx = dir.context();
     ctx.notify = notices.notify();
 
-    const prompt = registry.beforeRequest(dir.arena(), .{ .sections = &.{.{ .name = "jig", .lines = &.{"system."} }} }, notices.notify());
+    const prompt = registry.beforeRequest(
+        dir.arena(),
+        .{ .sections = &.{.{ .name = "jig", .lines = &.{"system."} }} },
+        notices.notify(),
+    );
     try testing.expectEqualDeep(&[_][]const u8{ "system.", "Be kind.", "Be kind." }, prompt.sections[0].lines);
 
-    try testing.expectEqualStrings("shout said: shout said: shout!{}", registry.call(ctx, dir.arena(), "shout", "{}").text);
+    try testing.expectEqualStrings(
+        "shout said: shout said: shout!{}",
+        registry.call(ctx, dir.arena(), "shout", "{}").text,
+    );
 
     // The first hook that blocks ends the search.
     try testing.expect(registry.call(ctx, dir.arena(), "bash", "{}").is_error);
@@ -615,8 +681,18 @@ const Coming = struct {
 test "dynamic tools append after static tools without shadowing existing names" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
-    const remote: Tool = .{ .name = "work__search", .description = "Finds.", .parameters_json = "{}", .execute = shout };
-    const clash: Tool = .{ .name = "read", .description = "Not the read tool.", .parameters_json = "{}", .execute = shout };
+    const remote: Tool = .{
+        .name = "work__search",
+        .description = "Finds.",
+        .parameters_json = "{}",
+        .execute = shout,
+    };
+    const clash: Tool = .{
+        .name = "read",
+        .description = "Not the read tool.",
+        .parameters_json = "{}",
+        .execute = shout,
+    };
     var coming: Coming = .{ .tools = &.{ &remote, &clash } };
     var registry = try Registry.builtin(dir.arena());
     registry.dynamic = coming.dynamic();
@@ -625,7 +701,10 @@ test "dynamic tools append after static tools without shadowing existing names" 
     try testing.expectEqual(6, definitions.count());
     try testing.expectEqualStrings("work__search", definitions.keys()[5]);
     try testing.expect(!std.mem.eql(u8, clash.description, definitions.get("read").?.description));
-    try testing.expectEqualStrings("work__search!{}", registry.call(dir.context(), dir.arena(), "work__search", "{}").text);
+    try testing.expectEqualStrings(
+        "work__search!{}",
+        registry.call(dir.context(), dir.arena(), "work__search", "{}").text,
+    );
     try testing.expect(registry.find("read") != &clash);
     var abort: Latch = .{};
     registry.settle(&abort, .fromSeconds(1));

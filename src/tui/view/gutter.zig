@@ -68,7 +68,9 @@ test "a gutter shows its mark on the first row and its child right of it on ever
 
     const body = try view_text.text(arena, &.{.{ .text = "one\ntwo" }}, .{}, true);
     const marked = try gutter(arena, .{ .glyph = "\u{25cf}", .style = .{ .fg = .{ .index = 4 } } }, body);
-    const surface = try marked.draw(.{ .arena = arena, .min = .{}, .max = .{ .width = 10, .height = null }, .cell_size = .{} });
+    const surface = try marked.draw(
+        .{ .arena = arena, .min = .{}, .max = .{ .width = 10, .height = null }, .cell_size = .{} },
+    );
 
     try testing.expectEqual(@as(u16, 2), surface.size.height);
     try testing.expectEqualStrings("\u{25cf}", cellAt(surface, 0, 0).?.char.grapheme);
@@ -87,6 +89,8 @@ test "a gutter around nothing draws nothing, also its mark" {
     const column = try arena.create(view_text.Column);
     column.* = .{ .children = &.{} };
     const marked = try gutter(arena, .{ .glyph = "x" }, column.widget());
-    const surface = try marked.draw(.{ .arena = arena, .min = .{}, .max = .{ .width = 10, .height = null }, .cell_size = .{} });
+    const surface = try marked.draw(
+        .{ .arena = arena, .min = .{}, .max = .{ .width = 10, .height = null }, .cell_size = .{} },
+    );
     try testing.expectEqual(@as(u16, 0), surface.size.height);
 }

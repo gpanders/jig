@@ -27,7 +27,11 @@ pub const Spilled = struct {
 };
 
 /// The file of the call `call_id` in `spill`, which starts with its first write.
-pub fn init(arena: std.mem.Allocator, spill: tools.Context.Spill, call_id: []const u8) std.mem.Allocator.Error!OutputFile {
+pub fn init(
+    arena: std.mem.Allocator,
+    spill: tools.Context.Spill,
+    call_id: []const u8,
+) std.mem.Allocator.Error!OutputFile {
     var name: [session.max_safe_name]u8 = undefined;
     const safe = session.safeName(&name, call_id);
     return .{ .spill = spill, .name = try arena.print("{s}/{s}", .{ spill.sub_path, safe }) };
@@ -87,7 +91,11 @@ fn create(self: *OutputFile, io: std.Io) !std.Io.File {
     while (attempt < 64) : (attempt += 1) {
         self.suffix = if (attempt == 0) 0 else attempt + 1;
         const sub_name = self.filePath(&path_buf);
-        return self.spill.dir.createFile(io, sub_name, .{ .exclusive = true, .permissions = session.private_file }) catch |err| switch (err) {
+        return self.spill.dir.createFile(
+            io,
+            sub_name,
+            .{ .exclusive = true, .permissions = session.private_file },
+        ) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => return err,
         };
