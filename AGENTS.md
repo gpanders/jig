@@ -66,6 +66,8 @@ Ensure docs (`docs/*.md`), Lua type definitions (`src/jig.lua`), and examples ar
 
 - Follow Tiger Style (see `tiger-style` skill).
 
+- Use `zig build wrap -- <files or directories>` to automatically reflow long lines.
+
 ## Lua API
 
 - Name the functions of jig's Lua API in lowercase without underscores, as Lua's own libraries do: `jig.crypto.randomuuid`, `jig.fs.path.isabsolute`.

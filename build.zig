@@ -104,6 +104,18 @@ pub fn build(b: *std.Build) void {
     run.addPassthruArgs();
     b.step("run", "Run jig").dependOn(&run.step);
 
+    const wrap = b.addExecutable(.{
+        .name = "wrap",
+        .root_module = b.createModule(.{
+            .root_source_file = b.path("scripts/wrap.zig"),
+            .target = b.graph.host,
+        }),
+    });
+    const run_wrap = b.addRunArtifact(wrap);
+    run_wrap.setCwd(b.path("."));
+    run_wrap.addPassthruArgs();
+    b.step("wrap", "Wrap long lines in the given Zig files and directories").dependOn(&run_wrap.step);
+
     const test_options = b.addOptions();
     test_options.addOptionPathUntracked("jig_exe", jig);
     test_module.addImport("test_options", test_options.createModule());
