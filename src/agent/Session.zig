@@ -88,6 +88,7 @@ pub fn say(self: *Session, kind: Notice.Kind, text: []const u8) void {
     if (self.parent == null) return self.sendNotice(kind, text);
     if (kind != .err) return;
     self.problem.clearRetainingCapacity();
+    // ziglint-ignore: Z026
     self.problem.appendSlice(self.agent.gpa, text) catch {};
 }
 

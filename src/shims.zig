@@ -120,6 +120,7 @@ pub fn verifyPrivateDir(io: Io, path: []const u8) !void {
 }
 
 pub fn removeRoot(io: Io, root: []const u8) void {
+    // ziglint-ignore: Z026
     Io.Dir.cwd().deleteTree(io, root) catch {};
 }
 
@@ -468,6 +469,7 @@ pub fn removeStale(gpa: Allocator, io: Io, parent: []const u8) void {
         if (alive(pid)) continue;
         names.append(gpa, gpa.dupe(u8, entry.name) catch return) catch return;
     }
+    // ziglint-ignore: Z026
     for (names.items) |name| dir.deleteTree(io, name) catch {};
 }
 
@@ -566,7 +568,9 @@ pub fn run(
     err: *Io.Writer,
 ) u8 {
     return runOrFail(arena, io, image, args, env, err) catch |failure| {
+        // ziglint-ignore: Z026
         err.print("jig: cannot run {s}: {t}\n", .{ Io.Dir.path.basename(image), failure }) catch {};
+        // ziglint-ignore: Z026
         err.flush() catch {};
         return 126;
     };
@@ -947,7 +951,9 @@ fn sendRaw(arena: Allocator, socket: []const u8, line: []const u8) !?[]const u8 
     defer stream.close(io);
     var out_buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &out_buffer);
+    // ziglint-ignore: Z026
     writer.interface.writeAll(line) catch {};
+    // ziglint-ignore: Z026
     writer.interface.flush() catch {};
     var in_buffer: [4096]u8 = undefined;
     var reader = stream.reader(io, &in_buffer);
@@ -1104,6 +1110,7 @@ test "a shim reports a missing answer" {
     };
     var answering = try io.concurrent(Answer.once, .{ &server, "" });
     const asked = ask(arena, io, socket, .{ .command = "tool" });
+    // ziglint-ignore: Z026
     answering.cancel(io) catch {};
     try testing.expectError(error.NoAnswer, asked);
 }

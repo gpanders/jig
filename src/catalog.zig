@@ -335,6 +335,7 @@ pub const TestServer = struct {
     }
 
     pub fn deinit(self: *TestServer) void {
+        // ziglint-ignore: Z026
         self.task.cancel(testing.io) catch {};
         self.server.deinit(testing.io);
         self.request.deinit(testing.allocator);
@@ -376,6 +377,7 @@ const Percents = struct {
 
     fn report(ctx: *anyopaque, percent: u8) void {
         const self: *Percents = @ptrCast(@alignCast(ctx));
+        // ziglint-ignore: Z026
         self.seen.append(testing.allocator, percent) catch {};
     }
 };

@@ -290,6 +290,7 @@ pub const Registry = struct {
         writer.print(
             "the hook {s} failed in " ++ function ++ ": {s}",
             .{ hook.name, if (detail.len > 0) detail else @errorName(err) },
+            // ziglint-ignore: Z026
         ) catch {};
         sink.send(sink.ctx, .err, writer.buffered());
     }

@@ -250,6 +250,7 @@ pub const Diagnostics = struct {
     /// Replaces the message.
     pub fn print(self: *Diagnostics, comptime fmt: []const u8, args: anytype) void {
         var writer: std.Io.Writer = .fixed(&self.buffer);
+        // ziglint-ignore: Z026
         writer.print(fmt, args) catch {};
         self.len = writer.end;
     }

@@ -1738,6 +1738,7 @@ pub const Host = struct {
         if (self.sink) |sink| {
             sink.send(sink.ctx, level, text);
         } else {
+            // ziglint-ignore: Z026
             self.note(level, "{s}", .{text}) catch {};
         }
     }
@@ -4526,6 +4527,7 @@ test "interrupted Lua tool stops promptly and leaves VM usable" {
     );
     const Setter = struct {
         fn run(flag: *Latch) void {
+            // ziglint-ignore: Z026
             Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
             flag.set(testing.io);
         }
@@ -4597,6 +4599,7 @@ const Shown = struct {
 
     fn send(ctx: *anyopaque, call_id: []const u8, text: []const u8) void {
         const self: *Shown = @ptrCast(@alignCast(ctx));
+        // ziglint-ignore: Z026
         self.calls.print(self.gpa, "{s}: {s}", .{ call_id, text }) catch {};
     }
 };
@@ -5108,6 +5111,7 @@ test "a render task that is canceled stays canceled" {
         fn run(from: *const registry.Registry) Io.Cancelable!void {
             var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
             defer arena_state.deinit();
+            // ziglint-ignore: Z026
             _ = from.renderCall(arena_state.allocator(), .{}, "shown", "{}") catch {};
             try Io.sleep(testing.io, .fromSeconds(5), .awake);
         }
@@ -5206,6 +5210,7 @@ test "Lua tool hook runs while another Lua tool waits in ctx.tools" {
             var waited: usize = 0;
             while (!done.load(.acquire)) : (waited += 1) {
                 if (waited == 2000) return tools.plainResult(arena, "the hook of another task waits", true);
+                // ziglint-ignore: Z026
                 Io.sleep(ctx.io, .fromMilliseconds(1), .awake) catch {};
             }
             return made.call(ctx, arena, "leaf", "{}");
@@ -6829,6 +6834,7 @@ const FakeActor = struct {
         const self: *FakeActor = @ptrCast(@alignCast(ctx));
         for (self.hints) |hint| {
             if (!std.mem.eql(u8, hint.name, name)) continue;
+            // ziglint-ignore: Z026
             self.triggered.print(testing.allocator, "{s};", .{name}) catch {};
             return true;
         }

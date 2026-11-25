@@ -1172,6 +1172,7 @@ pub const Agent = struct {
         {
             self.usage_lock.lockUncancelable(self.io);
             defer self.usage_lock.unlock(self.io);
+            // ziglint-ignore: Z026
             models.addUsed(self.gpa, &self.used, name, usage) catch {};
             self.keepLast(name, usage, context_tokens, context_window);
         }
@@ -1321,6 +1322,7 @@ pub const Notes = struct {
     }
 
     fn add(self: *Notes, kind: Notice.Kind, text: []const u8) void {
+        // ziglint-ignore: Z026
         self.list.append(self.arena, .{ .kind = kind, .text = text }) catch {};
     }
 };
@@ -7123,6 +7125,7 @@ test "after an interrupt, an event waits for the next prompt and comes before it
     harness.agent.raise("bash", "job 1 ended");
     try harness.log.waitFor(.event, 1);
     // No run starts for it.
+    // ziglint-ignore: Z026
     std.Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch {};
     try testing.expectEqual(1, harness.log.count(.agent_start));
 

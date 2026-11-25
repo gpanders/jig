@@ -292,6 +292,7 @@ fn hideInput(io: std.Io) ?Echo {
 
 fn showInput(saved: Echo) void {
     if (builtin.os.tag == .windows) return;
+    // ziglint-ignore: Z026
     std.posix.tcsetattr(std.Io.File.stdin().handle, .FLUSH, saved) catch {};
 }
 
@@ -1711,6 +1712,7 @@ const Catalogs = struct {
                 ) catch "a catalog could not be fetched",
             );
         }
+        // ziglint-ignore: Z026
         self.give(core, null) catch {};
     }
 

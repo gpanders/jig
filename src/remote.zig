@@ -130,6 +130,7 @@ pub const CoreEnd = struct {
     fn report(self: *CoreEnd, problem: []const u8, line: []const u8) void {
         const shown = line[0..@min(line.len, 200)];
         self.log.print("jig: {s}: {s}\n", .{ problem, shown }) catch return;
+        // ziglint-ignore: Z026
         self.log.flush() catch {};
     }
 };
@@ -573,10 +574,12 @@ pub const TestLink = struct {
 
     pub fn deinit(self: *TestLink) void {
         self.script.release();
+        // ziglint-ignore: Z026
         self.hangUp() catch {};
         self.agent.deinit();
         self.bindings.deinit();
         self.to_ui.write.close(testing.io);
+        // ziglint-ignore: Z026
         if (self.pumping) |*pumping| pumping.await(testing.io) catch {};
         self.ui_end.deinit();
         self.to_ui.read.close(testing.io);

@@ -141,6 +141,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     const hunks = try hunksOf(arena, data, edits, starts, order);
 
     target.replace(ctx.io, content.items) catch |err| return tools.pathError(ctx, arena, path, err);
+    // ziglint-ignore: Z026
     if (ctx.seen) |seen| seen.recordNow(ctx.io, path) catch {};
     return .{
         .text = try arena.print("edited {s}: {d} edit(s)", .{ path, edits.len }),

@@ -86,10 +86,10 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     defer file.close(ctx.io);
     var reader = file.reader(ctx.io, try arena.alloc(u8, tools.max_output_bytes));
     const in = &reader.interface;
-    in.fill(8192) catch {};
-    if (reader.err) |err| {
-        return tools.pathError(ctx, arena, path, err);
-    }
+    in.fill(8192) catch |err| switch (err) {
+        error.EndOfStream => {},
+        error.ReadFailed => return tools.pathError(ctx, arena, path, reader.err.?),
+    };
     if (imageType(in.buffered())) |media_type| {
         if (stat.size > max_image_bytes) {
             const megabytes = @as(f64, @floatFromInt(stat.size)) / (1024 * 1024);
@@ -171,6 +171,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     } else if (more) {
         try out.print(arena, "[continue with offset={d}]\n", .{line});
     }
+    // ziglint-ignore: Z026
     if (ctx.seen) |seen| seen.record(ctx.io, path, stat) catch {};
     return .{
         .text = out.items,

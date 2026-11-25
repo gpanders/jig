@@ -185,6 +185,7 @@ pub const Watch = struct {
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .io = io, .pid = pid, .record = .init(gpa, io), .process = process, .stdout = stdout };
         self.reading = try io.concurrent(read, .{self});
+        // ziglint-ignore: Z026
         self.ready.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(1), .clock = .awake } }) catch {};
         return self;
     }
@@ -192,6 +193,7 @@ pub const Watch = struct {
     pub fn stop(self: *Watch) void {
         if (self.process.stdin) |stdin| stdin.close(self.io);
         self.process.stdin = null;
+        // ziglint-ignore: Z026
         _ = self.process.wait(self.io) catch {};
         if (self.reading) |*task| task.cancel(self.io);
         self.stdout.close(self.io);
@@ -229,6 +231,7 @@ pub const Watch = struct {
             Io.sleep(self.io, .fromMilliseconds(5), .awake) catch break;
         }
         if (!self.done.load(.acquire)) {
+            // ziglint-ignore: Z026
             Io.sleep(self.io, settle, .awake) catch {};
         }
         return self.record.take(arena, call);

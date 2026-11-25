@@ -536,10 +536,12 @@ pub const Tui = struct {
             return;
         }
         const writer = self.tty.writer();
+        // ziglint-ignore: Z026
         self.vx.clearProgramStatus(writer, null) catch {};
         self.reported = null;
         try self.vx.resetState(writer);
         try std.posix.tcsetattr(self.tty.fd.handle, .FLUSH, self.tty.termios);
+        // ziglint-ignore: Z026
         std.posix.raise(.TSTP) catch {};
 
         self.tty.termios = try vaxis.Tty.makeRaw(self.tty.fd.handle);
@@ -564,6 +566,7 @@ pub const Tui = struct {
     pub fn close(self: *Tui) void {
         if (!self.opened) return;
         self.opened = false;
+        // ziglint-ignore: Z026
         self.vx.clearProgramStatus(self.tty.writer(), null) catch {};
         self.timers.stop();
         if (self.signal_resize) {
@@ -1162,6 +1165,7 @@ pub const Tui = struct {
                 switch (message) {
                     .response => |response| if (response.id == id) return,
                     // An interrupt just before the detach returned these, and the core forgot them.
+                    // ziglint-ignore: Z026
                     .prompts_returned => |returned| self.restore(returned.text) catch {},
                     else => {},
                 }
@@ -2111,6 +2115,7 @@ const Timers = struct {
 
     fn stop(self: *Timers) void {
         if (self.task) |*task| {
+            // ziglint-ignore: Z026
             task.cancel(self.io) catch {};
         }
         self.task = null;

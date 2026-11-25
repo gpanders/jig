@@ -64,6 +64,7 @@ pub const Jobs = struct {
             self.mutex.lockUncancelable(self.io);
             const alive = job.status == null;
             self.mutex.unlock(self.io);
+            // ziglint-ignore: Z026
             if (alive) std.posix.kill(-job.pid, .KILL) catch {};
             job.task.await(self.io);
             job.deinit(self.gpa);
@@ -136,6 +137,7 @@ pub const Jobs = struct {
         self.ended = ended;
         while (self.sending > 0) {
             self.mutex.unlock(self.io);
+            // ziglint-ignore: Z026
             Io.sleep(self.io, .fromMilliseconds(1), .awake) catch {};
             self.mutex.lockUncancelable(self.io);
         }
@@ -188,6 +190,7 @@ pub const Jobs = struct {
         const job = self.find(id) orelse return false;
         if (job.status != null) return false;
         job.stopping = true;
+        // ziglint-ignore: Z026
         std.posix.kill(-job.pid, .KILL) catch {};
         return true;
     }
@@ -287,7 +290,9 @@ const Job = struct {
             .request_resource_usage_statistics = false,
         };
         const term = child.wait(io);
+        // ziglint-ignore: Z026
         std.posix.kill(-self.pid, .KILL) catch {};
+        // ziglint-ignore: Z026
         self.drained.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
         const incomplete = !self.reader.cancel(io);
         self.output.close(io);

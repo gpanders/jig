@@ -214,6 +214,7 @@ pub const Transcript = struct {
             self.items.append(self.gpa, @unionInit(Item, @tagName(tag), .empty)) catch return;
         }
         const last = &self.items.items[self.items.items.len - 1];
+        // ziglint-ignore: Z026
         @field(last, @tagName(tag)).appendSlice(self.gpa, text) catch {};
     }
 
@@ -225,6 +226,7 @@ pub const Transcript = struct {
             self.items.append(self.gpa, .{ .thinking = .{ .open = self.show_thinking } }) catch return;
         }
         const last = &self.items.items[self.items.items.len - 1];
+        // ziglint-ignore: Z026
         last.thinking.text.appendSlice(self.gpa, text) catch {};
     }
 

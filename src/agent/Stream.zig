@@ -105,7 +105,7 @@ fn onCall(ctx: *anyopaque, call: ToolCall) void {
     self.shown.append(self.arena.allocator(), shown) catch return self.lose();
     if (self.session.quiet) return;
     if (shown) |rendered| switch (rendered) {
-        .view => |view| self.show(call, view) catch {},
+        .view => |view| self.show(call, view) catch self.lose(),
         .nothing => {},
     };
 }

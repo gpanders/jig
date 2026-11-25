@@ -650,6 +650,7 @@ fn startJob(
         spawned.call,
         file,
     ) catch |err| {
+        // ziglint-ignore: Z026
         std.posix.kill(-spawned.pid, .KILL) catch {};
         var child = spawned.child();
         child.kill(ctx.io);
@@ -751,6 +752,7 @@ fn runCommand(
             },
             .stop => |why| if (exited == null) {
                 killed = why;
+                // ziglint-ignore: Z026
                 std.posix.kill(-pid, .KILL) catch {};
             } else {
                 graced = true;
@@ -764,6 +766,7 @@ fn runCommand(
                     "";
                 if (std.mem.eql(u8, name, "stop") and exited == null) {
                     killed = .stopped;
+                    // ziglint-ignore: Z026
                     std.posix.kill(-pid, .KILL) catch {};
                 } else if (std.mem.eql(u8, name, "background") and exited == null and ctx.jobs != null) {
                     break;
@@ -900,12 +903,15 @@ fn bash(dir: *tools.TestDir, command: []const u8, timeout: u32) tools.Result {
 }
 
 fn setFlagAfter(flag: *Latch, ms: u64) void {
+    // ziglint-ignore: Z026
     std.Io.sleep(testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
     flag.set(testing.io);
 }
 
 fn actionAfter(actions: *tools.Actions, index: u8, ms: u64) void {
+    // ziglint-ignore: Z026
     std.Io.sleep(testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
+    // ziglint-ignore: Z026
     actions.putOneUncancelable(testing.io, index) catch {};
 }
 
@@ -982,6 +988,7 @@ const Shown = struct {
 
     fn send(ctx: *anyopaque, _: []const u8, text: []const u8) void {
         const self: *Shown = @ptrCast(@alignCast(ctx));
+        // ziglint-ignore: Z026
         self.text.appendSlice(testing.allocator, text) catch {};
     }
 };
@@ -1385,6 +1392,7 @@ test "a timeout or an interrupt stops the command, its children and a held outpu
                 gone = true;
                 break;
             }
+            // ziglint-ignore: Z026
             std.Io.sleep(testing.io, .fromMilliseconds(50), .awake) catch {};
         }
         try testing.expect(gone);
@@ -1687,6 +1695,7 @@ test "bash says why a command did not start when the sandbox profile is bad" {
 }
 
 fn sleepMs(ms: u64) void {
+    // ziglint-ignore: Z026
     std.Io.sleep(testing.io, .fromMilliseconds(@intCast(ms)), .awake) catch {};
 }
 
@@ -1893,6 +1902,7 @@ test "a command in the background keeps all of its long output in a file" {
             self.seen += text.len;
             if (!self.sent and self.seen > tools.max_output_bytes) {
                 self.sent = true;
+                // ziglint-ignore: Z026
                 self.actions.putOneUncancelable(testing.io, actionIndex("background")) catch {};
             }
         }
@@ -2018,6 +2028,7 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
         fn send(ctx: *anyopaque, id: u32, text: []const u8) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             _ = id;
+            // ziglint-ignore: Z026
             self.lines.append(testing.allocator, testing.allocator.dupe(u8, text) catch return) catch {};
         }
     };

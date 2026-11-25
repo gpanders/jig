@@ -58,6 +58,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     try tools.permit(ctx, arena, .write, target.path);
     target.open(ctx.io) catch |err| return tools.pathError(ctx, arena, path, err);
     target.replace(ctx.io, args.content.value) catch |err| return tools.pathError(ctx, arena, path, err);
+    // ziglint-ignore: Z026
     if (ctx.seen) |seen| seen.recordNow(ctx.io, path) catch {};
 
     const text = try arena.print("wrote {d} bytes to {s}", .{ args.content.value.len, path });

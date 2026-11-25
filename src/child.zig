@@ -200,6 +200,7 @@ pub const Child = struct {
         self.hangUp();
         self.reap();
         // A process that the core started can keep the output open.
+        // ziglint-ignore: Z026
         self.done.waitTimeout(io, .{ .duration = .{ .raw = self.patience, .clock = .awake } }) catch {};
         self.reading.cancel(io);
         self.connection.close(io);
@@ -249,6 +250,7 @@ pub const Child = struct {
 
     fn listen(self: *Child) void {
         defer self.errors_read.set(self.io);
+        // ziglint-ignore: Z026
         if (self.stderr) |file| self.errors.fill(self.io, file) catch {};
     }
 
@@ -269,12 +271,15 @@ pub const Child = struct {
             // ended, with what the core wrote about its problems so far.
             _ = self.listening.cancel(io);
             self.report(reason);
+            // ziglint-ignore: Z026
             _ = self.in.interface.discardRemaining() catch {};
             return;
         }
         // A core that waits for room in its output could not end.
+        // ziglint-ignore: Z026
         _ = self.in.interface.discardRemaining() catch {};
         // A process that the core started can keep the error output open.
+        // ziglint-ignore: Z026
         self.errors_read.waitTimeout(io, .{ .duration = .{ .raw = self.patience, .clock = .awake } }) catch {};
         _ = self.listening.cancel(io);
         self.report("");
@@ -332,6 +337,7 @@ fn socketPair() ![2]Io.File {
 fn readTail(io: Io, tail: *Tail, path: []const u8) void {
     const file = Io.Dir.cwd().openFile(io, path, .{}) catch return;
     defer file.close(io);
+    // ziglint-ignore: Z026
     tail.fill(io, file) catch {};
 }
 
@@ -340,7 +346,9 @@ pub fn killNow(process: *std.process.Child, io: Io) void {
     if (builtin.os.tag == .windows) return process.kill(io);
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
+    // ziglint-ignore: Z026
     std.posix.kill(process.id.?, .KILL) catch {};
+    // ziglint-ignore: Z026
     _ = process.wait(io) catch {};
 }
 
@@ -523,6 +531,7 @@ test "a core whose stop cannot start a timer is killed and reaped at once" {
 fn killListed(dir: Io.Dir, path: []const u8) !void {
     const text = try dir.readFileAlloc(testing.io, path, testing.allocator, .limited(32));
     defer testing.allocator.free(text);
+    // ziglint-ignore: Z026
     std.posix.kill(try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, text, "\n"), 10), .KILL) catch {};
 }
 
@@ -598,12 +607,14 @@ const ShortTemp = struct {
 
     fn init(arena: Allocator, name: []const u8) !ShortTemp {
         const path = try arena.print("/tmp/jig-{s}-{d}", .{ name, std.c.getpid() });
+        // ziglint-ignore: Z026
         Io.Dir.cwd().deleteTree(testing.io, path) catch {};
         try Io.Dir.cwd().createDirPath(testing.io, path);
         return .{ .path = path };
     }
 
     fn deinit(self: ShortTemp) void {
+        // ziglint-ignore: Z026
         Io.Dir.cwd().deleteTree(testing.io, self.path) catch {};
     }
 };
@@ -921,6 +932,7 @@ test "a child whose reader cannot start is stopped before start fails" {
                     const pid = Io.Dir.cwd().readFileAlloc(testing.io, ready, testing.allocator, .limited(32)) catch "";
                     defer testing.allocator.free(pid);
                     if (std.mem.endsWith(u8, pid, "\n")) break;
+                    // ziglint-ignore: Z026
                     Io.sleep(testing.io, .fromMilliseconds(1), .awake) catch {};
                 }
                 failed = Io.Clock.awake.now(testing.io);
@@ -971,6 +983,7 @@ test "a child whose reader cannot start is stopped before start fails" {
     const took = Limited.failed.durationTo(Io.Clock.awake.now(testing.io)).toMilliseconds();
     const pid = try tmp.dir.readFileAlloc(testing.io, "ready", testing.allocator, .limited(32));
     defer testing.allocator.free(pid);
+    // ziglint-ignore: Z026
     std.posix.kill(try std.fmt.parseInt(std.posix.pid_t, std.mem.trimEnd(u8, pid, "\n"), 10), .KILL) catch {};
     try testing.expect(took < 2000);
 }

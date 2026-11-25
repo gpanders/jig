@@ -722,6 +722,7 @@ const TestServer = struct {
     }
 
     fn deinit(self: *TestServer) void {
+        // ziglint-ignore: Z026
         self.task.cancel(testing.io) catch {};
         self.server.deinit(testing.io);
         self.request.deinit(testing.allocator);

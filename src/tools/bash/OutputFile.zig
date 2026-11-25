@@ -107,6 +107,7 @@ fn fail(self: *OutputFile, io: std.Io, err: anyerror) void {
     if (self.file) |file| {
         file.close(io);
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        // ziglint-ignore: Z026
         self.spill.dir.deleteFile(io, self.filePath(&path_buf)) catch {};
         self.file = null;
     }
