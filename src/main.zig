@@ -333,7 +333,7 @@ fn credentialsFor(
 }
 
 fn currentOf(ctx: *anyopaque) extension.Host.Selector.Current {
-    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    const core: *agent.Core = @ptrCast(@alignCast(ctx));
     const selected = core.current();
     return .{ .model = selected.model, .level = selected.level, .reasons = selected.reasons };
 }
@@ -359,7 +359,7 @@ const SessionEnv = struct {
         self.* = undefined;
     }
 
-    fn hook(self: *SessionEnv) agent.Agent.SessionChange {
+    fn hook(self: *SessionEnv) agent.Core.SessionChange {
         return .{ .ctx = self, .changed = changed };
     }
 
@@ -458,37 +458,37 @@ const SessionEnv = struct {
 };
 
 fn openDialogOf(ctx: *anyopaque, dialog: dialogs.Dialog, handler: dialogs.Handler) std.mem.Allocator.Error!u32 {
-    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    const core: *agent.Core = @ptrCast(@alignCast(ctx));
     return core.openDialog(dialog, handler);
 }
 
 fn closeDialogOf(ctx: *anyopaque, id: u32) void {
-    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    const core: *agent.Core = @ptrCast(@alignCast(ctx));
     core.closeDialog(id);
 }
 
 fn confirmFor(ctx: *anyopaque, question: []const u8, abandoned: *const shims.Abandoned) bool {
-    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    const core: *agent.Core = @ptrCast(@alignCast(ctx));
     return core.confirm(question, abandoned);
 }
 
 fn actionsOf(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const ui_status.Hint {
-    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    const core: *agent.Core = @ptrCast(@alignCast(ctx));
     return core.actionList(arena);
 }
 
 fn triggerFor(ctx: *anyopaque, name: []const u8) bool {
-    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    const core: *agent.Core = @ptrCast(@alignCast(ctx));
     return core.trigger(name);
 }
 
 fn fillUsage(ctx: *anyopaque, arena: std.mem.Allocator, status: *ui_status.Status) std.mem.Allocator.Error!void {
-    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    const core: *agent.Core = @ptrCast(@alignCast(ctx));
     return core.fillUsage(arena, status);
 }
 
 fn chooseFor(ctx: *anyopaque, model: ?[]const u8, level: ?models.Level) extension.Host.Selector.Error!void {
-    const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+    const core: *agent.Core = @ptrCast(@alignCast(ctx));
     return core.choose(model, level);
 }
 
@@ -1193,7 +1193,7 @@ pub fn main(init: std.process.Init) !void {
         .agents_arena = .init(gpa),
     };
     defer session_env.deinit();
-    var table: std.ArrayList(agent.Agent.NamedProvider) = .empty;
+    var table: std.ArrayList(agent.Core.NamedProvider) = .empty;
     if (entries.len > loaded.models.len) {
         try table.append(arena, .{ .name = config.fake_provider, .provider = fake.asProvider() });
     }
@@ -1503,7 +1503,7 @@ const Replacer = struct {
     /// Reads on when the restart fails.
     end: ?*remote.CoreEnd = null,
 
-    fn hook(self: *Replacer) agent.Agent.Restart {
+    fn hook(self: *Replacer) agent.Core.Restart {
         return .{ .ctx = self, .run = run };
     }
 
@@ -1538,7 +1538,7 @@ const Catalogs = struct {
     pending: std.ArrayList(models.Entry) = .empty,
     /// The fake model comes after the others.
     fake: bool = false,
-    /// Holds each list of models that the agent gets, until the agent ends.
+    /// Holds each list of models that the core gets, until the core ends.
     /// Only the task that refreshes uses it.
     kept: std.heap.ArenaAllocator,
 
@@ -1680,8 +1680,8 @@ const Catalogs = struct {
     }
 
     /// Fetches each provider catalog (uncached providers first) and pushes
-    /// updated model lists to the agent.
-    fn run(self: *Catalogs, core: *agent.Agent) void {
+    /// updated model lists to the core.
+    fn run(self: *Catalogs, core: *agent.Core) void {
         var client: http_client.Client = .{
             .allocator = self.gpa,
             .io = self.io,
@@ -1698,7 +1698,7 @@ const Catalogs = struct {
     }
 
     /// Ends the wait for each catalog that has not come, because none will.
-    fn abandon(self: *Catalogs, core: *agent.Agent, reason: []const u8) void {
+    fn abandon(self: *Catalogs, core: *agent.Core, reason: []const u8) void {
         const notify = core.notifier();
         var buffer: [256]u8 = undefined;
         for (self.pending.items) |entry| {
@@ -1718,7 +1718,7 @@ const Catalogs = struct {
 
     fn refresh(
         self: *Catalogs,
-        core: *agent.Agent,
+        core: *agent.Core,
         client: *http_client.Client,
         state: *State,
     ) error{ OutOfMemory, Canceled }!void {
@@ -1782,13 +1782,13 @@ const Catalogs = struct {
     }
 
     fn report(ctx: *anyopaque, percent: u8) void {
-        const core: *agent.Agent = @ptrCast(@alignCast(ctx));
+        const core: *agent.Core = @ptrCast(@alignCast(ctx));
         core.catalogProgress(.{ .loading = percent });
     }
 
-    /// Publishes the combined model list to the agent. Marks `done` (or all
+    /// Publishes the combined model list to the core. Marks `done` (or all
     /// providers if null) as no longer pending.
-    fn publish(self: *Catalogs, core: *agent.Agent, done: ?[]const u8) error{OutOfMemory}!void {
+    fn publish(self: *Catalogs, core: *agent.Core, done: ?[]const u8) error{OutOfMemory}!void {
         const arena = self.kept.allocator();
         var index: usize = 0;
         while (index < self.pending.items.len) {
@@ -1824,7 +1824,7 @@ const Core = struct {
     models: []const models.Entry,
     model: ?usize,
     level: models.Level,
-    providers: []const agent.Agent.NamedProvider,
+    providers: []const agent.Core.NamedProvider,
     registry: *const Registry,
     /// The Lua of the user, when there is an `init.lua`.
     host: ?*extension.Host,
@@ -1841,7 +1841,7 @@ const Core = struct {
     prompt: *const system_prompt.Source,
     sessions_root: ?[]const u8 = null,
     session_id: []const u8,
-    on_session: ?agent.Agent.SessionChange = null,
+    on_session: ?agent.Core.SessionChange = null,
     pid: u32,
     journal: ?*sessions.Journal,
     history: []Message,
@@ -1862,10 +1862,10 @@ const Core = struct {
 fn runCore(init: std.process.Init, options: Core) !void {
     const io = init.io;
     const policies: ?*shims.Policies = if (options.shim_set) |set| @ptrCast(@alignCast(set.decider.ctx)) else null;
-    // Ends the jobs that still run when the core ends, after the agent stops receiving their reports.
+    // Ends the jobs that still run when the core ends, after the core stops receiving their reports.
     var jobs: tools.Jobs = .init(init.gpa, io);
     defer jobs.deinit();
-    const core = try agent.Agent.init(init.gpa, io, .{
+    const core = try agent.Core.init(init.gpa, io, .{
         .environ = options.environ,
         .sandbox = options.sandbox,
         .jobs = &jobs,
@@ -2844,7 +2844,7 @@ test "fetched catalog updates running agent and caches copy for next start" {
     defer script.deinit();
     var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
     defer bindings.deinit();
-    const core = try agent.Agent.init(testing.allocator, testing.io, .{
+    const core = try agent.Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = "mock", .provider = script.asProvider() }},
         .bindings = &bindings,
@@ -2874,7 +2874,7 @@ test "fetched catalog updates running agent and caches copy for next start" {
 }
 
 /// A refresh of the catalog of the provider `mock` against a local server,
-/// with an agent that waits for `mock/late` when there is no copy.
+/// with a core that waits for `mock/late` when there is no copy.
 const CatalogTest = struct {
     tmp: testing.TmpDir,
     arena_state: std.heap.ArenaAllocator,
@@ -2887,7 +2887,7 @@ const CatalogTest = struct {
     script: helpers.Scripted,
     log: helpers.EventLog(protocol.core.Message),
     bindings: actions.Bindings,
-    core: *agent.Agent,
+    core: *agent.Core,
 
     const given = [_]config.Model{.{ .name = "s1", .id = "s1" }};
 
@@ -2929,7 +2929,7 @@ const CatalogTest = struct {
         self.script = .init(&.{});
         self.log = .{ .skip = helpers.isState };
         self.bindings = try .init(testing.allocator, testing.io);
-        self.core = try agent.Agent.init(testing.allocator, testing.io, .{
+        self.core = try agent.Core.init(testing.allocator, testing.io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "mock", .provider = self.script.asProvider() }},
             .bindings = &self.bindings,
@@ -3099,7 +3099,7 @@ test "the tools prompt shows every tool call as done and then the answer" {
     var fake: providers.fake.Fake = .{ .io = testing.io, .cwd = dir.root };
     var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
     defer bindings.deinit();
-    const core = try agent.Agent.init(testing.allocator, testing.io, .{
+    const core = try agent.Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = config.fake_provider, .provider = fake.asProvider() }},
         .bindings = &bindings,
@@ -3169,7 +3169,7 @@ test "the tools prompt shows every tool call as done and then the answer" {
 
 /// The rows that a TUI shows above its prompt after `prompt` ran, or after
 /// the replay of a session when `prompt` is null.
-fn shownRows(arena: std.mem.Allocator, core: *agent.Agent, prompt: ?[]const u8) ![]const []const u8 {
+fn shownRows(arena: std.mem.Allocator, core: *agent.Core, prompt: ?[]const u8) ![]const []const u8 {
     const ui = try tui.Tui.init(testing.allocator, testing.io);
     defer ui.deinit();
     try ui.attach(core.sink().mayBlock());
@@ -3215,7 +3215,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
     var fake: providers.fake.Fake = .{ .io = testing.io, .cwd = dir.root };
     var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
     defer bindings.deinit();
-    var options: agent.Agent.Options = .{
+    var options: agent.Core.Options = .{
         .environ = .empty,
         .providers = &.{.{ .name = config.fake_provider, .provider = fake.asProvider() }},
         .bindings = &bindings,
@@ -3231,7 +3231,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
     options.journal = &journal;
     const before = before: {
         defer journal.close();
-        const core = try agent.Agent.init(testing.allocator, testing.io, options);
+        const core = try agent.Core.init(testing.allocator, testing.io, options);
         defer core.deinit();
         try core.start();
         break :before try shownRows(arena, core, "tools");
@@ -3242,7 +3242,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
     testing.allocator.free(loaded.id);
     testing.allocator.free(loaded.selection.?.model);
     options.history = loaded.history;
-    const core = try agent.Agent.init(testing.allocator, testing.io, options);
+    const core = try agent.Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();
     const after = try shownRows(arena, core, null);

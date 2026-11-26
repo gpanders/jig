@@ -19,7 +19,7 @@ const Notice = protocol.core.Notice;
 
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
-const Agent = @import("agent.zig").Agent;
+const Core = @import("agent.zig").Core;
 const Stream = @import("Stream.zig");
 const Summary = @import("Summary.zig");
 const Run = @import("Run.zig");
@@ -32,7 +32,7 @@ const UiSink = protocol.Sink(protocol.core.Message, .blocking);
 /// How long a request waits for the tools of servers that still connect.
 const tools_wait: std.Io.Duration = .fromSeconds(30);
 
-agent: *Agent,
+core: *Core,
 history: std.ArrayList(Message) = .empty,
 /// Null when the session is not recorded, or after a write to it failed.
 journal: ?*sessions.Journal = null,
@@ -42,8 +42,8 @@ journaled: ?struct { model: []const u8, wanted: models.Level } = null,
 context_tokens: u64 = 0,
 /// The lines of the section `jig` of each request.
 base_prompt: []const u8,
-/// The model of a subagent. Null follows the selection of the agent.
-model: ?Agent.Chosen = null,
+/// The model of a subagent. Null follows the selection of the core.
+model: ?Core.Chosen = null,
 /// The call that started this session. Null for the root session.
 parent: ?[]const u8 = null,
 /// The tools the session can use. Null for all of them.
@@ -55,7 +55,7 @@ quiet: bool = false,
 /// The files whose contents went to the session's model. Only the session's
 /// calls change it, one at a time.
 seen: tools.Seen,
-/// Takes the session's messages for the UI. Null uses the agent's sink.
+/// Takes the session's messages for the UI. Null uses the core's sink.
 out: ?UiSink = null,
 /// The data of the run in progress. Null between runs.
 run_context: ?RunContext = null,
@@ -63,7 +63,7 @@ run_context: ?RunContext = null,
 batch: ?Batch = null,
 
 pub fn deinit(self: *Session) void {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     for (self.history.items) |message| message.deinit(gpa);
     self.history.deinit(gpa);
     self.problem.deinit(gpa);
@@ -71,19 +71,19 @@ pub fn deinit(self: *Session) void {
     self.* = undefined;
 }
 
-pub fn chosen(self: *Session) Agent.Chosen {
-    return self.model orelse self.agent.chosen().?;
+pub fn chosen(self: *Session) Core.Chosen {
+    return self.model orelse self.core.chosen().?;
 }
 
 /// Sends `message` toward the UI and takes ownership of it.
 pub fn send(self: *const Session, message: protocol.core.Message) void {
-    const out = self.out orelse self.agent.out;
-    if (!out.send(message)) message.deinit(self.agent.gpa);
+    const out = self.out orelse self.core.out;
+    if (!out.send(message)) message.deinit(self.core.gpa);
 }
 
 fn sendNotice(self: *const Session, kind: Notice.Kind, text: []const u8) void {
     // A provider detail can hold server text that is not UTF-8, or end inside a code point.
-    const copy = self.agent.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return;
+    const copy = self.core.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return;
     self.send(.{ .notice = .{ .kind = kind, .text = copy } });
 }
 
@@ -93,7 +93,7 @@ pub fn notify(self: *Session, kind: Notice.Kind, text: []const u8) void {
     if (kind != .err) return;
     self.problem.clearRetainingCapacity();
     // ziglint-ignore: Z026
-    self.problem.appendSlice(self.agent.gpa, text) catch {};
+    self.problem.appendSlice(self.core.gpa, text) catch {};
 }
 
 /// Takes the result of a write to the journal. After a write failed, the
@@ -107,8 +107,8 @@ pub fn keep(self: *Session, written: sessions.Journal.Error!void) void {
 
 /// Adds an event to the history. Frees it when it cannot.
 pub fn addEvent(self: *Session, event: provider.Event) !void {
-    self.history.append(self.agent.gpa, .{ .event = event }) catch |err| {
-        event.deinit(self.agent.gpa);
+    self.history.append(self.core.gpa, .{ .event = event }) catch |err| {
+        event.deinit(self.core.gpa);
         return err;
     };
     if (self.journal) |journal| self.keep(journal.event(event.source, event.text));
@@ -116,8 +116,8 @@ pub fn addEvent(self: *Session, event: provider.Event) !void {
 
 /// Adds a prompt of the user and takes ownership of it.
 pub fn addPrompt(self: *Session, prompt: []const u8) !void {
-    self.history.append(self.agent.gpa, .{ .user = prompt }) catch |err| {
-        self.agent.gpa.free(prompt);
+    self.history.append(self.core.gpa, .{ .user = prompt }) catch |err| {
+        self.core.gpa.free(prompt);
         return err;
     };
     if (self.journal) |journal| self.keep(journal.user(prompt));
@@ -127,7 +127,7 @@ pub fn addPrompt(self: *Session, prompt: []const u8) !void {
 pub fn addPrompts(self: *Session, prompts: []const []const u8) !void {
     for (prompts, 0..) |prompt, index| {
         self.addPrompt(prompt) catch |err| {
-            for (prompts[index + 1 ..]) |rest| self.agent.gpa.free(rest);
+            for (prompts[index + 1 ..]) |rest| self.core.gpa.free(rest);
             return err;
         };
     }
@@ -139,7 +139,7 @@ fn mayUse(self: *const Session, name: []const u8) bool {
 
 /// The set of tools that the run can use now, in `arena`.
 fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
-    const all = try self.agent.registry.definitions(arena);
+    const all = try self.core.registry.definitions(arena);
     if (self.parent == null) return all;
     var kept: tools.Set = .empty;
     try kept.ensureTotalCapacity(arena, all.count());
@@ -152,18 +152,18 @@ fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
 /// The prompt of a request with `metadata`, after the `before_request` hooks
 /// changed it. In `arena`.
 fn buildPrompt(self: *const Session, arena: std.mem.Allocator, metadata: tools.Context.Metadata) !Prompt {
-    const agent = self.agent;
-    const sections = if (agent.prompt) |source|
+    const core = self.core;
+    const sections = if (core.prompt) |source|
         try source.sections(arena, self.base_prompt, self.parent == null)
     else
         try arena.dupe(
             system_prompt.Section,
             &.{.{ .name = "jig", .lines = try arena.dupe([]const u8, &.{self.base_prompt}) }},
         );
-    const shown = agent.registry.beforeRequest(
+    const shown = core.registry.beforeRequest(
         arena,
         .{ .sections = sections, .tools = try self.toolSet(arena), .run = metadata },
-        agent.notifier(),
+        core.notifier(),
     );
     const system = try system_prompt.render(arena, try system_prompt.withTools(arena, shown.sections, shown.tools));
     return .{ .system = system, .tools = shown.tools };
@@ -177,7 +177,7 @@ pub const RunContext = struct {
     waited: ?[]const u8,
     /// The unavailable model's name, for the notice.
     unavailable: []const u8 = "",
-    now: Agent.Chosen = undefined,
+    now: Core.Chosen = undefined,
     /// Holds `prompt` until the next `prepare`.
     prompt_arena: std.heap.ArenaAllocator,
     prompt: Prompt = .{},
@@ -196,7 +196,7 @@ pub const Prompt = struct {
 };
 
 pub const Summarized = struct {
-    writer: Agent.Writer,
+    writer: Core.Writer,
     usage: ?provider.Usage,
     /// Null when no summary came. Owned.
     text: ?[]const u8 = null,
@@ -206,7 +206,7 @@ pub const Summarized = struct {
 
 /// Frees the data of the run in progress.
 pub fn release(self: *Session) void {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     const ctx = &self.run_context.?;
     endStream(ctx);
     ctx.prompt_arena.deinit();
@@ -225,7 +225,7 @@ fn endStream(ctx: *RunContext) void {
 /// `add_events` and `end` itself.
 pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
     const ctx = &self.run_context.?;
-    const agent = self.agent;
+    const core = self.core;
     switch (command) {
         .check_model => return .{ .model = self.checkModel() },
         .record_selection => self.recordSelection(ctx.now),
@@ -236,7 +236,7 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
         .record_summary => self.keepSummary(ctx),
         .wait_tools => {
             // Wait for still-connecting MCP servers to list their tools.
-            agent.registry.settle(&agent.abort, tools_wait);
+            core.registry.settle(&core.abort, tools_wait);
             return .tools_ready;
         },
         .prepare => {
@@ -280,7 +280,7 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
 /// The selected model, or `pending` while its catalog has not come.
 pub fn checkModel(self: *Session) Run.Model {
     const ctx = &self.run_context.?;
-    const agent = self.agent;
+    const core = self.core;
     // Selection changes apply on the next request.
     const now = self.chosen();
     if (ctx.waited == null and now.entry.pending) ctx.waited = now.name;
@@ -293,11 +293,11 @@ pub fn checkModel(self: *Session) Run.Model {
         }
     }
     ctx.now = now;
-    const over_limit = agent.compaction.auto and compaction.overLimit(agent.compaction, now.entry, self.context_tokens);
+    const over_limit = core.compaction.auto and compaction.overLimit(core.compaction, now.entry, self.context_tokens);
     return .{ .ready = .{ .over_limit = over_limit } };
 }
 
-fn recordSelection(self: *Session, now: Agent.Chosen) void {
+fn recordSelection(self: *Session, now: Core.Chosen) void {
     const journal = self.journal orelse return;
     if (self.journaled) |last| {
         if (std.mem.eql(u8, now.name, last.model) and now.selection.wanted == last.wanted) return;
@@ -312,35 +312,35 @@ fn prepare(self: *Session, ctx: *RunContext) !void {
     _ = ctx.prompt_arena.reset(.retain_capacity);
     const hooks = trace.begin("agent.before_request");
     defer hooks.end();
-    const metadata = self.agent.metadata(now.entry, now.name, now.selection.level);
+    const metadata = self.core.metadata(now.entry, now.name, now.selection.level);
     ctx.prompt = try self.buildPrompt(ctx.prompt_arena.allocator(), metadata);
 }
 
 fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
-    const agent = self.agent;
+    const core = self.core;
     const now = ctx.now;
     endStream(ctx);
-    ctx.stream = .{ .session = self, .model = now.name, .arena = .init(agent.gpa) };
+    ctx.stream = .{ .session = self, .model = now.name, .arena = .init(core.gpa) };
     const stream = &ctx.stream.?;
     const span = trace.begin("agent.reply");
-    const reply = agent.providerOf(now.entry).?.stream(
+    const reply = core.providerOf(now.entry).?.stream(
         .{
             .system = ctx.prompt.system,
             .messages = self.history.items,
             .tools = ctx.prompt.tools,
             .model = now.entry,
             .level = now.selection.level,
-            .session_id = agent.affinityId(),
+            .session_id = core.affinityId(),
         },
         stream.sink(),
-        &agent.abort,
+        &core.abort,
         &stream.diagnostics,
     );
     span.end();
-    const interrupted = agent.abort.isSet();
+    const interrupted = core.abort.isSet();
     const finish = reply catch |err| {
         if (err == error.OutOfMemory and !interrupted) return .out_of_memory;
-        const too_long = if (stream.diagnostics.retry_after_ms) |ms| ms > agent.retry.max_retry_after_ms else false;
+        const too_long = if (stream.diagnostics.retry_after_ms) |ms| ms > core.retry.max_retry_after_ms else false;
         return .{ .failed = .{
             .overflow = err == error.ContextOverflow,
             .retryable = stream.diagnostics.retryable and !too_long,
@@ -352,7 +352,7 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
 }
 
 fn keepReply(self: *Session, ctx: *RunContext) !void {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     const stream = &ctx.stream.?;
     try self.history.ensureUnusedCapacity(gpa, 1);
     const text = try stream.text.toOwnedSlice(gpa);
@@ -376,7 +376,7 @@ fn keepReply(self: *Session, ctx: *RunContext) !void {
 /// The thinking of an interrupted reply has no signature, and its calls did
 /// not run, so only its text goes back to the model.
 fn keepText(self: *Session, ctx: *RunContext) !void {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     const stream = &ctx.stream.?;
     // Providers reject a text block that holds only whitespace.
     if (std.mem.trim(u8, stream.text.items, &std.ascii.whitespace).len == 0) return;
@@ -387,10 +387,10 @@ fn keepText(self: *Session, ctx: *RunContext) !void {
 }
 
 fn waitRetry(self: *Session, ctx: *const RunContext, attempt: u8) void {
-    const agent = self.agent;
+    const core = self.core;
     const diag = if (ctx.stream) |*stream| &stream.diagnostics else null;
     const retry_after_ms = if (diag) |d| d.retry_after_ms else null;
-    const delay_ms = @min(agent.retry.delayMs(attempt, retry_after_ms, agent.io) orelse 0, std.math.maxInt(i64) - 500);
+    const delay_ms = @min(core.retry.delayMs(attempt, retry_after_ms, core.io) orelse 0, std.math.maxInt(i64) - 500);
     const shows = self.parent == null;
     if (shows) {
         var buffer: [160]u8 = undefined;
@@ -399,20 +399,20 @@ fn waitRetry(self: *Session, ctx: *const RunContext, attempt: u8) void {
         const line = std.mem.trimEnd(u8, std.mem.sliceTo(raw, '\n'), "\r");
         const reason = line[0..tools.content.cut(line, 80)];
         const secs = (delay_ms + 500) / std.time.ms_per_s;
-        writer.print("Retrying ({d}/{d})", .{ attempt, agent.retry.max_retries }) catch {}; // ziglint-ignore: Z026
+        writer.print("Retrying ({d}/{d})", .{ attempt, core.retry.max_retries }) catch {}; // ziglint-ignore: Z026
         if (secs > 0) writer.print(" in {d}s", .{secs}) catch {}; // ziglint-ignore: Z026
         if (reason.len > 0) writer.print(": {f}", .{std.unicode.fmtUtf8(reason)}) catch {}; // ziglint-ignore: Z026
         const text = if (writer.end > 0) writer.buffered() else "Retrying";
-        const activity = agent.activitySetter();
+        const activity = core.activitySetter();
         activity.set(activity.ctx, text);
     }
     defer if (shows) {
-        const activity = agent.activitySetter();
+        const activity = core.activitySetter();
         activity.set(activity.ctx, "");
     };
     if (delay_ms > 0) {
-        _ = agent.abort.wait(
-            agent.io,
+        _ = core.abort.wait(
+            core.io,
             .{ .duration = .{ .raw = .fromMilliseconds(@intCast(delay_ms)), .clock = .awake } },
         );
     }
@@ -470,7 +470,7 @@ pub const max_concurrent_calls: u32 = 16;
 /// as `agent`), up to `max_concurrent_calls`; otherwise one call.
 pub fn together(self: *const Session, calls: []const ToolCall) usize {
     if (calls.len == 0) return 0;
-    const registry = self.agent.registry;
+    const registry = self.core.registry;
     const first = registry.find(calls[0].name) orelse return 1;
     const mode = first.concurrency();
     if (mode == .serial) return 1;
@@ -494,25 +494,25 @@ fn callContext(
     scoped_call_id: []const u8,
     queue: ?*tools.Actions,
 ) tools.Context {
-    const agent = self.agent;
+    const core = self.core;
     const now = self.chosen();
-    const metadata = agent.metadata(now.entry, now.name, now.selection.level);
+    const metadata = core.metadata(now.entry, now.name, now.selection.level);
     const hidden = self.hides(stream, raw_call_id);
     return .{
-        .io = agent.io,
-        .environ = agent.environ,
-        .abort = &agent.abort,
-        .notify = agent.notifier(),
-        .activity = if (self.parent == null) agent.activitySetter() else null,
-        .sandbox = agent.sandbox,
+        .io = core.io,
+        .environ = core.environ,
+        .abort = &core.abort,
+        .notify = core.notifier(),
+        .activity = if (self.parent == null) core.activitySetter() else null,
+        .sandbox = core.sandbox,
         .actions = queue,
-        .jobs = agent.jobs,
+        .jobs = core.jobs,
         .call_id = scoped_call_id,
         .hidden = hidden,
-        .tools = .{ .registry = agent.registry, .ctx = self, .allows = allows },
+        .tools = .{ .registry = core.registry, .ctx = self, .allows = allows },
         .seen = &self.seen,
-        .output = if (hidden) null else agent.outputSender(),
-        .spill = agent.spill,
+        .output = if (hidden) null else core.outputSender(),
+        .spill = core.spill,
         .metadata = metadata,
     };
 }
@@ -539,7 +539,7 @@ pub const Batch = struct {
 
     /// The calls from `index` on in the current reply that run together.
     pub fn init(session: *Session, index: u32) !Batch {
-        const gpa = session.agent.gpa;
+        const gpa = session.core.gpa;
         const ctx = &session.run_context.?;
         const stream = &ctx.stream.?;
         const rest = stream.kept_calls[index..];
@@ -557,17 +557,17 @@ pub const Batch = struct {
 
     pub fn deinit(self: *Batch) void {
         for (self.results) |*outcome| outcome.arena.deinit();
-        self.session.agent.gpa.free(self.results);
+        self.session.core.gpa.free(self.results);
         self.* = undefined;
     }
 };
 
 /// Executes `batch`'s calls and populates each result. Mutates only `self.seen`.
 pub fn runBatch(self: *Session, batch: *Batch) void {
-    const agent = self.agent;
+    const core = self.core;
     if (batch.calls.len == 1) {
         // Only the root session forwards running-call actions.
-        const queue: ?*tools.Actions = if (self.parent == null) &agent.actions else null;
+        const queue: ?*tools.Actions = if (self.parent == null) &core.actions else null;
         const outcome = &batch.results[0];
         outcome.result = self.runCall(batch, outcome.arena.allocator(), batch.calls[0], queue, .alone) catch null;
         return;
@@ -578,13 +578,13 @@ pub fn runBatch(self: *Session, batch: *Batch) void {
         }
     };
     var group: std.Io.Group = .init;
-    defer group.cancel(agent.io);
+    defer group.cancel(core.io);
     for (batch.results, batch.calls) |*outcome, call| {
         const args = .{ self, batch, outcome, call };
-        group.concurrent(agent.io, Slot.work, args) catch @call(.auto, Slot.work, args);
+        group.concurrent(core.io, Slot.work, args) catch @call(.auto, Slot.work, args);
     }
-    group.await(agent.io) catch |err| switch (err) {
-        error.Canceled => agent.io.recancel(),
+    group.await(core.io) catch |err| switch (err) {
+        error.Canceled => core.io.recancel(),
     };
     for (batch.results) |*outcome| {
         const result = outcome.result orelse continue;
@@ -610,7 +610,7 @@ fn runCall(
 ) !tools.Result {
     const span = trace.begin("agent.tool");
     defer span.end();
-    const agent = self.agent;
+    const core = self.core;
     const scoped_id = if (self.parent) |parent|
         try arena.print("{s}/{s}", .{ parent, call.id })
     else
@@ -625,7 +625,7 @@ fn runCall(
     }
 
     const ctx = self.callContext(batch.stream, call.id, scoped_id, queue);
-    const result = agent.registry.call(ctx, arena, call.name, call.args_json);
+    const result = core.registry.call(ctx, arena, call.name, call.args_json);
     return switch (sharing) {
         .alone => self.noteChanges(arena, result),
         // The batch notes the changes once every call ended.
@@ -636,7 +636,7 @@ fn runCall(
 /// `result` with a note at the end of its text, for the model, when files
 /// that the model read changed since it read them.
 fn noteChanges(self: *Session, arena: std.mem.Allocator, result: tools.Result) !tools.Result {
-    const note = try self.seen.check(arena, self.agent.io) orelse return result;
+    const note = try self.seen.check(arena, self.core.io) orelse return result;
     var noted = result;
     const gap = if (result.text.len == 0) "" else if (std.mem.endsWith(u8, result.text, "\n")) "\n" else "\n\n";
     noted.text = try std.mem.concat(arena, u8, &.{ result.text, gap, note });
@@ -646,7 +646,7 @@ fn noteChanges(self: *Session, arena: std.mem.Allocator, result: tools.Result) !
 /// The id of a call for a UI. The calls of a subagent are under
 /// its own call, so that two sessions cannot produce the same id.
 pub fn uiId(self: *const Session, call_id: []const u8) ![]u8 {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     const parent = self.parent orelse return gpa.dupe(u8, call_id);
     return gpa.print("{s}/{s}", .{ parent, call_id });
 }
@@ -654,11 +654,11 @@ pub fn uiId(self: *const Session, call_id: []const u8) ![]u8 {
 /// Notifies the UI that a tool call has started along with its actions.
 pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
     if (self.hides(stream, call.id)) return;
-    const agent = self.agent;
-    const gpa = agent.gpa;
+    const core = self.core;
+    const gpa = core.gpa;
     const declared: []const tools.Action = if (self.parent != null)
         &.{}
-    else if (agent.registry.find(call.name)) |tool| tool.actions else &.{};
+    else if (core.registry.find(call.name)) |tool| tool.actions else &.{};
     const offered = try gpa.alloc(tools.Action, declared.len);
     var done: usize = 0;
     errdefer actions.freeList(gpa, offered[0..done]);
@@ -669,7 +669,7 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
         done += 1;
     }
     const id = try self.uiId(call.id);
-    const now = std.Io.Clock.real.now(agent.io);
+    const now = std.Io.Clock.real.now(core.io);
     const started_ms: i64 = @intCast(@divTrunc(now.nanoseconds, std.time.ns_per_ms));
     self.send(.{ .tool_start = .{ .call_id = id, .started_ms = started_ms, .actions = offered } });
 }
@@ -689,23 +689,23 @@ fn reportUsage(
     usage: provider.Usage,
     context_tokens: u64,
 ) void {
-    const agent = self.agent;
+    const core = self.core;
     if (self.journal) |journal| self.keep(journal.usage(name, usage));
-    const context: ?Agent.ContextSize = if (self.parent == null)
+    const context: ?Core.ContextSize = if (self.parent == null)
         .{ .tokens = context_tokens, .window = model.context_window }
     else
         null;
-    if (agent.addUsage(name, usage, context)) |found| self.send(.{ .usage = found });
+    if (core.addUsage(name, usage, context)) |found| self.send(.{ .usage = found });
 }
 
 /// Summarizes the older history and keeps the summary in `context` for
 /// `keepSummary`. Returns whether a summary came.
 fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
-    const agent = self.agent;
-    const gpa = agent.gpa;
+    const core = self.core;
+    const gpa = core.gpa;
     assert(ctx.summary == null);
     const now = ctx.now;
-    const limits = compaction.limits(agent.compaction, now.entry);
+    const limits = compaction.limits(core.compaction, now.entry);
     const at = compaction.cut(self.history.items, limits.keep_recent) orelse {
         self.notify(
             if (why == .manual) .info else .err,
@@ -713,9 +713,9 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
         );
         return false;
     };
-    const writer = agent.summaryWriter(now) orelse {
+    const writer = core.summaryWriter(now) orelse {
         var buffer: [256]u8 = undefined;
-        const model = agent.compaction.model.?;
+        const model = core.compaction.model.?;
         self.notify(.err, std.mem.print(&buffer, "cannot compact: the model {s} is not available", .{model}) catch
             "cannot compact: its model is not available");
         return false;
@@ -726,55 +726,55 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     const arena = arena_state.allocator();
     const messages = try arena.alloc(Message, at + 1);
     @memcpy(messages[0..at], self.history.items[0..at]);
-    messages[at] = .{ .user = try compaction.request(arena, agent.compaction, ctx.instructions) };
-    const prompt = try self.buildPrompt(arena, agent.metadata(writer.entry, writer.name, writer.level));
+    messages[at] = .{ .user = try compaction.request(arena, core.compaction, ctx.instructions) };
+    const prompt = try self.buildPrompt(arena, core.metadata(writer.entry, writer.name, writer.level));
 
     const shows = self.parent == null;
     if (shows) {
-        agent.events.putUncancelable(agent.io, .{ .compacting = true }) catch unreachable;
+        core.events.putUncancelable(core.io, .{ .compacting = true }) catch unreachable;
     }
     defer if (shows) {
-        agent.events.putUncancelable(agent.io, .{ .compacting = false }) catch unreachable;
+        core.events.putUncancelable(core.io, .{ .compacting = false }) catch unreachable;
     };
     var summary: Summary = .{ .gpa = gpa };
     defer summary.deinit();
     var total_usage: ?provider.Usage = null;
     var diagnostics: provider.Diagnostics = .{};
     var reply: provider.StreamError!provider.Finish = undefined;
-    for (0..@as(usize, agent.retry.max_retries) + 1) |attempt| {
+    for (0..@as(usize, core.retry.max_retries) + 1) |attempt| {
         summary.text.clearRetainingCapacity();
         summary.usage = null;
         summary.calls = 0;
         summary.out_of_memory = false;
         diagnostics = .{};
-        reply = agent.providerOf(writer.entry).?.stream(
+        reply = core.providerOf(writer.entry).?.stream(
             .{
                 .system = prompt.system,
                 .messages = messages,
                 .tools = prompt.tools,
                 .model = writer.entry,
                 .level = writer.level,
-                .session_id = agent.affinityId(),
+                .session_id = core.affinityId(),
             },
             summary.sink(),
-            &agent.abort,
+            &core.abort,
             &diagnostics,
         );
         if (summary.usage) |used| {
             if (total_usage) |*acc| acc.add(used) else total_usage = used;
         }
         if (reply) |_| break else |err| {
-            if (agent.abort.isSet() or err == error.OutOfMemory or !diagnostics.retryable) break;
-            if (attempt >= agent.retry.max_retries) break;
-            const delay_ms = agent.retry.delayMs(
+            if (core.abort.isSet() or err == error.OutOfMemory or !diagnostics.retryable) break;
+            if (attempt >= core.retry.max_retries) break;
+            const delay_ms = core.retry.delayMs(
                 @intCast(attempt + 1),
                 diagnostics.retry_after_ms,
-                agent.io,
+                core.io,
             ) orelse break;
             const bounded_ms = @min(delay_ms, std.math.maxInt(i64));
             if (bounded_ms > 0) {
-                if (agent.abort.wait(
-                    agent.io,
+                if (core.abort.wait(
+                    core.io,
                     .{ .duration = .{ .raw = .fromMilliseconds(@intCast(bounded_ms)), .clock = .awake } },
                 )) break;
             }
@@ -782,13 +782,13 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     }
 
     const text = std.mem.trim(u8, summary.text.items, &std.ascii.whitespace);
-    const ok = if (reply) |_| !summary.out_of_memory and text.len > 0 and !agent.abort.isSet() else |_| false;
+    const ok = if (reply) |_| !summary.out_of_memory and text.len > 0 and !core.abort.isSet() else |_| false;
     ctx.summary = .{ .writer = writer, .usage = total_usage, .at = @intCast(at) };
     if (ok) {
         ctx.summary.?.text = try gpa.dupe(u8, text);
         return true;
     }
-    if (agent.abort.isSet()) return false;
+    if (core.abort.isSet()) return false;
     if (reply) |_| {} else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
     if (summary.out_of_memory) return error.OutOfMemory;
     const detail = diagnostics.message();
@@ -806,7 +806,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
 /// Records the kept summary's usage. Replaces the older history with the
 /// summary when one came.
 fn keepSummary(self: *Session, ctx: *RunContext) void {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     const summarized = ctx.summary orelse return;
     ctx.summary = null;
     const before = if (self.context_tokens > 0) self.context_tokens else compaction.estimateAll(self.history.items);
@@ -836,15 +836,15 @@ fn skipRemaining(self: *Session, stream: *const Stream, index: u32) !void {
     for (stream.kept_calls[index..]) |call| try self.recordPlain(stream, call.id, skip);
 }
 
-/// Records a failed result that the agent wrote itself.
+/// Records a failed result that the core wrote itself.
 fn recordPlain(self: *Session, stream: *const Stream, call_id: []const u8, text: []const u8) !void {
-    var arena_state = std.heap.ArenaAllocator.init(self.agent.gpa);
+    var arena_state = std.heap.ArenaAllocator.init(self.core.gpa);
     defer arena_state.deinit();
     try self.recordResult(stream, call_id, tools.plainResult(arena_state.allocator(), text, true));
 }
 
 fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, result: tools.Result) !void {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     try self.history.ensureUnusedCapacity(gpa, 1);
     const id = try gpa.dupe(u8, call_id);
     errdefer gpa.free(id);
@@ -884,7 +884,7 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
 /// Neither the history nor the journal has them.
 fn dropShown(self: *Session, stream: *const Stream) void {
     if (self.quiet) return;
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     for (stream.calls.items, 0..) |call, index| {
         if (showsNothing(stream.shown.items, index)) continue;
         const id = self.uiId(call.id) catch continue;
@@ -909,7 +909,7 @@ fn showResult(
     text: []const u8,
     result: tools.Result,
 ) !void {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     const id = try self.uiId(call_id);
     errdefer gpa.free(id);
     const summary: Block = try .init(gpa, result.summary);

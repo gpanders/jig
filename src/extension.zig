@@ -4271,7 +4271,7 @@ fn jsonArray(state_or_null: ?State) callconv(.c) c_int {
 
 const testing = std.testing;
 const helpers = @import("testing.zig");
-const Agent = @import("agent/agent.zig").Agent;
+const Core = @import("agent/agent.zig").Core;
 
 /// A host with a registry builder. Do not move it after `init`.
 pub const TestHost = struct {
@@ -7737,7 +7737,7 @@ test "Lua tool and hook participate in an agent run" {
     const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
     var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
     defer bindings.deinit();
-    const core = try Agent.init(testing.allocator, testing.io, .{
+    const core = try Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
         .bindings = &bindings,

@@ -245,7 +245,7 @@ fn nextLine(in: *Io.Reader, line: *Io.Writer.Allocating) ReadError!?[]const u8 {
 const testing = std.testing;
 const helpers = @import("testing.zig");
 const models = @import("models.zig");
-const Agent = @import("agent/agent.zig").Agent;
+const Core = @import("agent/agent.zig").Core;
 const actions = @import("ui/actions.zig");
 
 const Requests = helpers.EventLog(Request);
@@ -492,12 +492,12 @@ pub const TestPipe = struct {
     }
 };
 
-/// Test rig pairing a running agent (scripted provider) with a UI remote over
+/// Test rig pairing a running core (scripted provider) with a UI remote over
 /// pipes. Do not move after `init`.
 pub const TestLink = struct {
     script: helpers.Scripted,
     bindings: actions.Bindings,
-    agent: *Agent,
+    core: *Core,
     to_core: TestPipe,
     to_ui: TestPipe,
     core_in: Io.File.Reader,
@@ -518,7 +518,7 @@ pub const TestLink = struct {
         const io = testing.io;
         self.script = .init(steps);
         self.bindings = try .init(testing.allocator, io);
-        self.agent = try Agent.init(testing.allocator, io, .{
+        self.core = try Core.init(testing.allocator, io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "fake", .provider = self.script.asProvider() }},
             .bindings = &self.bindings,
@@ -528,7 +528,7 @@ pub const TestLink = struct {
             .model = 0,
             .cwd = "/work",
         });
-        try self.agent.start();
+        try self.core.start();
         self.to_core = try .open();
         self.to_ui = try .open();
         self.core_in = self.to_core.read.readerStreaming(io, &self.buffers[0]);
@@ -543,7 +543,7 @@ pub const TestLink = struct {
         self.serving = try io.concurrent(CoreEnd.serve, .{
             &self.core_end,
             &self.core_in.interface,
-            self.agent.sink(),
+            self.core.sink(),
         });
         self.ui_in = self.to_ui.read.readerStreaming(io, &self.buffers[2]);
         self.ui_out = self.to_core.write.writerStreaming(io, &self.buffers[3]);
@@ -576,7 +576,7 @@ pub const TestLink = struct {
         self.script.release();
         // ziglint-ignore: Z026
         self.hangUp() catch {};
-        self.agent.deinit();
+        self.core.deinit();
         self.bindings.deinit();
         self.to_ui.write.close(testing.io);
         // ziglint-ignore: Z026

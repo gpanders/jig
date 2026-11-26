@@ -17,14 +17,14 @@ const Notice = protocol.core.Notice;
 const Request = protocol.ui.Request;
 const UiSink = protocol.Sink(protocol.core.Message, .blocking);
 
-const Agent = @import("agent.zig").Agent;
+const Core = @import("agent.zig").Core;
 const Outbox = @import("Outbox.zig");
 const Session = @import("Session.zig");
 const Run = @import("Run.zig");
 
 const Scheduler = @This();
 
-agent: *Agent,
+core: *Core,
 /// The outbox of the attached UI.
 ui: ?*Outbox = null,
 /// Whether the messages that the scheduler sends now count toward the limit
@@ -51,7 +51,7 @@ waited: ?[]const u8 = null,
 /// A worker writes a summary.
 compacting: bool = false,
 stopping: bool = false,
-/// The agent stops. The scheduler ends once its work ended.
+/// The core stops. The scheduler ends once its work ended.
 ending: bool = false,
 /// The worker tasks that the scheduler started (runs, jobs, painting, and UI attach).
 workers: std.Io.Group = .init,
@@ -71,7 +71,7 @@ option_functions: ?[]const u8 = null,
 shown_options: []const u8 = "",
 /// The functions of keys that run.
 keys: u32 = 0,
-/// The replies that handlers of dialogs, other than those of the agent, have
+/// The replies that handlers of dialogs, other than those of the core, have
 /// not handled yet.
 deliveries: u32 = 0,
 /// Currently running tool call as shown to the UI, with its action names.
@@ -91,7 +91,7 @@ returned: ?[]const u8 = null,
 display: ui_status.ActivityDisplay = .{},
 /// The text of the activity of the run, as a tool set it. Null for "Working".
 activity_text: ?[]const u8 = null,
-catalog: Agent.CatalogState = .idle,
+catalog: Core.CatalogState = .idle,
 /// When the shown activity may change.
 tick_at: ?std.Io.Clock.Timestamp = null,
 /// The UI whose ui_attach hooks run.
@@ -121,7 +121,7 @@ pub const SessionContext = struct {
     session: ?*Session,
     run: ?Run = null,
     /// Waits until a subagent's run ends. Null for the root session.
-    spawn: ?*Agent.Spawn = null,
+    spawn: ?*Core.Spawn = null,
 };
 
 const Streaming = struct {
@@ -152,7 +152,7 @@ pub const Returned = struct { context: *SessionContext, session: *Session };
 /// A worker's answer to one of the returned session's jobs.
 pub const Answer = struct { returned: Returned, event: Run.Event };
 
-const OpenDialog = struct { id: u32, handler: Agent.DialogHandler };
+const OpenDialog = struct { id: u32, handler: Core.DialogHandler };
 
 const max_unseen = 16;
 
@@ -167,26 +167,26 @@ const RunningCall = struct {
     }
 };
 
-pub fn main(agent: *Agent) void {
-    var buffer: [Agent.max_queued][]const u8 = undefined;
+pub fn main(core: *Core) void {
+    var buffer: [Core.max_queued][]const u8 = undefined;
     var self: Scheduler = .{
-        .agent = agent,
+        .core = core,
         .queued = .initBuffer(&buffer),
-        .display = agent.activity_display,
-        .root = .{ .session = &agent.root },
+        .display = core.activity_display,
+        .root = .{ .session = &core.root },
     };
     std.debug.assert(self.display.current() == null);
-    defer self.children.deinit(agent.gpa);
-    defer self.streaming.deinit(agent.gpa);
-    defer if (self.option_functions) |options| agent.gpa.free(options);
-    defer agent.gpa.free(self.shown_options);
-    defer self.open_dialogs.deinit(agent.gpa);
-    defer actions.freeList(agent.gpa, self.custom_actions);
+    defer self.children.deinit(core.gpa);
+    defer self.streaming.deinit(core.gpa);
+    defer if (self.option_functions) |options| core.gpa.free(options);
+    defer core.gpa.free(self.shown_options);
+    defer self.open_dialogs.deinit(core.gpa);
+    defer actions.freeList(core.gpa, self.custom_actions);
     self.refreshCustomActions();
     self.publish();
     while (self.goesOn()) {
-        const queues = .{ .requests = &agent.inbox, .events = &agent.events };
-        const taken = agent.doorbell.select(agent.io, queues, self.nextDeadline()) catch |err| switch (err) {
+        const queues = .{ .requests = &core.inbox, .events = &core.events };
+        const taken = core.doorbell.select(core.io, queues, self.nextDeadline()) catch |err| switch (err) {
             error.Canceled => unreachable,
         };
         const next = switch (taken) {
@@ -206,7 +206,7 @@ pub fn main(agent: *Agent) void {
                 self.send(message);
             },
             .attached => |attached| {
-                defer attached.deinit(agent.gpa);
+                defer attached.deinit(core.gpa);
                 self.working -= 1;
                 self.finishAttach(attached);
             },
@@ -240,7 +240,7 @@ pub fn main(agent: *Agent) void {
             .wake => |event| self.wake(event),
             .chosen => {
                 const selected = self.selection();
-                self.agent.wanted_level = selected.wanted;
+                self.core.wanted_level = selected.wanted;
                 self.announce(selected);
                 self.checkModelAgain();
             },
@@ -253,7 +253,7 @@ pub fn main(agent: *Agent) void {
             .activity => |text| {
                 if (!self.running or text.len == 0) {
                     self.setActivityText(null);
-                    agent.gpa.free(text);
+                    core.gpa.free(text);
                 } else {
                     self.setActivityText(text);
                 }
@@ -271,22 +271,22 @@ pub fn main(agent: *Agent) void {
                 self.showActivity();
             },
             .trigger => |name| {
-                defer agent.gpa.free(name);
+                defer core.gpa.free(name);
                 _ = self.runNamedAction(name, "");
             },
             .sessions_listed => |listed| {
                 self.working -= 1;
                 switch (listed.result) {
                     .ok => |list| {
-                        if (agent.session_id.len > 0) {
+                        if (core.session_id.len > 0) {
                             for (list) |*entry| {
-                                if (std.mem.eql(u8, entry.id, agent.session_id)) entry.locked = false;
+                                if (std.mem.eql(u8, entry.id, core.session_id)) entry.locked = false;
                             }
                         }
                         self.answer(listed.reply, .{ .list_sessions = list });
                     },
                     .err => |msg| {
-                        defer agent.gpa.free(msg);
+                        defer core.gpa.free(msg);
                         self.failMessage(listed.reply, .session_failed, msg);
                     },
                 }
@@ -300,17 +300,17 @@ pub fn main(agent: *Agent) void {
             },
         }
     }
-    self.workers.await(agent.io) catch |err| switch (err) {
+    self.workers.await(core.io) catch |err| switch (err) {
         error.Canceled => unreachable,
     };
     std.debug.assert(self.children.items.len == 0);
     self.clearCall();
-    for (self.pending_events.items) |event| event.deinit(agent.gpa);
-    self.pending_events.deinit(agent.gpa);
-    for (self.unseen.items) |notice| agent.gpa.free(notice.text);
-    self.unseen.deinit(agent.gpa);
-    if (self.returned) |text| agent.gpa.free(text);
-    if (self.activity_text) |text| agent.gpa.free(text);
+    for (self.pending_events.items) |event| event.deinit(core.gpa);
+    self.pending_events.deinit(core.gpa);
+    for (self.unseen.items) |notice| core.gpa.free(notice.text);
+    self.unseen.deinit(core.gpa);
+    if (self.returned) |text| core.gpa.free(text);
+    if (self.activity_text) |text| core.gpa.free(text);
 }
 
 /// Whether the scheduler takes more events. Once the work that it waits for
@@ -355,7 +355,7 @@ fn resync(self: *Scheduler) void {
     self.sendBindings();
     self.sendSession();
     if (self.shown_options.len > 0) {
-        if (self.agent.gpa.dupe(u8, self.shown_options)) |copy| {
+        if (self.core.gpa.dupe(u8, self.shown_options)) |copy| {
             self.send(.{ .options = copy });
         } else |_| {}
     }
@@ -365,10 +365,10 @@ fn resync(self: *Scheduler) void {
 
 /// An outbox for `sink` whose writer runs, or null when no task is free.
 fn openOutbox(self: *Scheduler, sink: UiSink, seq: u32) ?*Outbox {
-    const agent = self.agent;
-    const report = agent.outboxReport();
-    const outbox = Outbox.create(agent.gpa, agent.io, sink, seq, agent.outbox_bytes, report) catch return null;
-    self.workers.concurrent(agent.io, Outbox.write, .{outbox}) catch |err| switch (err) {
+    const core = self.core;
+    const report = core.outboxReport();
+    const outbox = Outbox.create(core.gpa, core.io, sink, seq, core.outbox_bytes, report) catch return null;
+    self.workers.concurrent(core.io, Outbox.write, .{outbox}) catch |err| switch (err) {
         error.ConcurrencyUnavailable => {
             outbox.destroy();
             return null;
@@ -389,27 +389,27 @@ fn detachUi(self: *Scheduler) *Outbox {
 
 /// Takes ownership of `text` and displays it instead of "Working".
 fn setActivityText(self: *Scheduler, text: ?[]const u8) void {
-    if (self.activity_text) |old| self.agent.gpa.free(old);
+    if (self.activity_text) |old| self.core.gpa.free(old);
     self.activity_text = text;
     self.showActivity();
 }
 
 /// Updates displayed activity according to `ActivityDisplay` timing rules.
 fn showActivity(self: *Scheduler) void {
-    const agent = self.agent;
+    const core = self.core;
     const wanted: ?ui_status.Activity = switch (self.catalog) {
         .loading => |progress| .{ .text = "Downloading model catalog", .progress = progress },
         .idle => if (self.compacting) .{
             .text = "Compacting",
         } else if (self.running) .{ .text = self.activity_text orelse "Working" } else null,
     };
-    const now = std.Io.Clock.awake.now(agent.io).toMilliseconds();
+    const now = std.Io.Clock.awake.now(core.io).toMilliseconds();
     const outcome = self.display.update(now, wanted);
     if (outcome.changed) {
         if (self.blockedReason() == null) self.sendStatus();
         self.repaint();
     }
-    self.tick_at = if (outcome.next_ms) |at| fromNow(agent.io, at - now) else null;
+    self.tick_at = if (outcome.next_ms) |at| fromNow(core.io, at - now) else null;
 }
 
 fn fromNow(io: std.Io, delay_ms: i64) std.Io.Clock.Timestamp {
@@ -423,7 +423,7 @@ fn nextDeadline(self: *const Scheduler) ?std.Io.Clock.Timestamp {
 }
 
 fn timersExpired(self: *Scheduler) void {
-    const now = std.Io.Clock.awake.now(self.agent.io).nanoseconds;
+    const now = std.Io.Clock.awake.now(self.core.io).nanoseconds;
     if (self.tick_at) |at| if (at.raw.nanoseconds <= now) {
         self.tick_at = null;
         self.showActivity();
@@ -437,14 +437,14 @@ fn timersExpired(self: *Scheduler) void {
 fn blockedReason(self: *const Scheduler) ?protocol.core.Status.Reason {
     if (self.open_dialogs.items.len == 0) return null;
     const top = self.open_dialogs.items[self.open_dialogs.items.len - 1];
-    return if (top.handler.deliver == Agent.confirmReply) .permission else .question;
+    return if (top.handler.deliver == Core.confirmReply) .permission else .question;
 }
 
 /// Tells the UI the current core status.
 fn sendStatus(self: *Scheduler) void {
     if (self.blockedReason()) |reason| return self.send(.{ .status = .{ .blocked = reason } });
     const shown = self.display.current() orelse return self.send(.{ .status = .idle });
-    const text = self.agent.gpa.dupe(u8, shown.text) catch return;
+    const text = self.core.gpa.dupe(u8, shown.text) catch return;
     self.send(.{ .status = .{ .working = .{ .text = text, .progress = shown.progress } } });
 }
 
@@ -458,29 +458,29 @@ fn repaint(self: *Scheduler) void {
     if (self.ending) return;
     const outbox = self.ui orelse return;
     const options = self.option_functions orelse return;
-    const agent = self.agent;
+    const core = self.core;
     const job = self.makePaintJob() catch return;
     job.seq = outbox.seq;
     job.options = job.arena.allocator().dupe(u8, options) catch {
-        job.deinit(agent.gpa);
+        job.deinit(core.gpa);
         return;
     };
     // Without a task, the options stay as they are.
-    self.workers.concurrent(agent.io, Agent.paintWorker, .{ agent, job }) catch {
-        job.deinit(agent.gpa);
+    self.workers.concurrent(core.io, Core.paintWorker, .{ core, job }) catch {
+        job.deinit(core.gpa);
         return;
     };
     self.working += 1;
     self.painting = true;
 }
 
-fn makePaintJob(self: *Scheduler) std.mem.Allocator.Error!*Agent.PaintJob {
-    const agent = self.agent;
-    const job = try agent.gpa.create(Agent.PaintJob);
-    job.arena = .init(agent.gpa);
-    errdefer job.deinit(agent.gpa);
+fn makePaintJob(self: *Scheduler) std.mem.Allocator.Error!*Core.PaintJob {
+    const core = self.core;
+    const job = try core.gpa.create(Core.PaintJob);
+    job.arena = .init(core.gpa);
+    errdefer job.deinit(core.gpa);
     const arena = job.arena.allocator();
-    const now = agent.chosen();
+    const now = core.chosen();
     const level: ?models.Level = if (now) |known| if (models.reasons(known.entry))
         known.selection.level
     else
@@ -488,12 +488,12 @@ fn makePaintJob(self: *Scheduler) std.mem.Allocator.Error!*Agent.PaintJob {
     var status: ui_status.Status = .{
         .model = if (now) |known| try arena.dupe(u8, known.name) else "",
         .level = level,
-        .cwd = try arena.dupe(u8, agent.cwd),
-        .home = if (agent.home) |home| try arena.dupe(u8, home) else null,
-        .now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(agent.io).nanoseconds, std.time.ns_per_ms)),
+        .cwd = try arena.dupe(u8, core.cwd),
+        .home = if (core.home) |home| try arena.dupe(u8, home) else null,
+        .now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(core.io).nanoseconds, std.time.ns_per_ms)),
     };
-    try agent.fillUsage(arena, &status);
-    status.actions = try agent.statusActions(arena);
+    try core.fillUsage(arena, &status);
+    status.actions = try core.statusActions(arena);
     if (self.display.current()) |activity| {
         status.activity = .{
             .text = try arena.dupe(u8, activity.text),
@@ -505,8 +505,8 @@ fn makePaintJob(self: *Scheduler) std.mem.Allocator.Error!*Agent.PaintJob {
 }
 
 /// A worker evaluated the functions in the options of the UI.
-fn finishPaint(self: *Scheduler, done: Agent.Painted) void {
-    const gpa = self.agent.gpa;
+fn finishPaint(self: *Scheduler, done: Core.Painted) void {
+    const gpa = self.core.gpa;
     defer done.deinit(gpa);
     self.working -= 1;
     self.painting = false;
@@ -526,7 +526,7 @@ fn finishPaint(self: *Scheduler, done: Agent.Painted) void {
 
 /// Sends `options` to the UI, which has them from now on.
 fn showOptions(self: *Scheduler, options: []const u8) std.mem.Allocator.Error!void {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     const kept = try gpa.dupe(u8, options);
     errdefer gpa.free(kept);
     const sent = try gpa.dupe(u8, options);
@@ -536,12 +536,12 @@ fn showOptions(self: *Scheduler, options: []const u8) std.mem.Allocator.Error!vo
 }
 
 /// Paints again at `expires`, in ms since the epoch, or not before
-/// `Agent.min_refresh_ms` from now.
+/// `Core.min_refresh_ms` from now.
 fn refreshAt(self: *Scheduler, expires: ?i64) void {
-    const io = self.agent.io;
+    const io = self.core.io;
     const at = expires orelse return;
     const now: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
-    const delay_ms = @max(at - now, Agent.min_refresh_ms);
+    const delay_ms = @max(at - now, Core.min_refresh_ms);
     self.refresh_at = fromNow(io, delay_ms);
 }
 
@@ -551,7 +551,7 @@ fn observe(self: *Scheduler, message: protocol.core.Message) void {
     switch (message) {
         .tool_start => |start| {
             self.clearCall();
-            const gpa = self.agent.gpa;
+            const gpa = self.core.gpa;
             const id = gpa.dupe(u8, start.call_id) catch return;
             const copy = actions.copyList(gpa, start.actions) catch return gpa.free(id);
             self.call = .{ .id = id, .actions = copy };
@@ -565,10 +565,10 @@ fn observe(self: *Scheduler, message: protocol.core.Message) void {
         },
         .usage => self.repaint(),
         // Only the root session's reply sends deltas.
-        .thinking_delta => |delta| self.streaming.thinking.appendSlice(self.agent.gpa, delta) catch return,
-        .text_delta => |delta| self.streaming.text.appendSlice(self.agent.gpa, delta) catch return,
+        .thinking_delta => |delta| self.streaming.thinking.appendSlice(self.core.gpa, delta) catch return,
+        .text_delta => |delta| self.streaming.text.appendSlice(self.core.gpa, delta) catch return,
         .tool_call => |call| if (call.parent == null) {
-            const gpa = self.agent.gpa;
+            const gpa = self.core.gpa;
             const copy: protocol.core.Message = .{ .tool_call = wire.own(@TypeOf(call), gpa, call) catch return };
             self.streaming.calls.append(gpa, copy) catch copy.deinit(gpa);
         },
@@ -585,8 +585,8 @@ fn dialogIndex(self: *Scheduler, id: u32) ?usize {
 
 /// Shows the dialog, which the scheduler owns, or tells its handler that it
 /// was cancelled when no UI can show it.
-fn openDialog(self: *Scheduler, dialog: dialogs.Dialog, handler: Agent.DialogHandler) void {
-    const gpa = self.agent.gpa;
+fn openDialog(self: *Scheduler, dialog: dialogs.Dialog, handler: Core.DialogHandler) void {
+    const gpa = self.core.gpa;
     show: {
         if (self.ui == null and self.pending == null) break :show;
         if (self.stopping) break :show;
@@ -602,14 +602,14 @@ fn openDialog(self: *Scheduler, dialog: dialogs.Dialog, handler: Agent.DialogHan
 
 /// Gives owned `dialog_reply` to `handler`. The scheduler ends only after each
 /// handler that is not its own handled its reply.
-fn deliver(self: *Scheduler, handler: Agent.DialogHandler, dialog_reply: dialogs.Reply) void {
-    const agent = self.agent;
-    defer dialog_reply.deinit(agent.gpa);
-    if (Agent.native(handler)) {
+fn deliver(self: *Scheduler, handler: Core.DialogHandler, dialog_reply: dialogs.Reply) void {
+    const core = self.core;
+    defer dialog_reply.deinit(core.gpa);
+    if (Core.native(handler)) {
         handler.deliver(handler.ctx, dialog_reply, .nobody) catch return self.sendNotice(.err, "out of memory");
         return;
     }
-    handler.deliver(handler.ctx, dialog_reply, agent.endedDelivery()) catch
+    handler.deliver(handler.ctx, dialog_reply, core.endedDelivery()) catch
         return self.sendNotice(.err, "out of memory");
     self.deliveries += 1;
 }
@@ -623,20 +623,20 @@ fn cancelDialogs(self: *Scheduler) void {
 }
 
 fn clearCall(self: *Scheduler) void {
-    if (self.call) |call| call.deinit(self.agent.gpa);
+    if (self.call) |call| call.deinit(self.core.gpa);
     self.call = null;
 }
 
 fn refreshCustomActions(self: *Scheduler) void {
-    const agent = self.agent;
-    const caller = agent.caller orelse return;
+    const core = self.core;
+    const caller = core.caller orelse return;
     const list_fn = caller.list orelse return;
-    var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
     defer arena_state.deinit();
     const listed = list_fn(caller.ctx, arena_state.allocator()) catch return;
     if (actions.sameList(listed, self.custom_actions)) return;
-    const copy = actions.copyList(agent.gpa, listed) catch return;
-    actions.freeList(agent.gpa, self.custom_actions);
+    const copy = actions.copyList(core.gpa, listed) catch return;
+    actions.freeList(core.gpa, self.custom_actions);
     self.custom_actions = copy;
 }
 
@@ -665,32 +665,32 @@ fn coreAvailable(self: *Scheduler, buffer: []actions.Available) []const actions.
     return buffer[0..count];
 }
 
-/// Tells the agent, the UI and the footer which actions can run now, when
+/// Tells the core, the UI and the footer which actions can run now, when
 /// that changed.
 fn publish(self: *Scheduler) void {
-    const agent = self.agent;
+    const core = self.core;
     var buffer: [16]actions.Available = undefined;
-    const core = self.coreAvailable(&buffer);
+    const builtin = self.coreAvailable(&buffer);
     const custom = self.custom_actions;
-    const core_same = agent.core_actions == core.len and
-        actions.sameList(core, agent.available[0..agent.core_actions]);
-    const custom_same = actions.sameList(custom, agent.available[agent.core_actions..]);
-    if (core_same and custom_same) return;
+    const builtin_same = core.core_actions == builtin.len and
+        actions.sameList(builtin, core.available[0..core.core_actions]);
+    const custom_same = actions.sameList(custom, core.available[core.core_actions..]);
+    if (builtin_same and custom_same) return;
 
-    const copy = actions.copyConcat(agent.gpa, core, custom) catch return;
+    const copy = actions.copyConcat(core.gpa, builtin, custom) catch return;
     {
-        agent.status_lock.lockUncancelable(agent.io);
-        defer agent.status_lock.unlock(agent.io);
-        actions.freeList(agent.gpa, agent.available);
-        agent.available = copy;
-        agent.core_actions = core.len;
+        core.status_lock.lockUncancelable(core.io);
+        defer core.status_lock.unlock(core.io);
+        actions.freeList(core.gpa, core.available);
+        core.available = copy;
+        core.core_actions = builtin.len;
     }
     self.sendActions();
-    if (!core_same) self.repaint();
+    if (!builtin_same) self.repaint();
 }
 
 fn sendActions(self: *Scheduler) void {
-    const copy = actions.copyList(self.agent.gpa, self.agent.available) catch return;
+    const copy = actions.copyList(self.core.gpa, self.core.available) catch return;
     self.send(.{ .actions = copy });
 }
 
@@ -700,11 +700,11 @@ fn sendBindings(self: *Scheduler) void {
 
 /// The key bindings for the UI, or null when memory runs out.
 fn bindingsMessage(self: *Scheduler) ?protocol.core.Message {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const all = self.agent.bindings.snapshot(arena) catch return null;
+    const all = self.core.bindings.snapshot(arena) catch return null;
     const list = gpa.alloc(protocol.core.Binding, all.len) catch return null;
     var made: usize = 0;
     for (all, list) |binding, *out| {
@@ -735,7 +735,7 @@ fn bindingsMessage(self: *Scheduler) ?protocol.core.Message {
 /// Runs the action `name` of the core with the arguments `args_json`,
 /// which may be empty. Returns false when it cannot run now.
 fn runAction(self: *Scheduler, name: []const u8, args_json: []const u8) bool {
-    const agent = self.agent;
+    const core = self.core;
     if (std.mem.eql(u8, name, actions.interrupt.name)) return self.interrupt();
     if (std.mem.eql(u8, name, actions.recall.name)) {
         if (self.queued.items.len == 0) return false;
@@ -750,7 +750,7 @@ fn runAction(self: *Scheduler, name: []const u8, args_json: []const u8) bool {
     const call = self.call orelse return false;
     for (call.actions, 0..) |action, index| {
         if (!std.mem.eql(u8, action.name, name)) continue;
-        const put = agent.actions.putUncancelable(agent.io, &.{@intCast(index)}, 0) catch 0;
+        const put = core.actions.putUncancelable(core.io, &.{@intCast(index)}, 0) catch 0;
         return put == 1;
     }
     return false;
@@ -758,11 +758,11 @@ fn runAction(self: *Scheduler, name: []const u8, args_json: []const u8) bool {
 
 /// Ends the run and stops the functions of keys. False when neither runs.
 fn interrupt(self: *Scheduler) bool {
-    const agent = self.agent;
+    const core = self.core;
     if (!self.running and self.keys == 0) return false;
-    if (self.keys > 0) if (agent.caller) |caller| caller.stop(caller.ctx);
+    if (self.keys > 0) if (core.caller) |caller| caller.stop(caller.ctx);
     if (self.running) {
-        agent.abort.set(agent.io);
+        core.abort.set(core.io);
         self.interruptRun();
     }
     return true;
@@ -772,11 +772,11 @@ const ActionRun = enum { ran, unknown, busy };
 
 fn runNamedAction(self: *Scheduler, name: []const u8, args_json: []const u8) ActionRun {
     if (self.runAction(name, args_json)) return .ran;
-    const agent = self.agent;
-    const caller = agent.caller orelse return .unknown;
+    const core = self.core;
+    const caller = core.caller orelse return .unknown;
     const lookup = caller.lookup orelse return .unknown;
     const function = lookup(caller.ctx, name) orelse return .unknown;
-    caller.call(caller.ctx, function, args_json, agent.endedKey()) catch return .busy;
+    caller.call(caller.ctx, function, args_json, core.endedKey()) catch return .busy;
     self.keys += 1;
     self.publish();
     return .ran;
@@ -784,15 +784,15 @@ fn runNamedAction(self: *Scheduler, name: []const u8, args_json: []const u8) Act
 
 /// Executes the action bound to `binding_id`.
 fn press(self: *Scheduler, reply: Reply, binding_id: u32) void {
-    const agent = self.agent;
-    var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
+    const core = self.core;
+    var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
     defer arena_state.deinit();
-    const binding = (agent.bindings.get(arena_state.allocator(), binding_id) catch null) orelse
+    const binding = (core.bindings.get(arena_state.allocator(), binding_id) catch null) orelse
         return self.fail(reply, .unknown_action);
     switch (binding.action) {
         .function => |function| {
-            const caller = agent.caller orelse return self.fail(reply, .unknown_action);
-            caller.call(caller.ctx, function, binding.args_json, agent.endedKey()) catch {
+            const caller = core.caller orelse return self.fail(reply, .unknown_action);
+            caller.call(caller.ctx, function, binding.args_json, core.endedKey()) catch {
                 return self.fail(reply, .busy);
             };
             self.keys += 1;
@@ -811,7 +811,7 @@ fn handle(self: *Scheduler, request: Request) void {
     const reply: Reply = .{ .id = request.id, .to = request.from };
     switch (request.method) {
         .press, .run_action, .dialog_reply => if (!self.isAttached(request.from)) {
-            request.deinit(self.agent.gpa);
+            request.deinit(self.core.gpa);
             return self.fail(reply, .not_attached);
         },
         .restart, .stop => if (!self.isPrimary(request.from)) {
@@ -823,7 +823,7 @@ fn handle(self: *Scheduler, request: Request) void {
         .attach => |ui| self.attach(reply, ui),
         .restart => {
             if (self.busy()) return self.fail(reply, .busy);
-            if (self.agent.restart == null) return self.fail(reply, .restart_failed);
+            if (self.core.restart == null) return self.fail(reply, .restart_failed);
             // The UI attaches again, to the new core or to this one when
             // the restart fails. The restart runs once the UI has the
             // response.
@@ -841,8 +841,8 @@ fn handle(self: *Scheduler, request: Request) void {
         },
         .press => |binding| self.press(reply, binding),
         .run_action => |action| {
-            defer self.agent.gpa.free(action.name);
-            defer self.agent.gpa.free(action.args_json);
+            defer self.core.gpa.free(action.name);
+            defer self.core.gpa.free(action.args_json);
             switch (self.runNamedAction(action.name, action.args_json)) {
                 .ran => self.answer(reply, .run_action),
                 .busy => self.fail(reply, .busy),
@@ -851,7 +851,7 @@ fn handle(self: *Scheduler, request: Request) void {
         },
         .dialog_reply => |dialog_reply| {
             const index = self.dialogIndex(dialog_reply.id) orelse {
-                dialog_reply.deinit(self.agent.gpa);
+                dialog_reply.deinit(self.core.gpa);
                 return self.fail(reply, .unknown_action);
             };
             const before = self.blockedReason();
@@ -865,7 +865,7 @@ fn handle(self: *Scheduler, request: Request) void {
         .switch_session => |target| self.switchSession(reply, target.id, target.cwd),
         // Only the shims ask, on the socket of the core.
         .sandbox_run => {
-            request.deinit(self.agent.gpa);
+            request.deinit(self.core.gpa);
             self.fail(reply, .unsupported);
         },
         .submit => |prompt| self.submit(reply, prompt),
@@ -874,8 +874,8 @@ fn handle(self: *Scheduler, request: Request) void {
             _ = self.interrupt();
         },
         .set_model => |name| {
-            defer self.agent.gpa.free(name);
-            const index = models.indexOf(self.agent.models, name) orelse return self.fail(reply, .unknown_model);
+            defer self.core.gpa.free(name);
+            const index = models.indexOf(self.core.models, name) orelse return self.fail(reply, .unknown_model);
             if (!self.selectable(index)) {
                 return self.fail(reply, .unknown_model);
             }
@@ -884,8 +884,8 @@ fn handle(self: *Scheduler, request: Request) void {
         .set_thinking => |level| {
             const current = self.selection();
             if (current.isNone()) return self.fail(reply, .no_model);
-            self.agent.wanted_level = level;
-            const entry = &self.agent.models[current.model];
+            self.core.wanted_level = level;
+            const entry = &self.core.models[current.model];
             self.select(
                 reply,
                 .set_thinking,
@@ -913,7 +913,7 @@ fn isPrimary(self: *Scheduler, ui: UiSink) bool {
 /// Whether a prompt runs or waits, or a job runs. A new core cannot go on
 /// with them.
 fn busy(self: *Scheduler) bool {
-    const jobs_run = if (self.agent.jobs) |jobs| jobs.running() > 0 else false;
+    const jobs_run = if (self.core.jobs) |jobs| jobs.running() > 0 else false;
     return self.running or self.queued.items.len > 0 or jobs_run;
 }
 
@@ -921,54 +921,54 @@ fn busy(self: *Scheduler) bool {
 fn restart(self: *Scheduler) void {
     var buffer: [128]u8 = undefined;
     if (self.busy()) return self.sendNotice(.err, "cannot restart: busy");
-    const replace = self.agent.restart.?;
+    const replace = self.core.restart.?;
     const current = self.selection();
-    const model = if (current.isNone()) null else self.agent.full_names[current.model];
-    const err = replace.run(replace.ctx, self.agent.session_id, model, current.wanted);
+    const model = if (current.isNone()) null else self.core.full_names[current.model];
+    const err = replace.run(replace.ctx, self.core.session_id, model, current.wanted);
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
 }
 
-fn selection(self: *Scheduler) Agent.Selection {
-    return .unpack(self.agent.selection.load(.acquire));
+fn selection(self: *Scheduler) Core.Selection {
+    return .unpack(self.core.selection.load(.acquire));
 }
 
 fn selectable(self: *Scheduler, index: usize) bool {
-    return self.agent.usable(&self.agent.models[index]);
+    return self.core.usable(&self.core.models[index]);
 }
 
-/// Takes the place of the models with `entries`, as `Agent.replaceModels` says.
+/// Takes the place of the models with `entries`, as `Core.replaceModels` says.
 fn replaceModels(
     self: *Scheduler,
     entries: []const models.Entry,
     full_names: []const []const u8,
     fallback: []const u8,
 ) void {
-    const agent = self.agent;
+    const core = self.core;
     if (entries.len > std.math.maxInt(u16)) return self.sendNotice(.err, "the new list has too many models");
     const old_name, const kept, const selected = swap: {
-        agent.status_lock.lockUncancelable(agent.io);
-        defer agent.status_lock.unlock(agent.io);
+        core.status_lock.lockUncancelable(core.io);
+        defer core.status_lock.unlock(core.io);
         const now = self.selection();
-        const old_name = if (now.isNone()) "" else agent.full_names[now.model];
+        const old_name = if (now.isNone()) "" else core.full_names[now.model];
         // A model whose catalog has not come yet keeps waiting.
         const kept = for (full_names, entries, 0..) |name, *entry, at| {
-            if (std.mem.eql(u8, name, old_name)) break if (agent.providerOf(entry) != null) at else null;
+            if (std.mem.eql(u8, name, old_name)) break if (core.providerOf(entry) != null) at else null;
         } else null;
         const given = if (models.indexOf(
             entries,
             fallback,
-        )) |at| if (agent.usable(&entries[at])) at else null else null;
+        )) |at| if (core.usable(&entries[at])) at else null else null;
         const index = kept orelse given orelse for (entries, 0..) |*entry, at| {
-            if (agent.usable(entry)) break at;
+            if (core.usable(entry)) break at;
         } else break :swap .{ old_name, kept, null };
-        const selected: Agent.Selection = .{
+        const selected: Core.Selection = .{
             .model = @intCast(index),
             .level = models.clamp(&entries[index], now.wanted),
             .wanted = now.wanted,
         };
-        agent.models = entries;
-        agent.full_names = full_names;
-        agent.selection.store(selected.pack(), .release);
+        core.models = entries;
+        core.full_names = full_names;
+        core.selection.store(selected.pack(), .release);
         break :swap .{ old_name, kept, selected };
     };
     const now = selected orelse return self.sendNotice(.err, "the new list of models has none that can be used");
@@ -992,24 +992,24 @@ fn replaceModels(
 fn selectModel(self: *Scheduler, reply: Reply, method: std.meta.Tag(Request.Method), index: usize) void {
     self.select(reply, method, .{
         .model = @intCast(index),
-        .level = models.clamp(&self.agent.models[index], self.agent.wanted_level),
-        .wanted = self.agent.wanted_level,
+        .level = models.clamp(&self.core.models[index], self.core.wanted_level),
+        .wanted = self.core.wanted_level,
     });
 }
 
 /// Makes `selected` the selection of the next request, tells the UI and
 /// then answers the request that asked for it.
-fn select(self: *Scheduler, reply: Reply, method: std.meta.Tag(Request.Method), selected: Agent.Selection) void {
-    self.agent.selection.store(selected.pack(), .release);
+fn select(self: *Scheduler, reply: Reply, method: std.meta.Tag(Request.Method), selected: Core.Selection) void {
+    self.core.selection.store(selected.pack(), .release);
     defer self.answer(reply, .done(method));
     self.announce(selected);
 }
 
-fn announce(self: *Scheduler, selected: Agent.Selection) void {
+fn announce(self: *Scheduler, selected: Core.Selection) void {
     self.repaint();
     if (selected.isNone()) return;
-    const entry = &self.agent.models[selected.model];
-    const model = self.agent.gpa.dupe(u8, self.agent.full_names[selected.model]) catch return;
+    const entry = &self.core.models[selected.model];
+    const model = self.core.gpa.dupe(u8, self.core.full_names[selected.model]) catch return;
     self.send(.{ .selection = .{ .model = model, .level = if (models.reasons(entry)) selected.level else null } });
 }
 
@@ -1024,7 +1024,7 @@ fn replay(self: *Scheduler) void {
             std.mem.print(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable,
         );
     };
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     for (self.pending_events.items) |event| {
         const copy = wire.own(
             @FieldType(protocol.core.Message, "event"),
@@ -1051,12 +1051,12 @@ fn replay(self: *Scheduler) void {
 fn replayFile(self: *Scheduler) !void {
     const span = trace.begin("session.replay");
     defer span.end();
-    const agent = self.agent;
-    const gpa = agent.gpa;
+    const core = self.core;
+    const gpa = core.gpa;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file = (try agent.readEarlier(arena)) orelse return;
+    const file = (try core.readEarlier(arena)) orelse return;
     var hidden: std.ArrayList([]const u8) = .empty;
     for (file.path) |record| switch (record) {
         .user => |user| self.send(.{ .user_message = try gpa.dupe(u8, user.text) }),
@@ -1110,8 +1110,8 @@ fn replayFile(self: *Scheduler) !void {
 /// Answers after the ui_attach hooks ran. The messages for the UI that
 /// come meanwhile follow the response.
 fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "attach")) void {
-    const agent = self.agent;
-    const gpa = agent.gpa;
+    const core = self.core;
+    const gpa = core.gpa;
     const id = reply.id;
     const ui = reply.to;
     const refused: ?protocol.core.Response.Error.Code = if (request.version != protocol.version)
@@ -1138,14 +1138,14 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
     }
     if (request.options.len > 0 or request.actions.len > 0) hooks: {
         const paint = self.makePaintJob() catch break :hooks;
-        const hooks: Agent.Attach = .{
+        const hooks: Core.Attach = .{
             .seq = seq,
             .name = request.name,
             .options = request.options,
             .actions = request.actions,
             .paint = paint,
         };
-        if (self.workers.concurrent(agent.io, Agent.attachWorker, .{ agent, hooks })) {
+        if (self.workers.concurrent(core.io, Core.attachWorker, .{ core, hooks })) {
             self.working += 1;
             return;
         } else |err| switch (err) {
@@ -1168,12 +1168,12 @@ fn greet(self: *Scheduler, with_replay: bool) void {
     self.sendStatus();
     if (with_replay) self.replay();
     // After the replay, so that replay_start does not clear it.
-    if (self.agent.usageReport()) |report| self.send(.{ .usage = report });
+    if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     if (self.returned) |text| {
         self.returned = null;
         self.send(.{ .prompts_returned = .{ .count = 0, .text = text } });
     }
-    for (self.agent.notices) |notice| self.sendNotice(notice.kind, notice.text);
+    for (self.core.notices) |notice| self.sendNotice(notice.kind, notice.text);
     for (self.unseen.items) |notice| self.send(.{ .notice = notice });
     self.unseen.clearRetainingCapacity();
     self.sendActions();
@@ -1182,12 +1182,12 @@ fn greet(self: *Scheduler, with_replay: bool) void {
 /// Registers the default keys of the actions of the UI, replies to its
 /// attach with its options and the bindings, then attaches it. No-op if it
 /// is no longer pending.
-fn finishAttach(self: *Scheduler, attached: Agent.Attached) void {
-    const gpa = self.agent.gpa;
+fn finishAttach(self: *Scheduler, attached: Core.Attached) void {
+    const gpa = self.core.gpa;
     const pending = self.pending orelse return;
     if (pending.outbox.seq != attached.seq) return;
     self.pending = null;
-    self.agent.bindings.bindUi(attached.name, attached.actions) catch |err| switch (err) {
+    self.core.bindings.bindUi(attached.name, attached.actions) catch |err| switch (err) {
         // The UI attaches without the default keys of its actions.
         error.OutOfMemory => {},
     };
@@ -1207,8 +1207,8 @@ fn finishAttach(self: *Scheduler, attached: Agent.Attached) void {
 
 /// Keeps the options of a UI that attaches, to evaluate their functions
 /// again when the state changes.
-fn keepOptions(self: *Scheduler, attached: Agent.Attached) void {
-    const gpa = self.agent.gpa;
+fn keepOptions(self: *Scheduler, attached: Core.Attached) void {
+    const gpa = self.core.gpa;
     if (self.option_functions) |old| gpa.free(old);
     self.option_functions = null;
     gpa.free(self.shown_options);
@@ -1224,7 +1224,7 @@ fn keepOptions(self: *Scheduler, attached: Agent.Attached) void {
 /// closes. Its UI still gets the responses queued for it. The notices and
 /// returned prompts wait for the next UI.
 fn dropAttach(self: *Scheduler) *Outbox {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     const pending = self.pending.?;
     self.pending = null;
     pending.session.deinit(gpa);
@@ -1244,7 +1244,7 @@ fn dropAttach(self: *Scheduler) *Outbox {
 }
 
 fn startedWith(self: *const Scheduler, notice: Notice) bool {
-    for (self.agent.notices) |startup| {
+    for (self.core.notices) |startup| {
         if (startup.kind == notice.kind and std.mem.eql(u8, startup.text, notice.text)) return true;
     }
     return false;
@@ -1253,20 +1253,20 @@ fn startedWith(self: *const Scheduler, notice: Notice) bool {
 /// A copy of the session for a UI. Empty when memory runs out, because
 /// the attach must still get its answer.
 fn describeSession(self: *Scheduler) protocol.core.Session {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     const selected = self.selection();
-    const entry: ?*const models.Entry = if (selected.isNone()) null else &self.agent.models[selected.model];
-    const name = if (selected.isNone()) "" else self.agent.full_names[selected.model];
+    const entry: ?*const models.Entry = if (selected.isNone()) null else &self.core.models[selected.model];
+    const name = if (selected.isNone()) "" else self.core.full_names[selected.model];
     const model = gpa.dupe(u8, name) catch return .{ .model = "", .cwd = "" };
-    const cwd = gpa.dupe(u8, self.agent.cwd) catch {
+    const cwd = gpa.dupe(u8, self.core.cwd) catch {
         gpa.free(model);
         return .{ .model = "", .cwd = "" };
     };
-    const id = gpa.dupe(u8, self.agent.session_id) catch "";
-    const home: ?[]const u8 = if (self.agent.home) |home| gpa.dupe(u8, home) catch null else null;
+    const id = gpa.dupe(u8, self.core.session_id) catch "";
+    const home: ?[]const u8 = if (self.core.home) |home| gpa.dupe(u8, home) catch null else null;
     return .{
         .id = id,
-        .pid = self.agent.pid,
+        .pid = self.core.pid,
         .model = model,
         .level = if (entry) |known| if (models.reasons(known)) selected.level else null else null,
         .cwd = cwd,
@@ -1277,7 +1277,7 @@ fn describeSession(self: *Scheduler) protocol.core.Session {
 
 /// The models that can be selected, with their levels, in `gpa`.
 fn choices(self: *Scheduler) std.mem.Allocator.Error![]const protocol.core.Session.Choice {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     var list: std.ArrayList(protocol.core.Session.Choice) = .empty;
     errdefer {
         for (list.items) |choice| {
@@ -1286,7 +1286,7 @@ fn choices(self: *Scheduler) std.mem.Allocator.Error![]const protocol.core.Sessi
         }
         list.deinit(gpa);
     }
-    for (self.agent.models, 0..) |*entry, index| {
+    for (self.core.models, 0..) |*entry, index| {
         if (!self.selectable(index)) continue;
         var levels: std.ArrayList(models.Level) = .empty;
         defer levels.deinit(gpa);
@@ -1295,7 +1295,7 @@ fn choices(self: *Scheduler) std.mem.Allocator.Error![]const protocol.core.Sessi
                 if (entry.levels.get(level) != null) try levels.append(gpa, level);
             }
         }
-        const name = try gpa.dupe(u8, self.agent.full_names[index]);
+        const name = try gpa.dupe(u8, self.core.full_names[index]);
         errdefer gpa.free(name);
         try list.append(gpa, .{ .name = name, .levels = try levels.toOwnedSlice(gpa), .cost = entry.cost });
     }
@@ -1318,7 +1318,7 @@ fn detach(self: *Scheduler, reply: Reply) void {
 
 /// Displays an event to the user and delivers it to the model per `raise`.
 fn wake(self: *Scheduler, event: provider.Event) void {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     if (event.dupe(gpa)) |shown| {
         self.send(.{ .event = .{ .source = shown.source, .text = shown.text } });
     } else |_| {}
@@ -1330,23 +1330,23 @@ fn wake(self: *Scheduler, event: provider.Event) void {
     }
 }
 
-fn startRun(self: *Scheduler, prompts: Agent.Prompts) void {
+fn startRun(self: *Scheduler, prompts: Core.Prompts) void {
     std.debug.assert(!self.running);
     std.debug.assert(self.root.run == null);
-    const agent = self.agent;
-    const gpa = agent.gpa;
+    const core = self.core;
+    const gpa = core.gpa;
     self.setActivityText(null);
-    agent.abort.reset();
+    core.abort.reset();
     self.waited = blk: {
         const now = self.selection();
-        if (now.isNone() or !agent.models[now.model].pending) {
+        if (now.isNone() or !core.models[now.model].pending) {
             break :blk null;
         }
 
-        break :blk gpa.dupe(u8, agent.full_names[now.model]) catch null;
+        break :blk gpa.dupe(u8, core.full_names[now.model]) catch null;
     };
     self.root.session.?.run_context = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
-    self.root.run = .{ .max_retries = self.agent.retry.max_retries };
+    self.root.run = .{ .max_retries = self.core.retry.max_retries };
     self.running = true;
     self.publish();
     self.showActivity();
@@ -1359,9 +1359,9 @@ fn startRun(self: *Scheduler, prompts: Agent.Prompts) void {
 }
 
 /// Takes ownership of `self.held` and `prompts`.
-fn addInput(self: *Scheduler, prompts: Agent.Prompts) !void {
+fn addInput(self: *Scheduler, prompts: Core.Prompts) !void {
     self.addEvents() catch |err| {
-        for (prompts.items()) |prompt| self.agent.gpa.free(prompt);
+        for (prompts.items()) |prompt| self.core.gpa.free(prompt);
         return err;
     };
     try self.root.session.?.addPrompts(prompts.items());
@@ -1369,7 +1369,7 @@ fn addInput(self: *Scheduler, prompts: Agent.Prompts) !void {
 
 /// Adds events to the root session's history.
 fn addEvents(self: *Scheduler) !void {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     defer self.pending_events.clearRetainingCapacity();
     for (self.pending_events.items, 0..) |event, index| {
         self.root.session.?.addEvent(event) catch |err| {
@@ -1380,14 +1380,14 @@ fn addEvents(self: *Scheduler) !void {
 }
 
 /// Drives a subagent's run until it ends, then wakes `spawn`.
-fn startChild(self: *Scheduler, spawn: *Agent.Spawn) void {
-    if (self.agent.abort.isSet()) return endSpawn(spawn, .done);
-    const gpa = self.agent.gpa;
+fn startChild(self: *Scheduler, spawn: *Core.Spawn) void {
+    if (self.core.abort.isSet()) return endSpawn(spawn, .done);
+    const gpa = self.core.gpa;
     self.children.ensureUnusedCapacity(gpa, 1) catch return endSpawn(spawn, .out_of_memory);
     const child = gpa.create(SessionContext) catch return endSpawn(spawn, .out_of_memory);
     child.* = .{
         .session = spawn.session,
-        .run = .{ .max_retries = self.agent.retry.max_retries },
+        .run = .{ .max_retries = self.core.retry.max_retries },
         .spawn = spawn,
     };
     child.session.?.run_context = .{ .waited = null, .prompt_arena = .init(gpa) };
@@ -1396,8 +1396,8 @@ fn startChild(self: *Scheduler, spawn: *Agent.Spawn) void {
     _ = self.advance(child, null);
 }
 
-fn endSpawn(spawn: *Agent.Spawn, outcome: Run.Outcome) void {
-    const io = spawn.session.agent.io;
+fn endSpawn(spawn: *Core.Spawn, outcome: Run.Outcome) void {
+    const io = spawn.session.core.io;
     spawn.outcome = outcome;
     spawn.ended.set(io);
 }
@@ -1437,7 +1437,7 @@ fn execute(self: *Scheduler, context: *SessionContext, commands: []const Run.Com
         },
         .add_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
-            if (context == &self.root and !self.agent.abort.isSet()) {
+            if (context == &self.root and !self.core.abort.isSet()) {
                 context.session.?.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
             }
         },
@@ -1456,7 +1456,7 @@ fn execute(self: *Scheduler, context: *SessionContext, commands: []const Run.Com
 }
 
 fn runCommand(self: *Scheduler, context: *SessionContext, command: Run.Command) ?Run.Event {
-    const io = self.agent.io;
+    const io = self.core.io;
     const session = handOff(context);
     self.workers.concurrent(io, worker, .{ context, session, command }) catch {
         self.restore(.{ .context = context, .session = session });
@@ -1472,7 +1472,7 @@ fn runCommand(self: *Scheduler, context: *SessionContext, command: Run.Command) 
 fn handOff(context: *SessionContext) *Session {
     const session = context.session.?;
     context.session = null;
-    // The worker sends through the agent's sink. The scheduler's sink is for the scheduler's task.
+    // The worker sends through the core's sink. The scheduler's sink is for the scheduler's task.
     session.out = null;
     return session;
 }
@@ -1484,26 +1484,26 @@ fn restore(self: *Scheduler, returned: Returned) void {
 }
 
 fn worker(context: *SessionContext, session: *Session, command: Run.Command) void {
-    const agent = session.agent;
+    const core = session.core;
     const event: Run.Event = if (session.execute(command)) |answered|
         answered.?
     else |err| switch (err) {
         error.OutOfMemory => .out_of_memory,
     };
     const answered: Answer = .{ .returned = .{ .context = context, .session = session }, .event = event };
-    agent.events.putUncancelable(agent.io, .{ .run = answered }) catch unreachable;
+    core.events.putUncancelable(core.io, .{ .run = answered }) catch unreachable;
 }
 
 fn workBatch(context: *SessionContext, session: *Session) void {
-    const agent = session.agent;
+    const core = session.core;
     session.runBatch(&session.batch.?);
     const returned: Returned = .{ .context = context, .session = session };
-    agent.events.putUncancelable(agent.io, .{ .calls_ended = returned }) catch unreachable;
+    core.events.putUncancelable(core.io, .{ .calls_ended = returned }) catch unreachable;
 }
 
-fn workEnd(agent: *Agent) void {
-    agent.registry.runEnd(agent.notifier());
-    agent.events.putUncancelable(agent.io, .done) catch unreachable;
+fn workEnd(core: *Core) void {
+    core.registry.runEnd(core.notifier());
+    core.events.putUncancelable(core.io, .done) catch unreachable;
 }
 
 /// Gives each run an interrupt. While a worker holds a session, its run gets
@@ -1523,25 +1523,25 @@ fn interruptOne(self: *Scheduler, context: *SessionContext) void {
 }
 
 fn startCalls(self: *Scheduler, context: *SessionContext, index: u32) ?Run.Event {
-    const agent = self.agent;
+    const core = self.core;
     const session = context.session.?;
     std.debug.assert(session.batch == null);
     std.debug.assert(index < session.run_context.?.stream.?.kept_calls.len);
-    std.debug.assert(!agent.abort.isSet());
+    std.debug.assert(!core.abort.isSet());
     session.batch = Session.Batch.init(session, index) catch return .out_of_memory;
     const batch = &session.batch.?;
     if (session.parent == null) {
         // An action that came after the last call ended is not for this one. Drop it
         // before tool_start publishes this call's actions, so no new action is dropped.
         var stale: [4]u8 = undefined;
-        _ = agent.actions.getUncancelable(agent.io, &stale, 0) catch 0;
+        _ = core.actions.getUncancelable(core.io, &stale, 0) catch 0;
     }
     for (batch.calls) |call| {
         // ziglint-ignore: Z026
         session.sendStart(batch.stream, call) catch {};
     }
     _ = handOff(context);
-    self.workers.concurrent(agent.io, workBatch, .{ context, session }) catch {
+    self.workers.concurrent(core.io, workBatch, .{ context, session }) catch {
         const text = "not run: no task is free to run the call";
         for (batch.results) |*outcome| outcome.result = tools.plainResult(outcome.arena.allocator(), text, true);
         self.restore(.{ .context = context, .session = session });
@@ -1562,9 +1562,9 @@ fn recordCalls(context: *SessionContext) Run.Event {
 
 fn workerAnswered(self: *Scheduler, context: *SessionContext, event: Run.Event) void {
     // The reply goes to the session file in this step, or is dropped.
-    if (context == &self.root and event == .streamed) self.streaming.clear(self.agent.gpa);
+    if (context == &self.root and event == .streamed) self.streaming.clear(self.core.gpa);
     if (context.run == null) return self.compacted(event);
-    if (self.agent.abort.isSet() and !context.run.?.interrupted and event != .out_of_memory) {
+    if (self.core.abort.isSet() and !context.run.?.interrupted and event != .out_of_memory) {
         if (!self.advance(context, .interrupt)) return;
     }
     var next = event;
@@ -1579,7 +1579,7 @@ fn compacted(self: *Scheduler, event: Run.Event) void {
     const root = &self.root;
     if (event == .out_of_memory) return self.endRun(root, .out_of_memory);
     _ = root.session.?.execute(.record_summary) catch return self.endRun(root, .out_of_memory);
-    if (self.agent.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
+    if (self.core.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
     self.endRun(root, .done);
 }
 
@@ -1599,7 +1599,7 @@ fn checkModel(self: *Scheduler, context: *SessionContext) void {
 }
 
 fn endRun(self: *Scheduler, context: *SessionContext, outcome: Run.Outcome) void {
-    const agent = self.agent;
+    const core = self.core;
     context.run = null;
     context.session.?.release();
     context.session.?.out = null;
@@ -1610,14 +1610,14 @@ fn endRun(self: *Scheduler, context: *SessionContext, outcome: Run.Outcome) void
                 break;
             }
         } else unreachable;
-        agent.gpa.destroy(context);
+        core.gpa.destroy(context);
         return endSpawn(spawn, outcome);
     }
     if (outcome == .out_of_memory) self.sendNotice(.err, "out of memory");
-    self.streaming.clear(agent.gpa);
-    if (self.waited) |name| agent.gpa.free(name);
+    self.streaming.clear(core.gpa);
+    if (self.waited) |name| core.gpa.free(name);
     self.waited = null;
-    self.workers.concurrent(agent.io, workEnd, .{agent}) catch return self.finish();
+    self.workers.concurrent(core.io, workEnd, .{core}) catch return self.finish();
     self.working += 1;
 }
 
@@ -1635,9 +1635,9 @@ fn sendOwn(ctx: *anyopaque, message: protocol.core.Message) bool {
 fn startCompact(self: *Scheduler, args_json: []const u8) bool {
     std.debug.assert(!self.running);
     std.debug.assert(self.root.session.?.run_context == null);
-    const agent = self.agent;
+    const core = self.core;
     const Args = struct { instructions: []const u8 = "" };
-    var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
     defer arena_state.deinit();
     const args: Args = if (args_json.len == 0) .{} else std.json.parseFromSliceLeaky(
         Args,
@@ -1645,12 +1645,12 @@ fn startCompact(self: *Scheduler, args_json: []const u8) bool {
         args_json,
         .{ .ignore_unknown_fields = true },
     ) catch .{};
-    const instructions = agent.gpa.dupe(u8, args.instructions) catch return false;
-    agent.abort.reset();
+    const instructions = core.gpa.dupe(u8, args.instructions) catch return false;
+    core.abort.reset();
     self.root.session.?.run_context = .{
         .waited = null,
         .now = self.root.session.?.chosen(),
-        .prompt_arena = .init(agent.gpa),
+        .prompt_arena = .init(core.gpa),
         .instructions = instructions,
     };
     self.send(.agent_start);
@@ -1663,16 +1663,16 @@ fn startCompact(self: *Scheduler, args_json: []const u8) bool {
 
 fn submit(self: *Scheduler, reply: Reply, prompt: []const u8) void {
     if (self.stopping) {
-        self.agent.gpa.free(prompt);
+        self.core.gpa.free(prompt);
         return self.fail(reply, .refused);
     }
     if (self.selection().isNone()) {
-        self.agent.gpa.free(prompt);
+        self.core.gpa.free(prompt);
         return self.fail(reply, .no_model);
     }
     self.waiting_for_user = false;
     self.queued.appendBounded(prompt) catch {
-        self.agent.gpa.free(prompt);
+        self.core.gpa.free(prompt);
         return self.fail(reply, .refused);
     };
     if (self.running) self.publish();
@@ -1684,8 +1684,8 @@ fn submit(self: *Scheduler, reply: Reply, prompt: []const u8) void {
 }
 
 /// Drains all queued prompts and emits `prompt_start` for each.
-fn takeQueued(self: *Scheduler) Agent.Prompts {
-    var taken: Agent.Prompts = .{ .len = self.queued.items.len };
+fn takeQueued(self: *Scheduler) Core.Prompts {
+    var taken: Core.Prompts = .{ .len = self.queued.items.len };
     @memcpy(taken.buffer[0..taken.len], self.queued.items);
     self.queued.clearRetainingCapacity();
     for (taken.items()) |_| self.send(.prompt_start);
@@ -1698,7 +1698,7 @@ fn finish(self: *Scheduler) void {
     self.setActivityText(null);
     defer self.showActivity();
     defer self.publish();
-    if (self.agent.abort.isSet()) {
+    if (self.core.abort.isSet()) {
         self.returnQueued();
         self.waiting_for_user = true;
     }
@@ -1714,19 +1714,19 @@ fn finish(self: *Scheduler) void {
 /// Ends the run and stops running key functions. The scheduler keeps running
 /// until its workers are done, because they can still send to it.
 fn stop(self: *Scheduler) void {
-    const agent = self.agent;
+    const core = self.core;
     self.stopping = true;
-    for (self.queued.items) |prompt| agent.gpa.free(prompt);
+    for (self.queued.items) |prompt| core.gpa.free(prompt);
     self.queued.clearRetainingCapacity();
     self.cancelDialogs();
-    agent.abort.set(agent.io);
-    if (agent.caller) |caller| caller.stop(caller.ctx);
+    core.abort.set(core.io);
+    if (core.caller) |caller| caller.stop(caller.ctx);
     self.interruptRun();
 }
 
 /// Sends the text of every queued prompt back and takes them off the queue.
 fn returnQueued(self: *Scheduler) void {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     const taken = self.queued.items;
     if (taken.len == 0) {
         return;
@@ -1735,7 +1735,7 @@ fn returnQueued(self: *Scheduler) void {
         for (taken) |prompt| gpa.free(prompt);
         self.queued.clearRetainingCapacity();
     }
-    var parts: [Agent.max_queued][]const u8 = undefined;
+    var parts: [Core.max_queued][]const u8 = undefined;
     var kept: usize = 0;
     for (taken) |prompt| {
         if (std.mem.trim(u8, prompt, &std.ascii.whitespace).len == 0) {
@@ -1761,14 +1761,14 @@ fn fail(self: *Scheduler, reply: Reply, code: protocol.core.Response.Error.Code)
 }
 
 fn failMessage(self: *Scheduler, reply: Reply, code: protocol.core.Response.Error.Code, message: []const u8) void {
-    const text = self.agent.gpa.dupe(u8, message) catch "";
+    const text = self.core.gpa.dupe(u8, message) catch "";
     self.respond(reply, .{ .err = .{ .code = code, .message = text } });
 }
 
 fn sendSession(self: *Scheduler) void {
-    const gpa = self.agent.gpa;
-    const id = gpa.dupe(u8, self.agent.session_id) catch return;
-    const cwd = gpa.dupe(u8, self.agent.cwd) catch {
+    const gpa = self.core.gpa;
+    const id = gpa.dupe(u8, self.core.session_id) catch return;
+    const cwd = gpa.dupe(u8, self.core.cwd) catch {
         gpa.free(id);
         return;
     };
@@ -1777,33 +1777,33 @@ fn sendSession(self: *Scheduler) void {
 
 fn listSessions(self: *Scheduler, reply: Reply, all: bool) void {
     if (self.ending) return self.fail(reply, .busy);
-    const agent = self.agent;
-    const root = agent.sessions_root orelse return self.answer(reply, .{ .list_sessions = &.{} });
-    const root_copy = agent.gpa.dupe(u8, root) catch return self.fail(reply, .busy);
-    const cwd_copy: ?[]u8 = if (all) null else agent.gpa.dupe(u8, agent.cwd) catch {
-        agent.gpa.free(root_copy);
+    const core = self.core;
+    const root = core.sessions_root orelse return self.answer(reply, .{ .list_sessions = &.{} });
+    const root_copy = core.gpa.dupe(u8, root) catch return self.fail(reply, .busy);
+    const cwd_copy: ?[]u8 = if (all) null else core.gpa.dupe(u8, core.cwd) catch {
+        core.gpa.free(root_copy);
         return self.fail(reply, .busy);
     };
-    self.workers.concurrent(agent.io, listSessionsWorker, .{ agent, reply, root_copy, cwd_copy }) catch {
-        agent.gpa.free(root_copy);
-        if (cwd_copy) |path| agent.gpa.free(path);
+    self.workers.concurrent(core.io, listSessionsWorker, .{ core, reply, root_copy, cwd_copy }) catch {
+        core.gpa.free(root_copy);
+        if (cwd_copy) |path| core.gpa.free(path);
         return self.fail(reply, .busy);
     };
     self.working += 1;
 }
 
-fn listSessionsWorker(agent: *Agent, reply: Reply, root: []u8, cwd: ?[]u8) void {
-    defer agent.gpa.free(root);
-    defer if (cwd) |path| agent.gpa.free(path);
-    const list = sessions.list(agent.gpa, agent.io, root, cwd) catch |err| {
-        const msg = agent.gpa.print("cannot list sessions: {t}", .{err}) catch agent.gpa.dupe(u8, "") catch "";
-        agent.events.putUncancelable(agent.io, .{ .sessions_listed = .{
+fn listSessionsWorker(core: *Core, reply: Reply, root: []u8, cwd: ?[]u8) void {
+    defer core.gpa.free(root);
+    defer if (cwd) |path| core.gpa.free(path);
+    const list = sessions.list(core.gpa, core.io, root, cwd) catch |err| {
+        const msg = core.gpa.print("cannot list sessions: {t}", .{err}) catch core.gpa.dupe(u8, "") catch "";
+        core.events.putUncancelable(core.io, .{ .sessions_listed = .{
             .reply = reply,
             .result = .{ .err = msg },
         } }) catch unreachable;
         return;
     };
-    agent.events.putUncancelable(agent.io, .{ .sessions_listed = .{
+    core.events.putUncancelable(core.io, .{ .sessions_listed = .{
         .reply = reply,
         .result = .{ .ok = list },
     } }) catch unreachable;
@@ -1837,12 +1837,12 @@ const PreparedSession = struct {
 };
 
 fn prepareNewSession(self: *Scheduler, err_buf: *[192]u8, err_msg: *[]const u8) !PreparedSession {
-    const agent = self.agent;
-    const gpa = agent.gpa;
+    const core = self.core;
+    const gpa = core.gpa;
     var own_dir: ?std.Io.Dir = null;
-    errdefer if (own_dir) |dir| dir.close(agent.io);
-    const dir: std.Io.Dir = if (agent.sessions_root) |root| blk: {
-        const opened = sessions.openDir(agent.io, root, agent.cwd) catch |err| {
+    errdefer if (own_dir) |dir| dir.close(core.io);
+    const dir: std.Io.Dir = if (core.sessions_root) |root| blk: {
+        const opened = sessions.openDir(core.io, root, core.cwd) catch |err| {
             err_msg.* = std.mem.print(
                 err_buf,
                 "cannot open sessions directory: {t}",
@@ -1852,17 +1852,17 @@ fn prepareNewSession(self: *Scheduler, err_buf: *[192]u8, err_msg: *[]const u8) 
         };
         own_dir = opened;
         break :blk opened;
-    } else agent.session_dir.?;
+    } else core.session_dir.?;
 
-    const id_buf = sessions.newId(agent.io);
+    const id_buf = sessions.newId(core.io);
     const new_id = try gpa.dupe(u8, &id_buf);
     errdefer gpa.free(new_id);
-    const new_cwd = try gpa.dupe(u8, agent.cwd);
+    const new_cwd = try gpa.dupe(u8, core.cwd);
     errdefer gpa.free(new_cwd);
 
     const new_journal = try gpa.create(sessions.Journal);
     errdefer gpa.destroy(new_journal);
-    new_journal.create(agent.io, dir, new_id, new_cwd) catch |err| {
+    new_journal.create(core.io, dir, new_id, new_cwd) catch |err| {
         err_msg.* = std.mem.print(
             err_buf,
             "cannot start a session file: {t}",
@@ -1872,7 +1872,7 @@ fn prepareNewSession(self: *Scheduler, err_buf: *[192]u8, err_msg: *[]const u8) 
     };
     errdefer new_journal.close();
 
-    const new_spill = try spillFor(gpa, agent.io, dir, new_id);
+    const new_spill = try spillFor(gpa, core.io, dir, new_id);
     return .{
         .id = new_id,
         .cwd = new_cwd,
@@ -1890,11 +1890,11 @@ fn prepareSwitchSession(
     err_buf: *[192]u8,
     err_msg: *[]const u8,
 ) !PreparedSession {
-    const agent = self.agent;
-    const gpa = agent.gpa;
+    const core = self.core;
+    const gpa = core.gpa;
 
-    const new_cwd: []const u8 = if (target_cwd.len > 0 and !std.mem.eql(u8, target_cwd, agent.cwd)) blk: {
-        const opened = std.Io.Dir.cwd().openDir(agent.io, target_cwd, .{}) catch |err| {
+    const new_cwd: []const u8 = if (target_cwd.len > 0 and !std.mem.eql(u8, target_cwd, core.cwd)) blk: {
+        const opened = std.Io.Dir.cwd().openDir(core.io, target_cwd, .{}) catch |err| {
             err_msg.* = std.mem.print(
                 err_buf,
                 "cannot open directory {s}: {t}",
@@ -1902,9 +1902,9 @@ fn prepareSwitchSession(
             ) catch "cannot open session directory";
             return err;
         };
-        defer opened.close(agent.io);
+        defer opened.close(core.io);
         var real_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const real = real_buf[0 .. opened.realPath(agent.io, &real_buf) catch |err| {
+        const real = real_buf[0 .. opened.realPath(core.io, &real_buf) catch |err| {
             err_msg.* = std.mem.print(
                 err_buf,
                 "cannot resolve directory {s}: {t}",
@@ -1913,13 +1913,13 @@ fn prepareSwitchSession(
             return err;
         }];
         break :blk try gpa.dupe(u8, real);
-    } else try gpa.dupe(u8, agent.cwd);
+    } else try gpa.dupe(u8, core.cwd);
     errdefer gpa.free(new_cwd);
 
     var own_dir: ?std.Io.Dir = null;
-    errdefer if (own_dir) |dir| dir.close(agent.io);
-    const dir: std.Io.Dir = if (agent.sessions_root) |root| blk: {
-        const opened = sessions.openDirExisting(agent.io, root, new_cwd) catch |err| {
+    errdefer if (own_dir) |dir| dir.close(core.io);
+    const dir: std.Io.Dir = if (core.sessions_root) |root| blk: {
+        const opened = sessions.openDirExisting(core.io, root, new_cwd) catch |err| {
             err_msg.* = switch (err) {
                 error.FileNotFound, error.NotDir => "session not found",
                 else => std.mem.print(
@@ -1932,8 +1932,8 @@ fn prepareSwitchSession(
         };
         own_dir = opened;
         break :blk opened;
-    } else if (target_cwd.len == 0 and agent.session_dir != null)
-        agent.session_dir.?
+    } else if (target_cwd.len == 0 and core.session_dir != null)
+        core.session_dir.?
     else {
         err_msg.* = "sessions are not available";
         return error.FileNotFound;
@@ -1945,7 +1945,7 @@ fn prepareSwitchSession(
     const new_journal = try gpa.create(sessions.Journal);
     errdefer gpa.destroy(new_journal);
     var damage: sessions.Damage = .{};
-    const loaded = new_journal.open(gpa, agent.io, dir, id, &damage) catch |err| {
+    const loaded = new_journal.open(gpa, core.io, dir, id, &damage) catch |err| {
         err_msg.* = switch (err) {
             error.WouldBlock => "session is already in use",
             error.FileNotFound, error.InvalidSessionId => "session not found",
@@ -1962,7 +1962,7 @@ fn prepareSwitchSession(
     errdefer new_journal.close();
     errdefer loaded.deinit(gpa);
 
-    const new_spill = try spillFor(gpa, agent.io, dir, new_id);
+    const new_spill = try spillFor(gpa, core.io, dir, new_id);
     return .{
         .id = new_id,
         .cwd = new_cwd,
@@ -1975,15 +1975,15 @@ fn prepareSwitchSession(
 }
 
 fn newSession(self: *Scheduler, reply: Reply) void {
-    const agent = self.agent;
+    const core = self.core;
     if (!self.canSwitchSession()) return self.fail(reply, .busy);
 
-    if (agent.session_file == null and agent.session_dir == null) {
+    if (core.session_file == null and core.session_dir == null) {
         var random_bytes: [16]u8 = undefined;
-        agent.io.random(&random_bytes);
-        agent.affinity = std.fmt.bytesToHex(random_bytes, .lower);
+        core.io.random(&random_bytes);
+        core.affinity = std.fmt.bytesToHex(random_bytes, .lower);
         // ziglint-ignore: Z026
-        if (agent.on_session) |hook| hook.changed(hook.ctx, "", agent.cwd, null) catch {};
+        if (core.on_session) |hook| hook.changed(hook.ctx, "", core.cwd, null) catch {};
         self.resetSession(&.{}, null, 0, .{}, null);
         self.finishSessionSwitch(null, null);
         return self.answer(reply, .new_session);
@@ -1994,9 +1994,9 @@ fn newSession(self: *Scheduler, reply: Reply) void {
     var prepared = self.prepareNewSession(&err_buf, &err_msg) catch {
         return self.failMessage(reply, .session_failed, err_msg);
     };
-    if (agent.on_session) |hook| {
+    if (core.on_session) |hook| {
         hook.changed(hook.ctx, prepared.id, prepared.cwd, prepared.spill.path) catch |err| {
-            prepared.deinit(agent.gpa, agent.io);
+            prepared.deinit(core.gpa, core.io);
             const msg = std.mem.print(
                 &err_buf,
                 "cannot update session environment: {t}",
@@ -2011,12 +2011,12 @@ fn newSession(self: *Scheduler, reply: Reply) void {
 }
 
 fn switchSession(self: *Scheduler, reply: Reply, id: []const u8, target_cwd: []const u8) void {
-    const agent = self.agent;
-    const gpa = agent.gpa;
+    const core = self.core;
+    const gpa = core.gpa;
     defer gpa.free(id);
     defer gpa.free(target_cwd);
     if (!self.canSwitchSession()) return self.fail(reply, .busy);
-    if (id.len > 0 and std.mem.eql(u8, id, agent.session_id)) {
+    if (id.len > 0 and std.mem.eql(u8, id, core.session_id)) {
         return self.answer(reply, .switch_session);
     }
 
@@ -2025,9 +2025,9 @@ fn switchSession(self: *Scheduler, reply: Reply, id: []const u8, target_cwd: []c
     var prepared = self.prepareSwitchSession(id, target_cwd, &err_buf, &err_msg) catch {
         return self.failMessage(reply, .session_failed, err_msg);
     };
-    if (agent.on_session) |hook| {
+    if (core.on_session) |hook| {
         hook.changed(hook.ctx, prepared.id, prepared.cwd, prepared.spill.path) catch |err| {
-            prepared.deinit(gpa, agent.io);
+            prepared.deinit(gpa, core.io);
             const msg = std.mem.print(
                 &err_buf,
                 "cannot switch to directory {s}: {t}",
@@ -2038,7 +2038,7 @@ fn switchSession(self: *Scheduler, reply: Reply, id: []const u8, target_cwd: []c
     }
     const loaded = prepared.loaded.?;
 
-    // Ownership of `loaded.history` and `loaded.used` transfers to the agent.
+    // Ownership of `loaded.history` and `loaded.used` transfers to the core.
     gpa.free(loaded.id);
     const context_tokens: u64 = if (loaded.last_request) |last| last.usage.total() else 0;
     self.commitSession(prepared, loaded.history, context_tokens, loaded.used, loaded.last_request);
@@ -2046,23 +2046,23 @@ fn switchSession(self: *Scheduler, reply: Reply, id: []const u8, target_cwd: []c
 
     var unknown_model: ?[]const u8 = null;
     defer if (unknown_model) |name| gpa.free(name);
-    var new_selection: ?Agent.Selection = null;
+    var new_selection: ?Core.Selection = null;
     if (loaded.selection) |saved| {
         defer gpa.free(saved.model);
-        agent.status_lock.lockUncancelable(agent.io);
-        defer agent.status_lock.unlock(agent.io);
-        const usable_index: ?usize = if (models.indexOf(agent.models, saved.model)) |index|
-            if (agent.usable(&agent.models[index])) index else null
+        core.status_lock.lockUncancelable(core.io);
+        defer core.status_lock.unlock(core.io);
+        const usable_index: ?usize = if (models.indexOf(core.models, saved.model)) |index|
+            if (core.usable(&core.models[index])) index else null
         else
             null;
         if (usable_index) |index| {
-            agent.wanted_level = saved.level;
-            const picked: Agent.Selection = .{
+            core.wanted_level = saved.level;
+            const picked: Core.Selection = .{
                 .model = @intCast(index),
-                .level = models.clamp(&agent.models[index], saved.level),
+                .level = models.clamp(&core.models[index], saved.level),
                 .wanted = saved.level,
             };
-            agent.selection.store(picked.pack(), .release);
+            core.selection.store(picked.pack(), .release);
             new_selection = picked;
         } else {
             unknown_model = gpa.dupe(u8, saved.model) catch null;
@@ -2081,20 +2081,20 @@ fn commitSession(
     used: models.Used,
     last_request: ?sessions.Request,
 ) void {
-    const agent = self.agent;
-    const gpa = agent.gpa;
-    if (agent.session_file) |old| old.close();
-    agent.releaseOwnSession();
-    agent.own_journal = prepared.journal;
-    agent.session_file = prepared.journal;
-    agent.own_session_dir = prepared.own_dir;
-    agent.session_dir = prepared.dir;
-    agent.own_spill = prepared.spill;
-    agent.spill = prepared.spill;
-    gpa.free(agent.session_id);
-    agent.session_id = prepared.id;
-    gpa.free(agent.cwd);
-    agent.cwd = prepared.cwd;
+    const core = self.core;
+    const gpa = core.gpa;
+    if (core.session_file) |old| old.close();
+    core.releaseOwnSession();
+    core.own_journal = prepared.journal;
+    core.session_file = prepared.journal;
+    core.own_session_dir = prepared.own_dir;
+    core.session_dir = prepared.dir;
+    core.own_spill = prepared.spill;
+    core.spill = prepared.spill;
+    gpa.free(core.session_id);
+    core.session_id = prepared.id;
+    gpa.free(core.cwd);
+    core.cwd = prepared.cwd;
     self.resetSession(history, prepared.journal, context_tokens, used, last_request);
 }
 
@@ -2106,8 +2106,8 @@ fn resetSession(
     used: models.Used,
     last_request: ?sessions.Request,
 ) void {
-    const agent = self.agent;
-    const gpa = agent.gpa;
+    const core = self.core;
+    const gpa = core.gpa;
     const root = self.root.session.?;
     for (root.history.items) |message| message.deinit(gpa);
     root.history.deinit(gpa);
@@ -2116,9 +2116,9 @@ fn resetSession(
     root.journaled = null;
     root.context_tokens = context_tokens;
     root.seen.deinit();
-    root.seen = .init(gpa, agent.cwd);
+    root.seen = .init(gpa, core.cwd);
     root.problem.clearRetainingCapacity();
-    agent.resetUsage(used, last_request);
+    core.resetUsage(used, last_request);
 
     for (self.pending_events.items) |event| event.deinit(gpa);
     self.pending_events.clearRetainingCapacity();
@@ -2132,11 +2132,11 @@ fn resetSession(
     self.cancelDialogs();
 }
 
-fn finishSessionSwitch(self: *Scheduler, selection_changed: ?Agent.Selection, unknown_model: ?[]const u8) void {
+fn finishSessionSwitch(self: *Scheduler, selection_changed: ?Core.Selection, unknown_model: ?[]const u8) void {
     self.sendSession();
     if (selection_changed) |picked| self.announce(picked);
     self.replay();
-    if (self.agent.usageReport()) |report| self.send(.{ .usage = report });
+    if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     if (unknown_model) |name| {
         var buf: [256]u8 = undefined;
         const msg = std.mem.print(
@@ -2163,7 +2163,7 @@ fn spillFor(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, id: []const u8)
 fn respond(self: *Scheduler, reply: Reply, outcome: protocol.core.Response.Outcome) void {
     const message: protocol.core.Message = .{ .response = .{ .id = reply.id, .outcome = outcome } };
     if (self.isAttached(reply.to)) return self.send(message);
-    if (!reply.to.send(message)) message.deinit(self.agent.gpa);
+    if (!reply.to.send(message)) message.deinit(self.core.gpa);
 }
 
 /// Sends a message to the attached UI, or to the UI whose attach is not
@@ -2175,13 +2175,13 @@ fn send(self: *Scheduler, message: protocol.core.Message) void {
     switch (message) {
         .notice => |notice| self.keepUnseen(notice),
         .prompts_returned => |returned| self.keepReturned(returned.text),
-        else => message.deinit(self.agent.gpa),
+        else => message.deinit(self.core.gpa),
     }
 }
 
 /// Keeps returned prompts, which it owns, for the next UI.
 fn keepReturned(self: *Scheduler, text: []const u8) void {
-    const gpa = self.agent.gpa;
+    const gpa = self.core.gpa;
     const old = self.returned orelse {
         self.returned = text;
         return;
@@ -2194,12 +2194,12 @@ fn keepReturned(self: *Scheduler, text: []const u8) void {
 /// Keeps a notice, which it owns, for the next UI, or frees it.
 fn keepUnseen(self: *Scheduler, notice: Notice) void {
     if (self.unseen.items.len < max_unseen) {
-        if (self.unseen.append(self.agent.gpa, notice)) return else |_| {}
+        if (self.unseen.append(self.core.gpa, notice)) return else |_| {}
     }
-    self.agent.gpa.free(notice.text);
+    self.core.gpa.free(notice.text);
 }
 
 fn sendNotice(self: *Scheduler, kind: Notice.Kind, text: []const u8) void {
-    const copy = self.agent.gpa.dupe(u8, text) catch return;
+    const copy = self.core.gpa.dupe(u8, text) catch return;
     self.send(.{ .notice = .{ .kind = kind, .text = copy } });
 }

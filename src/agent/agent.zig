@@ -38,7 +38,7 @@ const Outbox = @import("Outbox.zig");
 const Session = @import("Session.zig");
 const Run = @import("Run.zig");
 
-pub const Agent = struct {
+pub const Core = struct {
     // The scheduler holds the root session, the attached UI and the queued prompts.
     // Only the scheduler sends to the UI. Workers do the blocking work: the
     // provider streams, the calls and the hooks. Each posts its result to the
@@ -60,7 +60,7 @@ pub const Agent = struct {
     models: []const models.Entry,
     /// `provider/name` of each model, which a UI and the session file get.
     full_names: []const []const u8,
-    /// The names of the models that the agent started with, which it frees.
+    /// The names of the models that the core started with, which it frees.
     own_names: []const []const u8,
     /// The level the user asked for. Only the scheduler uses it after the start.
     wanted_level: models.Level,
@@ -79,11 +79,11 @@ pub const Agent = struct {
     pid: u32,
     /// The active session file. May be closed and replaced on session switch.
     session_file: ?*sessions.Journal,
-    /// Heap-allocated journal owned by the agent after an in-process session switch.
+    /// Heap-allocated journal owned by the core after an in-process session switch.
     own_journal: ?*sessions.Journal = null,
     /// Where the files of subagents go. Null when the session is not recorded.
     session_dir: ?std.Io.Dir,
-    /// Directory opened by the agent on session switch, closed on next switch or deinit.
+    /// Directory opened by the core on session switch, closed on next switch or deinit.
     own_session_dir: ?std.Io.Dir = null,
     spill: ?tools.Context.Spill,
     /// Spill paths owned by `gpa` after an in-process session switch.
@@ -127,7 +127,7 @@ pub const Agent = struct {
     /// Number of contextual core/tool actions at the front of `available`.
     /// Guarded by `status_lock`.
     core_actions: usize = 0,
-    /// The key bindings. Must outlive the agent.
+    /// The key bindings. Must outlive the core.
     bindings: *actions.Bindings,
     /// Runs the functions that keys are bound to.
     caller: ?actions.Caller,
@@ -212,7 +212,7 @@ pub const Agent = struct {
 
     /// Prompts of the user, in order.
     pub const Prompts = struct {
-        buffer: [Agent.max_queued][]const u8 = undefined,
+        buffer: [Core.max_queued][]const u8 = undefined,
         len: usize = 0,
 
         pub fn items(self: *const Prompts) []const []const u8 {
@@ -262,34 +262,34 @@ pub const Agent = struct {
     pub const Options = struct {
         /// The environment of child processes.
         environ: std.process.Environ,
-        /// Sandbox limits for tools. Must outlive the agent. Null disables sandboxing.
+        /// Sandbox limits for tools. Must outlive the core. Null disables sandboxing.
         sandbox: ?*const Sandbox = null,
-        /// Background job manager. Must outlive the agent; notifies the agent
+        /// Background job manager. Must outlive the core; notifies the core
         /// when jobs finish. Null disables background jobs.
         jobs: ?*Jobs = null,
         /// A model can be selected only when its provider is here. The names
-        /// must outlive the agent.
+        /// must outlive the core.
         providers: []const NamedProvider,
         /// The lines of the section `jig` of the system prompt.
         base_prompt: []const u8,
         /// The other parts of the section `jig`, apart from the tools. Null
-        /// leaves them out. Must outlive the agent.
+        /// leaves them out. Must outlive the core.
         prompt: ?*const system_prompt.Source = null,
-        /// The tools and the hooks. Must outlive the agent.
+        /// The tools and the hooks. Must outlive the core.
         registry: *const Registry,
-        /// The models a UI can select. Must outlive the agent.
+        /// The models a UI can select. Must outlive the core.
         models: []const models.Entry,
         /// The index in `models` of the model to start with. Its provider
-        /// must be set. Null when no model can be used: the agent refuses
+        /// must be set. Null when no model can be used: the core refuses
         /// prompts until a new list of models brings one.
         model: ?usize,
-        /// The reasoning level to start with. The agent uses the nearest
+        /// The reasoning level to start with. The core uses the nearest
         /// level that the model supports.
         level: models.Level = models.default_level,
         cwd: []const u8,
-        /// The home directory of the user. Must outlive the agent.
+        /// The home directory of the user. Must outlive the core.
         home: ?[]const u8 = null,
-        /// Root directory holding per-project session subdirectories. Must outlive the agent.
+        /// Root directory holding per-project session subdirectories. Must outlive the core.
         sessions_root: ?[]const u8 = null,
         /// The id of the session, for a UI. Copied by `init`.
         session_id: []const u8 = "",
@@ -298,31 +298,31 @@ pub const Agent = struct {
         /// The process ID of the core, for a UI. Zero when it is unknown.
         pid: u32 = 0,
         /// Gets a record of each message, of the usage of each request and
-        /// of each selection that a request used. Must outlive the agent.
+        /// of each selection that a request used. Must outlive the core.
         journal: ?*sessions.Journal = null,
         /// The directory of the session files. The files of subagents go
-        /// below it. Must outlive the agent.
+        /// below it. Must outlive the core.
         session_dir: ?std.Io.Dir = null,
         /// Where the calls of the session and of its subagents keep long
-        /// output. Must outlive the agent.
+        /// output. Must outlive the core.
         spill: ?tools.Context.Spill = null,
         /// An earlier conversation to go on with. `init` takes ownership of
-        /// the slice and its messages; the agent's allocator must own them.
+        /// the slice and its messages; the core's allocator must own them.
         history: []Message = &.{},
         /// Per-model usage carried over from an earlier conversation. Copied by `init`.
         used: models.Used = .{},
-        /// The last request of the earlier conversation. The agent keeps a
+        /// The last request of the earlier conversation. The core keeps a
         /// copy.
         last_request: ?sessions.Request = null,
         /// Makes `restart` possible.
         restart: ?Restart = null,
-        /// Startup notices sent to every attaching UI. Must outlive the agent.
+        /// Startup notices sent to every attaching UI. Must outlive the core.
         notices: []const Notice = &.{},
         /// Computes the values of the functions in the options of a UI.
-        /// Pointed-to state must outlive the agent.
+        /// Pointed-to state must outlive the core.
         functions: ui_options.Functions = .none,
         activity_display: ui_status.ActivityDisplay = .{},
-        /// The key bindings. Must outlive the agent.
+        /// The key bindings. Must outlive the core.
         bindings: *actions.Bindings,
         /// Runs the functions that keys are bound to.
         caller: ?actions.Caller = null,
@@ -387,7 +387,7 @@ pub const Agent = struct {
 
     pub const NamedProvider = struct { name: []const u8, provider: provider.Provider };
 
-    pub fn providerOf(self: *const Agent, model: *const models.Entry) ?provider.Provider {
+    pub fn providerOf(self: *const Core, model: *const models.Entry) ?provider.Provider {
         for (self.providers) |candidate| {
             if (std.mem.eql(u8, candidate.name, model.provider)) {
                 return candidate.provider;
@@ -397,7 +397,7 @@ pub const Agent = struct {
     }
 
     /// Whether `model` can be selected.
-    pub fn usable(self: *const Agent, model: *const models.Entry) bool {
+    pub fn usable(self: *const Core, model: *const models.Entry) bool {
         return !model.pending and self.providerOf(model) != null;
     }
 
@@ -433,9 +433,9 @@ pub const Agent = struct {
         }
     };
 
-    /// Allocates the agent with `gpa`. `deinit` frees it. The strings in
-    /// `options` must outlive the agent.
-    pub fn init(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Agent {
+    /// Allocates the core with `gpa`. `deinit` frees it. The strings in
+    /// `options` must outlive the core.
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Core {
         errdefer {
             for (options.history) |message| message.deinit(gpa);
             gpa.free(options.history);
@@ -452,7 +452,7 @@ pub const Agent = struct {
             name.* = try models.fullName(gpa, entry);
             made += 1;
         }
-        const self = try gpa.create(Agent);
+        const self = try gpa.create(Core);
         errdefer gpa.destroy(self);
         var used = try models.cloneUsed(gpa, options.used);
         errdefer models.freeUsed(gpa, &used);
@@ -494,7 +494,7 @@ pub const Agent = struct {
             .on_session = options.on_session,
             .restart = options.restart,
             .root = .{
-                .agent = self,
+                .core = self,
                 .history = .fromOwnedSlice(options.history),
                 .journal = options.journal,
                 .base_prompt = options.base_prompt,
@@ -528,20 +528,20 @@ pub const Agent = struct {
 
     /// Starts reading the requests that arrive through `sink()` and running
     /// the prompts they submit. No UI is attached yet.
-    pub fn start(self: *Agent) !void {
+    pub fn start(self: *Core) !void {
         errdefer self.stop();
         self.scheduler_task = try self.io.concurrent(Scheduler.main, .{self});
         if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
     }
 
-    pub fn readEarlier(self: *Agent, arena: std.mem.Allocator) anyerror!?sessions.File {
+    pub fn readEarlier(self: *Core, arena: std.mem.Allocator) anyerror!?sessions.File {
         const journal = self.session_file orelse return null;
         return try sessions.read(arena, try journal.snapshot(arena));
     }
 
     pub const Current = struct {
         /// `provider/name`, empty when no model can be used. Lives as long
-        /// as the agent.
+        /// as the core.
         model: []const u8,
         level: models.Level,
         /// Whether the model reasons, so that `level` applies.
@@ -549,7 +549,7 @@ pub const Agent = struct {
     };
 
     /// The model and the level of the next request. From any task.
-    pub fn current(self: *Agent) Current {
+    pub fn current(self: *Core) Current {
         const now = self.chosen() orelse {
             const selected: Selection = .unpack(self.selection.load(.acquire));
             return .{ .model = "", .level = selected.level, .reasons = false };
@@ -565,7 +565,7 @@ pub const Agent = struct {
 
     /// The selection and its model, from any task. Null when no model can
     /// be used. A run never gets null.
-    pub fn chosen(self: *Agent) ?Chosen {
+    pub fn chosen(self: *Core) ?Chosen {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
         const selected: Selection = .unpack(self.selection.load(.acquire));
@@ -582,7 +582,7 @@ pub const Agent = struct {
     /// Selects `model`, `level` or both from any task. Updates `current`
     /// immediately and notifies the attached UI. Clamps `level` to the
     /// nearest level supported by the model.
-    pub fn choose(self: *Agent, model: ?[]const u8, level: ?models.Level) ChooseError!void {
+    pub fn choose(self: *Core, model: ?[]const u8, level: ?models.Level) ChooseError!void {
         {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
@@ -606,9 +606,9 @@ pub const Agent = struct {
     /// selection keeps its model when `entries` has it, else it becomes
     /// `fallback`, else the first model that can be used. `full_names` are
     /// those of `entries`, as `models.fullNames` makes them. All three must
-    /// outlive the agent.
+    /// outlive the core.
     pub fn replaceModels(
-        self: *Agent,
+        self: *Core,
         entries: []const models.Entry,
         full_names: []const []const u8,
         fallback: []const u8,
@@ -621,8 +621,8 @@ pub const Agent = struct {
         self.events.putUncancelable(self.io, .{ .models = listed }) catch unreachable;
     }
 
-    /// Tells the agent whether a catalog downloads that the user waits for, from any task.
-    pub fn catalogProgress(self: *Agent, state: CatalogState) void {
+    /// Tells the core whether a catalog downloads that the user waits for, from any task.
+    pub fn catalogProgress(self: *Core, state: CatalogState) void {
         self.events.putUncancelable(self.io, .{ .catalog = state }) catch unreachable;
     }
 
@@ -630,38 +630,38 @@ pub const Agent = struct {
     /// before the next request during a run, or with the next prompt after an
     /// interrupt or when no model is usable. Copies `source` and `text`,
     /// replacing invalid UTF-8 with U+FFFD.
-    pub fn raise(self: *Agent, source: []const u8, text: []const u8) void {
+    pub fn raise(self: *Core, source: []const u8, text: []const u8) void {
         const event = self.textEvent(source, text) catch return;
         self.events.putUncancelable(self.io, .{ .wake = event }) catch unreachable;
     }
 
-    fn textEvent(self: *Agent, source: []const u8, text: []const u8) !provider.Event {
+    fn textEvent(self: *Core, source: []const u8, text: []const u8) !provider.Event {
         const clean_source = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(source)});
         errdefer self.gpa.free(clean_source);
         return .{ .source = clean_source, .text = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) };
     }
 
     fn jobEnded(ctx: *anyopaque, _: u32, text: []const u8) void {
-        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const self: *Core = @ptrCast(@alignCast(ctx));
         self.raise("bash", text);
     }
 
     /// Where a UI sends its requests. Valid after `start`. Never blocks, so a
     /// UI can send from its event loop. Refuses a request when the inbox is
-    /// full or the agent stopped.
-    pub fn sink(self: *Agent) protocol.Sink(Request, .nonblocking) {
+    /// full or the core stopped.
+    pub fn sink(self: *Core) protocol.Sink(Request, .nonblocking) {
         return .{ .ctx = self, .sendFn = sendRequest };
     }
 
     fn sendRequest(ctx: *anyopaque, request: Request) bool {
-        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const self: *Core = @ptrCast(@alignCast(ctx));
         self.inbox.tryPut(self.io, request) catch return false;
         return true;
     }
 
     /// Ends the running prompt, stops the tasks and frees the prompts that
     /// wait. An attached UI must not block forever meanwhile.
-    pub fn stop(self: *Agent) void {
+    pub fn stop(self: *Core) void {
         // While the scheduler runs, so that a report on its way can still reach it.
         if (self.scheduler_task != null) {
             if (self.jobs) |jobs| jobs.listen(null);
@@ -675,7 +675,7 @@ pub const Agent = struct {
         }
     }
 
-    pub fn deinit(self: *Agent) void {
+    pub fn deinit(self: *Core) void {
         self.stop();
         while (self.inbox.take(self.io)) |request| request.deinit(self.gpa);
         while (self.events.take(self.io)) |unread| switch (unread) {
@@ -709,7 +709,7 @@ pub const Agent = struct {
     }
 
     const Last = struct {
-        /// `provider/name`, which the agent owns.
+        /// `provider/name`, which the core owns.
         model: []const u8,
         request: provider.Usage,
         /// Context size of the root session and its model window.
@@ -717,8 +717,8 @@ pub const Agent = struct {
         context_window: u32,
     };
 
-    /// Releases journal, directory, and spill paths owned by the agent from a switch.
-    pub fn releaseOwnSession(self: *Agent) void {
+    /// Releases journal, directory, and spill paths owned by the core from a switch.
+    pub fn releaseOwnSession(self: *Core) void {
         if (self.own_journal) |journal| {
             journal.close();
             self.gpa.destroy(journal);
@@ -736,12 +736,12 @@ pub const Agent = struct {
     }
 
     /// Session affinity identifier for provider `session_header`.
-    pub fn affinityId(self: *const Agent) []const u8 {
+    pub fn affinityId(self: *const Core) []const u8 {
         return if (self.session_id.len > 0) self.session_id else &self.affinity;
     }
 
     /// Replaces cumulative usage and last-request state under `usage_lock`.
-    pub fn resetUsage(self: *Agent, used: models.Used, last_request: ?sessions.Request) void {
+    pub fn resetUsage(self: *Core, used: models.Used, last_request: ?sessions.Request) void {
         const window: u32 = if (last_request) |last| blk: {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
@@ -762,7 +762,7 @@ pub const Agent = struct {
     }
 
     /// Keeps the last request. The caller holds `usage_lock`.
-    fn keepLast(self: *Agent, model: []const u8, request: provider.Usage, context: ?ContextSize) void {
+    fn keepLast(self: *Core, model: []const u8, request: provider.Usage, context: ?ContextSize) void {
         const name = self.gpa.dupe(u8, model) catch return;
         const kept: ContextSize = context orelse if (self.last) |old|
             .{ .tokens = old.context_tokens, .window = old.context_window }
@@ -779,7 +779,7 @@ pub const Agent = struct {
 
     /// Populates `status` with session usage priced at current model rates.
     /// Callable from any task.
-    pub fn fillUsage(self: *Agent, arena: std.mem.Allocator, status: *ui_status.Status) std.mem.Allocator.Error!void {
+    pub fn fillUsage(self: *Core, arena: std.mem.Allocator, status: *ui_status.Status) std.mem.Allocator.Error!void {
         const entries = entries: {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
@@ -805,7 +805,7 @@ pub const Agent = struct {
 
     /// A report of the last request and of the session so far, from any
     /// task. Null before the first request, or when memory runs out.
-    pub fn usageReport(self: *Agent) ?protocol.core.UsageReport {
+    pub fn usageReport(self: *Core) ?protocol.core.UsageReport {
         self.usage_lock.lockUncancelable(self.io);
         defer self.usage_lock.unlock(self.io);
         const last = self.last orelse return null;
@@ -824,24 +824,24 @@ pub const Agent = struct {
     }
 
     fn rebound(ctx: *anyopaque) void {
-        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const self: *Core = @ptrCast(@alignCast(ctx));
         self.events.putUncancelable(self.io, .rebound) catch unreachable;
     }
 
     /// Returns all available actions (including extension actions) with bound
     /// keys, allocated in `arena`. Thread-safe.
-    pub fn actionList(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error![]const ui_status.Hint {
+    pub fn actionList(self: *Core, arena: std.mem.Allocator) std.mem.Allocator.Error![]const ui_status.Hint {
         return self.actionHints(arena, true);
     }
 
     /// Returns available core and tool actions with bound keys, excluding
     /// extension actions. Allocated in `arena`. Thread-safe.
-    pub fn statusActions(self: *Agent, arena: std.mem.Allocator) std.mem.Allocator.Error![]const ui_status.Hint {
+    pub fn statusActions(self: *Core, arena: std.mem.Allocator) std.mem.Allocator.Error![]const ui_status.Hint {
         return self.actionHints(arena, false);
     }
 
     fn actionHints(
-        self: *Agent,
+        self: *Core,
         arena: std.mem.Allocator,
         include_custom: bool,
     ) std.mem.Allocator.Error![]const ui_status.Hint {
@@ -865,7 +865,7 @@ pub const Agent = struct {
 
     /// Runs the action `name` of the core soon, from any task. Returns false
     /// when it cannot run now.
-    pub fn trigger(self: *Agent, name: []const u8) bool {
+    pub fn trigger(self: *Core, name: []const u8) bool {
         {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
@@ -880,15 +880,15 @@ pub const Agent = struct {
 
     /// Opens a dialog and returns its id. Callable from any task. Copies
     /// `dialog` (ignoring its id). `handler` receives one reply or cancel, or
-    /// an immediate cancel if no UI is attached or the agent is stopping.
-    pub fn openDialog(self: *Agent, dialog: dialogs.Dialog, handler: DialogHandler) std.mem.Allocator.Error!u32 {
+    /// an immediate cancel if no UI is attached or the core is stopping.
+    pub fn openDialog(self: *Core, dialog: dialogs.Dialog, handler: DialogHandler) std.mem.Allocator.Error!u32 {
         const id = self.next_dialog.fetchAdd(1, .monotonic);
         try self.openDialogAs(id, dialog, handler);
         return id;
     }
 
     fn openDialogAs(
-        self: *Agent,
+        self: *Core,
         id: u32,
         dialog: dialogs.Dialog,
         handler: DialogHandler,
@@ -905,9 +905,9 @@ pub const Agent = struct {
     }
 
     /// Shows a confirmation dialog for `question` and waits for the answer.
-    /// Callable from any task outside the agent's own tasks. Returns false on
+    /// Callable from any task outside the core's own tasks. Returns false on
     /// rejection, missing UI, interrupt or if `abandoned` is set first.
-    pub fn confirm(self: *Agent, question: []const u8, abandoned: ?*const Latch) bool {
+    pub fn confirm(self: *Core, question: []const u8, abandoned: ?*const Latch) bool {
         const block = ui_content.Block.init(self.gpa, &.{.{ .text = question }}) catch return false;
         defer block.deinit(self.gpa);
         const id = self.next_dialog.fetchAdd(1, .monotonic);
@@ -949,7 +949,7 @@ pub const Agent = struct {
     };
 
     pub fn confirmReply(ctx: *anyopaque, reply: dialogs.Reply, ended: dialogs.Ended) error{OutOfMemory}!void {
-        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const self: *Core = @ptrCast(@alignCast(ctx));
         defer ended.call();
         const yes = switch (reply.answer) {
             .confirm => |accepted| accepted,
@@ -963,37 +963,37 @@ pub const Agent = struct {
     }
 
     /// Tells the scheduler that a function of a key ended.
-    pub fn endedKey(self: *Agent) dialogs.Ended {
+    pub fn endedKey(self: *Core) dialogs.Ended {
         return .{ .ctx = self, .run = postKeyEnded };
     }
 
     fn postKeyEnded(ctx: *anyopaque) void {
-        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const self: *Core = @ptrCast(@alignCast(ctx));
         self.events.putUncancelable(self.io, .key_ended) catch unreachable;
     }
 
     /// Tells the scheduler what the writers of the outboxes report.
-    pub fn outboxReport(self: *Agent) Outbox.Report {
+    pub fn outboxReport(self: *Core) Outbox.Report {
         return .{ .ctx = self, .run = postOutbox };
     }
 
     fn postOutbox(ctx: *anyopaque, seq: u32, news: Outbox.News) void {
-        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const self: *Core = @ptrCast(@alignCast(ctx));
         self.events.putUncancelable(self.io, .{ .outbox = .{ .seq = seq, .news = news } }) catch unreachable;
     }
 
     /// Tells the scheduler that a handler of a dialog handled its reply.
-    pub fn endedDelivery(self: *Agent) dialogs.Ended {
+    pub fn endedDelivery(self: *Core) dialogs.Ended {
         return .{ .ctx = self, .run = postDelivered };
     }
 
     fn postDelivered(ctx: *anyopaque) void {
-        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const self: *Core = @ptrCast(@alignCast(ctx));
         self.events.putUncancelable(self.io, .delivered) catch unreachable;
     }
 
     /// Closes the dialog `id`, from any task. Its handler receives nothing more.
-    pub fn closeDialog(self: *Agent, id: u32) void {
+    pub fn closeDialog(self: *Core, id: u32) void {
         self.events.putUncancelable(self.io, .{ .dialog_close = id }) catch unreachable;
     }
 
@@ -1014,7 +1014,7 @@ pub const Agent = struct {
 
     /// Evaluates the functions in the options of `job` and sends the scheduler
     /// the result. Owns `job` and frees it before returning.
-    pub fn paintWorker(self: *Agent, job: *PaintJob) void {
+    pub fn paintWorker(self: *Core, job: *PaintJob) void {
         defer job.deinit(self.gpa);
         const span = trace.begin("agent.paint");
         defer span.end();
@@ -1030,13 +1030,13 @@ pub const Agent = struct {
 
     /// Runs the ui_attach hooks of `attach` and sends the scheduler what they
     /// made. Runs on a task of its own, which the scheduler started.
-    pub fn attachWorker(self: *Agent, attach: Attach) void {
+    pub fn attachWorker(self: *Core, attach: Attach) void {
         defer attach.deinit(self.gpa);
         const attached = self.hookAttach(attach);
         self.events.putUncancelable(self.io, .{ .attached = attached }) catch unreachable;
     }
 
-    fn hookAttach(self: *Agent, attach: Attach) Attached {
+    fn hookAttach(self: *Core, attach: Attach) Attached {
         const seq = attach.seq;
         const name = attach.name;
         const arena = self.gpa.create(std.heap.ArenaAllocator) catch return .{ .seq = seq, .arena = null };
@@ -1071,7 +1071,7 @@ pub const Agent = struct {
     /// Reports invalid default keys on `ui` actions and bindings targeting
     /// unknown actions of `ui`.
     fn noteActions(
-        self: *Agent,
+        self: *Core,
         notes: *Notes,
         ui: []const u8,
         declared: []const actions.UiAction,
@@ -1103,18 +1103,18 @@ pub const Agent = struct {
     }
 
     fn post(ctx: *anyopaque, message: protocol.core.Message) bool {
-        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const self: *Core = @ptrCast(@alignCast(ctx));
         self.events.putUncancelable(self.io, .{ .message = message }) catch unreachable;
         return true;
     }
 
-    pub fn send(self: *Agent, message: protocol.core.Message) void {
+    pub fn send(self: *Core, message: protocol.core.Message) void {
         if (!self.out.send(message)) {
             message.deinit(self.gpa);
         }
     }
 
-    pub fn sendNotice(self: *Agent, kind: Notice.Kind, text: []const u8) void {
+    pub fn sendNotice(self: *Core, kind: Notice.Kind, text: []const u8) void {
         // A provider detail can hold server text that is not UTF-8, or end inside a code point.
         const copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return;
         self.send(.{ .notice = .{ .kind = kind, .text = copy } });
@@ -1122,12 +1122,12 @@ pub const Agent = struct {
 
     /// Shows the output of a running call, on any task. The tool never waits
     /// for the scheduler: output that finds the queue full is dropped.
-    pub fn outputSender(self: *Agent) tools.Output {
+    pub fn outputSender(self: *Core) tools.Output {
         return .{ .ctx = self, .send = sendOutput };
     }
 
     fn sendOutput(ctx: *anyopaque, call_id: []const u8, text: []const u8) void {
-        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const self: *Core = @ptrCast(@alignCast(ctx));
         const id = self.gpa.dupe(u8, call_id) catch return;
         const copy = if (std.unicode.utf8ValidateSlice(text))
             self.gpa.dupe(u8, text) catch return self.gpa.free(id)
@@ -1138,23 +1138,23 @@ pub const Agent = struct {
     }
 
     /// Sets the text of the activity of the run, on any task.
-    pub fn activitySetter(self: *Agent) tools.Activity {
+    pub fn activitySetter(self: *Core) tools.Activity {
         return .{ .ctx = self, .set = setActivity };
     }
 
     fn setActivity(ctx: *anyopaque, text: []const u8) void {
-        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const self: *Core = @ptrCast(@alignCast(ctx));
         const copy = self.gpa.dupe(u8, text) catch return;
         self.events.put(self.io, .{ .activity = copy }) catch self.gpa.free(copy);
     }
 
     /// Takes a line for the user from a hook, a tool or an extension, on any task.
-    pub fn notifier(self: *Agent) tools.Notify {
+    pub fn notifier(self: *Core) tools.Notify {
         return .{ .ctx = self, .send = noteError };
     }
 
     fn noteError(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
-        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const self: *Core = @ptrCast(@alignCast(ctx));
         self.sendNotice(switch (level) {
             .info => .info,
             .err => .err,
@@ -1167,7 +1167,7 @@ pub const Agent = struct {
     /// the UI. A null `context` keeps the last request's context size.
     /// Callable from any task.
     pub fn addUsage(
-        self: *Agent,
+        self: *Core,
         name: []const u8,
         usage: provider.Usage,
         context: ?ContextSize,
@@ -1183,7 +1183,7 @@ pub const Agent = struct {
     }
 
     /// Starts the subagents that the `agent` tool asks for.
-    pub fn spawner(self: *Agent) subagents.Spawner {
+    pub fn spawner(self: *Core) subagents.Spawner {
         return .{ .ctx = self, .run = spawn };
     }
 
@@ -1195,7 +1195,7 @@ pub const Agent = struct {
         definition: *const subagents.Definition,
         task: []const u8,
     ) tools.Result {
-        const self: *Agent = @ptrCast(@alignCast(ctx));
+        const self: *Core = @ptrCast(@alignCast(ctx));
         const model = self.modelOf(definition) orelse {
             const text = arena.print(
                 "not run: the model {s} of the agent {s} is not available",
@@ -1213,7 +1213,7 @@ pub const Agent = struct {
         } else false;
         defer if (recorded) journal.close();
         var session: Session = .{
-            .agent = self,
+            .core = self,
             .journal = if (recorded) &journal else null,
             .base_prompt = definition.base,
             .model = model,
@@ -1235,7 +1235,7 @@ pub const Agent = struct {
 
     /// The model and level of a subagent: those of its definition, or else
     /// those of the session.
-    fn modelOf(self: *Agent, definition: *const subagents.Definition) ?Chosen {
+    fn modelOf(self: *Core, definition: *const subagents.Definition) ?Chosen {
         var now = self.chosen().?;
         if (definition.model) |name| {
             self.status_lock.lockUncancelable(self.io);
@@ -1271,7 +1271,7 @@ pub const Agent = struct {
     /// Model and level used for compaction summaries, or null if unavailable.
     /// Request metadata for tool calls and hooks with model `name`.
     pub fn metadata(
-        self: *const Agent,
+        self: *const Core,
         entry: *const models.Entry,
         name: []const u8,
         level: models.Level,
@@ -1283,7 +1283,7 @@ pub const Agent = struct {
         };
     }
 
-    pub fn summaryWriter(self: *Agent, now: Chosen) ?Writer {
+    pub fn summaryWriter(self: *Core, now: Chosen) ?Writer {
         const name = self.compaction.model orelse return .{
             .entry = now.entry,
             .name = now.name,
@@ -1301,7 +1301,7 @@ pub const Agent = struct {
         };
     }
 
-    /// How many prompts can wait while the agent is busy.
+    /// How many prompts can wait while the core is busy.
     pub const max_queued = 8;
 
     /// The least time between two evaluations of the functions in UI options.
@@ -1378,12 +1378,12 @@ const toolCall = helpers.toolCall;
 
 const test_model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
 
-fn named(streamer: provider.Provider) Agent.NamedProvider {
+fn named(streamer: provider.Provider) Core.NamedProvider {
     return .{ .name = "fake", .provider = streamer };
 }
 
-/// The options for a test agent. Callers set `bindings`.
-fn testOptions(providers: []const Agent.NamedProvider) Agent.Options {
+/// The options for a test core. Callers set `bindings`.
+fn testOptions(providers: []const Core.NamedProvider) Core.Options {
     return .{
         .bindings = undefined,
         .environ = .empty,
@@ -1513,7 +1513,7 @@ test "a UI receives a run's activity, and a UI that attaches later receives its 
 
     try harness.submit("go");
     try expectActivity(&harness.log, "Working");
-    try testing.expect(harness.agent.trigger("interrupt"));
+    try testing.expect(harness.core.trigger("interrupt"));
     try expectActivity(&harness.log, null);
 
     try harness.send(.detach);
@@ -1541,11 +1541,11 @@ test "a UI that attaches later gets the selection and the usage of the session" 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    try harness.agent.fillUsage(arena_state.allocator(), &status);
+    try harness.core.fillUsage(arena_state.allocator(), &status);
     try testing.expectEqual(@as(u64, 7), status.usage.input);
 
     _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
-    try harness.agent.choose("narrow", .low);
+    try harness.core.choose("narrow", .low);
     try harness.log.waitFor(.selection, 2);
 
     try harness.send(.detach);
@@ -1580,13 +1580,13 @@ const Answered = enum {
     unreadable,
 };
 
-/// A started agent with a scripted provider and an attached message log. Do
+/// A started core with a scripted provider and an attached message log. Do
 /// not move it after `init`.
 const Harness = struct {
     log: EventLog,
     script: Scripted,
     bindings: actions.Bindings,
-    agent: *Agent,
+    core: *Core,
     next_id: protocol.RequestId,
 
     fn init(self: *Harness, steps: []const Scripted.Step) !void {
@@ -1611,7 +1611,7 @@ const Harness = struct {
     }
 
     /// Starts with `options` and the scripted provider.
-    fn initOptions(self: *Harness, steps: []const Scripted.Step, base: Agent.Options) !void {
+    fn initOptions(self: *Harness, steps: []const Scripted.Step, base: Core.Options) !void {
         self.log = .{ .skip = helpers.isState };
         self.script = .init(steps);
         self.next_id = 0;
@@ -1620,8 +1620,8 @@ const Harness = struct {
         var options = base;
         options.providers = &.{named(self.script.asProvider())};
         options.bindings = &self.bindings;
-        self.agent = try Agent.init(testing.allocator, testing.io, options);
-        try self.agent.start();
+        self.core = try Core.init(testing.allocator, testing.io, options);
+        try self.core.start();
         try self.send(.{ .attach = .{} });
         // The attach response is the first message; its own test checks it.
         try self.log.waitFor(.response, 1);
@@ -1641,16 +1641,16 @@ const Harness = struct {
     }
 
     fn deinit(self: *Harness) void {
-        // A failed test must not leave the agent task in a held step.
+        // A failed test must not leave the core task in a held step.
         self.script.release();
-        self.agent.deinit();
+        self.core.deinit();
         self.bindings.deinit();
         self.script.deinit();
         self.log.deinit();
         self.* = undefined;
     }
 
-    /// Submits a prompt and waits until the agent is idle again.
+    /// Submits a prompt and waits until the core is idle again.
     fn run(self: *Harness, prompt: []const u8) !void {
         self.log.collect();
         const ends = self.log.count(.agent_end);
@@ -1658,7 +1658,7 @@ const Harness = struct {
         try self.log.waitFor(.agent_end, ends + 1);
     }
 
-    /// Submits a prompt and waits until the agent answers.
+    /// Submits a prompt and waits until the core answers.
     fn submit(self: *Harness, prompt: []const u8) !void {
         self.log.collect();
         const answered = self.log.count(.response);
@@ -1712,7 +1712,7 @@ const Harness = struct {
         return error.NoResponse;
     }
 
-    /// The last selection that the agent reported.
+    /// The last selection that the core reported.
     fn selection(self: *Harness) ?protocol.core.Selection {
         var index = self.log.events.items.len;
         while (index > 0) {
@@ -1734,16 +1734,16 @@ const Harness = struct {
     fn sendFrom(self: *Harness, from: UiSink, method: Request.Method) !void {
         const message: Request = .{ .id = self.next_id, .from = from, .method = method };
         self.next_id += 1;
-        if (!self.agent.sink().send(message)) {
+        if (!self.core.sink().send(message)) {
             message.deinit(testing.allocator);
             return error.Closed;
         }
     }
 
-    /// Interrupts the agent and waits until the abort reaches the running prompt.
+    /// Interrupts the core and waits until the abort reaches the running prompt.
     fn interrupt(self: *Harness) !void {
         try self.send(.interrupt);
-        if (!self.agent.abort.wait(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } })) {
+        if (!self.core.abort.wait(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } })) {
             return error.Timeout;
         }
     }
@@ -1860,11 +1860,11 @@ test "attach answers with the model, the working directory and the home director
     var options = testOptions(&.{named(script.asProvider())});
     options.bindings = &bindings;
     options.home = "/home/u";
-    const agent = try Agent.init(testing.allocator, testing.io, options);
-    defer agent.deinit();
-    try agent.start();
+    const core = try Core.init(testing.allocator, testing.io, options);
+    defer core.deinit();
+    try core.start();
 
-    try testing.expect(agent.sink().send(.{ .id = 7, .from = log.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.sink().send(.{ .id = 7, .from = log.sink(), .method = .{ .attach = .{} } }));
 
     try log.waitFor(.response, 1);
     const response = log.events.items[0].response;
@@ -1884,12 +1884,12 @@ test "an attach with another protocol version is answered incompatible and does 
     defer bindings.deinit();
     var options = testOptions(&.{named(script.asProvider())});
     options.bindings = &bindings;
-    const agent = try Agent.init(testing.allocator, testing.io, options);
-    defer agent.deinit();
-    try agent.start();
+    const core = try Core.init(testing.allocator, testing.io, options);
+    defer core.deinit();
+    try core.start();
 
     try testing.expect(
-        agent.sink().send(
+        core.sink().send(
             .{ .id = 3, .from = log.sink(), .method = .{ .attach = .{ .version = protocol.version + 1 } } },
         ),
     );
@@ -1899,7 +1899,7 @@ test "an attach with another protocol version is answered incompatible and does 
         log.events.items[0].response,
     );
 
-    try testing.expect(agent.sink().send(.{ .id = 4, .from = log.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.sink().send(.{ .id = 4, .from = log.sink(), .method = .{ .attach = .{} } }));
     try log.waitFor(.response, 2);
     try testing.expectEqualStrings("fake/model", log.events.items[1].response.outcome.result.attach.model);
 }
@@ -1936,12 +1936,12 @@ test "the agent records the conversation, the usage and the selection in its jou
     defer harness.deinit();
 
     try harness.run("go");
-    harness.agent.stop();
+    harness.core.stop();
 
     const loaded = try loadSession(tmp.dir);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(4, loaded.history.len);
-    try testing.expectEqualDeep(harness.agent.root.history.items, loaded.history);
+    try testing.expectEqualDeep(harness.core.root.history.items, loaded.history);
     try testing.expectEqualStrings("hm", loaded.history[1].assistant.thinking);
     try testing.expectEqualStrings("[1]", loaded.history[1].assistant.state.?.json);
     try testing.expectEqual(0, loaded.added);
@@ -1994,7 +1994,7 @@ test "a result that a hook failed to change reaches neither the model nor the jo
     defer harness.deinit();
 
     try harness.run("go");
-    harness.agent.stop();
+    harness.core.stop();
 
     const sent = harness.request(1).messages[2].tool_result.text;
     try testing.expectEqualStrings("the result is withheld: the hook redact failed in tool_result", sent);
@@ -2055,7 +2055,7 @@ test "an attach binds the UI's action keys under its name, before Lua's bindings
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
-    const bindings = harness.agent.bindings;
+    const bindings = harness.core.bindings;
     _ = try bindings.unbind(keys.parse("ctrl+z") catch unreachable, null);
     try bindings.bind(keys.parse("ctrl+o") catch unreachable, .{ .name = "tui:quit" }, "");
     try bindings.bind(keys.parse("ctrl+f") catch unreachable, .{ .name = "tui:fly" }, "");
@@ -2148,7 +2148,7 @@ test "core stays responsive during ui_attach hooks and delivers queued events af
 
     try harness.sendFrom(other.sink(), .detach);
     try other.waitFor(.response, 1);
-    harness.agent.notifier().send(harness.agent, .info, "meanwhile");
+    harness.core.notifier().send(harness.core, .info, "meanwhile");
 
     gate.open.set(testing.io);
     try next.waitFor(.notice, 1);
@@ -2349,7 +2349,7 @@ test "the messages for a UI whose ui_attach hooks run wait in its outbox, with i
     try harness.sendFrom(next.sink(), .{ .attach = .{ .options = try testing.allocator.dupe(u8, "{}") } });
     gate.entered.waitUncancelable(testing.io);
     const sent = 8;
-    for (0..sent) |_| harness.agent.notifier().send(harness.agent, .info, "meanwhile");
+    for (0..sent) |_| harness.core.notifier().send(harness.core, .info, "meanwhile");
 
     gate.open.set(testing.io);
     try next.waitFor(.replay_end, 1);
@@ -2375,7 +2375,7 @@ test "an interrupted prompt is recorded with the partial text" {
     try harness.log.waitFor(.text_delta, 1);
     try harness.send(.interrupt);
     try harness.log.waitFor(.agent_end, 1);
-    harness.agent.stop();
+    harness.core.stop();
 
     const loaded = try loadSession(tmp.dir);
     defer loaded.deinit(testing.allocator);
@@ -2449,22 +2449,22 @@ test "each UI that attaches gets the notices of the core after the response" {
     var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
     defer bindings.deinit();
     options.bindings = &bindings;
-    const agent = try Agent.init(testing.allocator, testing.io, options);
-    defer agent.deinit();
-    try agent.start();
+    const core = try Core.init(testing.allocator, testing.io, options);
+    defer core.deinit();
+    try core.start();
 
     for (0..2) |count| {
         const round: protocol.RequestId = @intCast(count);
         var log: EventLog = .{ .skip = helpers.isState };
         defer log.deinit();
-        try testing.expect(agent.sink().send(.{ .id = round * 2, .from = log.sink(), .method = .{ .attach = .{} } }));
+        try testing.expect(core.sink().send(.{ .id = round * 2, .from = log.sink(), .method = .{ .attach = .{} } }));
         try log.waitFor(.notice, 2);
         try testing.expectEqualSlices(Tag, &.{ .response, .notice, .notice }, try log.tags(arena_state.allocator()));
         try testing.expectEqualStrings("first", log.events.items[1].notice.text);
         try testing.expectEqualStrings("second", log.events.items[2].notice.text);
         try testing.expectEqual(Notice.Kind.err, log.events.items[1].notice.kind);
         try testing.expectEqual(Notice.Kind.info, log.events.items[2].notice.kind);
-        try testing.expect(agent.sink().send(.{ .id = round * 2 + 1, .from = log.sink(), .method = .detach }));
+        try testing.expect(core.sink().send(.{ .id = round * 2 + 1, .from = log.sink(), .method = .detach }));
         try log.waitFor(.response, 2);
     }
 }
@@ -2479,11 +2479,11 @@ test "the attach response carries the id of the session" {
     var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
     defer bindings.deinit();
     options.bindings = &bindings;
-    const agent = try Agent.init(testing.allocator, testing.io, options);
-    defer agent.deinit();
-    try agent.start();
+    const core = try Core.init(testing.allocator, testing.io, options);
+    defer core.deinit();
+    try core.start();
 
-    try testing.expect(agent.sink().send(.{ .id = 7, .from = log.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.sink().send(.{ .id = 7, .from = log.sink(), .method = .{ .attach = .{} } }));
     try log.waitFor(.response, 1);
     try testing.expectEqualStrings(session_id, log.events.items[0].response.outcome.result.attach.id);
 }
@@ -2749,7 +2749,7 @@ test "an attach while a wake event waits in held replays the event" {
 
     try harness.submit("go");
     held.entered.waitUncancelable(testing.io);
-    harness.agent.raise("bg", "job 1 ended");
+    harness.core.raise("bg", "job 1 ended");
     try harness.log.waitFor(.event, 1);
     try harness.send(.detach);
     try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
@@ -3051,7 +3051,7 @@ test "the calls of a subagent that a call shown as nothing starts show nothing e
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.agent.spawner();
+    kinds.spawner = harness.core.spawner();
 
     try harness.run("go");
     harness.log.collect();
@@ -3141,7 +3141,7 @@ test "the calls of the session and of its subagents keep long output in the dire
             .{ .text = &.{"done"} },
         }, options);
         defer harness.deinit();
-        kinds.spawner = harness.agent.spawner();
+        kinds.spawner = harness.core.spawner();
         try harness.run("go");
 
         const expected = if (spill) |given| given.path else "none";
@@ -3169,7 +3169,7 @@ const FailingRestart = struct {
     level: ?models.Level = null,
     called: std.Io.Event = .unset,
 
-    fn hook(self: *FailingRestart) Agent.Restart {
+    fn hook(self: *FailingRestart) Core.Restart {
         return .{ .ctx = self, .run = run };
     }
 
@@ -3536,7 +3536,7 @@ fn expectActions(harness: *Harness, names: []const []const u8) !void {
     defer arena_state.deinit();
     for (0..2000) |_| {
         _ = arena_state.reset(.retain_capacity);
-        const list = try harness.agent.actionList(arena_state.allocator());
+        const list = try harness.core.actionList(arena_state.allocator());
         if (list.len == names.len) {
             for (list, names) |hint, name| {
                 if (!std.mem.eql(u8, hint.name, name)) break;
@@ -3551,7 +3551,7 @@ fn expectActions(harness: *Harness, names: []const []const u8) !void {
 fn bindingOf(harness: *Harness, name: []const u8) !u32 {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const all = try harness.agent.bindings.snapshot(arena_state.allocator());
+    const all = try harness.core.bindings.snapshot(arena_state.allocator());
     var index = all.len;
     while (index > 0) {
         index -= 1;
@@ -3582,29 +3582,29 @@ test "running call exposes namespaced tool actions and interrupt via key or trig
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
-    try harness.agent.bindings.bind(keys.parse("alt+s") catch unreachable, .{ .name = "waiter.stop" }, "");
+    try harness.core.bindings.bind(keys.parse("alt+s") catch unreachable, .{ .name = "waiter.stop" }, "");
     const stop = try bindingOf(&harness, "waiter.stop");
 
     try expectActions(&harness, &.{"compact"});
     try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .press = stop }));
-    try testing.expect(!harness.agent.trigger("waiter.stop"));
+    try testing.expect(!harness.core.trigger("waiter.stop"));
 
     try harness.submit("go");
     try harness.log.waitFor(.tool_start, 1);
     try expectActions(&harness, &.{ "waiter.stop", "waiter.background", "interrupt" });
-    const list = try harness.agent.actionList(arena);
+    const list = try harness.core.actionList(arena);
     try testing.expectEqualStrings("alt+s", list[0].key.?);
     try testing.expectEqualStrings("run in background", list[1].label);
     try testing.expectEqual(null, list[1].key);
     try testing.expectEqualStrings("esc", list[2].key.?);
 
     // An action of a UI and a name the call lacks are no actions of the core.
-    try harness.agent.bindings.bind(keys.parse("ctrl+q") catch unreachable, .{ .name = "tui:quit" }, "");
+    try harness.core.bindings.bind(keys.parse("ctrl+q") catch unreachable, .{ .name = "tui:quit" }, "");
     try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .press = try bindingOf(&harness, "tui:quit") }));
     try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .press = 999 }));
-    try testing.expect(!harness.agent.trigger("waiter.fly"));
+    try testing.expect(!harness.core.trigger("waiter.fly"));
 
-    try testing.expect(harness.agent.trigger("waiter.background"));
+    try testing.expect(harness.core.trigger("waiter.background"));
     try harness.log.waitFor(.tool_start, 2);
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .press = stop }));
     try harness.log.waitFor(.agent_end, 1);
@@ -3621,7 +3621,7 @@ const small_window: models.Entry = .{
     .context_window = 1000,
 };
 
-fn compactingOptions() Agent.Options {
+fn compactingOptions() Core.Options {
     var options = testOptions(&.{});
     options.models = (&small_window)[0..1];
     options.compaction = .{ .reserve = 200, .keep_recent = 1 };
@@ -3675,7 +3675,7 @@ test "compact action summarizes with binding instructions for subsequent prompts
         .{ .text = &.{"done"} },
     }, compactingOptions());
     defer harness.deinit();
-    try harness.agent.bindings.bind(
+    try harness.core.bindings.bind(
         keys.parse("ctrl+k") catch unreachable,
         .{ .name = "compact" },
         "{\"instructions\":\"keep the names\"}",
@@ -3709,7 +3709,7 @@ test "an interrupted compact action keeps the history" {
 
     try harness.run("first");
     try expectActions(&harness, &.{"compact"});
-    try testing.expect(harness.agent.trigger("compact"));
+    try testing.expect(harness.core.trigger("compact"));
     for (0..5000) |_| {
         if (harness.script.count() == 2) break;
         try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
@@ -3718,7 +3718,7 @@ test "an interrupted compact action keeps the history" {
     try harness.log.waitFor(.agent_end, 2);
     try testing.expect(hasNotice(&harness, "interrupted"));
     try testing.expect(!hasNotice(&harness, "compact"));
-    const used = harness.agent.usageReport().?;
+    const used = harness.core.usageReport().?;
     defer (protocol.core.Message{ .usage = used }).deinit(testing.allocator);
     try testing.expectEqual(@as(u64, 10), used.request.input);
     try testing.expectEqual(@as(u64, 4), used.request.output);
@@ -3773,18 +3773,18 @@ test "interrupt runs only during a run while compact runs only while idle" {
     try expectActions(&harness, &.{"compact"});
     try harness.submit("go");
     try expectActions(&harness, &.{"interrupt"});
-    try testing.expect(!harness.agent.trigger("compact"));
-    try testing.expect(harness.agent.trigger("interrupt"));
+    try testing.expect(!harness.core.trigger("compact"));
+    try testing.expect(harness.core.trigger("interrupt"));
     try harness.log.waitFor(.agent_end, 1);
     try expectActions(&harness, &.{"compact"});
-    try testing.expect(!harness.agent.trigger("interrupt"));
+    try testing.expect(!harness.core.trigger("interrupt"));
 }
 
 const DialogReplies = struct {
     mutex: std.Io.Mutex = .init,
     replies: std.ArrayList(dialogs.Reply) = .empty,
 
-    fn handler(self: *DialogReplies) Agent.DialogHandler {
+    fn handler(self: *DialogReplies) Core.DialogHandler {
         return .{ .ctx = self, .deliver = deliver };
     }
 
@@ -3827,7 +3827,7 @@ test "dialog replies route once to handler and close rejects further replies" {
     try harness.init(&.{});
     defer harness.deinit();
 
-    const id = try harness.agent.openDialog(picked_dialog, received.handler());
+    const id = try harness.core.openDialog(picked_dialog, received.handler());
     try harness.log.waitFor(.dialog_open, 1);
     const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open;
     try testing.expectEqual(id, shown.id);
@@ -3842,10 +3842,10 @@ test "dialog replies route once to handler and close rejects further replies" {
         try harness.roundTrip(.{ .dialog_reply = .{ .id = id, .answer = .cancel } }),
     );
 
-    const second = try harness.agent.openDialog(picked_dialog, received.handler());
+    const second = try harness.core.openDialog(picked_dialog, received.handler());
     try testing.expect(second != id);
     try harness.log.waitFor(.dialog_open, 2);
-    harness.agent.closeDialog(second);
+    harness.core.closeDialog(second);
     try harness.log.waitFor(.dialog_close, 1);
     try testing.expectEqual(second, harness.log.events.items[harness.log.events.items.len - 1].dialog_close);
     try testing.expectEqual(
@@ -3863,13 +3863,13 @@ test "core reports blocked status for open dialogs and restores status on close"
     defer harness.deinit();
     harness.log.skip = null;
 
-    const id = try harness.agent.openDialog(picked_dialog, received.handler());
+    const id = try harness.core.openDialog(picked_dialog, received.handler());
     try expectStatus(&harness.log, .{ .blocked = .question });
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = .{ .id = id, .answer = .{ .select = 0 } } }));
     try expectStatus(&harness.log, .idle);
 
     var answer: ?bool = null;
-    var task = try testing.io.concurrent(ConfirmAsk.run, .{ harness.agent, &answer, null });
+    var task = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
     try expectStatus(&harness.log, .{ .blocked = .permission });
     const shown = for (harness.log.events.items) |event| {
         if (event == .dialog_open and event.dialog_open.id != id) break event.dialog_open.id;
@@ -3928,7 +3928,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     defer locked_journal.close();
     try locked_journal.user("locked prompt");
 
-    // Start agent on initial session in `work`.
+    // Start the core on initial session in `work`.
     const initial_id = "20260102T040000-dddddddd";
     var initial_journal: sessions.Journal = undefined;
     try initial_journal.create(io, work_dir, initial_id, work);
@@ -4003,7 +4003,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
         const resp = try harness.call(.{ .switch_session = .{ .id = try testing.allocator.dupe(u8, locked_id) } });
         try testing.expectEqual(protocol.core.Response.Error.Code.session_failed, resp.outcome.err.code);
         try testing.expectEqualStrings("session is already in use", resp.outcome.err.message);
-        try testing.expectEqualStrings(initial_id, harness.agent.session_id);
+        try testing.expectEqualStrings(initial_id, harness.core.session_id);
     }
 
     // Switching to saved_work_id loads its history, replays to UI, updates tracker, and releases old lock.
@@ -4013,7 +4013,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
             std.meta.Tag(protocol.core.Response.Result).switch_session,
             std.meta.activeTag(resp.outcome.result),
         );
-        try testing.expectEqualStrings(saved_work_id, harness.agent.session_id);
+        try testing.expectEqualStrings(saved_work_id, harness.core.session_id);
         try testing.expectEqualStrings(saved_work_id, tracker.last[0..tracker.len]);
         // Old initial_journal was closed so another writer can open it now.
         var check: sessions.Journal = undefined;
@@ -4038,8 +4038,8 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
             std.meta.Tag(protocol.core.Response.Result).switch_session,
             std.meta.activeTag(resp.outcome.result),
         );
-        try testing.expectEqualStrings(saved_other_id, harness.agent.session_id);
-        try testing.expectEqualStrings(other, harness.agent.cwd);
+        try testing.expectEqualStrings(saved_other_id, harness.core.session_id);
+        try testing.expectEqualStrings(other, harness.core.cwd);
         try testing.expectEqualStrings(other, tracker.cwd[0..tracker.cwd_len]);
         var saw_session_cwd = false;
         for (harness.log.events.items) |ev| {
@@ -4061,10 +4061,10 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
             std.meta.Tag(protocol.core.Response.Result).new_session,
             std.meta.activeTag(resp.outcome.result),
         );
-        try testing.expect(!std.mem.eql(u8, saved_other_id, harness.agent.session_id));
-        try testing.expectEqual(@as(usize, sessions.id_len), harness.agent.session_id.len);
-        try testing.expectEqualStrings(harness.agent.session_id, tracker.last[0..tracker.len]);
-        try testing.expectEqual(@as(usize, 0), harness.agent.root.history.items.len);
+        try testing.expect(!std.mem.eql(u8, saved_other_id, harness.core.session_id));
+        try testing.expectEqual(@as(usize, sessions.id_len), harness.core.session_id.len);
+        try testing.expectEqualStrings(harness.core.session_id, tracker.last[0..tracker.len]);
+        try testing.expectEqual(@as(usize, 0), harness.core.root.history.items.len);
     }
 
     // A prompt on the new session has empty prior history (only the new prompt).
@@ -4083,16 +4083,16 @@ test "new_session in unrecorded mode clears history and rotates affinity" {
     });
     defer harness.deinit();
 
-    const first_affinity = try testing.allocator.dupe(u8, harness.agent.affinityId());
+    const first_affinity = try testing.allocator.dupe(u8, harness.core.affinityId());
     defer testing.allocator.free(first_affinity);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "hello") }));
     try harness.log.waitFor(.agent_end, 1);
-    try testing.expectEqual(@as(usize, 2), harness.agent.root.history.items.len);
+    try testing.expectEqual(@as(usize, 2), harness.core.root.history.items.len);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
-    try testing.expectEqual(@as(usize, 0), harness.agent.root.history.items.len);
-    try testing.expect(!std.mem.eql(u8, first_affinity, harness.agent.affinityId()));
+    try testing.expectEqual(@as(usize, 0), harness.core.root.history.items.len);
+    try testing.expect(!std.mem.eql(u8, first_affinity, harness.core.affinityId()));
 }
 
 test "run_action invokes core and custom extension actions by name and supports binding" {
@@ -4135,7 +4135,7 @@ test "run_action invokes core and custom extension actions by name and supports 
 
     // Custom action appears in available actions.
     var saw_custom = false;
-    for (harness.agent.available) |act| {
+    for (harness.core.available) |act| {
         if (std.mem.eql(u8, act.name, "custom.greet")) {
             saw_custom = true;
             try testing.expectEqualStrings("Greet", act.label);
@@ -4158,7 +4158,7 @@ test "run_action invokes core and custom extension actions by name and supports 
 
     // Binding a key to the custom action name invokes it through press,
     // appears in actionList (jig.actions), and is excluded from statusActions (editor hints).
-    try harness.agent.bindings.bind(
+    try harness.core.bindings.bind(
         keys.parse("f9") catch unreachable,
         .{ .name = "custom.greet" },
         "{\"via\":\"key\"}",
@@ -4169,8 +4169,8 @@ test "run_action invokes core and custom extension actions by name and supports 
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const all_hints = try harness.agent.actionList(arena_state.allocator());
-    const status_hints = try harness.agent.statusActions(arena_state.allocator());
+    const all_hints = try harness.core.actionList(arena_state.allocator());
+    const status_hints = try harness.core.statusActions(arena_state.allocator());
     try testing.expect(hasAction(all_hints, "custom.greet"));
     try testing.expect(!hasAction(status_hints, "custom.greet"));
 }
@@ -4189,14 +4189,14 @@ test "a dialog is cancelled if it cannot be displayed or the UI detaches" {
     try harness.init(&.{});
     defer harness.deinit();
 
-    const open = try harness.agent.openDialog(picked_dialog, received.handler());
+    const open = try harness.core.openDialog(picked_dialog, received.handler());
     try harness.log.waitFor(.dialog_open, 1);
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
     const detached = try received.waitFor(1);
     try testing.expectEqual(open, detached.id);
     try testing.expectEqual(dialogs.Answer.cancel, detached.answer);
 
-    const alone = try harness.agent.openDialog(picked_dialog, received.handler());
+    const alone = try harness.core.openDialog(picked_dialog, received.handler());
     const unseen = try received.waitFor(2);
     try testing.expectEqual(alone, unseen.id);
     try testing.expectEqual(dialogs.Answer.cancel, unseen.answer);
@@ -4204,7 +4204,7 @@ test "a dialog is cancelled if it cannot be displayed or the UI detaches" {
 
     const reject: UiSink = .{ .ctx = &harness.log, .sendFn = Reject.send };
     try testing.expectEqual(.ok, try harness.roundTripFrom(reject, .{ .attach = .{} }));
-    const rejected = try harness.agent.openDialog(picked_dialog, received.handler());
+    const rejected = try harness.core.openDialog(picked_dialog, received.handler());
     const cancelled = try received.waitFor(3);
     try testing.expectEqual(rejected, cancelled.id);
     try testing.expectEqual(dialogs.Answer.cancel, cancelled.answer);
@@ -4214,8 +4214,8 @@ test "a dialog is cancelled if it cannot be displayed or the UI detaches" {
 }
 
 const ConfirmAsk = struct {
-    fn run(agent: *Agent, answer: *?bool, abandoned: ?*const Latch) void {
-        answer.* = agent.confirm("Run jj?", abandoned);
+    fn run(core: *Core, answer: *?bool, abandoned: ?*const Latch) void {
+        answer.* = core.confirm("Run jj?", abandoned);
     }
 };
 
@@ -4233,7 +4233,7 @@ test "confirm maps yes, no and cancel dialog answers" {
         var answer: ?bool = null;
         var task = try testing.io.concurrent(
             ConfirmAsk.run,
-            .{ harness.agent, &answer, null },
+            .{ harness.core, &answer, null },
         );
         try harness.log.waitFor(.dialog_open, round);
         const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open;
@@ -4253,16 +4253,16 @@ test "confirm returns false on interrupt, abandon or missing UI" {
     defer harness.deinit();
 
     var answer: ?bool = null;
-    var task = try testing.io.concurrent(ConfirmAsk.run, .{ harness.agent, &answer, null });
+    var task = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
     try harness.log.waitFor(.dialog_open, 1);
-    harness.agent.abort.set(testing.io);
+    harness.core.abort.set(testing.io);
     task.await(testing.io);
     try testing.expectEqual(false, answer.?);
     try harness.log.waitFor(.dialog_close, 1);
-    harness.agent.abort.reset();
+    harness.core.abort.reset();
 
     var gone: Latch = .{};
-    var abandoned = try testing.io.concurrent(ConfirmAsk.run, .{ harness.agent, &answer, &gone });
+    var abandoned = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, &gone });
     try harness.log.waitFor(.dialog_open, 2);
     const late = harness.log.events.items[harness.log.events.items.len - 1].dialog_open.id;
     gone.set(testing.io);
@@ -4275,7 +4275,7 @@ test "confirm returns false on interrupt, abandon or missing UI" {
     );
 
     try harness.send(.detach);
-    try testing.expect(!harness.agent.confirm("Run jj?", null));
+    try testing.expect(!harness.core.confirm("Run jj?", null));
 }
 
 test "confirm answers while a function bound to a key runs" {
@@ -4293,14 +4293,14 @@ test "confirm answers while a function bound to a key runs" {
 
         const Self = @This();
 
-        fn run(self: *Self, agent: *Agent) void {
-            self.answer = agent.confirm("Run jj?", null);
+        fn run(self: *Self, core: *Core) void {
+            self.answer = core.confirm("Run jj?", null);
             self.done.set(testing.io);
         }
     };
     _ = try holdKey(&harness, &holding);
     var answering: Answering = .{};
-    var asking = try testing.io.concurrent(Answering.run, .{ &answering, harness.agent });
+    var asking = try testing.io.concurrent(Answering.run, .{ &answering, harness.core });
     defer asking.await(testing.io);
     try harness.log.waitFor(.dialog_open, 1);
     const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open;
@@ -4348,7 +4348,7 @@ test "UI receives bindings and actions on attach and on change" {
     try testing.expectEqualStrings("ctrl+c", first[0].key);
     try testing.expectEqualStrings("interrupt", first[0].action);
 
-    try harness.agent.bindings.bind(keys.parse("F5") catch unreachable, .{ .function = 3 }, "");
+    try harness.core.bindings.bind(keys.parse("F5") catch unreachable, .{ .function = 3 }, "");
     try log.waitFor(.bindings, 2);
     const second = log.events.items[log.events.items.len - 1].bindings;
     try testing.expectEqualStrings("f5", second[second.len - 1].key);
@@ -4382,8 +4382,8 @@ test "a key bound to a function runs it with the arguments of the binding" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
-    try harness.agent.bindings.bind(keys.parse("f5") catch unreachable, .{ .function = 9 }, "{\"n\":1}");
-    const all = try harness.agent.bindings.snapshot(testing.allocator);
+    try harness.core.bindings.bind(keys.parse("f5") catch unreachable, .{ .function = 9 }, "{\"n\":1}");
+    const all = try harness.core.bindings.snapshot(testing.allocator);
     defer testing.allocator.free(all);
     const id = all[all.len - 1].id;
     defer for (all) |binding| {
@@ -4667,7 +4667,7 @@ test "the result of a subagent tells the parent which files that it read the sub
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.agent.spawner();
+    kinds.spawner = harness.core.spawner();
 
     try harness.run("go");
 
@@ -4685,8 +4685,8 @@ test "the result of a subagent tells the parent which files that it read the sub
 fn reachTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
     const available = ctx.tools.?;
     const echo = if (available.find("echo") != null) "yes" else "no";
-    const agent = if (available.find("agent") != null) "yes" else "no";
-    return tools.plainResult(arena, arena.print("echo {s}, agent {s}", .{ echo, agent }) catch "", false);
+    const core = if (available.find("agent") != null) "yes" else "no";
+    return tools.plainResult(arena, arena.print("echo {s}, agent {s}", .{ echo, core }) catch "", false);
 }
 
 /// A registry with `echo`, `reach` and the `agent` tool of `kinds`, whose
@@ -4737,7 +4737,7 @@ test "subagent runs in fresh context without agent tool and reports calls under 
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.agent.spawner();
+    kinds.spawner = harness.core.spawner();
 
     try harness.run("go");
 
@@ -4809,7 +4809,7 @@ test "parallel disallowed tool calls do not run in a subagent" {
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.agent.spawner();
+    kinds.spawner = harness.core.spawner();
 
     try harness.run("go");
 
@@ -4841,7 +4841,7 @@ test "parallel subagent calls run concurrently and match each result to its call
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.agent.spawner();
+    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     // Both subagents asked before either one answered.
@@ -5096,7 +5096,7 @@ test "interrupted subagent returns partial reply with notice and ends run" {
         .{ .text = &.{"half"}, .wait_for_abort = true },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.agent.spawner();
+    kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     for (0..5000) |_| {
@@ -5106,7 +5106,7 @@ test "interrupted subagent returns partial reply with notice and ends run" {
     try harness.interrupt();
     try harness.log.waitFor(.agent_end, 1);
 
-    const history = harness.agent.root.history.items;
+    const history = harness.core.root.history.items;
     try testing.expectEqualStrings(
         "half\n\n[the user interrupted the subagent]",
         history[history.len - 1].tool_result.text,
@@ -5206,7 +5206,7 @@ const OneFailure = struct {
 
 /// Drives `session`'s run on the test's task until it ends.
 fn driveRun(session: *Session) !void {
-    session.run_context = .{ .waited = null, .prompt_arena = .init(session.agent.gpa) };
+    session.run_context = .{ .waited = null, .prompt_arena = .init(session.core.gpa) };
     defer session.release();
     var run: Run = .{};
     var buffer: [Run.max_commands]Run.Command = undefined;
@@ -5258,17 +5258,17 @@ test "allocation failure during a run leaks nothing" {
         defer bindings.deinit();
         var options = testOptions(&.{named(script.asProvider())});
         options.bindings = &bindings;
-        const agent = Agent.init(gpa, testing.io, options) catch continue;
-        defer agent.deinit();
+        const core = Core.init(gpa, testing.io, options) catch continue;
+        defer core.deinit();
 
-        agent.out = log.sink();
+        core.out = log.sink();
         const prompt = gpa.dupe(u8, "go") catch continue;
-        agent.root.addPrompt(prompt) catch continue;
-        driveRun(&agent.root) catch |err| {
+        core.root.addPrompt(prompt) catch continue;
+        driveRun(&core.root) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
-        const history = agent.root.history.items;
+        const history = core.root.history.items;
         try testing.expectEqual(4, history.len);
         try expectMessages(
             &.{.{ .assistant = .{ .text = "ab", .tool_calls = &.{toolCall("call-1", "nope", "{}")} } }},
@@ -5671,10 +5671,10 @@ const catalog_models = [_]models.Entry{
     },
 };
 
-/// Gives the agent `entries`, with their names in `arena`, which must
-/// outlive the agent.
-fn replaceWith(arena: std.mem.Allocator, agent: *Agent, entries: []const models.Entry, fallback: []const u8) !void {
-    agent.replaceModels(entries, try models.fullNames(arena, entries), fallback);
+/// Gives the core `entries`, with their names in `arena`, which must
+/// outlive the core.
+fn replaceWith(arena: std.mem.Allocator, core: *Core, entries: []const models.Entry, fallback: []const u8) !void {
+    core.replaceModels(entries, try models.fullNames(arena, entries), fallback);
 }
 
 /// The names in the last list of models that the UI got.
@@ -5716,14 +5716,14 @@ test "replaceModels keeps selection by full name and notifies UI of selectable m
         catalog_models[0],
         catalog_models[1],
     };
-    try replaceWith(arena, harness.agent, &next, "fake/a");
+    try replaceWith(arena, harness.core, &next, "fake/a");
     const names = try lastModels(&harness, arena);
     try testing.expectEqual(3, names.len);
     try testing.expectEqualStrings("fake/c", names[0]);
     try testing.expectEqualStrings("fake/b", names[2]);
-    try testing.expectEqualStrings("fake/b", harness.agent.current().model);
-    try testing.expectEqual(models.Level.high, harness.agent.current().level);
-    try testing.expectError(error.UnknownModel, harness.agent.choose("later", null));
+    try testing.expectEqualStrings("fake/b", harness.core.current().model);
+    try testing.expectEqual(models.Level.high, harness.core.current().level);
+    try testing.expectError(error.UnknownModel, harness.core.choose("later", null));
 
     try harness.run("go");
     try testing.expectEqualStrings("b", harness.request(0).model);
@@ -5740,18 +5740,18 @@ test "core without a model refuses work until models arrive" {
     try harness.initOptions(&.{.{ .text = &.{"hi"} }}, options);
     defer harness.deinit();
 
-    try testing.expectEqualStrings("", harness.agent.current().model);
+    try testing.expectEqualStrings("", harness.core.current().model);
     try testing.expectEqual(.no_model, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "go") }));
     try testing.expectEqual(.no_model, try harness.roundTrip(.{ .set_thinking = .high }));
-    try testing.expectError(error.NoModel, harness.agent.choose(null, .high));
-    try testing.expect(!harness.agent.trigger(actions.compact.name));
+    try testing.expectError(error.NoModel, harness.core.choose(null, .high));
+    try testing.expect(!harness.core.trigger(actions.compact.name));
 
-    try replaceWith(arena, harness.agent, &catalog_models, "fake/b");
+    try replaceWith(arena, harness.core, &catalog_models, "fake/b");
     _ = try lastModels(&harness, arena);
-    try testing.expectEqualStrings("fake/b", harness.agent.current().model);
+    try testing.expectEqualStrings("fake/b", harness.core.current().model);
     try testing.expectEqual(0, (try noticeTexts(&harness, arena)).len);
     var tries: usize = 0;
-    while (!hasAction(try harness.agent.actionList(arena), actions.compact.name)) : (tries += 1) {
+    while (!hasAction(try harness.core.actionList(arena), actions.compact.name)) : (tries += 1) {
         if (tries == 500) return error.Timeout;
         try testing.io.sleep(.fromMilliseconds(10), .awake);
     }
@@ -5799,15 +5799,15 @@ test "prompt waits for a pending model and runs once it arrives" {
     try harness.submit("go");
     // Another catalog came first.
     const other = [_]models.Entry{ catalog_models[0], catalog_models[1], late_pending };
-    try replaceWith(arena, harness.agent, &other, "fake/a");
+    try replaceWith(arena, harness.core, &other, "fake/a");
     _ = try lastModels(&harness, arena);
     try testing.io.sleep(.fromMilliseconds(100), .awake);
     harness.log.collect();
     try testing.expectEqual(0, harness.log.count(.agent_end));
-    try testing.expectEqualStrings("fake/late", harness.agent.current().model);
+    try testing.expectEqualStrings("fake/late", harness.core.current().model);
 
     const came = [_]models.Entry{ catalog_models[0], catalog_models[1], late_came };
-    try replaceWith(arena, harness.agent, &came, "fake/a");
+    try replaceWith(arena, harness.core, &came, "fake/a");
     try harness.log.waitFor(.agent_end, 1);
     try testing.expectEqualStrings("vendor/late", harness.request(0).id);
     try testing.expectEqual(0, (try noticeTexts(&harness, arena)).len);
@@ -5826,14 +5826,14 @@ test "prompt for a missing pending model emits notice and falls back to default"
     defer harness.deinit();
 
     try harness.submit("go");
-    try replaceWith(arena, harness.agent, catalog_models[0..1], "fake/a");
+    try replaceWith(arena, harness.core, catalog_models[0..1], "fake/a");
     try harness.log.waitFor(.agent_end, 1);
     const texts = try noticeTexts(&harness, arena);
     try testing.expectEqual(2, texts.len);
     try testing.expectEqualStrings("the model fake/late is not known any more; using fake/a", texts[0]);
     try testing.expectEqualStrings("the prompt did not run: the model fake/late is not available", texts[1]);
     try testing.expectEqual(0, harness.script.requests.items.len);
-    try testing.expectEqualStrings("fake/a", harness.agent.current().model);
+    try testing.expectEqualStrings("fake/a", harness.core.current().model);
 }
 
 test "interrupt ends a prompt waiting on a pending model" {
@@ -5948,8 +5948,8 @@ const within: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock 
 fn holdKey(harness: *Harness, holding: *Holding) !u32 {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    try harness.agent.bindings.bind(keys.parse("f5") catch unreachable, .{ .function = 1 }, "");
-    const all = try harness.agent.bindings.snapshot(arena_state.allocator());
+    try harness.core.bindings.bind(keys.parse("f5") catch unreachable, .{ .function = 1 }, "");
+    const all = try harness.core.bindings.snapshot(arena_state.allocator());
     const key = all[all.len - 1].id;
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .press = key }));
     try holding.entered.waitTimeout(testing.io, within);
@@ -5960,7 +5960,7 @@ fn holdKey(harness: *Harness, holding: *Holding) !u32 {
 /// `finish` ends it.
 const Late = struct {
     holding: Holding = .{},
-    agent: ?*Agent = null,
+    core: ?*Core = null,
 
     fn caller(self: *Late) actions.Caller {
         return .{ .ctx = self, .call = call, .stop = stop };
@@ -5977,7 +5977,7 @@ const Late = struct {
     }
 
     fn finish(self: *Late) void {
-        self.agent.?.raise("test", "late");
+        self.core.?.raise("test", "late");
         self.holding.finish();
     }
 };
@@ -5991,12 +5991,12 @@ test "stop cancels open dialogs and waits for the functions of keys" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
-    late.agent = harness.agent;
+    late.core = harness.core;
 
-    const open = try harness.agent.openDialog(picked_dialog, received.handler());
+    const open = try harness.core.openDialog(picked_dialog, received.handler());
     try harness.log.waitFor(.dialog_open, 1);
     _ = try holdKey(&harness, &late.holding);
-    var stopping = try testing.io.concurrent(Agent.stop, .{harness.agent});
+    var stopping = try testing.io.concurrent(Core.stop, .{harness.core});
     var stopped = false;
     defer if (!stopped) {
         late.finish();
@@ -6029,9 +6029,9 @@ test "notices that come while no UI is attached reach the next UI that attaches"
     defer harness.deinit();
     try harness.send(.detach);
     try harness.log.waitFor(.response, 1);
-    const notify = harness.agent.notifier();
+    const notify = harness.core.notifier();
     notify.send(notify.ctx, .err, "the catalog could not be fetched");
-    try replaceWith(arena, harness.agent, catalog_models[0..1], "fake/a");
+    try replaceWith(arena, harness.core, catalog_models[0..1], "fake/a");
     // The notices are on their way before the next UI asks.
     try testing.io.sleep(.fromMilliseconds(50), .awake);
 
@@ -6051,9 +6051,9 @@ test "a UI receives catalog download progress" {
     defer harness.deinit();
     harness.log.skip = null;
 
-    harness.agent.catalogProgress(.{ .loading = 40 });
+    harness.core.catalogProgress(.{ .loading = 40 });
     try expectStatus(&harness.log, .{ .working = .{ .text = "Downloading model catalog", .progress = 40 } });
-    harness.agent.catalogProgress(.idle);
+    harness.core.catalogProgress(.idle);
     try expectActivity(&harness.log, null);
 }
 
@@ -6160,20 +6160,20 @@ test "external model choice notifies UI and applies to next request" {
     try harness.initModels(&.{.{ .text = &.{"a"} }}, &choices, .high);
     defer harness.deinit();
 
-    try harness.agent.choose("narrow", null);
+    try harness.core.choose("narrow", null);
     // Seen at once by the one that chose.
-    try testing.expectEqualStrings("fake/narrow", harness.agent.current().model);
-    try testing.expectEqual(models.Level.medium, harness.agent.current().level);
+    try testing.expectEqualStrings("fake/narrow", harness.core.current().model);
+    try testing.expectEqual(models.Level.medium, harness.core.current().level);
     try harness.log.waitFor(.selection, 1);
     try expectSelection(&harness, "fake/narrow", .medium);
 
-    try harness.agent.choose(null, .low);
+    try harness.core.choose(null, .low);
     try harness.log.waitFor(.selection, 2);
     try expectSelection(&harness, "fake/narrow", .low);
 
-    try testing.expectError(error.UnknownModel, harness.agent.choose("nope", null));
-    try testing.expectError(error.ProviderUnavailable, harness.agent.choose("away", null));
-    try testing.expectEqualStrings("fake/narrow", harness.agent.current().model);
+    try testing.expectError(error.UnknownModel, harness.core.choose("nope", null));
+    try testing.expectError(error.ProviderUnavailable, harness.core.choose("away", null));
+    try testing.expectEqualStrings("fake/narrow", harness.core.current().model);
 
     try harness.run("go");
     try testing.expectEqualStrings("narrow", harness.request(0).model);
@@ -6257,7 +6257,7 @@ test "each request reports its usage and what each model used in the session, wh
     try testing.expectEqual(@as(u64, 1265), reports[2].context_tokens);
 
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    try harness.agent.fillUsage(arena, &status);
+    try harness.core.fillUsage(arena, &status);
     try testing.expectEqual(provider.Usage{ .input = 1210, .output = 155, .cache_read = 2250 }, status.usage);
     // 1210 * 2 + 155 * 10 + 2250 * 1 per million tokens.
     try testing.expectApproxEqAbs(@as(f64, 0.00622), status.cost.usd, 1e-12);
@@ -6286,7 +6286,7 @@ test "a subagent's usage keeps the root session's context size" {
         .{ .text = &.{"done"}, .usage = .{ .input = 320 } },
     }, options);
     defer harness.deinit();
-    kinds.spawner = harness.agent.spawner();
+    kinds.spawner = harness.core.spawner();
 
     try harness.run("go");
 
@@ -6345,16 +6345,16 @@ test "a model without a price leaves its use out of the cost until it has a pric
     try harness.run("go");
 
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    try harness.agent.fillUsage(arena, &status);
+    try harness.core.fillUsage(arena, &status);
     try testing.expectEqual(models.Spent{ .unpriced = 1 }, status.cost);
     try testing.expectEqual(null, status.models[0].cost);
     try testing.expectEqual(null, status.context);
 
     var priced = test_model;
     priced.cost = .{ .input = 1000, .output = 1000 };
-    try replaceWith(arena, harness.agent, try arena.dupe(models.Entry, &.{priced}), "");
+    try replaceWith(arena, harness.core, try arena.dupe(models.Entry, &.{priced}), "");
     try harness.log.waitFor(.models, 1);
-    try harness.agent.fillUsage(arena, &status);
+    try harness.core.fillUsage(arena, &status);
     try testing.expectApproxEqAbs(@as(f64, 0.009), status.cost.usd, 1e-12);
     try testing.expectEqual(0, status.cost.unpriced);
 }
@@ -6513,7 +6513,7 @@ test "tool activity text reaches current and attaching UIs without persisting ac
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
     try expectActivity(&next, "Working");
-    try testing.expect(harness.agent.trigger("interrupt"));
+    try testing.expect(harness.core.trigger("interrupt"));
     try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
 }
@@ -6709,7 +6709,7 @@ test "prompts submitted during a call join the next request of the same run, in 
     try testing.expectEqualStrings("left", sent[3].user);
     try testing.expectEqualStrings("right", sent[4].user);
 
-    harness.agent.stop();
+    harness.core.stop();
     const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", arena, .limited(1 << 20));
     const file = try sessions.read(arena, text);
     try testing.expectEqual(7, file.path.len);
@@ -6769,10 +6769,10 @@ test "recall returns queued prompts to editor while run continues" {
 
     try harness.submit("go");
     try blocker.entered.waitTimeout(testing.io, within);
-    try testing.expect(!harness.agent.trigger("recall"));
+    try testing.expect(!harness.core.trigger("recall"));
     try harness.submit("left");
     try harness.submit("right");
-    try testing.expect(harness.agent.trigger("recall"));
+    try testing.expect(harness.core.trigger("recall"));
     try harness.log.waitFor(.prompts_returned, 1);
     blocker.go.set(testing.io);
     try harness.log.waitFor(.agent_end, 1);
@@ -6786,7 +6786,7 @@ test "recall returns queued prompts to editor while run continues" {
     } else return error.TestUnexpectedResult;
     try testing.expectEqual(2, returned.count);
     try testing.expectEqualStrings("left\n\nright", returned.text);
-    try testing.expect(!harness.agent.trigger("recall"));
+    try testing.expect(!harness.core.trigger("recall"));
 }
 
 test "a full queue refuses a prompt" {
@@ -6796,14 +6796,14 @@ test "a full queue refuses a prompt" {
     try harness.submit("running");
     try harness.log.waitFor(.text_delta, 1);
 
-    for (0..Agent.max_queued) |_| try harness.submit("queued");
+    for (0..Core.max_queued) |_| try harness.submit("queued");
     try harness.submit("refused");
     const events = harness.log.events.items;
     var queued: usize = 0;
     for (events) |message| queued += @intFromBool(
         message == .response and message.response.outcome == .result and message.response.outcome.result == .submit,
     );
-    try testing.expectEqual(Agent.max_queued + 1, queued);
+    try testing.expectEqual(Core.max_queued + 1, queued);
     try testing.expect(events[events.len - 1].response.outcome.err.code == .refused);
 }
 
@@ -6854,7 +6854,7 @@ test "stopping the agent drops the queued prompts" {
     try harness.submit("first");
     try harness.submit("second");
     try harness.log.waitFor(.text_delta, 1);
-    harness.agent.stop();
+    harness.core.stop();
     try testing.expectEqual(@as(usize, 1), harness.script.requests.items.len);
 }
 
@@ -6865,7 +6865,7 @@ test "stopping the agent during a run ends the run" {
 
     try harness.submit("go");
     try harness.log.waitFor(.text_delta, 1);
-    harness.agent.stop();
+    harness.core.stop();
     try harness.log.waitFor(.agent_end, 1);
     try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[4].notice.kind);
 }
@@ -6885,9 +6885,9 @@ test "an event with bytes that are not UTF-8 reaches the user, the provider and 
     try harness.initOptions(&.{.{ .text = &.{"seen"} }}, options);
     defer harness.deinit();
 
-    harness.agent.raise("ba\xffsh", "job \xff ended \xe2\x82");
+    harness.core.raise("ba\xffsh", "job \xff ended \xe2\x82");
     try harness.log.waitFor(.agent_end, 1);
-    harness.agent.stop();
+    harness.core.stop();
 
     const shown = harness.log.events.items[0].event;
     try testing.expectEqualStrings("ba\u{FFFD}sh", shown.source);
@@ -6923,7 +6923,7 @@ test "an event starts a run on an idle agent and goes into the history as an eve
     try harness.init(&.{.{ .text = &.{"seen"} }});
     defer harness.deinit();
 
-    harness.agent.raise("bash", "job 1 ended");
+    harness.core.raise("bash", "job 1 ended");
     try harness.log.waitFor(.agent_end, 1);
     try testing.expectEqualSlices(
         Tag,
@@ -6939,13 +6939,13 @@ test "an event starts a run on an idle agent and goes into the history as an eve
 }
 
 const Raiser = struct {
-    agent: *Agent = undefined,
+    core: *Core = undefined,
     /// Raises an event when a run ends, once.
     at_end: bool = false,
 
     fn execute(tool: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
         const self: *Raiser = @ptrCast(@alignCast(tool.ctx.?));
-        self.agent.raise("test", "it happened");
+        self.core.raise("test", "it happened");
         return tools.plainResult(arena, "raised", false);
     }
 
@@ -6957,7 +6957,7 @@ const Raiser = struct {
         const self: *Raiser = @ptrCast(@alignCast(ctx.?));
         if (!self.at_end) return;
         self.at_end = false;
-        self.agent.raise("test", "after the end");
+        self.core.raise("test", "after the end");
     }
 };
 
@@ -6988,7 +6988,7 @@ test "an event during a run reaches the model in the same run, after the result 
         .{ .text = &.{"answered"} },
     }, options);
     defer harness.deinit();
-    raiser.agent = harness.agent;
+    raiser.core = harness.core;
 
     try harness.run("go");
     const requests = harness.script.requests.items.len;
@@ -7013,7 +7013,7 @@ test "an event that comes as a run ends starts another request" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{ .{ .text = &.{"first"} }, .{ .text = &.{"woke"} } }, options);
     defer harness.deinit();
-    raiser.agent = harness.agent;
+    raiser.core = harness.core;
 
     try harness.submit("go");
     try harness.log.waitFor(.text_delta, 2);
@@ -7023,7 +7023,7 @@ test "an event that comes as a run ends starts another request" {
 }
 
 test "RetryPolicy computes exponential backoff, honors Retry-After and enforces caps" {
-    const fixed: Agent.RetryPolicy = .{
+    const fixed: Core.RetryPolicy = .{
         .max_retries = 3,
         .base_delay_ms = 1_000,
         .max_delay_ms = 3_000,
@@ -7038,7 +7038,7 @@ test "RetryPolicy computes exponential backoff, honors Retry-After and enforces 
     try testing.expectEqual(@as(?u64, 5_000), fixed.delayMs(1, 5_000, testing.io));
     try testing.expectEqual(@as(?u64, null), fixed.delayMs(1, 61_000, testing.io));
 
-    const jittered: Agent.RetryPolicy = .{
+    const jittered: Core.RetryPolicy = .{
         .max_retries = 3,
         .base_delay_ms = 1_000,
         .max_delay_ms = 30_000,
@@ -7093,7 +7093,7 @@ test "retryable mid-stream failure discards partial output, retries and succeeds
     const discard = harness.log.events.items[6].stream_discard;
     try testing.expectEqual(@as(usize, "half".len), discard.text);
     try testing.expectEqual(@as(usize, "half thought".len), discard.thinking);
-    try testing.expectEqualStrings("complete", harness.agent.root.history.items[1].assistant.text);
+    try testing.expectEqualStrings("complete", harness.core.root.history.items[1].assistant.text);
 }
 
 test "retryable failure stops immediately when Retry-After exceeds cap or retries are exhausted" {
@@ -7143,7 +7143,7 @@ test "interrupt during retry wait cancels immediately" {
 
     try harness.submit("go");
     try harness.log.waitFor(.prompt_start, 1);
-    // Wait until the first request has been made and the agent is sleeping in wait_retry.
+    // Wait until the first request has been made and the core is sleeping in wait_retry.
     var waited: usize = 0;
     while (harness.script.count() < 1 and waited < 500) : (waited += 1) {
         try testing.io.sleep(.fromMilliseconds(10), .awake);
@@ -7200,7 +7200,7 @@ test "after an interrupt, an event waits for the next prompt and comes before it
     try harness.log.waitFor(.text_delta, 1);
     try harness.interrupt();
     try harness.log.waitFor(.agent_end, 1);
-    harness.agent.raise("bash", "job 1 ended");
+    harness.core.raise("bash", "job 1 ended");
     try harness.log.waitFor(.event, 1);
     // No run starts for it.
     // ziglint-ignore: Z026
