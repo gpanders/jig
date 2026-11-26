@@ -221,7 +221,7 @@ fn interrupt(self: *Run, out: *Commands) void {
 }
 
 fn fail(self: *Run, out: *Commands) void {
-    if (self.state == .streaming or self.unkept_reply) out.appendAssumeCapacity(.drop_shown);
+    if (self.unkept_reply) out.appendAssumeCapacity(.drop_shown);
     self.unkept_reply = false;
     self.finish(.out_of_memory, out);
 }
@@ -629,9 +629,10 @@ test "out of memory ends the turn and drops the calls shown during the stream" {
     try expectSteps(&stream, &to_stream ++ [_]Step{
         .{ .{ .streamed = .out_of_memory }, &.{ .record_usage, .drop_shown, .{ .end = .out_of_memory } } },
     });
+    // The stream did not start, so the shown calls belong to the last reply.
     var streaming: Run = .{};
     try expectSteps(&streaming, &to_stream ++ [_]Step{
-        .{ .out_of_memory, &.{ .drop_shown, .{ .end = .out_of_memory } } },
+        .{ .out_of_memory, &.{.{ .end = .out_of_memory }} },
     });
     var calling: Run = .{};
     try expectSteps(&calling, &to_stream ++ [_]Step{
