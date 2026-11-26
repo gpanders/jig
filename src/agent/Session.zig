@@ -221,7 +221,7 @@ fn endStream(ctx: *RunContext) void {
 }
 
 /// Runs one `Run.Command`. Returns the run's next event when the command
-/// has an answer. The owner runs `call`, `add_prompts`,
+/// has an answer. The scheduler runs `call`, `add_prompts`,
 /// `add_events` and `end` itself.
 pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
     const ctx = &self.run_context.?;
@@ -347,7 +347,7 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
         } };
     };
     if (stream.out_of_memory and !interrupted) return .out_of_memory;
-    // The owner holds the events, so it sets `events_pending`.
+    // The scheduler holds the events, so it sets `events_pending`.
     return .{ .finished = .{ .reason = finish, .calls = @intCast(stream.calls.items.len), .events_pending = false } };
 }
 
@@ -523,7 +523,7 @@ pub fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
 }
 
 /// Concurrent tool calls from one reply and their results. A worker executes
-/// them. The owner records the results in order.
+/// them. The scheduler records the results in order.
 pub const Batch = struct {
     session: *Session,
     tools: tools.Set,

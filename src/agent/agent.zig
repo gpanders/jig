@@ -32,18 +32,18 @@ const UiSink = protocol.Sink(protocol.core.Message, .blocking);
 
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
-const Owner = @import("Owner.zig");
+const Scheduler = @import("Scheduler.zig");
 const Doorbell = @import("Doorbell.zig");
 const Outbox = @import("Outbox.zig");
 const Session = @import("Session.zig");
 const Run = @import("Run.zig");
 
 pub const Agent = struct {
-    // The owner holds the root session, the attached UI and the queued prompts.
-    // Only the owner sends to the UI. Workers do the blocking work: the
+    // The scheduler holds the root session, the attached UI and the queued prompts.
+    // Only the scheduler sends to the UI. Workers do the blocking work: the
     // provider streams, the calls and the hooks. Each posts its result to the
-    // owner. Requests and events have a queue each. The owner takes requests
-    // first, so the workers' events cannot delay a request. The owner never
+    // scheduler. Requests and events have a queue each. The scheduler takes requests
+    // first, so the workers' events cannot delay a request. The scheduler never
     // waits on a worker, so the waits cannot form a cycle.
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -55,16 +55,16 @@ pub const Agent = struct {
     prompt: ?*const system_prompt.Source,
     registry: *const Registry,
     notices: []const Notice,
-    /// The owner changes it, `full_names` and `selection` together while it
+    /// The scheduler changes it, `full_names` and `selection` together while it
     /// holds `status_lock`. Other tasks read the three while they hold it.
     models: []const models.Entry,
     /// `provider/name` of each model, which a UI and the session file get.
     full_names: []const []const u8,
     /// The names of the models that the agent started with, which it frees.
     own_names: []const []const u8,
-    /// The level the user asked for. Only the owner uses it after the start.
+    /// The level the user asked for. Only the scheduler uses it after the start.
     wanted_level: models.Level,
-    /// The model and the level of the next request. The owner writes it and
+    /// The model and the level of the next request. The scheduler writes it and
     /// the workers read it.
     selection: std.atomic.Value(u32),
     cwd: []const u8,
@@ -90,8 +90,8 @@ pub const Agent = struct {
     own_spill: ?tools.Context.Spill = null,
     on_session: ?SessionChange = null,
     restart: ?Restart,
-    /// The root session of the agent tree. Only the owner uses it, or a
-    /// worker during one of the owner's jobs.
+    /// The root session of the agent tree. Only the scheduler uses it, or a
+    /// worker during one of the scheduler's jobs.
     root: Session,
     compaction: compaction.Settings,
     /// Per-model usage for this session. Guarded by `usage_lock` along with `last`.
@@ -99,7 +99,7 @@ pub const Agent = struct {
     /// The last request that reported usage. Null until one did.
     last: ?Last = null,
     usage_lock: std.Io.Mutex = .init,
-    /// Ends the running prompt. The owner clears it only before it starts a
+    /// Ends the running prompt. The scheduler clears it only before it starts a
     /// run, when nothing waits on it.
     abort: Latch = .{},
     /// Where the workers send their messages for the UI.
@@ -108,10 +108,10 @@ pub const Agent = struct {
     doorbell: Doorbell = .{},
     inbox: Doorbell.Queue(Request),
     inbox_buffer: [protocol.inbox_capacity]Request = undefined,
-    /// Everything the owner handles. Never closed.
+    /// Everything the scheduler handles. Never closed.
     events: Doorbell.Queue(Event),
     events_buffer: [64]Event = undefined,
-    /// The actions that the owner passes to the running call.
+    /// The actions that the scheduler passes to the running call.
     actions: tools.Actions,
     actions_buffer: [4]u8 = undefined,
     /// Computes the values of the functions in the options of a UI.
@@ -135,49 +135,49 @@ pub const Agent = struct {
     /// Pending `confirm` dialogs keyed by id.
     confirms: std.AutoHashMapUnmanaged(u32, *Reply) = .empty,
     confirms_lock: std.Io.Mutex = .init,
-    owner_task: ?std.Io.Future(void) = null,
+    scheduler_task: ?std.Io.Future(void) = null,
 
     const Event = union(enum) {
         message: protocol.core.Message,
         /// The `run_end` hooks ran.
         done,
         /// A worker's answer to a command.
-        run: Owner.Answer,
+        run: Scheduler.Answer,
         /// A turn's calls ended.
-        calls_ended: Owner.Returned,
-        /// A subagent waits for the owner to drive its run.
+        calls_ended: Scheduler.Returned,
+        /// A subagent waits for the scheduler to drive its run.
         spawn: *Spawn,
-        /// An event for the model. The owner owns it.
+        /// An event for the model. The scheduler owns it.
         wake: provider.Event,
         /// `choose` changed the selection.
         chosen,
         /// The key bindings changed.
         rebound,
-        /// A tool set the text of the activity of the run. The owner owns it.
+        /// A tool set the text of the activity of the run. The scheduler owns it.
         activity: []const u8,
         /// A worker started or ended a compaction.
         compacting: bool,
         /// A new list of models.
         models: struct { entries: []const models.Entry, full_names: []const []const u8, fallback: []const u8 },
         catalog: CatalogState,
-        /// `trigger` asks for an action by name. The owner owns the name.
+        /// `trigger` asks for an action by name. The scheduler owns the name.
         trigger: []const u8,
-        /// Worker finished listing saved sessions off the owner thread.
+        /// A worker listed the saved sessions.
         sessions_listed: struct {
-            reply: Owner.Reply,
+            reply: Scheduler.Reply,
             result: union(enum) {
                 ok: []sessions.Summary,
                 err: []const u8,
             },
         },
-        /// The owner owns the dialog.
+        /// The scheduler owns the dialog.
         dialog_open: struct { dialog: dialogs.Dialog, handler: DialogHandler },
         dialog_close: u32,
-        /// The ui_attach hooks ran. The owner owns it.
+        /// The ui_attach hooks ran. The scheduler owns it.
         attached: Attached,
-        /// The owner ends once its work ended.
+        /// The scheduler ends once its work ended.
         end,
-        /// A paint ended. The owner owns it.
+        /// A paint ended. The scheduler owns it.
         painted: Painted,
         /// A function of a key ended.
         key_ended,
@@ -220,7 +220,7 @@ pub const Agent = struct {
         }
     };
 
-    /// The owner passes the prompts to the taker and then sets `done`.
+    /// The scheduler passes the prompts to the taker and then sets `done`.
     /// Whether a catalog of models downloads that no copy stands in for.
     pub const CatalogState = union(enum) {
         idle,
@@ -530,7 +530,7 @@ pub const Agent = struct {
     /// the prompts they submit. No UI is attached yet.
     pub fn start(self: *Agent) !void {
         errdefer self.stop();
-        self.owner_task = try self.io.concurrent(Owner.main, .{self});
+        self.scheduler_task = try self.io.concurrent(Scheduler.main, .{self});
         if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
     }
 
@@ -662,16 +662,16 @@ pub const Agent = struct {
     /// Ends the running prompt, stops the tasks and frees the prompts that
     /// wait. An attached UI must not block forever meanwhile.
     pub fn stop(self: *Agent) void {
-        // While the owner runs, so that a report on its way can still reach it.
-        if (self.owner_task != null) {
+        // While the scheduler runs, so that a report on its way can still reach it.
+        if (self.scheduler_task != null) {
             if (self.jobs) |jobs| jobs.listen(null);
         }
-        // The owner takes the queued requests before `stop`.
+        // The scheduler takes the queued requests before `stop`.
         self.inbox.close(self.io);
-        if (self.owner_task) |*task| {
+        if (self.scheduler_task) |*task| {
             self.events.putUncancelable(self.io, .end) catch unreachable;
             task.await(self.io);
-            self.owner_task = null;
+            self.scheduler_task = null;
         }
     }
 
@@ -899,7 +899,7 @@ pub const Agent = struct {
         self.events.putUncancelable(self.io, open) catch unreachable;
     }
 
-    /// Whether the owner handles the reply of a dialog itself, at once.
+    /// Whether the scheduler handles the reply of a dialog itself, at once.
     pub fn native(handler: DialogHandler) bool {
         return handler.deliver == confirmReply;
     }
@@ -962,7 +962,7 @@ pub const Agent = struct {
         waiter.done.set(self.io);
     }
 
-    /// Tells the owner that a function of a key ended.
+    /// Tells the scheduler that a function of a key ended.
     pub fn endedKey(self: *Agent) dialogs.Ended {
         return .{ .ctx = self, .run = postKeyEnded };
     }
@@ -972,7 +972,7 @@ pub const Agent = struct {
         self.events.putUncancelable(self.io, .key_ended) catch unreachable;
     }
 
-    /// Tells the owner what the writers of the outboxes report.
+    /// Tells the scheduler what the writers of the outboxes report.
     pub fn outboxReport(self: *Agent) Outbox.Report {
         return .{ .ctx = self, .run = postOutbox };
     }
@@ -982,7 +982,7 @@ pub const Agent = struct {
         self.events.putUncancelable(self.io, .{ .outbox = .{ .seq = seq, .news = news } }) catch unreachable;
     }
 
-    /// Tells the owner that a handler of a dialog handled its reply.
+    /// Tells the scheduler that a handler of a dialog handled its reply.
     pub fn endedDelivery(self: *Agent) dialogs.Ended {
         return .{ .ctx = self, .run = postDelivered };
     }
@@ -997,7 +997,7 @@ pub const Agent = struct {
         self.events.putUncancelable(self.io, .{ .dialog_close = id }) catch unreachable;
     }
 
-    /// Self-contained snapshot handed from `Owner` to `paintWorker`.
+    /// Self-contained snapshot handed from `Scheduler` to `paintWorker`.
     pub const PaintJob = struct {
         arena: std.heap.ArenaAllocator,
         status: ui_status.Status,
@@ -1012,7 +1012,7 @@ pub const Agent = struct {
         }
     };
 
-    /// Evaluates the functions in the options of `job` and sends the owner
+    /// Evaluates the functions in the options of `job` and sends the scheduler
     /// the result. Owns `job` and frees it before returning.
     pub fn paintWorker(self: *Agent, job: *PaintJob) void {
         defer job.deinit(self.gpa);
@@ -1028,8 +1028,8 @@ pub const Agent = struct {
         self.events.putUncancelable(self.io, .{ .painted = painted }) catch unreachable;
     }
 
-    /// Runs the ui_attach hooks of `attach` and sends the owner what they
-    /// made. Runs on a task of its own, which the owner started.
+    /// Runs the ui_attach hooks of `attach` and sends the scheduler what they
+    /// made. Runs on a task of its own, which the scheduler started.
     pub fn attachWorker(self: *Agent, attach: Attach) void {
         defer attach.deinit(self.gpa);
         const attached = self.hookAttach(attach);
@@ -1121,7 +1121,7 @@ pub const Agent = struct {
     }
 
     /// Shows the output of a running call, on any task. The tool never waits
-    /// for the owner: output that finds the queue full is dropped.
+    /// for the scheduler: output that finds the queue full is dropped.
     pub fn outputSender(self: *Agent) tools.Output {
         return .{ .ctx = self, .send = sendOutput };
     }
@@ -1259,7 +1259,7 @@ pub const Agent = struct {
         return now;
     }
 
-    /// A subagent's session. The owner drives its run until it ends.
+    /// A subagent's session. The scheduler drives its run until it ends.
     pub const Spawn = struct {
         session: *Session,
         outcome: Run.Outcome = .out_of_memory,
@@ -1308,7 +1308,7 @@ pub const Agent = struct {
     pub const min_refresh_ms = 100;
 };
 
-/// Notices that the owner sends once a UI can get them.
+/// Notices that the scheduler sends once a UI can get them.
 pub const Notes = struct {
     arena: std.mem.Allocator,
     list: std.ArrayList(Note) = .empty,
@@ -6980,7 +6980,7 @@ test "an event during a run reaches the model in the same run, after the result 
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    // The event reaches the owner while the call runs, so it joins the
+    // The event reaches the scheduler while the call runs, so it joins the
     // next request, or, when it comes after that, one more.
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "raise", "{}")}, .finish = .tool_calls },

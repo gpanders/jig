@@ -1,6 +1,6 @@
 //! Per-UI non-blocking message outbox with delta coalescing and overflow resync.
 //!
-//! The owner queues messages without waiting while a dedicated writer task drains
+//! The scheduler queues messages without waiting while a dedicated writer task drains
 //! them to the UI sink. Adjacent text, thinking, and same-call tool output deltas
 //! coalesce in place. When queued bytes exceed `limit_bytes`, droppable messages
 //! are discarded (preserving responses, returned prompts, dialog messages and
@@ -39,9 +39,9 @@ pub const Budget = enum {
     exempt,
 };
 
-/// Lifecycle notifications sent from the writer task to the owner.
+/// Lifecycle notifications sent from the writer task to the scheduler.
 pub const News = enum {
-    /// Messages were dropped and the UI has drained again; owner must resync.
+    /// Messages were dropped and the UI has drained again; scheduler must resync.
     stale,
     /// UI sink rejected a message; subsequent messages are dropped.
     gone,
@@ -250,7 +250,7 @@ fn dropAll(self: *Outbox) u32 {
 }
 
 /// Notes that the UI misses messages. Once the writer reported `stale`,
-/// the state that the owner sends covers them.
+/// the state that the scheduler sends covers them.
 fn markMissed(self: *Outbox) void {
     if (self.sync == .current) self.sync = .lost;
 }
