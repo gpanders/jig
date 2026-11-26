@@ -40,9 +40,9 @@ queued: std.ArrayList([]const u8),
 /// Active prompt run or compaction.
 running: bool = false,
 /// The root session's run.
-root: Driven,
+root: SessionContext,
 /// The subagents' runs.
-children: std.ArrayList(*Driven) = .empty,
+children: std.ArrayList(*SessionContext) = .empty,
 /// The root session's reply so far, as sent to the UI, for a replay.
 streaming: Streaming = .{},
 /// Pending model's full name as selected when the run started. Replacing it
@@ -116,14 +116,11 @@ const Restarting = struct {
 pub const Reply = struct { id: protocol.RequestId, to: UiSink };
 
 /// The owner's state for one session's run.
-pub const Driven = struct {
+pub const SessionContext = struct {
     session: *Session,
     run: ?Run = null,
-    ctx: ?Session.RunContext = null,
     /// A worker holds `run`. The owner must not touch it until the worker answers.
     handed_off: bool = false,
-    /// Calls running on a worker.
-    batch: ?Session.Batch = null,
     /// Waits until a subagent's run ends. Null for the root session.
     spawn: ?*Agent.Spawn = null,
 };
@@ -150,8 +147,8 @@ const Streaming = struct {
     }
 };
 
-/// A worker's answer to one of `driven`'s jobs.
-pub const Answer = struct { driven: *Driven, event: Run.Event };
+/// A worker's answer to one of `context`'s jobs.
+pub const Answer = struct { context: *SessionContext, event: Run.Event };
 
 const OpenDialog = struct { id: u32, handler: Agent.DialogHandler };
 
@@ -218,11 +215,11 @@ pub fn main(agent: *Agent) void {
             },
             .run => |answered| {
                 self.working -= 1;
-                self.workerAnswered(answered.driven, answered.event);
+                self.workerAnswered(answered.context, answered.event);
             },
-            .calls_ended => |driven| {
+            .calls_ended => |context| {
                 self.working -= 1;
-                self.workerAnswered(driven, self.recordCalls(driven));
+                self.workerAnswered(context, self.recordCalls(context));
             },
             .spawn => |spawn| self.startChild(spawn),
             .end => {
@@ -1344,7 +1341,7 @@ fn startRun(self: *Owner, prompts: Agent.Prompts) void {
 
         break :blk gpa.dupe(u8, agent.full_names[now.model]) catch null;
     };
-    self.root.ctx = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
+    self.root.session.run_context = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
     self.root.run = .{ .max_retries = self.agent.retry.max_retries };
     self.running = true;
     self.publish();
@@ -1383,13 +1380,13 @@ fn startChild(self: *Owner, spawn: *Agent.Spawn) void {
     if (self.agent.abort.isSet()) return endSpawn(spawn, .done);
     const gpa = self.agent.gpa;
     self.children.ensureUnusedCapacity(gpa, 1) catch return endSpawn(spawn, .out_of_memory);
-    const child = gpa.create(Driven) catch return endSpawn(spawn, .out_of_memory);
+    const child = gpa.create(SessionContext) catch return endSpawn(spawn, .out_of_memory);
     child.* = .{
         .session = spawn.session,
         .run = .{ .max_retries = self.agent.retry.max_retries },
-        .ctx = .{ .waited = null, .prompt_arena = .init(gpa) },
         .spawn = spawn,
     };
+    child.session.run_context = .{ .waited = null, .prompt_arena = .init(gpa) };
     self.children.appendAssumeCapacity(child);
     child.session.out = self.ownSink();
     _ = self.advance(child, null);
@@ -1406,17 +1403,17 @@ const Step = union(enum) {
     ended,
 };
 
-/// Advances `driven` through `initial` (or `begin` when null). Returns false
-/// if the run ended (and `driven` was freed for a subagent).
-fn advance(self: *Owner, driven: *Driven, initial: ?Run.Event) bool {
+/// Advances `context` through `initial` (or `begin` when null). Returns false
+/// if the run ended (and `context` was freed for a subagent).
+fn advance(self: *Owner, context: *SessionContext, initial: ?Run.Event) bool {
     var buffer: [Run.max_commands]Run.Command = undefined;
     var out: Run.Commands = .initBuffer(&buffer);
-    if (initial) |event| driven.run.?.handle(event, &out) else driven.run.?.begin(&out);
-    while (self.execute(driven, out.items)) |step| {
+    if (initial) |event| context.run.?.handle(event, &out) else context.run.?.begin(&out);
+    while (self.execute(context, out.items)) |step| {
         switch (step) {
             .next => |event| {
                 out.clearRetainingCapacity();
-                driven.run.?.handle(event, &out);
+                context.run.?.handle(event, &out);
             },
             .ended => return false,
         }
@@ -1424,65 +1421,65 @@ fn advance(self: *Owner, driven: *Driven, initial: ?Run.Event) bool {
     return true;
 }
 
-fn execute(self: *Owner, driven: *Driven, commands: []const Run.Command) ?Step {
-    const session = driven.session;
+fn execute(self: *Owner, context: *SessionContext, commands: []const Run.Command) ?Step {
+    const session = context.session;
     for (commands) |command| switch (command) {
         .compact, .wait_tools, .prepare, .stream, .wait_retry => {
-            if (self.runCommand(driven, command)) |event| return .{ .next = event };
+            if (self.runCommand(context, command)) |event| return .{ .next = event };
             return null;
         },
         .call => |index| {
-            if (self.startCalls(driven, index)) |event| return .{ .next = event };
+            if (self.startCalls(context, index)) |event| return .{ .next = event };
             return null;
         },
         .add_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
-            if (driven == &self.root and !self.agent.abort.isSet()) {
+            if (context == &self.root and !self.agent.abort.isSet()) {
                 session.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
             }
         },
-        .add_events => if (driven == &self.root) {
+        .add_events => if (context == &self.root) {
             self.addEvents() catch return .{ .next = .out_of_memory };
         },
         .end => |outcome| {
-            self.endRun(driven, outcome);
+            self.endRun(context, outcome);
             return .ended;
         },
-        else => if (session.execute(&driven.ctx.?, command) catch return .{ .next = .out_of_memory }) |event| {
+        else => if (session.execute(command) catch return .{ .next = .out_of_memory }) |event| {
             return .{ .next = event };
         },
     };
     return null;
 }
 
-fn runCommand(self: *Owner, driven: *Driven, command: Run.Command) ?Run.Event {
+fn runCommand(self: *Owner, context: *SessionContext, command: Run.Command) ?Run.Event {
     const io = self.agent.io;
-    std.debug.assert(!driven.handed_off);
-    driven.session.out = null;
-    self.workers.concurrent(io, worker, .{ driven, command }) catch {
-        driven.session.out = self.ownSink();
-        driven.session.notify(.err, "no task is free to run the request");
+    std.debug.assert(!context.handed_off);
+    context.session.out = null;
+    self.workers.concurrent(io, worker, .{ context, command }) catch {
+        context.session.out = self.ownSink();
+        context.session.notify(.err, "no task is free to run the request");
         return .out_of_memory;
     };
-    driven.handed_off = true;
+    context.handed_off = true;
     self.working += 1;
     return null;
 }
 
-fn worker(driven: *Driven, command: Run.Command) void {
-    const agent = driven.session.agent;
-    const event: Run.Event = if (driven.session.execute(&driven.ctx.?, command)) |answered|
+fn worker(context: *SessionContext, command: Run.Command) void {
+    const agent = context.session.agent;
+    const event: Run.Event = if (context.session.execute(command)) |answered|
         answered.?
     else |err| switch (err) {
         error.OutOfMemory => .out_of_memory,
     };
-    agent.events.putUncancelable(agent.io, .{ .run = .{ .driven = driven, .event = event } }) catch unreachable;
+    agent.events.putUncancelable(agent.io, .{ .run = .{ .context = context, .event = event } }) catch unreachable;
 }
 
-fn workBatch(driven: *Driven) void {
-    const agent = driven.session.agent;
-    driven.session.runBatch(&driven.batch.?);
-    agent.events.putUncancelable(agent.io, .{ .calls_ended = driven }) catch unreachable;
+fn workBatch(context: *SessionContext) void {
+    const agent = context.session.agent;
+    context.session.runBatch(&context.session.batch.?);
+    agent.events.putUncancelable(agent.io, .{ .calls_ended = context }) catch unreachable;
 }
 
 fn workEnd(agent: *Agent) void {
@@ -1501,20 +1498,20 @@ fn interruptRun(self: *Owner) void {
     }
 }
 
-fn interruptOne(self: *Owner, driven: *Driven) void {
-    if (driven.run == null or driven.handed_off) return;
-    _ = self.advance(driven, .interrupt);
+fn interruptOne(self: *Owner, context: *SessionContext) void {
+    if (context.run == null or context.handed_off) return;
+    _ = self.advance(context, .interrupt);
 }
 
-fn startCalls(self: *Owner, driven: *Driven, index: u32) ?Run.Event {
+fn startCalls(self: *Owner, context: *SessionContext, index: u32) ?Run.Event {
     const agent = self.agent;
-    const session = driven.session;
-    std.debug.assert(!driven.handed_off);
-    std.debug.assert(driven.batch == null);
-    std.debug.assert(index < driven.ctx.?.stream.?.kept_calls.len);
+    const session = context.session;
+    std.debug.assert(!context.handed_off);
+    std.debug.assert(session.batch == null);
+    std.debug.assert(index < session.run_context.?.stream.?.kept_calls.len);
     std.debug.assert(!agent.abort.isSet());
-    driven.batch = Session.Batch.init(session, &driven.ctx.?, index) catch return .out_of_memory;
-    const batch = &driven.batch.?;
+    session.batch = Session.Batch.init(session, index) catch return .out_of_memory;
+    const batch = &session.batch.?;
     if (session.parent == null) {
         // An action that came after the last call ended is not for this one. Drop it
         // before tool_start publishes this call's actions, so no new action is dropped.
@@ -1525,51 +1522,50 @@ fn startCalls(self: *Owner, driven: *Driven, index: u32) ?Run.Event {
         // ziglint-ignore: Z026
         session.sendStart(batch.stream, call) catch {};
     }
-    driven.handed_off = true;
+    context.handed_off = true;
     session.out = null;
-    self.workers.concurrent(agent.io, workBatch, .{driven}) catch {
+    self.workers.concurrent(agent.io, workBatch, .{context}) catch {
         const text = "not run: no task is free to run the call";
         for (batch.results) |*outcome| outcome.result = tools.plainResult(outcome.arena.allocator(), text, true);
-        driven.handed_off = false;
-        return self.recordCalls(driven);
+        context.handed_off = false;
+        return self.recordCalls(context);
     };
     self.working += 1;
     return null;
 }
 
-fn recordCalls(self: *Owner, driven: *Driven) Run.Event {
-    const session = driven.session;
-    var batch = driven.batch.?;
-    driven.batch = null;
+fn recordCalls(self: *Owner, context: *SessionContext) Run.Event {
+    const session = context.session;
+    var batch = session.batch.?;
+    session.batch = null;
     defer batch.deinit();
     session.out = self.ownSink();
     session.recordBatch(&batch) catch return .out_of_memory;
     return .{ .called = @intCast(batch.calls.len) };
 }
 
-fn workerAnswered(self: *Owner, driven: *Driven, event: Run.Event) void {
-    std.debug.assert(driven.handed_off);
-    driven.handed_off = false;
-    driven.session.out = self.ownSink();
+fn workerAnswered(self: *Owner, context: *SessionContext, event: Run.Event) void {
+    std.debug.assert(context.handed_off);
+    context.handed_off = false;
+    context.session.out = self.ownSink();
     // The reply goes to the session file in this step, or is dropped.
-    if (driven == &self.root and event == .streamed) self.streaming.clear(self.agent.gpa);
-    if (driven.run == null) return self.compacted(event);
-    if (self.agent.abort.isSet() and !driven.run.?.interrupted and event != .out_of_memory) {
-        if (!self.advance(driven, .interrupt)) return;
+    if (context == &self.root and event == .streamed) self.streaming.clear(self.agent.gpa);
+    if (context.run == null) return self.compacted(event);
+    if (self.agent.abort.isSet() and !context.run.?.interrupted and event != .out_of_memory) {
+        if (!self.advance(context, .interrupt)) return;
     }
     var next = event;
-    if (driven == &self.root and next == .streamed and next.streamed == .finished) {
+    if (context == &self.root and next == .streamed and next.streamed == .finished) {
         next.streamed.finished.events_pending = self.pending_events.items.len > 0;
     }
-    _ = self.advance(driven, next);
+    _ = self.advance(context, next);
 }
 
 /// Ends a manual compaction.
 fn compacted(self: *Owner, event: Run.Event) void {
     const root = &self.root;
     if (event == .out_of_memory) return self.endRun(root, .out_of_memory);
-    const context = &root.ctx.?;
-    _ = root.session.execute(context, .record_summary) catch return self.endRun(root, .out_of_memory);
+    _ = root.session.execute(.record_summary) catch return self.endRun(root, .out_of_memory);
     if (self.agent.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
     self.endRun(root, .done);
 }
@@ -1583,27 +1579,26 @@ fn checkModelAgain(self: *Owner) void {
     }
 }
 
-fn checkModel(self: *Owner, driven: *Driven) void {
-    const run = driven.run orelse return;
+fn checkModel(self: *Owner, context: *SessionContext) void {
+    const run = context.run orelse return;
     if (run.state != .waiting_model) return;
-    _ = self.advance(driven, .{ .model = driven.session.checkModel(&driven.ctx.?) });
+    _ = self.advance(context, .{ .model = context.session.checkModel() });
 }
 
-fn endRun(self: *Owner, driven: *Driven, outcome: Run.Outcome) void {
+fn endRun(self: *Owner, context: *SessionContext, outcome: Run.Outcome) void {
     const agent = self.agent;
-    std.debug.assert(!driven.handed_off);
-    driven.run = null;
-    driven.session.release(&driven.ctx.?);
-    driven.session.out = null;
-    driven.ctx = null;
-    if (driven.spawn) |spawn| {
+    std.debug.assert(!context.handed_off);
+    context.run = null;
+    context.session.release();
+    context.session.out = null;
+    if (context.spawn) |spawn| {
         for (self.children.items, 0..) |child, index| {
-            if (child == driven) {
+            if (child == context) {
                 _ = self.children.swapRemove(index);
                 break;
             }
         } else unreachable;
-        agent.gpa.destroy(driven);
+        agent.gpa.destroy(context);
         return endSpawn(spawn, outcome);
     }
     if (outcome == .out_of_memory) self.sendNotice(.err, "out of memory");
@@ -1627,7 +1622,7 @@ fn sendOwn(ctx: *anyopaque, message: protocol.core.Message) bool {
 
 fn startCompact(self: *Owner, args_json: []const u8) bool {
     std.debug.assert(!self.running);
-    std.debug.assert(self.root.ctx == null);
+    std.debug.assert(self.root.session.run_context == null);
     const agent = self.agent;
     const Args = struct { instructions: []const u8 = "" };
     var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
@@ -1640,7 +1635,7 @@ fn startCompact(self: *Owner, args_json: []const u8) bool {
     ) catch .{};
     const instructions = agent.gpa.dupe(u8, args.instructions) catch return false;
     agent.abort.reset();
-    self.root.ctx = .{
+    self.root.session.run_context = .{
         .waited = null,
         .now = agent.root.chosen(),
         .prompt_arena = .init(agent.gpa),

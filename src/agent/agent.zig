@@ -144,7 +144,7 @@ pub const Agent = struct {
         /// A worker's answer to a command.
         run: Owner.Answer,
         /// A turn's calls ended.
-        calls_ended: *Owner.Driven,
+        calls_ended: *Owner.SessionContext,
         /// A subagent waits for the owner to drive its run.
         spawn: *Spawn,
         /// An event for the model. The owner owns it.
@@ -5206,8 +5206,8 @@ const OneFailure = struct {
 
 /// Drives `session`'s run on the test's task until it ends.
 fn driveRun(session: *Session) !void {
-    var ctx: Session.RunContext = .{ .waited = null, .prompt_arena = .init(session.agent.gpa) };
-    defer session.release(&ctx);
+    session.run_context = .{ .waited = null, .prompt_arena = .init(session.agent.gpa) };
+    defer session.release();
     var run: Run = .{};
     var buffer: [Run.max_commands]Run.Command = undefined;
     var out: Run.Commands = .initBuffer(&buffer);
@@ -5219,9 +5219,9 @@ fn driveRun(session: *Session) !void {
                     .done => {},
                     .out_of_memory => error.OutOfMemory,
                 },
-                .call => |index| callBatch(session, &ctx, index),
+                .call => |index| callBatch(session, index),
                 .add_prompts, .add_events => null,
-                else => session.execute(&ctx, command) catch .out_of_memory,
+                else => session.execute(command) catch .out_of_memory,
             };
             if (answer) |found| break found;
         } else unreachable;
@@ -5230,8 +5230,8 @@ fn driveRun(session: *Session) !void {
     }
 }
 
-fn callBatch(session: *Session, ctx: *const Session.RunContext, index: u32) Run.Event {
-    var batch: Session.Batch = Session.Batch.init(session, ctx, index) catch return .out_of_memory;
+fn callBatch(session: *Session, index: u32) Run.Event {
+    var batch: Session.Batch = Session.Batch.init(session, index) catch return .out_of_memory;
     defer batch.deinit();
     for (batch.calls) |call| {
         // ziglint-ignore: Z026

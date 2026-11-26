@@ -57,6 +57,10 @@ quiet: bool = false,
 seen: tools.Seen,
 /// Takes the session's messages for the UI. Null uses the agent's sink.
 out: ?UiSink = null,
+/// The data of the run in progress. Null between runs.
+run_context: ?RunContext = null,
+/// The calls that run now.
+batch: ?Batch = null,
 
 pub fn deinit(self: *Session) void {
     const gpa = self.agent.gpa;
@@ -200,12 +204,15 @@ pub const Summarized = struct {
     at: u32,
 };
 
-pub fn release(self: *Session, ctx: *RunContext) void {
+/// Frees the data of the run in progress.
+pub fn release(self: *Session) void {
     const gpa = self.agent.gpa;
+    const ctx = &self.run_context.?;
     endStream(ctx);
     ctx.prompt_arena.deinit();
     gpa.free(ctx.instructions);
     if (ctx.summary) |summary| if (summary.text) |text| gpa.free(text);
+    self.run_context = null;
 }
 
 fn endStream(ctx: *RunContext) void {
@@ -216,10 +223,11 @@ fn endStream(ctx: *RunContext) void {
 /// Runs one `Run.Command`. Returns the run's next event when the command
 /// has an answer. The owner runs `call`, `add_prompts`,
 /// `add_events` and `end` itself.
-pub fn execute(self: *Session, ctx: *RunContext, command: Run.Command) !?Run.Event {
+pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
+    const ctx = &self.run_context.?;
     const agent = self.agent;
     switch (command) {
-        .check_model => return .{ .model = self.checkModel(ctx) },
+        .check_model => return .{ .model = self.checkModel() },
         .record_selection => self.recordSelection(ctx.now),
         .compact => |why| {
             const ok = try self.summarize(ctx, why);
@@ -270,7 +278,8 @@ pub fn execute(self: *Session, ctx: *RunContext, command: Run.Command) !?Run.Eve
 }
 
 /// The selected model, or `pending` while its catalog has not come.
-pub fn checkModel(self: *Session, ctx: *RunContext) Run.Model {
+pub fn checkModel(self: *Session) Run.Model {
+    const ctx = &self.run_context.?;
     const agent = self.agent;
     // Selection changes apply on the next request.
     const now = self.chosen();
@@ -529,8 +538,9 @@ pub const Batch = struct {
     };
 
     /// The calls from `index` on in the current reply that run together.
-    pub fn init(session: *Session, ctx: *const RunContext, index: u32) !Batch {
+    pub fn init(session: *Session, index: u32) !Batch {
         const gpa = session.agent.gpa;
+        const ctx = &session.run_context.?;
         const stream = &ctx.stream.?;
         const rest = stream.kept_calls[index..];
         const calls = rest[0..session.together(rest)];
