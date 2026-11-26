@@ -26,10 +26,6 @@ auto_failed: bool = false,
 /// Set when the current request was compacted after it was too long. Until a
 /// reply finishes, neither kind of compaction runs again.
 overflowed: bool = false,
-compacting: Compaction = .auto,
-calls: u32 = 0,
-/// Index of the first unfinished call.
-next: u32 = 0,
 /// Retries already used for the current request. Resets on a finished reply.
 retries: u8 = 0,
 /// Maximum automatic retries per request.
@@ -44,11 +40,11 @@ pub const max_commands = 8;
 
 pub const Commands = std.ArrayList(Command);
 
-pub const State = enum {
+pub const State = union(enum) {
     /// Waits for the selected model's catalog.
     waiting_model,
     /// Waits for the conversation summary.
-    compacting,
+    compacting: enum { auto, overflow },
     /// Waits while servers connect and list their tools.
     waiting_tools,
     /// Waits for the `before_request` hooks.
@@ -58,7 +54,11 @@ pub const State = enum {
     /// Waits before retrying a transient stream failure.
     retrying,
     /// Waits for the reply's calls, in order.
-    calling,
+    calling: struct {
+        calls: u32,
+        /// Index of the first unfinished call.
+        next: u32 = 0,
+    },
     done,
 };
 
@@ -248,18 +248,20 @@ fn modelKnown(self: *Run, model: Model, out: *Commands) void {
     }
 }
 
-fn compact(self: *Run, why: Compaction, out: *Commands) void {
-    self.state = .compacting;
-    self.compacting = why;
-    out.appendAssumeCapacity(.{ .compact = why });
+fn compact(self: *Run, why: @FieldType(State, "compacting"), out: *Commands) void {
+    self.state = .{ .compacting = why };
+    out.appendAssumeCapacity(.{ .compact = switch (why) {
+        .auto => .auto,
+        .overflow => .overflow,
+    } });
 }
 
 fn compacted(self: *Run, result: @FieldType(Event, "compacted"), out: *Commands) void {
-    assert(self.state == .compacting);
+    const why = self.state.compacting;
     // A failed or interrupted summary request was billed too.
     out.appendAssumeCapacity(.record_summary);
     if (self.interrupted) return self.stop(out);
-    switch (self.compacting) {
+    switch (why) {
         .auto => {
             if (result == .failed) self.auto_failed = true;
             self.waitTools(out);
@@ -268,7 +270,6 @@ fn compacted(self: *Run, result: @FieldType(Event, "compacted"), out: *Commands)
             .ok => self.requestModel(out),
             .failed => self.finish(.done, out),
         },
-        .manual => unreachable,
     }
 }
 
@@ -346,22 +347,21 @@ fn replied(self: *Run, reply: @FieldType(Streamed, "finished"), out: *Commands) 
         out.appendAssumeCapacity(.{ .notice = .token_limit });
         return self.finish(.done, out);
     }
-    self.state = .calling;
-    self.calls = reply.calls;
-    self.next = 0;
+    self.state = .{ .calling = .{ .calls = reply.calls } };
     out.appendAssumeCapacity(.{ .call = 0 });
 }
 
 fn callsEnded(self: *Run, count: u32, out: *Commands) void {
-    assert(self.state == .calling);
+    var calling = self.state.calling;
     assert(count > 0 or self.interrupted);
-    assert(self.next + count <= self.calls);
-    self.next += count;
+    assert(calling.next + count <= calling.calls);
+    calling.next += count;
+    self.state = .{ .calling = calling };
     if (self.interrupted) {
-        if (self.next < self.calls) out.appendAssumeCapacity(.{ .skip_calls = self.next });
+        if (calling.next < calling.calls) out.appendAssumeCapacity(.{ .skip_calls = calling.next });
         return self.stop(out);
     }
-    if (self.next < self.calls) return out.appendAssumeCapacity(.{ .call = self.next });
+    if (calling.next < calling.calls) return out.appendAssumeCapacity(.{ .call = calling.next });
     self.requestModel(out);
 }
 
