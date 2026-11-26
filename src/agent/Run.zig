@@ -116,8 +116,6 @@ pub const Command = union(enum) {
     compact: Compaction,
     /// Records the summary's usage, and the summary when it came.
     record_summary,
-    /// Cancels the state's worker. Its answer still comes.
-    cancel,
     /// Answers with `tools_ready`.
     wait_tools,
     /// Adds the user's steered prompts to the history.
@@ -182,6 +180,7 @@ pub fn handle(self: *Run, event: Event, out: *Commands) void {
         .compacted => |result| self.compacted(result, out),
         .tools_ready => {
             assert(self.state == .waiting_tools);
+            if (self.interrupted) return self.stop(out);
             self.state = .preparing;
             out.appendAssumeCapacity(.add_prompts);
             out.appendAssumeCapacity(.prepare);
@@ -215,19 +214,13 @@ fn interrupt(self: *Run, out: *Commands) void {
     if (self.interrupted) return;
     self.interrupted = true;
     switch (self.state) {
-        .waiting_model, .waiting_tools => self.stop(out),
-        .compacting, .preparing, .streaming, .retrying, .calling => out.appendAssumeCapacity(.cancel),
+        .waiting_model => self.stop(out),
+        .waiting_tools, .compacting, .preparing, .streaming, .retrying, .calling => {},
         .done => unreachable,
     }
 }
 
 fn fail(self: *Run, out: *Commands) void {
-    switch (self.state) {
-        .waiting_model, .waiting_tools, .done => {},
-        .compacting, .preparing, .streaming, .retrying, .calling => if (!self.interrupted) out.appendAssumeCapacity(
-            .cancel,
-        ),
-    }
     if (self.state == .streaming or self.unkept_reply) out.appendAssumeCapacity(.drop_shown);
     self.unkept_reply = false;
     self.finish(.out_of_memory, out);
@@ -567,11 +560,11 @@ test "a retryable failure retries up to max_retries, resets after success, and s
         .{ retryable, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .{ .end = .done } } },
     });
 
-    // Interrupting while waiting to retry cancels the wait and finishes interrupted.
+    // An interrupt during the retry wait ends the turn when the wait ends.
     var interrupted_wait: Run = .{ .max_retries = 2 };
     try expectSteps(&interrupted_wait, &to_stream ++ [_]Step{
         .{ retryable, &.{ .record_usage, .drop_shown, .discard_stream, .{ .wait_retry = 1 } } },
-        .{ .interrupt, &.{.cancel} },
+        .{ .interrupt, &.{} },
         .{ .retried, &.{ .{ .notice = .interrupted }, .{ .end = .done } } },
     });
 }
@@ -584,48 +577,49 @@ test "an interrupt ends the turn at once when no worker runs" {
         .{ .interrupt, &interrupted },
         .{ .interrupt, &.{} },
     });
+}
+
+test "an interrupt ends the turn after the worker answers" {
+    const interrupted = [_]Command{ .{ .notice = .interrupted }, .{ .end = .done } };
     var tools: Run = .{};
     try expectSteps(&tools, &.{
         .{ ready, &.{ .record_selection, .wait_tools } },
-        .{ .interrupt, &interrupted },
+        .{ .interrupt, &.{} },
+        .{ .tools_ready, &interrupted },
     });
-}
-
-test "an interrupt cancels the worker and ends the turn once the worker ended" {
-    const interrupted = [_]Command{ .{ .notice = .interrupted }, .{ .end = .done } };
     var compacting: Run = .{};
     try expectSteps(&compacting, &.{
         .{ .{ .model = .{ .ready = .{ .over_limit = true } } }, &.{ .record_selection, .{ .compact = .auto } } },
-        .{ .interrupt, &.{.cancel} },
+        .{ .interrupt, &.{} },
         .{ .{ .compacted = .ok }, &([_]Command{.record_summary} ++ interrupted) },
     });
     var preparing: Run = .{};
     try expectSteps(&preparing, &to_stream[0..2].* ++ [_]Step{
-        .{ .interrupt, &.{.cancel} },
+        .{ .interrupt, &.{} },
         .{ .prepared, &interrupted },
     });
     var streaming: Run = .{};
     try expectSteps(&streaming, &to_stream ++ [_]Step{
-        .{ .interrupt, &.{.cancel} },
+        .{ .interrupt, &.{} },
         .{ .interrupt, &.{} },
         .{ finished(.tool_calls, 2), &([_]Command{ .record_usage, .drop_shown } ++ interrupted) },
     });
     var calling: Run = .{};
     try expectSteps(&calling, &to_stream ++ [_]Step{
         .{ finished(.tool_calls, 3), &.{ .record_usage, .keep_reply, .{ .call = 0 } } },
-        .{ .interrupt, &.{.cancel} },
+        .{ .interrupt, &.{} },
         .{ .{ .called = 1 }, &([_]Command{.{ .skip_calls = 1 }} ++ interrupted) },
     });
     var last: Run = .{};
     try expectSteps(&last, &to_stream ++ [_]Step{
         .{ finished(.tool_calls, 1), &.{ .record_usage, .keep_reply, .{ .call = 0 } } },
-        .{ .interrupt, &.{.cancel} },
+        .{ .interrupt, &.{} },
         .{ .{ .called = 1 }, &interrupted },
     });
     var unstarted: Run = .{};
     try expectSteps(&unstarted, &to_stream ++ [_]Step{
         .{ finished(.tool_calls, 2), &.{ .record_usage, .keep_reply, .{ .call = 0 } } },
-        .{ .interrupt, &.{.cancel} },
+        .{ .interrupt, &.{} },
         .{ .{ .called = 0 }, &([_]Command{.{ .skip_calls = 0 }} ++ interrupted) },
     });
 }
@@ -637,18 +631,18 @@ test "out of memory ends the turn and drops the calls shown during the stream" {
     });
     var streaming: Run = .{};
     try expectSteps(&streaming, &to_stream ++ [_]Step{
-        .{ .out_of_memory, &.{ .cancel, .drop_shown, .{ .end = .out_of_memory } } },
+        .{ .out_of_memory, &.{ .drop_shown, .{ .end = .out_of_memory } } },
     });
     var calling: Run = .{};
     try expectSteps(&calling, &to_stream ++ [_]Step{
         .{ finished(.tool_calls, 2), &.{ .record_usage, .keep_reply, .{ .call = 0 } } },
-        .{ .out_of_memory, &.{ .cancel, .drop_shown, .{ .end = .out_of_memory } } },
+        .{ .out_of_memory, &.{ .drop_shown, .{ .end = .out_of_memory } } },
     });
     var mid_calling: Run = .{};
     try expectSteps(&mid_calling, &to_stream ++ [_]Step{
         .{ finished(.tool_calls, 2), &.{ .record_usage, .keep_reply, .{ .call = 0 } } },
         .{ .{ .called = 1 }, &.{.{ .call = 1 }} },
-        .{ .out_of_memory, &.{ .cancel, .{ .end = .out_of_memory } } },
+        .{ .out_of_memory, &.{ .{ .end = .out_of_memory } } },
     });
     var waiting: Run = .{};
     try expectSteps(&waiting, &.{

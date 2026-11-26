@@ -215,7 +215,7 @@ fn endStream(ctx: *RunContext) void {
 
 /// Runs one `Run.Command`. Returns the run's next event when the command
 /// has an answer. The owner runs `call`, `add_prompts`,
-/// `add_events`, `cancel` and `end` itself.
+/// `add_events` and `end` itself.
 pub fn execute(self: *Session, ctx: *RunContext, command: Run.Command) !?Run.Event {
     const agent = self.agent;
     switch (command) {
@@ -263,7 +263,7 @@ pub fn execute(self: *Session, ctx: *RunContext, command: Run.Command) !?Run.Eve
         },
         .skip_calls => |index| try self.skipRemaining(&ctx.stream.?, index),
         .notice => |problem| self.showProblem(ctx, problem),
-        .call, .add_prompts, .add_events, .cancel, .end => unreachable,
+        .call, .add_prompts, .add_events, .end => unreachable,
     }
     return null;
 }

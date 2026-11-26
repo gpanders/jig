@@ -5211,7 +5211,7 @@ fn driveRun(session: *Session) !void {
                     .out_of_memory => error.OutOfMemory,
                 },
                 .call => |index| callBatch(session, &ctx, index),
-                .add_prompts, .add_events, .cancel => null,
+                .add_prompts, .add_events => null,
                 else => session.execute(&ctx, command) catch .out_of_memory,
             };
             if (answer) |found| break found;

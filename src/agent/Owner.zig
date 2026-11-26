@@ -1444,7 +1444,6 @@ fn execute(self: *Owner, driven: *Driven, commands: []const Run.Command) ?Step {
         .add_events => if (driven == &self.conversation) {
             self.addEvents() catch return .{ .next = .out_of_memory };
         },
-        .cancel => {},
         .end => |outcome| {
             self.endRun(driven, outcome);
             return .ended;
