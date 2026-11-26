@@ -3737,7 +3737,7 @@ test "a request that the provider refused for its size compacts once and goes ag
 
     try harness.run("first");
     try harness.run("second");
-    try testing.expect(hasNotice(&harness, "HTTP 400: prompt is too long"));
+    try testing.expect(!hasNotice(&harness, "HTTP 400: prompt is too long"));
     try testing.expect(hasNotice(&harness, "compacted"));
     try expectMessages(&.{ .{ .summary = "the summary" }, .{ .user = "second" } }, harness.request(3).messages);
 }

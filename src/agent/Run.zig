@@ -300,11 +300,11 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
                 out.appendAssumeCapacity(.{ .wait_retry = self.retries });
                 return;
             }
-            out.appendAssumeCapacity(.{ .notice = .provider_error });
             if (failed.overflow and !self.overflowed) {
                 self.overflowed = true;
                 return self.compact(.overflow, out);
             }
+            out.appendAssumeCapacity(.{ .notice = .provider_error });
             self.finish(.done, out);
         },
         .finished => |reply| {
@@ -506,7 +506,7 @@ test "a too-long request compacts once and asks again" {
     var run: Run = .{};
     const overflow: Event = .{ .streamed = .{ .failed = .{ .overflow = true } } };
     try expectSteps(&run, &to_stream ++ [_]Step{
-        .{ overflow, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .{ .compact = .overflow } } },
+        .{ overflow, &.{ .record_usage, .drop_shown, .{ .compact = .overflow } } },
         .{ .{ .compacted = .ok }, &.{ .record_summary, .add_events, .check_model } },
     } ++ to_stream ++ [_]Step{
         .{ overflow, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .{ .end = .done } } },
@@ -518,7 +518,7 @@ test "compaction is allowed again on a later turn after overflow compaction" {
     const overflow: Event = .{ .streamed = .{ .failed = .{ .overflow = true } } };
     const over: Event = .{ .model = .{ .ready = .{ .over_limit = true } } };
     try expectSteps(&run, &to_stream ++ [_]Step{
-        .{ overflow, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .{ .compact = .overflow } } },
+        .{ overflow, &.{ .record_usage, .drop_shown, .{ .compact = .overflow } } },
         .{ .{ .compacted = .ok }, &.{ .record_summary, .add_events, .check_model } },
         .{ over, &.{ .record_selection, .wait_tools } },
         .{ .tools_ready, &.{ .add_prompts, .prepare } },
@@ -529,7 +529,7 @@ test "compaction is allowed again on a later turn after overflow compaction" {
         .{ .{ .compacted = .ok }, &.{ .record_summary, .wait_tools } },
         .{ .tools_ready, &.{ .add_prompts, .prepare } },
         .{ .prepared, &.{.stream} },
-        .{ overflow, &.{ .record_usage, .drop_shown, .{ .notice = .provider_error }, .{ .compact = .overflow } } },
+        .{ overflow, &.{ .record_usage, .drop_shown, .{ .compact = .overflow } } },
     });
 }
 
