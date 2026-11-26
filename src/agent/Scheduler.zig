@@ -167,13 +167,15 @@ const RunningCall = struct {
     }
 };
 
-pub fn main(core: *Core) void {
+pub fn main(core: *Core, root: Session) void {
+    var root_session = root;
+    defer root_session.deinit();
     var buffer: [Core.max_queued][]const u8 = undefined;
     var self: Scheduler = .{
         .core = core,
         .queued = .initBuffer(&buffer),
         .display = core.activity_display,
-        .root = .{ .session = &core.root },
+        .root = .{ .session = &root_session },
     };
     std.debug.assert(self.display.current() == null);
     defer self.children.deinit(core.gpa);

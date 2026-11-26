@@ -90,9 +90,9 @@ pub const Core = struct {
     own_spill: ?tools.Context.Spill = null,
     on_session: ?SessionChange = null,
     restart: ?Restart,
-    /// The root session of the agent tree. Only the scheduler uses it, or a
-    /// worker during one of the scheduler's jobs.
-    root: Session,
+    /// The root session of the agent tree, until `start` moves it to the
+    /// scheduler.
+    root: ?Session,
     compaction: compaction.Settings,
     /// Per-model usage for this session. Guarded by `usage_lock` along with `last`.
     used: models.Used = .{},
@@ -517,7 +517,7 @@ pub const Core = struct {
         if (options.last_request) |last| {
             const total = last.usage.total();
             const index = models.indexOf(options.models, last.model);
-            self.root.context_tokens = total;
+            self.root.?.context_tokens = total;
             self.keepLast(last.model, last.usage, .{
                 .tokens = total,
                 .window = if (index) |at| options.models[at].context_window else 0,
@@ -530,7 +530,8 @@ pub const Core = struct {
     /// the prompts they submit. No UI is attached yet.
     pub fn start(self: *Core) !void {
         errdefer self.stop();
-        self.scheduler_task = try self.io.concurrent(Scheduler.main, .{self});
+        self.scheduler_task = try self.io.concurrent(Scheduler.main, .{ self, self.root.? });
+        self.root = null;
         if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
     }
 
@@ -696,7 +697,7 @@ pub const Core = struct {
         };
         self.bindings.changed = null;
         actions.freeList(self.gpa, self.available);
-        self.root.deinit();
+        if (self.root) |*root| root.deinit();
         self.releaseOwnSession();
         self.gpa.free(self.session_id);
         self.gpa.free(self.cwd);
@@ -1941,7 +1942,7 @@ test "the agent records the conversation, the usage and the selection in its jou
     const loaded = try loadSession(tmp.dir);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(4, loaded.history.len);
-    try testing.expectEqualDeep(harness.core.root.history.items, loaded.history);
+    try testing.expectEqualStrings("done", loaded.history[3].assistant.text);
     try testing.expectEqualStrings("hm", loaded.history[1].assistant.thinking);
     try testing.expectEqualStrings("[1]", loaded.history[1].assistant.state.?.json);
     try testing.expectEqual(0, loaded.added);
@@ -4064,7 +4065,6 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
         try testing.expect(!std.mem.eql(u8, saved_other_id, harness.core.session_id));
         try testing.expectEqual(@as(usize, sessions.id_len), harness.core.session_id.len);
         try testing.expectEqualStrings(harness.core.session_id, tracker.last[0..tracker.len]);
-        try testing.expectEqual(@as(usize, 0), harness.core.root.history.items.len);
     }
 
     // A prompt on the new session has empty prior history (only the new prompt).
@@ -4088,11 +4088,13 @@ test "new_session in unrecorded mode clears history and rotates affinity" {
 
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "hello") }));
     try harness.log.waitFor(.agent_end, 1);
-    try testing.expectEqual(@as(usize, 2), harness.core.root.history.items.len);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
-    try testing.expectEqual(@as(usize, 0), harness.core.root.history.items.len);
     try testing.expect(!std.mem.eql(u8, first_affinity, harness.core.affinityId()));
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "again") }));
+    try harness.log.waitFor(.agent_end, 2);
+    try testing.expectEqual(1, harness.request(1).messages.len);
 }
 
 test "run_action invokes core and custom extension actions by name and supports binding" {
@@ -5094,6 +5096,7 @@ test "interrupted subagent returns partial reply with notice and ends run" {
             .finish = .tool_calls,
         },
         .{ .text = &.{"half"}, .wait_for_abort = true },
+        .{ .text = &.{"ok"} },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
@@ -5106,12 +5109,14 @@ test "interrupted subagent returns partial reply with notice and ends run" {
     try harness.interrupt();
     try harness.log.waitFor(.agent_end, 1);
 
-    const history = harness.core.root.history.items;
+    try testing.expectEqual(1, harness.log.count(.notice));
+
+    try harness.run("next");
+    const sent = harness.request(2).messages;
     try testing.expectEqualStrings(
         "half\n\n[the user interrupted the subagent]",
-        history[history.len - 1].tool_result.text,
+        sent[sent.len - 2].tool_result.text,
     );
-    try testing.expectEqual(1, harness.log.count(.notice));
 }
 
 test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
@@ -5263,12 +5268,14 @@ test "allocation failure during a run leaks nothing" {
 
         core.out = log.sink();
         const prompt = gpa.dupe(u8, "go") catch continue;
-        core.root.addPrompt(prompt) catch continue;
-        driveRun(&core.root) catch |err| {
+        // The scheduler never starts, so the root session stays with the core.
+        const root = &core.root.?;
+        root.addPrompt(prompt) catch continue;
+        driveRun(root) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
-        const history = core.root.history.items;
+        const history = root.history.items;
         try testing.expectEqual(4, history.len);
         try expectMessages(
             &.{.{ .assistant = .{ .text = "ab", .tool_calls = &.{toolCall("call-1", "nope", "{}")} } }},
@@ -7068,6 +7075,7 @@ test "retryable mid-stream failure discards partial output, retries and succeeds
             .text = &.{"complete"},
             .usage = .{ .input = 10, .output = 4 },
         },
+        .{ .text = &.{"ok"} },
     });
     defer harness.deinit();
 
@@ -7093,7 +7101,9 @@ test "retryable mid-stream failure discards partial output, retries and succeeds
     const discard = harness.log.events.items[6].stream_discard;
     try testing.expectEqual(@as(usize, "half".len), discard.text);
     try testing.expectEqual(@as(usize, "half thought".len), discard.thinking);
-    try testing.expectEqualStrings("complete", harness.core.root.history.items[1].assistant.text);
+
+    try harness.run("next");
+    try testing.expectEqualStrings("complete", harness.request(2).messages[1].assistant.text);
 }
 
 test "retryable failure stops immediately when Retry-After exceeds cap or retries are exhausted" {
