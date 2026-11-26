@@ -39,10 +39,10 @@ restarting: ?Restarting = null,
 queued: std.ArrayList([]const u8),
 /// Active prompt run or compaction.
 running: bool = false,
-/// The root session's run.
-root: SessionContext,
-/// The subagents' runs.
-children: std.ArrayList(*SessionContext) = .empty,
+/// The agent at the root of the tree.
+root: Agent,
+/// The subagents.
+children: std.ArrayList(*Agent) = .empty,
 /// The root session's reply so far, as sent to the UI, for a replay.
 streaming: Streaming = .{},
 /// Pending model's full name as selected when the run started. Replacing it
@@ -115,8 +115,8 @@ const Restarting = struct {
 
 pub const Reply = struct { id: protocol.RequestId, to: UiSink };
 
-/// The scheduler's state for one session's run.
-pub const SessionContext = struct {
+/// One agent of the tree: its session and the state of its run.
+pub const Agent = struct {
     /// Null while a worker holds the session.
     session: ?*Session,
     run: ?Run = null,
@@ -146,8 +146,8 @@ const Streaming = struct {
     }
 };
 
-/// A session that a worker gives back, and the context it came from.
-pub const Returned = struct { context: *SessionContext, session: *Session };
+/// A session that a worker gives back, and the agent it belongs to.
+pub const Returned = struct { agent: *Agent, session: *Session };
 
 /// A worker's answer to one of the returned session's jobs.
 pub const Answer = struct { returned: Returned, event: Run.Event };
@@ -218,12 +218,12 @@ pub fn main(core: *Core) void {
             .run => |answered| {
                 self.working -= 1;
                 self.restore(answered.returned);
-                self.workerAnswered(answered.returned.context, answered.event);
+                self.workerAnswered(answered.returned.agent, answered.event);
             },
             .calls_ended => |returned| {
                 self.working -= 1;
                 self.restore(returned);
-                self.workerAnswered(returned.context, recordCalls(returned.context));
+                self.workerAnswered(returned.agent, recordCalls(returned.agent));
             },
             .spawn => |spawn| self.startChild(spawn),
             .end => {
@@ -1384,7 +1384,7 @@ fn startChild(self: *Scheduler, spawn: *Core.Spawn) void {
     if (self.core.abort.isSet()) return endSpawn(spawn, .done);
     const gpa = self.core.gpa;
     self.children.ensureUnusedCapacity(gpa, 1) catch return endSpawn(spawn, .out_of_memory);
-    const child = gpa.create(SessionContext) catch return endSpawn(spawn, .out_of_memory);
+    const child = gpa.create(Agent) catch return endSpawn(spawn, .out_of_memory);
     child.* = .{
         .session = spawn.session,
         .run = .{ .max_retries = self.core.retry.max_retries },
@@ -1407,17 +1407,17 @@ const Step = union(enum) {
     ended,
 };
 
-/// Advances `context` through `initial` (or `begin` when null). Returns false
-/// if the run ended (and `context` was freed for a subagent).
-fn advance(self: *Scheduler, context: *SessionContext, initial: ?Run.Event) bool {
+/// Advances `agent` through `initial` (or `begin` when null). Returns false
+/// if the run ended (and `agent` was freed for a subagent).
+fn advance(self: *Scheduler, agent: *Agent, initial: ?Run.Event) bool {
     var buffer: [Run.max_commands]Run.Command = undefined;
     var out: Run.Commands = .initBuffer(&buffer);
-    if (initial) |event| context.run.?.handle(event, &out) else context.run.?.begin(&out);
-    while (self.execute(context, out.items)) |step| {
+    if (initial) |event| agent.run.?.handle(event, &out) else agent.run.?.begin(&out);
+    while (self.execute(agent, out.items)) |step| {
         switch (step) {
             .next => |event| {
                 out.clearRetainingCapacity();
-                context.run.?.handle(event, &out);
+                agent.run.?.handle(event, &out);
             },
             .ended => return false,
         }
@@ -1425,41 +1425,41 @@ fn advance(self: *Scheduler, context: *SessionContext, initial: ?Run.Event) bool
     return true;
 }
 
-fn execute(self: *Scheduler, context: *SessionContext, commands: []const Run.Command) ?Step {
+fn execute(self: *Scheduler, agent: *Agent, commands: []const Run.Command) ?Step {
     for (commands) |command| switch (command) {
         .compact, .wait_tools, .prepare, .stream, .wait_retry => {
-            if (self.runCommand(context, command)) |event| return .{ .next = event };
+            if (self.runCommand(agent, command)) |event| return .{ .next = event };
             return null;
         },
         .call => |index| {
-            if (self.startCalls(context, index)) |event| return .{ .next = event };
+            if (self.startCalls(agent, index)) |event| return .{ .next = event };
             return null;
         },
         .add_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
-            if (context == &self.root and !self.core.abort.isSet()) {
-                context.session.?.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
+            if (agent == &self.root and !self.core.abort.isSet()) {
+                agent.session.?.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
             }
         },
-        .add_events => if (context == &self.root) {
+        .add_events => if (agent == &self.root) {
             self.addEvents() catch return .{ .next = .out_of_memory };
         },
         .end => |outcome| {
-            self.endRun(context, outcome);
+            self.endRun(agent, outcome);
             return .ended;
         },
-        else => if (context.session.?.execute(command) catch return .{ .next = .out_of_memory }) |event| {
+        else => if (agent.session.?.execute(command) catch return .{ .next = .out_of_memory }) |event| {
             return .{ .next = event };
         },
     };
     return null;
 }
 
-fn runCommand(self: *Scheduler, context: *SessionContext, command: Run.Command) ?Run.Event {
+fn runCommand(self: *Scheduler, agent: *Agent, command: Run.Command) ?Run.Event {
     const io = self.core.io;
-    const session = handOff(context);
-    self.workers.concurrent(io, worker, .{ context, session, command }) catch {
-        self.restore(.{ .context = context, .session = session });
+    const session = handOff(agent);
+    self.workers.concurrent(io, worker, .{ agent, session, command }) catch {
+        self.restore(.{ .agent = agent, .session = session });
         session.notify(.err, "no task is free to run the request");
         return .out_of_memory;
     };
@@ -1467,37 +1467,37 @@ fn runCommand(self: *Scheduler, context: *SessionContext, command: Run.Command) 
     return null;
 }
 
-/// Moves `context`'s session to a worker. The scheduler cannot reach it until
+/// Moves `agent`'s session to a worker. The scheduler cannot reach it until
 /// `restore` puts it back.
-fn handOff(context: *SessionContext) *Session {
-    const session = context.session.?;
-    context.session = null;
+fn handOff(agent: *Agent) *Session {
+    const session = agent.session.?;
+    agent.session = null;
     // The worker sends through the core's sink. The scheduler's sink is for the scheduler's task.
     session.out = null;
     return session;
 }
 
 fn restore(self: *Scheduler, returned: Returned) void {
-    std.debug.assert(returned.context.session == null);
+    std.debug.assert(returned.agent.session == null);
     returned.session.out = self.ownSink();
-    returned.context.session = returned.session;
+    returned.agent.session = returned.session;
 }
 
-fn worker(context: *SessionContext, session: *Session, command: Run.Command) void {
+fn worker(agent: *Agent, session: *Session, command: Run.Command) void {
     const core = session.core;
     const event: Run.Event = if (session.execute(command)) |answered|
         answered.?
     else |err| switch (err) {
         error.OutOfMemory => .out_of_memory,
     };
-    const answered: Answer = .{ .returned = .{ .context = context, .session = session }, .event = event };
+    const answered: Answer = .{ .returned = .{ .agent = agent, .session = session }, .event = event };
     core.events.putUncancelable(core.io, .{ .run = answered }) catch unreachable;
 }
 
-fn workBatch(context: *SessionContext, session: *Session) void {
+fn workBatch(agent: *Agent, session: *Session) void {
     const core = session.core;
     session.runBatch(&session.batch.?);
-    const returned: Returned = .{ .context = context, .session = session };
+    const returned: Returned = .{ .agent = agent, .session = session };
     core.events.putUncancelable(core.io, .{ .calls_ended = returned }) catch unreachable;
 }
 
@@ -1517,14 +1517,14 @@ fn interruptRun(self: *Scheduler) void {
     }
 }
 
-fn interruptOne(self: *Scheduler, context: *SessionContext) void {
-    if (context.run == null or context.session == null) return;
-    _ = self.advance(context, .interrupt);
+fn interruptOne(self: *Scheduler, agent: *Agent) void {
+    if (agent.run == null or agent.session == null) return;
+    _ = self.advance(agent, .interrupt);
 }
 
-fn startCalls(self: *Scheduler, context: *SessionContext, index: u32) ?Run.Event {
+fn startCalls(self: *Scheduler, agent: *Agent, index: u32) ?Run.Event {
     const core = self.core;
-    const session = context.session.?;
+    const session = agent.session.?;
     std.debug.assert(session.batch == null);
     std.debug.assert(index < session.run_context.?.stream.?.kept_calls.len);
     std.debug.assert(!core.abort.isSet());
@@ -1540,19 +1540,19 @@ fn startCalls(self: *Scheduler, context: *SessionContext, index: u32) ?Run.Event
         // ziglint-ignore: Z026
         session.sendStart(batch.stream, call) catch {};
     }
-    _ = handOff(context);
-    self.workers.concurrent(core.io, workBatch, .{ context, session }) catch {
+    _ = handOff(agent);
+    self.workers.concurrent(core.io, workBatch, .{ agent, session }) catch {
         const text = "not run: no task is free to run the call";
         for (batch.results) |*outcome| outcome.result = tools.plainResult(outcome.arena.allocator(), text, true);
-        self.restore(.{ .context = context, .session = session });
-        return recordCalls(context);
+        self.restore(.{ .agent = agent, .session = session });
+        return recordCalls(agent);
     };
     self.working += 1;
     return null;
 }
 
-fn recordCalls(context: *SessionContext) Run.Event {
-    const session = context.session.?;
+fn recordCalls(agent: *Agent) Run.Event {
+    const session = agent.session.?;
     var batch = session.batch.?;
     session.batch = null;
     defer batch.deinit();
@@ -1560,18 +1560,18 @@ fn recordCalls(context: *SessionContext) Run.Event {
     return .{ .called = @intCast(batch.calls.len) };
 }
 
-fn workerAnswered(self: *Scheduler, context: *SessionContext, event: Run.Event) void {
+fn workerAnswered(self: *Scheduler, agent: *Agent, event: Run.Event) void {
     // The reply goes to the session file in this step, or is dropped.
-    if (context == &self.root and event == .streamed) self.streaming.clear(self.core.gpa);
-    if (context.run == null) return self.compacted(event);
-    if (self.core.abort.isSet() and !context.run.?.interrupted and event != .out_of_memory) {
-        if (!self.advance(context, .interrupt)) return;
+    if (agent == &self.root and event == .streamed) self.streaming.clear(self.core.gpa);
+    if (agent.run == null) return self.compacted(event);
+    if (self.core.abort.isSet() and !agent.run.?.interrupted and event != .out_of_memory) {
+        if (!self.advance(agent, .interrupt)) return;
     }
     var next = event;
-    if (context == &self.root and next == .streamed and next.streamed == .finished) {
+    if (agent == &self.root and next == .streamed and next.streamed == .finished) {
         next.streamed.finished.events_pending = self.pending_events.items.len > 0;
     }
-    _ = self.advance(context, next);
+    _ = self.advance(agent, next);
 }
 
 /// Ends a manual compaction.
@@ -1592,25 +1592,25 @@ fn checkModelAgain(self: *Scheduler) void {
     }
 }
 
-fn checkModel(self: *Scheduler, context: *SessionContext) void {
-    const run = context.run orelse return;
+fn checkModel(self: *Scheduler, agent: *Agent) void {
+    const run = agent.run orelse return;
     if (run.state != .waiting_model) return;
-    _ = self.advance(context, .{ .model = context.session.?.checkModel() });
+    _ = self.advance(agent, .{ .model = agent.session.?.checkModel() });
 }
 
-fn endRun(self: *Scheduler, context: *SessionContext, outcome: Run.Outcome) void {
+fn endRun(self: *Scheduler, agent: *Agent, outcome: Run.Outcome) void {
     const core = self.core;
-    context.run = null;
-    context.session.?.release();
-    context.session.?.out = null;
-    if (context.spawn) |spawn| {
+    agent.run = null;
+    agent.session.?.release();
+    agent.session.?.out = null;
+    if (agent.spawn) |spawn| {
         for (self.children.items, 0..) |child, index| {
-            if (child == context) {
+            if (child == agent) {
                 _ = self.children.swapRemove(index);
                 break;
             }
         } else unreachable;
-        core.gpa.destroy(context);
+        core.gpa.destroy(agent);
         return endSpawn(spawn, outcome);
     }
     if (outcome == .out_of_memory) self.sendNotice(.err, "out of memory");
