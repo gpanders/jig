@@ -133,6 +133,9 @@ pub const Command = union(enum) {
     wait_retry: u8,
     /// Adds the reply to the history and the journal.
     keep_reply,
+    /// Adds the reply's text to the history and the journal, without its
+    /// thinking and calls.
+    keep_text,
     /// Gives each of the reply's calls this result.
     answer_calls: Unrun,
     /// Runs the call at this index. Consecutive concurrency-safe calls run together.
@@ -285,7 +288,10 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
         },
         .failed => |failed| {
             out.appendAssumeCapacity(.drop_shown);
-            if (self.interrupted) return self.stop(out);
+            if (self.interrupted) {
+                out.appendAssumeCapacity(.keep_text);
+                return self.stop(out);
+            }
             if (failed.retryable and self.retries < self.max_retries) {
                 self.retries += 1;
                 self.state = .retrying;
@@ -306,6 +312,7 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
             // A partial reply can hold incomplete calls.
             if (self.interrupted) {
                 out.appendAssumeCapacity(.drop_shown);
+                out.appendAssumeCapacity(.keep_text);
                 return self.stop(out);
             }
             self.unkept_reply = true;
@@ -602,7 +609,15 @@ test "an interrupt ends the turn after the worker answers" {
     try expectSteps(&streaming, &to_stream ++ [_]Step{
         .{ .interrupt, &.{} },
         .{ .interrupt, &.{} },
-        .{ finished(.tool_calls, 2), &([_]Command{ .record_usage, .drop_shown } ++ interrupted) },
+        .{ finished(.tool_calls, 2), &([_]Command{ .record_usage, .drop_shown, .keep_text } ++ interrupted) },
+    });
+    var failing: Run = .{};
+    try expectSteps(&failing, &to_stream ++ [_]Step{
+        .{ .interrupt, &.{} },
+        .{
+            .{ .streamed = .{ .failed = .{ .overflow = false } } },
+            &([_]Command{ .record_usage, .drop_shown, .keep_text } ++ interrupted),
+        },
     });
     var calling: Run = .{};
     try expectSteps(&calling, &to_stream ++ [_]Step{
@@ -643,7 +658,7 @@ test "out of memory ends the turn and drops the calls shown during the stream" {
     try expectSteps(&mid_calling, &to_stream ++ [_]Step{
         .{ finished(.tool_calls, 2), &.{ .record_usage, .keep_reply, .{ .call = 0 } } },
         .{ .{ .called = 1 }, &.{.{ .call = 1 }} },
-        .{ .out_of_memory, &.{ .{ .end = .out_of_memory } } },
+        .{ .out_of_memory, &.{.{ .end = .out_of_memory }} },
     });
     var waiting: Run = .{};
     try expectSteps(&waiting, &.{

@@ -2355,7 +2355,7 @@ test "the messages for a UI whose ui_attach hooks run wait in its outbox, with i
     try testing.expect(next.count(.notice) < sent);
 }
 
-test "a prompt that was interrupted is recorded without the partial answer" {
+test "an interrupted prompt is recorded with the partial text" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var journal: sessions.Journal = undefined;
@@ -2376,7 +2376,10 @@ test "a prompt that was interrupted is recorded without the partial answer" {
 
     const loaded = try loadSession(tmp.dir);
     defer loaded.deinit(testing.allocator);
-    try testing.expectEqualDeep(@as([]const Message, &.{.{ .user = "go" }}), loaded.history);
+    try testing.expectEqualDeep(
+        @as([]const Message, &.{ .{ .user = "go" }, .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } } }),
+        loaded.history,
+    );
 }
 
 test "agent resumes earlier history and usage on next request" {
@@ -5101,7 +5104,10 @@ test "interrupted subagent returns partial reply with notice and ends run" {
     try harness.log.waitFor(.agent_end, 1);
 
     const history = harness.agent.conversation.history.items;
-    try testing.expectEqualStrings("[the user interrupted the subagent]", history[history.len - 1].tool_result.text);
+    try testing.expectEqualStrings(
+        "half\n\n[the user interrupted the subagent]",
+        history[history.len - 1].tool_result.text,
+    );
     try testing.expectEqual(1, harness.log.count(.notice));
 }
 
@@ -5411,13 +5417,13 @@ test "a run goes on until the model answers without a call" {
     for (harness.log.events.items) |event| try testing.expect(event != .notice);
 }
 
-test "an interrupt while streaming keeps the partial answer out of the history" {
+test "an interrupt while streaming keeps the partial text without the thinking" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
     try harness.init(&.{
-        .{ .text = &.{"par"}, .wait_for_abort = true },
+        .{ .thinking = &.{"hm"}, .text = &.{"par"}, .wait_for_abort = true },
         .{ .text = &.{"pong"} },
     });
     defer harness.deinit();
@@ -5429,20 +5435,23 @@ test "an interrupt while streaming keeps the partial answer out of the history" 
 
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .agent_start, .prompt_start, .text_delta, .response, .notice, .agent_end },
+        &.{ .response, .agent_start, .prompt_start, .thinking_delta, .text_delta, .response, .notice, .agent_end },
         try harness.log.tags(arena),
     );
     try testing.expectEqual(
         protocol.core.Response{ .id = 2, .outcome = .{ .result = .interrupt } },
-        harness.log.events.items[4].response,
+        harness.log.events.items[5].response,
     );
-    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[5].notice.kind);
+    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[6].notice.kind);
 
     try harness.run("second");
-    try expectMessages(&.{ .{ .user = "first" }, .{ .user = "second" } }, harness.request(1).messages);
+    try expectMessages(
+        &.{ .{ .user = "first" }, .{ .assistant = .{ .text = "par", .tool_calls = &.{} } }, .{ .user = "second" } },
+        harness.request(1).messages,
+    );
 }
 
-test "an interrupt that the provider does not report drops the reply and its calls" {
+test "an interrupt that the provider does not report keeps the text and drops the calls" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5483,7 +5492,10 @@ test "an interrupt that the provider does not report drops the reply and its cal
     try testing.expectError(error.FileNotFound, dir.read("out.txt"));
 
     try harness.run("second");
-    try expectMessages(&.{ .{ .user = "first" }, .{ .user = "second" } }, harness.request(1).messages);
+    try expectMessages(
+        &.{ .{ .user = "first" }, .{ .assistant = .{ .text = "par", .tool_calls = &.{} } }, .{ .user = "second" } },
+        harness.request(1).messages,
+    );
 }
 
 test "an interrupt during a tool call keeps its own result and skips the calls after it" {

@@ -253,6 +253,7 @@ pub fn execute(self: *Session, ctx: *RunContext, command: Run.Command) !?Run.Eve
             return .retried;
         },
         .keep_reply => try self.keepReply(ctx),
+        .keep_text => try self.keepText(ctx),
         .answer_calls => |why| {
             const stream = &ctx.stream.?;
             const text = switch (why) {
@@ -361,6 +362,19 @@ fn keepReply(self: *Session, ctx: *RunContext) !void {
     if (self.journal) |journal| self.keep(journal.assistant(ctx.now.name, answer, stream.shown.items));
     stream.kept_calls = calls;
     stream.hidden = try hiddenCalls(stream.arena.allocator(), calls, stream.shown.items);
+}
+
+/// The thinking of an interrupted reply has no signature, and its calls did
+/// not run, so only its text goes back to the model.
+fn keepText(self: *Session, ctx: *RunContext) !void {
+    const gpa = self.agent.gpa;
+    const stream = &ctx.stream.?;
+    // Providers reject a text block that holds only whitespace.
+    if (std.mem.trim(u8, stream.text.items, &std.ascii.whitespace).len == 0) return;
+    try self.history.ensureUnusedCapacity(gpa, 1);
+    const answer: provider.Assistant = .{ .text = try stream.text.toOwnedSlice(gpa), .tool_calls = &.{} };
+    self.history.appendAssumeCapacity(.{ .assistant = answer });
+    if (self.journal) |journal| self.keep(journal.assistant(ctx.now.name, answer, &.{}));
 }
 
 fn waitRetry(self: *Session, ctx: *const RunContext, attempt: u8) void {
