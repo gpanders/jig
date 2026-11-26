@@ -2391,6 +2391,7 @@ test {
     _ = @import("agent/Outbox.zig");
     _ = @import("agent/Doorbell.zig");
     _ = @import("agent/Run.zig");
+    _ = @import("agent/Agents.zig");
     _ = @import("child.zig");
     _ = @import("denials.zig");
     _ = @import("compaction.zig");

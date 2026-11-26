@@ -20,6 +20,7 @@ const UiSink = protocol.Sink(protocol.core.Message, .blocking);
 const Core = @import("agent.zig").Core;
 const Outbox = @import("Outbox.zig");
 const Session = @import("Session.zig");
+const Agents = @import("Agents.zig");
 const Run = @import("Run.zig");
 
 const Scheduler = @This();
@@ -39,10 +40,8 @@ restarting: ?Restarting = null,
 queued: std.ArrayList([]const u8),
 /// Active prompt run or compaction.
 running: bool = false,
-/// The agent at the root of the tree.
-root: Agent,
-/// The subagents.
-children: std.ArrayList(*Agent) = .empty,
+/// Every agent of the tree, the root first.
+agents: Agents = undefined,
 /// The root session's reply so far, as sent to the UI, for a replay.
 streaming: Streaming = .{},
 /// Pending model's full name as selected when the run started. Replacing it
@@ -170,15 +169,16 @@ const RunningCall = struct {
 pub fn main(core: *Core, root: Session) void {
     var root_session = root;
     defer root_session.deinit();
+    var root_agent: Agent = .{ .session = &root_session };
     var buffer: [Core.max_queued][]const u8 = undefined;
     var self: Scheduler = .{
         .core = core,
         .queued = .initBuffer(&buffer),
         .display = core.activity_display,
-        .root = .{ .session = &root_session },
     };
+    self.agents.init(core.gpa, &root_agent);
+    defer self.agents.deinit();
     std.debug.assert(self.display.current() == null);
-    defer self.children.deinit(core.gpa);
     defer self.streaming.deinit(core.gpa);
     defer if (self.option_functions) |options| core.gpa.free(options);
     defer core.gpa.free(self.shown_options);
@@ -305,7 +305,7 @@ pub fn main(core: *Core, root: Session) void {
     self.workers.await(core.io) catch |err| switch (err) {
         error.Canceled => unreachable,
     };
-    std.debug.assert(self.children.items.len == 0);
+    std.debug.assert(self.agents.all().len == 1);
     self.clearCall();
     for (self.pending_events.items) |event| event.deinit(core.gpa);
     self.pending_events.deinit(core.gpa);
@@ -1334,7 +1334,7 @@ fn wake(self: *Scheduler, event: provider.Event) void {
 
 fn startRun(self: *Scheduler, prompts: Core.Prompts) void {
     std.debug.assert(!self.running);
-    std.debug.assert(self.root.run == null);
+    std.debug.assert(self.agents.root().run == null);
     const core = self.core;
     const gpa = core.gpa;
     self.setActivityText(null);
@@ -1347,17 +1347,17 @@ fn startRun(self: *Scheduler, prompts: Core.Prompts) void {
 
         break :blk gpa.dupe(u8, core.full_names[now.model]) catch null;
     };
-    self.root.session.?.run_context = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
-    self.root.run = .{ .max_retries = self.core.retry.max_retries };
+    self.agents.root().session.?.run_context = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
+    self.agents.root().run = .{ .max_retries = self.core.retry.max_retries };
     self.running = true;
     self.publish();
     self.showActivity();
-    self.root.session.?.out = self.ownSink();
+    self.agents.root().session.?.out = self.ownSink();
     self.addInput(prompts) catch {
-        self.endRun(&self.root, .out_of_memory);
+        self.endRun(self.agents.root(), .out_of_memory);
         return;
     };
-    _ = self.advance(&self.root, null);
+    _ = self.advance(self.agents.root(), null);
 }
 
 /// Takes ownership of `self.held` and `prompts`.
@@ -1366,7 +1366,7 @@ fn addInput(self: *Scheduler, prompts: Core.Prompts) !void {
         for (prompts.items()) |prompt| self.core.gpa.free(prompt);
         return err;
     };
-    try self.root.session.?.addPrompts(prompts.items());
+    try self.agents.root().session.?.addPrompts(prompts.items());
 }
 
 /// Adds events to the root session's history.
@@ -1374,7 +1374,7 @@ fn addEvents(self: *Scheduler) !void {
     const gpa = self.core.gpa;
     defer self.pending_events.clearRetainingCapacity();
     for (self.pending_events.items, 0..) |event, index| {
-        self.root.session.?.addEvent(event) catch |err| {
+        self.agents.root().session.?.addEvent(event) catch |err| {
             for (self.pending_events.items[index + 1 ..]) |rest| rest.deinit(gpa);
             return err;
         };
@@ -1385,15 +1385,17 @@ fn addEvents(self: *Scheduler) !void {
 fn startChild(self: *Scheduler, spawn: *Core.Spawn) void {
     if (self.core.abort.isSet()) return endSpawn(spawn, .done);
     const gpa = self.core.gpa;
-    self.children.ensureUnusedCapacity(gpa, 1) catch return endSpawn(spawn, .out_of_memory);
     const child = gpa.create(Agent) catch return endSpawn(spawn, .out_of_memory);
     child.* = .{
         .session = spawn.session,
         .run = .{ .max_retries = self.core.retry.max_retries },
         .spawn = spawn,
     };
+    self.agents.add(child) catch {
+        gpa.destroy(child);
+        return endSpawn(spawn, .out_of_memory);
+    };
     child.session.?.run_context = .{ .waited = null, .prompt_arena = .init(gpa) };
-    self.children.appendAssumeCapacity(child);
     child.session.?.out = self.ownSink();
     _ = self.advance(child, null);
 }
@@ -1439,11 +1441,11 @@ fn execute(self: *Scheduler, agent: *Agent, commands: []const Run.Command) ?Step
         },
         .add_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
-            if (agent == &self.root and !self.core.abort.isSet()) {
+            if (agent == self.agents.root() and !self.core.abort.isSet()) {
                 agent.session.?.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
             }
         },
-        .add_events => if (agent == &self.root) {
+        .add_events => if (agent == self.agents.root()) {
             self.addEvents() catch return .{ .next = .out_of_memory };
         },
         .end => |outcome| {
@@ -1511,11 +1513,11 @@ fn workEnd(core: *Core) void {
 /// Gives each run an interrupt. While a worker holds a session, its run gets
 /// the interrupt with the worker's answer. The abort makes the worker end early.
 fn interruptRun(self: *Scheduler) void {
-    self.interruptOne(&self.root);
-    var index = self.children.items.len;
-    while (index > 0) {
+    self.interruptOne(self.agents.root());
+    var index = self.agents.all().len;
+    while (index > 1) {
         index -= 1;
-        self.interruptOne(self.children.items[index]);
+        self.interruptOne(self.agents.all()[index]);
     }
 }
 
@@ -1564,13 +1566,13 @@ fn recordCalls(agent: *Agent) Run.Event {
 
 fn workerAnswered(self: *Scheduler, agent: *Agent, event: Run.Event) void {
     // The reply goes to the session file in this step, or is dropped.
-    if (agent == &self.root and event == .streamed) self.streaming.clear(self.core.gpa);
+    if (agent == self.agents.root() and event == .streamed) self.streaming.clear(self.core.gpa);
     if (agent.run == null) return self.compacted(event);
     if (self.core.abort.isSet() and !agent.run.?.interrupted and event != .out_of_memory) {
         if (!self.advance(agent, .interrupt)) return;
     }
     var next = event;
-    if (agent == &self.root and next == .streamed and next.streamed == .finished) {
+    if (agent == self.agents.root() and next == .streamed and next.streamed == .finished) {
         next.streamed.finished.events_pending = self.pending_events.items.len > 0;
     }
     _ = self.advance(agent, next);
@@ -1578,7 +1580,7 @@ fn workerAnswered(self: *Scheduler, agent: *Agent, event: Run.Event) void {
 
 /// Ends a manual compaction.
 fn compacted(self: *Scheduler, event: Run.Event) void {
-    const root = &self.root;
+    const root = self.agents.root();
     if (event == .out_of_memory) return self.endRun(root, .out_of_memory);
     _ = root.session.?.execute(.record_summary) catch return self.endRun(root, .out_of_memory);
     if (self.core.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
@@ -1586,11 +1588,11 @@ fn compacted(self: *Scheduler, event: Run.Event) void {
 }
 
 fn checkModelAgain(self: *Scheduler) void {
-    self.checkModel(&self.root);
-    var index = self.children.items.len;
-    while (index > 0) {
+    self.checkModel(self.agents.root());
+    var index = self.agents.all().len;
+    while (index > 1) {
         index -= 1;
-        self.checkModel(self.children.items[index]);
+        self.checkModel(self.agents.all()[index]);
     }
 }
 
@@ -1606,12 +1608,7 @@ fn endRun(self: *Scheduler, agent: *Agent, outcome: Run.Outcome) void {
     agent.session.?.release();
     agent.session.?.out = null;
     if (agent.spawn) |spawn| {
-        for (self.children.items, 0..) |child, index| {
-            if (child == agent) {
-                _ = self.children.swapRemove(index);
-                break;
-            }
-        } else unreachable;
+        self.agents.remove(agent);
         core.gpa.destroy(agent);
         return endSpawn(spawn, outcome);
     }
@@ -1636,7 +1633,7 @@ fn sendOwn(ctx: *anyopaque, message: protocol.core.Message) bool {
 
 fn startCompact(self: *Scheduler, args_json: []const u8) bool {
     std.debug.assert(!self.running);
-    std.debug.assert(self.root.session.?.run_context == null);
+    std.debug.assert(self.agents.root().session.?.run_context == null);
     const core = self.core;
     const Args = struct { instructions: []const u8 = "" };
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
@@ -1649,9 +1646,9 @@ fn startCompact(self: *Scheduler, args_json: []const u8) bool {
     ) catch .{};
     const instructions = core.gpa.dupe(u8, args.instructions) catch return false;
     core.abort.reset();
-    self.root.session.?.run_context = .{
+    self.agents.root().session.?.run_context = .{
         .waited = null,
-        .now = self.root.session.?.chosen(),
+        .now = self.agents.root().session.?.chosen(),
         .prompt_arena = .init(core.gpa),
         .instructions = instructions,
     };
@@ -1659,7 +1656,7 @@ fn startCompact(self: *Scheduler, args_json: []const u8) bool {
     self.running = true;
     self.publish();
     self.showActivity();
-    if (self.runCommand(&self.root, .{ .compact = .manual })) |event| self.compacted(event);
+    if (self.runCommand(self.agents.root(), .{ .compact = .manual })) |event| self.compacted(event);
     return true;
 }
 
@@ -2110,7 +2107,7 @@ fn resetSession(
 ) void {
     const core = self.core;
     const gpa = core.gpa;
-    const root = self.root.session.?;
+    const root = self.agents.root().session.?;
     for (root.history.items) |message| message.deinit(gpa);
     root.history.deinit(gpa);
     root.history = .fromOwnedSlice(history);
