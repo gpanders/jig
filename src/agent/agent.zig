@@ -144,7 +144,7 @@ pub const Agent = struct {
         /// A worker's answer to a command.
         run: Owner.Answer,
         /// A turn's calls ended.
-        calls_ended: *Owner.SessionContext,
+        calls_ended: Owner.Returned,
         /// A subagent waits for the owner to drive its run.
         spawn: *Spawn,
         /// An event for the model. The owner owns it.

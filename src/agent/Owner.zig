@@ -117,10 +117,9 @@ pub const Reply = struct { id: protocol.RequestId, to: UiSink };
 
 /// The owner's state for one session's run.
 pub const SessionContext = struct {
-    session: *Session,
+    /// Null while a worker holds the session.
+    session: ?*Session,
     run: ?Run = null,
-    /// A worker holds `run`. The owner must not touch it until the worker answers.
-    handed_off: bool = false,
     /// Waits until a subagent's run ends. Null for the root session.
     spawn: ?*Agent.Spawn = null,
 };
@@ -147,8 +146,11 @@ const Streaming = struct {
     }
 };
 
-/// A worker's answer to one of `context`'s jobs.
-pub const Answer = struct { context: *SessionContext, event: Run.Event };
+/// A session that a worker gives back, and the context it came from.
+pub const Returned = struct { context: *SessionContext, session: *Session };
+
+/// A worker's answer to one of the returned session's jobs.
+pub const Answer = struct { returned: Returned, event: Run.Event };
 
 const OpenDialog = struct { id: u32, handler: Agent.DialogHandler };
 
@@ -215,11 +217,13 @@ pub fn main(agent: *Agent) void {
             },
             .run => |answered| {
                 self.working -= 1;
-                self.workerAnswered(answered.context, answered.event);
+                self.restore(answered.returned);
+                self.workerAnswered(answered.returned.context, answered.event);
             },
-            .calls_ended => |context| {
+            .calls_ended => |returned| {
                 self.working -= 1;
-                self.workerAnswered(context, self.recordCalls(context));
+                self.restore(returned);
+                self.workerAnswered(returned.context, recordCalls(returned.context));
             },
             .spawn => |spawn| self.startChild(spawn),
             .end => {
@@ -1341,12 +1345,12 @@ fn startRun(self: *Owner, prompts: Agent.Prompts) void {
 
         break :blk gpa.dupe(u8, agent.full_names[now.model]) catch null;
     };
-    self.root.session.run_context = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
+    self.root.session.?.run_context = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
     self.root.run = .{ .max_retries = self.agent.retry.max_retries };
     self.running = true;
     self.publish();
     self.showActivity();
-    agent.root.out = self.ownSink();
+    self.root.session.?.out = self.ownSink();
     self.addInput(prompts) catch {
         self.endRun(&self.root, .out_of_memory);
         return;
@@ -1360,7 +1364,7 @@ fn addInput(self: *Owner, prompts: Agent.Prompts) !void {
         for (prompts.items()) |prompt| self.agent.gpa.free(prompt);
         return err;
     };
-    try self.agent.root.addPrompts(prompts.items());
+    try self.root.session.?.addPrompts(prompts.items());
 }
 
 /// Adds events to the root session's history.
@@ -1368,7 +1372,7 @@ fn addEvents(self: *Owner) !void {
     const gpa = self.agent.gpa;
     defer self.pending_events.clearRetainingCapacity();
     for (self.pending_events.items, 0..) |event, index| {
-        self.agent.root.addEvent(event) catch |err| {
+        self.root.session.?.addEvent(event) catch |err| {
             for (self.pending_events.items[index + 1 ..]) |rest| rest.deinit(gpa);
             return err;
         };
@@ -1386,9 +1390,9 @@ fn startChild(self: *Owner, spawn: *Agent.Spawn) void {
         .run = .{ .max_retries = self.agent.retry.max_retries },
         .spawn = spawn,
     };
-    child.session.run_context = .{ .waited = null, .prompt_arena = .init(gpa) };
+    child.session.?.run_context = .{ .waited = null, .prompt_arena = .init(gpa) };
     self.children.appendAssumeCapacity(child);
-    child.session.out = self.ownSink();
+    child.session.?.out = self.ownSink();
     _ = self.advance(child, null);
 }
 
@@ -1422,7 +1426,6 @@ fn advance(self: *Owner, context: *SessionContext, initial: ?Run.Event) bool {
 }
 
 fn execute(self: *Owner, context: *SessionContext, commands: []const Run.Command) ?Step {
-    const session = context.session;
     for (commands) |command| switch (command) {
         .compact, .wait_tools, .prepare, .stream, .wait_retry => {
             if (self.runCommand(context, command)) |event| return .{ .next = event };
@@ -1435,7 +1438,7 @@ fn execute(self: *Owner, context: *SessionContext, commands: []const Run.Command
         .add_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
             if (context == &self.root and !self.agent.abort.isSet()) {
-                session.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
+                context.session.?.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
             }
         },
         .add_events => if (context == &self.root) {
@@ -1445,7 +1448,7 @@ fn execute(self: *Owner, context: *SessionContext, commands: []const Run.Command
             self.endRun(context, outcome);
             return .ended;
         },
-        else => if (session.execute(command) catch return .{ .next = .out_of_memory }) |event| {
+        else => if (context.session.?.execute(command) catch return .{ .next = .out_of_memory }) |event| {
             return .{ .next = event };
         },
     };
@@ -1454,32 +1457,48 @@ fn execute(self: *Owner, context: *SessionContext, commands: []const Run.Command
 
 fn runCommand(self: *Owner, context: *SessionContext, command: Run.Command) ?Run.Event {
     const io = self.agent.io;
-    std.debug.assert(!context.handed_off);
-    context.session.out = null;
-    self.workers.concurrent(io, worker, .{ context, command }) catch {
-        context.session.out = self.ownSink();
-        context.session.notify(.err, "no task is free to run the request");
+    const session = handOff(context);
+    self.workers.concurrent(io, worker, .{ context, session, command }) catch {
+        self.restore(.{ .context = context, .session = session });
+        session.notify(.err, "no task is free to run the request");
         return .out_of_memory;
     };
-    context.handed_off = true;
     self.working += 1;
     return null;
 }
 
-fn worker(context: *SessionContext, command: Run.Command) void {
-    const agent = context.session.agent;
-    const event: Run.Event = if (context.session.execute(command)) |answered|
+/// Moves `context`'s session to a worker. The owner cannot reach it until
+/// `restore` puts it back.
+fn handOff(context: *SessionContext) *Session {
+    const session = context.session.?;
+    context.session = null;
+    // The worker sends through the agent's sink. The owner's sink is for the owner's task.
+    session.out = null;
+    return session;
+}
+
+fn restore(self: *Owner, returned: Returned) void {
+    std.debug.assert(returned.context.session == null);
+    returned.session.out = self.ownSink();
+    returned.context.session = returned.session;
+}
+
+fn worker(context: *SessionContext, session: *Session, command: Run.Command) void {
+    const agent = session.agent;
+    const event: Run.Event = if (session.execute(command)) |answered|
         answered.?
     else |err| switch (err) {
         error.OutOfMemory => .out_of_memory,
     };
-    agent.events.putUncancelable(agent.io, .{ .run = .{ .context = context, .event = event } }) catch unreachable;
+    const answered: Answer = .{ .returned = .{ .context = context, .session = session }, .event = event };
+    agent.events.putUncancelable(agent.io, .{ .run = answered }) catch unreachable;
 }
 
-fn workBatch(context: *SessionContext) void {
-    const agent = context.session.agent;
-    context.session.runBatch(&context.session.batch.?);
-    agent.events.putUncancelable(agent.io, .{ .calls_ended = context }) catch unreachable;
+fn workBatch(context: *SessionContext, session: *Session) void {
+    const agent = session.agent;
+    session.runBatch(&session.batch.?);
+    const returned: Returned = .{ .context = context, .session = session };
+    agent.events.putUncancelable(agent.io, .{ .calls_ended = returned }) catch unreachable;
 }
 
 fn workEnd(agent: *Agent) void {
@@ -1487,7 +1506,7 @@ fn workEnd(agent: *Agent) void {
     agent.events.putUncancelable(agent.io, .done) catch unreachable;
 }
 
-/// Gives each run an interrupt. While a worker holds the run, the run gets
+/// Gives each run an interrupt. While a worker holds a session, its run gets
 /// the interrupt with the worker's answer. The abort makes the worker end early.
 fn interruptRun(self: *Owner) void {
     self.interruptOne(&self.root);
@@ -1499,14 +1518,13 @@ fn interruptRun(self: *Owner) void {
 }
 
 fn interruptOne(self: *Owner, context: *SessionContext) void {
-    if (context.run == null or context.handed_off) return;
+    if (context.run == null or context.session == null) return;
     _ = self.advance(context, .interrupt);
 }
 
 fn startCalls(self: *Owner, context: *SessionContext, index: u32) ?Run.Event {
     const agent = self.agent;
-    const session = context.session;
-    std.debug.assert(!context.handed_off);
+    const session = context.session.?;
     std.debug.assert(session.batch == null);
     std.debug.assert(index < session.run_context.?.stream.?.kept_calls.len);
     std.debug.assert(!agent.abort.isSet());
@@ -1522,32 +1540,27 @@ fn startCalls(self: *Owner, context: *SessionContext, index: u32) ?Run.Event {
         // ziglint-ignore: Z026
         session.sendStart(batch.stream, call) catch {};
     }
-    context.handed_off = true;
-    session.out = null;
-    self.workers.concurrent(agent.io, workBatch, .{context}) catch {
+    _ = handOff(context);
+    self.workers.concurrent(agent.io, workBatch, .{ context, session }) catch {
         const text = "not run: no task is free to run the call";
         for (batch.results) |*outcome| outcome.result = tools.plainResult(outcome.arena.allocator(), text, true);
-        context.handed_off = false;
-        return self.recordCalls(context);
+        self.restore(.{ .context = context, .session = session });
+        return recordCalls(context);
     };
     self.working += 1;
     return null;
 }
 
-fn recordCalls(self: *Owner, context: *SessionContext) Run.Event {
-    const session = context.session;
+fn recordCalls(context: *SessionContext) Run.Event {
+    const session = context.session.?;
     var batch = session.batch.?;
     session.batch = null;
     defer batch.deinit();
-    session.out = self.ownSink();
     session.recordBatch(&batch) catch return .out_of_memory;
     return .{ .called = @intCast(batch.calls.len) };
 }
 
 fn workerAnswered(self: *Owner, context: *SessionContext, event: Run.Event) void {
-    std.debug.assert(context.handed_off);
-    context.handed_off = false;
-    context.session.out = self.ownSink();
     // The reply goes to the session file in this step, or is dropped.
     if (context == &self.root and event == .streamed) self.streaming.clear(self.agent.gpa);
     if (context.run == null) return self.compacted(event);
@@ -1565,7 +1578,7 @@ fn workerAnswered(self: *Owner, context: *SessionContext, event: Run.Event) void
 fn compacted(self: *Owner, event: Run.Event) void {
     const root = &self.root;
     if (event == .out_of_memory) return self.endRun(root, .out_of_memory);
-    _ = root.session.execute(.record_summary) catch return self.endRun(root, .out_of_memory);
+    _ = root.session.?.execute(.record_summary) catch return self.endRun(root, .out_of_memory);
     if (self.agent.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
     self.endRun(root, .done);
 }
@@ -1582,15 +1595,14 @@ fn checkModelAgain(self: *Owner) void {
 fn checkModel(self: *Owner, context: *SessionContext) void {
     const run = context.run orelse return;
     if (run.state != .waiting_model) return;
-    _ = self.advance(context, .{ .model = context.session.checkModel() });
+    _ = self.advance(context, .{ .model = context.session.?.checkModel() });
 }
 
 fn endRun(self: *Owner, context: *SessionContext, outcome: Run.Outcome) void {
     const agent = self.agent;
-    std.debug.assert(!context.handed_off);
     context.run = null;
-    context.session.release();
-    context.session.out = null;
+    context.session.?.release();
+    context.session.?.out = null;
     if (context.spawn) |spawn| {
         for (self.children.items, 0..) |child, index| {
             if (child == context) {
@@ -1622,7 +1634,7 @@ fn sendOwn(ctx: *anyopaque, message: protocol.core.Message) bool {
 
 fn startCompact(self: *Owner, args_json: []const u8) bool {
     std.debug.assert(!self.running);
-    std.debug.assert(self.root.session.run_context == null);
+    std.debug.assert(self.root.session.?.run_context == null);
     const agent = self.agent;
     const Args = struct { instructions: []const u8 = "" };
     var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
@@ -1635,9 +1647,9 @@ fn startCompact(self: *Owner, args_json: []const u8) bool {
     ) catch .{};
     const instructions = agent.gpa.dupe(u8, args.instructions) catch return false;
     agent.abort.reset();
-    self.root.session.run_context = .{
+    self.root.session.?.run_context = .{
         .waited = null,
-        .now = agent.root.chosen(),
+        .now = self.root.session.?.chosen(),
         .prompt_arena = .init(agent.gpa),
         .instructions = instructions,
     };
@@ -2096,7 +2108,7 @@ fn resetSession(
 ) void {
     const agent = self.agent;
     const gpa = agent.gpa;
-    const root = &agent.root;
+    const root = self.root.session.?;
     for (root.history.items) |message| message.deinit(gpa);
     root.history.deinit(gpa);
     root.history = .fromOwnedSlice(history);
