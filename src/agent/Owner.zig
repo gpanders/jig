@@ -39,11 +39,11 @@ restarting: ?Restarting = null,
 queued: std.ArrayList([]const u8),
 /// Active prompt run or compaction.
 running: bool = false,
-/// The conversation's run.
-conversation: Driven,
+/// The root session's run.
+root: Driven,
 /// The subagents' runs.
 children: std.ArrayList(*Driven) = .empty,
-/// The conversation's reply so far, as sent to the UI, for a replay.
+/// The root session's reply so far, as sent to the UI, for a replay.
 streaming: Streaming = .{},
 /// Pending model's full name as selected when the run started. Replacing it
 /// before its catalog loads counts as the model disappearing.
@@ -115,7 +115,7 @@ const Restarting = struct {
 
 pub const Reply = struct { id: protocol.RequestId, to: UiSink };
 
-/// The owner's state for one run: the conversation's or a subagent's.
+/// The owner's state for one session's run.
 pub const Driven = struct {
     session: *Session,
     run: ?Run = null,
@@ -124,7 +124,7 @@ pub const Driven = struct {
     handed_off: bool = false,
     /// Calls running on a worker.
     batch: ?Session.Batch = null,
-    /// Waits until a subagent's run ends. Null for the conversation.
+    /// Waits until a subagent's run ends. Null for the root session.
     spawn: ?*Agent.Spawn = null,
 };
 
@@ -174,7 +174,7 @@ pub fn main(agent: *Agent) void {
         .agent = agent,
         .queued = .initBuffer(&buffer),
         .display = agent.activity_display,
-        .conversation = .{ .session = &agent.conversation },
+        .root = .{ .session = &agent.root },
     };
     std.debug.assert(self.display.current() == null);
     defer self.children.deinit(agent.gpa);
@@ -563,7 +563,7 @@ fn observe(self: *Owner, message: protocol.core.Message) void {
             }
         },
         .usage => self.repaint(),
-        // Only the conversation's reply sends deltas.
+        // Only the root session's reply sends deltas.
         .thinking_delta => |delta| self.streaming.thinking.appendSlice(self.agent.gpa, delta) catch return,
         .text_delta => |delta| self.streaming.text.appendSlice(self.agent.gpa, delta) catch return,
         .tool_call => |call| if (call.parent == null) {
@@ -1331,7 +1331,7 @@ fn wake(self: *Owner, event: provider.Event) void {
 
 fn startRun(self: *Owner, prompts: Agent.Prompts) void {
     std.debug.assert(!self.running);
-    std.debug.assert(self.conversation.run == null);
+    std.debug.assert(self.root.run == null);
     const agent = self.agent;
     const gpa = agent.gpa;
     self.setActivityText(null);
@@ -1344,17 +1344,17 @@ fn startRun(self: *Owner, prompts: Agent.Prompts) void {
 
         break :blk gpa.dupe(u8, agent.full_names[now.model]) catch null;
     };
-    self.conversation.ctx = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
-    self.conversation.run = .{ .max_retries = self.agent.retry.max_retries };
+    self.root.ctx = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
+    self.root.run = .{ .max_retries = self.agent.retry.max_retries };
     self.running = true;
     self.publish();
     self.showActivity();
-    agent.conversation.out = self.ownSink();
+    agent.root.out = self.ownSink();
     self.addInput(prompts) catch {
-        self.endRun(&self.conversation, .out_of_memory);
+        self.endRun(&self.root, .out_of_memory);
         return;
     };
-    _ = self.advance(&self.conversation, null);
+    _ = self.advance(&self.root, null);
 }
 
 /// Takes ownership of `self.held` and `prompts`.
@@ -1363,15 +1363,15 @@ fn addInput(self: *Owner, prompts: Agent.Prompts) !void {
         for (prompts.items()) |prompt| self.agent.gpa.free(prompt);
         return err;
     };
-    try self.agent.conversation.addPrompts(prompts.items());
+    try self.agent.root.addPrompts(prompts.items());
 }
 
-/// Add events to the conversation's history.
+/// Adds events to the root session's history.
 fn addEvents(self: *Owner) !void {
     const gpa = self.agent.gpa;
     defer self.pending_events.clearRetainingCapacity();
     for (self.pending_events.items, 0..) |event, index| {
-        self.agent.conversation.addEvent(event) catch |err| {
+        self.agent.root.addEvent(event) catch |err| {
             for (self.pending_events.items[index + 1 ..]) |rest| rest.deinit(gpa);
             return err;
         };
@@ -1437,11 +1437,11 @@ fn execute(self: *Owner, driven: *Driven, commands: []const Run.Command) ?Step {
         },
         .add_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
-            if (driven == &self.conversation and !self.agent.abort.isSet()) {
+            if (driven == &self.root and !self.agent.abort.isSet()) {
                 session.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
             }
         },
-        .add_events => if (driven == &self.conversation) {
+        .add_events => if (driven == &self.root) {
             self.addEvents() catch return .{ .next = .out_of_memory };
         },
         .end => |outcome| {
@@ -1493,7 +1493,7 @@ fn workEnd(agent: *Agent) void {
 /// Gives each run an interrupt. While a worker holds the run, the run gets
 /// the interrupt with the worker's answer. The abort makes the worker end early.
 fn interruptRun(self: *Owner) void {
-    self.interruptOne(&self.conversation);
+    self.interruptOne(&self.root);
     var index = self.children.items.len;
     while (index > 0) {
         index -= 1;
@@ -1552,13 +1552,13 @@ fn workerAnswered(self: *Owner, driven: *Driven, event: Run.Event) void {
     driven.handed_off = false;
     driven.session.out = self.ownSink();
     // The reply goes to the session file in this step, or is dropped.
-    if (driven == &self.conversation and event == .streamed) self.streaming.clear(self.agent.gpa);
+    if (driven == &self.root and event == .streamed) self.streaming.clear(self.agent.gpa);
     if (driven.run == null) return self.compacted(event);
     if (self.agent.abort.isSet() and !driven.run.?.interrupted and event != .out_of_memory) {
         if (!self.advance(driven, .interrupt)) return;
     }
     var next = event;
-    if (driven == &self.conversation and next == .streamed and next.streamed == .finished) {
+    if (driven == &self.root and next == .streamed and next.streamed == .finished) {
         next.streamed.finished.events_pending = self.pending_events.items.len > 0;
     }
     _ = self.advance(driven, next);
@@ -1566,16 +1566,16 @@ fn workerAnswered(self: *Owner, driven: *Driven, event: Run.Event) void {
 
 /// Ends a manual compaction.
 fn compacted(self: *Owner, event: Run.Event) void {
-    const conversation = &self.conversation;
-    if (event == .out_of_memory) return self.endRun(conversation, .out_of_memory);
-    const context = &conversation.ctx.?;
-    _ = conversation.session.execute(context, .record_summary) catch return self.endRun(conversation, .out_of_memory);
+    const root = &self.root;
+    if (event == .out_of_memory) return self.endRun(root, .out_of_memory);
+    const context = &root.ctx.?;
+    _ = root.session.execute(context, .record_summary) catch return self.endRun(root, .out_of_memory);
     if (self.agent.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
-    self.endRun(conversation, .done);
+    self.endRun(root, .done);
 }
 
 fn checkModelAgain(self: *Owner) void {
-    self.checkModel(&self.conversation);
+    self.checkModel(&self.root);
     var index = self.children.items.len;
     while (index > 0) {
         index -= 1;
@@ -1627,7 +1627,7 @@ fn sendOwn(ctx: *anyopaque, message: protocol.core.Message) bool {
 
 fn startCompact(self: *Owner, args_json: []const u8) bool {
     std.debug.assert(!self.running);
-    std.debug.assert(self.conversation.ctx == null);
+    std.debug.assert(self.root.ctx == null);
     const agent = self.agent;
     const Args = struct { instructions: []const u8 = "" };
     var arena_state: std.heap.ArenaAllocator = .init(agent.gpa);
@@ -1640,9 +1640,9 @@ fn startCompact(self: *Owner, args_json: []const u8) bool {
     ) catch .{};
     const instructions = agent.gpa.dupe(u8, args.instructions) catch return false;
     agent.abort.reset();
-    self.conversation.ctx = .{
+    self.root.ctx = .{
         .waited = null,
-        .now = agent.conversation.chosen(),
+        .now = agent.root.chosen(),
         .prompt_arena = .init(agent.gpa),
         .instructions = instructions,
     };
@@ -1650,7 +1650,7 @@ fn startCompact(self: *Owner, args_json: []const u8) bool {
     self.running = true;
     self.publish();
     self.showActivity();
-    if (self.runCommand(&self.conversation, .{ .compact = .manual })) |event| self.compacted(event);
+    if (self.runCommand(&self.root, .{ .compact = .manual })) |event| self.compacted(event);
     return true;
 }
 
@@ -1977,7 +1977,7 @@ fn newSession(self: *Owner, reply: Reply) void {
         agent.affinity = std.fmt.bytesToHex(random_bytes, .lower);
         // ziglint-ignore: Z026
         if (agent.on_session) |hook| hook.changed(hook.ctx, "", agent.cwd, null) catch {};
-        self.resetConversation(&.{}, null, 0, .{}, null);
+        self.resetSession(&.{}, null, 0, .{}, null);
         self.finishSessionSwitch(null, null);
         return self.answer(reply, .new_session);
     }
@@ -2088,10 +2088,10 @@ fn commitSession(
     agent.session_id = prepared.id;
     gpa.free(agent.cwd);
     agent.cwd = prepared.cwd;
-    self.resetConversation(history, prepared.journal, context_tokens, used, last_request);
+    self.resetSession(history, prepared.journal, context_tokens, used, last_request);
 }
 
-fn resetConversation(
+fn resetSession(
     self: *Owner,
     history: []provider.Message,
     journal: ?*sessions.Journal,
@@ -2101,16 +2101,16 @@ fn resetConversation(
 ) void {
     const agent = self.agent;
     const gpa = agent.gpa;
-    const conv = &agent.conversation;
-    for (conv.history.items) |message| message.deinit(gpa);
-    conv.history.deinit(gpa);
-    conv.history = .fromOwnedSlice(history);
-    conv.journal = journal;
-    conv.journaled = null;
-    conv.context_tokens = context_tokens;
-    conv.seen.deinit();
-    conv.seen = .init(gpa, agent.cwd);
-    conv.problem.clearRetainingCapacity();
+    const root = &agent.root;
+    for (root.history.items) |message| message.deinit(gpa);
+    root.history.deinit(gpa);
+    root.history = .fromOwnedSlice(history);
+    root.journal = journal;
+    root.journaled = null;
+    root.context_tokens = context_tokens;
+    root.seen.deinit();
+    root.seen = .init(gpa, agent.cwd);
+    root.problem.clearRetainingCapacity();
     agent.resetUsage(used, last_request);
 
     for (self.pending_events.items) |event| event.deinit(gpa);

@@ -1,6 +1,6 @@
-//! A session's state and its run's commands, for the main session or a
-//! subagent. A subagent's session nests its tool calls under its parent call.
-//! It returns errors as tool results instead of UI notices.
+//! A session's state and its run's commands. A subagent's session nests its
+//! tool calls under its parent call. It returns errors as tool results instead
+//! of UI notices.
 
 const std = @import("std");
 
@@ -44,7 +44,7 @@ context_tokens: u64 = 0,
 base_prompt: []const u8,
 /// The model of a subagent. Null follows the selection of the agent.
 model: ?Agent.Chosen = null,
-/// The call that started this session. Null for the conversation with the user.
+/// The call that started this session. Null for the root session.
 parent: ?[]const u8 = null,
 /// The tools the session can use. Null for all of them.
 allowed: ?[]const []const u8 = null,
@@ -556,7 +556,7 @@ pub const Batch = struct {
 pub fn runBatch(self: *Session, batch: *Batch) void {
     const agent = self.agent;
     if (batch.calls.len == 1) {
-        // Only the top-level conversation forwards running-call actions.
+        // Only the root session forwards running-call actions.
         const queue: ?*tools.Actions = if (self.parent == null) &agent.actions else null;
         const outcome = &batch.results[0];
         outcome.result = self.runCall(batch, outcome.arena.allocator(), batch.calls[0], queue, .alone) catch null;

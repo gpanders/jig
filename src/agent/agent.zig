@@ -39,7 +39,7 @@ const Session = @import("Session.zig");
 const Run = @import("Run.zig");
 
 pub const Agent = struct {
-    // The owner holds the conversation, the attached UI and the queued prompts.
+    // The owner holds the root session, the attached UI and the queued prompts.
     // Only the owner sends to the UI. Workers do the blocking work: the
     // provider streams, the calls and the hooks. Each posts its result to the
     // owner. Requests and events have a queue each. The owner takes requests
@@ -90,9 +90,9 @@ pub const Agent = struct {
     own_spill: ?tools.Context.Spill = null,
     on_session: ?SessionChange = null,
     restart: ?Restart,
-    /// The conversation with the user. Only the owner uses it, or a worker
-    /// during one of the owner's jobs.
-    conversation: Session,
+    /// The root session of the agent tree. Only the owner uses it, or a
+    /// worker during one of the owner's jobs.
+    root: Session,
     compaction: compaction.Settings,
     /// Per-model usage for this session. Guarded by `usage_lock` along with `last`.
     used: models.Used = .{},
@@ -493,7 +493,7 @@ pub const Agent = struct {
             .spill = options.spill,
             .on_session = options.on_session,
             .restart = options.restart,
-            .conversation = .{
+            .root = .{
                 .agent = self,
                 .history = .fromOwnedSlice(options.history),
                 .journal = options.journal,
@@ -517,7 +517,7 @@ pub const Agent = struct {
         if (options.last_request) |last| {
             const total = last.usage.total();
             const index = models.indexOf(options.models, last.model);
-            self.conversation.context_tokens = total;
+            self.root.context_tokens = total;
             self.keepLast(last.model, last.usage, .{
                 .tokens = total,
                 .window = if (index) |at| options.models[at].context_window else 0,
@@ -696,7 +696,7 @@ pub const Agent = struct {
         };
         self.bindings.changed = null;
         actions.freeList(self.gpa, self.available);
-        self.conversation.deinit();
+        self.root.deinit();
         self.releaseOwnSession();
         self.gpa.free(self.session_id);
         self.gpa.free(self.cwd);
@@ -712,7 +712,7 @@ pub const Agent = struct {
         /// `provider/name`, which the agent owns.
         model: []const u8,
         request: provider.Usage,
-        /// Context size of the current conversation and its model window.
+        /// Context size of the root session and its model window.
         context_tokens: u64,
         context_window: u32,
     };
@@ -1941,7 +1941,7 @@ test "the agent records the conversation, the usage and the selection in its jou
     const loaded = try loadSession(tmp.dir);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(4, loaded.history.len);
-    try testing.expectEqualDeep(harness.agent.conversation.history.items, loaded.history);
+    try testing.expectEqualDeep(harness.agent.root.history.items, loaded.history);
     try testing.expectEqualStrings("hm", loaded.history[1].assistant.thinking);
     try testing.expectEqualStrings("[1]", loaded.history[1].assistant.state.?.json);
     try testing.expectEqual(0, loaded.added);
@@ -4064,7 +4064,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
         try testing.expect(!std.mem.eql(u8, saved_other_id, harness.agent.session_id));
         try testing.expectEqual(@as(usize, sessions.id_len), harness.agent.session_id.len);
         try testing.expectEqualStrings(harness.agent.session_id, tracker.last[0..tracker.len]);
-        try testing.expectEqual(@as(usize, 0), harness.agent.conversation.history.items.len);
+        try testing.expectEqual(@as(usize, 0), harness.agent.root.history.items.len);
     }
 
     // A prompt on the new session has empty prior history (only the new prompt).
@@ -4088,10 +4088,10 @@ test "new_session in unrecorded mode clears history and rotates affinity" {
 
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "hello") }));
     try harness.log.waitFor(.agent_end, 1);
-    try testing.expectEqual(@as(usize, 2), harness.agent.conversation.history.items.len);
+    try testing.expectEqual(@as(usize, 2), harness.agent.root.history.items.len);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
-    try testing.expectEqual(@as(usize, 0), harness.agent.conversation.history.items.len);
+    try testing.expectEqual(@as(usize, 0), harness.agent.root.history.items.len);
     try testing.expect(!std.mem.eql(u8, first_affinity, harness.agent.affinityId()));
 }
 
@@ -4762,7 +4762,7 @@ test "subagent runs in fresh context without agent tool and reports calls under 
     const back = harness.request(3).messages;
     try testing.expectEqualStrings("x is here", back[back.len - 1].tool_result.text);
 
-    // Only the reply of the conversation with the user streams to the UI.
+    // Only the root session's reply streams to the UI.
     try testing.expectEqualSlices(
         Tag,
         &.{
@@ -5106,7 +5106,7 @@ test "interrupted subagent returns partial reply with notice and ends run" {
     try harness.interrupt();
     try harness.log.waitFor(.agent_end, 1);
 
-    const history = harness.agent.conversation.history.items;
+    const history = harness.agent.root.history.items;
     try testing.expectEqualStrings(
         "half\n\n[the user interrupted the subagent]",
         history[history.len - 1].tool_result.text,
@@ -5263,12 +5263,12 @@ test "allocation failure during a run leaks nothing" {
 
         agent.out = log.sink();
         const prompt = gpa.dupe(u8, "go") catch continue;
-        agent.conversation.addPrompt(prompt) catch continue;
-        driveRun(&agent.conversation) catch |err| {
+        agent.root.addPrompt(prompt) catch continue;
+        driveRun(&agent.root) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
-        const history = agent.conversation.history.items;
+        const history = agent.root.history.items;
         try testing.expectEqual(4, history.len);
         try expectMessages(
             &.{.{ .assistant = .{ .text = "ab", .tool_calls = &.{toolCall("call-1", "nope", "{}")} } }},
@@ -7093,7 +7093,7 @@ test "retryable mid-stream failure discards partial output, retries and succeeds
     const discard = harness.log.events.items[6].stream_discard;
     try testing.expectEqual(@as(usize, "half".len), discard.text);
     try testing.expectEqual(@as(usize, "half thought".len), discard.thinking);
-    try testing.expectEqualStrings("complete", harness.agent.conversation.history.items[1].assistant.text);
+    try testing.expectEqualStrings("complete", harness.agent.root.history.items[1].assistant.text);
 }
 
 test "retryable failure stops immediately when Retry-After exceeds cap or retries are exhausted" {

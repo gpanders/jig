@@ -293,7 +293,7 @@ pub const core = struct {
         tool_call: struct {
             id: []const u8,
             /// The call of a subagent whose run made this call. Null for a
-            /// call of the conversation with the user.
+            /// call of the root session.
             parent: ?[]const u8 = null,
             name: []const u8,
             /// One short line after the name of the tool.

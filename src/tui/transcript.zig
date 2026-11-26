@@ -8,7 +8,7 @@ pub const State = enum { running, ok, failed };
 pub const ToolResult = struct {
     id: []const u8,
     /// The call of the subagent that made this call. Null for a call of
-    /// the conversation with the user.
+    /// the root session.
     parent: ?[]const u8 = null,
     /// The name of the tool.
     name: []const u8,
