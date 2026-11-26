@@ -4,6 +4,7 @@
 const std = @import("std");
 const auth = @import("auth.zig");
 const compaction = @import("compaction.zig");
+const subagents = @import("subagents.zig");
 const config = @import("config.zig");
 const lua = @import("lua.zig");
 const LuaActor = @import("LuaActor.zig");
@@ -544,6 +545,7 @@ pub const Host = struct {
         /// The reasoning level that a new session starts with.
         thinking: models.Level = models.default_level,
         compaction: compaction.Settings = .{},
+        subagents: subagents.Limits = .{},
         /// The MCP servers, sorted by name.
         mcp: []const mcp.Server = &.{},
     };
@@ -583,6 +585,10 @@ pub const Host = struct {
             c.lua_setfield(state, -2, "auth");
             pushCompaction(state, self.settings.compaction);
             c.lua_setfield(state, -2, "compaction");
+            c.lua_createtable(state, 0, 1);
+            c.lua_pushinteger(state, self.settings.subagents.max);
+            c.lua_setfield(state, -2, "max");
+            c.lua_setfield(state, -2, "subagents");
             c.lua_createtable(state, 0, 0);
             c.lua_setfield(state, -2, "mcp");
             c.lua_settop(state, 0);
@@ -797,9 +803,9 @@ pub const Host = struct {
                         &.{}
                     else
                         readServers(state, self.arena, index),
-                    compaction.Settings => field.* = switch (kind) {
+                    compaction.Settings, subagents.Limits => field.* = switch (kind) {
                         c.LUA_TNIL => .{},
-                        c.LUA_TTABLE => readAt(state, compaction.Settings, self.arena, index, who),
+                        c.LUA_TTABLE => readAt(state, @TypeOf(field.*), self.arena, index, who),
                         else => lua.raise(state, who ++ " must be a table", .{}),
                     },
                     else => comptime unreachable,
@@ -6169,6 +6175,20 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         try testing.expectEqual(0, failed.mcp.len);
         try testing.expect(std.mem.find(u8, t.lastNotice(), case[1]) != null);
     }
+}
+
+test "jig.subagents reads its default and a new limit" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.host.setSettings(.{});
+    try t.loadClean(
+        \\assert(jig.subagents.max == 8)
+        \\jig.subagents.max = 2
+    );
+    const read = try t.host.readSettings(t.dir.arena(), .{});
+    try testing.expectEqual(subagents.Limits{ .max = 2 }, read.subagents);
+    try testing.expectEqual(0, t.host.notices.items.len);
 }
 
 test "jig.compaction with a field that jig does not know gives a notice and the defaults" {

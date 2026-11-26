@@ -12,6 +12,12 @@ const Io = std.Io;
 
 pub const tool_name = "agent";
 
+/// `jig.subagents`.
+pub const Limits = struct {
+    /// How many subagents run at once.
+    max: u32 = 8,
+};
+
 /// Subagent definition: system prompt, allowed tools and model selection.
 pub const Definition = struct {
     name: []const u8,

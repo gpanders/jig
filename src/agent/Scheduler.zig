@@ -1384,6 +1384,7 @@ fn addEvents(self: *Scheduler) !void {
 /// Drives a subagent's run until it ends, then wakes `spawn`.
 fn startChild(self: *Scheduler, spawn: *Core.Spawn) void {
     if (self.core.abort.isSet()) return endSpawn(spawn, .done);
+    if (self.agents.all().len - 1 >= self.core.subagents.max) return endSpawn(spawn, .full);
     const gpa = self.core.gpa;
     const child = gpa.create(Agent) catch return endSpawn(spawn, .out_of_memory);
     child.* = .{
@@ -1400,7 +1401,7 @@ fn startChild(self: *Scheduler, spawn: *Core.Spawn) void {
     _ = self.advance(child, null);
 }
 
-fn endSpawn(spawn: *Core.Spawn, outcome: Run.Outcome) void {
+fn endSpawn(spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) void {
     const io = spawn.session.core.io;
     spawn.outcome = outcome;
     spawn.ended.set(io);
@@ -1610,7 +1611,10 @@ fn endRun(self: *Scheduler, agent: *Agent, outcome: Run.Outcome) void {
     if (agent.spawn) |spawn| {
         self.agents.remove(agent);
         core.gpa.destroy(agent);
-        return endSpawn(spawn, outcome);
+        return endSpawn(spawn, switch (outcome) {
+            .done => .done,
+            .out_of_memory => .out_of_memory,
+        });
     }
     if (outcome == .out_of_memory) self.sendNotice(.err, "out of memory");
     self.streaming.clear(core.gpa);

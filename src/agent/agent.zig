@@ -94,6 +94,7 @@ pub const Core = struct {
     /// scheduler.
     root: ?Session,
     compaction: compaction.Settings,
+    subagents: subagents.Limits,
     /// Per-model usage for this session. Guarded by `usage_lock` along with `last`.
     used: models.Used = .{},
     /// The last request that reported usage. Null until one did.
@@ -327,6 +328,7 @@ pub const Core = struct {
         /// Runs the functions that keys are bound to.
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
+        subagents: subagents.Limits = .{},
         retry: RetryPolicy = .{},
         /// How many bytes of messages wait for a UI before it misses
         /// messages and gets the whole state again.
@@ -501,6 +503,7 @@ pub const Core = struct {
                 .seen = .init(gpa, owned_cwd),
             },
             .compaction = options.compaction,
+            .subagents = options.subagents,
             .used = used,
             .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.doorbell, &self.inbox_buffer),
@@ -1230,8 +1233,14 @@ pub const Core = struct {
         var spawned: Spawn = .{ .session = &session };
         self.events.putUncancelable(self.io, .{ .spawn = &spawned }) catch unreachable;
         spawned.ended.waitUncancelable(self.io);
-        if (spawned.outcome == .out_of_memory) return tools.plainResult(arena, out_of_memory, true);
-        return subagentResult(arena, &session, self.abort.isSet());
+        return switch (spawned.outcome) {
+            .done => subagentResult(arena, &session, self.abort.isSet()),
+            .out_of_memory => tools.plainResult(arena, out_of_memory, true),
+            .full => tools.plainResult(arena, arena.print(
+                "not run: jig.subagents.max allows {d} subagent{s} at once",
+                .{ self.subagents.max, if (self.subagents.max == 1) "" else "s" },
+            ) catch "not run: too many subagents run at once", true),
+        };
     }
 
     /// The model and level of a subagent: those of its definition, or else
@@ -1263,8 +1272,15 @@ pub const Core = struct {
     /// A subagent's session. The scheduler drives its run until it ends.
     pub const Spawn = struct {
         session: *Session,
-        outcome: Run.Outcome = .out_of_memory,
+        outcome: Outcome = .out_of_memory,
         ended: std.Io.Event = .unset,
+
+        pub const Outcome = enum {
+            done,
+            out_of_memory,
+            /// As many subagents run as `jig.subagents.max` allows.
+            full,
+        };
     };
 
     pub const Writer = struct { entry: *const models.Entry, name: []const u8, level: models.Level };
@@ -4865,6 +4881,34 @@ test "parallel subagent calls run concurrently and match each result to its call
         .{ .tool_result = .{ .call_id = "b", .text = "answer" } },
         .{ .tool_result = .{ .call_id = "c", .text = "echo got {}" } },
     }, harness.request(3).messages);
+}
+
+test "a subagent past jig.subagents.max does not run" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: subagents.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.subagents = .{ .max = 0 };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .finish = .tool_calls,
+        },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+    try testing.expectEqual(2, harness.script.count());
+    try testing.expectEqualStrings(
+        "not run: jig.subagents.max allows 0 subagents at once",
+        harness.request(1).messages[2].tool_result.text,
+    );
 }
 
 test "consecutive read-only tool calls run concurrently while mutating calls run serially" {

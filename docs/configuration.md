@@ -11,7 +11,7 @@ table.insert(jig.context, "CLAUDE.md")
 jig.prompt.tests = "Run the tests before reporting a change as complete."
 ```
 
-Structured settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.compaction`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.context`, `jig.skills`, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.compaction` resets it to its defaults.
+Structured settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.compaction`, `jig.subagents`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.context`, `jig.skills`, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.compaction` or `jig.subagents` resets it to its defaults.
 
 Place extensions in separate `.lua` modules and load them with `require`:
 
@@ -339,6 +339,10 @@ Read the diff and the affected files. List bugs with file names and line numbers
 - The Markdown body replaces Jig's default opening prompt for that subagent. An empty body keeps the default prompt.
 
 Jig provides one built-in subagent named `general` with all session tools. Define a subagent named `general` to replace it.
+
+| Field in `jig.subagents` | Default | Description |
+| --- | --- | --- |
+| `max` | `8` | How many subagents run at once. An `agent` call past the limit fails without starting a subagent. |
 
 When session saving is active, Jig writes each subagent's conversation to `<session id>/agents/<call id>.jsonl` beside the session file.
 

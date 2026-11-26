@@ -226,6 +226,13 @@ jig.skills = {}
 ---@type string[]
 jig.agents = {}
 
+---@class jig.Subagents
+---@field max integer How many subagents run at once. An `agent` call past the limit fails.
+
+---Limits on the subagents that the `agent` tool starts.
+---@type jig.Subagents
+jig.subagents = { max = 8 }
+
 ---@class jig.Compaction
 ---@field auto boolean Compact by itself when the context of the last request is above the context window less `reserve`.
 ---@field reserve integer Tokens kept free below the context window.
