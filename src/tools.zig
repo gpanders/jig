@@ -55,6 +55,8 @@ pub const Context = struct {
     call_id: []const u8 = "",
     /// Whether a UI shows nothing of the call.
     hidden: bool = false,
+    /// The depth of the calling agent in the agent tree. The root agent is at 0.
+    depth: u32 = 0,
     /// The tools that the call may run itself. Null when it may run none.
     tools: ?Tools = null,
     /// The files whose contents went to the model. Null when nothing tracks them.

@@ -585,9 +585,11 @@ pub const Host = struct {
             c.lua_setfield(state, -2, "auth");
             pushCompaction(state, self.settings.compaction);
             c.lua_setfield(state, -2, "compaction");
-            c.lua_createtable(state, 0, 1);
+            c.lua_createtable(state, 0, 2);
             c.lua_pushinteger(state, self.settings.subagents.max);
             c.lua_setfield(state, -2, "max");
+            c.lua_pushinteger(state, self.settings.subagents.depth);
+            c.lua_setfield(state, -2, "depth");
             c.lua_setfield(state, -2, "subagents");
             c.lua_createtable(state, 0, 0);
             c.lua_setfield(state, -2, "mcp");
@@ -6183,11 +6185,12 @@ test "jig.subagents reads its default and a new limit" {
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean(
-        \\assert(jig.subagents.max == 8)
+        \\assert(jig.subagents.max == 8 and jig.subagents.depth == 1)
         \\jig.subagents.max = 2
+        \\jig.subagents.depth = 3
     );
     const read = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(subagents.Limits{ .max = 2 }, read.subagents);
+    try testing.expectEqual(subagents.Limits{ .max = 2, .depth = 3 }, read.subagents);
     try testing.expectEqual(0, t.host.notices.items.len);
 }
 

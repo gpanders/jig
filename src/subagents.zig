@@ -16,6 +16,8 @@ pub const tool_name = "agent";
 pub const Limits = struct {
     /// How many subagents run at once.
     max: u32 = 8,
+    /// How many levels of subagents the root agent can have below it.
+    depth: u32 = 1,
 };
 
 /// Subagent definition: system prompt, allowed tools and model selection.
@@ -50,8 +52,8 @@ pub const general_prompt =
 ;
 
 /// Runs a subagent until it answers. A UI shows nothing of its run when it
-/// shows nothing of the call `call_id`, which `hidden` tells. The result
-/// points into `arena`.
+/// shows nothing of the call `call_id`, which `hidden` tells. `depth` is the
+/// depth of the agent that made the call. The result points into `arena`.
 pub const Spawner = struct {
     ctx: *anyopaque,
     run: *const fn (
@@ -59,6 +61,7 @@ pub const Spawner = struct {
         arena: Allocator,
         call_id: []const u8,
         hidden: bool,
+        depth: u32,
         definition: *const Definition,
         task: []const u8,
     ) tools.Result,
@@ -123,7 +126,7 @@ fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, a
         return tools.plainResult(arena, text, true);
     };
     const spawner = self.spawner orelse return tools.plainResult(arena, "subagents cannot run here", true);
-    return spawner.run(spawner.ctx, arena, ctx.call_id, ctx.hidden, definition, args.prompt.value);
+    return spawner.run(spawner.ctx, arena, ctx.call_id, ctx.hidden, ctx.depth, definition, args.prompt.value);
 }
 
 fn render(
@@ -279,10 +282,8 @@ pub fn section(arena: Allocator, definitions: []const Definition) Allocator.Erro
     return out.items;
 }
 
-/// Whether an agent with `allowed` can use the tool `name`. No agent can
-/// start another.
+/// Whether an agent with `allowed` can use the tool `name`.
 pub fn mayUse(allowed: ?[]const []const u8, name: []const u8) bool {
-    if (std.mem.eql(u8, name, tool_name)) return false;
     const list = allowed orelse return true;
     for (list) |other| {
         if (std.mem.eql(u8, other, name)) return true;
@@ -368,10 +369,11 @@ test "higher-priority agent wins, general defaults unless overridden and list so
     try testing.expectEqualStrings("Mine.", replaced.definitions[1].description);
 }
 
-test "subagents cannot spawn subagents and honor their tool allowlist" {
+test "a subagent honors its tool allowlist" {
     try testing.expect(mayUse(null, "bash"));
-    try testing.expect(!mayUse(null, tool_name));
+    try testing.expect(mayUse(null, tool_name));
     try testing.expect(mayUse(&.{"read"}, "read"));
     try testing.expect(!mayUse(&.{"read"}, "bash"));
-    try testing.expect(!mayUse(&.{ "read", tool_name }, tool_name));
+    try testing.expect(!mayUse(&.{"read"}, tool_name));
+    try testing.expect(mayUse(&.{ "read", tool_name }, tool_name));
 }

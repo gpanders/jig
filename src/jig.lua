@@ -228,10 +228,11 @@ jig.agents = {}
 
 ---@class jig.Subagents
 ---@field max integer How many subagents run at once. An `agent` call past the limit fails.
+---@field depth integer How many levels of subagents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns subagents off.
 
 ---Limits on the subagents that the `agent` tool starts.
 ---@type jig.Subagents
-jig.subagents = { max = 8 }
+jig.subagents = { max = 8, depth = 1 }
 
 ---@class jig.Compaction
 ---@field auto boolean Compact by itself when the context of the last request is above the context window less `reserve`.

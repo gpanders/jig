@@ -317,7 +317,7 @@ The system prompt lists each skill's name and description. The model reads `SKIL
 
 ### Subagents
 
-The model starts a subagent with the `agent` tool. A subagent starts with the given prompt and an empty conversation, runs until it replies, and returns its last reply as the tool result. Consecutive `agent` calls in one reply run in parallel. `esc` interrupts active subagents. A subagent cannot start another subagent.
+The model starts a subagent with the `agent` tool. A subagent starts with the given prompt and an empty conversation, runs until it replies, and returns its last reply as the tool result. Consecutive `agent` calls in one reply run in parallel. `esc` interrupts active subagents. A subagent can start its own subagents while it is above the depth limit.
 
 Define a subagent as a Markdown file (maximum 256 KiB), such as `.agents/agents/reviewer.md`:
 
@@ -342,7 +342,8 @@ Jig provides one built-in subagent named `general` with all session tools. Defin
 
 | Field in `jig.subagents` | Default | Description |
 | --- | --- | --- |
-| `max` | `8` | How many subagents run at once. An `agent` call past the limit fails without starting a subagent. |
+| `max` | `8` | How many subagents run at once, at all depths. An `agent` call past the limit fails without starting a subagent. |
+| `depth` | `1` | How many levels of subagents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns subagents off. |
 
 When session saving is active, Jig writes each subagent's conversation to `<session id>/agents/<call id>.jsonl` beside the session file.
 

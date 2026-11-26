@@ -46,6 +46,8 @@ base_prompt: []const u8,
 model: ?Core.Chosen = null,
 /// The call that started this session. Null for the root session.
 parent: ?[]const u8 = null,
+/// How many agents sit above the session's agent. The root session is at 0.
+depth: u32 = 0,
 /// The tools the session can use. Null for all of them.
 allowed: ?[]const []const u8 = null,
 /// A subagent session's last problem, for its result.
@@ -134,13 +136,14 @@ pub fn addPrompts(self: *Session, prompts: []const []const u8) !void {
 }
 
 fn mayUse(self: *const Session, name: []const u8) bool {
+    if (std.mem.eql(u8, name, subagents.tool_name) and self.depth >= self.core.subagents.depth) return false;
     return self.parent == null or subagents.mayUse(self.allowed, name);
 }
 
 /// The set of tools that the run can use now, in `arena`.
 fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
     const all = try self.core.registry.definitions(arena);
-    if (self.parent == null) return all;
+    if (self.parent == null and self.mayUse(subagents.tool_name)) return all;
     var kept: tools.Set = .empty;
     try kept.ensureTotalCapacity(arena, all.count());
     for (all.keys(), all.values()) |name, definition| {
@@ -509,6 +512,7 @@ fn callContext(
         .jobs = core.jobs,
         .call_id = scoped_call_id,
         .hidden = hidden,
+        .depth = self.depth,
         .tools = .{ .registry = core.registry, .ctx = self, .allows = allows },
         .seen = &self.seen,
         .output = if (hidden) null else core.outputSender(),

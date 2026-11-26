@@ -1196,6 +1196,7 @@ pub const Core = struct {
         arena: std.mem.Allocator,
         call_id: []const u8,
         hidden: bool,
+        depth: u32,
         definition: *const subagents.Definition,
         task: []const u8,
     ) tools.Result {
@@ -1222,6 +1223,7 @@ pub const Core = struct {
             .base_prompt = definition.base,
             .model = model,
             .parent = call_id,
+            .depth = depth + 1,
             .quiet = hidden,
             .allowed = definition.tools,
             .seen = .init(self.gpa, self.cwd),
@@ -4806,6 +4808,67 @@ test "subagent runs in fresh context without agent tool and reports calls under 
     try testing.expectEqualStrings("call-1", shown.parent.?);
     try testing.expectEqualStrings("call-1/sub-1", harness.log.events.items[8].tool_result.call_id);
     try testing.expectEqualStrings("call-1", harness.log.events.items[11].tool_result.call_id);
+}
+
+test "a subagent starts a subagent when jig.subagents.depth allows it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: subagents.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.subagents = .{ .depth = 2 };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"outer\",\"prompt\":\"outer\"}")},
+            .finish = .tool_calls,
+        },
+        .{
+            .calls = &.{toolCall("sub-1", "agent", "{\"description\":\"inner\",\"prompt\":\"inner\"}")},
+            .finish = .tool_calls,
+        },
+        .{ .text = &.{"deep"} },
+        .{ .text = &.{"middle"} },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+    try testing.expectEqual(5, harness.script.count());
+    try testing.expect(hasTool(harness.request(1).tools, "agent"));
+    try expectMessages(&.{.{ .user = "inner" }}, harness.request(2).messages);
+    try testing.expect(!hasTool(harness.request(2).tools, "agent"));
+    const middle = harness.request(3).messages;
+    try testing.expectEqualStrings("deep", middle[middle.len - 1].tool_result.text);
+    const back = harness.request(4).messages;
+    try testing.expectEqualStrings("middle", back[back.len - 1].tool_result.text);
+}
+
+test "jig.subagents.depth 0 leaves out the agent tool" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: subagents.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.subagents = .{ .depth = 0 };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"done"} }}, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+    try testing.expect(hasTool(harness.request(0).tools, "echo"));
+    try testing.expect(!hasTool(harness.request(0).tools, "agent"));
+}
+
+fn hasTool(names: []const []const u8, name: []const u8) bool {
+    for (names) |other| if (std.mem.eql(u8, other, name)) return true;
+    return false;
 }
 
 test "parallel disallowed tool calls do not run in a subagent" {
