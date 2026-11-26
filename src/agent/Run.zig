@@ -502,7 +502,7 @@ test "a turn over the limit compacts first and does not retry after a failure" {
     });
 }
 
-test "a too-long request compacts once and asks again" {
+test "a request is retried after overflow compaction" {
     var run: Run = .{};
     const overflow: Event = .{ .streamed = .{ .failed = .{ .overflow = true } } };
     try expectSteps(&run, &to_stream ++ [_]Step{
