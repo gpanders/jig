@@ -1,0 +1,426 @@
+"use strict";
+
+const token = new URLSearchParams(location.search).get("token") ?? "";
+const $ = (id) => document.getElementById(id);
+const encoder = new TextEncoder();
+const decoder = new TextDecoder();
+
+let client = "";
+let nextId = 1;
+const pending = new Map();
+
+let session = null;
+let models = [];
+let selection = { model: "", level: null };
+let usage = null;
+let queued = [];
+let items = [];
+let tools = new Map();
+let open = null;
+let sessionsAll = false;
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function request(method, params, done) {
+  const id = nextId++;
+  const message = params === undefined ? { id, method } : { id, method, params };
+  pending.set(id, { method, done });
+  fetch(`/rpc?token=${encodeURIComponent(token)}&client=${client}`, {
+    method: "POST",
+    body: JSON.stringify(message),
+  }).then((response) => {
+    if (!response.ok) settle({ id, error: { code: "unsent", message: `HTTP ${response.status}` } });
+  });
+  return id;
+}
+
+function settle(response) {
+  const entry = pending.get(response.id);
+  if (!entry) return;
+  pending.delete(response.id);
+  if (response.error) {
+    note("err", `${entry.method}: ${response.error.code} ${response.error.message ?? ""}`.trim());
+  }
+  entry.done?.(response.result, response.error);
+}
+
+// A block's runs index UTF-8 bytes of its text.
+function renderBlock(block, className = "block") {
+  const node = el("span", className);
+  if (!block || !block.text) return node;
+  const bytes = encoder.encode(block.text);
+  for (const run of block.runs) {
+    const text = decoder.decode(bytes.subarray(run.start, run.start + run.len));
+    const style = run.style;
+    const span = el("span", [
+      style.role !== "normal" ? style.role : "",
+      style.bold ? "bold" : "",
+      style.italic ? "italic" : "",
+      style.prefix ? "prefix" : "",
+    ].filter(Boolean).join(" "));
+    if (style.spinner) {
+      span.dataset.frames = text;
+      span.dataset.interval = style.spinner.interval_ms;
+      span.textContent = spinnerFrame(span);
+    } else {
+      span.textContent = text;
+    }
+    node.append(span);
+  }
+  return node;
+}
+
+function spinnerFrame(span) {
+  const frames = span.dataset.frames.split("\n");
+  return frames[Math.floor(Date.now() / Math.max(1, +span.dataset.interval)) % frames.length];
+}
+
+setInterval(() => {
+  for (const span of document.querySelectorAll("[data-frames]")) span.textContent = spinnerFrame(span);
+}, 50);
+
+function follow(action) {
+  const view = $("transcript");
+  const atEnd = view.scrollHeight - view.scrollTop - view.clientHeight < 40;
+  action();
+  if (atEnd) view.scrollTop = view.scrollHeight;
+}
+
+function add(item, parent) {
+  follow(() => ((parent ? parent.children : $("transcript")).append(item.node)));
+  if (!parent) items.push(item);
+  return item;
+}
+
+function clearTranscript() {
+  $("transcript").replaceChildren();
+  items = [];
+  tools = new Map();
+  open = null;
+  queued = [];
+  renderQueue();
+}
+
+function note(kind, text) {
+  open = null;
+  add({ kind: "notice", node: el("div", `item notice ${kind}`, text) });
+}
+
+function user(text) {
+  open = null;
+  add({ kind: "user", node: el("div", "item user", text) });
+}
+
+function appendDelta(kind, text) {
+  if (!open || open.kind !== kind) {
+    open = add({ kind, text: "", node: el("div", `item ${kind}`) });
+  }
+  open.text += text;
+  follow(() => (open.node.textContent = open.text));
+}
+
+function discard(kind, count) {
+  for (let index = items.length - 1; index >= 0 && count > 0; index--) {
+    const item = items[index];
+    if (item.kind !== kind) continue;
+    const bytes = encoder.encode(item.text);
+    const keep = Math.max(0, bytes.length - count);
+    item.text = decoder.decode(bytes.subarray(0, keep));
+    item.node.textContent = item.text;
+    return;
+  }
+}
+
+function toolCall(call) {
+  open = null;
+  const node = el("details", "tool");
+  const summary = el("summary");
+  const mark = el("span", "mark", "○");
+  const result = el("span", "result");
+  const actions = el("span", "row");
+  summary.append(mark, el("span", "name", call.name), renderBlock(call.summary), result, actions);
+  const body = el("div", "body");
+  const expanded = el("pre");
+  expanded.append(renderBlock(call.expanded.text ? call.expanded : call.summary));
+  const output = el("pre", "output");
+  const children = el("div", "children");
+  body.append(expanded, output, children);
+  node.append(summary, body);
+  const tool = { kind: "tool", node, mark, result, actions, body, output, children, outputText: "" };
+  tools.set(call.id, tool);
+  add(tool, call.parent ? tools.get(call.parent) : null);
+}
+
+function toolStart(start) {
+  const tool = tools.get(start.call_id);
+  if (!tool) return;
+  tool.mark.textContent = "●";
+  tool.mark.className = "mark running";
+  for (const action of start.actions) {
+    const button = el("button", "", action.label);
+    button.title = action.description || action.name;
+    button.onclick = (event) => {
+      event.preventDefault();
+      request("run_action", { name: action.name });
+    };
+    tool.actions.append(button);
+  }
+}
+
+function toolOutput(output) {
+  const tool = tools.get(output.call_id);
+  if (!tool) return;
+  tool.outputText += output.text;
+  follow(() => (tool.output.textContent = tool.outputText));
+}
+
+function toolResult(result) {
+  const tool = tools.get(result.call_id);
+  if (!tool) return;
+  tool.mark.textContent = result.is_error ? "✗" : "✓";
+  tool.mark.className = `mark ${result.is_error ? "failed" : "done"}`;
+  tool.actions.replaceChildren();
+  tool.result.replaceChildren(renderBlock(result.summary));
+  tool.output.replaceChildren(renderBlock(result.expanded));
+}
+
+function renderQueue() {
+  $("queue").replaceChildren(...queued.map((text) => el("div", "queued", `queued: ${text}`)));
+}
+
+function renderHeader() {
+  const model = $("model");
+  model.replaceChildren(...models.map((choice) => {
+    const option = el("option", "", choice.name);
+    option.selected = choice.name === selection.model;
+    return option;
+  }));
+  const levels = models.find((choice) => choice.name === selection.model)?.levels ?? [];
+  const level = $("level");
+  level.hidden = levels.length === 0;
+  level.replaceChildren(...levels.map((name) => {
+    const option = el("option", "", name);
+    option.selected = name === selection.level;
+    return option;
+  }));
+  $("session").textContent = session ? `${session.cwd}${session.id ? ` · ${session.id}` : ""}` : "";
+  renderUsage();
+}
+
+function renderUsage() {
+  if (!usage) return ($("usage").textContent = "");
+  let input = 0, output = 0, cost = 0, unpriced = 0;
+  for (const [name, used] of Object.entries(usage.session)) {
+    input += used.input + used.cache_read + used.cache_write;
+    output += used.output;
+    const prices = models.find((choice) => choice.name === name)?.cost;
+    if (!prices) { unpriced++; continue; }
+    cost += (used.input * prices.input + used.output * prices.output +
+      used.cache_read * (prices.cache_read ?? 0) + used.cache_write * (prices.cache_write ?? 0)) / 1e6;
+  }
+  const parts = [`↑${input} ↓${output}`];
+  if (usage.context_window) parts.push(`${Math.round(100 * usage.context_tokens / usage.context_window)}%`);
+  if (cost || unpriced) parts.push(`$${cost.toFixed(3)}${unpriced ? "+" : ""}`);
+  $("usage").textContent = parts.join(" ");
+}
+
+function renderStatus(status) {
+  const node = $("status");
+  if ("working" in status) {
+    const { text, progress } = status.working;
+    node.textContent = progress == null ? text : `${text} ${progress}%`;
+    node.className = "working";
+  } else if ("blocked" in status) {
+    node.textContent = `waiting: ${status.blocked}`;
+    node.className = "blocked";
+  } else {
+    node.textContent = "idle";
+    node.className = "muted";
+  }
+}
+
+function renderActions(list) {
+  $("actions").replaceChildren(...list.map((action) => {
+    const button = el("button", "", action.label);
+    button.title = action.description || action.name;
+    button.onclick = () => request("run_action", { name: action.name });
+    return button;
+  }));
+}
+
+function openDialog(dialog) {
+  const node = el("div", "dialog");
+  node.dataset.id = dialog.id;
+  // The core sends no dialog_close after a reply, so the UI that answered closes it.
+  const reply = (answer) => request("dialog_reply", { id: dialog.id, answer }, (_, error) => !error && node.remove());
+  const cancel = el("button", "", "Cancel");
+  cancel.onclick = () => reply({ cancel: {} });
+  if ("confirm" in dialog.body) {
+    const yes = el("button", "", "Yes");
+    const no = el("button", "", "No");
+    yes.onclick = () => reply({ confirm: true });
+    no.onclick = () => reply({ confirm: false });
+    const buttons = el("div", "row");
+    buttons.append(yes, no, cancel);
+    node.append(renderBlock(dialog.body.confirm.text), buttons);
+  } else if ("select" in dialog.body) {
+    const select = dialog.body.select;
+    const filter = el("input");
+    filter.placeholder = "Filter";
+    const list = el("div", "items");
+    const show = () => {
+      const wanted = filter.value.toLowerCase();
+      list.replaceChildren(...select.items.flatMap((item, index) => {
+        if (!`${item.label} ${item.detail}`.toLowerCase().includes(wanted)) return [];
+        const button = el("button", index === select.selected ? "bold" : "", item.label);
+        if (item.detail) button.append(el("span", "muted", `  ${item.detail}`));
+        button.onclick = () => reply({ select: index });
+        return [button];
+      }));
+    };
+    filter.oninput = show;
+    show();
+    if (select.title) node.append(el("strong", "", select.title));
+    node.append(filter, list, cancel);
+  } else if ("input" in dialog.body) {
+    const input = dialog.body.input;
+    const field = el("input");
+    field.value = input.value;
+    field.placeholder = input.placeholder;
+    const ok = el("button", "", "OK");
+    ok.onclick = () => reply({ input: field.value });
+    field.onkeydown = (event) => event.key === "Enter" && ok.onclick();
+    const buttons = el("div", "row");
+    buttons.append(ok, cancel);
+    node.append(el("strong", "", input.prompt), field, buttons);
+  }
+  $("dialogs").append(node);
+}
+
+function closeDialog(id) {
+  $("dialogs").querySelector(`[data-id="${id}"]`)?.remove();
+}
+
+function showSessions(list) {
+  const node = $("sessions");
+  const header = el("div", "row");
+  const all = el("label");
+  const box = el("input");
+  box.type = "checkbox";
+  box.checked = sessionsAll;
+  box.onchange = () => { sessionsAll = box.checked; listSessions(); };
+  all.append(box, " All directories");
+  const close = el("button", "", "Close");
+  close.onclick = () => node.replaceChildren();
+  header.append(el("strong", "", "Sessions"), all, close);
+  const entries = el("div", "items");
+  for (const summary of list) {
+    const button = el("button", "", JSON.stringify(summary));
+    button.onclick = () => {
+      node.replaceChildren();
+      request("switch_session", { id: summary.id, cwd: summary.cwd ?? "" });
+    };
+    entries.append(button);
+  }
+  const panel = el("div", "dialog");
+  panel.append(header, entries);
+  node.replaceChildren(panel);
+}
+
+function listSessions() {
+  request("list_sessions", { all: sessionsAll }, (result) => result && showSessions(result));
+}
+
+function handle(message) {
+  const params = message.params;
+  switch (message.method) {
+    case "replay_start": clearTranscript(); break;
+    case "replay_end": case "resync": case "options": case "bindings": case "agent_start": break;
+    case "user_message": user(params); break;
+    case "queued_prompt": queued.push(params); renderQueue(); break;
+    case "prompt_start": user(queued.shift() ?? ""); renderQueue(); break;
+    case "prompts_returned":
+      queued.splice(0, params.count);
+      renderQueue();
+      if (params.text) $("prompt").value = params.text + ($("prompt").value ? `\n\n${$("prompt").value}` : "");
+      break;
+    case "agent_end": open = null; break;
+    case "text_delta": appendDelta("assistant", params); break;
+    case "thinking_delta": appendDelta("thinking", params); break;
+    case "stream_discard": discard("assistant", params.text); discard("thinking", params.thinking); break;
+    case "tool_call": toolCall(params); break;
+    case "tool_start": toolStart(params); break;
+    case "tool_output": toolOutput(params); break;
+    case "tool_result": toolResult(params); break;
+    case "notice": note(params.kind, params.text); break;
+    case "event":
+      open = null;
+      add({ kind: "event", node: el("div", "item event", `${params.source}: ${params.text}`) });
+      break;
+    case "session": session = { ...session, ...params }; renderHeader(); break;
+    case "selection": selection = params; renderHeader(); break;
+    case "models": models = params; renderHeader(); break;
+    case "usage": usage = params; renderUsage(); break;
+    case "actions": renderActions(params); break;
+    case "status": renderStatus(params); break;
+    case "dialog_open": openDialog(params); break;
+    case "dialog_close": closeDialog(params); break;
+    default: console.warn("unknown message", message);
+  }
+}
+
+function attach() {
+  request("attach", { version: 1, replay: true, name: "web" }, (result) => {
+    if (!result) return;
+    session = result;
+    models = result.models;
+    selection = { model: result.model, level: result.level };
+    renderHeader();
+  });
+}
+
+function connect() {
+  const events = new EventSource(`/events?token=${encodeURIComponent(token)}`);
+  events.addEventListener("hello", (event) => {
+    client = JSON.parse(event.data).client;
+    for (const [id] of pending) settle({ id, error: { code: "detached", message: "reconnected" } });
+    $("dialogs").replaceChildren();
+    attach();
+  });
+  events.addEventListener("end", () => {
+    events.close();
+    renderStatus({ idle: {} });
+    $("status").textContent = "the core ended";
+  });
+  events.onmessage = (event) => {
+    const message = JSON.parse(event.data);
+    if ("method" in message) handle(message);
+    else settle(message);
+  };
+  events.onerror = () => ($("status").textContent = "reconnecting");
+}
+
+$("prompt").addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  const text = $("prompt").value;
+  if (!text.trim()) return;
+  request("submit", text, (_, error) => {
+    if (error) return;
+    queued.push(text);
+    renderQueue();
+  });
+  $("prompt").value = "";
+});
+$("model").onchange = (event) => request("set_model", event.target.value);
+$("level").onchange = (event) => request("set_thinking", event.target.value);
+$("new-session").onclick = () => request("new_session");
+$("list-sessions").onclick = listSessions;
+$("restart").onclick = () => request("restart", undefined, (result, error) => !error && attach());
+
+connect();
