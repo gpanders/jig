@@ -518,7 +518,10 @@ pub const Agent = struct {
             const total = last.usage.total();
             const index = models.indexOf(options.models, last.model);
             self.conversation.context_tokens = total;
-            self.keepLast(last.model, last.usage, total, if (index) |at| options.models[at].context_window else 0);
+            self.keepLast(last.model, last.usage, .{
+                .tokens = total,
+                .window = if (index) |at| options.models[at].context_window else 0,
+            });
         }
         return self;
     }
@@ -754,25 +757,23 @@ pub const Agent = struct {
             self.last = null;
         }
         if (last_request) |last| {
-            self.keepLast(last.model, last.usage, last.usage.total(), window);
+            self.keepLast(last.model, last.usage, .{ .tokens = last.usage.total(), .window = window });
         }
     }
 
     /// Keeps the last request. The caller holds `usage_lock`.
-    fn keepLast(
-        self: *Agent,
-        model: []const u8,
-        request: provider.Usage,
-        context_tokens: u64,
-        context_window: u32,
-    ) void {
+    fn keepLast(self: *Agent, model: []const u8, request: provider.Usage, context: ?ContextSize) void {
         const name = self.gpa.dupe(u8, model) catch return;
+        const kept: ContextSize = context orelse if (self.last) |old|
+            .{ .tokens = old.context_tokens, .window = old.context_window }
+        else
+            .{ .tokens = 0, .window = 0 };
         if (self.last) |old| self.gpa.free(old.model);
         self.last = .{
             .model = name,
             .request = request,
-            .context_tokens = context_tokens,
-            .context_window = context_window,
+            .context_tokens = kept.tokens,
+            .context_window = kept.window,
         };
     }
 
@@ -1160,21 +1161,23 @@ pub const Agent = struct {
         }, text);
     }
 
+    pub const ContextSize = struct { tokens: u64, window: u32 };
+
     /// Adds request usage to the session's totals. Returns the report for
-    /// the UI. Callable from any task.
+    /// the UI. A null `context` keeps the last request's context size.
+    /// Callable from any task.
     pub fn addUsage(
         self: *Agent,
         name: []const u8,
         usage: provider.Usage,
-        context_tokens: u64,
-        context_window: u32,
+        context: ?ContextSize,
     ) ?protocol.core.UsageReport {
         {
             self.usage_lock.lockUncancelable(self.io);
             defer self.usage_lock.unlock(self.io);
             // ziglint-ignore: Z026
             models.addUsed(self.gpa, &self.used, name, usage) catch {};
-            self.keepLast(name, usage, context_tokens, context_window);
+            self.keepLast(name, usage, context);
         }
         return self.usageReport();
     }
@@ -6262,6 +6265,37 @@ test "each request reports its usage and what each model used in the session, wh
     try testing.expectEqualStrings("fake/priced", status.models[0].name);
     try testing.expectApproxEqAbs(@as(f64, 0.00622), status.models[0].cost.?, 1e-12);
     try testing.expectEqual(ui_status.Status.Context{ .tokens = 1265, .window = 2000 }, status.context.?);
+}
+
+test "a subagent's usage keeps the root session's context size" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: subagents.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .usage = .{ .input = 300 },
+            .finish = .tool_calls,
+        },
+        .{ .text = &.{"found"}, .usage = .{ .input = 7 } },
+        .{ .text = &.{"done"}, .usage = .{ .input = 320 } },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.agent.spawner();
+
+    try harness.run("go");
+
+    const reports = try harness.usage(arena);
+    try testing.expectEqual(@as(usize, 3), reports.len);
+    try testing.expectEqual(provider.Usage{ .input = 7 }, reports[1].request);
+    try testing.expectEqual(@as(u64, 300), reports[1].context_tokens);
+    try testing.expectEqual(reports[0].context_window, reports[1].context_window);
+    try testing.expectEqual(@as(u64, 320), reports[2].context_tokens);
 }
 
 test "usage arrives after the reply it belongs to and before the tool results" {

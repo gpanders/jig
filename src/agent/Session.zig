@@ -670,9 +670,8 @@ fn recordUsage(self: *Session, model: *const models.Entry, name: []const u8, usa
     self.reportUsage(model, name, usage, self.context_tokens);
 }
 
-/// Adds the usage of one request to the session. The UI shows the
-/// context of the conversation with the user, so a subagent leaves it as
-/// it is.
+/// Adds the usage of one request to the session. A UI shows the root
+/// session's context size, so a subagent leaves it as it is.
 fn reportUsage(
     self: *Session,
     model: *const models.Entry,
@@ -682,12 +681,11 @@ fn reportUsage(
 ) void {
     const agent = self.agent;
     if (self.journal) |journal| self.keep(journal.usage(name, usage));
-    const main = &agent.conversation;
-    const report = if (self.parent == null)
-        agent.addUsage(name, usage, context_tokens, model.context_window)
+    const context: ?Agent.ContextSize = if (self.parent == null)
+        .{ .tokens = context_tokens, .window = model.context_window }
     else
-        agent.addUsage(name, usage, main.context_tokens, main.chosen().entry.context_window);
-    if (report) |found| self.send(.{ .usage = found });
+        null;
+    if (agent.addUsage(name, usage, context)) |found| self.send(.{ .usage = found });
 }
 
 /// Summarizes the older history and keeps the summary in `context` for
