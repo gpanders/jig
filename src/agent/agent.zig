@@ -2273,7 +2273,7 @@ const Valve = struct {
 
     fn send(ctx: *anyopaque, message: protocol.Message) bool {
         const self: *Valve = @ptrCast(@alignCast(ctx));
-        self.open.waitUncancelable(testing.io);
+        self.open.wait(testing.io) catch return false;
         return self.log.sink().send(message);
     }
 
@@ -2384,7 +2384,6 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
 
 /// Tells when the core hung up a connection.
 const Hangup = struct {
-    valve: *Valve,
     ran: std.Io.Event = .unset,
 
     fn hangup(self: *Hangup) connection.Hangup {
@@ -2393,7 +2392,6 @@ const Hangup = struct {
 
     fn run(ctx: *anyopaque) void {
         const self: *Hangup = @ptrCast(@alignCast(ctx));
-        self.valve.open.set(testing.io);
         self.ran.set(testing.io);
     }
 };
@@ -2404,7 +2402,7 @@ test "a UI that sends requests and never reads is hung up, and another UI can at
     var shut: EventLog = .{ .skip = helpers.isState };
     defer shut.deinit();
     var valve: Valve = .{ .log = &shut };
-    var hung: Hangup = .{ .valve = &valve };
+    var hung: Hangup = .{};
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
@@ -2448,7 +2446,7 @@ test "a UI that subscribes to a long transcript and never reads is hung up" {
     var shut: EventLog = .{ .skip = helpers.isState };
     defer shut.deinit();
     var valve: Valve = .{ .log = &shut };
-    var hung: Hangup = .{ .valve = &valve };
+    var hung: Hangup = .{};
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{&long} }}, options);
     defer harness.deinit();

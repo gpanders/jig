@@ -52,6 +52,7 @@ pub const Connection = struct {
     outbox: *Outbox,
     writer: std.Io.Future(void),
     hangup: ?Hangup,
+    hung: std.atomic.Value(bool) = .init(false),
 
     /// Starts the writer of a connection to `ui`. Fails when no task is
     /// free. `close` ends it.
@@ -71,13 +72,18 @@ pub const Connection = struct {
     }
 
     /// Tells the core that the UI is gone, sends what waits for it, and
-    /// frees the connection. Call it once no more requests come, on the
-    /// task that stops the core.
+    /// frees the connection. Sends nothing more to a UI that went away or
+    /// stopped reading. Call it once no more requests come, on the task
+    /// that stops the core.
     pub fn close(self: *Connection) void {
         const core = self.core;
         core.disconnect(self.serial);
         self.outbox.close();
-        self.writer.await(core.io);
+        if (self.hung.load(.acquire)) {
+            self.writer.cancel(core.io);
+        } else {
+            self.writer.await(core.io);
+        }
         self.outbox.destroy();
         core.gpa.destroy(self);
     }
@@ -103,7 +109,10 @@ pub const Connection = struct {
         switch (news) {
             .stale => core.events.putUncancelable(core.io, .{ .stale = self.serial }) catch unreachable,
             .marked => core.events.putUncancelable(core.io, .{ .marked = self.serial }) catch unreachable,
-            .gone, .gave_up => if (self.hangup) |hangup| hangup.run(hangup.ctx),
+            .gone, .gave_up => {
+                self.hung.store(true, .release);
+                if (self.hangup) |hangup| hangup.run(hangup.ctx);
+            },
         }
     }
 };
