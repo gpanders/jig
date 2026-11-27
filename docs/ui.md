@@ -26,7 +26,7 @@ Supported `attrs` fields:
 | `bold` | `boolean` |
 | `italic` | `boolean` |
 | `prefix` | `boolean`. Marks text at the start of a line that is not content, such as a line number. Wrapped lines align after it. Mouse selection omits it. |
-| `spinner` | `number` (`0.05` to `60`). Animates each line of the span text as a frame at this interval in seconds. Prefer `jig.ui.spinner()`. |
+| `spinner` | `number` (`0.05` to `60`). Animates each line of the span text as a frame at this interval in seconds. Only UI options accept it. Prefer `jig.ui.spinner()`. |
 
 ## Options
 

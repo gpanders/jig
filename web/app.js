@@ -63,26 +63,11 @@ function renderBlock(block, className = "block") {
       style.italic ? "italic" : "",
       style.prefix ? "prefix" : "",
     ].filter(Boolean).join(" "));
-    if (style.spinner) {
-      span.dataset.frames = text;
-      span.dataset.interval = style.spinner.interval_ms;
-      span.textContent = spinnerFrame(span);
-    } else {
-      span.textContent = text;
-    }
+    span.textContent = text;
     node.append(span);
   }
   return node;
 }
-
-function spinnerFrame(span) {
-  const frames = span.dataset.frames.split("\n");
-  return frames[Math.floor(Date.now() / Math.max(1, +span.dataset.interval)) % frames.length];
-}
-
-setInterval(() => {
-  for (const span of document.querySelectorAll("[data-frames]")) span.textContent = spinnerFrame(span);
-}, 50);
 
 function follow(action) {
   const view = $("transcript");

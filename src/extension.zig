@@ -18,6 +18,7 @@ const system_prompt = @import("prompt.zig");
 const sandbox = @import("sandbox.zig");
 const shims = @import("shims.zig");
 const tools = @import("tools.zig");
+const ui_spinner = @import("ui/spinner.zig");
 const ui_status = @import("ui/status.zig");
 const dialogs = @import("ui/dialog.zig");
 const actions = @import("ui/actions.zig");
@@ -2719,21 +2720,21 @@ fn usage(state_or_null: ?State) callconv(.c) c_int {
 
 fn uiSpinner(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    const default = tools.content.default_spinner;
+    const default = ui_spinner.default;
     if (c.lua_type(state, 1) <= c.LUA_TNIL) {
-        pushSpan(state, default);
+        pushSpinner(state, default.frames, default.interval_ms);
         return 1;
     }
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
-    var spin = default.style.spinner.?;
+    var interval_ms = default.interval_ms;
     if (c.lua_getfield(
         state,
         1,
         "interval",
-    ) != c.LUA_TNIL) spin.interval_ms = spinnerInterval(state, -1, "jig.ui.spinner");
+    ) != c.LUA_TNIL) interval_ms = spinnerInterval(state, -1, "jig.ui.spinner");
     c.lua_settop(state, -2);
     switch (c.lua_getfield(state, 1, "frames")) {
-        c.LUA_TNIL => lua.pushString(state, default.text),
+        c.LUA_TNIL => lua.pushString(state, default.frames),
         c.LUA_TTABLE => {
             const list = c.lua_gettop(state);
             const count: c_int = @intCast(c.lua_rawlen(state, list));
@@ -2757,8 +2758,21 @@ fn uiSpinner(state_or_null: ?State) callconv(.c) c_int {
         },
         else => lua.raise(state, "jig.ui.spinner: frames must be a list of strings", .{}),
     }
-    pushSpan(state, .{ .text = lua.string(state, -1).?, .style = .{ .spinner = spin } });
+    pushSpinner(state, lua.string(state, -1).?, interval_ms);
     return 1;
+}
+
+/// Pushes a spinner span as the options of a UI hold it: `{ frames, { spinner = seconds } }`.
+fn pushSpinner(state: State, frames: []const u8, interval_ms: u16) void {
+    c.lua_createtable(state, 2, 0);
+    lua.pushString(state, frames);
+    c.lua_rawseti(state, -2, 1);
+    c.lua_createtable(state, 0, 1);
+    c.lua_pushnumber(state, @as(f64, @floatFromInt(interval_ms)) / std.time.ms_per_s);
+    c.lua_setfield(state, -2, "spinner");
+    c.lua_rawseti(state, -2, 2);
+    _ = c.luaL_getmetatable(state, span_meta);
+    _ = c.lua_setmetatable(state, -2);
 }
 
 /// How often a spinner turns, from a number of seconds at `index`.
@@ -2850,10 +2864,6 @@ fn pushSpan(state: State, span: tools.content.Span) void {
         c.lua_pushboolean(state, 1);
         c.lua_setfield(state, -2, name);
     };
-    if (span.style.spinner) |spin| {
-        c.lua_pushnumber(state, @as(f64, @floatFromInt(spin.interval_ms)) / std.time.ms_per_s);
-        c.lua_setfield(state, -2, "spinner");
-    }
     c.lua_rawseti(state, -2, 2);
     _ = c.luaL_getmetatable(state, span_meta);
     _ = c.lua_setmetatable(state, -2);
@@ -3347,8 +3357,6 @@ fn readStyle(state: State, who: []const u8) tools.content.Style {
             style.bold = c.lua_toboolean(state, -1) != 0;
         } else if (std.mem.eql(u8, key, "italic")) {
             style.italic = c.lua_toboolean(state, -1) != 0;
-        } else if (std.mem.eql(u8, key, "spinner")) {
-            style.spinner = .{ .interval_ms = spinnerInterval(state, -1, who) };
         } else if (std.mem.eql(u8, key, "prefix")) {
             style.prefix = c.lua_toboolean(state, -1) != 0;
         } else {
@@ -4804,6 +4812,7 @@ test "a render function that fails shows as a tool without one, with a notice" {
         \\  end, renderresult = function() error("no result") end }
         \\jig.tool { name = "odd", execute = function() return "ok" end, rendercall = function() return true end,
         \\  renderresult = function() return "fine", true end }
+        \\jig.tool { name = "spun", execute = function() return "ok" end, rendercall = jig.ui.spinner }
     );
     const made = t.builder.registry();
     const arena = t.dir.arena();
@@ -4824,7 +4833,9 @@ test "a render function that fails shows as a tool without one, with a notice" {
     try testing.expectStringStartsWith(t.lastNotice(), "the tool odd failed in rendercall: ");
     try testing.expectEqualStrings("ok", t.call("odd", "{}").expanded[0].text);
     try testing.expectStringStartsWith(t.lastNotice(), "the tool odd failed in renderresult: ");
-    try testing.expectEqual(4, t.host.notices.items.len);
+    try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "spun", "{}")).?.summary[0].text);
+    try testing.expectStringEndsWith(t.lastNotice(), "a span has an unknown attribute spinner");
+    try testing.expectEqual(5, t.host.notices.items.len);
 
     try t.loadClean(
         \\jig.tool {
@@ -6373,7 +6384,7 @@ test "spinner concatenates with text and chains into segments" {
     const segment = shown.get("editor").?.object.get("top").?.array.items[0].array.items;
     try testing.expectEqual(5, segment.len);
     const spinner = segment[1].array.items;
-    try testing.expectEqualStrings(tools.content.default_spinner.text, spinner[0].string);
+    try testing.expectEqualStrings(ui_spinner.default.frames, spinner[0].string);
     try testing.expectEqual(0.083, spinner[1].object.get("spinner").?.float);
     try testing.expect(segment[3].array.items[1].object.get("bold").?.bool);
 }

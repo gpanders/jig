@@ -2205,6 +2205,7 @@ fn stopReason(arena: std.mem.Allocator, what: []const u8, output: []const u8, dr
 const content = @import("ui/content.zig");
 const tui_chrome = @import("tui/chrome.zig");
 const tui_options = @import("tui/options.zig");
+const tui_row = @import("tui/view/row.zig");
 const Ui = @import("registry.zig").Ui;
 
 test "the default TUI options round-trip through ui_attach and expand to the default chrome" {
@@ -2263,10 +2264,10 @@ test "examples/tui add the cache hit rate and the time of the run to the default
     try testing.expectEqual(3, bottom.len);
     try testing.expectEqualStrings("cache 40%", bottom[1][0].text);
     try testing.expectEqual(content.Role.muted, bottom[1][0].style.role);
-    try expectSameRow(arena, footer[1], try std.mem.concat(arena, content.Content, &.{ bottom[0..1], bottom[2..] }));
+    try expectSameRow(arena, footer[1], try std.mem.concat(arena, tui_row.Segment, &.{ bottom[0..1], bottom[2..] }));
     const empty_status: ui_status.Status = .{ .model = "m", .cwd = "/" };
     const uncached_bottom = try tui_chrome.expandRow(arena, cached[1], empty_status);
-    try testing.expectEqualStrings("", try content.plain(arena, uncached_bottom[1]));
+    try testing.expectEqualStrings("", try tui_row.plain(arena, uncached_bottom[1]));
 
     const editor = options.editor.?;
     var running = sample_status;
@@ -2274,8 +2275,8 @@ test "examples/tui add the cache hit rate and the time of the run to the default
     running.now_ms = 1_083_500;
     running.run_started_ms = 1_000_000;
     const expanded_top = try tui_chrome.expandRow(arena, editor.top, running);
-    try testing.expectEqualStrings("  Working 1m 23s ", try content.plain(arena, expanded_top[0]));
-    try testing.expect(expanded_top[0][1].style.spinner != null);
+    try testing.expectEqualStrings("  Working 1m 23s ", try tui_row.plain(arena, expanded_top[0]));
+    try testing.expect(expanded_top[0][1].spinner_ms != null);
     const idle = try tui_chrome.expandRow(arena, editor.top, sample_status);
     try expectSameRow(arena, (try tui_chrome.borders(arena, sample_status))[0], idle);
 }
@@ -2312,8 +2313,8 @@ fn expectSameRow(arena: std.mem.Allocator, expected: tui_chrome.Row, row: tui_ch
     }
 }
 
-fn spansWithText(arena: std.mem.Allocator, segment: content.Content) ![]const content.Span {
-    var spans: std.ArrayList(content.Span) = .empty;
+fn spansWithText(arena: std.mem.Allocator, segment: tui_row.Segment) ![]const tui_row.Span {
+    var spans: std.ArrayList(tui_row.Span) = .empty;
     for (segment) |span| if (span.text.len > 0) try spans.append(arena, span);
     return spans.items;
 }
@@ -2375,6 +2376,7 @@ test "writeResumeHint prints the resume command only when a session id is presen
 test {
     _ = @import("Latch.zig");
     _ = @import("library.zig");
+    _ = @import("ui/spinner.zig");
     _ = @import("ui/status.zig");
     _ = @import("ui/keys.zig");
     _ = @import("ui/actions.zig");

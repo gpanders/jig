@@ -13,7 +13,7 @@ const view_tool = @import("tool.zig");
 const view_text = @import("text.zig");
 const gutters = @import("gutter.zig");
 const view_markdown = @import("markdown.zig");
-const ui_content = @import("../../ui/content.zig");
+const ui_spinner = @import("../../ui/spinner.zig");
 const view_theme = @import("theme.zig");
 const Theme = view_theme.Theme;
 const theme: *const Theme = &view_theme.default;
@@ -302,7 +302,7 @@ const Item = struct {
         if (tool.state != .running or surface.size.height == 0) return surface;
         const cell = try vxfw.Surface.init(arena, self.widget(), .{ .width = 1, .height = 1 });
         const running = self.look.running;
-        const frame = ui_content.frameAt(running.text, .{ .interval_ms = running.interval_ms }, self.now_ms);
+        const frame = ui_spinner.frameAt(running.text, running.interval_ms, self.now_ms);
         cell.writeCell(0, 0, .{ .char = .{ .grapheme = frame, .width = 1 }, .style = running.style });
         const children = try arena.alloc(vxfw.SubSurface, 2);
         children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
@@ -789,14 +789,16 @@ test "running call updates spinner mark without re-laying out its body" {
     defer memo.deinit();
     var item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo };
     const running = Look.default.running;
-    const spin: ui_content.Spinner = .{ .interval_ms = running.interval_ms };
 
     const first = try item.widget().draw(context(arena, 30));
-    try testing.expectEqualStrings(ui_content.frameAt(running.text, spin, 0), cellAt(first, 0, 0).?.char.grapheme);
-    item.now_ms = spin.interval_ms;
+    try testing.expectEqualStrings(
+        ui_spinner.frameAt(running.text, running.interval_ms, 0),
+        cellAt(first, 0, 0).?.char.grapheme,
+    );
+    item.now_ms = running.interval_ms;
     const next = try item.widget().draw(context(arena, 30));
     try testing.expectEqualStrings(
-        ui_content.frameAt(running.text, spin, spin.interval_ms),
+        ui_spinner.frameAt(running.text, running.interval_ms, running.interval_ms),
         cellAt(next, 0, 0).?.char.grapheme,
     );
     try testing.expect(!std.mem.eql(u8, cellAt(first, 0, 0).?.char.grapheme, cellAt(next, 0, 0).?.char.grapheme));

@@ -26,14 +26,7 @@ pub fn styleOf(theme: *const Theme, style: content.Style) vaxis.Style {
 pub fn segmentsOf(arena: std.mem.Allocator, block: Block, theme: *const Theme) std.mem.Allocator.Error![]vaxis.Segment {
     const segments = try arena.alloc(vaxis.Segment, block.runs.len);
     for (block.runs, segments) |run, *segment| {
-        const whole = block.slice(run);
-        // Only a row animates a spinner. Elsewhere it shows its first frame.
-        const shown = if (run.style.spinner != null) whole[0 .. std.mem.findScalar(
-            u8,
-            whole,
-            '\n',
-        ) orelse whole.len] else whole;
-        segment.* = .{ .text = shown, .style = styleOf(theme, run.style) };
+        segment.* = .{ .text = block.slice(run), .style = styleOf(theme, run.style) };
     }
     return segments;
 }

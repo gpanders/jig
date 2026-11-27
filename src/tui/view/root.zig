@@ -281,13 +281,12 @@ pub const View = struct {
     last_press: ?struct { at_ms: i64, row: i16, col: i16, count: u2 } = null,
     /// Prompts that wait to run, one dim row each below the transcript.
     queued: []const []const u8 = &.{},
-    /// Footer rows of segments set by the core (defaults to one empty row).
-    footer_rows: []const []const protocol.Block = &.{},
+    /// Footer rows of segments (defaults to one empty row).
+    footer_rows: []const []const row_view.Segment = &.{},
     /// The open dialogs, drawn above the rest.
     dialogs: ?*dialog_view.Dialogs = null,
-    /// The segments of the top and the bottom border of the prompt, as the
-    /// core set them.
-    borders: [2][]const protocol.Block = .{ &.{}, &.{} },
+    /// The segments of the top and the bottom border of the prompt.
+    borders: [2][]const row_view.Segment = .{ &.{}, &.{} },
 
     /// A scroll large enough to run past the last item, so that a last item
     /// taller than the viewport shows its bottom instead of its top.
@@ -763,10 +762,7 @@ const Fixture = @import("testing.zig").Fixture;
 const content = @import("../../ui/content.zig");
 const dialogs_ui = @import("../../ui/dialog.zig");
 
-const fake_footer: protocol.Block = .{
-    .text = "fake · /tmp",
-    .runs = &.{.{ .start = 0, .len = "fake · /tmp".len, .style = .{} }},
-};
+const fake_footer: row_view.Segment = &.{.{ .text = "fake · /tmp" }};
 
 const Draw = struct {
     view: View,
@@ -1089,11 +1085,11 @@ fn rule(arena: std.mem.Allocator, count: usize) ![]const u8 {
 }
 
 /// The rows of a footer, of plain segments, in `arena`.
-fn footerRows(arena: std.mem.Allocator, rows: []const []const []const u8) ![]const []const protocol.Block {
-    const out = try arena.alloc([]const protocol.Block, rows.len);
+fn footerRows(arena: std.mem.Allocator, rows: []const []const []const u8) ![]const []const row_view.Segment {
+    const out = try arena.alloc([]const row_view.Segment, rows.len);
     for (rows, out) |row, *made| {
-        const segments = try arena.alloc(protocol.Block, row.len);
-        for (row, segments) |text, *segment| segment.* = try .init(arena, &.{.{ .text = text }});
+        const segments = try arena.alloc(row_view.Segment, row.len);
+        for (row, segments) |text, *segment| segment.* = try arena.dupe(row_view.Span, &.{.{ .text = text }});
         made.* = segments;
     }
     return out;
@@ -1147,18 +1143,16 @@ test "prompt borders render segments over a rule with spinner frames" {
     var draw_state: Draw = undefined;
     try draw_state.init(10, 40);
     defer draw_state.deinit();
-    const working: protocol.Block = try .init(
-        arena,
-        &.{ .{ .text = " " }, content.spinner("*", 100), .{ .text = " Working " } },
-    );
-    const hints: protocol.Block = try .init(
-        arena,
-        &.{.{ .text = " esc interrupt ", .style = .{ .role = .hint } }},
-    );
-    const tight: protocol.Block = try .init(arena, &.{.{ .text = "[x]" }});
+    const working: row_view.Segment = &.{
+        .{ .text = " " },
+        .{ .text = "*", .spinner_ms = 100 },
+        .{ .text = " Working " },
+    };
+    const hints: row_view.Segment = &.{.{ .text = " esc interrupt ", .style = .{ .role = .hint } }};
+    const tight: row_view.Segment = &.{.{ .text = "[x]" }};
     draw_state.view.borders = .{
-        try arena.dupe(protocol.Block, &.{ working, hints }),
-        try arena.dupe(protocol.Block, &.{ .{}, tight }),
+        try arena.dupe(row_view.Segment, &.{ working, hints }),
+        try arena.dupe(row_view.Segment, &.{ &.{}, tight }),
     };
 
     try draw_state.redraw();
@@ -1266,12 +1260,9 @@ test "footer span uses its role style and segments show only their first line" {
     var draw_state: Draw = undefined;
     try draw_state.init(10, 20);
     defer draw_state.deinit();
-    const segments = try arena.alloc(protocol.Block, 2);
-    segments[0] = try .init(arena, &.{.{ .text = "left\nbelow" }});
-    segments[1] = try .init(
-        arena,
-        &.{ .{ .text = "$1 " }, .{ .text = "95%", .style = .{ .role = .err, .bold = true } } },
-    );
+    const segments = try arena.alloc(row_view.Segment, 2);
+    segments[0] = &.{.{ .text = "left\nbelow" }};
+    segments[1] = &.{ .{ .text = "$1 " }, .{ .text = "95%", .style = .{ .role = .err, .bold = true } } };
     draw_state.view.footer_rows = &.{segments};
 
     try draw_state.redraw();

@@ -1,5 +1,4 @@
-//! One row of a widget: the segments that the core set, spread evenly over
-//! the width.
+//! One row of a widget: segments spread evenly over the width.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
@@ -7,7 +6,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const content = @import("../../ui/content.zig");
-const Block = content.Block;
+const ui_spinner = @import("../../ui/spinner.zig");
 const Theme = @import("theme.zig").Theme;
 const themes = @import("theme.zig");
 const styleOf = @import("text.zig").styleOf;
@@ -17,6 +16,24 @@ const spaces: [16]u8 = @splat(' ');
 
 /// The least room between two segments.
 const gap = 2;
+
+/// Text in a segment. A newline inside it ends what the row shows.
+pub const Span = struct {
+    text: []const u8,
+    style: content.Style = .{},
+    /// Shows the lines of the text in turn, each for this many milliseconds.
+    spinner_ms: ?u16 = null,
+};
+
+/// Spans that a row lays out as one piece.
+pub const Segment = []const Span;
+
+/// The text of `segment` apart from its spinners.
+pub fn plain(arena: std.mem.Allocator, segment: Segment) std.mem.Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    for (segment) |span| if (span.spinner_ms == null) try out.appendSlice(arena, span.text);
+    return out.items;
+}
 
 /// How a row looks around its segments.
 pub const Frame = struct {
@@ -45,7 +62,7 @@ pub fn row(
     owner: vxfw.Widget,
     theme: *const Theme,
     full: u16,
-    segments: []const Block,
+    segments: []const Segment,
     frame: Frame,
 ) std.mem.Allocator.Error!vxfw.Surface {
     const arena = ctx.arena;
@@ -108,18 +125,18 @@ fn blank(arena: std.mem.Allocator, width: usize) std.mem.Allocator.Error![]const
 fn pieceOf(
     ctx: vxfw.DrawContext,
     theme: *const Theme,
-    block: Block,
+    segment: Segment,
     now_ms: i64,
     base: vaxis.Style,
 ) std.mem.Allocator.Error!Piece {
     // A spinner can take two segments: its frame, and the room it pads.
-    var text: std.ArrayList(vaxis.Segment) = try .initCapacity(ctx.arena, 2 * block.runs.len);
+    var text: std.ArrayList(vaxis.Segment) = try .initCapacity(ctx.arena, 2 * segment.len);
     var width: usize = 0;
-    for (block.runs) |run| {
-        const style = merge(base, styleOf(theme, run.style));
-        if (run.style.spinner) |spin| {
-            const frames = block.slice(run);
-            const shown = content.frameAt(frames, spin, now_ms);
+    for (segment) |span| {
+        const style = merge(base, styleOf(theme, span.style));
+        if (span.spinner_ms) |interval_ms| {
+            const frames = span.text;
+            const shown = ui_spinner.frameAt(frames, interval_ms, now_ms);
             // Each frame takes the room of the widest, so the text after it stays put.
             var widest: usize = 0;
             var each = std.mem.splitScalar(u8, frames, '\n');
@@ -130,7 +147,7 @@ fn pieceOf(
             width += widest;
             continue;
         }
-        const whole = block.slice(run);
+        const whole = span.text;
         const line = whole[0 .. std.mem.findScalar(u8, whole, '\n') orelse whole.len];
         if (line.len > 0) {
             text.appendAssumeCapacity(.{ .text = line, .style = style });
@@ -150,7 +167,7 @@ test "spinner span renders current frame in widest-frame width" {
     vxfw.DrawContext.init(.wcwidth);
     var theme = themes.default;
     theme.spinner = .{ .fg = .{ .index = 2 } };
-    const working: Block = try .init(arena, &.{ content.spinner("x\nyy", 100), .{ .text = " Working" } });
+    const working: Segment = &.{ .{ .text = "x\nyy", .spinner_ms = 100 }, .{ .text = " Working" } };
     const ctx: vxfw.DrawContext = .{
         .arena = arena,
         .min = .{},
@@ -185,10 +202,10 @@ test "a spinner whose frames differ widely in width keeps the text after it in p
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
     const theme = themes.default;
-    const working: Block = try .init(
-        arena,
-        &.{ content.spinner("x\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", 100), .{ .text = " Working" } },
-    );
+    const working: Segment = &.{
+        .{ .text = "x\nyyyyyyyyyyyyyyyyyyyyyyyyyyyyyy", .spinner_ms = 100 },
+        .{ .text = " Working" },
+    };
     const ctx: vxfw.DrawContext = .{
         .arena = arena,
         .min = .{},

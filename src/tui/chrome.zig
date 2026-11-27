@@ -3,21 +3,25 @@
 const std = @import("std");
 
 const content = @import("../ui/content.zig");
+const ui_spinner = @import("../ui/spinner.zig");
 const ui_status = @import("../ui/status.zig");
 const tui_options = @import("options.zig");
+const row_view = @import("view/row.zig");
 
 const Allocator = std.mem.Allocator;
 const Status = ui_status.Status;
 const writeTokens = ui_status.writeTokens;
 
 /// Segments laid out across one row.
-pub const Row = []const content.Content;
+pub const Row = []const row_view.Segment;
+
+const Span = row_view.Span;
 
 const max_group_depth: u8 = 16;
 
 /// Expands `row` templates against `status`.
 pub fn expandRow(arena: Allocator, row: tui_options.Row, status: Status) Allocator.Error!Row {
-    const out = try arena.alloc(content.Content, row.segments.len);
+    const out = try arena.alloc(row_view.Segment, row.segments.len);
     for (row.segments, out) |segment, *slot| {
         slot.* = try expandSegment(arena, segment, status);
     }
@@ -25,18 +29,18 @@ pub fn expandRow(arena: Allocator, row: tui_options.Row, status: Status) Allocat
 }
 
 /// Expands all template spans in `segment` against `status`.
-pub fn expandSegment(arena: Allocator, segment: tui_options.Segment, status: Status) Allocator.Error!content.Content {
-    var spans: std.ArrayList(content.Span) = .empty;
+pub fn expandSegment(arena: Allocator, segment: tui_options.Segment, status: Status) Allocator.Error!row_view.Segment {
+    var spans: std.ArrayList(Span) = .empty;
     for (segment) |item| {
         var style = item.span.style;
         if (item.role_template) |role_tmpl| {
-            var role_spans: std.ArrayList(content.Span) = .empty;
+            var role_spans: std.ArrayList(Span) = .empty;
             try expandText(arena, role_tmpl, .{}, status, &role_spans);
             const resolved = if (role_spans.items.len == 1) role_spans.items[0].text else "";
             style.role = content.Role.parse(resolved) orelse .normal;
         }
-        if (style.spinner != null) {
-            try spans.append(arena, .{ .text = item.span.text, .style = style });
+        if (item.spinner_ms != null) {
+            try spans.append(arena, .{ .text = item.span.text, .style = style, .spinner_ms = item.spinner_ms });
         } else {
             try expandText(arena, item.span.text, style, status, &spans);
         }
@@ -51,7 +55,7 @@ pub fn expandText(
     template: []const u8,
     base_style: content.Style,
     status: Status,
-    out: *std.ArrayList(content.Span),
+    out: *std.ArrayList(Span),
 ) Allocator.Error!void {
     const result = try evalSlice(arena, template, 0, false, base_style, status, max_group_depth);
     try out.appendSlice(arena, result.spans);
@@ -79,7 +83,7 @@ const EvalResult = struct {
     closed: bool,
     has_var: bool,
     truthy: bool,
-    spans: []const content.Span,
+    spans: []const Span,
 };
 
 fn evalSlice(
@@ -91,7 +95,7 @@ fn evalSlice(
     status: Status,
     depth: u8,
 ) Allocator.Error!EvalResult {
-    var spans: std.ArrayList(content.Span) = .empty;
+    var spans: std.ArrayList(Span) = .empty;
     var literal: std.ArrayList(u8) = .empty;
     var has_var = false;
     var truthy = false;
@@ -148,7 +152,11 @@ fn evalSlice(
                         truthy = true;
                         try flushLiteral(arena, &literal, base_style, &spans);
                         for (list) |item| {
-                            var span = item.span;
+                            var span: Span = .{
+                                .text = item.span.text,
+                                .style = item.span.style,
+                                .spinner_ms = item.spinner_ms,
+                            };
                             if (span.style.role == .normal) span.style.role = base_style.role;
                             span.style.bold = span.style.bold or base_style.bold;
                             span.style.italic = span.style.italic or base_style.italic;
@@ -158,11 +166,11 @@ fn evalSlice(
                     .spinner => {
                         truthy = true;
                         try flushLiteral(arena, &literal, base_style, &spans);
-                        var spin = content.default_spinner;
-                        if (base_style.role != .normal) spin.style.role = base_style.role;
-                        spin.style.bold = spin.style.bold or base_style.bold;
-                        spin.style.italic = spin.style.italic or base_style.italic;
-                        try spans.append(arena, spin);
+                        try spans.append(arena, .{
+                            .text = ui_spinner.default.frames,
+                            .style = base_style,
+                            .spinner_ms = ui_spinner.default.interval_ms,
+                        });
                     },
                 }
                 continue;
@@ -180,7 +188,7 @@ fn flushLiteral(
     arena: Allocator,
     literal: *std.ArrayList(u8),
     style: content.Style,
-    spans: *std.ArrayList(content.Span),
+    spans: *std.ArrayList(Span),
 ) Allocator.Error!void {
     if (literal.items.len == 0) return;
     try spans.append(arena, .{ .text = try literal.toOwnedSlice(arena), .style = style });
@@ -190,11 +198,11 @@ fn appendSpans(
     arena: Allocator,
     literal: *std.ArrayList(u8),
     base_style: content.Style,
-    spans: *std.ArrayList(content.Span),
-    added: []const content.Span,
+    spans: *std.ArrayList(Span),
+    added: []const Span,
 ) Allocator.Error!void {
     for (added) |span| {
-        if (std.meta.eql(span.style, base_style)) {
+        if (span.spinner_ms == null and std.meta.eql(span.style, base_style)) {
             try literal.appendSlice(arena, span.text);
         } else {
             try flushLiteral(arena, literal, base_style, spans);
@@ -395,7 +403,7 @@ fn expectRows(expected: []const []const []const u8, status: Status) !void {
     for (expected, rows) |expected_row, row| {
         try testing.expectEqual(expected_row.len, row.len);
         for (expected_row, row) |text, segment| {
-            try testing.expectEqualStrings(text, try content.plain(arena, segment));
+            try testing.expectEqualStrings(text, try row_view.plain(arena, segment));
         }
     }
 }
@@ -457,7 +465,7 @@ fn expectEditor(top: []const []const u8, status: Status) !void {
     const made = try borders(arena, status);
     try testing.expectEqual(top.len, made[0].len);
     for (top, made[0]) |text, segment| {
-        try testing.expectEqualStrings(text, try content.plain(arena, segment));
+        try testing.expectEqualStrings(text, try row_view.plain(arena, segment));
     }
     try testing.expectEqual(@as(usize, 0), made[1].len);
 }
@@ -477,7 +485,7 @@ test "the top border shows a spinner with activity on left and bound actions on 
     defer arena_state.deinit();
     const working = (try borders(arena_state.allocator(), status))[0][0];
     try testing.expectEqual(@as(usize, 3), working.len);
-    try testing.expect(working[1].style.spinner != null and working[0].style.spinner == null);
+    try testing.expect(working[1].spinner_ms != null and working[0].spinner_ms == null);
     const hints = (try borders(arena_state.allocator(), status))[0][1];
     for (hints) |span| try testing.expectEqual(content.Role.hint, span.style.role);
 
@@ -513,9 +521,9 @@ test "chrome templates handle conditional groups, literal parens, escapes, brace
         .{ "( $spinner $activity.text )(12s) ", "(12s) " },
     };
     for (cases) |case| {
-        var spans: std.ArrayList(content.Span) = .empty;
+        var spans: std.ArrayList(Span) = .empty;
         try expandText(arena, case[0], .{}, sample, &spans);
-        try testing.expectEqualStrings(case[1], try content.plain(arena, spans.items));
+        try testing.expectEqualStrings(case[1], try row_view.plain(arena, spans.items));
     }
 }
 
@@ -543,12 +551,12 @@ test "a template inserts a published value by its name" {
         .{ "[$var.styled]", "[ok!]" },
     };
     for (cases) |case| {
-        var spans: std.ArrayList(content.Span) = .empty;
+        var spans: std.ArrayList(Span) = .empty;
         try expandText(arena, case[0], .{}, status, &spans);
-        try testing.expectEqualStrings(case[1], try content.plain(arena, spans.items));
+        try testing.expectEqualStrings(case[1], try row_view.plain(arena, spans.items));
     }
 
-    var spans: std.ArrayList(content.Span) = .empty;
+    var spans: std.ArrayList(Span) = .empty;
     try expandText(arena, "$var.styled", .{ .bold = true }, status, &spans);
     try testing.expectEqual(2, spans.items.len);
     try testing.expectEqual(content.Role.warning, spans.items[1].style.role);
@@ -574,16 +582,16 @@ test "a filter shows a time as the duration since then or a number as tokens" {
         .{ "(${var.name|tokens})(${var.missing|elapsed})(${model|unknown})", "" },
     };
     for (cases) |case| {
-        var spans: std.ArrayList(content.Span) = .empty;
+        var spans: std.ArrayList(Span) = .empty;
         try expandText(arena, case[0], .{}, status, &spans);
-        try testing.expectEqualStrings(case[1], try content.plain(arena, spans.items));
+        try testing.expectEqualStrings(case[1], try row_view.plain(arena, spans.items));
     }
     try testing.expectEqual(201_000, changes_at);
 
     changes_at = null;
     status.run_started_ms = null;
-    var spans: std.ArrayList(content.Span) = .empty;
+    var spans: std.ArrayList(Span) = .empty;
     try expandText(arena, "(${run.started|elapsed})", .{}, status, &spans);
-    try testing.expectEqualStrings("", try content.plain(arena, spans.items));
+    try testing.expectEqualStrings("", try row_view.plain(arena, spans.items));
     try testing.expectEqual(null, changes_at);
 }

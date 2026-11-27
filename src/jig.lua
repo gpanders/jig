@@ -334,7 +334,7 @@ jig.prompt = {}
 ---@field role? "normal"|"muted"|"accent"|"added"|"removed"|"warning"|"error"|"hint"
 ---@field bold? boolean
 ---@field italic? boolean
----@field spinner? number A spinner in place of the text, with a new frame every `spinner` seconds. Each line of the text is a frame. `jig.ui.spinner()` makes one.
+---@field spinner? number A spinner in place of the text, with a new frame every `spinner` seconds. Each line of the text is a frame. Only UI options accept it. `jig.ui.spinner()` makes one.
 ---@field prefix? boolean Text at the start of a line that is not content, such as a line number. Wrapped lines align after it. Selection leaves it out.
 
 ---@alias jig.Span string|{ [1]: string, [2]: jig.Attrs? } A piece of text: plain, or `{ "text", { bold = true } }`.

@@ -52,6 +52,8 @@ pub const Options = struct {
 pub const Span = struct {
     span: content.Span,
     role_template: ?[]const u8 = null,
+    /// Shows the lines of the text in turn, each for this many milliseconds.
+    spinner_ms: ?u16 = null,
 };
 
 pub const Segment = []const Span;
@@ -90,7 +92,7 @@ pub const Marks = struct {
     /// Something that happened outside the conversation. The model gets it as an event.
     event: Mark = .{ .span = .{ .text = "\u{25c6}" } },
     /// A tool call that runs. A spinner turns.
-    running: Mark = .{ .span = content.spinner("\u{25d0}\n\u{25d3}\n\u{25d1}\n\u{25d2}", 100) },
+    running: Mark = .{ .span = .{ .text = "\u{25d0}\n\u{25d3}\n\u{25d1}\n\u{25d2}" }, .spinner_ms = 100 },
     done: Mark = .{ .span = .{ .text = "\u{2713}" } },
     failed: Mark = .{ .span = .{ .text = "\u{2717}" } },
 };
@@ -112,19 +114,19 @@ pub const Cursor = struct {
 /// `bold`, `italic` and `spinner` seconds.
 pub const Mark = struct {
     span: content.Span,
+    /// Shows the lines of the text in turn, each for this many milliseconds.
+    spinner_ms: ?u16 = null,
 
     pub fn jsonStringify(self: Mark, jws: anytype) !void {
-        return writeSpan(jws, self.span);
+        return writeTemplateSpan(jws, .{ .span = self.span, .spinner_ms = self.spinner_ms });
     }
 };
 
-fn writeSpan(jws: anytype, span: content.Span) !void {
-    return writeTemplateSpan(jws, .{ .span = span });
-}
-
 fn writeTemplateSpan(jws: anytype, item: Span) !void {
     const style = item.span.style;
-    if (item.role_template == null and std.meta.eql(style, content.Style{})) return jws.write(item.span.text);
+    if (item.role_template == null and item.spinner_ms == null and std.meta.eql(style, content.Style{})) {
+        return jws.write(item.span.text);
+    }
     try jws.beginArray();
     try jws.write(item.span.text);
     try jws.beginObject();
@@ -139,9 +141,9 @@ fn writeTemplateSpan(jws: anytype, item: Span) !void {
         try jws.objectField(field);
         try jws.write(true);
     };
-    if (style.spinner) |spin| {
+    if (item.spinner_ms) |ms| {
         try jws.objectField("spinner");
-        try jws.write(@as(f64, @floatFromInt(spin.interval_ms)) / std.time.ms_per_s);
+        try jws.write(@as(f64, @floatFromInt(ms)) / std.time.ms_per_s);
     }
     try jws.endObject();
     try jws.endArray();
@@ -193,8 +195,8 @@ fn readInto(
                 value,
                 false,
             ) orelse return bad.at(arena, problem, path, "a string or a span such as { \"x\", { role = \"accent\" } }");
-            out.* = .{ .span = parsed.span };
-            for (try frames(arena, out.span)) |frame| {
+            out.* = .{ .span = parsed.span, .spinner_ms = parsed.spinner_ms };
+            for (try frames(arena, out.*)) |frame| {
                 if (vaxis.gwidth.gwidth(frame, .unicode) != 1) return bad.at(arena, problem, path, "one cell wide");
             }
         },
@@ -315,7 +317,7 @@ fn readSpan(value: std.json.Value, allow_role_template: bool) error{OutOfMemory}
                         else => return null,
                     };
                     if (!(seconds >= 0.05 and seconds <= 60)) return null;
-                    out.span.style.spinner = .{ .interval_ms = @intFromFloat(@round(seconds * std.time.ms_per_s)) };
+                    out.spinner_ms = @intFromFloat(@round(seconds * std.time.ms_per_s));
                 } else return null;
             }
             return out;
@@ -324,11 +326,11 @@ fn readSpan(value: std.json.Value, allow_role_template: bool) error{OutOfMemory}
     }
 }
 
-/// The frames of a span: its lines when it spins, else its text.
-fn frames(arena: std.mem.Allocator, span: content.Span) error{OutOfMemory}![]const []const u8 {
-    if (span.style.spinner == null) return arena.dupe([]const u8, &.{span.text});
+/// The frames of a mark: its lines when it spins, else its text.
+fn frames(arena: std.mem.Allocator, given: Mark) error{OutOfMemory}![]const []const u8 {
+    if (given.spinner_ms == null) return arena.dupe([]const u8, &.{given.span.text});
     var list: std.ArrayList([]const u8) = .empty;
-    var lines = std.mem.splitScalar(u8, span.text, '\n');
+    var lines = std.mem.splitScalar(u8, given.span.text, '\n');
     while (lines.next()) |line| try list.append(arena, line);
     return list.items;
 }
@@ -352,7 +354,7 @@ pub const Look = struct {
     /// attributes of its span over it.
     pub fn of(options: Options, theme: *const themes.Theme) Look {
         const marks = options.marks;
-        const spin = marks.running.span.style.spinner;
+        const spin = marks.running.spinner_ms;
         return .{
             .user = mark(marks.user, theme.user_mark, theme),
             .assistant = mark(marks.assistant, theme.assistant_mark, theme),
@@ -361,7 +363,7 @@ pub const Look = struct {
             .failed = mark(marks.failed, theme.failed, theme),
             .running = .{
                 .text = if (spin != null) marks.running.span.text else firstLine(marks.running.span.text),
-                .interval_ms = if (spin) |found| found.interval_ms else std.time.ms_per_s,
+                .interval_ms = spin orelse std.time.ms_per_s,
                 .style = style(marks.running.span.style, theme.running, theme),
             },
             .cursor = options.cursor.shape(),
@@ -474,7 +476,7 @@ test "mark parses string or span while omitted options keep defaults" {
     try testing.expect(options.marks.done.span.style.bold);
     try testing.expectEqual(content.Role.err, options.marks.failed.span.style.role);
     try testing.expectEqualStrings("\u{25c6}", options.marks.event.span.text);
-    try testing.expectEqual(@as(u16, 200), options.marks.running.span.style.spinner.?.interval_ms);
+    try testing.expectEqual(@as(u16, 200), options.marks.running.spinner_ms.?);
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
     try testing.expect(std.mem.find(u8, written, "\"role\":\"error\"") != null);
     try testing.expectEqualDeep(options, try read(arena, written, &problem));
@@ -512,7 +514,7 @@ test "the footer and the borders of the editor read as rows of segments" {
     try testing.expectEqualStrings("b", second[2][1].span.text);
     const top = options.editor.?.top.segments;
     try testing.expectEqual(1, top.len);
-    try testing.expectEqual(100, top[0][1].span.style.spinner.?.interval_ms);
+    try testing.expectEqual(100, top[0][1].spinner_ms.?);
     try testing.expectEqual(0, options.editor.?.bottom.segments.len);
 
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
@@ -528,10 +530,10 @@ test "the interval of a spinner reads back as the milliseconds it was written fr
     const arena = arena_state.allocator();
     var problem: []const u8 = "";
     var options: Options = .{};
-    options.marks.running.span.style.spinner = .{ .interval_ms = 1001 };
+    options.marks.running.spinner_ms = 1001;
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
     const back = try read(arena, written, &problem);
-    try testing.expectEqual(@as(u16, 1001), back.marks.running.span.style.spinner.?.interval_ms);
+    try testing.expectEqual(@as(u16, 1001), back.marks.running.spinner_ms.?);
 }
 
 test "an option of the wrong kind or a mark that is not one cell wide names the option" {

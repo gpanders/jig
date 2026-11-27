@@ -15,6 +15,7 @@ const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
 const View = @import("view/root.zig").View;
 const view_theme = @import("view/theme.zig");
+const row_view = @import("view/row.zig");
 const view_tool = @import("view/tool.zig");
 const selections = @import("view/selection.zig");
 const tui_options = @import("options.zig");
@@ -175,12 +176,6 @@ const PaletteEntry = union(enum) {
         }
     }
 };
-
-fn blockRow(arena: std.mem.Allocator, row: chrome.Row) ![]const protocol.Block {
-    const blocks = try arena.alloc(protocol.Block, row.len);
-    for (row, blocks) |segment, *block| block.* = try .init(arena, segment);
-    return blocks;
-}
 
 /// Strips the `"tui:"` prefix from `action`, or returns null.
 fn ownAction(action: []const u8) ?[]const u8 {
@@ -1290,15 +1285,13 @@ pub const Tui = struct {
         var status = try self.sessionStatus(arena);
         status.changes_at = &changes_at;
         const footer_rows = self.options.footer orelse tui_options.default_footer;
-        const made = try arena.alloc([]const protocol.Block, footer_rows.len);
-        for (footer_rows, made) |row, *blocks| {
-            blocks.* = try blockRow(arena, try chrome.expandRow(arena, row, status));
-        }
+        const made = try arena.alloc(chrome.Row, footer_rows.len);
+        for (footer_rows, made) |row, *segments| segments.* = try chrome.expandRow(arena, row, status);
         self.view.footer_rows = made;
         const editor = self.options.editor orelse tui_options.default_editor;
         self.view.borders = .{
-            try blockRow(arena, try chrome.expandRow(arena, editor.top, status)),
-            try blockRow(arena, try chrome.expandRow(arena, editor.bottom, status)),
+            try chrome.expandRow(arena, editor.top, status),
+            try chrome.expandRow(arena, editor.bottom, status),
         };
         if (changes_at) |at| try self.armClock(at - status.now_ms);
     }
@@ -1406,10 +1399,10 @@ pub const Tui = struct {
     /// call that runs. Null when none shows.
     fn spinInterval(self: *const Tui) ?u16 {
         var fastest: ?u16 = null;
-        for ([_][]const []const protocol.Block{ self.view.footer_rows, &self.view.borders }) |rows| {
-            for (rows) |row| for (row) |segment| for (segment.runs) |piece| {
-                const spin = piece.style.spinner orelse continue;
-                fastest = @min(spin.interval_ms, fastest orelse spin.interval_ms);
+        for ([_][]const chrome.Row{ self.view.footer_rows, &self.view.borders }) |rows| {
+            for (rows) |row| for (row) |segment| for (segment) |span| {
+                const ms = span.spinner_ms orelse continue;
+                fastest = @min(ms, fastest orelse ms);
             };
         }
         // Outside a run, a call that still shows as running is stale.
@@ -3267,9 +3260,15 @@ test "a footer that shows the time since the run started counts up each second" 
     try harness.apply(.{ .options = .{ .text = try dupe("{\"footer\":[[\"${run.started|elapsed}\"]]}") } });
     const now = std.Io.Clock.real.now(testing.io).toMilliseconds();
     try harness.apply(.{ .status = .{ .run = .{ .started_ms = now - 800 } } });
-    try testing.expectEqualStrings("0s", try shownText(arena_state.allocator(), harness.tui.view.footer_rows[0][0]));
+    try testing.expectEqualStrings(
+        "0s",
+        try row_view.plain(arena_state.allocator(), harness.tui.view.footer_rows[0][0]),
+    );
     try harness.applyUntilTick();
-    try testing.expectEqualStrings("1s", try shownText(arena_state.allocator(), harness.tui.view.footer_rows[0][0]));
+    try testing.expectEqualStrings(
+        "1s",
+        try row_view.plain(arena_state.allocator(), harness.tui.view.footer_rows[0][0]),
+    );
 }
 
 test "spinners redraw at the fastest active interval and stop when none show" {
@@ -3447,17 +3446,13 @@ fn expectChrome(
     try testing.expectEqual(footer.len, tui.view.footer_rows.len);
     for (footer, tui.view.footer_rows) |want, row| {
         try testing.expectEqual(want.len, row.len);
-        for (want, row) |text, segment| try testing.expectEqualStrings(text, try shownText(arena, segment));
+        for (want, row) |text, segment| try testing.expectEqualStrings(text, try row_view.plain(arena, segment));
     }
     try testing.expectEqual(top.len, tui.view.borders[0].len);
-    for (top, tui.view.borders[0]) |text, segment| try testing.expectEqualStrings(text, try shownText(arena, segment));
-}
-
-/// The text of `block` apart from its spinners.
-fn shownText(arena: std.mem.Allocator, block: protocol.Block) ![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for (block.runs) |run| if (run.style.spinner == null) try out.appendSlice(arena, block.slice(run));
-    return out.items;
+    for (top, tui.view.borders[0]) |text, segment| try testing.expectEqualStrings(
+        text,
+        try row_view.plain(arena, segment),
+    );
 }
 
 test "shift tab shows and hides thinking" {
@@ -3942,11 +3937,11 @@ test "replay clears stale usage from the footer while post-replay usage restores
         .context_tokens = 1000,
         .context_window = 100_000,
     } });
-    try testing.expect(tui.view.footer_rows[1][0].runs.len > 0);
+    try testing.expect(tui.view.footer_rows[1][0].len > 0);
 
     try harness.apply(.replay_start);
     try harness.apply(.replay_end);
-    try testing.expectEqual(@as(usize, 0), tui.view.footer_rows[1][0].runs.len);
+    try testing.expectEqual(@as(usize, 0), tui.view.footer_rows[1][0].len);
 
     var restored: models.Used = .{};
     try restored.map.put(testing.allocator, try dupe("fake/model"), .{ .input = 500 });
@@ -3957,7 +3952,7 @@ test "replay clears stale usage from the footer while post-replay usage restores
         .context_tokens = 500,
         .context_window = 100_000,
     } });
-    try testing.expect(tui.view.footer_rows[1][0].runs.len > 0);
+    try testing.expect(tui.view.footer_rows[1][0].len > 0);
 }
 
 test "a replay brings back the prompts that wait and the run that goes on" {

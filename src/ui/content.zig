@@ -42,8 +42,6 @@ pub const Style = struct {
     bold: bool = false,
     italic: bool = false,
     role: Role = .normal,
-    /// Animates lines of `text` as spinner frames at the configured interval.
-    spinner: ?Spinner = null,
     /// Text at the start of a line that is not content, such as a line
     /// number. Wrapped lines align after it. Selection leaves it out.
     prefix: bool = false,
@@ -63,32 +61,6 @@ pub const Style = struct {
     }
 };
 
-pub const Spinner = struct {
-    /// How long each frame shows.
-    interval_ms: u16,
-};
-
-/// A spinner of `frames`, one to a line.
-pub fn spinner(frames: []const u8, interval_ms: u16) Span {
-    return .{ .text = frames, .style = .{ .spinner = .{ .interval_ms = interval_ms } } };
-}
-
-/// The spinner that shows unless one is chosen.
-pub const default_spinner = spinner(
-    "\u{28f6}\n\u{28e7}\n\u{28cf}\n\u{285f}\n\u{283f}\n\u{28bb}\n\u{28f9}\n\u{28fc}",
-    83,
-);
-
-/// The frame of a spinner that shows at `now_ms`, so that spinners alike
-/// turn together.
-pub fn frameAt(frames: []const u8, spin: Spinner, now_ms: i64) []const u8 {
-    const count = std.mem.countScalar(u8, frames, '\n') + 1;
-    var index: usize = @intCast(@mod(@divFloor(now_ms, @max(spin.interval_ms, 1)), @as(i64, @intCast(count))));
-    var lines = std.mem.splitScalar(u8, frames, '\n');
-    while (index > 0) : (index -= 1) _ = lines.next();
-    return lines.next().?;
-}
-
 /// One plain span.
 pub fn text(arena: std.mem.Allocator, value: []const u8) std.mem.Allocator.Error!Content {
     return spans(arena, &.{.{ .text = value }});
@@ -107,10 +79,10 @@ pub fn spans(arena: std.mem.Allocator, items: []const Span) std.mem.Allocator.Er
     return arena.dupe(Span, items);
 }
 
-/// The text of every span, joined. A spinner has none.
+/// The text of every span, joined.
 pub fn plain(arena: std.mem.Allocator, content: Content) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
-    for (content) |span| if (span.style.spinner == null) try out.appendSlice(arena, span.text);
+    for (content) |span| try out.appendSlice(arena, span.text);
     return out.items;
 }
 
@@ -187,7 +159,7 @@ pub const Block = struct {
                 write += 1;
             }
             out.shrinkRetainingCapacity(write);
-            if (write > start or span.style.spinner != null) {
+            if (write > start) {
                 runs.appendAssumeCapacity(.{
                     .start = @intCast(start),
                     .len = @intCast(write - start),
@@ -233,27 +205,6 @@ test "a block keeps each span's text and style in order and drops empty spans" {
     try testing.expect(block.runs[0].style.bold);
     try testing.expectEqualStrings(" ls", block.slice(block.runs[1]));
     try testing.expectEqual(Role.accent, block.runs[1].style.role);
-}
-
-test "a spinner is a run of its own, also without text" {
-    const block: Block = try .init(testing.allocator, &.{
-        .{ .text = " " },
-        .{ .text = "", .style = .{ .spinner = .{ .interval_ms = 100 } } },
-        .{ .text = " Working" },
-    });
-    defer block.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 3), block.runs.len);
-    try testing.expect(block.runs[1].style.spinner != null);
-    try testing.expectEqual(@as(u32, 0), block.runs[1].len);
-}
-
-test "a spinner shows its frames in turn, each for its interval" {
-    const spin: Spinner = .{ .interval_ms = 100 };
-    try testing.expectEqualStrings("a", frameAt("a\nb\nc", spin, 0));
-    try testing.expectEqualStrings("a", frameAt("a\nb\nc", spin, 99));
-    try testing.expectEqualStrings("b", frameAt("a\nb\nc", spin, 100));
-    try testing.expectEqualStrings("a", frameAt("a\nb\nc", spin, 300));
-    try testing.expectEqualStrings("", frameAt("", spin, 300));
 }
 
 test "a block breaks lines at a CR or a CRLF and replaces invalid UTF-8" {
