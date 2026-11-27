@@ -7,7 +7,7 @@ const std = @import("std");
 const provider = @import("../provider.zig");
 const trace = @import("../trace.zig");
 const tools = @import("../tools.zig");
-const sessions = @import("../sessions.zig");
+const journal = @import("../journal.zig");
 
 const ToolCall = provider.ToolCall;
 const Session = @import("Session.zig");
@@ -19,7 +19,7 @@ text: std.ArrayList(u8) = .empty,
 thinking: std.ArrayList(u8) = .empty,
 calls: std.ArrayList(ToolCall) = .empty,
 /// UI display metadata recorded for each call in `calls`. Allocated in `arena`.
-shown: std.ArrayList(?sessions.Assistant.Shown) = .empty,
+shown: std.ArrayList(?journal.Assistant.Shown) = .empty,
 arena: std.heap.ArenaAllocator,
 usage: ?provider.Usage = null,
 /// The full name of the model that is asked.
@@ -114,7 +114,7 @@ fn failOutOfMemory(self: *Stream) void {
     self.out_of_memory = true;
 }
 
-fn show(self: *Stream, call: ToolCall, shown: sessions.Assistant.View) !void {
+fn show(self: *Stream, call: ToolCall, shown: journal.Assistant.View) !void {
     const gpa = self.session.core.gpa;
     const id = try self.session.uiId(call.id);
     errdefer gpa.free(id);
@@ -140,7 +140,7 @@ fn renderCall(
     session: *const Session,
     name: []const u8,
     args_json: []const u8,
-) !sessions.Assistant.Shown {
+) !journal.Assistant.Shown {
     const span = trace.begin("agent.render_call");
     defer span.end();
     const core = session.core;

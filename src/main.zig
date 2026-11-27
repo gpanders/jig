@@ -23,7 +23,7 @@ const oauth = @import("oauth.zig");
 const http_client = @import("http.zig");
 const providers = @import("providers.zig");
 const remote = @import("remote.zig");
-const sessions = @import("sessions.zig");
+const journal = @import("journal.zig");
 const sandbox = @import("sandbox.zig");
 const context = @import("context.zig");
 const skills = @import("skills.zig");
@@ -240,7 +240,7 @@ fn loadMcpSettings(
     const docs_dir: ?[]const u8 = if (exe) |program| try docs.dir(arena, io, program) else null;
     try lua_host.setPaths(.{
         .config = config_dir,
-        .sessions = sessions.root(arena, env) catch |err| switch (err) {
+        .sessions = journal.root(arena, env) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NoHome => null,
         },
@@ -964,7 +964,7 @@ pub fn main(init: std.process.Init) !void {
         try lua_host.setModuleDirs(if (modules_dir) |dir| &.{ dir, config_dir.? } else &.{config_dir.?});
         try lua_host.setPaths(.{
             .config = config_dir,
-            .sessions = sessions.root(arena, init.environ_map) catch |err| switch (err) {
+            .sessions = journal.root(arena, init.environ_map) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NoHome => null,
             },
@@ -1007,13 +1007,13 @@ pub fn main(init: std.process.Init) !void {
     };
     for (loaded.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
-    var journal: sessions.Journal = undefined;
-    var earlier: ?sessions.Loaded = null;
-    var new_id: [sessions.id_len]u8 = undefined;
+    var session_file: journal.Journal = undefined;
+    var earlier: ?journal.Loaded = null;
+    var new_id: [journal.id_len]u8 = undefined;
     var session_id: []const u8 = "";
     var session_dir: ?std.Io.Dir = null;
     defer if (session_dir) |dir| dir.close(io);
-    const sessions_root: ?[]const u8 = sessions.root(arena, init.environ_map) catch |err| switch (err) {
+    const sessions_root: ?[]const u8 = journal.root(arena, init.environ_map) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => if (flags.session != .none) fail(
             "cannot find the directory for sessions: {t}",
@@ -1022,7 +1022,7 @@ pub fn main(init: std.process.Init) !void {
     };
     if (flags.session != .none) {
         const root = sessions_root.?;
-        const dir = sessions.openDir(
+        const dir = journal.openDir(
             io,
             root,
             cwd,
@@ -1033,7 +1033,7 @@ pub fn main(init: std.process.Init) !void {
             .new => null,
             .id => |id| id,
             .last_used => id: {
-                const last = sessions.lastUsed(
+                const last = journal.lastUsed(
                     gpa,
                     io,
                     dir,
@@ -1043,11 +1043,11 @@ pub fn main(init: std.process.Init) !void {
             },
         };
         if (wanted) |id| {
-            var damage: sessions.Damage = .{};
-            earlier = journal.open(gpa, io, dir, id, &damage) catch |err| switch (err) {
+            var damage: journal.Damage = .{};
+            earlier = session_file.open(gpa, io, dir, id, &damage) catch |err| switch (err) {
                 error.WouldBlock => fail("session {s} is already in use", .{id}),
                 error.Invalid, error.UnsupportedVersion => {
-                    const name = try arena.print("{s}{s}", .{ id, sessions.extension });
+                    const name = try arena.print("{s}{s}", .{ id, journal.extension });
                     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
                     const path = if (dir.realPath(
                         io,
@@ -1064,12 +1064,12 @@ pub fn main(init: std.process.Init) !void {
             };
             session_id = try arena.dupe(u8, id);
         } else {
-            new_id = sessions.newId(io);
-            journal.create(io, dir, &new_id, cwd) catch |err| fail("cannot start a session file: {t}", .{err});
+            new_id = journal.newId(io);
+            session_file.create(io, dir, &new_id, cwd) catch |err| fail("cannot start a session file: {t}", .{err});
             session_id = &new_id;
         }
     }
-    defer if (flags.session != .none) journal.close();
+    defer if (flags.session != .none) session_file.close();
     if (host) |lua_host| lua_host.setSession(session_id, cwd);
     const spill = if (session_dir) |dir| spillFor(arena, io, dir, session_id) catch |err|
         fail("cannot find the directory for sessions: {t}", .{err}) else null;
@@ -1245,7 +1245,7 @@ pub fn main(init: std.process.Init) !void {
         .sessions_root = sessions_root,
         .session_id = session_id,
         .on_session = session_env.hook(),
-        .journal = if (flags.session != .none) &journal else null,
+        .journal = if (flags.session != .none) &session_file else null,
         .history = if (earlier) |earlier_session| earlier_session.history else &.{},
         .used = if (earlier) |earlier_session| earlier_session.used else .{},
         .last_request = if (earlier) |earlier_session| earlier_session.last_request else null,
@@ -1843,10 +1843,10 @@ const Core = struct {
     sessions_root: ?[]const u8 = null,
     session_id: []const u8,
     on_session: ?agent.Core.SessionChange = null,
-    journal: ?*sessions.Journal,
+    journal: ?*journal.Journal,
     history: []Message,
     used: models.Used,
-    last_request: ?sessions.Request,
+    last_request: ?journal.Request,
     compaction: compaction.Settings = .{},
     subagents: subagents.Limits = .{},
     /// The MCP servers, which connect once the core runs.
@@ -2418,7 +2418,7 @@ test {
     _ = @import("tls.zig");
     _ = @import("remote.zig");
     _ = @import("sandbox.zig");
-    _ = @import("sessions.zig");
+    _ = @import("journal.zig");
     _ = @import("providers.zig");
     _ = @import("testing.zig");
     _ = @import("tools.zig");
@@ -3250,19 +3250,19 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
         .cwd = dir.root,
     };
 
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, state.dir, id, dir.root);
-    options.journal = &journal;
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, state.dir, id, dir.root);
+    options.journal = &session_file;
     const before = before: {
-        defer journal.close();
+        defer session_file.close();
         const core = try agent.Core.init(testing.allocator, testing.io, options);
         defer core.deinit();
         try core.start();
         break :before try shownRows(arena, core, "tools");
     };
 
-    const loaded = try journal.open(testing.allocator, testing.io, state.dir, id, null);
-    defer journal.close();
+    const loaded = try session_file.open(testing.allocator, testing.io, state.dir, id, null);
+    defer session_file.close();
     testing.allocator.free(loaded.id);
     testing.allocator.free(loaded.selection.?.model);
     options.history = loaded.history;

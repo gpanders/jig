@@ -23,7 +23,7 @@ const ProgramStatus = vaxis.Vaxis.ProgramStatus;
 const dialog_view = @import("view/dialog.zig");
 const Dialogs = dialog_view.Dialogs;
 const dialogs_ui = @import("../ui/dialog.zig");
-const sessions = @import("../sessions.zig");
+const journal = @import("../journal.zig");
 
 pub const Event = union(enum) {
     key_press: vaxis.Key,
@@ -397,7 +397,7 @@ pub const Tui = struct {
     /// Action targets matching each open command palette item.
     palette_entries: std.ArrayList(PaletteEntry) = .empty,
     /// Sessions shown by the open session picker.
-    session_choices: []const sessions.Summary = &.{},
+    session_choices: []const journal.Summary = &.{},
     sessions_all: bool = false,
     sessions_request: ?struct { id: protocol.RequestId, all: bool } = null,
     /// Why `handle` last returned false.
@@ -1112,12 +1112,12 @@ pub const Tui = struct {
                     if (self.sessions_request) |req| if (req.id == sent.id) {
                         self.sessions_request = null;
                         self.openSessionPicker(list, req.all) catch |err| {
-                            sessions.freeSummaries(self.gpa, list);
+                            journal.freeSummaries(self.gpa, list);
                             return err;
                         };
                         return false;
                     };
-                    sessions.freeSummaries(self.gpa, list);
+                    journal.freeSummaries(self.gpa, list);
                 },
                 .restart => return true,
                 .detach,
@@ -1807,7 +1807,7 @@ pub const Tui = struct {
 
     fn clearSessionChoices(self: *Tui) void {
         if (self.session_choices.len == 0) return;
-        sessions.freeSummaries(self.gpa, self.session_choices);
+        journal.freeSummaries(self.gpa, self.session_choices);
         self.session_choices = &.{};
     }
 
@@ -1974,7 +1974,7 @@ pub const Tui = struct {
         self.sessions_request = .{ .id = id, .all = all };
     }
 
-    fn openSessionPicker(self: *Tui, list: []const sessions.Summary, all: bool) !void {
+    fn openSessionPicker(self: *Tui, list: []const journal.Summary, all: bool) !void {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
         const current_id = if (self.session) |session| session.id else "";
         const dialog: dialogs_ui.Dialog = blk: {
@@ -2015,7 +2015,7 @@ pub const Tui = struct {
 
     fn formatSessionDetail(
         gpa: std.mem.Allocator,
-        entry: sessions.Summary,
+        entry: journal.Summary,
         now_ms: i64,
         show_dir: bool,
         current_id: []const u8,
@@ -3175,7 +3175,7 @@ test "resume session picker toggles cwd vs all directories and switches sessions
     try testing.expectEqual(false, lastMethod(&harness).list_sessions.all);
     const req1_id = harness.sent.requests.items[harness.sent.requests.items.len - 1].id;
 
-    const cwd_list = try gpa.alloc(sessions.Summary, 1);
+    const cwd_list = try gpa.alloc(journal.Summary, 1);
     cwd_list[0] = .{
         .id = try dupe("sess-cwd"),
         .cwd = try dupe("/work/repo"),
@@ -3193,7 +3193,7 @@ test "resume session picker toggles cwd vs all directories and switches sessions
     try testing.expectEqual(true, lastMethod(&harness).list_sessions.all);
     const req2_id = harness.sent.requests.items[harness.sent.requests.items.len - 1].id;
 
-    const all_list = try gpa.alloc(sessions.Summary, 2);
+    const all_list = try gpa.alloc(journal.Summary, 2);
     all_list[0] = .{
         .id = try dupe("sess-other"),
         .cwd = try dupe("/work/other-app"),

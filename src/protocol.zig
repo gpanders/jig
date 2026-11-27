@@ -9,7 +9,7 @@ const provider = @import("provider.zig");
 const dialogs = @import("ui/dialog.zig");
 const actions = @import("ui/actions.zig");
 const ui_content = @import("ui/content.zig");
-const sessions = @import("sessions.zig");
+const journal = @import("journal.zig");
 
 /// Picked by the UI. The response to a request carries the same id.
 pub const RequestId = u32;
@@ -118,7 +118,7 @@ pub const Status = struct {
 pub const Level = models.Level;
 pub const Action = tools.Action;
 pub const Dialog = dialogs.Dialog;
-pub const SessionSummary = sessions.Summary;
+pub const SessionSummary = journal.Summary;
 /// An action of the core that can run now.
 pub const Available = actions.Available;
 pub const UiAction = actions.UiAction;
@@ -302,7 +302,7 @@ pub const Response = struct {
         switch (self.outcome) {
             .result => |result| switch (result) {
                 .attach => |attached| attached.deinit(gpa),
-                .list_sessions => |list| sessions.freeSummaries(gpa, list),
+                .list_sessions => |list| journal.freeSummaries(gpa, list),
                 .sandbox_run => |checked| checked.deinit(gpa),
                 else => {},
             },

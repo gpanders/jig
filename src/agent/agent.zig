@@ -23,7 +23,7 @@ const dialogs = @import("../ui/dialog.zig");
 const ui_content = @import("../ui/content.zig");
 const ui_options = @import("../ui/options.zig");
 const keys = @import("../ui/keys.zig");
-const sessions = @import("../sessions.zig");
+const journal = @import("../journal.zig");
 const compaction = @import("../compaction.zig");
 const subagents = @import("../subagents.zig");
 const Notice = protocol.Notice;
@@ -75,9 +75,9 @@ pub const Core = struct {
     /// Random affinity ID used for `session_header` when `session_id` is empty.
     affinity: [32]u8,
     /// The active session file. May be closed and replaced on session switch.
-    session_file: ?*sessions.Journal,
+    session_file: ?*journal.Journal,
     /// Heap-allocated journal owned by the core after an in-process session switch.
-    own_journal: ?*sessions.Journal = null,
+    own_journal: ?*journal.Journal = null,
     /// Where the files of subagents go. Null when the session is not recorded.
     session_dir: ?std.Io.Dir,
     /// Directory opened by the core on session switch, closed on next switch or deinit.
@@ -170,7 +170,7 @@ pub const Core = struct {
         sessions_listed: struct {
             reply: Scheduler.Reply,
             result: union(enum) {
-                ok: []sessions.Summary,
+                ok: []journal.Summary,
                 err: []const u8,
             },
         },
@@ -276,7 +276,7 @@ pub const Core = struct {
         on_session: ?SessionChange = null,
         /// Gets a record of each message, of the usage of each request and
         /// of each selection that a request used. Must outlive the core.
-        journal: ?*sessions.Journal = null,
+        journal: ?*journal.Journal = null,
         /// The directory of the session files. The files of subagents go
         /// below it. Must outlive the core.
         session_dir: ?std.Io.Dir = null,
@@ -290,7 +290,7 @@ pub const Core = struct {
         used: models.Used = .{},
         /// The last request of the earlier conversation. The core keeps a
         /// copy.
-        last_request: ?sessions.Request = null,
+        last_request: ?journal.Request = null,
         /// Makes `restart` possible.
         restart: ?Restart = null,
         /// Startup notices sent to every attaching UI. Must outlive the core.
@@ -470,7 +470,7 @@ pub const Core = struct {
             .root = .{
                 .core = self,
                 .history = .fromOwnedSlice(options.history),
-                .journal = options.journal,
+                .session_file = options.journal,
                 .base_prompt = options.base_prompt,
                 .seen = .init(gpa, owned_cwd),
             },
@@ -510,9 +510,9 @@ pub const Core = struct {
         if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
     }
 
-    pub fn readEarlier(self: *Core, arena: std.mem.Allocator) anyerror!?sessions.File {
-        const journal = self.session_file orelse return null;
-        return try sessions.read(arena, try journal.snapshot(arena));
+    pub fn readEarlier(self: *Core, arena: std.mem.Allocator) anyerror!?journal.File {
+        const session_file = self.session_file orelse return null;
+        return try journal.read(arena, try session_file.snapshot(arena));
     }
 
     pub const Current = struct {
@@ -664,7 +664,7 @@ pub const Core = struct {
             .done, .run, .calls_ended, .end, .chosen, .rebound, .published, .started => {},
             .spawn => |spawned| spawned.ended.set(self.io),
             .sessions_listed => |listed| switch (listed.result) {
-                .ok => |list| sessions.freeSummaries(self.gpa, list),
+                .ok => |list| journal.freeSummaries(self.gpa, list),
                 .err => |msg| self.gpa.free(msg),
             },
             .dialog_close, .catalog, .models, .compacting => {},
@@ -696,9 +696,9 @@ pub const Core = struct {
 
     /// Releases journal, directory, and spill paths owned by the core from a switch.
     pub fn releaseOwnSession(self: *Core) void {
-        if (self.own_journal) |journal| {
-            journal.close();
-            self.gpa.destroy(journal);
+        if (self.own_journal) |session_file| {
+            session_file.close();
+            self.gpa.destroy(session_file);
             self.own_journal = null;
         }
         if (self.own_session_dir) |dir| {
@@ -718,7 +718,7 @@ pub const Core = struct {
     }
 
     /// Replaces cumulative usage and last-request state under `usage_lock`.
-    pub fn resetUsage(self: *Core, used: models.Used, last_request: ?sessions.Request) void {
+    pub fn resetUsage(self: *Core, used: models.Used, last_request: ?journal.Request) void {
         const window: u32 = if (last_request) |last| blk: {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
@@ -1167,18 +1167,18 @@ pub const Core = struct {
             ) catch "not run: the model of the agent is not available";
             return tools.plainResult(arena, text, true);
         };
-        var journal: sessions.Journal = undefined;
+        var session_file: journal.Journal = undefined;
         const recorded = if (self.session_dir) |dir| recorded: {
-            journal.createAgent(self.io, dir, self.session_id, call_id, self.cwd) catch {
+            session_file.createAgent(self.io, dir, self.session_id, call_id, self.cwd) catch {
                 self.sendNotice(.err, "cannot write the session file of a subagent; its run is not recorded");
                 break :recorded false;
             };
             break :recorded true;
         } else false;
-        defer if (recorded) journal.close();
+        defer if (recorded) session_file.close();
         var session: Session = .{
             .core = self,
-            .journal = if (recorded) &journal else null,
+            .session_file = if (recorded) &session_file else null,
             .base_prompt = definition.base,
             .model = model,
             .parent = call_id,
@@ -1865,21 +1865,21 @@ test "an attach with another protocol version is answered incompatible and does 
 
 const session_id = "20260102T030405-0123abcd";
 
-fn loadSession(dir: std.Io.Dir) !sessions.Loaded {
+fn loadSession(dir: std.Io.Dir) !journal.Loaded {
     const text = try dir.readFileAlloc(testing.io, session_id ++ ".jsonl", testing.allocator, .limited(1 << 20));
     defer testing.allocator.free(text);
-    return sessions.parse(testing.allocator, text);
+    return journal.parse(testing.allocator, text);
 }
 
 test "the agent records the conversation, the usage and the selection in its journal" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
 
     var options = testOptions(&.{});
-    options.journal = &journal;
+    options.journal = &session_file;
     options.level = .high;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
@@ -1938,13 +1938,13 @@ test "a result that a hook failed to change reaches neither the model nor the jo
     const registry = builder.registry();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
 
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.journal = &journal;
+    options.journal = &session_file;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "leak", "{}")}, .finish = .tool_calls },
@@ -2243,9 +2243,9 @@ test "a UI that stops reading does not slow a run, and gets the reply in fewer d
 test "a UI whose outbox overflows gets resync and then a replay of the session" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var ended: RunEnded = .{};
@@ -2254,7 +2254,7 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.journal = &journal;
+    options.journal = &session_file;
     options.outbox_bytes = 64;
     var shut: EventLog = .{ .skip = isLayout };
     defer shut.deinit();
@@ -2320,12 +2320,12 @@ test "the messages for a UI whose ui_attach hooks run wait in its outbox, with i
 test "an interrupted prompt is recorded with the partial text" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
 
     var options = testOptions(&.{});
-    options.journal = &journal;
+    options.journal = &session_file;
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
     defer harness.deinit();
@@ -2472,9 +2472,9 @@ test "an attach that asks for a replay gets the conversation of the session agai
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
     var builder: Registry.Builder = try .init(arena);
     try builder.register(
         .{
@@ -2489,7 +2489,7 @@ test "an attach that asks for a replay gets the conversation of the session agai
     Counting.renders = 0;
 
     var options = testOptions(&.{});
-    options.journal = &journal;
+    options.journal = &session_file;
     options.registry = &registry;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
@@ -2544,11 +2544,11 @@ test "an attach during a streaming reply replays the reply so far" {
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
     var options = testOptions(&.{});
-    options.journal = &journal;
+    options.journal = &session_file;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
@@ -2602,9 +2602,9 @@ test "an attach during a call gets the call and its result once" {
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
     var held: HeldTool = .{};
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{
@@ -2616,7 +2616,7 @@ test "an attach during a call gets the call and its result once" {
     });
     const registry = builder.registry();
     var options = testOptions(&.{});
-    options.journal = &journal;
+    options.journal = &session_file;
     options.registry = &registry;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
@@ -2649,11 +2649,11 @@ test "an attach after a failed stream does not replay partial deltas" {
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
     var options = testOptions(&.{});
-    options.journal = &journal;
+    options.journal = &session_file;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
@@ -2680,9 +2680,9 @@ test "an attach while a wake event waits in held replays the event" {
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
     var held: HeldTool = .{};
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{
@@ -2694,7 +2694,7 @@ test "an attach while a wake event waits in held replays the event" {
     });
     const registry = builder.registry();
     var options = testOptions(&.{});
-    options.journal = &journal;
+    options.journal = &session_file;
     options.registry = &registry;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
@@ -2730,9 +2730,9 @@ test "an attach after a steered prompt started replays the prompt once" {
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
     var held: HeldTool = .{};
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{
@@ -2744,7 +2744,7 @@ test "an attach after a steered prompt started replays the prompt once" {
     });
     const registry = builder.registry();
     var options = testOptions(&.{});
-    options.journal = &journal;
+    options.journal = &session_file;
     options.registry = &registry;
     var second: EventLog = .{ .skip = helpers.isActionState };
     defer second.deinit();
@@ -2779,14 +2779,18 @@ test "an attach after a steered prompt started replays the prompt once" {
 test "a call that the session file holds without how it was shown replays with its raw arguments" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
-    try journal.user("go");
-    try journal.assistant("fake", .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{\"a\":1}")} }, &.{});
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
+    try session_file.user("go");
+    try session_file.assistant(
+        "fake",
+        .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{\"a\":1}")} },
+        &.{},
+    );
 
     var options = testOptions(&.{});
-    options.journal = &journal;
+    options.journal = &session_file;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
@@ -2807,9 +2811,9 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
     var builder: Registry.Builder = try .init(arena);
     try builder.register(
         .{
@@ -2823,7 +2827,7 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
     const registry = builder.registry();
 
     var options = testOptions(&.{});
-    options.journal = &journal;
+    options.journal = &session_file;
     options.registry = &registry;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
@@ -2842,7 +2846,7 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
     );
     const messages = harness.request(1).messages;
     try testing.expectEqualStrings("quiet got {}", messages[messages.len - 1].tool_result.text);
-    const file = try sessions.read(arena, try journal.snapshot(arena));
+    const file = try journal.read(arena, try session_file.snapshot(arena));
     var results: usize = 0;
     var quiet: usize = 0;
     for (file.path) |record| switch (record) {
@@ -2890,9 +2894,9 @@ test "streaming tool output reaches UI while session keeps only final result" {
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{ .name = "talk", .description = "", .parameters_json = "{}", .execute = talkTool });
     try builder.register(
@@ -2907,7 +2911,7 @@ test "streaming tool output reaches UI while session keeps only final result" {
     const registry = builder.registry();
 
     var options = testOptions(&.{});
-    options.journal = &journal;
+    options.journal = &session_file;
     options.registry = &registry;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
@@ -3868,15 +3872,15 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
     const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
 
-    const work_dir = try sessions.openDir(io, root_path, work);
+    const work_dir = try journal.openDir(io, root_path, work);
     defer work_dir.close(io);
-    const other_dir = try sessions.openDir(io, root_path, other);
+    const other_dir = try journal.openDir(io, root_path, other);
     defer other_dir.close(io);
 
     // Pre-create one saved session in `work` and one in `other`.
     const saved_work_id = "20260102T010000-aaaaaaaa";
     {
-        var j: sessions.Journal = undefined;
+        var j: journal.Journal = undefined;
         try j.create(io, work_dir, saved_work_id, work);
         try j.user("saved work question");
         try j.assistant("fake", .{ .text = "saved work answer", .tool_calls = &.{} }, &.{});
@@ -3884,7 +3888,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     }
     const saved_other_id = "20260102T020000-bbbbbbbb";
     {
-        var j: sessions.Journal = undefined;
+        var j: journal.Journal = undefined;
         try j.create(io, other_dir, saved_other_id, other);
         try j.user("other dir question");
         try j.assistant("fake", .{ .text = "other dir answer", .tool_calls = &.{} }, &.{});
@@ -3892,20 +3896,20 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     }
     // Locked session held by another writer.
     const locked_id = "20260102T030000-cccccccc";
-    var locked_journal: sessions.Journal = undefined;
+    var locked_journal: journal.Journal = undefined;
     try locked_journal.create(io, work_dir, locked_id, work);
     defer locked_journal.close();
     try locked_journal.user("locked prompt");
 
     // Start the core on initial session in `work`.
     const initial_id = "20260102T040000-dddddddd";
-    var initial_journal: sessions.Journal = undefined;
+    var initial_journal: journal.Journal = undefined;
     try initial_journal.create(io, work_dir, initial_id, work);
     defer initial_journal.close();
 
     const Tracker = struct {
         const Self = @This();
-        last: [sessions.id_len]u8 = @splat(0),
+        last: [journal.id_len]u8 = @splat(0),
         len: usize = 0,
         cwd: [std.fs.max_path_bytes]u8 = undefined,
         cwd_len: usize = 0,
@@ -3985,7 +3989,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
         try testing.expectEqualStrings(saved_work_id, harness.core.session_id);
         try testing.expectEqualStrings(saved_work_id, tracker.last[0..tracker.len]);
         // Old initial_journal was closed so another writer can open it now.
-        var check: sessions.Journal = undefined;
+        var check: journal.Journal = undefined;
         const reopened = try check.open(testing.allocator, io, work_dir, initial_id, null);
         reopened.deinit(testing.allocator);
         check.close();
@@ -4031,7 +4035,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
             std.meta.activeTag(resp.outcome.result),
         );
         try testing.expect(!std.mem.eql(u8, saved_other_id, harness.core.session_id));
-        try testing.expectEqual(@as(usize, sessions.id_len), harness.core.session_id.len);
+        try testing.expectEqual(@as(usize, journal.id_len), harness.core.session_id.len);
         try testing.expectEqualStrings(harness.core.session_id, tracker.last[0..tracker.len]);
     }
 
@@ -6742,14 +6746,14 @@ test "prompts submitted during a call join the next request of the same run, in 
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
     var blocker: Blocker = .{};
     const registry = try blocker.registry(arena);
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.journal = &journal;
+    options.journal = &session_file;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "block", "{}")}, .finish = .tool_calls },
@@ -6792,7 +6796,7 @@ test "prompts submitted during a call join the next request of the same run, in 
 
     harness.core.stop();
     const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", arena, .limited(1 << 20));
-    const file = try sessions.read(arena, text);
+    const file = try journal.read(arena, text);
     try testing.expectEqual(7, file.path.len);
     try testing.expectEqualStrings("go", file.path[0].user.text);
     try testing.expect(file.path[1] == .selection);
@@ -6957,11 +6961,11 @@ test "an event with bytes that are not UTF-8 reaches the user, the provider and 
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var journal: sessions.Journal = undefined;
-    try journal.create(testing.io, tmp.dir, session_id, "/work");
-    defer journal.close();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
     var options = testOptions(&.{});
-    options.journal = &journal;
+    options.journal = &session_file;
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"seen"} }}, options);
     defer harness.deinit();
@@ -6985,7 +6989,7 @@ test "an event with bytes that are not UTF-8 reaches the user, the provider and 
         sent[sent.len - 1].object.get("content").?.string,
     );
     const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ ".jsonl", arena, .limited(1 << 20));
-    const file = try sessions.read(arena, text);
+    const file = try journal.read(arena, text);
     try testing.expectEqualStrings("job \u{FFFD} ended \u{FFFD}", file.path[0].event.text);
 }
 

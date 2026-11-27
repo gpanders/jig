@@ -2,7 +2,7 @@
 
 const std = @import("std");
 const tools = @import("../../tools.zig");
-const session = @import("../../sessions.zig");
+const journal = @import("../../journal.zig");
 
 const OutputFile = @This();
 
@@ -32,8 +32,8 @@ pub fn init(
     spill: tools.Context.Spill,
     call_id: []const u8,
 ) std.mem.Allocator.Error!OutputFile {
-    var name: [session.max_safe_name]u8 = undefined;
-    const safe = session.safeName(&name, call_id);
+    var name: [journal.max_safe_name]u8 = undefined;
+    const safe = journal.safeName(&name, call_id);
     return .{ .spill = spill, .name = try arena.print("{s}/{s}", .{ spill.sub_path, safe }) };
 }
 
@@ -85,7 +85,7 @@ fn filePath(self: *const OutputFile, buffer: *[std.fs.max_path_bytes]u8) []const
 }
 
 fn create(self: *OutputFile, io: std.Io) !std.Io.File {
-    _ = try self.spill.dir.createDirPathStatus(io, self.spill.sub_path, session.private_dir);
+    _ = try self.spill.dir.createDirPathStatus(io, self.spill.sub_path, journal.private_dir);
     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
     var attempt: u16 = 0;
     while (attempt < 64) : (attempt += 1) {
@@ -94,7 +94,7 @@ fn create(self: *OutputFile, io: std.Io) !std.Io.File {
         return self.spill.dir.createFile(
             io,
             sub_name,
-            .{ .exclusive = true, .permissions = session.private_file },
+            .{ .exclusive = true, .permissions = journal.private_file },
         ) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => return err,

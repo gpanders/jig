@@ -9,7 +9,7 @@ const protocol = @import("../protocol.zig");
 const ui_status = @import("../ui/status.zig");
 const actions = @import("../ui/actions.zig");
 const dialogs = @import("../ui/dialog.zig");
-const sessions = @import("../sessions.zig");
+const journal = @import("../journal.zig");
 const tools = @import("../tools.zig");
 const compaction = @import("../compaction.zig");
 const wire = @import("../wire.zig");
@@ -938,7 +938,7 @@ fn replayFile(self: *Scheduler) !void {
             if (assistant.thinking.len > 0) self.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
             if (assistant.text.len > 0) self.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
             for (assistant.calls) |call| {
-                const raw: sessions.Assistant.Shown = .{ .view = .{ .summary = .{ .text = call.args } } };
+                const raw: journal.Assistant.Shown = .{ .view = .{ .summary = .{ .text = call.args } } };
                 const shown = switch (call.shown orelse raw) {
                     .view => |view| view,
                     .nothing => {
@@ -1748,7 +1748,7 @@ fn listSessions(self: *Scheduler, reply: Reply, all: bool) void {
 fn listSessionsWorker(core: *Core, reply: Reply, root: []u8, cwd: ?[]u8) void {
     defer core.gpa.free(root);
     defer if (cwd) |path| core.gpa.free(path);
-    const list = sessions.list(core.gpa, core.io, root, cwd) catch |err| {
+    const list = journal.list(core.gpa, core.io, root, cwd) catch |err| {
         const msg = core.gpa.print("cannot list sessions: {t}", .{err}) catch core.gpa.dupe(u8, "") catch "";
         core.events.putUncancelable(core.io, .{ .sessions_listed = .{
             .reply = reply,
@@ -1770,11 +1770,11 @@ fn canSwitchSession(self: *Scheduler) bool {
 const PreparedSession = struct {
     id: []const u8,
     cwd: []const u8,
-    journal: *sessions.Journal,
+    journal: *journal.Journal,
     dir: std.Io.Dir,
     own_dir: ?std.Io.Dir,
     spill: tools.Context.Spill,
-    loaded: ?sessions.Loaded = null,
+    loaded: ?journal.Loaded = null,
 
     fn deinit(self: *PreparedSession, gpa: std.mem.Allocator, io: std.Io) void {
         if (self.loaded) |loaded| loaded.deinit(gpa);
@@ -1795,7 +1795,7 @@ fn prepareNewSession(self: *Scheduler, err_buf: *[192]u8, err_msg: *[]const u8) 
     var own_dir: ?std.Io.Dir = null;
     errdefer if (own_dir) |dir| dir.close(core.io);
     const dir: std.Io.Dir = if (core.sessions_root) |root| blk: {
-        const opened = sessions.openDir(core.io, root, core.cwd) catch |err| {
+        const opened = journal.openDir(core.io, root, core.cwd) catch |err| {
             err_msg.* = std.mem.print(
                 err_buf,
                 "cannot open sessions directory: {t}",
@@ -1807,13 +1807,13 @@ fn prepareNewSession(self: *Scheduler, err_buf: *[192]u8, err_msg: *[]const u8) 
         break :blk opened;
     } else core.session_dir.?;
 
-    const id_buf = sessions.newId(core.io);
+    const id_buf = journal.newId(core.io);
     const new_id = try gpa.dupe(u8, &id_buf);
     errdefer gpa.free(new_id);
     const new_cwd = try gpa.dupe(u8, core.cwd);
     errdefer gpa.free(new_cwd);
 
-    const new_journal = try gpa.create(sessions.Journal);
+    const new_journal = try gpa.create(journal.Journal);
     errdefer gpa.destroy(new_journal);
     new_journal.create(core.io, dir, new_id, new_cwd) catch |err| {
         err_msg.* = std.mem.print(
@@ -1872,7 +1872,7 @@ fn prepareSwitchSession(
     var own_dir: ?std.Io.Dir = null;
     errdefer if (own_dir) |dir| dir.close(core.io);
     const dir: std.Io.Dir = if (core.sessions_root) |root| blk: {
-        const opened = sessions.openDirExisting(core.io, root, new_cwd) catch |err| {
+        const opened = journal.openDirExisting(core.io, root, new_cwd) catch |err| {
             err_msg.* = switch (err) {
                 error.FileNotFound, error.NotDir => "session not found",
                 else => std.mem.print(
@@ -1895,9 +1895,9 @@ fn prepareSwitchSession(
     const new_id = try gpa.dupe(u8, id);
     errdefer gpa.free(new_id);
 
-    const new_journal = try gpa.create(sessions.Journal);
+    const new_journal = try gpa.create(journal.Journal);
     errdefer gpa.destroy(new_journal);
-    var damage: sessions.Damage = .{};
+    var damage: journal.Damage = .{};
     const loaded = new_journal.open(gpa, core.io, dir, id, &damage) catch |err| {
         err_msg.* = switch (err) {
             error.WouldBlock => "session is already in use",
@@ -2032,7 +2032,7 @@ fn commitSession(
     history: []provider.Message,
     context_tokens: u64,
     used: models.Used,
-    last_request: ?sessions.Request,
+    last_request: ?journal.Request,
 ) void {
     const core = self.core;
     const gpa = core.gpa;
@@ -2054,10 +2054,10 @@ fn commitSession(
 fn resetSession(
     self: *Scheduler,
     history: []provider.Message,
-    journal: ?*sessions.Journal,
+    session_file: ?*journal.Journal,
     context_tokens: u64,
     used: models.Used,
-    last_request: ?sessions.Request,
+    last_request: ?journal.Request,
 ) void {
     const core = self.core;
     const gpa = core.gpa;
@@ -2065,7 +2065,7 @@ fn resetSession(
     for (root.history.items) |message| message.deinit(gpa);
     root.history.deinit(gpa);
     root.history = .fromOwnedSlice(history);
-    root.journal = journal;
+    root.session_file = session_file;
     root.journaled = null;
     root.context_tokens = context_tokens;
     root.seen.deinit();
