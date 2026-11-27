@@ -72,6 +72,8 @@ functions: u32 = 0,
 deliveries: u32 = 0,
 /// The calls that run now, oldest first. The newest one gets the actions.
 calls: std.ArrayList(RunningCall) = .empty,
+/// The ids of subagents' calls that have not started.
+nested: std.ArrayList([]const u8) = .empty,
 /// Cached extension actions, refreshed at startup and on `.rebound`.
 custom_actions: []actions.Available = &.{},
 /// The dialogs that are open, oldest first.
@@ -160,6 +162,8 @@ const RunningCall = struct {
     started_ms: i64,
     /// Named `tool.action`.
     actions: []const actions.Available,
+    /// A subagent's call, which a replay leaves out.
+    nested: bool,
     /// The end of the call's output, for a replay.
     output: std.ArrayList(u8) = .empty,
 
@@ -335,6 +339,7 @@ pub fn main(core: *Core, root: Session) void {
     std.debug.assert(self.agents.all().len == 1);
     self.clearCalls();
     self.calls.deinit(core.gpa);
+    self.nested.deinit(core.gpa);
     for (self.pending_events.items) |event| event.deinit(core.gpa);
     self.pending_events.deinit(core.gpa);
     for (self.unseen.items) |notice| core.gpa.free(notice.text);
@@ -466,7 +471,13 @@ fn observe(self: *Scheduler, message: protocol.Message) void {
             const gpa = self.core.gpa;
             const id = gpa.dupe(u8, start.call_id) catch return;
             const copy = actions.copyList(gpa, start.actions) catch return gpa.free(id);
-            self.calls.append(gpa, .{ .id = id, .started_ms = start.started_ms, .actions = copy }) catch {
+            const nested = for (self.nested.items, 0..) |pending, index| {
+                if (!std.mem.eql(u8, pending, id)) continue;
+                gpa.free(self.nested.swapRemove(index));
+                break true;
+            } else false;
+            const call: RunningCall = .{ .id = id, .started_ms = start.started_ms, .actions = copy, .nested = nested };
+            self.calls.append(gpa, call) catch {
                 gpa.free(id);
                 return actions.freeList(gpa, copy);
             };
@@ -474,6 +485,7 @@ fn observe(self: *Scheduler, message: protocol.Message) void {
         },
         .tool_output => |output| if (self.runningCall(output.call_id)) |index| {
             const call = &self.calls.items[index];
+            if (call.nested) return;
             // ziglint-ignore: Z026
             call.show(self.core.gpa, output.text) catch {};
         },
@@ -485,8 +497,12 @@ fn observe(self: *Scheduler, message: protocol.Message) void {
         // Only the root session's reply sends deltas.
         .thinking_delta => |delta| self.streaming.thinking.appendSlice(self.core.gpa, delta) catch return,
         .text_delta => |delta| self.streaming.text.appendSlice(self.core.gpa, delta) catch return,
-        .tool_call => |call| if (call.parent == null) {
+        .tool_call => |call| {
             const gpa = self.core.gpa;
+            if (call.parent != null) {
+                const id = gpa.dupe(u8, call.id) catch return;
+                return self.nested.append(gpa, id) catch gpa.free(id);
+            }
             const copy: protocol.Message = .{ .tool_call = wire.own(@TypeOf(call), gpa, call) catch return };
             self.streaming.calls.append(gpa, copy) catch copy.deinit(gpa);
         },
@@ -566,6 +582,8 @@ fn runningCall(self: *const Scheduler, id: []const u8) ?usize {
 fn clearCalls(self: *Scheduler) void {
     for (self.calls.items) |*call| call.deinit(self.core.gpa);
     self.calls.clearRetainingCapacity();
+    for (self.nested.items) |id| self.core.gpa.free(id);
+    self.nested.clearRetainingCapacity();
 }
 
 fn refreshCustomActions(self: *Scheduler) void {
@@ -975,6 +993,7 @@ fn replay(self: *Scheduler) void {
         self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
     }
     for (self.calls.items) |call| {
+        if (call.nested) continue;
         const start: @FieldType(protocol.Message, "tool_start") = .{
             .call_id = call.id,
             .started_ms = call.started_ms,

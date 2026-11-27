@@ -2763,6 +2763,55 @@ test "an attach during a call gets the call, its start and its output so far, th
     try testing.expectEqualStrings("call-1", events[9].tool_result.call_id);
 }
 
+test "a replay leaves out the running calls of subagents" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var session_file: journal.Journal = undefined;
+    try session_file.createMemory(testing.allocator, testing.io, "/work");
+    defer session_file.close();
+    var held: HeldTool = .{ .output = "half\n" };
+    var kinds: subagents.Agents = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(
+        .{ .name = "held", .description = "", .parameters_json = "{}", .ctx = &held, .execute = HeldTool.execute },
+    );
+    try builder.register(kinds.tool());
+    kinds.definitions = try arena.dupe(subagents.Definition, &.{subagents.general});
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.journal = &session_file;
+    options.registry = &registry;
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .finish = .tool_calls,
+        },
+        .{ .calls = &.{toolCall("sub-1", "held", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"sub done"} },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    defer held.open.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    held.entered.waitUncancelable(testing.io);
+    try harness.send(.detach);
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(second.sink());
+    try second.waitFor(.replay_end, 1);
+
+    try testing.expectEqual(0, second.count(.tool_output));
+    for (second.events.items) |event| switch (event) {
+        .tool_start => |start| try testing.expectEqualStrings("call-1", start.call_id),
+        else => {},
+    };
+}
+
 test "an attach after a failed stream does not replay partial deltas" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
