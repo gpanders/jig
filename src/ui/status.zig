@@ -92,16 +92,15 @@ pub const Activity = struct {
     progress: ?u8 = null,
 };
 
-/// Debounces activity display to prevent flicker: waits `delay_ms` before
-/// showing and keeps visible for at least `hold_ms`. Stores the shown text
-/// inline so it never borrows caller memory.
+/// Shows an activity at once and keeps it for at least `hold_ms`, so short
+/// gaps between activities do not flicker. Stores the shown text inline so
+/// it never borrows caller memory.
 pub const ActivityDisplay = struct {
     pub const max_text_bytes = 256;
 
     stored: ?Stored = null,
-    /// When `stored` started to show, or when the waiting activity started.
+    /// When `stored` started to show.
     since: ?i64 = null,
-    delay_ms: i64 = 200,
     hold_ms: i64 = 500,
 
     pub const Outcome = struct {
@@ -153,15 +152,7 @@ pub const ActivityDisplay = struct {
             self.since = null;
             return .{ .changed = true, .next_ms = null };
         }
-        const next = wanted orelse {
-            self.since = null;
-            return .{ .changed = false, .next_ms = null };
-        };
-        const started = self.since orelse now_ms;
-        self.since = started;
-        if (now_ms < started + self.delay_ms) {
-            return .{ .changed = false, .next_ms = started + self.delay_ms };
-        }
+        const next = wanted orelse return .{ .changed = false, .next_ms = null };
         self.stored = .from(next);
         self.since = now_ms;
         return .{ .changed = true, .next_ms = null };
@@ -199,25 +190,18 @@ test "a token count is short and rounds down" {
     try expectTokens("12M", 12_345_678);
 }
 
-test "activity display debounces show and holds visible briefly" {
+test "an activity shows at once and stays for its hold" {
     const Outcome = ActivityDisplay.Outcome;
     const working: Activity = .{ .text = "Working" };
     var display: ActivityDisplay = .{};
-    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 200 }, display.update(0, working));
-    try testing.expectEqual(null, display.current());
-    // It ended before it showed.
-    try testing.expectEqual(Outcome{ .changed = false, .next_ms = null }, display.update(150, null));
-    try testing.expectEqual(null, display.current());
-
-    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 1200 }, display.update(1000, working));
-    try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(1200, working));
+    try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(0, working));
     try testing.expectEqualStrings("Working", display.current().?.text);
-    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 1700 }, display.update(1300, null));
+    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 500 }, display.update(100, null));
     try testing.expectEqualStrings("Working", display.current().?.text);
     // It came back while it still showed.
-    try testing.expectEqual(Outcome{ .changed = false, .next_ms = null }, display.update(1400, working));
-    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 1700 }, display.update(1500, null));
-    try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(1700, null));
+    try testing.expectEqual(Outcome{ .changed = false, .next_ms = null }, display.update(200, working));
+    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 500 }, display.update(300, null));
+    try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(500, null));
     try testing.expectEqual(null, display.current());
 }
 
@@ -245,7 +229,7 @@ test "a shown activity takes a new text or progress at once" {
 
 test "activity display copies text inline and truncates on UTF-8 boundaries" {
     const max = ActivityDisplay.max_text_bytes;
-    var display: ActivityDisplay = .{ .delay_ms = 0, .hold_ms = 500 };
+    var display: ActivityDisplay = .{ .hold_ms = 500 };
     var buf = "Reading tests".*;
     _ = display.update(0, .{ .text = &buf });
     @memset(&buf, 'X');

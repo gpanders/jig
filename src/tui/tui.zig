@@ -2596,7 +2596,7 @@ const Harness = struct {
         self.answered = 0;
         self.tui = try Tui.init(testing.allocator, testing.io);
         self.tui.width = 80;
-        self.tui.activity = .{ .delay_ms = 0, .hold_ms = 0 };
+        self.tui.activity = .{ .hold_ms = 0 };
         try self.tui.attach(self.sent.sink());
         try self.respond(.{ .attach = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } });
         try self.apply(try defaultBindings());
@@ -3214,16 +3214,14 @@ fn sendUntilRefused(sink: protocol.Sink(protocol.Message, .blocking)) void {
     }
 }
 
-test "an activity shows after its delay and stays for its hold" {
+test "an activity shows at once and stays for its hold" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.loop.queue);
-    harness.tui.activity = .{ .delay_ms = 20, .hold_ms = 20 };
+    harness.tui.activity = .{ .hold_ms = 20 };
 
     try harness.apply(.{ .status = .{ .run = test_run, .activity = .{ .text = try dupe("Reading") } } });
-    try testing.expectEqual(null, harness.tui.programStatus().msg);
-    try harness.applyUntilTick();
     try testing.expectEqualStrings("Reading", harness.tui.programStatus().msg.?);
     try testing.expect(harness.tui.view.animation.armed);
     try harness.apply(.{ .status = .{ .run = test_run } });
@@ -3373,7 +3371,7 @@ test "without rows from the core, the footer and the editor borders show the ses
     harness.answered = 0;
     harness.tui = try Tui.init(testing.allocator, testing.io);
     defer harness.deinit();
-    harness.tui.activity = .{ .delay_ms = 0, .hold_ms = 0 };
+    harness.tui.activity = .{ .hold_ms = 0 };
     try harness.tui.attach(harness.sent.sink());
     const choices = try testing.allocator.alloc(protocol.Session.Choice, 1);
     choices[0] = .{ .name = try dupe("fake/model"), .cost = .{ .input = 1, .output = 2 } };
