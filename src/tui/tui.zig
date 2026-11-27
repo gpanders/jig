@@ -1676,6 +1676,10 @@ pub const Tui = struct {
             .answered => |answered| return try self.answer(answered),
         }
         const dialog_open = outcome == .ignored;
+        if (!dialog_open and self.view.selection != null and key.matches(vaxis.Key.escape, .{})) {
+            self.view.unselect();
+            return .handled;
+        }
         var index = self.bindings.items.len;
         while (index > 0) {
             index -= 1;
@@ -2804,6 +2808,25 @@ test "esc interrupts active run and otherwise goes to editor" {
     try harness.key(vaxis.Key.escape);
     try testing.expectEqual(@as(usize, 0), harness.sent.count(.run_action));
     try harness.allow(&.{"interrupt"});
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"interrupt"}), try harness.ran(arena_state.allocator()));
+}
+
+test "esc clears a selection before it interrupts" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try harness.allow(&.{"interrupt"});
+    harness.tui.view.selection = .{
+        .anchor = .{ .item = 0, .row = 0, .col = 0 },
+        .head = .{ .item = 0, .row = 0, .col = 1 },
+    };
+
+    try harness.key(vaxis.Key.escape);
+    try testing.expect(harness.tui.view.selection == null);
+    try testing.expectEqual(@as(usize, 0), harness.sent.count(.run_action));
     try harness.key(vaxis.Key.escape);
     try testing.expectEqualDeep(@as([]const []const u8, &.{"interrupt"}), try harness.ran(arena_state.allocator()));
 }

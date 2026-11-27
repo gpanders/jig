@@ -550,7 +550,8 @@ pub const View = struct {
             .{ .width = size.width, .height = list_rows },
         ));
         const list = bars.children[0].surface;
-        self.follow = self.atBottom(list, list_rows);
+        // New output does not move text that a selection holds.
+        self.follow = self.selection == null and self.atBottom(list, list_rows);
         const border: row_view.Frame = .{
             .fill = "─",
             .pad = 1,
@@ -1634,6 +1635,12 @@ test "selection tracks text across scrolling and copies off-screen rows" {
         "0\n\nline 1\n\nline 2\n\nline 3\n\nline 4\n\nline 5\n\nline 6\n\nline 7\n\nline 8\n\nline 9\n\nline 10\n\nlin",
         ctx.cmds.items[0].copy_to_clipboard,
     );
+
+    // New output does not move the view while a selection exists.
+    draw_state.assistant("line 12");
+    try draw_state.redraw();
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(@intCast(last), arena), "\u{25b6} line 11"));
+    try testing.expect(!draw_state.view.follow);
 }
 
 test "double click copies word while triple click copies paragraph" {
