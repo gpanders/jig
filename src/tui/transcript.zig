@@ -14,16 +14,16 @@ pub const ToolResult = struct {
     name: []const u8,
     state: State = .running,
     /// The arguments, as the tool shows them in one line.
-    call: protocol.core.Block,
+    call: protocol.Block,
     /// The arguments as the open call shows them. When it is empty, the open
     /// call shows the whole of `call`.
-    call_expanded: protocol.core.Block = .{},
-    summary: protocol.core.Block = .{},
+    call_expanded: protocol.Block = .{},
+    summary: protocol.Block = .{},
     /// When the call started to run, in Unix milliseconds. Null until it starts.
     started_ms: ?i64 = null,
     /// Interactive actions available while the call runs (empty once finished).
-    actions: []const protocol.core.Action = &.{},
-    expanded: protocol.core.Block = .{},
+    actions: []const protocol.Action = &.{},
+    expanded: protocol.Block = .{},
     /// Whether the user opened the call to see its expanded result.
     open: bool = false,
     /// The rows of the open body above the rows it shows. The largest
@@ -98,7 +98,7 @@ pub const Transcript = struct {
         (if (growing) &self.held else &self.items).append(self.gpa, item) catch item.deinit(self.gpa);
     }
 
-    pub fn apply(self: *Transcript, event: protocol.core.Message) void {
+    pub fn apply(self: *Transcript, event: protocol.Message) void {
         switch (event) {
             .text_delta => |text| self.appendText(.assistant, text),
             .thinking_delta => |text| self.appendThinking(text),
@@ -344,7 +344,7 @@ pub const Transcript = struct {
         assistant: std.ArrayList(u8),
         thinking: Thinking,
         tool: ToolResult,
-        notice: protocol.core.Notice,
+        notice: protocol.Notice,
         /// Something that happened outside the conversation. The model gets it as an event.
         event: struct { source: []const u8, text: []const u8 },
 
@@ -374,7 +374,7 @@ pub const Transcript = struct {
     };
 };
 
-fn freeActions(gpa: std.mem.Allocator, actions: []const protocol.core.Action) void {
+fn freeActions(gpa: std.mem.Allocator, actions: []const protocol.Action) void {
     for (actions) |action| {
         gpa.free(action.name);
         gpa.free(action.label);
@@ -384,7 +384,7 @@ fn freeActions(gpa: std.mem.Allocator, actions: []const protocol.core.Action) vo
 
 const testing = std.testing;
 
-fn makeCall(gpa: std.mem.Allocator, id: []const u8) !protocol.core.Message {
+fn makeCall(gpa: std.mem.Allocator, id: []const u8) !protocol.Message {
     return .{
         .tool_call = .{
             .id = try gpa.dupe(u8, id),
@@ -400,7 +400,7 @@ fn makeResult(
     summary: []const u8,
     expanded: []const u8,
     is_error: bool,
-) !protocol.core.Message {
+) !protocol.Message {
     return .{ .tool_result = .{
         .call_id = try gpa.dupe(u8, id),
         .is_error = is_error,
@@ -450,7 +450,7 @@ test "subagent calls nest after their parent call while other items append at en
     try testing.expectEqualStrings("done", items[5].assistant.items);
 }
 
-fn nestedCall(gpa: std.mem.Allocator, id: []const u8, parent: ?[]const u8) !protocol.core.Message {
+fn nestedCall(gpa: std.mem.Allocator, id: []const u8, parent: ?[]const u8) !protocol.Message {
     var call = try makeCall(gpa, id);
     call.tool_call.parent = if (parent) |name| try gpa.dupe(u8, name) else null;
     return call;
@@ -538,7 +538,7 @@ test "tool start keeps start time and actions until result or frees strings if u
 
     transcript.apply(try makeCall(gpa, "call-1"));
     try testing.expectEqual(null, transcript.items.items[0].tool.started_ms);
-    const actions = try gpa.alloc(protocol.core.Action, 1);
+    const actions = try gpa.alloc(protocol.Action, 1);
     actions[0] = .{ .name = try gpa.dupe(u8, "stop"), .label = try gpa.dupe(u8, "Stop") };
     transcript.apply(
         .{ .tool_start = .{ .call_id = try gpa.dupe(u8, "call-1"), .started_ms = 1000, .actions = actions } },
@@ -555,13 +555,13 @@ test "tool start keeps start time and actions until result or frees strings if u
             .tool_start = .{
                 .call_id = try gpa.dupe(u8, "gone"),
                 .started_ms = 1,
-                .actions = try gpa.alloc(protocol.core.Action, 0),
+                .actions = try gpa.alloc(protocol.Action, 0),
             },
         },
     );
 }
 
-fn makeOutput(gpa: std.mem.Allocator, id: []const u8, text: []const u8) !protocol.core.Message {
+fn makeOutput(gpa: std.mem.Allocator, id: []const u8, text: []const u8) !protocol.Message {
     return .{ .tool_output = .{ .call_id = try gpa.dupe(u8, id), .text = try gpa.dupe(u8, text) } };
 }
 
@@ -684,7 +684,7 @@ test "a failed result marks the tool failed and notices are kept" {
 
     try testing.expectEqual(State.failed, transcript.items.items[0].tool.state);
     try testing.expectEqual(@as(usize, 2), transcript.items.items.len);
-    try testing.expectEqual(protocol.core.Notice.Kind.interrupted, transcript.items.items[1].notice.kind);
+    try testing.expectEqual(protocol.Notice.Kind.interrupted, transcript.items.items[1].notice.kind);
 }
 
 test "toggling every tool call flips each block and later calls follow" {

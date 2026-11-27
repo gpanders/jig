@@ -6,8 +6,8 @@ const std = @import("std");
 
 const protocol = @import("protocol.zig");
 const wire = @import("wire.zig");
-const Request = protocol.ui.Request;
-const Message = protocol.core.Message;
+const Request = protocol.Request;
+const Message = protocol.Message;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -50,7 +50,7 @@ pub const CoreEnd = struct {
 
     fn send(ctx: *anyopaque, message: Message) bool {
         const self: *CoreEnd = @ptrCast(@alignCast(ctx));
-        const outcome: ?protocol.core.Response.Outcome = if (message == .response and
+        const outcome: ?protocol.Response.Outcome = if (message == .response and
             self.waiting.load(.acquire) == message.response.id) message.response.outcome else null;
         self.writing.lockUncancelable(self.io);
         const written = write(self.out, message);
@@ -403,7 +403,7 @@ test "UI remote forwards messages and stops on unreadable line" {
     const got = messages.events.items;
     try testing.expectEqual(2, got.len);
     try testing.expectEqualStrings("hi", got[0].text_delta);
-    try testing.expectEqual(protocol.core.Response{ .id = 3, .outcome = .{ .result = .interrupt } }, got[1].response);
+    try testing.expectEqual(protocol.Response{ .id = 3, .outcome = .{ .result = .interrupt } }, got[1].response);
 }
 
 test "a restart result ends the wait for the requests that the old core did not answer" {
@@ -429,8 +429,8 @@ test "a restart result ends the wait for the requests that the old core did not 
     messages.collect();
     const got = messages.events.items;
     try testing.expectEqual(2, got.len);
-    try testing.expectEqual(protocol.core.Response.Error.Code.unreadable, got[0].response.outcome.err.code);
-    try testing.expectEqual(protocol.core.Response{ .id = 3, .outcome = .{ .result = .restart } }, got[1].response);
+    try testing.expectEqual(protocol.Response.Error.Code.unreadable, got[0].response.outcome.err.code);
+    try testing.expectEqual(protocol.Response{ .id = 3, .outcome = .{ .result = .restart } }, got[1].response);
     try testing.expectEqual(0, end.waiting.count());
 }
 
@@ -628,14 +628,14 @@ test "after a restart that the core refuses, the core's end reads on" {
     try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .interrupt }));
     try messages.waitFor(.response, 3);
 
-    var responses: std.ArrayList(protocol.core.Response) = .empty;
+    var responses: std.ArrayList(protocol.Response) = .empty;
     defer responses.deinit(testing.allocator);
     for (messages.events.items) |message| {
         if (message == .response) try responses.append(testing.allocator, message.response);
     }
     try testing.expectEqual(.restart_failed, responses.items[1].outcome.err.code);
     try testing.expectEqual(
-        protocol.core.Response{ .id = 2, .outcome = .{ .result = .interrupt } },
+        protocol.Response{ .id = 2, .outcome = .{ .result = .interrupt } },
         responses.items[2],
     );
 }

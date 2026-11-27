@@ -161,13 +161,13 @@ pub const Scripted = struct {
 
 /// True for the bindings and the actions, which the core sends to each UI
 /// that attaches.
-pub fn isActionState(message: protocol.core.Message) bool {
+pub fn isActionState(message: protocol.Message) bool {
     return message == .bindings or message == .actions;
 }
 
 /// Returns true for UI state notifications (options, status, bindings and
 /// active actions).
-pub fn isState(message: protocol.core.Message) bool {
+pub fn isState(message: protocol.Message) bool {
     return switch (message) {
         .options, .bindings, .actions, .status => true,
         else => false,

@@ -21,8 +21,8 @@ const socket_name = "core.sock";
 /// Maximum request line length (including newline) read from a shim.
 pub const max_line = 1024 * 1024;
 
-pub const Check = protocol.ui.SandboxRun;
-pub const Checked = protocol.core.Checked;
+pub const Check = protocol.SandboxRun;
+pub const Checked = protocol.Checked;
 
 /// Set when the waiting shim disconnects or is no longer listening.
 pub const Abandoned = Latch;
@@ -208,7 +208,7 @@ pub const Shims = struct {
         const line = readLine(arena, &reader.interface) catch return;
         const request = wire.readRequest(arena, line, nowhere) catch return;
         var abandoned: Abandoned = .{};
-        const outcome: protocol.core.Response.Outcome = switch (request.method) {
+        const outcome: protocol.Response.Outcome = switch (request.method) {
             .sandbox_run => |check| outcome: {
                 // Watch the socket so a confirmation dialog unblocks if the shim dies.
                 var watching = self.io.concurrent(
@@ -251,9 +251,9 @@ fn readLine(arena: Allocator, reader: *Io.Reader) error{ TooLarge, Disconnected,
     return line.written();
 }
 
-const nowhere: protocol.Sink(protocol.core.Message, .blocking) = .{ .ctx = undefined, .sendFn = drop };
+const nowhere: protocol.Sink(protocol.Message, .blocking) = .{ .ctx = undefined, .sendFn = drop };
 
-fn drop(_: *anyopaque, _: protocol.core.Message) bool {
+fn drop(_: *anyopaque, _: protocol.Message) bool {
     return false;
 }
 
@@ -645,7 +645,7 @@ fn runOrFail(
 
 /// Queries the core socket at `socket` for `check`, returning the outcome in
 /// `arena`.
-fn query(arena: Allocator, io: Io, socket: []const u8, check: Check) !protocol.core.Response.Outcome {
+fn query(arena: Allocator, io: Io, socket: []const u8, check: Check) !protocol.Response.Outcome {
     const stream = try (try net.UnixAddress.init(socket)).connect(io);
     defer stream.close(io);
     var out_buffer: [4096]u8 = undefined;
@@ -671,7 +671,7 @@ fn query(arena: Allocator, io: Io, socket: []const u8, check: Check) !protocol.c
 }
 
 /// A shim sends one request: `sandbox_run`.
-fn checkOf(_: ?*anyopaque, _: protocol.RequestId) ?std.meta.Tag(protocol.ui.Request.Method) {
+fn checkOf(_: ?*anyopaque, _: protocol.RequestId) ?std.meta.Tag(protocol.Request.Method) {
     return .sandbox_run;
 }
 

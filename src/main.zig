@@ -983,7 +983,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     const known = try credentialsFor(arena, io, init.environ_map, settings.auth);
-    var notices: std.ArrayList(protocol.core.Notice) = .empty;
+    var notices: std.ArrayList(protocol.Notice) = .empty;
     var catalogs: Catalogs = undefined;
     try catalogs.init(gpa, arena, io, init.environ_map, host, &settings, known.credentials, &notices);
     defer catalogs.deinit();
@@ -1300,7 +1300,7 @@ fn sandboxFor(
     arena: std.mem.Allocator,
     io: std.Io,
     inputs: SandboxInputs,
-    notices: *std.ArrayList(protocol.core.Notice),
+    notices: *std.ArrayList(protocol.Notice),
     shim_set: *?*shims.Shims,
 ) !?sandbox.Sandbox {
     if (inputs.specs.len == 0) {
@@ -1443,7 +1443,7 @@ fn resolveShims(
     path_env: []const u8,
     policy: *const sandbox.Policy,
     commands: []const sandbox.Command,
-    notices: *std.ArrayList(protocol.core.Notice),
+    notices: *std.ArrayList(protocol.Notice),
 ) std.mem.Allocator.Error!ResolvedShims {
     var names: std.ArrayList([]const u8) = .empty;
     var blocked: std.ArrayList([]const u8) = .empty;
@@ -1567,7 +1567,7 @@ const Catalogs = struct {
         host: ?*extension.Host,
         settings: *const extension.Host.Settings,
         credentials: []const config.Credential,
-        notices: *std.ArrayList(protocol.core.Notice),
+        notices: *std.ArrayList(protocol.Notice),
     ) !void {
         self.* = .{
             .gpa = gpa,
@@ -1832,7 +1832,7 @@ const Core = struct {
     bindings: *actions.Bindings,
     /// The shims of the commands with rules of their own, when there are any.
     shim_set: ?*shims.Shims = null,
-    notices: []const protocol.core.Notice,
+    notices: []const protocol.Notice,
     cwd: []const u8,
     home: ?[]const u8 = null,
     sandbox: ?*const sandbox.Sandbox = null,
@@ -2133,12 +2133,12 @@ const Ending = struct {
     failure: ?[]const u8 = null,
 };
 
-fn sessionId(arena: std.mem.Allocator, session: ?protocol.core.Session) std.mem.Allocator.Error![]const u8 {
+fn sessionId(arena: std.mem.Allocator, session: ?protocol.Session) std.mem.Allocator.Error![]const u8 {
     const active = session orelse return "";
     return arena.dupe(u8, active.id);
 }
 
-fn sessionCwd(arena: std.mem.Allocator, session: ?protocol.core.Session) std.mem.Allocator.Error![]const u8 {
+fn sessionCwd(arena: std.mem.Allocator, session: ?protocol.Session) std.mem.Allocator.Error![]const u8 {
     const active = session orelse return "";
     return arena.dupe(u8, active.cwd);
 }
@@ -2834,7 +2834,7 @@ test "fetched catalog updates running agent and caches copy for next start" {
         .providers = &.{.{ .name = "mock", .url = server.url(), .catalog = .{ .url = "models" } }},
         .model = "mock/m1",
     };
-    var notices: std.ArrayList(protocol.core.Notice) = .empty;
+    var notices: std.ArrayList(protocol.Notice) = .empty;
 
     var catalogs: Catalogs = undefined;
     try catalogs.init(testing.allocator, arena, testing.io, &env, null, &settings, &.{}, &notices);
@@ -2885,11 +2885,11 @@ const CatalogTest = struct {
     env: std.process.Environ.Map,
     server: catalog.TestServer,
     settings: extension.Host.Settings,
-    notices: std.ArrayList(protocol.core.Notice) = .empty,
+    notices: std.ArrayList(protocol.Notice) = .empty,
     catalogs: Catalogs,
     loaded: config.Config,
     script: helpers.Scripted,
-    log: helpers.EventLog(protocol.core.Message),
+    log: helpers.EventLog(protocol.Message),
     bindings: actions.Bindings,
     core: *agent.Core,
 
@@ -3067,7 +3067,7 @@ test "a provider whose name would leave the directory of the copies gets no cata
         .{ .name = "../up", .url = "https://up.example/", .catalog = .{ .url = "models" } },
         .{ .name = "a\\b", .url = "https://ab.example/", .catalog = .{ .url = "models" } },
     } };
-    var notices: std.ArrayList(protocol.core.Notice) = .empty;
+    var notices: std.ArrayList(protocol.Notice) = .empty;
     var catalogs: Catalogs = undefined;
     try catalogs.init(testing.allocator, arena, testing.io, &env, null, &settings, &.{}, &notices);
     defer catalogs.deinit();
@@ -3277,7 +3277,7 @@ test "sandbox seals launcher and checks command rules even without shims" {
         .{ &.{.{ .name = "jig_test_missing_command", .decision = .{ .rules = .{} } }}, true },
     };
     for (cases) |case| {
-        var notices: std.ArrayList(protocol.core.Notice) = .empty;
+        var notices: std.ArrayList(protocol.Notice) = .empty;
         var shim_set: ?*shims.Shims = null;
         defer if (shim_set) |set| set.destroy();
         const spec: sandbox.Spec = .{ .write = .{ .allow = &.{"/"} }, .commands = case[0] };
@@ -3367,7 +3367,7 @@ test "resolveShims collects resolved executable paths for shimmed commands and s
         .{ .name = "writable_cmd", .decision = .{ .rules = .{} } },
         .{ .name = "link_to_ro", .decision = .{ .rules = .{} } },
     };
-    var notices: std.ArrayList(protocol.core.Notice) = .empty;
+    var notices: std.ArrayList(protocol.Notice) = .empty;
     const resolved = try resolveShims(arena, io, temp.root, path_env, &policy, commands, &notices);
 
     try testing.expectEqual(@as(usize, 2), resolved.names.len);

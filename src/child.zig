@@ -11,8 +11,8 @@ const remote = @import("remote.zig");
 const sessions = @import("sessions.zig");
 const tools = @import("tools.zig");
 const extension = @import("extension.zig");
-const Request = protocol.ui.Request;
-const Message = protocol.core.Message;
+const Request = protocol.Request;
+const Message = protocol.Message;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -666,7 +666,7 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .stop }));
     try messages.waitFor(.response, 3);
     try testing.expectEqual(
-        protocol.core.Response{ .id = 2, .outcome = .{ .result = .stop } },
+        protocol.Response{ .id = 2, .outcome = .{ .result = .stop } },
         messages.events.items[messages.events.items.len - 1].response,
     );
     try testing.expectEqualStrings("", try ending.wait());
@@ -906,7 +906,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
     );
     try messages.waitFor(.response, 2);
     try testing.expectEqual(
-        protocol.core.Response.Error.Code.no_model,
+        protocol.Response.Error.Code.no_model,
         messages.events.items[3].response.outcome.err.code,
     );
 }
@@ -1096,7 +1096,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     messages.collect();
     const before = messages.events.items.len;
     try testing.expectEqual(
-        protocol.core.Response{ .id = 2, .outcome = .{ .result = .restart } },
+        protocol.Response{ .id = 2, .outcome = .{ .result = .restart } },
         messages.events.items[before - 1].response,
     );
 
@@ -1205,7 +1205,7 @@ test "a core that restarts before the first prompt keeps the model that it start
         messages.collect();
         const before = messages.events.items.len;
         try testing.expectEqual(
-            protocol.core.Response{ .id = 1, .outcome = .{ .result = .restart } },
+            protocol.Response{ .id = 1, .outcome = .{ .result = .restart } },
             messages.events.items[before - 1].response,
         );
 
@@ -1521,7 +1521,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .restart }));
     try messages.waitFor(.response, 2);
     try testing.expectEqual(
-        protocol.core.Response{ .id = 1, .outcome = .{ .result = .restart } },
+        protocol.Response{ .id = 1, .outcome = .{ .result = .restart } },
         messages.events.items[messages.events.items.len - 1].response,
     );
     // The new core answers the attach once it is ready.
@@ -1535,7 +1535,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try testing.expect(core.send(.{ .id = 3, .from = messages.sink(), .method = .restart }));
     try messages.waitFor(.response, 4);
     try testing.expectEqual(
-        protocol.core.Response{ .id = 3, .outcome = .{ .result = .restart } },
+        protocol.Response{ .id = 3, .outcome = .{ .result = .restart } },
         messages.events.items[messages.events.items.len - 1].response,
     );
     try testing.expect(core.send(.{ .id = 4, .from = messages.sink(), .method = .{ .attach = .{} } }));

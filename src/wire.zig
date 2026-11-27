@@ -12,9 +12,9 @@ const trace = @import("trace.zig");
 const protocol = @import("protocol.zig");
 const dialogs = @import("ui/dialog.zig");
 const actions = @import("ui/actions.zig");
-const Request = protocol.ui.Request;
-const Message = protocol.core.Message;
-const Result = protocol.core.Response.Result;
+const Request = protocol.Request;
+const Message = protocol.Message;
+const Result = protocol.Response.Result;
 
 const Allocator = std.mem.Allocator;
 
@@ -110,7 +110,7 @@ pub fn readRequest(
                 replay: bool = false,
                 name: []const u8 = "",
                 options: []const u8 = "",
-                actions: []const protocol.core.UiAction = &.{},
+                actions: []const protocol.UiAction = &.{},
             }, arena, envelope.params);
             const name = try gpa.dupe(u8, params.name);
             errdefer gpa.free(name);
@@ -132,7 +132,7 @@ pub fn readRequest(
             .set_model = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
         },
         .set_thinking => .{
-            .set_thinking = try fromValue(protocol.core.Level, arena, envelope.params),
+            .set_thinking = try fromValue(protocol.Level, arena, envelope.params),
         },
         .press => .{ .press = try fromValue(u32, arena, envelope.params) },
         .run_action => .{
@@ -158,9 +158,9 @@ pub fn readRequest(
         },
         .sandbox_run => .{
             .sandbox_run = try own(
-                protocol.ui.SandboxRun,
+                protocol.SandboxRun,
                 gpa,
-                try fromValue(protocol.ui.SandboxRun, arena, envelope.params),
+                try fromValue(protocol.SandboxRun, arena, envelope.params),
             ),
         },
         .interrupt => .interrupt,
@@ -245,7 +245,7 @@ pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError
                 error.Invalid => return unreadable,
             };
             const code = std.meta.stringToEnum(
-                protocol.core.Response.Error.Code,
+                protocol.Response.Error.Code,
                 failure.code,
             ) orelse return unreadable;
             return .{
@@ -475,7 +475,7 @@ test "every message is one line and reads back as the same message" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const block: protocol.core.Block = .{
+    const block: protocol.Block = .{
         .text = "bash ls\nsecond",
         .runs = &.{
             .{ .start = 0, .len = 4, .style = .{ .bold = true } },
@@ -638,7 +638,7 @@ test "every message is one line and reads back as the same message" {
         try testing.expectEqualDeep(message, read);
     }
 
-    var session: protocol.core.Used = .{};
+    var session: protocol.Used = .{};
     try session.map.put(arena, "fake/kimi", .{ .input = 5_000_000_000, .output = 6 });
     try session.map.put(arena, tricky, .{ .cache_read = 7 });
     const usage: Message = .{ .usage = .{
@@ -656,7 +656,7 @@ test "every message is one line and reads back as the same message" {
     try testing.expectEqual(@as(u32, 1_048_576), read.usage.context_window);
     try testing.expectEqual(2, read.usage.session.map.count());
     try testing.expectEqualStrings(tricky, read.usage.session.map.keys()[1]);
-    try testing.expectEqualSlices(protocol.core.Usage, session.map.values(), read.usage.session.map.values());
+    try testing.expectEqualSlices(protocol.Usage, session.map.values(), read.usage.session.map.values());
     try testing.checkAllAllocationFailures(testing.allocator, readAndFree, .{line});
 }
 
@@ -857,7 +857,7 @@ test "a failed allocation while a message is read leaks nothing" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const block: protocol.core.Block = .{ .text = "ab", .runs = &.{.{ .start = 0, .len = 2, .style = .{} }} };
+    const block: protocol.Block = .{ .text = "ab", .runs = &.{.{ .start = 0, .len = 2, .style = .{} }} };
     const messages = [_]Message{
         .{ .tool_result = .{ .call_id = "call-1", .is_error = false, .summary = block, .expanded = block } },
         .{
@@ -912,7 +912,7 @@ test "wire response settles request once and fails on unreadable result" {
         "{\"id\":9,\"result\":null}",
         "{\"id\":10,\"result\":null,\"error\":null}",
     };
-    const codes = [_]?protocol.core.Response.Error.Code{
+    const codes = [_]?protocol.Response.Error.Code{
         .busy,
         .unreadable,
         .unreadable,

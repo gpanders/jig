@@ -12,7 +12,7 @@ const protocol = @import("../protocol.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
-const Message = protocol.core.Message;
+const Message = protocol.Message;
 pub const UiSink = protocol.Sink(Message, .blocking);
 const assert = std.debug.assert;
 
@@ -440,7 +440,7 @@ test "an outbox over its limit keeps the UI's state and reports stale only when 
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 7, 16, reports.report());
     outbox.put(.resync, .exempt);
     outbox.put(.{ .user_message = dupe("state") }, .exempt);
-    const failure: protocol.core.Response.Error = .{ .code = .detached, .message = dupe(&@as([32]u8, @splat('e'))) };
+    const failure: protocol.Response.Error = .{ .code = .detached, .message = dupe(&@as([32]u8, @splat('e'))) };
     outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .err = failure } } }, .limited);
     outbox.release();
     outbox.close();

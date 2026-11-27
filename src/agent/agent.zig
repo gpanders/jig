@@ -26,9 +26,9 @@ const keys = @import("../ui/keys.zig");
 const sessions = @import("../sessions.zig");
 const compaction = @import("../compaction.zig");
 const subagents = @import("../subagents.zig");
-const Notice = protocol.core.Notice;
-const Request = protocol.ui.Request;
-const UiSink = protocol.Sink(protocol.core.Message, .blocking);
+const Notice = protocol.Notice;
+const Request = protocol.Request;
+const UiSink = protocol.Sink(protocol.Message, .blocking);
 
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
@@ -139,7 +139,7 @@ pub const Core = struct {
     scheduler_task: ?std.Io.Future(void) = null,
 
     const Event = union(enum) {
-        message: protocol.core.Message,
+        message: protocol.Message,
         /// The `run_end` hooks ran.
         done,
         /// A worker's answer to a command.
@@ -809,7 +809,7 @@ pub const Core = struct {
 
     /// A report of the last request and of the session so far, from any
     /// task. Null before the first request, or when memory runs out.
-    pub fn usageReport(self: *Core) ?protocol.core.UsageReport {
+    pub fn usageReport(self: *Core) ?protocol.UsageReport {
         self.usage_lock.lockUncancelable(self.io);
         defer self.usage_lock.unlock(self.io);
         const last = self.last orelse return null;
@@ -1106,13 +1106,13 @@ pub const Core = struct {
         }
     }
 
-    fn post(ctx: *anyopaque, message: protocol.core.Message) bool {
+    fn post(ctx: *anyopaque, message: protocol.Message) bool {
         const self: *Core = @ptrCast(@alignCast(ctx));
         self.events.putUncancelable(self.io, .{ .message = message }) catch unreachable;
         return true;
     }
 
-    pub fn send(self: *Core, message: protocol.core.Message) void {
+    pub fn send(self: *Core, message: protocol.Message) void {
         if (!self.out.send(message)) {
             message.deinit(self.gpa);
         }
@@ -1175,7 +1175,7 @@ pub const Core = struct {
         name: []const u8,
         usage: provider.Usage,
         context: ?ContextSize,
-    ) ?protocol.core.UsageReport {
+    ) ?protocol.UsageReport {
         {
             self.usage_lock.lockUncancelable(self.io);
             defer self.usage_lock.unlock(self.io);
@@ -1392,7 +1392,7 @@ fn freeNames(gpa: std.mem.Allocator, names: []const []const u8) void {
 const testing = std.testing;
 const helpers = @import("../testing.zig");
 const Scripted = helpers.Scripted;
-const EventLog = helpers.EventLog(protocol.core.Message);
+const EventLog = helpers.EventLog(protocol.Message);
 const toolCall = helpers.toolCall;
 
 const test_model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
@@ -1481,7 +1481,7 @@ fn expectOptions(log: *EventLog, json: []const u8) !void {
 fn expectActivity(log: *EventLog, text: ?[]const u8) !void {
     while (true) {
         log.collect();
-        var last: ?protocol.core.Status = null;
+        var last: ?protocol.Status = null;
         for (log.events.items) |event| switch (event) {
             .status => |status| last = status,
             else => {},
@@ -1499,10 +1499,10 @@ fn expectActivity(log: *EventLog, text: ?[]const u8) !void {
     }
 }
 
-fn expectStatus(log: *EventLog, expected: protocol.core.Status) !void {
+fn expectStatus(log: *EventLog, expected: protocol.Status) !void {
     while (true) {
         log.collect();
-        var last: ?protocol.core.Status = null;
+        var last: ?protocol.Status = null;
         for (log.events.items) |event| switch (event) {
             .status => |status| last = status,
             else => {},
@@ -1650,7 +1650,7 @@ const Harness = struct {
 
     /// Detaches the UI of the harness and attaches `log` with `options`.
     /// Returns the outcome of the attach, which `log` owns.
-    fn reattach(self: *Harness, log: *EventLog, options: []const u8) !protocol.core.Response.Outcome {
+    fn reattach(self: *Harness, log: *EventLog, options: []const u8) !protocol.Response.Outcome {
         try self.send(.detach);
         try self.log.waitFor(.response, self.log.count(.response) + 1);
         try self.sendFrom(log.sink(), .{ .attach = .{ .options = try testing.allocator.dupe(u8, options) } });
@@ -1686,7 +1686,7 @@ const Harness = struct {
     }
 
     /// Sends a request and returns its response (owned by `self.log`).
-    fn call(self: *Harness, method: Request.Method) !protocol.core.Response {
+    fn call(self: *Harness, method: Request.Method) !protocol.Response {
         self.log.collect();
         const answered = self.log.count(.response);
         const id = self.next_id;
@@ -1732,7 +1732,7 @@ const Harness = struct {
     }
 
     /// The last selection that the core reported.
-    fn selection(self: *Harness) ?protocol.core.Selection {
+    fn selection(self: *Harness) ?protocol.Selection {
         var index = self.log.events.items.len;
         while (index > 0) {
             index -= 1;
@@ -1772,8 +1772,8 @@ const Harness = struct {
     }
 
     /// The usage reports so far, in arrival order.
-    fn usage(self: *Harness, arena: std.mem.Allocator) ![]const protocol.core.UsageReport {
-        var reports: std.ArrayList(protocol.core.UsageReport) = .empty;
+    fn usage(self: *Harness, arena: std.mem.Allocator) ![]const protocol.UsageReport {
+        var reports: std.ArrayList(protocol.UsageReport) = .empty;
         for (self.log.events.items) |event| switch (event) {
             .usage => |report| try reports.append(arena, report),
             else => {},
@@ -1863,7 +1863,7 @@ test "a text reply streams between agent_start and agent_end" {
         try joinedTags(arena, &harness.log),
     );
     try testing.expectEqual(
-        protocol.core.Response{ .id = 1, .outcome = .{ .result = .submit } },
+        protocol.Response{ .id = 1, .outcome = .{ .result = .submit } },
         harness.log.events.items[0].response,
     );
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
@@ -1914,7 +1914,7 @@ test "an attach with another protocol version is answered incompatible and does 
     );
     try log.waitFor(.response, 1);
     try testing.expectEqual(
-        protocol.core.Response{ .id = 3, .outcome = .{ .err = .{ .code = .incompatible } } },
+        protocol.Response{ .id = 3, .outcome = .{ .err = .{ .code = .incompatible } } },
         log.events.items[0].response,
     );
 
@@ -2205,7 +2205,7 @@ test "detaching during attach fails attach, answers pending requests, allows nex
     try harness.sendFrom(gone.sink(), .interrupt);
     try harness.sendFrom(gone.sink(), .detach);
     try gone.waitFor(.response, 3);
-    try testing.expectEqual(protocol.core.Response.Error.Code.detached, gone.events.items[0].response.outcome.err.code);
+    try testing.expectEqual(protocol.Response.Error.Code.detached, gone.events.items[0].response.outcome.err.code);
     try testing.expect(gone.events.items[1].response.outcome.result == .interrupt);
     try testing.expect(gone.events.items[2].response.outcome.result == .detach);
 
@@ -2233,7 +2233,7 @@ const Valve = struct {
         return .{ .ctx = self, .sendFn = send };
     }
 
-    fn send(ctx: *anyopaque, message: protocol.core.Message) bool {
+    fn send(ctx: *anyopaque, message: protocol.Message) bool {
         const self: *Valve = @ptrCast(@alignCast(ctx));
         self.open.waitUncancelable(testing.io);
         return self.log.sink().send(message);
@@ -2343,7 +2343,7 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
     try testing.expect(events[at + 5] == .replay_end);
 }
 
-fn isLayout(message: protocol.core.Message) bool {
+fn isLayout(message: protocol.Message) bool {
     return message != .status and helpers.isState(message);
 }
 
@@ -3320,7 +3320,7 @@ test "a second attach is answered on its own sink and leaves the first UI attach
 
     second.collect();
     try testing.expectEqual(
-        protocol.core.Response{ .id = 1, .outcome = .{ .err = .{ .code = .already_attached } } },
+        protocol.Response{ .id = 1, .outcome = .{ .err = .{ .code = .already_attached } } },
         second.events.items[0].response,
     );
     try testing.expectEqual(1, second.events.items.len);
@@ -3353,7 +3353,7 @@ test "detach is the last message on a sink while the run continues for the next 
         try harness.log.tags(arena),
     );
     try testing.expectEqual(
-        protocol.core.Response{ .id = 2, .outcome = .{ .result = .detach } },
+        protocol.Response{ .id = 2, .outcome = .{ .result = .detach } },
         harness.log.events.items[4].response,
     );
 }
@@ -3369,7 +3369,7 @@ test "a request from a UI that is not attached is answered on its own sink" {
     try other.waitFor(.response, 1);
 
     try testing.expectEqual(
-        protocol.core.Response{ .id = 1, .outcome = .{ .result = .interrupt } },
+        protocol.Response{ .id = 1, .outcome = .{ .result = .interrupt } },
         other.events.items[0].response,
     );
     harness.log.collect();
@@ -3408,7 +3408,7 @@ test "a detach from a UI that is not attached is answered and leaves the attache
     try harness.run("ping");
 
     try testing.expectEqual(
-        protocol.core.Response{ .id = 1, .outcome = .{ .result = .detach } },
+        protocol.Response{ .id = 1, .outcome = .{ .result = .detach } },
         other.events.items[0].response,
     );
     try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
@@ -3738,7 +3738,7 @@ test "an interrupted compact action keeps the history" {
     try testing.expect(hasNotice(&harness, "interrupted"));
     try testing.expect(!hasNotice(&harness, "compact"));
     const used = harness.core.usageReport().?;
-    defer (protocol.core.Message{ .usage = used }).deinit(testing.allocator);
+    defer (protocol.Message{ .usage = used }).deinit(testing.allocator);
     try testing.expectEqual(@as(u64, 10), used.request.input);
     try testing.expectEqual(@as(u64, 4), used.request.output);
 
@@ -4020,7 +4020,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     // Switching to a locked session fails cleanly without disturbing current session.
     {
         const resp = try harness.call(.{ .switch_session = .{ .id = try testing.allocator.dupe(u8, locked_id) } });
-        try testing.expectEqual(protocol.core.Response.Error.Code.session_failed, resp.outcome.err.code);
+        try testing.expectEqual(protocol.Response.Error.Code.session_failed, resp.outcome.err.code);
         try testing.expectEqualStrings("session is already in use", resp.outcome.err.message);
         try testing.expectEqualStrings(initial_id, harness.core.session_id);
     }
@@ -4029,7 +4029,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     {
         const resp = try harness.call(.{ .switch_session = .{ .id = try testing.allocator.dupe(u8, saved_work_id) } });
         try testing.expectEqual(
-            std.meta.Tag(protocol.core.Response.Result).switch_session,
+            std.meta.Tag(protocol.Response.Result).switch_session,
             std.meta.activeTag(resp.outcome.result),
         );
         try testing.expectEqualStrings(saved_work_id, harness.core.session_id);
@@ -4054,7 +4054,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
             .cwd = try testing.allocator.dupe(u8, other),
         } });
         try testing.expectEqual(
-            std.meta.Tag(protocol.core.Response.Result).switch_session,
+            std.meta.Tag(protocol.Response.Result).switch_session,
             std.meta.activeTag(resp.outcome.result),
         );
         try testing.expectEqualStrings(saved_other_id, harness.core.session_id);
@@ -4077,7 +4077,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     {
         const resp = try harness.call(.new_session);
         try testing.expectEqual(
-            std.meta.Tag(protocol.core.Response.Result).new_session,
+            std.meta.Tag(protocol.Response.Result).new_session,
             std.meta.activeTag(resp.outcome.result),
         );
         try testing.expect(!std.mem.eql(u8, saved_other_id, harness.core.session_id));
@@ -4197,7 +4197,7 @@ test "run_action invokes core and custom extension actions by name and supports 
 
 test "a dialog is cancelled if it cannot be displayed or the UI detaches" {
     const Reject = struct {
-        fn send(ctx: *anyopaque, message: protocol.core.Message) bool {
+        fn send(ctx: *anyopaque, message: protocol.Message) bool {
             if (message == .dialog_open) return false;
             const log: *EventLog = @ptrCast(@alignCast(ctx));
             return log.sink().send(message);
@@ -5556,7 +5556,7 @@ test "an interrupt while streaming keeps the partial text without the thinking" 
         try harness.log.tags(arena),
     );
     try testing.expectEqual(
-        protocol.core.Response{ .id = 2, .outcome = .{ .result = .interrupt } },
+        protocol.Response{ .id = 2, .outcome = .{ .result = .interrupt } },
         harness.log.events.items[5].response,
     );
     try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[6].notice.kind);
@@ -6531,7 +6531,7 @@ test "prompts queued during the last reply of a run start one run together in th
         try harness.log.tags(arena),
     );
     try testing.expectEqual(
-        protocol.core.Response{ .id = 2, .outcome = .{ .result = .submit } },
+        protocol.Response{ .id = 2, .outcome = .{ .result = .submit } },
         harness.log.events.items[4].response,
     );
     try testing.expectEqual(2, harness.script.requests.items.len);

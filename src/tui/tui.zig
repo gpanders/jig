@@ -31,7 +31,7 @@ pub const Event = union(enum) {
     paste_start,
     paste_end,
     /// A message from the core. The TUI frees it.
-    core: protocol.core.Message,
+    core: protocol.Message,
     /// The core is gone. The text is the last that it wrote about its
     /// problems. The TUI frees it.
     core_ended: []const u8,
@@ -54,7 +54,7 @@ const Bound = struct {
     /// Action arguments as JSON, or empty.
     args: []const u8,
 
-    fn of(binding: protocol.core.Binding) ?Bound {
+    fn of(binding: protocol.Binding) ?Bound {
         const key = keys.parse(binding.key) catch return null;
         return .{
             .id = binding.id,
@@ -176,8 +176,8 @@ const PaletteEntry = union(enum) {
     }
 };
 
-fn blockRow(arena: std.mem.Allocator, row: chrome.Row) ![]const protocol.core.Block {
-    const blocks = try arena.alloc(protocol.core.Block, row.len);
+fn blockRow(arena: std.mem.Allocator, row: chrome.Row) ![]const protocol.Block {
+    const blocks = try arena.alloc(protocol.Block, row.len);
     for (row, blocks) |segment, *block| block.* = try .init(arena, segment);
     return blocks;
 }
@@ -344,7 +344,7 @@ pub const Tui = struct {
     /// The first line of the error that ended the last run.
     failure: ?[]u8 = null,
     /// Current core status.
-    core_status: protocol.core.Status = .idle,
+    core_status: protocol.Status = .idle,
     /// Last reported terminal status and its message buffer.
     reported: ?ProgramStatus = null,
     reported_msg: [256]u8 = undefined,
@@ -360,7 +360,7 @@ pub const Tui = struct {
     replaying: bool = false,
     /// Terminal columns, from the last resize.
     width: u16 = 0,
-    session: ?protocol.core.Session = null,
+    session: ?protocol.Session = null,
     /// Arena owning `view.look` strings.
     look_arena: std.heap.ArenaAllocator,
     /// Arena owning `options` strings and slices.
@@ -368,13 +368,13 @@ pub const Tui = struct {
     /// Most recent options received from the core.
     options: tui_options.Options = .{},
     /// Most recent usage report from the core.
-    usage: ?protocol.core.Message = null,
+    usage: ?protocol.Message = null,
     /// Arena owning TUI-generated footer and editor borders.
     chrome_arena: std.heap.ArenaAllocator,
     /// The dialogs that the core and the TUI opened.
     dialogs: Dialogs,
     /// Where the TUI sends its requests. `attach` sets it.
-    core: protocol.Sink(protocol.ui.Request, .blocking) = undefined,
+    core: protocol.Sink(protocol.Request, .blocking) = undefined,
     attached: bool = false,
     /// Whether the core of the last `attach` answered it.
     core_answered: bool = false,
@@ -389,9 +389,9 @@ pub const Tui = struct {
     /// The key bindings that the core sent last, oldest first.
     bindings: std.ArrayList(Bound) = .empty,
     /// Owns the strings of `bindings`.
-    bindings_message: ?protocol.core.Message = null,
+    bindings_message: ?protocol.Message = null,
     /// The actions of the core that can run now, as the core sent them last.
-    available: ?protocol.core.Message = null,
+    available: ?protocol.Message = null,
     /// Action targets matching each open command palette item.
     palette_entries: std.ArrayList(PaletteEntry) = .empty,
     /// Sessions shown by the open session picker.
@@ -579,11 +579,11 @@ pub const Tui = struct {
 
     /// Where the core sends its messages. Blocks while the queue of unread
     /// events is full. Refuses messages after `run` returns.
-    pub fn sink(self: *Tui) protocol.Sink(protocol.core.Message, .blocking) {
+    pub fn sink(self: *Tui) protocol.Sink(protocol.Message, .blocking) {
         return .{ .ctx = &self.loop.queue, .sendFn = sendCoreMessage };
     }
 
-    fn sendCoreMessage(ctx: *anyopaque, message: protocol.core.Message) bool {
+    fn sendCoreMessage(ctx: *anyopaque, message: protocol.Message) bool {
         const queue: *Queue = @ptrCast(@alignCast(ctx));
         queue.push(.{ .core = message }) catch |err| {
             // A provider task that is canceled during the push must still stop.
@@ -618,7 +618,7 @@ pub const Tui = struct {
     /// has stopped the session and `sink` takes no more messages. After `core_ended`,
     /// call it again with a new core. After `restart`, close the TUI and re-exec
     /// to attach to the restarting core on the same connection.
-    pub fn run(self: *Tui, core: protocol.Sink(protocol.ui.Request, .blocking)) !Outcome {
+    pub fn run(self: *Tui, core: protocol.Sink(protocol.Request, .blocking)) !Outcome {
         // A core that waits for room in the queue could not stop otherwise.
         errdefer self.loop.queue.close(error.Closed);
         try self.attach(core);
@@ -698,7 +698,7 @@ pub const Tui = struct {
     }
 
     /// Takes ownership of `status`.
-    fn setStatus(self: *Tui, status: protocol.core.Status) void {
+    fn setStatus(self: *Tui, status: protocol.Status) void {
         self.core_status.deinit(self.gpa);
         self.core_status = status;
     }
@@ -896,7 +896,7 @@ pub const Tui = struct {
                     } else update.deinit(self.gpa),
                     .selection => |selection| try self.select(selection),
                     .models => |list| if (self.session) |*session| {
-                        (protocol.core.Message{ .models = session.models }).deinit(self.gpa);
+                        (protocol.Message{ .models = session.models }).deinit(self.gpa);
                         session.models = list;
                         self.dialogs.close(.model_picker, 0);
                         self.dialogs.close(.thinking_picker, 0);
@@ -978,7 +978,7 @@ pub const Tui = struct {
 
     /// Receive a response from the core. Returns true if the core restarted in
     /// response to a restart request.
-    fn receive(self: *Tui, response: protocol.core.Response) !bool {
+    fn receive(self: *Tui, response: protocol.Response) !bool {
         const index = for (self.pending.items, 0..) |sent, at| {
             if (sent.id == response.id) break at;
         } else {
@@ -1059,7 +1059,7 @@ pub const Tui = struct {
     }
 
     /// Asks `core` to send its messages to `sink()`.
-    pub fn attach(self: *Tui, core: protocol.Sink(protocol.ui.Request, .blocking)) !void {
+    pub fn attach(self: *Tui, core: protocol.Sink(protocol.Request, .blocking)) !void {
         self.core = core;
         self.core_answered = false;
         // A TUI that shows nothing yet, or what the core that ended showed,
@@ -1078,14 +1078,14 @@ pub const Tui = struct {
             self.gpa.free(options);
             return err;
         };
-        const method: protocol.ui.Request.Method = .{ .attach = .{
+        const method: protocol.Request.Method = .{ .attach = .{
             .replay = self.session == null or self.rebuild,
             .name = name,
             .options = options,
             .actions = own,
         } };
         if (!self.request(method, null)) {
-            (protocol.ui.Request{ .id = 0, .from = self.sink(), .method = method }).deinit(self.gpa);
+            (protocol.Request{ .id = 0, .from = self.sink(), .method = method }).deinit(self.gpa);
             return error.CoreStopped;
         }
         self.rebuild = false;
@@ -1143,7 +1143,7 @@ pub const Tui = struct {
         self.leave(.detach);
     }
 
-    fn leave(self: *Tui, method: protocol.ui.Request.Method) void {
+    fn leave(self: *Tui, method: protocol.Request.Method) void {
         if (!self.attached) {
             return;
         }
@@ -1198,7 +1198,7 @@ pub const Tui = struct {
 
     /// Sends a request and keeps it, with the text of a submit, until the
     /// response. Returns false when the core refused it.
-    fn request(self: *Tui, method: protocol.ui.Request.Method, prompt: ?[]const u8) bool {
+    fn request(self: *Tui, method: protocol.Request.Method, prompt: ?[]const u8) bool {
         if (!self.core.send(.{ .id = self.next_id, .from = self.sink(), .method = method })) {
             return false;
         }
@@ -1253,7 +1253,7 @@ pub const Tui = struct {
         const arena = self.chrome_arena.allocator();
         const status = try self.sessionStatus(arena);
         const footer_rows = self.options.footer orelse tui_options.default_footer;
-        const made = try arena.alloc([]const protocol.core.Block, footer_rows.len);
+        const made = try arena.alloc([]const protocol.Block, footer_rows.len);
         for (footer_rows, made) |row, *blocks| {
             blocks.* = try blockRow(arena, try chrome.expandRow(arena, row, status));
         }
@@ -1312,7 +1312,7 @@ pub const Tui = struct {
     /// call that runs. Null when none shows.
     fn spinInterval(self: *const Tui) ?u16 {
         var fastest: ?u16 = null;
-        for ([_][]const []const protocol.core.Block{ self.view.footer_rows, &self.view.borders }) |rows| {
+        for ([_][]const []const protocol.Block{ self.view.footer_rows, &self.view.borders }) |rows| {
             for (rows) |row| for (row) |segment| for (segment.runs) |piece| {
                 const spin = piece.style.spinner orelse continue;
                 fastest = @min(spin.interval_ms, fastest orelse spin.interval_ms);
@@ -1332,7 +1332,7 @@ pub const Tui = struct {
 
     /// Shows a new selection in the transcript. Takes ownership of the
     /// model name.
-    fn select(self: *Tui, selection: protocol.core.Selection) !void {
+    fn select(self: *Tui, selection: protocol.Selection) !void {
         const session = if (self.session) |*session| session else {
             self.gpa.free(selection.model);
             return;
@@ -1384,7 +1384,7 @@ pub const Tui = struct {
         return self.note(.err, text);
     }
 
-    fn note(self: *Tui, kind: protocol.core.Notice.Kind, text: []const u8) !void {
+    fn note(self: *Tui, kind: protocol.Notice.Kind, text: []const u8) !void {
         const notice = try self.gpa.dupe(u8, text);
         errdefer self.gpa.free(notice);
         try self.transcript.items.append(self.gpa, .{ .notice = .{ .kind = kind, .text = notice } });
@@ -1503,7 +1503,7 @@ pub const Tui = struct {
     }
 
     /// Stores key bindings from the core along with their backing message.
-    fn setBindings(self: *Tui, message: protocol.core.Message, list: []const protocol.core.Binding) !void {
+    fn setBindings(self: *Tui, message: protocol.Message, list: []const protocol.Binding) !void {
         self.bindings.clearRetainingCapacity();
         try self.bindings.ensureTotalCapacity(self.gpa, list.len);
         for (list) |binding| if (Bound.of(binding)) |bound| self.bindings.appendAssumeCapacity(bound);
@@ -1591,7 +1591,7 @@ pub const Tui = struct {
                 switch (answered.reply.answer) {
                     .select => |index| {
                         const items = self.dialogs.top().?.dialog.body.select.items;
-                        if (std.meta.stringToEnum(protocol.core.Level, items[index].label)) |level| {
+                        if (std.meta.stringToEnum(protocol.Level, items[index].label)) |level| {
                             try self.tryRequest(.{ .set_thinking = level });
                         }
                     },
@@ -1683,7 +1683,7 @@ pub const Tui = struct {
         return null;
     }
 
-    fn activeModelLevels(self: *const Tui) []const protocol.core.Level {
+    fn activeModelLevels(self: *const Tui) []const protocol.Level {
         const session = self.session orelse return &.{};
         for (session.models) |choice| {
             if (std.mem.eql(u8, choice.name, session.model)) return choice.levels;
@@ -1935,7 +1935,7 @@ pub const Tui = struct {
 
     /// Sends a request that needs no more than its response, or tells the
     /// user that the core is busy.
-    fn tryRequest(self: *Tui, method: protocol.ui.Request.Method) !void {
+    fn tryRequest(self: *Tui, method: protocol.Request.Method) !void {
         if (!self.canRequest() or !self.request(method, null)) {
             try self.notify(busy);
         }
@@ -1964,7 +1964,7 @@ pub const Tui = struct {
             if (std.mem.eql(u8, choice.name, session.model)) break choice.levels;
         } else return;
         if (levels.len < 2) return;
-        const at = std.mem.findScalar(protocol.core.Level, levels, current) orelse levels.len - 1;
+        const at = std.mem.findScalar(protocol.Level, levels, current) orelse levels.len - 1;
         try self.tryRequest(.{ .set_thinking = levels[(at + 1) % levels.len] });
     }
 
@@ -2454,7 +2454,7 @@ test "arming a widget again replaces its deadline" {
 const Fixture = @import("view/testing.zig").Fixture;
 /// Keeps the requests that a TUI sends.
 const Sent = struct {
-    requests: std.ArrayList(protocol.ui.Request) = .empty,
+    requests: std.ArrayList(protocol.Request) = .empty,
 
     fn deinit(self: *Sent) void {
         for (self.requests.items) |request| request.deinit(testing.allocator);
@@ -2462,17 +2462,17 @@ const Sent = struct {
         self.* = undefined;
     }
 
-    fn sink(self: *Sent) protocol.Sink(protocol.ui.Request, .blocking) {
+    fn sink(self: *Sent) protocol.Sink(protocol.Request, .blocking) {
         return .{ .ctx = self, .sendFn = send };
     }
 
-    fn send(ctx: *anyopaque, request: protocol.ui.Request) bool {
+    fn send(ctx: *anyopaque, request: protocol.Request) bool {
         const self: *Sent = @ptrCast(@alignCast(ctx));
         self.requests.append(testing.allocator, request) catch return false;
         return true;
     }
 
-    fn count(self: *const Sent, tag: std.meta.Tag(protocol.ui.Request.Method)) usize {
+    fn count(self: *const Sent, tag: std.meta.Tag(protocol.Request.Method)) usize {
         var total: usize = 0;
         for (self.requests.items) |request| total += @intFromBool(request.method == tag);
         return total;
@@ -2499,7 +2499,7 @@ const Harness = struct {
 
     /// Tells the TUI that the actions `names` of the core can run now.
     fn allow(self: *Harness, names: []const []const u8) !void {
-        const list = try testing.allocator.alloc(protocol.core.Available, names.len);
+        const list = try testing.allocator.alloc(protocol.Available, names.len);
         for (names, list) |name, *action| action.* = .{ .name = try dupe(name), .label = try dupe(name) };
         try self.apply(.{ .actions = list });
     }
@@ -2522,7 +2522,7 @@ const Harness = struct {
         self.* = undefined;
     }
 
-    fn apply(self: *Harness, message: protocol.core.Message) !void {
+    fn apply(self: *Harness, message: protocol.Message) !void {
         try testing.expect(try self.tui.handle(.{ .core = message }));
     }
 
@@ -2530,15 +2530,15 @@ const Harness = struct {
     const Reply = union(enum) {
         /// The method of the request was done.
         ok,
-        attach: protocol.core.Session,
-        err: protocol.core.Response.Error.Code,
+        attach: protocol.Session,
+        err: protocol.Response.Error.Code,
     };
 
     /// Answers the oldest request without a response.
     fn respond(self: *Harness, reply: Reply) !void {
         const sent = self.sent.requests.items[self.answered];
         self.answered += 1;
-        const outcome: protocol.core.Response.Outcome = switch (reply) {
+        const outcome: protocol.Response.Outcome = switch (reply) {
             .ok => .{ .result = .done(sent.method) },
             .attach => |session| .{ .result = .{ .attach = session } },
             .err => |code| .{ .err = .{ .code = code } },
@@ -2584,8 +2584,8 @@ fn dupe(text: []const u8) ![]const u8 {
 /// The bindings of jig as the core sends them, with ids from 1.
 /// The bindings that the core sends after the TUI attaches: the default
 /// keys of the TUI, then the defaults of the core.
-fn defaultBindings() !protocol.core.Message {
-    var list: std.ArrayList(protocol.core.Binding) = .empty;
+fn defaultBindings() !protocol.Message {
+    var list: std.ArrayList(protocol.Binding) = .empty;
     for (own_actions) |action| {
         for (action.keys) |key| {
             const name = try testing.allocator.print("tui:{s}", .{action.name});
@@ -2673,7 +2673,7 @@ test "core bindings replace prior ones, latest key wins and function bindings fi
     defer harness.deinit();
     const tui = harness.tui;
 
-    const list = try testing.allocator.alloc(protocol.core.Binding, 4);
+    const list = try testing.allocator.alloc(protocol.Binding, 4);
     list[0] = .{ .id = 50, .key = try dupe("ctrl+g"), .action = try dupe("tui:pick_model") };
     list[1] = .{ .id = 51, .key = try dupe("ctrl+g"), .action = try dupe("mine.go") };
     list[2] = .{ .id = 52, .key = try dupe("f5"), .action = try dupe("") };
@@ -2696,11 +2696,11 @@ test "core bindings replace prior ones, latest key wins and function bindings fi
     );
 }
 
-fn dialogOpen(dialog: dialogs_ui.Dialog) !protocol.core.Message {
+fn dialogOpen(dialog: dialogs_ui.Dialog) !protocol.Message {
     return .{ .dialog_open = try dialog.dupe(testing.allocator) };
 }
 
-fn lastMethod(harness: *Harness) protocol.ui.Request.Method {
+fn lastMethod(harness: *Harness) protocol.Request.Method {
     return harness.sent.requests.items[harness.sent.requests.items.len - 1].method;
 }
 
@@ -2853,7 +2853,7 @@ test "ctrl+l opens the model picker, which sets the model it picks" {
     defer harness.deinit();
     const tui = harness.tui;
     const gpa = testing.allocator;
-    const choices = try gpa.alloc(protocol.core.Session.Choice, 2);
+    const choices = try gpa.alloc(protocol.Session.Choice, 2);
     choices[0] = .{ .name = try dupe("fake/a") };
     choices[1] = .{ .name = try dupe("fake/b") };
     tui.session.?.models = choices;
@@ -2873,7 +2873,7 @@ test "ctrl+l opens the model picker, which sets the model it picks" {
     try testing.expect(try tui.handle(ctrl('l')));
     try testing.expect(try tui.handle(ctrl('l')));
     try testing.expectEqual(@as(usize, 1), tui.dialogs.open.items.len);
-    const updated = try gpa.alloc(protocol.core.Session.Choice, 1);
+    const updated = try gpa.alloc(protocol.Session.Choice, 1);
     updated[0] = .{ .name = try dupe("fake/c") };
     try harness.apply(.{ .models = updated });
     try testing.expect(tui.dialogs.isEmpty());
@@ -2904,8 +2904,8 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     const tui = harness.tui;
     const gpa = testing.allocator;
 
-    const levels = try gpa.dupe(protocol.core.Level, &.{ .low, .medium, .high });
-    const choices = try gpa.alloc(protocol.core.Session.Choice, 1);
+    const levels = try gpa.dupe(protocol.Level, &.{ .low, .medium, .high });
+    const choices = try gpa.alloc(protocol.Session.Choice, 1);
     choices[0] = .{ .name = try dupe("fake/a"), .levels = levels };
     tui.session.?.models = choices;
     try harness.apply(.{ .selection = .{ .model = try dupe("fake/a"), .level = .medium } });
@@ -2963,7 +2963,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try testing.expectEqual(@as(u32, 1), tui.dialogs.top().?.state.list.selected);
     try harness.key(vaxis.Key.down);
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqual(protocol.core.Level.high, lastMethod(&harness).set_thinking);
+    try testing.expectEqual(protocol.Level.high, lastMethod(&harness).set_thinking);
     try harness.respond(.ok);
 
     // New session sends new_session.
@@ -2971,7 +2971,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try typeFilter(tui, "new session");
     try harness.key(vaxis.Key.enter);
     try testing.expectEqual(
-        std.meta.Tag(protocol.ui.Request.Method).new_session,
+        std.meta.Tag(protocol.Request.Method).new_session,
         std.meta.activeTag(lastMethod(&harness)),
     );
     try harness.respond(.ok);
@@ -3069,11 +3069,11 @@ test "before the core sent its bindings, ctrl c quits" {
     try testing.expectEqual(Tui.Outcome.quit, tui.outcome);
 }
 
-fn refuse(_: *anyopaque, _: protocol.ui.Request) bool {
+fn refuse(_: *anyopaque, _: protocol.Request) bool {
     return false;
 }
 
-const refusing: protocol.Sink(protocol.ui.Request, .blocking) = .{ .ctx = undefined, .sendFn = refuse };
+const refusing: protocol.Sink(protocol.Request, .blocking) = .{ .ctx = undefined, .sendFn = refuse };
 
 test "a tick runs its widget and arms the timer the widget asks for" {
     var harness: Harness = undefined;
@@ -3104,7 +3104,7 @@ test "blocked core send fails on queue close and deinit frees events" {
     }
 }
 
-fn sendUntilRefused(sink: protocol.Sink(protocol.core.Message, .blocking)) void {
+fn sendUntilRefused(sink: protocol.Sink(protocol.Message, .blocking)) void {
     while (true) {
         const text = dupe("x") catch return;
         if (!sink.send(.{ .text_delta = text })) {
@@ -3159,23 +3159,23 @@ test "ctrl+t and ctrl+p cycle reasoning level and model with wraparound" {
     defer harness.deinit();
     const tui = harness.tui;
     const gpa = testing.allocator;
-    const choices = try gpa.alloc(protocol.core.Session.Choice, 2);
-    choices[0] = .{ .name = try dupe("fake/a"), .levels = try gpa.dupe(protocol.core.Level, &.{ .low, .high }) };
+    const choices = try gpa.alloc(protocol.Session.Choice, 2);
+    choices[0] = .{ .name = try dupe("fake/a"), .levels = try gpa.dupe(protocol.Level, &.{ .low, .high }) };
     choices[1] = .{ .name = try dupe("fake/b") };
     tui.session.?.models = choices;
     try harness.apply(.{ .selection = .{ .model = try dupe("fake/a"), .level = .low } });
     const last = struct {
-        fn of(h: *Harness) protocol.ui.Request.Method {
+        fn of(h: *Harness) protocol.Request.Method {
             return h.sent.requests.items[h.sent.requests.items.len - 1].method;
         }
     };
 
     try testing.expect(try tui.handle(ctrl('t')));
-    try testing.expectEqual(protocol.core.Level.high, last.of(&harness).set_thinking);
+    try testing.expectEqual(protocol.Level.high, last.of(&harness).set_thinking);
     try harness.respond(.ok);
     try harness.apply(.{ .selection = .{ .model = try dupe("fake/a"), .level = .high } });
     try testing.expect(try tui.handle(ctrl('t')));
-    try testing.expectEqual(protocol.core.Level.low, last.of(&harness).set_thinking);
+    try testing.expectEqual(protocol.Level.low, last.of(&harness).set_thinking);
     try harness.respond(.ok);
 
     try testing.expect(try tui.handle(ctrl('p')));
@@ -3191,7 +3191,7 @@ test "ctrl+t and ctrl+p cycle reasoning level and model with wraparound" {
     try harness.respond(.ok);
 
     // A new list of models takes the place of the one of the session.
-    const next = try gpa.alloc(protocol.core.Session.Choice, 2);
+    const next = try gpa.alloc(protocol.Session.Choice, 2);
     next[0] = .{ .name = try dupe("fake/b") };
     next[1] = .{ .name = try dupe("fake/c") };
     try harness.apply(.{ .models = next });
@@ -3210,9 +3210,9 @@ test "a new selection shows as a notice" {
 
     try harness.apply(.{ .selection = .{ .model = try dupe("kimi"), .level = .high } });
     try testing.expectEqualStrings("kimi", tui.session.?.model);
-    try testing.expectEqual(protocol.core.Level.high, tui.session.?.level.?);
+    try testing.expectEqual(protocol.Level.high, tui.session.?.level.?);
     const first = tui.transcript.items.items[0].notice;
-    try testing.expectEqual(protocol.core.Notice.Kind.info, first.kind);
+    try testing.expectEqual(protocol.Notice.Kind.info, first.kind);
     try testing.expectEqualStrings("kimi • high", first.text);
 
     try harness.apply(.{ .selection = .{ .model = try dupe("plain"), .level = null } });
@@ -3231,7 +3231,7 @@ test "without rows from the core, the footer and the editor borders show the ses
     harness.tui = try Tui.init(testing.allocator, testing.io);
     defer harness.deinit();
     try harness.tui.attach(harness.sent.sink());
-    const choices = try testing.allocator.alloc(protocol.core.Session.Choice, 1);
+    const choices = try testing.allocator.alloc(protocol.Session.Choice, 1);
     choices[0] = .{ .name = try dupe("fake/model"), .cost = .{ .input = 1, .output = 2 } };
     try harness.respond(.{ .attach = .{
         .model = try dupe("fake/model"),
@@ -3247,7 +3247,7 @@ test "without rows from the core, the footer and the editor borders show the ses
 
     try expectChrome(arena, harness.tui, &.{ &.{"~/src"}, &.{ "", "fake/model" } }, &.{ "", "" });
 
-    var used: protocol.core.Used = .{};
+    var used: protocol.Used = .{};
     try used.map.put(
         testing.allocator,
         try dupe("fake/model"),
@@ -3261,7 +3261,7 @@ test "without rows from the core, the footer and the editor borders show the ses
         .context_window = 1_048_576,
     } });
     try harness.apply(.{ .status = .{ .working = .{ .text = try dupe("Working") } } });
-    const list = try testing.allocator.alloc(protocol.core.Available, 2);
+    const list = try testing.allocator.alloc(protocol.Available, 2);
     list[0] = .{ .name = try dupe("interrupt"), .label = try dupe("interrupt") };
     // A command of an extension stays out of the borders, though a key runs it.
     list[1] = .{ .name = try dupe("git.status"), .label = try dupe("status"), .source = .extension };
@@ -3291,7 +3291,7 @@ fn expectChrome(
 }
 
 /// The text of `block` apart from its spinners.
-fn shownText(arena: std.mem.Allocator, block: protocol.core.Block) ![]const u8 {
+fn shownText(arena: std.mem.Allocator, block: protocol.Block) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (block.runs) |run| if (run.style.spinner == null) try out.appendSlice(arena, block.slice(run));
     return out.items;
@@ -3509,7 +3509,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try tui.attach(next.sink());
     try testing.expectEqual(1, next.count(.attach));
     try testing.expect(next.requests.items[0].method.attach.replay);
-    const session: protocol.core.Session = .{ .model = try dupe("next"), .cwd = try dupe("/tmp") };
+    const session: protocol.Session = .{ .model = try dupe("next"), .cwd = try dupe("/tmp") };
     try testing.expect(
         try tui.handle(
             .{
@@ -3923,7 +3923,7 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
         .{ .state = .working, .msg = "Reading tests", .progress = 40 },
     ));
     // A local model picker during a run does not mark the core blocked.
-    const choices = try testing.allocator.alloc(protocol.core.Session.Choice, 1);
+    const choices = try testing.allocator.alloc(protocol.Session.Choice, 1);
     choices[0] = .{ .name = try dupe("fake/a") };
     tui.session.?.models = choices;
     try testing.expect(try tui.handle(ctrl('l')));
@@ -4454,11 +4454,11 @@ test "tool action key triggers action when offered and goes to editor otherwise"
 }
 
 /// The default bindings with one more, the oldest or the newest.
-fn withBinding(oldest: bool, key: []const u8, action: []const u8, args: []const u8) !protocol.core.Message {
+fn withBinding(oldest: bool, key: []const u8, action: []const u8, args: []const u8) !protocol.Message {
     const defaults = (try defaultBindings()).bindings;
     defer testing.allocator.free(defaults);
-    const list = try testing.allocator.alloc(protocol.core.Binding, defaults.len + 1);
-    const extra: protocol.core.Binding = .{
+    const list = try testing.allocator.alloc(protocol.Binding, defaults.len + 1);
+    const extra: protocol.Binding = .{
         .id = 1000,
         .key = try dupe(key),
         .action = try dupe(action),

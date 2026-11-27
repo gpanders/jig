@@ -14,8 +14,8 @@ const sessions = @import("../sessions.zig");
 const compaction = @import("../compaction.zig");
 const subagents = @import("../subagents.zig");
 const system_prompt = @import("../prompt.zig");
-const Block = protocol.core.Block;
-const Notice = protocol.core.Notice;
+const Block = protocol.Block;
+const Notice = protocol.Notice;
 
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
@@ -27,7 +27,7 @@ const Run = @import("Run.zig");
 const assert = std.debug.assert;
 
 const Session = @This();
-const UiSink = protocol.Sink(protocol.core.Message, .blocking);
+const UiSink = protocol.Sink(protocol.Message, .blocking);
 
 /// How long a request waits for the tools of servers that still connect.
 const tools_wait: std.Io.Duration = .fromSeconds(30);
@@ -78,7 +78,7 @@ pub fn chosen(self: *Session) Core.Chosen {
 }
 
 /// Sends `message` toward the UI and takes ownership of it.
-pub fn send(self: *const Session, message: protocol.core.Message) void {
+pub fn send(self: *const Session, message: protocol.Message) void {
     const out = self.out orelse self.core.out;
     if (!out.send(message)) message.deinit(self.core.gpa);
 }
@@ -922,7 +922,7 @@ fn showResult(
     if (self.journal) |journal| self.keep(
         journal.toolResult(call_id, result.is_error, text, result.images, summary, expanded),
     );
-    const message: protocol.core.Message = .{
+    const message: protocol.Message = .{
         .tool_result = .{
             .call_id = id,
             .is_error = result.is_error,

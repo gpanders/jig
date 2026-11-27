@@ -282,12 +282,12 @@ pub const View = struct {
     /// Prompts that wait to run, one dim row each below the transcript.
     queued: []const []const u8 = &.{},
     /// Footer rows of segments set by the core (defaults to one empty row).
-    footer_rows: []const []const protocol.core.Block = &.{},
+    footer_rows: []const []const protocol.Block = &.{},
     /// The open dialogs, drawn above the rest.
     dialogs: ?*dialog_view.Dialogs = null,
     /// The segments of the top and the bottom border of the prompt, as the
     /// core set them.
-    borders: [2][]const protocol.core.Block = .{ &.{}, &.{} },
+    borders: [2][]const protocol.Block = .{ &.{}, &.{} },
 
     /// A scroll large enough to run past the last item, so that a last item
     /// taller than the viewport shows its bottom instead of its top.
@@ -763,7 +763,7 @@ const Fixture = @import("testing.zig").Fixture;
 const content = @import("../../ui/content.zig");
 const dialogs_ui = @import("../../ui/dialog.zig");
 
-const fake_footer: protocol.core.Block = .{
+const fake_footer: protocol.Block = .{
     .text = "fake · /tmp",
     .runs = &.{.{ .start = 0, .len = "fake · /tmp".len, .style = .{} }},
 };
@@ -833,7 +833,7 @@ const Draw = struct {
         self.transcript.items.append(testing.allocator, .{ .tool = item }) catch unreachable;
     }
 
-    fn notice(self: *Draw, kind: protocol.core.Notice.Kind, text: []const u8) void {
+    fn notice(self: *Draw, kind: protocol.Notice.Kind, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
         self.transcript.items.append(
             testing.allocator,
@@ -1089,10 +1089,10 @@ fn rule(arena: std.mem.Allocator, count: usize) ![]const u8 {
 }
 
 /// The rows of a footer, of plain segments, in `arena`.
-fn footerRows(arena: std.mem.Allocator, rows: []const []const []const u8) ![]const []const protocol.core.Block {
-    const out = try arena.alloc([]const protocol.core.Block, rows.len);
+fn footerRows(arena: std.mem.Allocator, rows: []const []const []const u8) ![]const []const protocol.Block {
+    const out = try arena.alloc([]const protocol.Block, rows.len);
     for (rows, out) |row, *made| {
-        const segments = try arena.alloc(protocol.core.Block, row.len);
+        const segments = try arena.alloc(protocol.Block, row.len);
         for (row, segments) |text, *segment| segment.* = try .init(arena, &.{.{ .text = text }});
         made.* = segments;
     }
@@ -1147,18 +1147,18 @@ test "prompt borders render segments over a rule with spinner frames" {
     var draw_state: Draw = undefined;
     try draw_state.init(10, 40);
     defer draw_state.deinit();
-    const working: protocol.core.Block = try .init(
+    const working: protocol.Block = try .init(
         arena,
         &.{ .{ .text = " " }, content.spinner("*", 100), .{ .text = " Working " } },
     );
-    const hints: protocol.core.Block = try .init(
+    const hints: protocol.Block = try .init(
         arena,
         &.{.{ .text = " esc interrupt ", .style = .{ .role = .hint } }},
     );
-    const tight: protocol.core.Block = try .init(arena, &.{.{ .text = "[x]" }});
+    const tight: protocol.Block = try .init(arena, &.{.{ .text = "[x]" }});
     draw_state.view.borders = .{
-        try arena.dupe(protocol.core.Block, &.{ working, hints }),
-        try arena.dupe(protocol.core.Block, &.{ .{}, tight }),
+        try arena.dupe(protocol.Block, &.{ working, hints }),
+        try arena.dupe(protocol.Block, &.{ .{}, tight }),
     };
 
     try draw_state.redraw();
@@ -1266,7 +1266,7 @@ test "footer span uses its role style and segments show only their first line" {
     var draw_state: Draw = undefined;
     try draw_state.init(10, 20);
     defer draw_state.deinit();
-    const segments = try arena.alloc(protocol.core.Block, 2);
+    const segments = try arena.alloc(protocol.Block, 2);
     segments[0] = try .init(arena, &.{.{ .text = "left\nbelow" }});
     segments[1] = try .init(
         arena,

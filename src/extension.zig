@@ -7755,7 +7755,7 @@ test "Lua tool and hook participate in an agent run" {
         .{ .text = &.{"five"} },
     });
     defer script.deinit();
-    var log: helpers.EventLog(protocol.core.Message) = .{ .skip = helpers.isState };
+    var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
     defer log.deinit();
     const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
     var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
@@ -7790,7 +7790,7 @@ test "Lua tool and hook participate in an agent run" {
     const second = script.requests.items[1];
     try testing.expectEqualStrings("5", second.messages[2].tool_result.text);
 
-    const Tag = helpers.EventLog(protocol.core.Message).Tag;
+    const Tag = helpers.EventLog(protocol.Message).Tag;
     try testing.expectEqualSlices(
         Tag,
         &.{
@@ -7808,7 +7808,7 @@ test "Lua tool and hook participate in an agent run" {
         try log.tags(arena),
     );
     try testing.expectEqualStrings("adding", log.events.items[6].notice.text);
-    try testing.expectEqual(protocol.core.Notice.Kind.info, log.events.items[6].notice.kind);
+    try testing.expectEqual(protocol.Notice.Kind.info, log.events.items[6].notice.kind);
     try testing.expect(!log.events.items[7].tool_result.is_error);
 }
 

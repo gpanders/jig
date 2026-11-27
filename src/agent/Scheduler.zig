@@ -13,9 +13,9 @@ const sessions = @import("../sessions.zig");
 const tools = @import("../tools.zig");
 const compaction = @import("../compaction.zig");
 const wire = @import("../wire.zig");
-const Notice = protocol.core.Notice;
-const Request = protocol.ui.Request;
-const UiSink = protocol.Sink(protocol.core.Message, .blocking);
+const Notice = protocol.Notice;
+const Request = protocol.Request;
+const UiSink = protocol.Sink(protocol.Message, .blocking);
 
 const Core = @import("agent.zig").Core;
 const Outbox = @import("Outbox.zig");
@@ -103,7 +103,7 @@ attach_seq: u32 = 0,
 const PendingAttach = struct {
     id: protocol.RequestId,
     outbox: *Outbox,
-    session: protocol.core.Session,
+    session: protocol.Session,
 };
 
 const Restarting = struct {
@@ -127,7 +127,7 @@ const Streaming = struct {
     thinking: std.ArrayList(u8) = .empty,
     text: std.ArrayList(u8) = .empty,
     /// `tool_call` messages.
-    calls: std.ArrayList(protocol.core.Message) = .empty,
+    calls: std.ArrayList(protocol.Message) = .empty,
 
     fn clear(self: *Streaming, gpa: std.mem.Allocator) void {
         self.thinking.clearRetainingCapacity();
@@ -436,7 +436,7 @@ fn timersExpired(self: *Scheduler) void {
     };
 }
 
-fn blockedReason(self: *const Scheduler) ?protocol.core.Status.Reason {
+fn blockedReason(self: *const Scheduler) ?protocol.Status.Reason {
     if (self.open_dialogs.items.len == 0) return null;
     const top = self.open_dialogs.items[self.open_dialogs.items.len - 1];
     return if (top.handler.deliver == Core.confirmReply) .permission else .question;
@@ -549,7 +549,7 @@ fn refreshAt(self: *Scheduler, expires: ?i64) void {
 
 /// Tracks the active tool call from its messages so actions route
 /// without locking.
-fn observe(self: *Scheduler, message: protocol.core.Message) void {
+fn observe(self: *Scheduler, message: protocol.Message) void {
     switch (message) {
         .tool_start => |start| {
             self.clearCall();
@@ -571,7 +571,7 @@ fn observe(self: *Scheduler, message: protocol.core.Message) void {
         .text_delta => |delta| self.streaming.text.appendSlice(self.core.gpa, delta) catch return,
         .tool_call => |call| if (call.parent == null) {
             const gpa = self.core.gpa;
-            const copy: protocol.core.Message = .{ .tool_call = wire.own(@TypeOf(call), gpa, call) catch return };
+            const copy: protocol.Message = .{ .tool_call = wire.own(@TypeOf(call), gpa, call) catch return };
             self.streaming.calls.append(gpa, copy) catch copy.deinit(gpa);
         },
         else => {},
@@ -701,13 +701,13 @@ fn sendBindings(self: *Scheduler) void {
 }
 
 /// The key bindings for the UI, or null when memory runs out.
-fn bindingsMessage(self: *Scheduler) ?protocol.core.Message {
+fn bindingsMessage(self: *Scheduler) ?protocol.Message {
     const gpa = self.core.gpa;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const all = self.core.bindings.snapshot(arena) catch return null;
-    const list = gpa.alloc(protocol.core.Binding, all.len) catch return null;
+    const list = gpa.alloc(protocol.Binding, all.len) catch return null;
     var made: usize = 0;
     for (all, list) |binding, *out| {
         const key = actions.spell(gpa, binding.key) catch break;
@@ -728,7 +728,7 @@ fn bindingsMessage(self: *Scheduler) ?protocol.core.Message {
         made += 1;
     }
     if (made < list.len) {
-        (protocol.core.Message{ .bindings = list[0..made] }).deinit(gpa);
+        (protocol.Message{ .bindings = list[0..made] }).deinit(gpa);
         return null;
     }
     return .{ .bindings = list };
@@ -1029,7 +1029,7 @@ fn replay(self: *Scheduler) void {
     const gpa = self.core.gpa;
     for (self.pending_events.items) |event| {
         const copy = wire.own(
-            @FieldType(protocol.core.Message, "event"),
+            @FieldType(protocol.Message, "event"),
             gpa,
             .{ .source = event.source, .text = event.text },
         ) catch continue;
@@ -1074,7 +1074,7 @@ fn replayFile(self: *Scheduler) !void {
                         continue;
                     },
                 };
-                self.send(.{ .tool_call = try wire.own(@FieldType(protocol.core.Message, "tool_call"), gpa, .{
+                self.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
                     .id = call.id,
                     .name = shown.name orelse call.name,
                     .summary = shown.summary,
@@ -1085,7 +1085,7 @@ fn replayFile(self: *Scheduler) !void {
         .tool_result => |result| {
             for (hidden.items) |id| {
                 if (std.mem.eql(u8, id, result.call_id)) break;
-            } else self.send(.{ .tool_result = try wire.own(@FieldType(protocol.core.Message, "tool_result"), gpa, .{
+            } else self.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
                 .call_id = result.call_id,
                 .is_error = result.is_error,
                 .summary = result.summary,
@@ -1095,7 +1095,7 @@ fn replayFile(self: *Scheduler) !void {
         .event => |event| self.send(
             .{
                 .event = try wire.own(
-                    @FieldType(protocol.core.Message, "event"),
+                    @FieldType(protocol.Message, "event"),
                     gpa,
                     .{ .source = event.source, .text = event.text },
                 ),
@@ -1116,7 +1116,7 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
     const gpa = core.gpa;
     const id = reply.id;
     const ui = reply.to;
-    const refused: ?protocol.core.Response.Error.Code = if (request.version != protocol.version)
+    const refused: ?protocol.Response.Error.Code = if (request.version != protocol.version)
         .incompatible
     else if (self.ui != null or self.pending != null)
         .already_attached
@@ -1197,7 +1197,7 @@ fn finishAttach(self: *Scheduler, attached: Core.Attached) void {
     session_reply.options = gpa.dupe(u8, attached.options) catch "";
     self.keepOptions(attached);
     if (self.bindingsMessage()) |bindings| pending.outbox.putFirst(bindings);
-    const outcome: protocol.core.Response.Outcome = .{ .result = .{ .attach = session_reply } };
+    const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = session_reply } };
     pending.outbox.putFirst(.{ .response = .{ .id = pending.id, .outcome = outcome } });
     pending.outbox.release();
     self.ui = pending.outbox;
@@ -1254,7 +1254,7 @@ fn startedWith(self: *const Scheduler, notice: Notice) bool {
 
 /// A copy of the session for a UI. Empty when memory runs out, because
 /// the attach must still get its answer.
-fn describeSession(self: *Scheduler) protocol.core.Session {
+fn describeSession(self: *Scheduler) protocol.Session {
     const gpa = self.core.gpa;
     const selected = self.selection();
     const entry: ?*const models.Entry = if (selected.isNone()) null else &self.core.models[selected.model];
@@ -1278,9 +1278,9 @@ fn describeSession(self: *Scheduler) protocol.core.Session {
 }
 
 /// The models that can be selected, with their levels, in `gpa`.
-fn choices(self: *Scheduler) std.mem.Allocator.Error![]const protocol.core.Session.Choice {
+fn choices(self: *Scheduler) std.mem.Allocator.Error![]const protocol.Session.Choice {
     const gpa = self.core.gpa;
-    var list: std.ArrayList(protocol.core.Session.Choice) = .empty;
+    var list: std.ArrayList(protocol.Session.Choice) = .empty;
     errdefer {
         for (list.items) |choice| {
             gpa.free(choice.name);
@@ -1305,7 +1305,7 @@ fn choices(self: *Scheduler) std.mem.Allocator.Error![]const protocol.core.Sessi
 }
 
 fn detach(self: *Scheduler, reply: Reply) void {
-    const response: protocol.core.Message = .{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } };
+    const response: protocol.Message = .{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } };
     const outbox = if (self.isPending(reply.to))
         self.dropAttach()
     else if (self.isPrimary(reply.to))
@@ -1628,7 +1628,7 @@ fn ownSink(self: *Scheduler) UiSink {
     return .{ .ctx = self, .sendFn = sendOwn };
 }
 
-fn sendOwn(ctx: *anyopaque, message: protocol.core.Message) bool {
+fn sendOwn(ctx: *anyopaque, message: protocol.Message) bool {
     const self: *Scheduler = @ptrCast(@alignCast(ctx));
     self.observe(message);
     self.send(message);
@@ -1755,15 +1755,15 @@ fn returnQueued(self: *Scheduler) void {
 }
 
 /// Sends the method result for `reply`.
-fn answer(self: *Scheduler, reply: Reply, result: protocol.core.Response.Result) void {
+fn answer(self: *Scheduler, reply: Reply, result: protocol.Response.Result) void {
     self.respond(reply, .{ .result = result });
 }
 
-fn fail(self: *Scheduler, reply: Reply, code: protocol.core.Response.Error.Code) void {
+fn fail(self: *Scheduler, reply: Reply, code: protocol.Response.Error.Code) void {
     self.respond(reply, .{ .err = .{ .code = code } });
 }
 
-fn failMessage(self: *Scheduler, reply: Reply, code: protocol.core.Response.Error.Code, message: []const u8) void {
+fn failMessage(self: *Scheduler, reply: Reply, code: protocol.Response.Error.Code, message: []const u8) void {
     const text = self.core.gpa.dupe(u8, message) catch "";
     self.respond(reply, .{ .err = .{ .code = code, .message = text } });
 }
@@ -2163,8 +2163,8 @@ fn spillFor(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, id: []const u8)
 
 /// Sends a response to the UI that asked. A UI whose attach is not done
 /// gets it after the attach response.
-fn respond(self: *Scheduler, reply: Reply, outcome: protocol.core.Response.Outcome) void {
-    const message: protocol.core.Message = .{ .response = .{ .id = reply.id, .outcome = outcome } };
+fn respond(self: *Scheduler, reply: Reply, outcome: protocol.Response.Outcome) void {
+    const message: protocol.Message = .{ .response = .{ .id = reply.id, .outcome = outcome } };
     if (self.isAttached(reply.to)) return self.send(message);
     if (!reply.to.send(message)) message.deinit(self.core.gpa);
 }
@@ -2172,7 +2172,7 @@ fn respond(self: *Scheduler, reply: Reply, outcome: protocol.core.Response.Outco
 /// Sends a message to the attached UI, or to the UI whose attach is not
 /// done. Without them, keeps recent notices and returned prompts for the
 /// next UI and drops other messages.
-fn send(self: *Scheduler, message: protocol.core.Message) void {
+fn send(self: *Scheduler, message: protocol.Message) void {
     if (self.ui) |outbox| return outbox.put(message, self.budget);
     if (self.pending) |pending| return pending.outbox.put(message, self.budget);
     switch (message) {
