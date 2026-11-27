@@ -139,11 +139,13 @@ pub fn put(self: *Outbox, message: Message, budget: Budget) void {
     if (self.queue(message, budget) == .gave_up) self.report.deliver(.gave_up);
 }
 
-/// Asks the writer for `marked` once the messages queued before now went to the UI.
+/// Asks the writer for `marked` once the messages queued before now went to
+/// the UI. An outbox that gave up reports no mark.
 pub fn mark(self: *Outbox) void {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
     assert(!self.closed);
+    if (self.gave_up) return;
     self.marked = true;
     self.changed.signal(self.io);
 }
@@ -162,6 +164,7 @@ fn queue(self: *Outbox, message: Message, budget: Budget) enum { queued, gave_up
         self.entries.clearRetainingCapacity();
         self.bytes = 0;
         self.queued = 0;
+        self.marked = false;
         self.gave_up = true;
         message.deinit(self.gpa);
         return .gave_up;
@@ -539,5 +542,9 @@ test "an outbox gives up on a UI once what it cannot drop passes a hard limit" {
     try testing.expectEqual(0, outbox.entries.items.len);
     outbox.put(.{ .user_message = dupe("after") }, .exempt);
     try testing.expectEqual(0, outbox.entries.items.len);
+    outbox.mark();
+    var writer = try testing.io.concurrent(write, .{outbox});
+    outbox.close();
+    writer.await(testing.io);
     try testing.expectEqualSlices(News, &.{.gave_up}, reports.news.items);
 }
