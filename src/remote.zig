@@ -59,9 +59,10 @@ pub const CoreEnd = struct {
         const self: *CoreEnd = @ptrCast(@alignCast(ctx));
         const outcome: ?protocol.Response.Outcome = if (message == .response and
             self.waiting.load(.acquire) == message.response.id) message.response.outcome else null;
-        self.writing.lockUncancelable(self.io);
-        const written = write(self.out, message);
-        self.writing.unlock(self.io);
+        const written = if (self.writing.lock(self.io)) |_| locked: {
+            defer self.writing.unlock(self.io);
+            break :locked write(self.out, message);
+        } else |_| false;
         if (outcome) |answer| switch (answer) {
             .err => self.readOn(),
             .result => |result| if (result == .stop) {
