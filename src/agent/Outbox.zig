@@ -465,7 +465,7 @@ test "a UI that refuses a message is reported gone once" {
     const nowhere: UiSink = .{ .ctx = undefined, .sendFn = refuse };
     const outbox: *Outbox = try .create(testing.allocator, testing.io, nowhere, 7, 1 << 16, reports.report());
     outbox.putFirst(.{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } });
-    outbox.put(.prompt_start, .limited);
+    outbox.put(.replay_end, .limited);
     outbox.put(.{ .notice = .{ .kind = .info, .text = dupe("lost") } }, .limited);
     outbox.release();
     outbox.close();

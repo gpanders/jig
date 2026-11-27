@@ -165,11 +165,11 @@ pub fn isActionState(message: protocol.Message) bool {
     return message == .bindings or message == .actions;
 }
 
-/// Returns true for UI state notifications (status, bindings and active
-/// actions).
+/// Returns true for session state notifications: status, the queue,
+/// bindings and active actions.
 pub fn isState(message: protocol.Message) bool {
     return switch (message) {
-        .bindings, .actions, .status => true,
+        .bindings, .actions, .status, .queued_prompt => true,
         else => false,
     };
 }

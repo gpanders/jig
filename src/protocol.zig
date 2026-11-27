@@ -324,7 +324,8 @@ pub const Message = union(enum) {
     resync,
     /// User prompt replayed from the session.
     user_message: []const u8,
-    /// Pending prompt in queue order, sent during replay.
+    /// A prompt joined the end of the queue. Sent when it does and in a
+    /// replay, in queue order.
     queued_prompt: []const u8,
     text_delta: []const u8,
     thinking_delta: []const u8,
@@ -391,8 +392,8 @@ pub const Message = union(enum) {
     /// Current core status. Sent when it changes and after the `attach`
     /// response, before a replay. A run starts before its `prompt_start`.
     status: Status,
-    /// The first queued prompt started running.
-    prompt_start,
+    /// The first queued prompt started running. Holds its text.
+    prompt_start: []const u8,
     /// An interrupt took the first `count` queued prompts off the queue. `text`
     /// joins them in queue order with blank lines. A `count` of 0 after an
     /// attach returns the prompts of an interrupt while no UI was attached.
@@ -401,7 +402,7 @@ pub const Message = union(enum) {
     pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
         switch (self) {
             .response => |response| response.deinit(gpa),
-            .user_message, .queued_prompt => |text| gpa.free(text),
+            .user_message, .queued_prompt, .prompt_start => |text| gpa.free(text),
             .session => |info| {
                 gpa.free(info.id);
                 gpa.free(info.cwd);
@@ -467,7 +468,7 @@ pub const Message = union(enum) {
                 for (costs.map.keys()) |name| gpa.free(name);
                 costs.map.deinit(gpa);
             },
-            .replay_start, .replay_end, .resync, .stream_discard, .prompt_start => {},
+            .replay_start, .replay_end, .resync, .stream_discard => {},
         }
     }
 };

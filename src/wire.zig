@@ -622,7 +622,7 @@ test "every message is one line and reads back as the same message" {
         } },
         .{ .dialog_close = 4 },
         .{ .stream_discard = .{ .text = 12, .thinking = 7 } },
-        .prompt_start,
+        .{ .prompt_start = "one" },
         .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
     };
     for (messages) |message| {
@@ -790,8 +790,8 @@ test "the lines have the documented form" {
         try encodeMessage(arena, .{ .text_delta = "hi" }),
     );
     try testing.expectEqualStrings(
-        "{\"method\":\"prompt_start\"}\n",
-        try encodeMessage(arena, .prompt_start),
+        "{\"method\":\"replay_end\"}\n",
+        try encodeMessage(arena, .replay_end),
     );
 }
 

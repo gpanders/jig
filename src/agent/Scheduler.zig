@@ -1591,6 +1591,7 @@ fn submit(self: *Scheduler, reply: Reply, prompt: []const u8) void {
         self.core.gpa.free(prompt);
         return self.fail(reply, .refused);
     };
+    if (self.core.gpa.dupe(u8, prompt)) |copy| self.send(.{ .queued_prompt = copy }) else |_| {}
     if (self.running) self.publish();
     self.answer(reply, .submit);
     if (!self.running) {
@@ -1599,13 +1600,13 @@ fn submit(self: *Scheduler, reply: Reply, prompt: []const u8) void {
     }
 }
 
-/// Drains all queued prompts and emits `prompt_start` for each.
+/// Drains all queued prompts and sends `prompt_start` for each.
 fn takeQueued(self: *Scheduler) Core.Prompts {
     var taken: Core.Prompts = .{ .len = self.queued.items.len };
     @memcpy(taken.buffer[0..taken.len], self.queued.items);
     self.queued.clearRetainingCapacity();
     if (taken.len > 0) self.continues = 0;
-    for (taken.items()) |_| self.send(.prompt_start);
+    for (taken.items()) |prompt| self.send(.{ .prompt_start = self.core.gpa.dupe(u8, prompt) catch "" });
     self.publish();
     return taken;
 }

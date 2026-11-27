@@ -328,7 +328,7 @@ function handle(message) {
     case "replay_end": case "resync": case "bindings": break;
     case "user_message": user(params); break;
     case "queued_prompt": queued.push(params); renderQueue(); break;
-    case "prompt_start": user(queued.shift() ?? ""); renderQueue(); break;
+    case "prompt_start": queued.shift(); user(params); renderQueue(); break;
     case "prompts_returned":
       queued.splice(0, params.count);
       renderQueue();
@@ -394,11 +394,7 @@ $("prompt").addEventListener("keydown", (event) => {
   event.preventDefault();
   const text = $("prompt").value;
   if (!text.trim()) return;
-  request("submit", text, (_, error) => {
-    if (error) return;
-    queued.push(text);
-    renderQueue();
-  });
+  request("submit", text);
   $("prompt").value = "";
 });
 $("model").onchange = (event) => request("set_model", event.target.value);

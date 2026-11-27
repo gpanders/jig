@@ -355,10 +355,10 @@ test "the core's end writes each message as one line and frees it" {
 
     const sink = fixture.end.sink();
     try testing.expect(sink.send(.{ .text_delta = try testing.allocator.dupe(u8, "a\nb") }));
-    try testing.expect(sink.send(.prompt_start));
+    try testing.expect(sink.send(.replay_end));
 
     try testing.expectEqualStrings(
-        "{\"method\":\"text_delta\",\"params\":\"a\\nb\"}\n{\"method\":\"prompt_start\"}\n",
+        "{\"method\":\"text_delta\",\"params\":\"a\\nb\"}\n{\"method\":\"replay_end\"}\n",
         fixture.out.written(),
     );
 }
@@ -472,7 +472,7 @@ test "the UI's end stops when the UI refuses a message" {
     var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
     defer end.deinit();
 
-    var in: Io.Reader = .fixed("{\"method\":\"text_delta\",\"params\":\"hi\"}\n{\"method\":\"prompt_start\"}\n");
+    var in: Io.Reader = .fixed("{\"method\":\"text_delta\",\"params\":\"hi\"}\n{\"method\":\"replay_end\"}\n");
     try end.pump(&in, .{ .ctx = undefined, .sendFn = refuseMessage });
 
     try testing.expect(in.bufferedLen() > 0);

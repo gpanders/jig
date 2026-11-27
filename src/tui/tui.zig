@@ -895,8 +895,8 @@ pub const Tui = struct {
                         self.outcome = .restart;
                         return false;
                     },
-                    .prompt_start => {
-                        const prompt = self.queued.orderedRemove(0);
+                    .prompt_start => |prompt| {
+                        if (self.queued.items.len > 0) self.gpa.free(self.queued.orderedRemove(0));
                         self.transcript.release();
                         self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
                             self.gpa.free(prompt);
@@ -1106,10 +1106,7 @@ pub const Tui = struct {
                     self.clearVars();
                     try self.useVars(attached.session.vars.text);
                 },
-                .submit => self.queued.append(self.gpa, sent.prompt.?) catch |err| {
-                    self.gpa.free(sent.prompt.?);
-                    return err;
-                },
+                .submit => self.gpa.free(sent.prompt.?),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
                 .list_sessions => |list| {
                     if (self.sessions_request) |req| if (req.id == sent.id) {
@@ -3570,14 +3567,16 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
 
     try tui.editor.insert("first");
     try harness.key(vaxis.Key.enter);
+    try harness.apply(.{ .queued_prompt = try dupe("first") });
     try harness.respond(.ok);
     try harness.startRun();
-    try harness.apply(.prompt_start);
+    try harness.apply(.{ .prompt_start = try dupe("first") });
     try harness.apply(.{ .text_delta = try dupe("one") });
     try tui.editor.insert("second");
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
     try harness.respond(.ok);
+    try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
+    try harness.apply(.{ .queued_prompt = try dupe("second") });
 
     try harness.expectSubmitted(&.{ "first", "second" });
     try testing.expect(tui.editor.isEmpty());
@@ -3597,7 +3596,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     while (!std.mem.startsWith(u8, try screen.row(reply, arena_state.allocator()), "\u{25b6} one")) reply += 1;
     try testing.expect(reply < line);
 
-    try harness.apply(.prompt_start);
+    try harness.apply(.{ .prompt_start = try dupe("second") });
     try harness.apply(.{ .text_delta = try dupe("two") });
     try harness.endRun();
     try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
@@ -3760,6 +3759,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try harness.startRun();
     try tui.editor.insert("one");
     try harness.key(vaxis.Key.enter);
+    try harness.apply(.{ .queued_prompt = try dupe("one") });
     try harness.respond(.ok);
     try tui.editor.insert("two");
     try harness.key(vaxis.Key.enter);
@@ -4061,7 +4061,7 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try testing.expectEqualStrings("next", tui.queued.items[0]);
     try testing.expect(tui.view.working);
     try testing.expectEqualStrings("draft", tui.editor.slice());
-    try harness.apply(.prompt_start);
+    try harness.apply(.{ .prompt_start = try dupe("next") });
     const items = tui.transcript.items.items;
     try testing.expectEqual(3, items.len);
     try testing.expectEqualStrings("next", items[2].user);
@@ -4084,8 +4084,7 @@ test "responses match requests by id out of order and ignore unknown ids" {
     try harness.apply(.{ .response = .{ .id = requests[1].id, .outcome = .{ .result = .submit } } });
 
     try testing.expectEqualStrings("b", tui.editor.slice());
-    try testing.expectEqual(1, tui.queued.items.len);
-    try testing.expectEqualStrings("a", tui.queued.items[0]);
+    try testing.expectEqual(0, tui.queued.items.len);
     try testing.expectEqual(0, tui.pending.items.len);
 }
 

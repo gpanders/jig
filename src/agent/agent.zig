@@ -1765,6 +1765,27 @@ fn joinedTags(arena: std.mem.Allocator, log: *const EventLog) ![]const Tag {
     return out.items;
 }
 
+test "a submitted prompt joins the queue and starts with its text" {
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"pong"} }});
+    defer harness.deinit();
+    harness.log.skip = helpers.isActionState;
+
+    try harness.run("ping");
+
+    var order: std.ArrayList(Tag) = .empty;
+    defer order.deinit(testing.allocator);
+    for (harness.log.events.items) |event| switch (event) {
+        .queued_prompt, .prompt_start => |text| {
+            try testing.expectEqualStrings("ping", text);
+            try order.append(testing.allocator, event);
+        },
+        .response => try order.append(testing.allocator, event),
+        else => {},
+    };
+    try testing.expectEqualSlices(Tag, &.{ .queued_prompt, .response, .prompt_start }, order.items);
+}
+
 test "a text reply streams while a run is active" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -2725,7 +2746,7 @@ test "an attach after a steered prompt started replays the prompt once" {
     var options = testOptions(&.{});
     options.journal = &journal;
     options.registry = &registry;
-    var second: EventLog = .{ .skip = helpers.isState };
+    var second: EventLog = .{ .skip = helpers.isActionState };
     defer second.deinit();
     var harness: Harness = undefined;
     try harness.initOptions(&.{
