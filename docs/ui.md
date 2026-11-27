@@ -115,6 +115,14 @@ Available template variables:
 | `$activity.text`, `$activity.progress` | Current activity label and integer progress percentage. |
 | `$spinner` | Default activity spinner while active, or empty when idle. |
 | `$hints` | Keyed action hints joined by ` · `. |
+| `$var.name` | The value of `name` in `jig.var`. |
+
+`$var.name` inserts the text of a string, number or boolean. A segment inserts its styled spans. A value that is missing, nil or an empty string inserts nothing. The TUI does not expand templates in the value.
+
+```lua
+jig.var.branch = "main"
+jig.var.checks = { "1 failing", { role = "warning" } }
+```
 
 Edit `event.options.footer` or `event.options.editor` directly to extend the defaults:
 

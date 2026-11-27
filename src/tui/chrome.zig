@@ -142,6 +142,17 @@ fn evalSlice(
                         truthy = true;
                         try literal.appendSlice(arena, value);
                     },
+                    .spans => |list| {
+                        truthy = true;
+                        try flushLiteral(arena, &literal, base_style, &spans);
+                        for (list) |item| {
+                            var span = item.span;
+                            if (span.style.role == .normal) span.style.role = base_style.role;
+                            span.style.bold = span.style.bold or base_style.bold;
+                            span.style.italic = span.style.italic or base_style.italic;
+                            try spans.append(arena, span);
+                        }
+                    },
                     .spinner => {
                         truthy = true;
                         try flushLiteral(arena, &literal, base_style, &spans);
@@ -222,6 +233,7 @@ fn isValidVarName(name: []const u8) bool {
 const VarValue = union(enum) {
     empty,
     text: []const u8,
+    spans: tui_options.Segment,
     spinner,
 };
 
@@ -253,7 +265,28 @@ fn resolveVar(arena: Allocator, name: []const u8, status: Status) Allocator.Erro
     if (std.mem.startsWith(u8, name, "usage.")) {
         return resolveUsageVar(arena, name["usage.".len..], status);
     }
+    if (std.mem.startsWith(u8, name, "var.")) {
+        return resolvePublished(arena, status.vars.get(name["var.".len..]) orelse return .empty);
+    }
     return .empty;
+}
+
+/// The text of a string, number or bool, or the spans of a segment.
+fn resolvePublished(arena: Allocator, json: []const u8) Allocator.Error!VarValue {
+    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .empty,
+    };
+    switch (value) {
+        .null => return .empty,
+        .string => |text| return if (text.len > 0) .{ .text = text } else .empty,
+        .bool => |flag| return .{ .text = if (flag) "true" else "false" },
+        .integer, .float, .number_string => return .{ .text = json },
+        .array, .object => {
+            const segment = try tui_options.readValue(arena, value) orelse return .empty;
+            return if (segment.len > 0) .{ .spans = segment } else .empty;
+        },
+    }
 }
 
 fn resolveHints(arena: Allocator, actions: []const ui_status.Hint) Allocator.Error!VarValue {
@@ -448,4 +481,40 @@ test "chrome templates handle conditional groups, literal parens, escapes, brace
         try expandText(arena, case[0], .{}, sample, &spans);
         try testing.expectEqualStrings(case[1], try content.plain(arena, spans.items));
     }
+}
+
+test "a template inserts a published value by its name" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var status = sample;
+    try status.vars.put(arena, "branch", "\"main\"");
+    try status.vars.put(arena, "count", "3");
+    try status.vars.put(arena, "ratio", "0.5");
+    try status.vars.put(arena, "dirty", "true");
+    try status.vars.put(arena, "empty", "\"\"");
+    try status.vars.put(arena, "nothing", "null");
+    try status.vars.put(arena, "template", "\"$model\"");
+    try status.vars.put(arena, "styled", "[\"ok\",[\"!\",{\"role\":\"warning\"}]]");
+
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "$var.branch", "main" },
+        .{ "${var.count} ${var.ratio}", "3 0.5" },
+        .{ "$var.dirty", "true" },
+        .{ "($var.missing)($var.nothing)($var.empty)", "" },
+        .{ "$var.template", "$model" },
+        .{ "[$var.styled]", "[ok!]" },
+    };
+    for (cases) |case| {
+        var spans: std.ArrayList(content.Span) = .empty;
+        try expandText(arena, case[0], .{}, status, &spans);
+        try testing.expectEqualStrings(case[1], try content.plain(arena, spans.items));
+    }
+
+    var spans: std.ArrayList(content.Span) = .empty;
+    try expandText(arena, "$var.styled", .{ .bold = true }, status, &spans);
+    try testing.expectEqual(2, spans.items.len);
+    try testing.expectEqual(content.Role.warning, spans.items[1].style.role);
+    try testing.expect(spans.items[1].style.bold);
 }

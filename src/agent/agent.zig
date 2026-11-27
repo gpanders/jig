@@ -18,6 +18,7 @@ const chat_completions = @import("../providers/chat_completions.zig");
 const Jobs = tools.Jobs;
 const protocol = @import("../protocol.zig");
 const ui_status = @import("../ui/status.zig");
+const Vars = @import("../ui/Vars.zig");
 const actions = @import("../ui/actions.zig");
 const dialogs = @import("../ui/dialog.zig");
 const ui_content = @import("../ui/content.zig");
@@ -130,6 +131,8 @@ pub const Core = struct {
     core_actions: usize = 0,
     /// The key bindings. Must outlive the core.
     bindings: *actions.Bindings,
+    /// The values that extensions publish. Must outlive the core.
+    vars: ?*Vars,
     /// Runs the functions that keys are bound to.
     caller: ?actions.Caller,
     next_dialog: std.atomic.Value(u32) = .init(1),
@@ -154,6 +157,8 @@ pub const Core = struct {
         chosen,
         /// The key bindings changed.
         rebound,
+        /// Extensions published values.
+        published,
         /// A tool set the text of the activity of the run. The scheduler owns it.
         activity: []const u8,
         /// A worker started or ended a compaction.
@@ -325,6 +330,8 @@ pub const Core = struct {
         activity_display: ui_status.ActivityDisplay = .{},
         /// The key bindings. Must outlive the core.
         bindings: *actions.Bindings,
+        /// The values that extensions publish. Must outlive the core.
+        vars: ?*Vars = null,
         /// Runs the functions that keys are bound to.
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
@@ -514,9 +521,11 @@ pub const Core = struct {
             .retry = options.retry,
             .outbox_bytes = options.outbox_bytes,
             .bindings = options.bindings,
+            .vars = options.vars,
             .caller = options.caller,
         };
         self.bindings.changed = .{ .ctx = self, .notify = rebound };
+        if (self.vars) |vars| vars.changed = .{ .ctx = self, .notify = published };
         if (options.last_request) |last| {
             const total = last.usage.total();
             const index = models.indexOf(options.models, last.model);
@@ -688,7 +697,7 @@ pub const Core = struct {
             .trigger, .activity => |text| self.gpa.free(text),
             .dialog_open => |open| open.dialog.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
-            .done, .run, .calls_ended, .end, .chosen, .rebound => {},
+            .done, .run, .calls_ended, .end, .chosen, .rebound, .published => {},
             .spawn => |spawned| spawned.ended.set(self.io),
             .sessions_listed => |listed| switch (listed.result) {
                 .ok => |list| sessions.freeSummaries(self.gpa, list),
@@ -699,6 +708,7 @@ pub const Core = struct {
             .key_ended, .delivered, .outbox => {},
         };
         self.bindings.changed = null;
+        if (self.vars) |vars| vars.changed = null;
         actions.freeList(self.gpa, self.available);
         if (self.root) |*root| root.deinit();
         self.releaseOwnSession();
@@ -846,6 +856,11 @@ pub const Core = struct {
     fn rebound(ctx: *anyopaque) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         self.events.putUncancelable(self.io, .rebound) catch unreachable;
+    }
+
+    fn published(ctx: *anyopaque) void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        self.events.putUncancelable(self.io, .published) catch unreachable;
     }
 
     /// Returns all available actions (including extension actions) with bound
@@ -1471,6 +1486,31 @@ test "the functions in the options of a UI give new values when they expire, tho
     try testing.expectEqualStrings("{\"footer\":\"1\"}", response.result.attach.options.text);
     try expectOptions(&next, "{\"footer\":\"3\"}");
     try testing.expectEqual(2, next.count(.options));
+    try harness.sendFrom(next.sink(), .detach);
+    try next.waitFor(.response, 2);
+}
+
+test "published values reach the UI as they change and in the attach snapshot" {
+    var vars: Vars = .init(testing.allocator, testing.io);
+    defer vars.deinit();
+    var options = testOptions(&.{});
+    options.vars = &vars;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+
+    try vars.set("branch", "\"main\"");
+    try vars.set("count", "1");
+    try harness.log.waitFor(.vars, 1);
+    harness.log.collect();
+    for (harness.log.events.items) |event| if (event == .vars) {
+        try testing.expectEqualStrings("{\"branch\":\"main\",\"count\":1}", event.vars.text);
+    };
+
+    var next: EventLog = .{ .skip = helpers.isActionState };
+    defer next.deinit();
+    const response = try harness.reattach(&next, "");
+    try testing.expectEqualStrings("{\"branch\":\"main\",\"count\":1}", response.result.attach.vars.text);
     try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
 }

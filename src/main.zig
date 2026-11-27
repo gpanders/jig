@@ -1894,6 +1894,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .notices = options.notices,
         .functions = if (options.host) |host| host.uiFunctions() else .none,
         .bindings = options.bindings,
+        .vars = if (options.host) |host| &host.vars else null,
         .caller = if (options.host) |host| host.caller() else null,
         .compaction = options.compaction,
         .subagents = options.subagents,
@@ -2388,6 +2389,7 @@ test {
     _ = @import("ui/status.zig");
     _ = @import("ui/keys.zig");
     _ = @import("ui/actions.zig");
+    _ = @import("ui/Vars.zig");
     _ = @import("ui/dialog.zig");
     _ = @import("ui/options.zig");
     _ = @import("agent/agent.zig");

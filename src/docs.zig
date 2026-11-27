@@ -248,7 +248,7 @@ test "every name of the Lua API in the docs is in its types" {
     }
     try testing.expect(names.items.len > 20);
     // Dynamic or user-defined namespaces whose keys cannot be listed statically.
-    const open = [_][]const u8{ "jig.actions.", "jig.paths.", "jig.prompt.", "jig.tools." };
+    const open = [_][]const u8{ "jig.actions.", "jig.paths.", "jig.prompt.", "jig.tools.", "jig.var." };
 
     var docs = try Io.Dir.cwd().openDir(io, "docs", .{ .iterate = true });
     defer docs.close(io);

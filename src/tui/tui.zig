@@ -369,6 +369,8 @@ pub const Tui = struct {
     options: tui_options.Options = .{},
     /// Most recent usage report from the core.
     usage: ?protocol.Message = null,
+    /// The JSON text of each value that the core published, by name.
+    vars: std.array_hash_map.String([]const u8) = .empty,
     /// Arena owning TUI-generated footer and editor borders.
     chrome_arena: std.heap.ArenaAllocator,
     /// The dialogs that the core and the TUI opened.
@@ -488,6 +490,8 @@ pub const Tui = struct {
             session.deinit(self.gpa);
         }
         if (self.usage) |usage| usage.deinit(self.gpa);
+        self.clearVars();
+        self.vars.deinit(self.gpa);
         self.dialogs.deinit();
         self.clearPaletteEntries();
         self.palette_entries.deinit(self.gpa);
@@ -880,6 +884,10 @@ pub const Tui = struct {
                         defer self.gpa.free(json.text);
                         try self.useOptions(json.text);
                     },
+                    .vars => |json| {
+                        defer self.gpa.free(json.text);
+                        try self.useVars(json.text);
+                    },
                     .status => |status| self.setStatus(status),
                     .dialog_open => |dialog| try self.dialogs.show(dialog, .core),
                     .dialog_close => |id| self.dialogs.close(.core, id),
@@ -949,6 +957,7 @@ pub const Tui = struct {
                     .actions,
                     .status,
                     .options,
+                    .vars,
                     .replay_end,
                     => {
                         try self.showChrome();
@@ -1023,6 +1032,8 @@ pub const Tui = struct {
                     }
                     self.session = session;
                     try self.useOptions(session.options.text);
+                    self.clearVars();
+                    try self.useVars(session.vars.text);
                 },
                 .submit => self.queued.append(self.gpa, sent.prompt.?) catch |err| {
                     self.gpa.free(sent.prompt.?);
@@ -1265,6 +1276,52 @@ pub const Tui = struct {
         };
     }
 
+    /// Sets the values named in the JSON object `json` and removes the ones
+    /// that are null.
+    fn useVars(self: *Tui, json: []const u8) !void {
+        if (json.len == 0) return;
+        const gpa = self.gpa;
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, json, .{}) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return,
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        var fields = parsed.value.object.iterator();
+        while (fields.next()) |field| {
+            const name = field.key_ptr.*;
+            if (field.value_ptr.* == .null) {
+                if (self.vars.fetchOrderedRemove(name)) |removed| {
+                    gpa.free(removed.key);
+                    gpa.free(removed.value);
+                }
+                continue;
+            }
+            const text = try std.json.Stringify.valueAlloc(gpa, field.value_ptr.*, .{});
+            errdefer gpa.free(text);
+            const entry = try self.vars.getOrPut(gpa, name);
+            if (entry.found_existing) {
+                gpa.free(entry.value_ptr.*);
+            } else {
+                entry.key_ptr.* = gpa.dupe(u8, name) catch |err| {
+                    self.vars.swapRemoveAt(entry.index);
+                    return err;
+                };
+            }
+            entry.value_ptr.* = text;
+        }
+        self.dirty = true;
+    }
+
+    fn clearVars(self: *Tui) void {
+        var entries = self.vars.iterator();
+        while (entries.next()) |entry| {
+            self.gpa.free(entry.key_ptr.*);
+            self.gpa.free(entry.value_ptr.*);
+        }
+        self.vars.clearRetainingCapacity();
+    }
+
     /// The session as the core told it, for the footer and the borders.
     fn sessionStatus(self: *const Tui, arena: std.mem.Allocator) !ui_status.Status {
         const session = self.session orelse return .{ .model = "", .cwd = "" };
@@ -1273,6 +1330,7 @@ pub const Tui = struct {
             .level = session.level,
             .cwd = session.cwd,
             .home = session.home,
+            .vars = self.vars,
         };
         if (self.usage) |message| {
             const report = message.usage;
@@ -3435,6 +3493,27 @@ test "the footer option takes the place of the footer of the TUI, and unknown op
     try harness.tui.draw(screen.win);
     try testing.expectEqualStrings("one", std.mem.trimEnd(u8, try screen.row(4, arena), " "));
     try testing.expectEqualStrings("two", std.mem.trimEnd(u8, try screen.row(5, arena), " "));
+}
+
+test "the footer shows the values that the core published last" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+
+    var screen: Fixture = undefined;
+    try screen.init(6, 20);
+    defer screen.deinit();
+    try harness.apply(.{ .options = .{ .text = try dupe("{\"footer\":[[\"$var.a ($var.b)\"]]}") } });
+    try harness.apply(.{ .vars = .{ .text = try dupe("{\"a\":\"one\",\"b\":2}") } });
+    try harness.tui.draw(screen.win);
+    try testing.expectEqualStrings("one 2", std.mem.trimEnd(u8, try screen.row(5, arena), " "));
+
+    try harness.apply(.{ .vars = .{ .text = try dupe("{\"b\":null}") } });
+    try harness.tui.draw(screen.win);
+    try testing.expectEqualStrings("one", std.mem.trimEnd(u8, try screen.row(5, arena), " "));
 }
 
 test "an attach that finds another UI attached ends the TUI" {

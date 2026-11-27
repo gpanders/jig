@@ -177,6 +177,9 @@ pub const Session = struct {
     /// The options of the UI, after the `ui_attach` hooks. Empty when the
     /// UI sent none.
     options: Json = .{},
+    /// The values that extensions published, by name. Empty when there
+    /// are none.
+    vars: Json = .{},
     /// The process ID of the core. Zero when it is unknown.
     pid: u32 = 0,
 
@@ -196,6 +199,7 @@ pub const Session = struct {
         gpa.free(self.cwd);
         if (self.home) |home| gpa.free(home);
         gpa.free(self.options.text);
+        gpa.free(self.vars.text);
         for (self.models) |choice| {
             gpa.free(choice.name);
             gpa.free(choice.levels);
@@ -380,6 +384,9 @@ pub const Message = union(enum) {
     /// The options of the UI, which take the place of the ones before.
     /// Sent when a function in them returns another value.
     options: Json,
+    /// Values that extensions published, by name, which take the place of
+    /// the ones before. A null value removes one. Values not named stay.
+    vars: Json,
     /// Current core status. Sent on change and after the `attach` response.
     status: Status,
     /// The first queued prompt started running.
@@ -442,6 +449,7 @@ pub const Message = union(enum) {
                 gpa.free(list);
             },
             .options => |options| gpa.free(options.text),
+            .vars => |vars| gpa.free(vars.text),
             .status => |status| status.deinit(gpa),
             .dialog_open => |dialog| dialog.deinit(gpa),
             .dialog_close => {},

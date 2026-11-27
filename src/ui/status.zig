@@ -38,6 +38,8 @@ pub const Status = struct {
     activity: ?Activity = null,
     /// When the state was taken, in Unix milliseconds.
     now_ms: i64 = 0,
+    /// The JSON text of each value that extensions published, by name.
+    vars: std.array_hash_map.String([]const u8) = .empty,
 
     pub const Context = struct {
         /// How many tokens the conversation holds.

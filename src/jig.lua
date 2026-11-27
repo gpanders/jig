@@ -308,6 +308,13 @@ jig.model = ""
 ---@type "off"|"low"|"medium"|"high"|"max"
 jig.thinking = "medium"
 
+---Values for UIs to show, by name. Assigning a name sends its value to every
+---UI. A value is any value that `jig.json.encode` accepts. Assigning nil
+---removes it. A change inside a table value is not sent until the name is
+---assigned again.
+---@type table<string, any>
+jig.var = {}
+
 ---Custom system prompt sections added to every request. Naming a section `jig`
 ---is an error because `jig` is reserved for Jig's built-in sections.
 ---@type table<string, jig.Section>

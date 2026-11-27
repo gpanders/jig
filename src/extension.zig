@@ -22,6 +22,7 @@ const ui_options = @import("ui/options.zig");
 const ui_status = @import("ui/status.zig");
 const dialogs = @import("ui/dialog.zig");
 const actions = @import("ui/actions.zig");
+const Vars = @import("ui/Vars.zig");
 const keys = @import("ui/keys.zig");
 const Latch = @import("Latch.zig");
 const Ended = @import("ui/Ended.zig");
@@ -101,6 +102,8 @@ pub const Host = struct {
     reporter: ?Reporter = null,
     /// Key bindings modified by `jig.bind`. Must outlive the host.
     bindings: ?*actions.Bindings = null,
+    /// The values in `jig.var`.
+    vars: Vars,
     actor: ?Actor = null,
     dialoger: ?Dialoger = null,
     /// Lua registry table of open dialogs keyed by dialog ID.
@@ -329,6 +332,7 @@ pub const Host = struct {
             .kept = .init(gpa),
             .scratch = .init(gpa),
             .lua_actor = undefined,
+            .vars = .init(gpa, io),
         };
         vm.protect(Host, setUp, self) catch return error.OutOfMemory;
         try self.lua_actor.init(io, vm);
@@ -360,6 +364,7 @@ pub const Host = struct {
         self.custom_actions.deinit(self.gpa);
         self.parse_refs.deinit(self.gpa);
         self.vm.destroy();
+        self.vars.deinit();
         self.kept.deinit();
         self.scratch.deinit();
         self.gpa.destroy(self);
@@ -439,6 +444,18 @@ pub const Host = struct {
         }
         c.lua_createtable(state, 0, 0);
         c.lua_setfield(state, -2, "paths");
+        c.lua_createtable(state, 0, 0);
+        c.lua_createtable(state, 0, 2);
+        c.lua_createtable(state, 0, 0);
+        c.lua_pushvalue(state, -1);
+        c.lua_setfield(state, -3, "__index");
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushvalue(state, -2);
+        c.lua_pushcclosure(state, varNewIndex, 2);
+        c.lua_setfield(state, -3, "__newindex");
+        c.lua_settop(state, -2);
+        _ = c.lua_setmetatable(state, -2);
+        c.lua_setfield(state, -2, "var");
         c.lua_createtable(state, 0, 0);
         c.lua_createtable(state, 0, 1);
         c.lua_pushlightuserdata(state, self);
@@ -4204,6 +4221,20 @@ fn jigIndex(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
+/// Publishes the value of a name of `jig.var` and keeps it in the table
+/// that the second upvalue holds.
+fn varNewIndex(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    if (c.lua_type(state, 2) != c.LUA_TSTRING) lua.raise(state, "jig.var: a name must be a string", .{});
+    const name = lua.string(state, 2).?;
+    const json = if (c.lua_type(state, 3) == c.LUA_TNIL) null else encode(state, host.jobArena(), 3, "jig.var");
+    host.vars.set(name, json) catch outOfMemory(state);
+    c.lua_settop(state, 3);
+    c.lua_rawset(state, c.lua_upvalueindex(2));
+    return 0;
+}
+
 fn jigNewIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -6911,6 +6942,33 @@ test "jig.bind, jig.unbind and jig.bindings manage key bindings" {
     try testing.expectEqualStrings("f5 2", t.lastNotice());
 }
 
+test "assigning a key of jig.var publishes its value" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    try t.load(
+        \\jig.var.branch = "main"
+        \\jig.var.status = { "ok", { "!", { role = "warning" } } }
+        \\jig.var.count = 1
+        \\jig.var.count = nil
+        \\assert(jig.var.branch == "main" and jig.var.count == nil)
+        \\jig.var.status[1] = "changed"
+    );
+    const all = try t.host.vars.snapshot(testing.allocator);
+    defer testing.allocator.free(all);
+    try testing.expectEqualStrings("{\"branch\":\"main\",\"status\":[\"ok\",[\"!\",{\"role\":\"warning\"}]]}", all);
+
+    const wrong = [_]struct { []const u8, []const u8 }{
+        .{ "jig.var[1] = 'x'", "jig.var: a name must be a string" },
+        .{ "jig.var.f = print", "jig.var: a function, a thread or a userdata has no JSON form" },
+    };
+    for (wrong) |case| {
+        try t.load(case[0]);
+        try testing.expectStringEndsWith(t.lastNotice(), case[1]);
+    }
+}
+
 test "jig.bind and jig.unbind report invalid arguments" {
     var t: TestHost = undefined;
     try t.init(.{});
@@ -7695,7 +7753,7 @@ test "the type definitions have an entry for every function of jig" {
 
     // And the table has nothing else: the functions, `json`, `ui`, `fs`, `process`,
 
-    // `crypto`, `paths`, `tools`, `prompt` and the settings. `sandbox` is nil, and
+    // `crypto`, `paths`, `tools`, `prompt`, `var` and the settings. `sandbox` is nil, and
 
     // the metatable serves `model` and `thinking`.
     var t: TestHost = undefined;
@@ -7724,7 +7782,7 @@ test "the type definitions have an entry for every function of jig" {
         \\for _ in pairs(jig.crypto) do count = count + 1 end
         \\assert(count == {d}, count)
     , .{
-        functions.len + 8 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 3,
+        functions.len + 9 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 3,
         json_functions.len + 1,
         ui_functions.len,
         library.fs_functions.len + 1,

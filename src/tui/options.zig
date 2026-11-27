@@ -256,6 +256,16 @@ fn initial(comptime T: type) T {
     return if (@typeInfo(T) == .@"struct") .{} else undefined;
 }
 
+/// A segment from `value`, a span or a list of spans, without role
+/// templates. Null when `value` is neither.
+pub fn readValue(arena: std.mem.Allocator, value: std.json.Value) error{OutOfMemory}!?Segment {
+    if (try readSpan(value, false)) |span| return try arena.dupe(Span, &.{span});
+    const items = if (value == .array) value.array.items else return null;
+    const spans = try arena.alloc(Span, items.len);
+    for (items, spans) |item, *span| span.* = try readSpan(item, false) orelse return null;
+    return spans;
+}
+
 fn readSegment(arena: std.mem.Allocator, value: std.json.Value) error{OutOfMemory}!?Segment {
     if (try readSpan(value, true)) |span| return try arena.dupe(Span, &.{span});
     const items = if (value == .array) value.array.items else return null;

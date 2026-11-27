@@ -252,6 +252,9 @@ pub fn main(core: *Core, root: Session) void {
                 self.publish();
                 self.repaint();
             },
+            .published => if (core.vars) |vars| {
+                if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
+            },
             .activity => |text| {
                 if (!self.running or text.len == 0) {
                     self.setActivityText(null);
@@ -363,6 +366,9 @@ fn resync(self: *Scheduler) void {
     }
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
     self.announce(self.selection());
+    if (self.core.vars) |vars| if (vars.snapshot(self.core.gpa)) |all| {
+        if (all.len > 0) self.send(.{ .vars = .{ .text = all } }) else self.core.gpa.free(all);
+    } else |_| {};
 }
 
 /// An outbox for `sink` whose writer runs, or null when no task is free.
@@ -1279,6 +1285,7 @@ fn describeSession(self: *Scheduler) protocol.Session {
         .cwd = cwd,
         .home = home,
         .models = self.choices() catch &.{},
+        .vars = .{ .text = if (self.core.vars) |vars| vars.snapshot(gpa) catch "" else "" },
     };
 }
 
