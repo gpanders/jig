@@ -1094,6 +1094,10 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
         self.budget = .exempt;
         defer self.budget = .limited;
         self.greet();
+        for (self.open_dialogs.items) |open| {
+            const copy = wire.own(dialogs.Dialog, gpa, open.dialog) catch continue;
+            self.send(.{ .dialog_open = copy });
+        }
     }
     if (request.options.text.len > 0 or request.actions.len > 0) {
         const hooks: Core.Attach = .{
@@ -1124,10 +1128,6 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
 fn greet(self: *Scheduler) void {
     self.sendStatus();
     if (self.subscribed != null) self.replay();
-    for (self.open_dialogs.items) |open| {
-        const copy = wire.own(dialogs.Dialog, self.core.gpa, open.dialog) catch continue;
-        self.send(.{ .dialog_open = copy });
-    }
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     if (self.returned) |text| {
         self.returned = null;

@@ -390,8 +390,8 @@ pub const Message = union(enum) {
     /// change.
     actions: []const Available,
     /// A semantic dialog opens and requests one reply from the user. Sent
-    /// again for each open dialog after the response to `attach` and after
-    /// a resync. A UI ignores an id that is already open.
+    /// again for each open dialog after the response to `attach`. A UI
+    /// ignores an id that is already open.
     dialog_open: Dialog,
     /// A dialog ended: it was answered, cancelled or closed. Sent to every
     /// UI. A UI ignores an id that is not open.
