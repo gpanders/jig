@@ -109,18 +109,18 @@ pub fn readRequest(
                 version: u32,
                 replay: bool = false,
                 name: []const u8 = "",
-                options: []const u8 = "",
+                options: protocol.Json = .{},
                 actions: []const protocol.UiAction = &.{},
             }, arena, envelope.params);
             const name = try gpa.dupe(u8, params.name);
             errdefer gpa.free(name);
-            const options = try gpa.dupe(u8, params.options);
+            const options = try gpa.dupe(u8, params.options.text);
             errdefer gpa.free(options);
             break :attach .{ .attach = .{
                 .version = params.version,
                 .replay = params.replay,
                 .name = name,
-                .options = options,
+                .options = .{ .text = options },
                 .actions = try actions.dupeUiActions(gpa, params.actions),
             } };
         },
@@ -469,6 +469,7 @@ var channel_target: u8 = 0;
 const test_channel: protocol.Sink(Message, .blocking) = .{ .ctx = &channel_target, .sendFn = discard };
 
 const tricky = "say \"hi\"\n\ttab \\ back, \u{597d} and \u{1F600}";
+const tricky_json = "{\"text\":\"say \\\"hi\\\"\\n\\ttab \\\\ back, \u{597d} and \u{1F600}\"}";
 
 test "every message is one line and reads back as the same message" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -493,7 +494,7 @@ test "every message is one line and reads back as the same message" {
                             .level = .high,
                             .cwd = "/work dir",
                             .home = "/home/u",
-                            .options = "{\"cursor\":{\"blink\":false}}",
+                            .options = .{ .text = "{\"cursor\":{\"blink\":false}}" },
                         },
                     },
                 },
@@ -609,7 +610,7 @@ test "every message is one line and reads back as the same message" {
             },
         },
         .{ .actions = &.{} },
-        .{ .options = "{\"footer\":[[\"~\"]]}" },
+        .{ .options = .{ .text = "{\"footer\":[[\"~\"]]}" } },
         .{ .status = .idle },
         .{ .status = .{ .working = .{ .text = tricky, .progress = 45 } } },
         .{ .status = .{ .blocked = .permission } },
@@ -660,6 +661,31 @@ test "every message is one line and reads back as the same message" {
     try testing.checkAllAllocationFailures(testing.allocator, readAndFree, .{line});
 }
 
+test "options and action arguments are JSON values on the wire" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const attach = try oneLine(try encodeRequest(arena, .{ .id = 1, .from = test_channel, .method = .{ .attach = .{
+        .version = 1,
+        .options = .{ .text = "{\"a\":[1]}" },
+    } } }));
+    try testing.expect(std.mem.find(u8, attach, "\"options\":{\"a\":[1]}") != null);
+    const action = try oneLine(try encodeRequest(arena, .{ .id = 2, .from = test_channel, .method = .{
+        .run_action = .{ .name = "compact", .args = .{ .text = "{\"instructions\":\"short\"}" } },
+    } }));
+    try testing.expect(std.mem.find(u8, action, "\"args\":{\"instructions\":\"short\"}") != null);
+    const options = try oneLine(try encodeMessage(arena, .{ .options = .{ .text = "{\"a\":[1]}" } }));
+    try testing.expectEqualStrings("{\"method\":\"options\",\"params\":{\"a\":[1]}}", options);
+
+    const read = try readRequest(
+        testing.allocator,
+        "{\"id\":3,\"method\":\"attach\",\"params\":{\"version\":1,\"options\":{\"a\":[1]}}}",
+        test_channel,
+    );
+    defer read.deinit(testing.allocator);
+    try testing.expectEqualStrings("{\"a\":[1]}", read.method.attach.options.text);
+}
+
 test "every request is one line and reads back as the same request, with the channel as its sender" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -672,7 +698,7 @@ test "every request is one line and reads back as the same request, with the cha
             .version = 41,
             .replay = true,
             .name = "tui",
-            .options = tricky,
+            .options = .{ .text = tricky_json },
             .actions = &.{
                 .{ .name = "suspend", .keys = &.{"ctrl+z"} },
                 .{ .name = tricky, .keys = &.{ "enter", "alt+enter" } },
@@ -691,7 +717,7 @@ test "every request is one line and reads back as the same request, with the cha
         .{
             .id = 20,
             .from = other,
-            .method = .{ .run_action = .{ .name = "compact", .args_json = "{\"instructions\":\"short\"}" } },
+            .method = .{ .run_action = .{ .name = "compact", .args = .{ .text = "{\"instructions\":\"short\"}" } } },
         },
         .{ .id = 8, .from = other, .method = .{ .dialog_reply = .{ .id = 4, .answer = .{ .confirm = true } } } },
         .{ .id = 10, .from = other, .method = .{ .dialog_reply = .{ .id = 5, .answer = .{ .select = 1 } } } },
@@ -723,7 +749,7 @@ test "every request is one line and reads back as the same request, with the cha
                 try testing.expectEqual(@as(u32, 41), attach.version);
                 try testing.expect(attach.replay);
                 try testing.expectEqualStrings("tui", attach.name);
-                try testing.expectEqualStrings(tricky, attach.options);
+                try testing.expectEqualStrings(tricky_json, attach.options.text);
                 try testing.expectEqualDeep(request.method.attach.actions, attach.actions);
             },
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),

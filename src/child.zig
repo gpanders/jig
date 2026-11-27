@@ -1439,12 +1439,12 @@ test "built jig gives the values of the functions in UI options" {
         );
         defer child.stop();
         const options = try testing.allocator.dupe(u8, "{\"footer\":[[\"default\"]]}");
-        const method: Request.Method = .{ .attach = .{ .options = options } };
+        const method: Request.Method = .{ .attach = .{ .options = .{ .text = options } } };
         const attach: Request = .{ .id = 0, .from = messages.sink(), .method = method };
         try testing.expect(child.sink().send(attach));
         try messages.waitFor(.response, 1);
         for (messages.events.items) |event| if (event == .response) {
-            try testing.expectEqualStrings(case[1], event.response.outcome.result.attach.options);
+            try testing.expectEqualStrings(case[1], event.response.outcome.result.attach.options.text);
         };
     }
 }

@@ -1452,7 +1452,7 @@ test "the functions in the options of a UI give new values when they expire, tho
     defer harness.deinit();
 
     const response = try harness.reattach(&next, "{\"footer\":\"fn\"}");
-    try testing.expectEqualStrings("{\"footer\":\"1\"}", response.result.attach.options);
+    try testing.expectEqualStrings("{\"footer\":\"1\"}", response.result.attach.options.text);
     try expectOptions(&next, "{\"footer\":\"3\"}");
     try testing.expectEqual(2, next.count(.options));
     try harness.sendFrom(next.sink(), .detach);
@@ -1465,7 +1465,7 @@ fn expectOptions(log: *EventLog, json: []const u8) !void {
         log.collect();
         var last: ?[]const u8 = null;
         for (log.events.items) |event| switch (event) {
-            .options => |options| last = options,
+            .options => |options| last = options.text,
             else => {},
         };
         if (last) |options| if (std.mem.eql(u8, options, json)) return;
@@ -1653,7 +1653,10 @@ const Harness = struct {
     fn reattach(self: *Harness, log: *EventLog, options: []const u8) !protocol.Response.Outcome {
         try self.send(.detach);
         try self.log.waitFor(.response, self.log.count(.response) + 1);
-        try self.sendFrom(log.sink(), .{ .attach = .{ .options = try testing.allocator.dupe(u8, options) } });
+        try self.sendFrom(
+            log.sink(),
+            .{ .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, options) } } },
+        );
         try log.waitFor(.response, 1);
         for (log.events.items) |event| if (event == .response) return event.response.outcome;
         unreachable;
@@ -2045,7 +2048,7 @@ test "attach applies ui_attach hooks and warns on unknown options" {
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     try harness.sendFrom(next.sink(), .{ .attach = .{
         .name = try testing.allocator.dupe(u8, "tui"),
-        .options = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}"),
+        .options = .{ .text = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}") },
         .replay = true,
     } });
     try next.waitFor(.notice, 2);
@@ -2057,7 +2060,7 @@ test "attach applies ui_attach hooks and warns on unknown options" {
     );
     try testing.expectEqualStrings(
         "{\"cursor\":{\"blink\":false,\"shape\":1},\"color\":2}",
-        next.events.items[0].response.outcome.result.attach.options,
+        next.events.items[0].response.outcome.result.attach.options.text,
     );
     try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[3].notice.text);
     try testing.expectEqualStrings("the UI tui has no option color", next.events.items[4].notice.text);
@@ -2161,7 +2164,7 @@ test "core stays responsive during ui_attach hooks and delivers queued events af
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     try harness.sendFrom(next.sink(), .{ .attach = .{
         .name = try testing.allocator.dupe(u8, "tui"),
-        .options = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}"),
+        .options = .{ .text = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}") },
     } });
     gate.entered.waitUncancelable(testing.io);
 
@@ -2173,7 +2176,7 @@ test "core stays responsive during ui_attach hooks and delivers queued events af
     try next.waitFor(.notice, 1);
     try testing.expectEqualStrings(
         "{\"cursor\":{\"blink\":false}}",
-        next.events.items[0].response.outcome.result.attach.options,
+        next.events.items[0].response.outcome.result.attach.options.text,
     );
     const last = next.events.items[next.events.items.len - 1];
     try testing.expectEqualStrings("meanwhile", last.notice.text);
@@ -2200,7 +2203,7 @@ test "detaching during attach fails attach, answers pending requests, allows nex
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
-    try harness.sendFrom(gone.sink(), .{ .attach = .{ .options = try testing.allocator.dupe(u8, "{}") } });
+    try harness.sendFrom(gone.sink(), .{ .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, "{}") } } });
     gate.entered.waitUncancelable(testing.io);
     try harness.sendFrom(gone.sink(), .interrupt);
     try harness.sendFrom(gone.sink(), .detach);
@@ -2210,7 +2213,7 @@ test "detaching during attach fails attach, answers pending requests, allows nex
     try testing.expect(gone.events.items[2].response.outcome.result == .detach);
 
     gate.open.set(testing.io);
-    try harness.sendFrom(next.sink(), .{ .attach = .{ .options = try testing.allocator.dupe(u8, "{}") } });
+    try harness.sendFrom(next.sink(), .{ .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, "{}") } } });
     try next.waitFor(.response, 1);
     try testing.expect(next.events.items[0].response.outcome == .result);
     try harness.sendFrom(next.sink(), .interrupt);
@@ -2365,7 +2368,7 @@ test "the messages for a UI whose ui_attach hooks run wait in its outbox, with i
     defer gate.open.set(testing.io);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
-    try harness.sendFrom(next.sink(), .{ .attach = .{ .options = try testing.allocator.dupe(u8, "{}") } });
+    try harness.sendFrom(next.sink(), .{ .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, "{}") } } });
     gate.entered.waitUncancelable(testing.io);
     const sent = 8;
     for (0..sent) |_| harness.core.notifier().send(harness.core, .info, "meanwhile");
@@ -4167,7 +4170,7 @@ test "run_action invokes core and custom extension actions by name and supports 
     // run_action invokes it with args_json.
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
         .name = try testing.allocator.dupe(u8, "custom.greet"),
-        .args_json = try testing.allocator.dupe(u8, "{\"who\":\"world\"}"),
+        .args = .{ .text = try testing.allocator.dupe(u8, "{\"who\":\"world\"}") },
     } }));
     try testing.expectEqualStrings("42:{\"who\":\"world\"};", custom.called.items);
 
@@ -7295,7 +7298,7 @@ test "compaction retries transient provider failures" {
     try harness.run("second prompt");
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
         .name = try testing.allocator.dupe(u8, actions.compact.name),
-        .args_json = try testing.allocator.dupe(u8, ""),
+        .args = .{ .text = try testing.allocator.dupe(u8, "") },
     } }));
     try harness.log.waitFor(.agent_end, 3);
     try testing.expectEqual(@as(usize, 4), harness.script.count());

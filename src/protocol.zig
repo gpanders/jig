@@ -17,6 +17,37 @@ pub const RequestId = u32;
 /// The version of this protocol. A core and a UI must have the same one.
 pub const version: u32 = 1;
 
+/// A JSON value, held as its text. Empty text means no value. The wire
+/// carries the value itself, not a string that holds it.
+pub const Json = struct {
+    text: []const u8 = "",
+
+    pub fn jsonStringify(self: Json, json: *std.json.Stringify) std.Io.Writer.Error!void {
+        if (self.text.len == 0) return json.write(null);
+        try json.beginWriteRaw();
+        try json.writer.writeAll(self.text);
+        json.endWriteRaw();
+    }
+
+    pub fn jsonParse(
+        arena: std.mem.Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!Json {
+        const value = try std.json.innerParse(std.json.Value, arena, source, options);
+        return jsonParseFromValue(arena, value, options) catch error.OutOfMemory;
+    }
+
+    pub fn jsonParseFromValue(
+        arena: std.mem.Allocator,
+        value: std.json.Value,
+        _: std.json.ParseOptions,
+    ) std.json.ParseFromValueError!Json {
+        if (value == .null) return .{};
+        return .{ .text = try std.json.Stringify.valueAlloc(arena, value, .{}) };
+    }
+};
+
 /// How many requests the core holds before it reads them. A UI keeps at most
 /// `inbox_capacity - 1` requests without a response, so a request is never
 /// refused for room and `detach` always fits.
@@ -139,9 +170,9 @@ pub const Session = struct {
     home: ?[]const u8 = null,
     /// The models that can be selected, in order.
     models: []const Choice = &.{},
-    /// The options of the UI as JSON, after the `ui_attach` hooks. Empty
-    /// when the UI sent none.
-    options: []const u8 = "",
+    /// The options of the UI, after the `ui_attach` hooks. Empty when the
+    /// UI sent none.
+    options: Json = .{},
     /// The process ID of the core. Zero when it is unknown.
     pid: u32 = 0,
 
@@ -160,7 +191,7 @@ pub const Session = struct {
         gpa.free(self.model);
         gpa.free(self.cwd);
         if (self.home) |home| gpa.free(home);
-        gpa.free(self.options);
+        gpa.free(self.options.text);
         for (self.models) |choice| {
             gpa.free(choice.name);
             gpa.free(choice.levels);
@@ -341,9 +372,9 @@ pub const Message = union(enum) {
     dialog_open: Dialog,
     /// A dialog closes. A UI ignores an id that is not open.
     dialog_close: u32,
-    /// The options of the UI as JSON, which take the place of the ones
-    /// before. Sent when a function in them returns another value.
-    options: []const u8,
+    /// The options of the UI, which take the place of the ones before.
+    /// Sent when a function in them returns another value.
+    options: Json,
     /// Current core status. Sent on change and after the `attach` response.
     status: Status,
     /// The first queued prompt started running.
@@ -405,7 +436,7 @@ pub const Message = union(enum) {
                 }
                 gpa.free(list);
             },
-            .options => |options| gpa.free(options),
+            .options => |options| gpa.free(options.text),
             .status => |status| status.deinit(gpa),
             .dialog_open => |dialog| dialog.deinit(gpa),
             .dialog_close => {},
@@ -451,7 +482,7 @@ pub const Request = struct {
         /// The core sends its messages to the sender from now on. `version`
         /// is the protocol version of the UI. With `replay`, the core
         /// sends a replay after the response. `name` names the UI.
-        /// `options` holds the UI's default options as JSON, modified by
+        /// `options` holds the UI's default options, modified by
         /// `ui_attach` hooks. `actions` lists UI-handled actions and their
         /// default keys, bound as `name:action`.
         /// The request owns its strings and slices.
@@ -459,7 +490,7 @@ pub const Request = struct {
             version: u32 = version,
             replay: bool = false,
             name: []const u8 = "",
-            options: []const u8 = "",
+            options: Json = .{},
             actions: []const UiAction = &.{},
         },
         /// When the sender is attached, the response is the last message
@@ -479,8 +510,8 @@ pub const Request = struct {
         /// The user pressed the key of the binding with this id, whose
         /// action the core runs.
         press: u32,
-        /// Runs a named core, tool, or extension action with optional JSON arguments.
-        run_action: struct { name: []const u8, args_json: []const u8 = "" },
+        /// Runs a named core, tool, or extension action with optional arguments.
+        run_action: struct { name: []const u8, args: Json = .{} },
         /// The user answered or cancelled an open dialog.
         dialog_reply: dialogs.Reply,
         /// Lists saved sessions for the current directory or all directories.
@@ -512,7 +543,7 @@ pub const Request = struct {
             .dialog_reply => |reply| reply.deinit(gpa),
             .run_action => |action| {
                 gpa.free(action.name);
-                gpa.free(action.args_json);
+                gpa.free(action.args.text);
             },
             .switch_session => |target| {
                 gpa.free(target.id);
@@ -526,7 +557,7 @@ pub const Request = struct {
             },
             .attach => |attach| {
                 gpa.free(attach.name);
-                gpa.free(attach.options);
+                gpa.free(attach.options.text);
                 actions.freeUiActions(gpa, attach.actions);
             },
             .detach,

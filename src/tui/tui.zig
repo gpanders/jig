@@ -877,8 +877,8 @@ pub const Tui = struct {
                         self.usage = update;
                     },
                     .options => |json| {
-                        defer self.gpa.free(json);
-                        try self.useOptions(json);
+                        defer self.gpa.free(json.text);
+                        try self.useOptions(json.text);
                     },
                     .status => |status| self.setStatus(status),
                     .dialog_open => |dialog| try self.dialogs.show(dialog, .core),
@@ -1022,7 +1022,7 @@ pub const Tui = struct {
                         old.deinit(self.gpa);
                     }
                     self.session = session;
-                    try self.useOptions(session.options);
+                    try self.useOptions(session.options.text);
                 },
                 .submit => self.queued.append(self.gpa, sent.prompt.?) catch |err| {
                     self.gpa.free(sent.prompt.?);
@@ -1081,7 +1081,7 @@ pub const Tui = struct {
         const method: protocol.Request.Method = .{ .attach = .{
             .replay = self.session == null or self.rebuild,
             .name = name,
-            .options = options,
+            .options = .{ .text = options },
             .actions = own,
         } };
         if (!self.request(method, null)) {
@@ -1696,7 +1696,7 @@ pub const Tui = struct {
         errdefer self.gpa.free(owned_name);
         const owned_args = try self.gpa.dupe(u8, args_json);
         if (!self.canRequest() or !self.request(
-            .{ .run_action = .{ .name = owned_name, .args_json = owned_args } },
+            .{ .run_action = .{ .name = owned_name, .args = .{ .text = owned_args } } },
             null,
         )) {
             self.gpa.free(owned_name);
@@ -2930,7 +2930,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try harness.key(vaxis.Key.enter);
     const custom_req = lastMethod(&harness).run_action;
     try testing.expectEqualStrings("git.status", custom_req.name);
-    try testing.expectEqualStrings("", custom_req.args_json);
+    try testing.expectEqualStrings("", custom_req.args.text);
     try harness.respond(.ok);
 
     // Compact session with empty instructions sends compact with empty args.
@@ -2941,7 +2941,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try harness.key(vaxis.Key.enter);
     const compact_empty = lastMethod(&harness).run_action;
     try testing.expectEqualStrings("compact", compact_empty.name);
-    try testing.expectEqualStrings("", compact_empty.args_json);
+    try testing.expectEqualStrings("", compact_empty.args.text);
     try harness.respond(.ok);
 
     // Compact session with custom instructions JSON-encodes them.
@@ -2952,7 +2952,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try harness.key(vaxis.Key.enter);
     const compact_custom = lastMethod(&harness).run_action;
     try testing.expectEqualStrings("compact", compact_custom.name);
-    try testing.expectEqualStrings("{\"instructions\":\"keep tests\"}", compact_custom.args_json);
+    try testing.expectEqualStrings("{\"instructions\":\"keep tests\"}", compact_custom.args.text);
     try harness.respond(.ok);
 
     // Change thinking level opens thinking picker pre-selected on current level.
@@ -3124,10 +3124,12 @@ test "spinners redraw at the fastest active interval and stop when none show" {
 
     try harness.apply(.agent_start);
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
-    try harness.apply(.{ .options = try dupe("{\"editor\":{\"top\":[[\" \",[\"a\\nb\",{\"spinner\":0.05}]]]}}") });
+    try harness.apply(
+        .{ .options = .{ .text = try dupe("{\"editor\":{\"top\":[[\" \",[\"a\\nb\",{\"spinner\":0.05}]]]}}") } },
+    );
     try testing.expectEqual(@as(?u16, 50), animation.interval_ms);
     try harness.applyUntilTick();
-    try harness.apply(.{ .options = try dupe("{\"editor\":{}}") });
+    try harness.apply(.{ .options = .{ .text = try dupe("{\"editor\":{}}") } });
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
 
     try harness.apply(
@@ -3429,11 +3431,11 @@ test "the footer option takes the place of the footer of the TUI, and unknown op
     try harness.tui.draw(screen.win);
     try testing.expectEqualStrings("fake", std.mem.trim(u8, try screen.row(5, arena), " "));
 
-    try harness.apply(.{ .options = try dupe("{\"footer\":[[\"fake · /tmp\",\"1%\"]]}") });
+    try harness.apply(.{ .options = .{ .text = try dupe("{\"footer\":[[\"fake · /tmp\",\"1%\"]]}") } });
     try harness.tui.draw(screen.win);
     try testing.expectEqualStrings("fake · /tmp       1%", try screen.row(5, arena));
 
-    try harness.apply(.{ .options = try dupe("{\"sidebar\":1,\"footer\":[[\"one\"],[\"two\"]]}") });
+    try harness.apply(.{ .options = .{ .text = try dupe("{\"sidebar\":1,\"footer\":[[\"one\"],[\"two\"]]}") } });
     try harness.tui.draw(screen.win);
     try testing.expectEqualStrings("one", std.mem.trimEnd(u8, try screen.row(4, arena), " "));
     try testing.expectEqualStrings("two", std.mem.trimEnd(u8, try screen.row(5, arena), " "));
@@ -3633,7 +3635,7 @@ test "TUI attaches with default options and renders with core-returned options" 
     try testing.expectEqualStrings("tui", attach.name);
     try testing.expectEqualStrings(
         try std.json.Stringify.valueAlloc(tui.look_arena.allocator(), tui_options.Options{}, .{}),
-        attach.options,
+        attach.options.text,
     );
     // Oldest first, so that clear_prompt on the same key comes before quit.
     try testing.expectEqualStrings("quit", attach.actions[0].name);
@@ -3650,7 +3652,7 @@ test "TUI attaches with default options and renders with core-returned options" 
             .attach = .{
                 .model = try dupe("fake"),
                 .cwd = try dupe("/tmp"),
-                .options = try dupe("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"}}"),
+                .options = .{ .text = try dupe("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"}}") },
             },
         },
     );
@@ -3664,7 +3666,11 @@ test "TUI attaches with default options and renders with core-returned options" 
     try tui.draw(screen.win);
     try testing.expect(tui.view.last != null);
     try harness.apply(
-        .{ .options = try dupe("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"},\"footer\":[[\"ok\"]]}") },
+        .{
+            .options = .{
+                .text = try dupe("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"},\"footer\":[[\"ok\"]]}"),
+            },
+        },
     );
     try testing.expect(tui.view.last != null);
     try testing.expectEqualStrings(">", tui.view.look.user.glyph);
@@ -3676,7 +3682,7 @@ test "TUI attaches with default options and renders with core-returned options" 
             .attach = .{
                 .model = try dupe("fake"),
                 .cwd = try dupe("/tmp"),
-                .options = try dupe("{\"cursor\":{\"style\":\"square\"}}"),
+                .options = .{ .text = try dupe("{\"cursor\":{\"style\":\"square\"}}") },
             },
         },
     );

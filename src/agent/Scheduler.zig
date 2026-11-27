@@ -358,7 +358,7 @@ fn resync(self: *Scheduler) void {
     self.sendSession();
     if (self.shown_options.len > 0) {
         if (self.core.gpa.dupe(u8, self.shown_options)) |copy| {
-            self.send(.{ .options = copy });
+            self.send(.{ .options = .{ .text = copy } });
         } else |_| {}
     }
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
@@ -534,7 +534,7 @@ fn showOptions(self: *Scheduler, options: []const u8) std.mem.Allocator.Error!vo
     const sent = try gpa.dupe(u8, options);
     gpa.free(self.shown_options);
     self.shown_options = kept;
-    self.send(.{ .options = sent });
+    self.send(.{ .options = .{ .text = sent } });
 }
 
 /// Paints again at `expires`, in ms since the epoch, or not before
@@ -844,8 +844,8 @@ fn handle(self: *Scheduler, request: Request) void {
         .press => |binding| self.press(reply, binding),
         .run_action => |action| {
             defer self.core.gpa.free(action.name);
-            defer self.core.gpa.free(action.args_json);
-            switch (self.runNamedAction(action.name, action.args_json)) {
+            defer self.core.gpa.free(action.args.text);
+            switch (self.runNamedAction(action.name, action.args.text)) {
                 .ran => self.answer(reply, .run_action),
                 .busy => self.fail(reply, .busy),
                 .unknown => self.fail(reply, .unknown_action),
@@ -1138,12 +1138,12 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
         defer self.budget = .limited;
         self.greet(request.replay);
     }
-    if (request.options.len > 0 or request.actions.len > 0) hooks: {
+    if (request.options.text.len > 0 or request.actions.len > 0) hooks: {
         const paint = self.makePaintJob() catch break :hooks;
         const hooks: Core.Attach = .{
             .seq = seq,
             .name = request.name,
-            .options = request.options,
+            .options = request.options.text,
             .actions = request.actions,
             .paint = paint,
         };
@@ -1160,7 +1160,7 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
         .seq = seq,
         .arena = null,
         .name = request.name,
-        .options = request.options,
+        .options = request.options.text,
         .actions = request.actions,
     });
 }
@@ -1194,7 +1194,7 @@ fn finishAttach(self: *Scheduler, attached: Core.Attached) void {
         error.OutOfMemory => {},
     };
     var session_reply = pending.session;
-    session_reply.options = gpa.dupe(u8, attached.options) catch "";
+    session_reply.options = .{ .text = gpa.dupe(u8, attached.options) catch "" };
     self.keepOptions(attached);
     if (self.bindingsMessage()) |bindings| pending.outbox.putFirst(bindings);
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = session_reply } };
