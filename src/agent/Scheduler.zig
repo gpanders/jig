@@ -273,6 +273,9 @@ pub fn main(core: *Core, root: Session) void {
                 self.wakeHeld();
             },
             .disconnected => |closed| {
+                // Requests that the connection sent before it closed wait in
+                // another queue.
+                while (core.inbox.take(core.io)) |incoming| self.handle(incoming);
                 self.forget(closed.serial);
                 closed.forgotten.set(core.io);
             },
