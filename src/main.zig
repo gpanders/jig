@@ -1954,10 +1954,9 @@ fn runCore(init: std.process.Init, options: Core) !void {
     // Before the core stops, so that no check reaches a core that is gone.
     defer if (options.shim_set) |set| set.stop();
 
-    const link = try core.connect(end.sink(), null);
-
+    const link = try core.connect(end.sink(), end.hangup());
     defer link.close();
-    try end.serve(&in.interface, link.requests());
+    try end.serveUntilHangup(&in.interface, link.requests());
 }
 
 /// Runs the TUI with the core on `adopted`, or with this executable as its

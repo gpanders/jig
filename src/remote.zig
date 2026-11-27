@@ -6,6 +6,7 @@ const std = @import("std");
 
 const protocol = @import("protocol.zig");
 const wire = @import("wire.zig");
+const Hangup = @import("agent/connection.zig").Hangup;
 const Request = protocol.Request;
 const Message = protocol.Message;
 
@@ -39,6 +40,9 @@ pub const CoreEnd = struct {
     stopped: std.atomic.Value(bool) = .init(false),
     /// Guards `out`.
     writing: Io.Mutex = .init,
+    /// `serve` returned, or the connection was hung up.
+    ended: Io.Event = .unset,
+    hung: std.atomic.Value(bool) = .init(false),
 
     const none = std.math.maxInt(u64);
 
@@ -125,6 +129,37 @@ pub const CoreEnd = struct {
                 if (self.stopped.load(.acquire)) return;
             }
         }
+    }
+
+    /// Ends `serveUntilHangup` from a task that must not wait.
+    pub fn hangup(self: *CoreEnd) Hangup {
+        return .{ .ctx = self, .run = hangUp };
+    }
+
+    fn hangUp(ctx: *anyopaque) void {
+        const self: *CoreEnd = @ptrCast(@alignCast(ctx));
+        self.hung.store(true, .release);
+        self.ended.set(self.io);
+    }
+
+    /// Like `serve`, but also returns once `hangup` runs, even while `in`
+    /// stays open.
+    pub fn serveUntilHangup(
+        self: *CoreEnd,
+        in: *Io.Reader,
+        core: protocol.Sink(Request, .nonblocking),
+    ) (ServeError || error{ConcurrencyUnavailable})!void {
+        var serving = try self.io.concurrent(serveThenEnd, .{ self, in, core });
+        const waited = self.ended.wait(self.io);
+        const served = serving.cancel(self.io);
+        try waited;
+        if (self.hung.load(.acquire)) return;
+        return served;
+    }
+
+    fn serveThenEnd(self: *CoreEnd, in: *Io.Reader, core: protocol.Sink(Request, .nonblocking)) ServeError!void {
+        defer self.ended.set(self.io);
+        return self.serve(in, core);
     }
 
     fn report(self: *CoreEnd, problem: []const u8, line: []const u8) void {
@@ -332,6 +367,37 @@ test "a last line that was cut is dropped" {
 
 fn refuseRequest(_: *anyopaque, _: Request) bool {
     return false;
+}
+
+/// Hangs up the connection on its first request.
+const HangingCore = struct {
+    hangup: Hangup,
+
+    fn sink(self: *HangingCore) protocol.Sink(Request, .nonblocking) {
+        return .{ .ctx = self, .sendFn = send };
+    }
+
+    fn send(ctx: *anyopaque, request: Request) bool {
+        const self: *HangingCore = @ptrCast(@alignCast(ctx));
+        request.deinit(testing.allocator);
+        self.hangup.run(self.hangup.ctx);
+        return true;
+    }
+};
+
+test "a hangup ends serving a UI whose input stays open" {
+    var fixture: CoreFixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    const pipe: TestPipe = try .open();
+    defer pipe.read.close(testing.io);
+    defer pipe.write.close(testing.io);
+    var buffer: [64]u8 = undefined;
+    var in = pipe.read.readerStreaming(testing.io, &buffer);
+    try pipe.write.writeStreamingAll(testing.io, "{\"id\":1,\"method\":\"interrupt\"}\n");
+
+    var core: HangingCore = .{ .hangup = fixture.end.hangup() };
+    try fixture.end.serveUntilHangup(&in.interface, core.sink());
 }
 
 test "refused request frees resources, reports error and closes connection" {
