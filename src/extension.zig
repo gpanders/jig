@@ -18,7 +18,6 @@ const system_prompt = @import("prompt.zig");
 const sandbox = @import("sandbox.zig");
 const shims = @import("shims.zig");
 const tools = @import("tools.zig");
-const ui_options = @import("ui/options.zig");
 const ui_status = @import("ui/status.zig");
 const dialogs = @import("ui/dialog.zig");
 const actions = @import("ui/actions.zig");
@@ -52,7 +51,6 @@ pub const functions = .{
 /// The functions of the `jig.ui` table.
 pub const ui_functions = .{
     .{ "spinner", uiSpinner },
-    .{ "tokens", uiTokens },
     .{ "select", uiSelect },
     .{ "confirm", uiConfirm },
     .{ "ask", uiAsk },
@@ -125,7 +123,6 @@ pub const Host = struct {
     abort: ?*const Latch = null,
     tool_registry: ?*const registry.Registry = null,
     /// Hash of the last UI option function error, or 0 after all functions succeed.
-    options_failure: std.atomic.Value(u64) = .init(0),
 
     const Running = struct {
         ctx: tools.Context,
@@ -1389,76 +1386,6 @@ pub const Host = struct {
             return 0;
         }
     };
-
-    /// Evaluates functions in `options` per `ui_options.Functions.evaluate`,
-    /// waiting for the Lua VM. Failed functions resolve to null and emit a
-    /// notice when the error changes.
-    pub fn evaluateOptions(
-        self: *Host,
-        arena: Allocator,
-        options: []const u8,
-        status: ui_status.Status,
-    ) error{OutOfMemory}!?ui_options.Evaluated {
-        if (std.mem.find(u8, options, function_mark_json) == null) return null;
-        var run: OptionsRun = .{ .arena = arena, .options = options, .status = status };
-        var session_buf: [64]u8 = undefined;
-        run.session = self.readSession(&session_buf);
-        var work: Job = undefined;
-        work.init(self, .render, null);
-        defer work.deinit();
-        self.runBody(&work, OptionsRun, OptionsRun.body, &run) catch {
-            const msg = work.message();
-            if (msg.len > 0 and !std.mem.eql(u8, msg, "not enough memory")) {
-                self.reportOptionsFailure(msg);
-                return null;
-            }
-            return error.OutOfMemory;
-        };
-        const failure = run.failure orelse {
-            self.options_failure.store(0, .release);
-            return .{ .json = run.json, .expires_ms = run.expires_ms };
-        };
-        self.reportOptionsFailure(failure);
-        return .{ .json = run.json, .expires_ms = run.expires_ms };
-    }
-
-    fn reportOptionsFailure(self: *Host, failure: []const u8) void {
-        const hash = std.hash.Wyhash.hash(0, failure) | 1;
-        if (self.options_failure.swap(hash, .acq_rel) != hash) {
-            self.showLine(.err, failure);
-        }
-    }
-
-    pub fn uiFunctions(self: *Host) ui_options.Functions {
-        return .{ .ctx = self, .evaluateFn = evaluateOf, .clearFn = clearOf };
-    }
-
-    fn evaluateOf(
-        ctx: ?*anyopaque,
-        arena: Allocator,
-        options: []const u8,
-        status: ui_status.Status,
-    ) error{OutOfMemory}!?ui_options.Evaluated {
-        const self: *Host = @ptrCast(@alignCast(ctx.?));
-        return self.evaluateOptions(arena, options, status);
-    }
-
-    fn clearOf(ctx: ?*anyopaque) void {
-        const self: *Host = @ptrCast(@alignCast(ctx.?));
-        var nothing: u8 = 0;
-        self.runSetUp(u8, clearFunctions, &nothing) catch |err| switch (err) {
-            // The functions stay until the next clear.
-            error.OutOfMemory => {},
-        };
-    }
-
-    fn clearFunctions(vm: *lua.Vm, _: *u8) void {
-        const next = currentFunctionsGen(vm.state) + 1;
-        c.lua_pushinteger(vm.state, next);
-        c.lua_setfield(vm.state, c.LUA_REGISTRYINDEX, functions_gen_key);
-        c.lua_createtable(vm.state, 0, 0);
-        c.lua_setfield(vm.state, c.LUA_REGISTRYINDEX, functions_key);
-    }
 
     /// Dispatches key-bound and named Lua action functions asynchronously.
     pub fn caller(self: *Host) actions.Caller {
@@ -2790,38 +2717,6 @@ fn usage(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
-/// Pushes the `ctx` that the functions of `jig.ui` get.
-fn pushContext(state: State, status: ui_status.Status) void {
-    c.lua_createtable(state, 0, 8);
-    pushNow(state, status.now_ms);
-    setString(state, "model", status.model);
-    if (status.level) |level| setString(state, "thinking", @tagName(level));
-    setString(state, "cwd", status.cwd);
-    if (status.home) |home| setString(state, "home", home);
-    if (status.activity) |activity| {
-        c.lua_createtable(state, 0, 2);
-        setString(state, "text", activity.text);
-        if (activity.progress) |percent| {
-            c.lua_pushinteger(state, percent);
-            c.lua_setfield(state, -2, "progress");
-        }
-        c.lua_setfield(state, -2, "activity");
-    }
-    pushUsage(state, status);
-    c.lua_setfield(state, -2, "usage");
-    pushHints(state, status.actions);
-    c.lua_setfield(state, -2, "actions");
-}
-
-fn uiTokens(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    var buffer: [32]u8 = undefined;
-    var writer: Io.Writer = .fixed(&buffer);
-    ui_status.writeTokens(&writer, countAt(state, 1, "jig.ui.tokens: the count")) catch unreachable;
-    lua.pushString(state, writer.buffered());
-    return 1;
-}
-
 fn uiSpinner(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const default = tools.content.default_spinner;
@@ -3058,15 +2953,6 @@ fn bindingList(state_or_null: ?State) callconv(.c) c_int {
         c.lua_rawseti(state, -2, @intCast(index));
     }
     return 1;
-}
-
-/// Pushes a list of the actions that can run now, as `ctx` holds them.
-fn pushHints(state: State, hints: []const ui_status.Hint) void {
-    c.lua_createtable(state, @intCast(hints.len), 0);
-    for (hints, 1..) |hint, index| {
-        pushHint(state, hint);
-        c.lua_rawseti(state, -2, @intCast(index));
-    }
 }
 
 fn registerAction(state_or_null: ?State) callconv(.c) c_int {
@@ -3472,178 +3358,6 @@ fn readStyle(state: State, who: []const u8) tools.content.Style {
     return style;
 }
 
-/// Lua registry key for the bidirectional table mapping UI option functions and IDs.
-const functions_key = "jig.ui.functions";
-const functions_gen_key = "jig.ui.functions_gen";
-
-/// Sentinel prefix encoding a UI option function ID as a JSON string.
-const function_mark = "\x00jig.function:";
-const function_mark_json = "\\u0000jig.function:";
-
-const FunctionRef = struct {
-    gen: c.lua_Integer,
-    number: c.lua_Integer,
-};
-
-fn currentFunctionsGen(state: State) c.lua_Integer {
-    const gen: c.lua_Integer = if (c.lua_getfield(state, c.LUA_REGISTRYINDEX, functions_gen_key) == c.LUA_TNUMBER)
-        c.lua_tointegerx(state, -1, null)
-    else
-        0;
-    c.lua_settop(state, -2);
-    return gen;
-}
-
-fn pushFunctions(state: State) void {
-    if (c.lua_getfield(state, c.LUA_REGISTRYINDEX, functions_key) == c.LUA_TTABLE) return;
-    c.lua_settop(state, -2);
-    c.lua_createtable(state, 0, 0);
-    c.lua_pushvalue(state, -1);
-    c.lua_setfield(state, c.LUA_REGISTRYINDEX, functions_key);
-}
-
-/// Encodes the Lua function at `index` as a function marker string.
-fn writeFunction(state: State, index: c_int, json: *std.json.Stringify) lua.EncodeError!void {
-    const at = c.lua_absindex(state, index);
-    const gen = currentFunctionsGen(state);
-    pushFunctions(state);
-    c.lua_pushvalue(state, at);
-    const kind = c.lua_rawget(state, -2);
-    const number: c.lua_Integer = if (kind == c.LUA_TNUMBER) c.lua_tointegerx(state, -1, null) else number: {
-        const next: c.lua_Integer = @intCast(c.lua_rawlen(state, -2) + 1);
-        c.lua_pushvalue(state, at);
-        c.lua_rawseti(state, -3, next);
-        c.lua_pushvalue(state, at);
-        c.lua_pushinteger(state, next);
-        c.lua_rawset(state, -4);
-        break :number next;
-    };
-    c.lua_settop(state, -3);
-    var buffer: [function_mark.len + 44]u8 = undefined;
-    try json.write(std.mem.print(&buffer, function_mark ++ "{d}:{d}", .{ gen, number }) catch unreachable);
-}
-
-fn functionRef(text: []const u8) ?FunctionRef {
-    if (!std.mem.startsWith(u8, text, function_mark)) return null;
-    const rest = text[function_mark.len..];
-    const sep = std.mem.findScalar(u8, rest, ':') orelse return null;
-    return .{
-        .gen = std.fmt.parseInt(c.lua_Integer, rest[0..sep], 10) catch return null,
-        .number = std.fmt.parseInt(c.lua_Integer, rest[sep + 1 ..], 10) catch return null,
-    };
-}
-
-/// Pushes the Lua function referenced by marker `text`, or nil if cleared.
-fn readFunction(state: State, text: []const u8) bool {
-    const ref = functionRef(text) orelse return false;
-    if (ref.gen != currentFunctionsGen(state)) {
-        c.lua_pushnil(state);
-        return true;
-    }
-    pushFunctions(state);
-    _ = c.lua_rawgeti(state, -1, ref.number);
-    c.lua_remove(state, -2);
-    return true;
-}
-
-/// Replaces function markers in UI options JSON with their evaluated Lua results.
-const OptionsRun = struct {
-    arena: Allocator,
-    options: []const u8,
-    status: ui_status.Status,
-    session: []const u8 = "",
-    json: []const u8 = "",
-    expires_ms: ?i64 = null,
-    /// First option function error message, or null if all succeeded.
-    failure: ?[]const u8 = null,
-
-    const max_option_depth: u8 = 64;
-
-    fn body(vm: *lua.Vm, self: *OptionsRun) void {
-        const state = vm.state;
-        const parsed = std.json.parseFromSliceLeaky(std.json.Value, self.arena, self.options, .{});
-        var value = parsed catch |err| switch (err) {
-            error.OutOfMemory => outOfMemory(state),
-            else => lua.raise(state, "the UI options are not JSON", .{}),
-        };
-        self.evaluate(state, &value, "", max_option_depth);
-        self.json = std.json.Stringify.valueAlloc(self.arena, value, .{}) catch outOfMemory(state);
-    }
-
-    fn evaluate(self: *OptionsRun, state: State, value: *std.json.Value, path: []const u8, depth: u8) void {
-        if (depth == 0) return;
-        switch (value.*) {
-            .string => |text| if (functionRef(text)) |ref| {
-                value.* = self.call(state, ref, path);
-            },
-            .array => |array| for (array.items, 1..) |*item, position| {
-                self.evaluate(
-                    state,
-                    item,
-                    self.arena.print("{s}[{d}]", .{ path, position }) catch outOfMemory(state),
-                    depth - 1,
-                );
-            },
-            .object => |object| {
-                var fields = object.iterator();
-                while (fields.next()) |field| {
-                    const key = field.key_ptr.*;
-                    const at = if (path.len == 0)
-                        key
-                    else
-                        self.arena.print("{s}.{s}", .{ path, key }) catch outOfMemory(state);
-                    self.evaluate(state, field.value_ptr, at, depth - 1);
-                }
-            },
-            else => {},
-        }
-    }
-
-    fn call(self: *OptionsRun, state: State, ref: FunctionRef, path: []const u8) std.json.Value {
-        const top = c.lua_gettop(state);
-        defer c.lua_settop(state, top);
-        if (ref.gen != currentFunctionsGen(state)) return .null;
-        pushFunctions(state);
-        if (c.lua_rawgeti(state, -1, ref.number) != c.LUA_TFUNCTION) return .null;
-        pushContext(state, self.status);
-        if (self.session.len > 0) setString(state, "session", self.session);
-        if (c.lua_pcallk(state, 1, 2, 0, 0, null) != c.LUA_OK) {
-            return self.fail(state, path, lua.string(state, -1) orelse "an error that is not a string");
-        }
-        switch (c.lua_type(state, -1)) {
-            c.LUA_TNIL => {},
-            c.LUA_TTABLE => switch (c.lua_getfield(state, -1, "expires")) {
-                c.LUA_TNIL => {},
-                c.LUA_TNUMBER => {
-                    const seconds = c.lua_tonumberx(state, -1, null);
-                    if (!std.math.isFinite(seconds)) return self.fail(state, path, "expires must be a finite number");
-                    const at: i64 = @intFromFloat(std.math.clamp(seconds * std.time.ms_per_s, 0, 1e15));
-                    self.expires_ms = @min(at, self.expires_ms orelse at);
-                },
-                else => return self.fail(state, path, "expires must be a number"),
-            },
-            else => return self.fail(state, path, "the second value must be a table"),
-        }
-        var problem: []const u8 = "";
-        const json = lua.toJson(self.arena, state, top + 2, &problem) catch |err| switch (err) {
-            error.OutOfMemory => outOfMemory(state),
-            error.Unsupported => return self.fail(state, path, problem),
-        };
-        return std.json.parseFromSliceLeaky(std.json.Value, self.arena, json, .{}) catch |err| switch (err) {
-            error.OutOfMemory => outOfMemory(state),
-            else => .null,
-        };
-    }
-
-    fn fail(self: *OptionsRun, state: State, path: []const u8, problem: []const u8) std.json.Value {
-        if (self.failure == null) {
-            const text = self.arena.print("the UI option {s} failed: {s}", .{ path, problem });
-            self.failure = text catch outOfMemory(state);
-        }
-        return .null;
-    }
-};
-
 const events = [_][:0]const u8{
     "before_request",
     "tool_call",
@@ -3853,7 +3567,7 @@ const HookRun = struct {
             error.OutOfMemory => outOfMemory(state),
             else => std.json.Value{ .object = .empty },
         };
-        lua.pushJsonWith(state, options, readFunction);
+        lua.pushJson(state, options);
         c.lua_setfield(state, 1, "options");
         self.function(state);
         c.lua_pushvalue(state, 1);
@@ -3864,7 +3578,6 @@ const HookRun = struct {
         _ = c.lua_getfield(state, 1, "options");
         var out: Io.Writer.Allocating = .init(self.arena);
         var encoder: lua.Encoder = .init(&out.writer);
-        encoder.functions = writeFunction;
         encoder.write(state, -1) catch |err| switch (err) {
             error.WriteFailed => outOfMemory(state),
             error.Unsupported => lua.raise(state, "ui.options: {s}", .{encoder.problem}),
@@ -4399,19 +4112,11 @@ pub const TestHost = struct {
         return self.made.call(ctx, self.dir.arena(), name, args_json);
     }
 
-    const Attached = struct { options: std.json.ObjectMap, expires_ms: ?i64 = null };
-
-    /// The options that the ui_attach hooks make for the TUI, with the
-    /// values of their functions for `status`.
-    fn uiOptions(self: *TestHost, status: ui_status.Status) !Attached {
+    /// The options that the ui_attach hooks make for the TUI.
+    fn uiOptions(self: *TestHost) !std.json.ObjectMap {
         const arena = self.dir.arena();
-        const ui = self.builder.registry().uiAttach(arena, .{ .name = "tui", .options_json = "{}" }, null);
-        const evaluated = try self.host.evaluateOptions(arena, ui.options_json, status);
-        const json = if (evaluated) |found| found.json else ui.options_json;
-        return .{
-            .options = (try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{})).object,
-            .expires_ms = if (evaluated) |found| found.expires_ms else null,
-        };
+        const ui = self.builder.registry().uiAttach(arena, .{ .name = "tui", .options_json = "{}" }, self.host.sink);
+        return (try std.json.parseFromSliceLeaky(std.json.Value, arena, ui.options_json, .{})).object;
     }
 
     fn lastNotice(self: *TestHost) []const u8 {
@@ -5221,20 +4926,6 @@ test "a Lua tool runs while another waits in a call of ctx.tools, from the task 
     try testing.expectEqualStrings("leaf done, leaf done", t.call("outer", "{}").text);
 }
 
-test "a function in UI options that loops fails at its deadline, and a Lua tool runs after it" {
-    var t: TestHost = undefined;
-    try t.init(.{});
-    defer t.deinit();
-    try t.loadClean(
-        \\jig.on("ui_attach", function(_, ui) ui.options.footer = function() while true do end end end)
-        \\jig.tool { name = "after", execute = function() return "ran" end }
-    );
-    const shown = try t.uiOptions(.{ .model = "m", .cwd = "/work" });
-    try testing.expectEqual(.null, std.meta.activeTag(shown.options.get("footer").?));
-    try testing.expect(std.mem.find(u8, t.lastNotice(), "timed out") != null);
-    try testing.expectEqualStrings("ran", t.call("after", "{}").text);
-}
-
 test "a Lua tool that waits in a call of ctx.tools and a Lua request that comes meanwhile both finish" {
     var t: TestHost = undefined;
     try t.init(.{});
@@ -5254,13 +4945,13 @@ test "a Lua tool that waits in a call of ctx.tools and a Lua request that comes 
     try t.builder.register(.{ .name = "read", .description = "", .parameters_json = "{}", .execute = Gate.execute });
     try t.loadClean(
         \\jig.tool { name = "outer", execute = function(ctx) return "[" .. ctx.tools.read.execute({}) .. "]" end }
-        \\jig.on("ui_attach", function(_, ui) ui.options.footer = function() return { { "meanwhile" } } end end)
+        \\jig.on("ui_attach", function(_, ui) ui.options.footer = { { "meanwhile" } } end)
     );
     var outer = try testing.io.concurrent(TestHost.call, .{ &t, "outer", "{}" });
     Gate.started.waitUncancelable(testing.io);
 
-    const shown = try t.uiOptions(.{ .model = "m", .cwd = "/work" });
-    try testing.expectEqualStrings("meanwhile", shown.options.get("footer").?.array.items[0].array.items[0].string);
+    const shown = try t.uiOptions();
+    try testing.expectEqualStrings("meanwhile", shown.get("footer").?.array.items[0].array.items[0].string);
 
     Gate.open.set(testing.io);
     try testing.expectEqualStrings("[read]", outer.await(testing.io).text);
@@ -5426,53 +5117,22 @@ test "ui_attach hooks update default UI options in order and ignore failing hook
     try testing.expectEqualStrings("the hook init.lua:10 failed in ui_attach: broken", notices.lines.items[0].text);
 }
 
-test "functions in UI options reach later ui_attach hooks and give their values with ctx" {
+test "a function in UI options fails the ui_attach hook and leaves the options as they were" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     var notices: Notices = .{};
     defer notices.deinit();
+    t.host.sink = notices.sink();
     try t.loadClean(
-        \\jig.on("ui_attach", function(_, ui)
-        \\  ui.options.footer = function(ctx) return { { ctx.model } } end
-        \\  ui.options.marks = { done = function() return "+" end }
-        \\end)
-        \\jig.on("ui_attach", function(_, ui)
-        \\  local base = ui.options.footer
-        \\  ui.options.footer = function(ctx)
-        \\    local rows = base(ctx)
-        \\    rows[2] = { ctx.cwd }
-        \\    return rows, { expires = ctx.now + 5 }
-        \\  end
-        \\  ui.options.cursor.style = function() error("broken", 0) end
-        \\end)
+        \\jig.on("ui_attach", function(_, ui) ui.options.footer = { { "kept" } } end)
+        \\jig.on("ui_attach", function(_, ui) ui.options.footer = function() end end)
     );
-    const made = t.builder.registry();
-    const arena = t.dir.arena();
-    const attaching: registry.Ui = .{ .name = "tui", .options_json = "{\"cursor\":{\"blink\":true}}" };
-    const ui = made.uiAttach(arena, attaching, notices.sink());
-    try testing.expectEqual(0, notices.lines.items.len);
-    const status: ui_status.Status = .{ .model = "fake/model", .cwd = "/work", .now_ms = 1000 };
-    for (0..2) |_| {
-        const evaluated = (try t.host.evaluateOptions(arena, ui.options_json, status)).?;
-        try testing.expectEqual(6000, evaluated.expires_ms);
-        const options = try std.json.parseFromSliceLeaky(std.json.Value, arena, evaluated.json, .{});
-        const footer = options.object.get("footer").?.array.items;
-        try testing.expectEqualStrings("fake/model", footer[0].array.items[0].string);
-        try testing.expectEqualStrings("/work", footer[1].array.items[0].string);
-        try testing.expectEqualStrings("+", options.object.get("marks").?.object.get("done").?.string);
-        const cursor = options.object.get("cursor").?.object;
-        try testing.expect(cursor.get("blink").?.bool);
-        try testing.expectEqual(.null, std.meta.activeTag(cursor.get("style").?));
-    }
-    // If a function fails, the value is null and its error is reported once.
-    try testing.expectEqual(1, t.host.notices.items.len);
-    try testing.expectEqualStrings("the UI option cursor.style failed: broken", t.lastNotice());
-    try testing.expectEqual(null, try t.host.evaluateOptions(arena, "{\"cursor\":{\"blink\":true}}", status));
-
-    // The next UI's hooks make functions of their own.
-    t.host.uiFunctions().clear();
-    try testing.expectEqual(null, (try t.host.evaluateOptions(arena, ui.options_json, status)).?.expires_ms);
+    const shown = try t.uiOptions();
+    try testing.expectEqualStrings("kept", shown.get("footer").?.array.items[0].array.items[0].string);
+    try testing.expectEqual(1, notices.lines.items.len);
+    const problem = "a function, a thread or a userdata has no JSON form";
+    try testing.expectStringEndsWith(notices.lines.items[0].text, problem);
 }
 
 test "a hook waits for a command while other Lua code runs" {
@@ -6695,32 +6355,6 @@ test "example extensions load and run their tools and hooks" {
     try testing.expectStringStartsWith(t.lastNotice(), "the run took ");
 }
 
-fn expectRows(expected: []const []const []const u8, rows: std.json.Value) !void {
-    try testing.expectEqual(expected.len, rows.array.items.len);
-    for (expected, rows.array.items) |expected_row, row| try expectRow(expected_row, row);
-}
-
-/// Expects the segments of `row` to have the text of `expected`, without
-/// the frames of spinners.
-fn expectRow(expected: []const []const u8, row: std.json.Value) !void {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    try testing.expectEqual(expected.len, row.array.items.len);
-    for (expected, row.array.items) |text, segment| {
-        var out: std.ArrayList(u8) = .empty;
-        const single = segment == .array and segment.array.items.len == 2 and segment.array.items[1] == .object;
-        const spans: []const std.json.Value = if (segment == .array and !single) segment.array.items else &.{segment};
-        for (spans) |span| {
-            if (span == .string) {
-                try out.appendSlice(arena_state.allocator(), span.string);
-            } else if (span.array.items.len < 2 or span.array.items[1].object.get("spinner") == null) {
-                try out.appendSlice(arena_state.allocator(), span.array.items[0].string);
-            }
-        }
-        try testing.expectEqualStrings(text, out.items);
-    }
-}
-
 test "spinner concatenates with text and chains into segments" {
     var t: TestHost = undefined;
     try t.init(.{});
@@ -6735,8 +6369,8 @@ test "spinner concatenates with text and chains into segments" {
         \\assert(not pcall(function() return spinner .. true end))
         \\jig.on("ui_attach", function(_, ui) ui.options.editor = { top = { longer } } end)
     );
-    const shown = try t.uiOptions(.{ .model = "m", .cwd = "/" });
-    const segment = shown.options.get("editor").?.object.get("top").?.array.items[0].array.items;
+    const shown = try t.uiOptions();
+    const segment = shown.get("editor").?.object.get("top").?.array.items[0].array.items;
     try testing.expectEqual(5, segment.len);
     const spinner = segment[1].array.items;
     try testing.expectEqualStrings(tools.content.default_spinner.text, spinner[0].string);
@@ -6756,18 +6390,6 @@ test "a spinner takes its own frames and interval, which must be sound" {
         \\  interval = "1" } }) do
         \\  assert(not pcall(jig.ui.spinner, bad))
         \\end
-    );
-}
-
-test "jig.ui.tokens writes a count of tokens as the TUI does" {
-    var t: TestHost = undefined;
-    try t.init(.{});
-    defer t.deinit();
-    try t.loadClean(
-        \\for count, text in pairs({ [0] = "0", [999] = "999", [1200] = "1.2k", [12000] = "12k", [1048576] = "1M" }) do
-        \\  assert(jig.ui.tokens(count) == text, jig.ui.tokens(count))
-        \\end
-        \\assert(not pcall(jig.ui.tokens, -1) and not pcall(jig.ui.tokens, "many"))
     );
 }
 
@@ -6842,9 +6464,6 @@ test "callbacks receive context with time, cwd, session and model" {
         \\local function see(name, ctx)
         \\  seen[name] = string.format("%s %s %s %s %s", ctx.cwd, ctx.session, ctx.now > 1.7e9, ctx.model, ctx.thinking)
         \\end
-        \\jig.on("ui_attach", function(_, ui)
-        \\  ui.options.footer = function(ctx) return { { tostring(ctx.now) .. " " .. ctx.session } } end
-        \\end)
         \\jig.on("before_request", function(ctx) see("before_request", ctx) end)
         \\jig.on("tool_call", function(ctx) see("tool_call", ctx) end)
         \\jig.on("tool_result", function(ctx) see("tool_result", ctx) end)
@@ -6855,8 +6474,6 @@ test "callbacks receive context with time, cwd, session and model" {
         \\  renderresult = function(ctx, result) see("renderresult", ctx) return result.text end,
         \\}
     );
-    const shown = try t.uiOptions(.{ .model = "m", .cwd = "/", .now_ms = 1_700_000_000_500 });
-    try expectRows(&.{&.{"1700000000.5 s1"}}, shown.options.get("footer").?);
     // A run has its own model, such as the model of a subagent.
     t.dir.metadata = .{ .session = "s1", .model = "local/small" };
     try testing.expectEqualStrings("ok", t.call("clock", "{}").text);
@@ -6870,46 +6487,6 @@ test "callbacks receive context with time, cwd, session and model" {
         \\  assert(seen[name] == "/work s1 true cloud/big high", name .. ": " .. tostring(seen[name]))
         \\end
     , "=test");
-}
-
-test "a function in UI options that fails gives one notice for each message" {
-    var t: TestHost = undefined;
-    try t.init(.{});
-    defer t.deinit();
-    var notices: Notices = .{};
-    defer notices.deinit();
-    t.host.sink = notices.sink();
-    const status: ui_status.Status = .{ .model = "m", .cwd = "/" };
-
-    try t.loadClean(
-        \\outcome = function() error("no footer", 0) end
-        \\jig.on("ui_attach", function(_, ui) ui.options.footer = function(ctx) return outcome(ctx) end end)
-    );
-    _ = try t.uiOptions(status);
-    _ = try t.uiOptions(status);
-    try testing.expectEqual(1, notices.lines.items.len);
-    try testing.expectEqualStrings("the UI option footer failed: no footer", notices.lines.items[0].text);
-
-    const wrong = [_]struct { []const u8, []const u8 }{
-        .{ "outcome = function() return {}, { expires = 'soon' } end", "expires must be a number" },
-        .{ "outcome = function() return {}, { expires = 0/0 } end", "expires must be a finite number" },
-        .{ "outcome = function() return {}, 1 end", "the second value must be a table" },
-        .{ "outcome = function() return { print } end", "a function, a thread or a userdata has no JSON form" },
-        .{ "outcome = function() return {}, { expires = math.huge } end", "expires must be a finite number" },
-    };
-    for (wrong, 2..) |case, count| {
-        try t.loadClean(case[0]);
-        try testing.expectEqual(.null, std.meta.activeTag((try t.uiOptions(status)).options.get("footer").?));
-        try testing.expectEqual(count, notices.lines.items.len);
-        try testing.expectStringEndsWith(notices.lines.items[count - 1].text, case[1]);
-    }
-
-    // A function that returns a value ends it, and the same mistake is news again after it.
-    try t.loadClean("outcome = function() return {} end");
-    _ = try t.uiOptions(status);
-    try t.loadClean("outcome = function() return {}, 1 end");
-    _ = try t.uiOptions(status);
-    try testing.expectEqual(wrong.len + 2, notices.lines.items.len);
 }
 
 const FakeActor = struct {
@@ -7918,7 +7495,7 @@ test "sandbox command function receives command and call, yields on wait, and st
     const sleep_ready = try Io.Dir.path.join(arena, &.{ t.dir.root, "sleep_ready" });
 
     try t.loadClean(try arena.print(
-        \\jig.on("ui_attach", function(_, ui) ui.options.footer = function() return {{ {{ "alive" }} }} end end)
+        \\jig.on("ui_attach", function(_, ui) ui.options.footer = {{ {{ "alive" }} }} end)
         \\jig.sandbox = {{
         \\  commands = {{
         \\    jj = function(_, run)
@@ -7992,7 +7569,7 @@ test "sandbox command function receives command and call, yields on wait, and st
         &live,
     });
     try waitFile(ready);
-    _ = try t.uiOptions(.{ .model = "m", .cwd = t.dir.root });
+    _ = try t.uiOptions();
     try Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = go, .data = "go" });
     try testing.expectEqualStrings("ok:7", (try waiting.await(testing.io)).?.deny);
 

@@ -1,7 +1,6 @@
 const std = @import("std");
 
 const provider = @import("../provider.zig");
-const trace = @import("../trace.zig");
 const models = @import("../models.zig");
 const tools = @import("../tools.zig");
 const Registry = @import("../registry.zig").Registry;
@@ -116,8 +115,6 @@ pub const Core = struct {
     /// The actions that the scheduler passes to the running call.
     actions: tools.Actions,
     actions_buffer: [4]u8 = undefined,
-    /// Computes the values of the functions in the options of a UI.
-    functions: ui_options.Functions,
     retry: RetryPolicy = .{},
     outbox_bytes: u32,
     /// Guards the models and the fields that name it.
@@ -187,8 +184,6 @@ pub const Core = struct {
         attached: Attached,
         /// The scheduler ends once its work ended.
         end,
-        /// A paint ended. The scheduler owns it.
-        painted: Painted,
         /// A function of a key ended.
         key_ended,
         /// A handler of a dialog handled its reply.
@@ -204,10 +199,6 @@ pub const Core = struct {
         arena: ?*std.heap.ArenaAllocator,
         name: []const u8 = "",
         options: []const u8 = "",
-        /// The options with their functions. Null when they hold none.
-        functions: ?[]const u8 = null,
-        /// When a value of a function may change, in ms since the epoch.
-        expires_ms: ?i64 = null,
         actions: []const actions.UiAction = &.{},
         notes: []const Notes.Note = &.{},
 
@@ -244,28 +235,11 @@ pub const Core = struct {
         name: []const u8,
         options: []const u8,
         actions: []const actions.UiAction,
-        /// The state of the session, for the functions in the options.
-        paint: *PaintJob,
 
         pub fn deinit(self: Attach, gpa: std.mem.Allocator) void {
             gpa.free(self.name);
             gpa.free(self.options);
             actions.freeUiActions(gpa, self.actions);
-            self.paint.deinit(gpa);
-        }
-    };
-
-    pub const Painted = struct {
-        /// The outbox of the UI whose options were evaluated.
-        seq: u32,
-        /// The options with the values of their functions. Null when memory
-        /// ran out.
-        options: ?[]const u8,
-        /// When a value may change, in ms since the epoch.
-        expires_ms: ?i64,
-
-        pub fn deinit(self: Painted, gpa: std.mem.Allocator) void {
-            if (self.options) |options| gpa.free(options);
         }
     };
 
@@ -328,9 +302,6 @@ pub const Core = struct {
         restart: ?Restart = null,
         /// Startup notices sent to every attaching UI. Must outlive the core.
         notices: []const Notice = &.{},
-        /// Computes the values of the functions in the options of a UI.
-        /// Pointed-to state must outlive the core.
-        functions: ui_options.Functions = .none,
         /// The key bindings. Must outlive the core.
         bindings: *actions.Bindings,
         /// The values that extensions publish. Must outlive the core.
@@ -519,7 +490,6 @@ pub const Core = struct {
             .inbox = .init(&self.doorbell, &self.inbox_buffer),
             .events = .init(&self.doorbell, &self.events_buffer),
             .actions = .init(&self.actions_buffer),
-            .functions = options.functions,
             .retry = options.retry,
             .outbox_bytes = options.outbox_bytes,
             .bindings = options.bindings,
@@ -707,7 +677,6 @@ pub const Core = struct {
                 .err => |msg| self.gpa.free(msg),
             },
             .dialog_close, .catalog, .models, .compacting => {},
-            .painted => |painted| painted.deinit(self.gpa),
             .key_ended, .delivered, .outbox => {},
         };
         self.bindings.changed = null;
@@ -1035,37 +1004,6 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .dialog_close = id }) catch unreachable;
     }
 
-    /// Self-contained snapshot handed from `Scheduler` to `paintWorker`.
-    pub const PaintJob = struct {
-        arena: std.heap.ArenaAllocator,
-        status: ui_status.Status,
-        /// The outbox of the UI.
-        seq: u32 = 0,
-        /// The options with their functions.
-        options: []const u8 = "",
-
-        pub fn deinit(self: *PaintJob, gpa: std.mem.Allocator) void {
-            self.arena.deinit();
-            gpa.destroy(self);
-        }
-    };
-
-    /// Evaluates the functions in the options of `job` and sends the scheduler
-    /// the result. Owns `job` and frees it before returning.
-    pub fn paintWorker(self: *Core, job: *PaintJob) void {
-        defer job.deinit(self.gpa);
-        const span = trace.begin("agent.paint");
-        defer span.end();
-        var painted: Painted = .{ .seq = job.seq, .options = null, .expires_ms = null };
-        if (self.functions.evaluate(job.arena.allocator(), job.options, job.status)) |evaluated| {
-            if (evaluated) |found| {
-                painted.options = self.gpa.dupe(u8, found.json) catch null;
-                painted.expires_ms = found.expires_ms;
-            }
-        } else |_| {}
-        self.events.putUncancelable(self.io, .{ .painted = painted }) catch unreachable;
-    }
-
     /// Runs the ui_attach hooks of `attach` and sends the scheduler what they
     /// made. Runs on a task of its own, which the scheduler started.
     pub fn attachWorker(self: *Core, attach: Attach) void {
@@ -1080,14 +1018,12 @@ pub const Core = struct {
         const arena = self.gpa.create(std.heap.ArenaAllocator) catch return .{ .seq = seq, .arena = null };
         arena.* = .init(self.gpa);
         var notes: Notes = .{ .arena = arena.allocator() };
-        self.functions.clear();
         const changed = self.registry.uiAttach(
             notes.arena,
             .{ .name = name, .options_json = attach.options },
             notes.notify(),
         );
-        const evaluated = self.functions.evaluate(notes.arena, changed.options_json, attach.paint.status) catch null;
-        const options = if (evaluated) |found| found.json else changed.options_json;
+        const options = changed.options_json;
         const unknown = ui_options.unknown(notes.arena, attach.options, options) catch &.{};
         for (unknown) |path| notes.add(
             .err,
@@ -1099,8 +1035,6 @@ pub const Core = struct {
             .arena = arena,
             .name = notes.arena.dupe(u8, name) catch "",
             .options = notes.arena.dupe(u8, options) catch "",
-            .functions = if (evaluated != null) notes.arena.dupe(u8, changed.options_json) catch null else null,
-            .expires_ms = if (evaluated) |found| found.expires_ms else null,
             .actions = actions.dupeUiActions(notes.arena, attach.actions) catch &.{},
             .notes = notes.list.items,
         };
@@ -1356,9 +1290,6 @@ pub const Core = struct {
 
     /// How many prompts can wait while the core is busy.
     pub const max_queued = 8;
-
-    /// The least time between two evaluations of the functions in UI options.
-    pub const min_refresh_ms = 100;
 };
 
 /// Notices that the scheduler sends once a UI can get them.
@@ -1449,49 +1380,6 @@ fn testOptions(providers: []const Core.NamedProvider) Core.Options {
         .retry = .{ .base_delay_ms = 0, .jitter = false },
     };
 }
-/// Options of the form `{"footer":"N"}`, where N counts the evaluations.
-/// The first two expire at once. Options without "fn" hold no function.
-const CountingFunctions = struct {
-    count: u32 = 0,
-
-    fn functions(self: *CountingFunctions) ui_options.Functions {
-        return .{ .ctx = self, .evaluateFn = evaluate };
-    }
-
-    fn evaluate(
-        ctx: ?*anyopaque,
-        arena: std.mem.Allocator,
-        options: []const u8,
-        status: ui_status.Status,
-    ) error{OutOfMemory}!?ui_options.Evaluated {
-        const self: *CountingFunctions = @ptrCast(@alignCast(ctx.?));
-        if (std.mem.find(u8, options, "fn") == null) return null;
-        self.count += 1;
-        return .{
-            .json = try arena.print("{{\"footer\":\"{d}\"}}", .{self.count}),
-            .expires_ms = if (self.count < 3) status.now_ms else null,
-        };
-    }
-};
-
-test "the functions in the options of a UI give new values when they expire, though nothing changed" {
-    var counting: CountingFunctions = .{};
-    var options = testOptions(&.{});
-    options.functions = counting.functions();
-    var next: EventLog = .{ .skip = helpers.isActionState };
-    defer next.deinit();
-    var harness: Harness = undefined;
-    try harness.initOptions(&.{}, options);
-    defer harness.deinit();
-
-    const response = try harness.reattach(&next, "{\"footer\":\"fn\"}");
-    try testing.expectEqualStrings("{\"footer\":\"1\"}", response.result.attach.options.text);
-    try expectOptions(&next, "{\"footer\":\"3\"}");
-    try testing.expectEqual(2, next.count(.options));
-    try harness.sendFrom(next.sink(), .detach);
-    try next.waitFor(.response, 2);
-}
-
 test "published values reach the UI as they change and in the attach snapshot" {
     var vars: Vars = .init(testing.allocator, testing.io);
     defer vars.deinit();
@@ -1515,23 +1403,6 @@ test "published values reach the UI as they change and in the attach snapshot" {
     try testing.expectEqualStrings("{\"branch\":\"main\",\"count\":1}", response.result.attach.vars.text);
     try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
-}
-
-/// Waits until the last options that `log` got are `json`.
-fn expectOptions(log: *EventLog, json: []const u8) !void {
-    while (true) {
-        log.collect();
-        var last: ?[]const u8 = null;
-        for (log.events.items) |event| switch (event) {
-            .options => |options| last = options.text,
-            else => {},
-        };
-        if (last) |options| if (std.mem.eql(u8, options, json)) return;
-        log.waitFor(.options, log.count(.options) + 1) catch {
-            std.debug.print("the last options: {s}\n", .{last orelse "none"});
-            return error.Timeout;
-        };
-    }
 }
 
 /// Waits until the last status that `log` got shows the activity `text`, or
@@ -6845,89 +6716,6 @@ test "tool activity text reaches current and attaching UIs without persisting ac
     try testing.expect(harness.core.trigger("interrupt"));
     try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
-}
-
-test "activity text stays valid while options are evaluated concurrently with an update" {
-    const PausingFunctions = struct {
-        const Self = @This();
-        paused: std.Io.Event = .unset,
-        go: std.Io.Event = .unset,
-        observed: ?[]const u8 = null,
-        gpa: std.mem.Allocator,
-
-        fn evaluate(
-            ctx: ?*anyopaque,
-            arena: std.mem.Allocator,
-            _: []const u8,
-            status: ui_status.Status,
-        ) error{OutOfMemory}!?ui_options.Evaluated {
-            const self: *Self = @ptrCast(@alignCast(ctx.?));
-            const text = if (status.activity) |activity| activity.text else "idle";
-            if (!self.paused.isSet() and std.mem.eql(u8, text, "First step")) {
-                self.paused.set(testing.io);
-                self.go.waitUncancelable(testing.io);
-                // The snapshot holds its text after the activity changed.
-                self.observed = try self.gpa.dupe(u8, status.activity.?.text);
-            }
-            return .{ .json = try arena.print("{{\"editor\":\"{s}\"}}", .{text}) };
-        }
-    };
-    const Stepping = struct {
-        const Self = @This();
-        second: std.Io.Event = .unset,
-        done: std.Io.Event = .unset,
-
-        fn execute(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
-            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-            if (ctx.activity) |activity| activity.set(activity.ctx, "First step");
-            self.second.waitUncancelable(testing.io);
-            if (ctx.activity) |activity| activity.set(activity.ctx, "Second step");
-            self.done.waitUncancelable(testing.io);
-            return tools.plainResult(arena, "ok", false);
-        }
-    };
-
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    var stepping: Stepping = .{};
-    var pausing: PausingFunctions = .{ .gpa = testing.allocator };
-    defer if (pausing.observed) |text| testing.allocator.free(text);
-    var builder: Registry.Builder = try .init(arena_state.allocator());
-    try builder.register(.{
-        .name = "status",
-        .description = "",
-        .parameters_json = "{\"type\":\"object\"}",
-        .ctx = &stepping,
-        .execute = Stepping.execute,
-    });
-    const registry = builder.registry();
-    var options = testOptions(&.{});
-    options.registry = &registry;
-    options.functions = .{ .ctx = &pausing, .evaluateFn = PausingFunctions.evaluate };
-    var next: EventLog = .{};
-    defer next.deinit();
-    var harness: Harness = undefined;
-    try harness.initOptions(&.{
-        .{ .calls = &.{toolCall("call-1", "status", "{}")}, .finish = .tool_calls },
-        .{ .text = &.{"done"} },
-    }, options);
-    defer harness.deinit();
-    defer pausing.go.set(testing.io);
-    defer stepping.second.set(testing.io);
-    defer stepping.done.set(testing.io);
-    _ = try harness.reattach(&next, "{}");
-
-    try harness.sendFrom(next.sink(), .{ .submit = try testing.allocator.dupe(u8, "go") });
-    try pausing.paused.waitTimeout(testing.io, within);
-    stepping.second.set(testing.io);
-    try expectActivity(&next, "Second step");
-    pausing.go.set(testing.io);
-    try expectOptions(&next, "{\"editor\":\"Second step\"}");
-    try testing.expectEqualStrings("First step", pausing.observed.?);
-    stepping.done.set(testing.io);
-    try next.waitForRunEnds(1);
-    try harness.sendFrom(next.sink(), .detach);
-    try next.waitFor(.response, next.count(.response) + 1);
 }
 
 test "a UI that attaches during a run gets the activity, and a repeated activity is sent once" {

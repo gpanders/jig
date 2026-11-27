@@ -1396,7 +1396,7 @@ test "the built jig freezes Lua tool and hook registration after init" {
     return error.TestUnexpectedResult;
 }
 
-test "built jig gives the values of the functions in UI options" {
+test "built jig runs the ui_attach hooks on the options of a UI" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1410,18 +1410,14 @@ test "built jig gives the values of the functions in UI options" {
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.model = "fake"
         \\jig.on("ui_attach", function(_, ui)
-        \\  local base = ui.options.footer[1][1]
-        \\  ui.options.footer = function(ctx)
-        \\    local usage = jig.usage().output == ctx.usage.output and "same" or "other"
-        \\    return { { ctx.model .. " " .. base .. " " .. usage } }
-        \\  end
+        \\  ui.options.footer = { { ui.options.footer[1][1] .. " changed" } }
         \\end)
     });
     const environ = try testEnviron(arena, tmp.dir);
 
     for ([_]struct { []const []const u8, []const u8 }{
         .{ &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, "{\"footer\":[[\"default\"]]}" },
-        .{ &.{ exe, "--stdio", "--no-session" }, "{\"footer\":[[\"fake/fake default same\"]]}" },
+        .{ &.{ exe, "--stdio", "--no-session" }, "{\"footer\":[[\"default changed\"]]}" },
     }) |case| {
         var messages: Messages = .{};
         defer messages.deinit();

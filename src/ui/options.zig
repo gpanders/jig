@@ -2,48 +2,6 @@
 
 const std = @import("std");
 
-const ui_status = @import("status.zig");
-
-/// Computes the values of the functions that `ui_attach` hooks put in the
-/// options of a UI.
-pub const Functions = struct {
-    ctx: ?*anyopaque = null,
-    evaluateFn: ?*const fn (
-        ctx: ?*anyopaque,
-        arena: std.mem.Allocator,
-        options: []const u8,
-        status: ui_status.Status,
-    ) error{OutOfMemory}!?Evaluated = null,
-    clearFn: ?*const fn (ctx: ?*anyopaque) void = null,
-
-    pub const none: Functions = .{};
-
-    /// `options` with the value of each function in place of the function,
-    /// in `arena`. Null when `options` holds no function.
-    pub fn evaluate(
-        self: Functions,
-        arena: std.mem.Allocator,
-        options: []const u8,
-        status: ui_status.Status,
-    ) error{OutOfMemory}!?Evaluated {
-        const call = self.evaluateFn orelse return null;
-        return call(self.ctx, arena, options, status);
-    }
-
-    /// Forgets the functions of the options before. Call it before the
-    /// hooks of the next UI run.
-    pub fn clear(self: Functions) void {
-        if (self.clearFn) |call| call(self.ctx);
-    }
-};
-
-pub const Evaluated = struct {
-    json: []const u8,
-    /// When a value may change, in ms since the epoch. Null when it changes
-    /// only with the status.
-    expires_ms: ?i64 = null,
-};
-
 /// The paths of the keys in `options` that `defaults` does not have, such as
 /// `cursor.shape`. Only objects in both are compared. Invalid JSON has no
 /// unknown keys.

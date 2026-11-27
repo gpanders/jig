@@ -62,28 +62,7 @@ Each mark is a span one cell wide and uses the default color for its kind unless
 
 ### Values that change
 
-Any option value can be a function. Jig calls it with `ctx` and sends its result to the UI in place of the function. A function can return a second value, `{ expires = unix_seconds }`. Jig then calls the function again at that time, with a minimum delay of 0.1 seconds.
-
-```lua
-jig.on("ui_attach", function(_, event)
-  if event.name ~= "tui" then return end
-  event.options.cursor.blink = function(ctx) return ctx.activity ~= nil end
-end)
-```
-
-`ctx` has these fields:
-
-- `now`: Unix time in seconds (with fraction)
-- `cwd`, `home` (`nil` if unknown), `session` (`nil` if unsaved)
-- `model`: `"provider/name"`, or `""` when no model is usable
-- `thinking`: current level, or `nil` for models without thinking
-- `activity`: `{ text, progress? }` while active, or `nil` when idle
-- `usage`: same structure as `jig.usage()`
-- `actions`: flat list of currently available core and tool actions as `{ name, label, description?, key? }` entries (excludes extension actions and `trigger`)
-
-Jig calls each function again when a field of `ctx` other than `now` changes. Do not depend on other state that changes. Jig sends the options again only when a value changes. Failed functions resolve to `nil` and emit a notice.
-
-A later hook sees the function. Call it to extend its value.
+Options are data. A function in the options fails the `ui_attach` hook. To show a value that changes, use a template in `footer` or `editor`, such as `${run.started|elapsed}` (see [Templates](#templates)). To show a value of your own, publish it with `jig.var` and insert it with `$var.name`.
 
 ## Footer and editor borders
 
@@ -141,28 +120,14 @@ jig.on("ui_attach", function(_, event)
 end)
 ```
 
-Combine templates with a Lua function when you need timers or custom state:
-
-```lua
-jig.on("ui_attach", function(_, event)
-  if event.name ~= "tui" then return end
-  local activity = event.options.editor.top[1]
-  event.options.editor.top[1] = function(ctx)
-    if not ctx.activity then return activity end
-    return activity .. "(busy) "
-  end
-end)
-```
-
 More examples:
 
 - [examples/tui/footer.lua](../examples/tui/footer.lua) adds the cache hit rate to the footer.
 - [examples/tui/editor.lua](../examples/tui/editor.lua) adds the run time to the editor's top border.
 
-These functions help to make segments:
+This function helps to make segments:
 
 - `jig.ui.spinner(opts?)` returns an animated span that supports `..` concatenation with strings, spans, and segments. Pass `{ frames = { "◐", "◓", "◑", "◒" }, interval = 0.1 }` to customize frames and speed (`interval` from `0.05` to `60` seconds).
-- `jig.ui.tokens(count)` formats a token count as the TUI does, such as `"1.2k"`.
 
 ## Dialogs
 

@@ -1,4 +1,4 @@
-//! Session state snapshot exposed to UIs and Lua option functions.
+//! The state of a session as UIs show it.
 
 const std = @import("std");
 

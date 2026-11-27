@@ -59,22 +59,10 @@ compacting: bool = false,
 stopping: bool = false,
 /// The core stops. The scheduler ends once its work ended.
 ending: bool = false,
-/// The worker tasks that the scheduler started (runs, jobs, painting, and UI attach).
+/// The worker tasks that the scheduler started (runs, jobs and UI attach).
 workers: std.Io.Group = .init,
 /// The workers that have not told that they ended.
 working: u32 = 0,
-/// A worker evaluates the functions in the options of the UI.
-painting: bool = false,
-/// The state changed while a worker painted.
-paint_again: bool = false,
-/// When a value of a function in the options may change, so the scheduler
-/// paints again.
-refresh_at: ?std.Io.Clock.Timestamp = null,
-/// The options of the attached UI with their functions. Null when they
-/// hold none.
-option_functions: ?[]const u8 = null,
-/// The options that the attached UI has.
-shown_options: []const u8 = "",
 /// The functions of keys that run.
 keys: u32 = 0,
 /// The replies that handlers of dialogs, other than those of the core, have
@@ -188,15 +176,13 @@ pub fn main(core: *Core, root: Session) void {
     defer self.agents.deinit();
     std.debug.assert(self.display.current() == null);
     defer self.streaming.deinit(core.gpa);
-    defer if (self.option_functions) |options| core.gpa.free(options);
-    defer core.gpa.free(self.shown_options);
     defer self.open_dialogs.deinit(core.gpa);
     defer actions.freeList(core.gpa, self.custom_actions);
     self.refreshCustomActions();
     self.publish();
     while (self.goesOn()) {
         const queues = .{ .requests = &core.inbox, .events = &core.events };
-        const taken = core.doorbell.select(core.io, queues, self.nextDeadline()) catch |err| switch (err) {
+        const taken = core.doorbell.select(core.io, queues, null) catch |err| switch (err) {
             error.Canceled => unreachable,
         };
         const next = switch (taken) {
@@ -204,10 +190,7 @@ pub fn main(core: *Core, root: Session) void {
                 self.handle(request);
                 continue;
             },
-            .timeout => {
-                self.timersExpired();
-                continue;
-            },
+            .timeout => unreachable,
             .events => |event| event,
         };
         switch (next) {
@@ -256,7 +239,6 @@ pub fn main(core: *Core, root: Session) void {
             },
             .delivered => self.deliveries -= 1,
             .outbox => |report| self.outboxNews(report.seq, report.news),
-            .painted => |done| self.finishPaint(done),
             .wake => |event| self.wake(event),
             .chosen => {
                 const selected = self.selection();
@@ -268,7 +250,6 @@ pub fn main(core: *Core, root: Session) void {
                 self.sendBindings();
                 self.refreshCustomActions();
                 self.publish();
-                self.repaint();
             },
             .published => if (core.vars) |vars| {
                 if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
@@ -377,11 +358,6 @@ fn resync(self: *Scheduler) void {
     self.greet(true);
     self.sendBindings();
     self.sendSession();
-    if (self.shown_options.len > 0) {
-        if (self.core.gpa.dupe(u8, self.shown_options)) |copy| {
-            self.send(.{ .options = .{ .text = copy } });
-        } else |_| {}
-    }
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
     self.announce(self.selection());
     if (self.core.vars) |vars| if (vars.snapshot(self.core.gpa)) |all| {
@@ -408,7 +384,6 @@ fn openOutbox(self: *Scheduler, sink: UiSink, seq: u32) ?*Outbox {
 fn detachUi(self: *Scheduler) *Outbox {
     const outbox = self.ui.?;
     self.ui = null;
-    self.refresh_at = null;
     self.cancelDialogs();
     return outbox;
 }
@@ -430,26 +405,7 @@ fn showActivity(self: *Scheduler) void {
         } else if (self.running) .{ .text = self.activity_text orelse "Working" } else null,
     };
     const now = std.Io.Clock.awake.now(core.io).toMilliseconds();
-    if (self.display.update(now, wanted).changed) {
-        self.sendStatus();
-        self.repaint();
-    }
-}
-
-fn fromNow(io: std.Io, delay_ms: i64) std.Io.Clock.Timestamp {
-    return .fromNow(io, .{ .raw = .fromMilliseconds(delay_ms), .clock = .awake });
-}
-
-fn nextDeadline(self: *const Scheduler) ?std.Io.Clock.Timestamp {
-    return self.refresh_at;
-}
-
-fn timersExpired(self: *Scheduler) void {
-    const now = std.Io.Clock.awake.now(self.core.io).nanoseconds;
-    if (self.refresh_at) |at| if (at.raw.nanoseconds <= now) {
-        self.refresh_at = null;
-        self.repaint();
-    };
+    if (self.display.update(now, wanted).changed) self.sendStatus();
 }
 
 fn blockedReason(self: *const Scheduler) ?protocol.Status.Reason {
@@ -476,103 +432,6 @@ fn showRun(self: *Scheduler) void {
     self.sendStatus();
 }
 
-/// Has the functions in the options of the UI evaluated again on a worker.
-/// A paint that comes while one runs makes one more after it.
-fn repaint(self: *Scheduler) void {
-    if (self.painting) {
-        self.paint_again = true;
-        return;
-    }
-    if (self.ending) return;
-    const outbox = self.ui orelse return;
-    const options = self.option_functions orelse return;
-    const core = self.core;
-    const job = self.makePaintJob() catch return;
-    job.seq = outbox.seq;
-    job.options = job.arena.allocator().dupe(u8, options) catch {
-        job.deinit(core.gpa);
-        return;
-    };
-    // Without a task, the options stay as they are.
-    self.workers.concurrent(core.io, Core.paintWorker, .{ core, job }) catch {
-        job.deinit(core.gpa);
-        return;
-    };
-    self.working += 1;
-    self.painting = true;
-}
-
-fn makePaintJob(self: *Scheduler) std.mem.Allocator.Error!*Core.PaintJob {
-    const core = self.core;
-    const job = try core.gpa.create(Core.PaintJob);
-    job.arena = .init(core.gpa);
-    errdefer job.deinit(core.gpa);
-    const arena = job.arena.allocator();
-    const now = core.chosen();
-    const level: ?models.Level = if (now) |known| if (models.reasons(known.entry))
-        known.selection.level
-    else
-        null else null;
-    var status: ui_status.Status = .{
-        .model = if (now) |known| try arena.dupe(u8, known.name) else "",
-        .level = level,
-        .cwd = try arena.dupe(u8, core.cwd),
-        .home = if (core.home) |home| try arena.dupe(u8, home) else null,
-        .now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(core.io).nanoseconds, std.time.ns_per_ms)),
-    };
-    try core.fillUsage(arena, &status);
-    status.actions = try core.statusActions(arena);
-    if (self.display.current()) |activity| {
-        status.activity = .{
-            .text = try arena.dupe(u8, activity.text),
-            .progress = activity.progress,
-        };
-    }
-    job.status = status;
-    return job;
-}
-
-/// A worker evaluated the functions in the options of the UI.
-fn finishPaint(self: *Scheduler, done: Core.Painted) void {
-    const gpa = self.core.gpa;
-    defer done.deinit(gpa);
-    self.working -= 1;
-    self.painting = false;
-    self.refresh_at = null;
-    if (self.paint_again) {
-        self.paint_again = false;
-        self.repaint();
-        if (self.painting) return;
-    }
-    const outbox = self.ui orelse return;
-    if (outbox.seq != done.seq) return;
-    if (done.options) |options| if (!std.mem.eql(u8, options, self.shown_options)) {
-        self.showOptions(options) catch return;
-    };
-    self.refreshAt(done.expires_ms);
-}
-
-/// Sends `options` to the UI, which has them from now on.
-fn showOptions(self: *Scheduler, options: []const u8) std.mem.Allocator.Error!void {
-    const gpa = self.core.gpa;
-    const kept = try gpa.dupe(u8, options);
-    errdefer gpa.free(kept);
-    const sent = try gpa.dupe(u8, options);
-    gpa.free(self.shown_options);
-    self.shown_options = kept;
-    self.send(.{ .options = .{ .text = sent } });
-}
-
-/// Paints again at `expires`, in ms since the epoch, or not before
-/// `Core.min_refresh_ms` from now.
-fn refreshAt(self: *Scheduler, expires: ?i64) void {
-    const io = self.core.io;
-    const at = expires orelse return;
-    const now: i64 = @intCast(@divTrunc(std.Io.Clock.real.now(io).nanoseconds, std.time.ns_per_ms));
-    const delay_ms = @max(at - now, Core.min_refresh_ms);
-    self.refresh_at = fromNow(io, delay_ms);
-}
-
 /// Tracks the active tool call from its messages so actions route
 /// without locking.
 fn observe(self: *Scheduler, message: protocol.Message) void {
@@ -591,7 +450,6 @@ fn observe(self: *Scheduler, message: protocol.Message) void {
                 self.publish();
             }
         },
-        .usage => self.repaint(),
         // Only the root session's reply sends deltas.
         .thinking_delta => |delta| self.streaming.thinking.appendSlice(self.core.gpa, delta) catch return,
         .text_delta => |delta| self.streaming.text.appendSlice(self.core.gpa, delta) catch return,
@@ -717,7 +575,6 @@ fn publish(self: *Scheduler) void {
         core.core_actions = builtin.len;
     }
     self.sendActions();
-    if (!builtin_same) self.repaint();
 }
 
 fn sendActions(self: *Scheduler) void {
@@ -1039,7 +896,6 @@ fn select(self: *Scheduler, reply: Reply, method: std.meta.Tag(Request.Method), 
 }
 
 fn announce(self: *Scheduler, selected: Core.Selection) void {
-    self.repaint();
     if (selected.isNone()) return;
     const entry = &self.core.models[selected.model];
     const model = self.core.gpa.dupe(u8, self.core.full_names[selected.model]) catch return;
@@ -1168,21 +1024,19 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
         defer self.budget = .limited;
         self.greet(request.replay);
     }
-    if (request.options.text.len > 0 or request.actions.len > 0) hooks: {
-        const paint = self.makePaintJob() catch break :hooks;
+    if (request.options.text.len > 0 or request.actions.len > 0) {
         const hooks: Core.Attach = .{
             .seq = seq,
             .name = request.name,
             .options = request.options.text,
             .actions = request.actions,
-            .paint = paint,
         };
         if (self.workers.concurrent(core.io, Core.attachWorker, .{ core, hooks })) {
             self.working += 1;
             return;
         } else |err| switch (err) {
             // Without a task, the UI attaches without the hooks.
-            error.ConcurrencyUnavailable => paint.deinit(gpa),
+            error.ConcurrencyUnavailable => {},
         }
     }
     defer (Request{ .id = id, .from = ui, .method = .{ .attach = request } }).deinit(gpa);
@@ -1225,7 +1079,6 @@ fn finishAttach(self: *Scheduler, attached: Core.Attached) void {
     };
     var session_reply = pending.session;
     session_reply.options = .{ .text = gpa.dupe(u8, attached.options) catch "" };
-    self.keepOptions(attached);
     if (self.bindingsMessage()) |bindings| pending.outbox.putFirst(bindings);
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = session_reply } };
     pending.outbox.putFirst(.{ .response = .{ .id = pending.id, .outcome = outcome } });
@@ -1235,21 +1088,6 @@ fn finishAttach(self: *Scheduler, attached: Core.Attached) void {
     defer self.budget = .limited;
     // After the replay, so that replay_start does not clear them.
     for (attached.notes) |note| self.sendNotice(note.kind, note.text);
-}
-
-/// Keeps the options of a UI that attaches, to evaluate their functions
-/// again when the state changes.
-fn keepOptions(self: *Scheduler, attached: Core.Attached) void {
-    const gpa = self.core.gpa;
-    if (self.option_functions) |old| gpa.free(old);
-    self.option_functions = null;
-    gpa.free(self.shown_options);
-    self.shown_options = "";
-    self.refresh_at = null;
-    const functions = attached.functions orelse return;
-    self.shown_options = gpa.dupe(u8, attached.options) catch return;
-    self.option_functions = gpa.dupe(u8, functions) catch return;
-    self.refreshAt(attached.expires_ms);
 }
 
 /// Fails the pending attach and returns its outbox, which the caller
@@ -2272,7 +2110,6 @@ fn finishSessionSwitch(self: *Scheduler, selection_changed: ?Core.Selection, unk
         ) catch "the model of the session is not known";
         self.sendNotice(.err, msg);
     }
-    self.repaint();
     self.publish();
 }
 

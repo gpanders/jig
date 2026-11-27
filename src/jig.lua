@@ -72,7 +72,7 @@ function jig.tool(tool) end
 
 ---@class jig.event.UiAttach Attaching UI metadata and options.
 ---@field name string UI name.
----@field options table UI-specific options table. Any value can be a function of a `jig.UiContext`, which returns the value and an optional `jig.Expiry`. Jig calls it again when a field of `ctx` other than `now` changes, and at its expiry after at least 0.1 seconds. It must not depend on other state that changes. If a function fails, the value is nil.
+---@field options table UI-specific options table. The values are data: a function fails the hook.
 
 ---Adds a hook during init. Hooks run in registration order. Mutate `event` to
 ---change the outcome; each hook gets the changes from earlier hooks.
@@ -363,24 +363,8 @@ jig.prompt = {}
 ---@return jig.Usage
 function jig.usage() end
 
----@class jig.UiContext: jig.Context Session context passed to UI option functions.
----@field model string "provider/name". Empty when no model can be used.
----@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level. Nil for a model without thinking.
----@field home? string The user's home directory. Nil when unknown.
----@field activity? { text: string, progress?: integer } Current core activity (such as "Working" during a run), with optional percent progress. Nil when idle. Brief activities are debounced; once shown, an activity stays visible briefly.
----@field usage jig.Usage Same structure as `jig.usage()`.
----@field actions jig.Action[] Currently available core and tool actions (excludes extension actions and `trigger`), ordered as: running tool actions, `recall`, then `interrupt` (while running) or `compact` (while idle with a model).
-
 -- Dialogs and UI option helpers.
 jig.ui = {}
-
----@class jig.Expiry
----@field expires? number When to call the function again, in Unix time in seconds.
-
----Formats a token count, such as `"950"`, `"1.2k"`, `"12k"`, or `"1M"`.
----@param count integer
----@return string
-function jig.ui.tokens(count) end
 
 ---@class jig.Item An item of a list: a string, or a table.
 ---@field label string

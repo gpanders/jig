@@ -1892,7 +1892,6 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .last_request = options.last_request,
         .restart = options.replacer.hook(),
         .notices = options.notices,
-        .functions = if (options.host) |host| host.uiFunctions() else .none,
         .bindings = options.bindings,
         .vars = if (options.host) |host| &host.vars else null,
         .caller = if (options.host) |host| host.caller() else null,
@@ -2213,7 +2212,7 @@ test "the default TUI options round-trip through ui_attach and expand to the def
     try t.init(.{});
     defer t.deinit();
     const arena = t.dir.arena();
-    const ui = try attachTui(&t);
+    const options = try tuiOptions(&t, try attachTui(&t));
     var acting = sample_status;
     acting.activity = .{ .text = "Working", .progress = 45 };
     acting.actions = &.{
@@ -2235,7 +2234,6 @@ test "the default TUI options round-trip through ui_attach and expand to the def
         .{ .model = "m", .cwd = "/home/u/src", .home = "/home/u/" },
     };
     for (statuses) |status| {
-        const options = (try tuiOptions(&t, ui, status)).options;
         const footer = try tui_chrome.footer(arena, status);
         try testing.expectEqual(footer.len, options.footer.?.len);
         for (footer, options.footer.?) |row, made| {
@@ -2257,7 +2255,8 @@ test "examples/tui add the cache hit rate and the time of the run to the default
     const arena = t.dir.arena();
     const ui = try attachTui(&t);
 
-    const cached = (try tuiOptions(&t, ui, sample_status)).options.footer.?;
+    const options = try tuiOptions(&t, ui);
+    const cached = options.footer.?;
     const footer = try tui_chrome.footer(arena, sample_status);
     try expectSameRow(arena, footer[0], try tui_chrome.expandRow(arena, cached[0], sample_status));
     const bottom = try tui_chrome.expandRow(arena, cached[1], sample_status);
@@ -2266,21 +2265,19 @@ test "examples/tui add the cache hit rate and the time of the run to the default
     try testing.expectEqual(content.Role.muted, bottom[1][0].style.role);
     try expectSameRow(arena, footer[1], try std.mem.concat(arena, content.Content, &.{ bottom[0..1], bottom[2..] }));
     const empty_status: ui_status.Status = .{ .model = "m", .cwd = "/" };
-    const uncached = (try tuiOptions(&t, ui, empty_status)).options.footer.?;
-    const uncached_bottom = try tui_chrome.expandRow(arena, uncached[1], empty_status);
+    const uncached_bottom = try tui_chrome.expandRow(arena, cached[1], empty_status);
     try testing.expectEqualStrings("", try content.plain(arena, uncached_bottom[1]));
 
+    const editor = options.editor.?;
     var running = sample_status;
     running.activity = .{ .text = "Working" };
-    running.now_ms = 1_000_000;
-    try testing.expectEqual(@as(?i64, 1_001_000), (try tuiOptions(&t, ui, running)).expires_ms);
     running.now_ms = 1_083_500;
-    const timed = try tuiOptions(&t, ui, running);
-    const expanded_top = try tui_chrome.expandRow(arena, timed.options.editor.?.top, running);
-    try testing.expectEqualStrings("  Working 1:23 ", try content.plain(arena, expanded_top[0]));
+    running.run_started_ms = 1_000_000;
+    const expanded_top = try tui_chrome.expandRow(arena, editor.top, running);
+    try testing.expectEqualStrings("  Working 1m 23s ", try content.plain(arena, expanded_top[0]));
     try testing.expect(expanded_top[0][1].style.spinner != null);
-    try testing.expectEqual(@as(?i64, 1_084_000), timed.expires_ms);
-    try testing.expectEqual(null, (try tuiOptions(&t, ui, sample_status)).expires_ms);
+    const idle = try tui_chrome.expandRow(arena, editor.top, sample_status);
+    try expectSameRow(arena, (try tui_chrome.borders(arena, sample_status))[0], idle);
 }
 
 const sample_status: ui_status.Status = .{
@@ -2300,18 +2297,10 @@ fn attachTui(t: *extension.TestHost) !Ui {
     return t.builder.registry().uiAttach(arena, attaching, null);
 }
 
-const TuiOptions = struct { options: tui_options.Options, expires_ms: ?i64 };
-
-/// The TUI options of `ui` with the values of their functions for `status`.
-fn tuiOptions(t: *extension.TestHost, ui: Ui, status: ui_status.Status) !TuiOptions {
-    const arena = t.dir.arena();
-    const evaluated = try t.host.evaluateOptions(arena, ui.options_json, status);
-    const json = if (evaluated) |found| found.json else ui.options_json;
+/// The TUI options of `ui`.
+fn tuiOptions(t: *extension.TestHost, ui: Ui) !tui_options.Options {
     var problem: []const u8 = "";
-    return .{
-        .options = try tui_options.read(arena, json, &problem),
-        .expires_ms = if (evaluated) |found| found.expires_ms else null,
-    };
+    return tui_options.read(t.dir.arena(), ui.options_json, &problem);
 }
 
 /// Expects the segments of `row` to have the spans of `expected`, without
