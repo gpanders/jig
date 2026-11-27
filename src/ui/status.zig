@@ -93,14 +93,13 @@ pub const Activity = struct {
 };
 
 /// Times the changes of a shown value to prevent flicker. A value shows at
-/// once when nothing shows. A different value replaces the shown one once
-/// it lasts `delay_ms`, and each value shows for at least `hold_ms`. The
-/// caller stores the values.
+/// once when nothing shows, and nothing shows at once when no value is
+/// wanted. A different value replaces the shown one once it lasts
+/// `delay_ms`. The caller stores the values.
 pub const Debounce = struct {
     delay_ms: i64 = 200,
-    hold_ms: i64 = 500,
-    /// When the shown value started to show. Null when nothing shows.
-    shown_since: ?i64 = null,
+    /// Whether a value shows.
+    showing: bool = false,
     /// When the value that waits to show started.
     pending_since: ?i64 = null,
 
@@ -118,29 +117,23 @@ pub const Debounce = struct {
     };
 
     pub fn step(self: *Debounce, now_ms: i64, wanted: Wanted) Step {
-        const since = self.shown_since orelse {
-            self.pending_since = null;
+        if (wanted == .none or wanted == .shown) self.pending_since = null;
+        if (!self.showing) {
             if (wanted == .none) return .keep;
-            self.shown_since = now_ms;
+            self.showing = true;
+            self.pending_since = null;
             return .show;
-        };
+        }
         switch (wanted) {
-            .shown => {
-                self.pending_since = null;
-                return .keep;
-            },
+            .shown => return .keep,
             .none => {
-                self.pending_since = null;
-                const until = since + self.hold_ms;
-                if (now_ms < until) return .{ .wait = until };
-                self.shown_since = null;
+                self.showing = false;
                 return .hide;
             },
             .pending, .new => {
                 if (wanted == .new or self.pending_since == null) self.pending_since = now_ms;
-                const at = @max(self.pending_since.? + self.delay_ms, since + self.hold_ms);
+                const at = self.pending_since.? + self.delay_ms;
                 if (now_ms < at) return .{ .wait = at };
-                self.shown_since = now_ms;
                 self.pending_since = null;
                 return .show;
             },
@@ -253,18 +246,12 @@ test "a token count is short and rounds down" {
     try expectTokens("12M", 12_345_678);
 }
 
-test "an activity shows at once and stays for its hold" {
+test "an activity shows and hides at once" {
     const Outcome = ActivityDisplay.Outcome;
-    const working: Activity = .{ .text = "Working" };
     var display: ActivityDisplay = .{};
-    try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(0, working));
+    try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(0, .{ .text = "Working" }));
     try testing.expectEqualStrings("Working", display.current().?.text);
-    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 500 }, display.update(100, null));
-    try testing.expectEqualStrings("Working", display.current().?.text);
-    // It came back while it still showed.
-    try testing.expectEqual(Outcome{ .changed = false, .next_ms = null }, display.update(200, working));
-    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 500 }, display.update(300, null));
-    try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(500, null));
+    try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(100, null));
     try testing.expectEqual(null, display.current());
 }
 
@@ -283,8 +270,8 @@ test "a new activity shows once it lasts its delay" {
     try testing.expectEqual(Outcome{ .changed = false, .next_ms = 2200 }, display.update(2000, reading));
     try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(2200, reading));
     try testing.expectEqualStrings("Reading", display.current().?.text);
-    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 2700 }, display.update(2300, working));
-    try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(2700, working));
+    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 2500 }, display.update(2300, working));
+    try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(2500, working));
     try testing.expectEqualStrings("Working", display.current().?.text);
 }
 
@@ -305,12 +292,10 @@ test "a shown activity takes new progress at once" {
 
 test "activity display copies text inline and truncates on UTF-8 boundaries" {
     const max = ActivityDisplay.max_text_bytes;
-    var display: ActivityDisplay = .{ .timing = .{ .delay_ms = 0, .hold_ms = 500 } };
+    var display: ActivityDisplay = .{ .timing = .{ .delay_ms = 0 } };
     var buf = "Reading tests".*;
     _ = display.update(0, .{ .text = &buf });
     @memset(&buf, 'X');
-    try testing.expectEqualStrings("Reading tests", display.current().?.text);
-    _ = display.update(100, null);
     try testing.expectEqualStrings("Reading tests", display.current().?.text);
 
     // 2-byte ('é'), 3-byte ('€'), and 4-byte ('😀') sequences straddling max_text_bytes.
@@ -322,7 +307,6 @@ test "activity display copies text inline and truncates on UTF-8 boundaries" {
         .{ .pad = max - 3, .glyph = "😀", .expect_len = max - 3 },
         .{ .pad = max - 4, .glyph = "😀", .expect_len = max },
     };
-    display.timing.hold_ms = 0;
     var long: [max + 8]u8 = undefined;
     for (cases, 0..) |case, idx| {
         @memset(long[0..case.pad], 'a');
