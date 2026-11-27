@@ -136,17 +136,7 @@ pub const Transcript = struct {
                 tool.revision +%= 1;
                 const kept = tool.output.items;
                 if (kept.len <= 2 * ToolResult.max_kept) return;
-                const from = kept.len - ToolResult.max_kept;
-                const start = if (kept[from - 1] == '\n')
-                    from
-                else if (std.mem.findScalarPos(u8, kept, from, '\n')) |newline|
-                    newline + 1
-                else blk: {
-                    var cut = from;
-                    while (cut < kept.len and kept[cut] & 0xc0 == 0x80) cut += 1;
-                    break :blk cut;
-                };
-                tool.output.replaceRangeAssumeCapacity(0, start, &.{});
+                tool.output.replaceRangeAssumeCapacity(0, protocol.outputTail(kept, ToolResult.max_kept), &.{});
             },
             .tool_result => |result| {
                 const tool = self.findToolResult(result.call_id) orelse return event.deinit(self.gpa);

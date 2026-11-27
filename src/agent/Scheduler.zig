@@ -160,8 +160,7 @@ const RunningCall = struct {
     started_ms: i64,
     /// Named `tool.action`.
     actions: []const actions.Available,
-    /// The end of the call's output, whole lines of at most
-    /// `tools.max_output_bytes`, for a replay.
+    /// The end of the call's output, for a replay.
     output: std.ArrayList(u8) = .empty,
 
     fn deinit(self: *RunningCall, gpa: std.mem.Allocator) void {
@@ -173,15 +172,16 @@ const RunningCall = struct {
 
     fn show(self: *RunningCall, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!void {
         try self.output.appendSlice(gpa, text);
-        if (self.output.items.len <= tools.max_output_bytes) return;
-        const cut = self.output.items.len - tools.max_output_bytes;
-        const start = if (std.mem.findScalarPos(
-            u8,
-            self.output.items,
-            cut,
-            '\n',
-        )) |end| end + 1 else self.output.items.len;
-        self.output.replaceRangeAssumeCapacity(0, start, &.{});
+        const kept = self.output.items;
+        // Cuts at twice the bound, so that each chunk does not move the rest.
+        if (kept.len <= 2 * tools.max_output_bytes) return;
+        self.output.replaceRangeAssumeCapacity(0, protocol.outputTail(kept, tools.max_output_bytes), &.{});
+    }
+
+    /// The end of the output, at most `tools.max_output_bytes`.
+    fn tail(self: *const RunningCall) []const u8 {
+        const kept = self.output.items;
+        return kept[protocol.outputTail(kept, tools.max_output_bytes)..];
     }
 };
 
@@ -982,7 +982,7 @@ fn replay(self: *Scheduler) void {
         };
         self.send(.{ .tool_start = wire.own(@TypeOf(start), gpa, start) catch return });
         if (call.output.items.len == 0) continue;
-        const output: @FieldType(protocol.Message, "tool_output") = .{ .call_id = call.id, .text = call.output.items };
+        const output: @FieldType(protocol.Message, "tool_output") = .{ .call_id = call.id, .text = call.tail() };
         self.send(.{ .tool_output = wire.own(@TypeOf(output), gpa, output) catch return });
     }
 }
@@ -2250,18 +2250,4 @@ fn keepUnseen(self: *Scheduler, notice: Notice) void {
 fn sendNotice(self: *Scheduler, kind: Notice.Kind, text: []const u8) void {
     const copy = self.core.gpa.dupe(u8, text) catch return;
     self.send(.{ .notice = .{ .kind = kind, .text = copy } });
-}
-
-test "a running call keeps the whole lines at the end of its output" {
-    const gpa = std.testing.allocator;
-    var call: RunningCall = .{ .id = try gpa.dupe(u8, "c"), .started_ms = 0, .actions = &.{} };
-    defer call.deinit(gpa);
-    try call.show(gpa, "first\n");
-    const line: [tools.max_output_bytes / 2]u8 = @splat('x');
-    try call.show(gpa, &line ++ "\n");
-    try call.show(gpa, &line ++ "\n");
-    try std.testing.expect(call.output.items.len <= tools.max_output_bytes);
-    try std.testing.expect(!std.mem.startsWith(u8, call.output.items, "first"));
-    try std.testing.expect(std.mem.endsWith(u8, call.output.items, "x\n"));
-    try std.testing.expectEqual('x', call.output.items[0]);
 }

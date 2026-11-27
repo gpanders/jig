@@ -598,6 +598,18 @@ pub const Request = struct {
     }
 };
 
+/// Where the last `max` bytes of `output` from `tool_output` start: at the
+/// start of a line when one begins there, or else at the first whole UTF-8
+/// character.
+pub fn outputTail(output: []const u8, max: usize) usize {
+    if (output.len <= max) return 0;
+    const from = output.len - max;
+    if (std.mem.findScalarPos(u8, output[0 .. output.len - 1], from - 1, '\n')) |newline| return newline + 1;
+    var start = from;
+    while (start < output.len and output[start] & 0xc0 == 0x80) start += 1;
+    return start;
+}
+
 /// Blocking contract for `Sink.send`.
 pub const SinkMode = enum {
     /// `send` may block until the receiver consumes the message.
@@ -652,4 +664,14 @@ test "a sink that never waits can stand where a sink that may wait is taken, and
     try testing.expect(any.send(1));
     try testing.expect(quick.send(2));
     try testing.expectEqual(2, counter.taken);
+}
+
+test "the tail of output starts at a line, or inside a line longer than the tail" {
+    try testing.expectEqualStrings("bbbb\n", "aaaa\nbbbb\n"[outputTail("aaaa\nbbbb\n", 5)..]);
+    try testing.expectEqualStrings("cc\n", "aaaa\nbbbb\ncc\n"[outputTail("aaaa\nbbbb\ncc\n", 6)..]);
+    try testing.expectEqualStrings("short\n", "short\n"[outputTail("short\n", 10)..]);
+    const long = "xxxxxxxxé\n";
+    try testing.expectEqualStrings("é\n", long[outputTail(long, 3)..]);
+    try testing.expectEqualStrings("\n", long[outputTail(long, 2)..]);
+    try testing.expectEqualStrings("xxé\n", long[outputTail(long, 5)..]);
 }
