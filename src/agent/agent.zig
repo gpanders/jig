@@ -6208,7 +6208,7 @@ test "set_thinking selects the level, or the nearest one that the model supports
     try expectSelection(&harness, "fake/wide", .high);
 }
 
-test "the session lists the models that can be selected, with their levels, for a UI to cycle through" {
+test "the session lists the models that can be selected, with their levels" {
     var log: EventLog = .{ .skip = helpers.isState };
     defer log.deinit();
     var harness: Harness = undefined;

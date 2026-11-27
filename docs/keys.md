@@ -17,7 +17,7 @@ A key specification joins modifiers and one base key with `+`, such as `ctrl+shi
 - Modifiers: `ctrl` (`control`), `alt` (`opt`, `option`), `shift`, `super` (`cmd`, `command`, `meta`, `win`).
 - Named base keys: `esc` (`escape`), `enter` (`return`), `tab`, `space`, `backspace`, `delete`, `insert`, `left`, `right`, `up`, `down`, `home`, `end`, `pageup`, `pagedown`, `f1`–`f12`. Any other single printable character is also valid, except `+`.
 
-A key can have multiple bindings. When a key is pressed, Jig runs the newest binding whose action is currently available. For example, `ctrl+c` stops an active run, clears a non-empty editor when idle, or quits when the editor is empty. Unhandled keys go to the editor.
+A key can have multiple bindings. When a key is pressed, Jig runs the newest binding whose action is currently available. For example, `ctrl+c` stops an active run, clears a non-empty editor when idle, or quits when the editor is empty. A UI handles a key that has no binding itself.
 
 A new binding does not replace an older binding of the same key. The older binding still runs when the action of the new one is not available. For example, after `jig.bind("ctrl+l", "compact")`, `ctrl+l` compacts when idle. During a run, `compact` is not available, so `ctrl+l` opens the model picker of its default binding. To replace a binding, unbind the key first:
 

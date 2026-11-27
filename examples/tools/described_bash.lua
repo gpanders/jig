@@ -19,10 +19,10 @@ jig.tool {
   end,
 
   rendercall = function(ctx, args)
-    local summary, expanded = ctx.tools.bash.rendercall(args)
+    local summary, body = ctx.tools.bash.rendercall(args)
     if args.description and args.description ~= "" then
-      return args.description, expanded
+      return args.description, body
     end
-    return summary, expanded
+    return summary, body
   end,
 }

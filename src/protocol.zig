@@ -139,7 +139,7 @@ pub const core = struct {
         cwd: []const u8,
         /// The home directory of the user. Null when it is unknown.
         home: ?[]const u8 = null,
-        /// The models that can be selected, in the order to cycle through them.
+        /// The models that can be selected, in order.
         models: []const Choice = &.{},
         /// The options of the UI as JSON, after the `ui_attach` hooks. Empty
         /// when the UI sent none.

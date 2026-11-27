@@ -85,9 +85,9 @@ Callbacks invoked by Jig receive a context table `ctx` as their first argument (
 
 ## Render calls and results
 
-`rendercall(ctx, args)` returns `row_text, expanded_text`. `row_text` appears after the tool name. `expanded_text` appears above the result when the call is expanded.
+`rendercall(ctx, args)` returns `summary, body`: a one-line summary of the call and a body with more detail.
 
-`renderresult(ctx, result)` receives `{ text, details }` and returns `summary, expanded_text`. `summary` appears after `row_text`. `expanded_text` appears below it when expanded. A plain string `summary` uses the `muted` role.
+`renderresult(ctx, result)` receives `{ text, details }` and returns `summary, body` for the result. A plain string `summary` uses the `muted` role.
 
 Each return value may be `nil`, a string, a number, a span, or a list of spans (see [User interface](ui.md#styled-text)).
 
@@ -103,9 +103,9 @@ end,
 Visibility and fallback rules:
 
 - If `rendercall` returns `nil` as its first value, the UI hides the call, its result, and any subagent calls it starts. The model, hooks, and session file still receive them. Return `args.name or ""` (not `args.name`) to keep a call visible when an argument is absent. To hide every call of a tool, set `rendercall = function() end`.
-- If the second return value is `nil`, the expanded call shows no extra text. For `rendercall`, the TUI then shows a truncated first value in full.
+- If the second return value is `nil`, the body is empty.
 - If `renderresult` returns `nil` as its first value, the call shows no summary.
-- If a tool omits `rendercall` or `renderresult`, a replacement tool inherits the replaced tool's renderer. Otherwise, the UI shows raw arguments for calls and result text for expanded results.
+- If a tool omits `rendercall` or `renderresult`, a replacement tool inherits the replaced tool's renderer. Otherwise, the summary of a call is its raw arguments and the body of a result is its text.
 - If a render function raises an error, Jig notifies the user and uses the default renderer (raw arguments for `rendercall`, result text for `renderresult`).
 
 ## Built-in tools
@@ -160,12 +160,12 @@ jig.tool {
     return ctx.tools.bash.execute(args)
   end,
   rendercall = function(ctx, args)
-    local row, expanded = ctx.tools.bash.rendercall(args)
-    if type(row) == "string" then row = { row } end
-    if type(row) == "table" and args.reason and args.reason ~= "" then
-      table.insert(row, { "  " .. args.reason, { role = "muted" } })
+    local summary, body = ctx.tools.bash.rendercall(args)
+    if type(summary) == "string" then summary = { summary } end
+    if type(summary) == "table" and args.reason and args.reason ~= "" then
+      table.insert(summary, { "  " .. args.reason, { role = "muted" } })
     end
-    return row, expanded
+    return summary, body
   end,
 }
 ```
