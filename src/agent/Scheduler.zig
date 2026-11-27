@@ -377,7 +377,8 @@ fn outboxNews(self: *Scheduler, seq: u32, news: Outbox.News) void {
             const restarting = self.restarting orelse return;
             if (restarting.seq != seq) return;
             self.restarting = null;
-            if (!restarting.refused) self.restart();
+            if (restarting.refused) self.core.restart.?.cancel(self.core.restart.?.ctx) else self.restart();
+            self.wakeHeld();
         },
     }
 }
@@ -900,8 +901,11 @@ fn busy(self: *Scheduler) bool {
 /// Replaces the core, or tells why it cannot.
 fn restart(self: *Scheduler) void {
     var buffer: [128]u8 = undefined;
-    if (self.busy()) return self.sendNotice(.err, "cannot restart: busy");
     const replace = self.core.restart.?;
+    if (self.busy()) {
+        replace.cancel(replace.ctx);
+        return self.sendNotice(.err, "cannot restart: busy");
+    }
     const current = self.selection();
     const model = if (current.isNone()) null else self.core.full_names[current.model];
     const err = replace.run(replace.ctx, self.core.session_id, model, current.wanted);
@@ -1299,10 +1303,17 @@ fn wake(self: *Scheduler, event: provider.Event) void {
     } else |_| {}
     if (self.stopping) return event.deinit(gpa);
     self.pending_events.append(gpa, event) catch return event.deinit(gpa);
-    if (!self.running and !self.waiting_for_user and !self.selection().isNone()) {
-        self.showRun();
-        self.startRun(.{}, false);
-    }
+    self.wakeHeld();
+}
+
+/// Starts a run for the events that wait, when the core is free. Events
+/// wait while the answer to a restart is on its way, so the restart finds
+/// the core idle.
+fn wakeHeld(self: *Scheduler) void {
+    if (self.pending_events.items.len == 0 or self.running or self.waiting_for_user) return;
+    if (self.restarting != null or self.selection().isNone()) return;
+    self.showRun();
+    self.startRun(.{}, false);
 }
 
 /// Starts a run with `prompts`. A run that `continues` the one before

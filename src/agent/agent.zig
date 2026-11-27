@@ -359,6 +359,8 @@ pub const Core = struct {
     pub const Restart = struct {
         ctx: *anyopaque,
         run: *const fn (ctx: *anyopaque, session_id: []const u8, model: ?[]const u8, level: models.Level) anyerror,
+        /// Called instead of `run` when the restart does not happen.
+        cancel: *const fn (ctx: *anyopaque) void,
     };
 
     pub const NamedProvider = struct { name: []const u8, provider: provider.Provider };
@@ -3339,9 +3341,15 @@ const FailingRestart = struct {
     model: ?[]const u8 = null,
     level: ?models.Level = null,
     called: std.Io.Event = .unset,
+    cancelled: std.Io.Event = .unset,
 
     fn hook(self: *FailingRestart) Core.Restart {
-        return .{ .ctx = self, .run = run };
+        return .{ .ctx = self, .run = run, .cancel = cancel };
+    }
+
+    fn cancel(ctx: *anyopaque) void {
+        const self: *FailingRestart = @ptrCast(@alignCast(ctx));
+        self.cancelled.set(testing.io);
     }
 
     fn run(ctx: *anyopaque, _: []const u8, model: ?[]const u8, level: models.Level) anyerror {
@@ -3402,6 +3410,69 @@ test "idle restart runs hook with selection and reports failure" {
     // Its response follows what the attach sent.
     try testing.expectEqual(.ok, try harness.roundTrip(.interrupt));
     try testing.expect(hasNotice(&harness, "cannot restart: FileNotFound"));
+}
+
+test "a wake while the answer to a restart is on its way waits for the restart" {
+    var restart: FailingRestart = .{};
+    var options = testOptions(&.{});
+    options.restart = restart.hook();
+    var shut: EventLog = .{ .skip = helpers.isState };
+    defer shut.deinit();
+    var valve: Valve = .{ .log = &shut };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"woken"}, .hold = true }}, options);
+    defer harness.deinit();
+    defer valve.open.set(testing.io);
+    try valve.attach(&harness);
+
+    try harness.sendFrom(valve.sink(), .restart);
+    harness.core.raise("bash", "job 1 ended");
+    // Gives the wake time to start a run while the answer waits.
+    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromMilliseconds(200));
+    while (harness.script.count() == 0 and std.Io.Clock.awake.now(testing.io).compare(.lt, deadline)) {
+        try testing.io.sleep(.fromMilliseconds(5), .awake);
+    }
+    valve.open.set(testing.io);
+
+    try restart.called.waitTimeout(testing.io, within);
+    // The restart failed, so the wake starts its run.
+    while (harness.script.count() == 0) try testing.io.sleep(.fromMilliseconds(5), .awake);
+}
+
+test "a restart whose answer the UI refused cancels the restart" {
+    const Refuser = struct {
+        const Self = @This();
+        log: *EventLog,
+        refusing: std.atomic.Value(bool) = .init(false),
+
+        fn sink(self: *Self) UiSink {
+            return .{ .ctx = self, .sendFn = send };
+        }
+
+        fn send(ctx: *anyopaque, message: protocol.Message) bool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (self.refusing.load(.acquire)) return false;
+            return self.log.sink().send(message);
+        }
+    };
+    var restart: FailingRestart = .{};
+    var options = testOptions(&.{});
+    options.restart = restart.hook();
+    var log: EventLog = .{ .skip = helpers.isState };
+    defer log.deinit();
+    var refuser: Refuser = .{ .log = &log };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+    try harness.sendFrom(refuser.sink(), .{ .attach = .{} });
+    try log.waitFor(.response, 1);
+
+    refuser.refusing.store(true, .release);
+    try harness.sendFrom(refuser.sink(), .restart);
+
+    try restart.cancelled.waitTimeout(testing.io, within);
+    try testing.expect(!restart.asked);
 }
 
 test "restart from a non-primary UI is refused without running the hook" {

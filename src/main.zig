@@ -1509,7 +1509,12 @@ const Replacer = struct {
     end: ?*remote.CoreEnd = null,
 
     fn hook(self: *Replacer) agent.Core.Restart {
-        return .{ .ctx = self, .run = run };
+        return .{ .ctx = self, .run = run, .cancel = cancel };
+    }
+
+    fn cancel(ctx: *anyopaque) void {
+        const self: *Replacer = @ptrCast(@alignCast(ctx));
+        if (self.end) |end| end.readOn();
     }
 
     fn run(ctx: *anyopaque, session_id: []const u8, model: ?[]const u8, level: models.Level) anyerror {
