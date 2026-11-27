@@ -513,8 +513,6 @@ pub const SandboxRun = struct {
 /// A request from any client to the core.
 pub const Request = struct {
     id: RequestId,
-    /// Where the response goes: the connection that sent the request.
-    from: Sink(Message, .blocking),
     method: Method,
 
     pub const Method = union(enum) {

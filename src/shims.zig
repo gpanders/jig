@@ -206,7 +206,7 @@ pub const Shims = struct {
         var in_buffer: [4096]u8 = undefined;
         var reader = stream.reader(self.io, &in_buffer);
         const line = readLine(arena, &reader.interface) catch return;
-        const request = wire.readRequest(arena, line, nowhere) catch return;
+        const request = wire.readRequest(arena, line) catch return;
         var abandoned: Abandoned = .{};
         const outcome: protocol.Response.Outcome = switch (request.method) {
             .sandbox_run => |check| outcome: {
@@ -249,12 +249,6 @@ fn readLine(arena: Allocator, reader: *Io.Reader) error{ TooLarge, Disconnected,
     };
     _ = reader.takeByte() catch return error.Disconnected;
     return line.written();
-}
-
-const nowhere: protocol.Sink(protocol.Message, .blocking) = .{ .ctx = undefined, .sendFn = drop };
-
-fn drop(_: *anyopaque, _: protocol.Message) bool {
-    return false;
 }
 
 extern "c" fn confstr(name: c_int, buffer: [*]u8, len: usize) usize;
@@ -652,7 +646,7 @@ fn query(arena: Allocator, io: Io, socket: []const u8, check: Check) !protocol.R
     var writer = stream.writer(io, &out_buffer);
     wire.writeRequest(
         &writer.interface,
-        .{ .id = 1, .from = nowhere, .method = .{ .sandbox_run = check } },
+        .{ .id = 1, .method = .{ .sandbox_run = check } },
     ) catch return error.NoAnswer;
     writer.interface.flush() catch return error.NoAnswer;
 
@@ -969,7 +963,7 @@ fn checkLine(arena: Allocator, arg_len: usize) ![]const u8 {
     var line: Io.Writer.Allocating = .init(arena);
     try wire.writeRequest(
         &line.writer,
-        .{ .id = 1, .from = nowhere, .method = .{ .sandbox_run = .{ .command = "tool", .args = &.{arg} } } },
+        .{ .id = 1, .method = .{ .sandbox_run = .{ .command = "tool", .args = &.{arg} } } },
     );
     return line.written();
 }

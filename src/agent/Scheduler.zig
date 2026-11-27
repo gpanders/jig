@@ -19,6 +19,7 @@ const UiSink = protocol.Sink(protocol.Message, .blocking);
 
 const Core = @import("agent.zig").Core;
 const Outbox = @import("Outbox.zig");
+const connection = @import("connection.zig");
 const Session = @import("Session.zig");
 const Agents = @import("Agents.zig");
 const Run = @import("Run.zig");
@@ -216,8 +217,8 @@ pub fn main(core: *Core, root: Session) void {
             error.Canceled => unreachable,
         };
         const next = switch (taken) {
-            .requests => |request| {
-                self.handle(request);
+            .requests => |incoming| {
+                self.handle(incoming);
                 continue;
             },
             .timeout => unreachable,
@@ -778,15 +779,16 @@ fn runNamedAction(self: *Scheduler, name: []const u8, args_json: []const u8) Act
     return .ran;
 }
 
-fn handle(self: *Scheduler, request: Request) void {
-    const reply: Reply = .{ .id = request.id, .to = request.from };
+fn handle(self: *Scheduler, incoming: connection.Incoming) void {
+    const request = incoming.request;
+    const reply: Reply = .{ .id = request.id, .to = incoming.from };
     switch (request.method) {
-        .run_action, .dialog_reply => if (!self.isAttached(request.from)) {
+        .run_action, .dialog_reply => if (!self.isAttached(incoming.from)) {
             request.deinit(self.core.gpa);
             return self.fail(reply, .not_attached);
         },
-        .restart, .stop => if (!self.isPrimary(request.from)) {
-            return self.fail(reply, if (self.isPending(request.from)) .busy else .not_primary);
+        .restart, .stop => if (!self.isPrimary(incoming.from)) {
+            return self.fail(reply, if (self.isPending(incoming.from)) .busy else .not_primary);
         },
         else => {},
     }
@@ -1123,13 +1125,13 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
     else
         null;
     if (refused) |code| {
-        (Request{ .id = id, .from = ui, .method = .{ .attach = request } }).deinit(gpa);
+        (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
         return self.fail(reply, code);
     }
     self.attach_seq +%= 1;
     const seq = self.attach_seq;
     const outbox = self.openOutbox(ui, seq) orelse {
-        (Request{ .id = id, .from = ui, .method = .{ .attach = request } }).deinit(gpa);
+        (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
         return self.fail(reply, .busy);
     };
     self.unsubscribe();
@@ -1154,7 +1156,7 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
             error.ConcurrencyUnavailable => {},
         }
     }
-    defer (Request{ .id = id, .from = ui, .method = .{ .attach = request } }).deinit(gpa);
+    defer (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
     self.finishAttach(.{
         .seq = seq,
         .arena = null,

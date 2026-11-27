@@ -84,7 +84,6 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
 pub fn readRequest(
     gpa: Allocator,
     line: []const u8,
-    channel: protocol.Sink(Message, .blocking),
 ) ReadError!Request {
     const span = trace.begin("wire.read");
     defer span.end();
@@ -165,7 +164,7 @@ pub fn readRequest(
         .restart => .restart,
         .stop => .stop,
     };
-    return .{ .id = id, .from = channel, .method = method };
+    return .{ .id = id, .method = method };
 }
 
 /// Writes one response or notification as one line.
@@ -458,14 +457,6 @@ fn oneLine(encoded: []const u8) ![]const u8 {
     return line;
 }
 
-fn discard(_: *anyopaque, _: Message) bool {
-    return false;
-}
-
-var channel_target: u8 = 0;
-// A real address, because the tests compare sinks by their context.
-const test_channel: protocol.Sink(Message, .blocking) = .{ .ctx = &channel_target, .sendFn = discard };
-
 const tricky = "say \"hi\"\n\ttab \\ back, \u{597d} and \u{1F600}";
 const tricky_json = "{\"text\":\"say \\\"hi\\\"\\n\\ttab \\\\ back, \u{597d} and \u{1F600}\"}";
 
@@ -665,12 +656,12 @@ test "options and action arguments are JSON values on the wire" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const attach = try oneLine(try encodeRequest(arena, .{ .id = 1, .from = test_channel, .method = .{ .attach = .{
+    const attach = try oneLine(try encodeRequest(arena, .{ .id = 1, .method = .{ .attach = .{
         .version = 1,
         .options = .{ .text = "{\"a\":[1]}" },
     } } }));
     try testing.expect(std.mem.find(u8, attach, "\"options\":{\"a\":[1]}") != null);
-    const action = try oneLine(try encodeRequest(arena, .{ .id = 2, .from = test_channel, .method = .{
+    const action = try oneLine(try encodeRequest(arena, .{ .id = 2, .method = .{
         .run_action = .{ .name = "compact", .args = .{ .text = "{\"instructions\":\"short\"}" } },
     } }));
     try testing.expect(std.mem.find(u8, action, "\"args\":{\"instructions\":\"short\"}") != null);
@@ -687,21 +678,18 @@ test "options and action arguments are JSON values on the wire" {
     const read = try readRequest(
         testing.allocator,
         "{\"id\":3,\"method\":\"attach\",\"params\":{\"version\":1,\"options\":{\"a\":[1]}}}",
-        test_channel,
     );
     defer read.deinit(testing.allocator);
     try testing.expectEqualStrings("{\"a\":[1]}", read.method.attach.options.text);
 }
 
-test "every request is one line and reads back as the same request, with the channel as its sender" {
+test "every request is one line and reads back as the same request" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    // Another sink than the channel: the wire must not carry it.
-    const other: protocol.Sink(Message, .blocking) = .{ .ctx = @ptrFromInt(8), .sendFn = discard };
     const requests = [_]Request{
-        .{ .id = 0, .from = other, .method = .{ .attach = .{
+        .{ .id = 0, .method = .{ .attach = .{
             .version = 41,
             .name = "tui",
             .options = .{ .text = tricky_json },
@@ -711,45 +699,41 @@ test "every request is one line and reads back as the same request, with the cha
                 .{ .name = "page_up" },
             },
         } } },
-        .{ .id = 9, .from = other, .method = .restart },
-        .{ .id = 16, .from = other, .method = .stop },
-        .{ .id = 1, .from = other, .method = .detach },
-        .{ .id = 2, .from = other, .method = .{ .submit = tricky } },
-        .{ .id = 3, .from = other, .method = .{ .submit = "" } },
-        .{ .id = 4, .from = other, .method = .interrupt },
-        .{ .id = 5, .from = other, .method = .{ .set_model = "kimi-k2.6" } },
-        .{ .id = 5, .from = other, .method = .{ .subscribe = "20260102T030405-0123abcd" } },
-        .{ .id = 5, .from = other, .method = .{ .unsubscribe = "" } },
-        .{ .id = 15, .from = other, .method = .{ .set_thinking = .high } },
+        .{ .id = 9, .method = .restart },
+        .{ .id = 16, .method = .stop },
+        .{ .id = 1, .method = .detach },
+        .{ .id = 2, .method = .{ .submit = tricky } },
+        .{ .id = 3, .method = .{ .submit = "" } },
+        .{ .id = 4, .method = .interrupt },
+        .{ .id = 5, .method = .{ .set_model = "kimi-k2.6" } },
+        .{ .id = 5, .method = .{ .subscribe = "20260102T030405-0123abcd" } },
+        .{ .id = 5, .method = .{ .unsubscribe = "" } },
+        .{ .id = 15, .method = .{ .set_thinking = .high } },
         .{
             .id = 20,
-            .from = other,
             .method = .{ .run_action = .{ .name = "compact", .args = .{ .text = "{\"instructions\":\"short\"}" } } },
         },
-        .{ .id = 8, .from = other, .method = .{ .dialog_reply = .{ .id = 4, .answer = .{ .confirm = true } } } },
-        .{ .id = 10, .from = other, .method = .{ .dialog_reply = .{ .id = 5, .answer = .{ .select = 1 } } } },
-        .{ .id = 12, .from = other, .method = .{ .dialog_reply = .{ .id = 6, .answer = .{ .input = tricky } } } },
-        .{ .id = 13, .from = other, .method = .{ .dialog_reply = .{ .id = 7, .answer = .cancel } } },
-        .{ .id = 17, .from = other, .method = .{ .list_sessions = .{ .all = true } } },
-        .{ .id = 18, .from = other, .method = .new_session },
+        .{ .id = 8, .method = .{ .dialog_reply = .{ .id = 4, .answer = .{ .confirm = true } } } },
+        .{ .id = 10, .method = .{ .dialog_reply = .{ .id = 5, .answer = .{ .select = 1 } } } },
+        .{ .id = 12, .method = .{ .dialog_reply = .{ .id = 6, .answer = .{ .input = tricky } } } },
+        .{ .id = 13, .method = .{ .dialog_reply = .{ .id = 7, .answer = .cancel } } },
+        .{ .id = 17, .method = .{ .list_sessions = .{ .all = true } } },
+        .{ .id = 18, .method = .new_session },
         .{
             .id = 19,
-            .from = other,
             .method = .{ .switch_session = .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir" } },
         },
         .{
             .id = 11,
-            .from = other,
             .method = .{ .sandbox_run = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } },
         },
-        .{ .id = std.math.maxInt(protocol.RequestId), .from = other, .method = .interrupt },
+        .{ .id = std.math.maxInt(protocol.RequestId), .method = .interrupt },
     };
     for (requests) |request| {
         const line = try oneLine(try encodeRequest(arena, request));
-        const read = try readRequest(testing.allocator, line, test_channel);
+        const read = try readRequest(testing.allocator, line);
         defer read.deinit(testing.allocator);
         try testing.expectEqual(request.id, read.id);
-        try testing.expect(read.from.eql(test_channel));
         try testing.expectEqual(std.meta.activeTag(request.method), std.meta.activeTag(read.method));
         switch (read.method) {
             .attach => |attach| {
@@ -780,11 +764,11 @@ test "the lines have the documented form" {
 
     try testing.expectEqualStrings(
         "{\"id\":1,\"method\":\"submit\",\"params\":\"hi\"}\n",
-        try encodeRequest(arena, .{ .id = 1, .from = test_channel, .method = .{ .submit = "hi" } }),
+        try encodeRequest(arena, .{ .id = 1, .method = .{ .submit = "hi" } }),
     );
     try testing.expectEqualStrings(
         "{\"id\":2,\"method\":\"interrupt\"}\n",
-        try encodeRequest(arena, .{ .id = 2, .from = test_channel, .method = .interrupt }),
+        try encodeRequest(arena, .{ .id = 2, .method = .interrupt }),
     );
     try testing.expectEqualStrings(
         "{\"id\":1,\"result\":null}\n",
@@ -835,8 +819,7 @@ test "a field that the reader does not know is ignored" {
     const request = try readRequest(
         testing.allocator,
         \\{"id":3,"method":"attach","params":{"version":1,"color":"blue"},"trace":true}
-    ,
-        test_channel,
+        ,
     );
     defer request.deinit(testing.allocator);
     try testing.expectEqual(@as(u32, 1), request.method.attach.version);
@@ -875,7 +858,7 @@ test "a line that is not a message is invalid and leaks nothing" {
         "{\"id\":1,\"method\":\"attach\",\"params\":{}}",
     };
     for (bad_requests) |line| {
-        try testing.expectError(error.Invalid, readRequest(testing.allocator, line, test_channel));
+        try testing.expectError(error.Invalid, readRequest(testing.allocator, line));
     }
 }
 

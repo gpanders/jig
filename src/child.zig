@@ -402,7 +402,7 @@ fn subscribeRoot(core: protocol.Sink(Request, .blocking), messages: *Messages) !
     const ends = messages.count(.replay_end);
     const method: Request.Method = .{ .subscribe = try testing.allocator.dupe(u8, id) };
     try testing.expect(
-        core.send(.{ .id = std.math.maxInt(protocol.RequestId), .from = messages.sink(), .method = method }),
+        core.send(.{ .id = std.math.maxInt(protocol.RequestId), .method = method }),
     );
     try messages.waitFor(.replay_end, ends + 1);
 }
@@ -669,7 +669,7 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     defer if (!stopped) child.stop();
 
     const core = child.sink();
-    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
     const attached = messages.events.items[0].response.outcome.result.attach.session;
     try testing.expectEqualStrings("fake/fake", attached.model);
@@ -677,13 +677,13 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
-            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
     try messages.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
 
-    try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .stop }));
+    try testing.expect(core.send(.{ .id = 2, .method = .stop }));
     try messages.waitFor(.response, 4);
     try testing.expectEqual(
         protocol.Response{ .id = 2, .outcome = .{ .result = .stop } },
@@ -839,7 +839,7 @@ test "adopted core answers requests and stop reaps its PID" {
     defer if (!stopped) child.stop();
     child.claim(0);
     try testing.expectEqual(@as(?std.process.Child.Id, null), child.process.id);
-    try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
 
     child.claim(@intCast(pid));
@@ -905,7 +905,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
     defer child.stop();
     const core = child.sink();
 
-    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.notice, 2);
     try testing.expectEqualStrings("", messages.events.items[0].response.outcome.result.attach.session.model);
     try testing.expectEqualStrings(
@@ -919,7 +919,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
     );
     try testing.expect(
         core.send(
-            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
     try messages.waitFor(.response, 2);
@@ -1042,7 +1042,7 @@ test "a new core goes on with the session file of an earlier core" {
         defer child.stop();
 
         const core = child.sink();
-        try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
         try messages.waitFor(.response, 1);
         const session = messages.events.items[0].response.outcome.result.attach.session;
         try testing.expectEqual(journal.id_len, session.id.len);
@@ -1055,7 +1055,7 @@ test "a new core goes on with the session file of an earlier core" {
 
         try testing.expect(
             core.send(
-                .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+                .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
             ),
         );
         try messages.waitForRunEnds(1);
@@ -1100,16 +1100,16 @@ test "the built jig restarts into a new core that goes on with the session and s
     defer child.stop();
     const core = child.sink();
 
-    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
         core.send(
-            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
     try messages.waitForRunEnds(1);
     const first = messages.events.items[0].response.outcome.result.attach.session;
 
-    try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .restart }));
+    try testing.expect(core.send(.{ .id = 2, .method = .restart }));
     try messages.waitFor(.response, 3);
     messages.collect();
     const before = messages.events.items.len;
@@ -1118,9 +1118,9 @@ test "the built jig restarts into a new core that goes on with the session and s
         messages.events.items[before - 1].response,
     );
 
-    try testing.expect(core.send(.{ .id = 3, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 3, .method = .{ .attach = .{} } }));
     const root = try testing.allocator.dupe(u8, first.id);
-    try testing.expect(core.send(.{ .id = 4, .from = messages.sink(), .method = .{ .subscribe = root } }));
+    try testing.expect(core.send(.{ .id = 4, .method = .{ .subscribe = root } }));
     try messages.waitFor(.replay_end, 1);
     const after = messages.events.items[before..];
     try testing.expectEqualStrings(first.id, after[0].response.outcome.result.attach.session.id);
@@ -1132,7 +1132,7 @@ test "the built jig restarts into a new core that goes on with the session and s
 
     try testing.expect(
         core.send(
-            .{ .id = 4, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 4, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
     try messages.waitForRunEnds(2);
@@ -1166,7 +1166,7 @@ test "built jig reports unusable provider while working with another" {
     defer child.stop();
     const core = child.sink();
 
-    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.notice, 2);
     try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.session.model);
     try testing.expectEqualStrings(
@@ -1180,7 +1180,7 @@ test "built jig reports unusable provider while working with another" {
     try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
-            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1220,9 +1220,9 @@ test "a core that restarts before the first prompt keeps the model that it start
         defer child.stop();
         const core = child.sink();
 
-        try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
         // A core without a session file restarts only without its conversation.
-        try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .restart }));
+        try testing.expect(core.send(.{ .id = 1, .method = .restart }));
         try messages.waitFor(.response, 2);
         messages.collect();
         const before = messages.events.items.len;
@@ -1231,7 +1231,7 @@ test "a core that restarts before the first prompt keeps the model that it start
             messages.events.items[before - 1].response,
         );
 
-        try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .{ .attach = .{} } }));
+        try testing.expect(core.send(.{ .id = 2, .method = .{ .attach = .{} } }));
         try messages.waitFor(.response, 3);
         messages.collect();
         try testing.expectEqualStrings(
@@ -1240,7 +1240,7 @@ test "a core that restarts before the first prompt keeps the model that it start
         );
         try testing.expect(
             core.send(
-                .{ .id = 3, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+                .{ .id = 3, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
             ),
         );
         try messages.waitForRunEnds(1);
@@ -1289,7 +1289,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
     defer child.stop();
     const core = child.sink();
 
-    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.notice, 2);
     try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.session.model);
     try testing.expectEqualStrings("loaded", messages.events.items[1].notice.text);
@@ -1299,7 +1299,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
     try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
-            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } },
+            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1357,10 +1357,10 @@ test "built jig --no-init skips init.lua" {
         ending.sink(),
     );
     defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
         child.sink().send(
-            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1406,11 +1406,11 @@ test "the built jig freezes Lua tool and hook registration after init" {
     );
     defer child.stop();
     const core = child.sink();
-    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
-            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "$ ignored") } },
+            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "$ ignored") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1463,7 +1463,7 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
         defer child.stop();
         const options = try testing.allocator.dupe(u8, "{\"footer\":[[\"default\"]]}");
         const method: Request.Method = .{ .attach = .{ .options = .{ .text = options } } };
-        const attach: Request = .{ .id = 0, .from = messages.sink(), .method = method };
+        const attach: Request = .{ .id = 0, .method = method };
         try testing.expect(child.sink().send(attach));
         try messages.waitFor(.response, 1);
         for (messages.events.items) |event| if (event == .response) {
@@ -1523,7 +1523,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     );
     defer child.stop();
     const core = child.sink();
-    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
 
     const root = try arena.print("{s}/{s}/{d}", .{ short.path, runtime_name, child.process.id.? });
@@ -1541,27 +1541,27 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const old_launcher = try dir.openFile(io, launcher, .{});
     defer old_launcher.close(io);
     _ = try temp.write("jig/init.lua", "jig.sandbox = { commands = { jig_test_missing_command = {} } }\n");
-    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .restart }));
+    try testing.expect(core.send(.{ .id = 1, .method = .restart }));
     try messages.waitFor(.response, 2);
     try testing.expectEqual(
         protocol.Response{ .id = 1, .outcome = .{ .result = .restart } },
         messages.events.items[messages.events.items.len - 1].response,
     );
     // The new core answers the attach once it is ready.
-    try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 2, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 3);
     try testing.expectError(error.FileNotFound, dir.access(io, marker, .{}));
     try testing.expect((try dir.statFile(io, launcher, .{})).inode != signed.inode);
     try expectSigned(arena, launcher);
 
     _ = try temp.write("jig/init.lua", "jig.sandbox = nil\n");
-    try testing.expect(core.send(.{ .id = 3, .from = messages.sink(), .method = .restart }));
+    try testing.expect(core.send(.{ .id = 3, .method = .restart }));
     try messages.waitFor(.response, 4);
     try testing.expectEqual(
         protocol.Response{ .id = 3, .outcome = .{ .result = .restart } },
         messages.events.items[messages.events.items.len - 1].response,
     );
-    try testing.expect(core.send(.{ .id = 4, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 4, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 5);
     try testing.expectError(error.FileNotFound, dir.access(io, root, .{}));
     try dir.access(io, sibling, .{});
@@ -1639,7 +1639,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     );
     defer child.stop();
     const core = child.sink();
-    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     const touch_path = (try shims.find(arena, io, environ.get("PATH") orelse "", "touch", null)).?;
     const mkdir_path = (try shims.find(arena, io, environ.get("PATH") orelse "", "mkdir", null)).?;
     const script = try arena.print(
@@ -1654,7 +1654,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
-            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, script) } },
+            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, script) } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1724,11 +1724,11 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     defer child.stop();
     const core = child.sink();
 
-    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
-            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } },
+            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1859,10 +1859,10 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
         ending.sink(),
     );
     defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
         child.sink().send(
-            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1918,10 +1918,10 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
         ending.sink(),
     );
     defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
         child.sink().send(
-            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -2004,10 +2004,10 @@ test "built jig includes context files and skills in prompt and warns on duplica
         ending.sink(),
     );
     defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
         child.sink().send(
-            .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
     try messages.waitForRunEnds(1);

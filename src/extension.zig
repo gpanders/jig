@@ -7270,16 +7270,17 @@ test "Lua tool and hook participate in an agent run" {
     t.host.sink = core.notifier();
     t.host.abort = &core.abort;
     try core.start();
+    var link = core.connect(log.sink());
 
-    try testing.expect(core.sink().send(.{ .id = 0, .from = log.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
-        core.sink().send(
-            .{ .id = 1, .from = log.sink(), .method = .{ .subscribe = try testing.allocator.dupe(u8, "") } },
+        link.requests().send(
+            .{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, "") } },
         ),
     );
     try testing.expect(
-        core.sink().send(
-            .{ .id = 2, .from = log.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "go") } },
+        link.requests().send(
+            .{ .id = 2, .method = .{ .submit = try testing.allocator.dupe(u8, "go") } },
         ),
     );
     try log.waitForRunEnds(1);

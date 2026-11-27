@@ -35,6 +35,7 @@ const ToolCall = provider.ToolCall;
 const Scheduler = @import("Scheduler.zig");
 const Doorbell = @import("Doorbell.zig");
 const Outbox = @import("Outbox.zig");
+pub const connection = @import("connection.zig");
 const Session = @import("Session.zig");
 const Run = @import("Run.zig");
 
@@ -104,8 +105,8 @@ pub const Core = struct {
     out: UiSink,
     /// Rings when `inbox` or `events` gets an item.
     doorbell: Doorbell = .{},
-    inbox: Doorbell.Queue(Request),
-    inbox_buffer: [protocol.inbox_capacity]Request = undefined,
+    inbox: Doorbell.Queue(connection.Incoming),
+    inbox_buffer: [protocol.inbox_capacity]connection.Incoming = undefined,
     /// Everything the scheduler handles. Never closed.
     events: Doorbell.Queue(Event),
     events_buffer: [64]Event = undefined,
@@ -624,16 +625,15 @@ pub const Core = struct {
         self.raise("bash", text);
     }
 
-    /// Where a UI sends its requests. Valid after `start`. Never blocks, so a
-    /// UI can send from its event loop. Refuses a request when the inbox is
-    /// full or the core stopped.
-    pub fn sink(self: *Core) protocol.Sink(Request, .nonblocking) {
-        return .{ .ctx = self, .sendFn = sendRequest };
+    /// A connection for `ui`. Valid after `start`.
+    pub fn connect(self: *Core, ui: UiSink) connection.Connection {
+        return .{ .core = self, .ui = ui };
     }
 
-    fn sendRequest(ctx: *anyopaque, request: Request) bool {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        self.inbox.tryPut(self.io, request) catch return false;
+    /// Queues a request without waiting. False when the inbox is full or
+    /// the core stopped.
+    pub fn receive(self: *Core, incoming: connection.Incoming) bool {
+        self.inbox.tryPut(self.io, incoming) catch return false;
         return true;
     }
 
@@ -655,7 +655,7 @@ pub const Core = struct {
 
     pub fn deinit(self: *Core) void {
         self.stop();
-        while (self.inbox.take(self.io)) |request| request.deinit(self.gpa);
+        while (self.inbox.take(self.io)) |incoming| incoming.deinit(self.gpa);
         while (self.events.take(self.io)) |unread| switch (unread) {
             .message => |message| message.deinit(self.gpa),
             .wake => |event| event.deinit(self.gpa),
@@ -1573,10 +1573,10 @@ const Harness = struct {
     fn subscribeFrom(self: *Harness, sink: UiSink) !void {
         const message: Request = .{
             .id = std.math.maxInt(protocol.RequestId),
-            .from = sink,
             .method = .{ .subscribe = try testing.allocator.dupe(u8, self.core.session_id) },
         };
-        if (!self.core.sink().send(message)) {
+        var link = self.core.connect(sink);
+        if (!link.requests().send(message)) {
             message.deinit(testing.allocator);
             return error.Closed;
         }
@@ -1688,9 +1688,10 @@ const Harness = struct {
 
     /// Sends a request from `from` and takes ownership of its method.
     fn sendFrom(self: *Harness, from: UiSink, method: Request.Method) !void {
-        const message: Request = .{ .id = self.next_id, .from = from, .method = method };
+        const message: Request = .{ .id = self.next_id, .method = method };
         self.next_id += 1;
-        if (!self.core.sink().send(message)) {
+        var link = self.core.connect(from);
+        if (!link.requests().send(message)) {
             message.deinit(testing.allocator);
             return error.Closed;
         }
@@ -1876,8 +1877,9 @@ test "attach answers with the model and the working directory" {
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();
+    var link = core.connect(log.sink());
 
-    try testing.expect(core.sink().send(.{ .id = 7, .from = log.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(link.requests().send(.{ .id = 7, .method = .{ .attach = .{} } }));
 
     try log.waitFor(.response, 1);
     const response = log.events.items[0].response;
@@ -1899,10 +1901,11 @@ test "an attach with another protocol version is answered incompatible and does 
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();
+    var link = core.connect(log.sink());
 
     try testing.expect(
-        core.sink().send(
-            .{ .id = 3, .from = log.sink(), .method = .{ .attach = .{ .version = protocol.version + 1 } } },
+        link.requests().send(
+            .{ .id = 3, .method = .{ .attach = .{ .version = protocol.version + 1 } } },
         ),
     );
     try log.waitFor(.response, 1);
@@ -1911,7 +1914,7 @@ test "an attach with another protocol version is answered incompatible and does 
         log.events.items[0].response,
     );
 
-    try testing.expect(core.sink().send(.{ .id = 4, .from = log.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(link.requests().send(.{ .id = 4, .method = .{ .attach = .{} } }));
     try log.waitFor(.response, 2);
     try testing.expectEqualStrings("fake/model", log.events.items[1].response.outcome.result.attach.session.model);
 }
@@ -2469,14 +2472,15 @@ test "each UI that attaches gets the notices of the core after the response" {
         const round: protocol.RequestId = @intCast(count);
         var log: EventLog = .{ .skip = helpers.isState };
         defer log.deinit();
-        try testing.expect(core.sink().send(.{ .id = round * 2, .from = log.sink(), .method = .{ .attach = .{} } }));
+        var link = core.connect(log.sink());
+        try testing.expect(link.requests().send(.{ .id = round * 2, .method = .{ .attach = .{} } }));
         try log.waitFor(.notice, 2);
         try testing.expectEqualSlices(Tag, &.{ .response, .notice, .notice }, try log.tags(arena_state.allocator()));
         try testing.expectEqualStrings("first", log.events.items[1].notice.text);
         try testing.expectEqualStrings("second", log.events.items[2].notice.text);
         try testing.expectEqual(Notice.Kind.err, log.events.items[1].notice.kind);
         try testing.expectEqual(Notice.Kind.info, log.events.items[2].notice.kind);
-        try testing.expect(core.sink().send(.{ .id = round * 2 + 1, .from = log.sink(), .method = .detach }));
+        try testing.expect(link.requests().send(.{ .id = round * 2 + 1, .method = .detach }));
         try log.waitFor(.response, 2);
     }
 }
@@ -2494,8 +2498,9 @@ test "the attach response carries the id of the session" {
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();
+    var link = core.connect(log.sink());
 
-    try testing.expect(core.sink().send(.{ .id = 7, .from = log.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(link.requests().send(.{ .id = 7, .method = .{ .attach = .{} } }));
     try log.waitFor(.response, 1);
     try testing.expectEqualStrings(session_id, log.events.items[0].response.outcome.result.attach.session.id);
 }

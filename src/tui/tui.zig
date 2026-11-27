@@ -1156,7 +1156,7 @@ pub const Tui = struct {
             .actions = own,
         } };
         if (!self.request(method, null)) {
-            (protocol.Request{ .id = 0, .from = self.sink(), .method = method }).deinit(self.gpa);
+            (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
             return error.CoreStopped;
         }
         self.clearTranscript();
@@ -1220,7 +1220,7 @@ pub const Tui = struct {
         const session = self.session orelse return;
         const method: protocol.Request.Method = .{ .subscribe = try self.gpa.dupe(u8, session.id) };
         if (!self.request(method, null)) {
-            (protocol.Request{ .id = 0, .from = self.sink(), .method = method }).deinit(self.gpa);
+            (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
         }
     }
 
@@ -1329,7 +1329,7 @@ pub const Tui = struct {
     /// Sends a request and keeps it, with the text of a submit, until the
     /// response. Returns false when the core refused it.
     fn request(self: *Tui, method: protocol.Request.Method, prompt: ?[]const u8) bool {
-        if (!self.core.send(.{ .id = self.next_id, .from = self.sink(), .method = method })) {
+        if (!self.core.send(.{ .id = self.next_id, .method = method })) {
             return false;
         }
         self.pending.appendAssumeCapacity(.{ .id = self.next_id, .prompt = prompt });

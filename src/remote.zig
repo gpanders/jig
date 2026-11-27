@@ -98,7 +98,7 @@ pub const CoreEnd = struct {
             if (text.len == 0) {
                 continue;
             }
-            const request = wire.readRequest(self.gpa, text, self.sink()) catch |err| switch (err) {
+            const request = wire.readRequest(self.gpa, text) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Invalid => {
                     self.report("not a request", text);
@@ -246,6 +246,7 @@ const testing = std.testing;
 const helpers = @import("testing.zig");
 const models = @import("models.zig");
 const Core = @import("agent/agent.zig").Core;
+const Connection = @import("agent/agent.zig").connection.Connection;
 const actions = @import("ui/actions.zig");
 
 const Requests = helpers.EventLog(Request);
@@ -270,7 +271,7 @@ const CoreFixture = struct {
     }
 };
 
-test "the core's end gives each request to the core in order, with itself as the sender of each" {
+test "the core's end gives each request to the core in order" {
     var fixture: CoreFixture = undefined;
     fixture.init();
     defer fixture.deinit();
@@ -289,7 +290,6 @@ test "the core's end gives each request to the core in order, with itself as the
     requests.collect();
     const got = requests.events.items;
     try testing.expectEqual(3, got.len);
-    for (got) |request| try testing.expect(request.from.eql(fixture.end.sink()));
     try testing.expectEqual(1, got[1].id);
     try testing.expectEqualStrings("hi\nthere", got[1].method.submit);
     try testing.expectEqual(.interrupt, std.meta.activeTag(got[2].method));
@@ -372,7 +372,6 @@ test "the UI's end writes each request as one line and frees it" {
     try testing.expect(
         end.sink().send(.{
             .id = 4,
-            .from = no_reply,
             .method = .{ .submit = try testing.allocator.dupe(u8, "hi") },
         }),
     );
@@ -389,7 +388,7 @@ test "UI remote forwards messages and stops on unreadable line" {
     defer messages.deinit();
 
     // The UI asked something, so the end can decode the answer to it.
-    try testing.expect(end.sink().send(.{ .id = 3, .from = no_reply, .method = .interrupt }));
+    try testing.expect(end.sink().send(.{ .id = 3, .method = .interrupt }));
     var in: Io.Reader = .fixed(
         \\{"method":"text_delta","params":"hi"}
         \\{"id":3,"result":null}
@@ -413,9 +412,9 @@ test "a restart result ends the wait for the requests that the old core did not 
     defer end.deinit();
     var messages: Messages = .{};
     defer messages.deinit();
-    try testing.expect(end.sink().send(.{ .id = 1, .from = no_reply, .method = .interrupt }));
-    try testing.expect(end.sink().send(.{ .id = 2, .from = no_reply, .method = .restart }));
-    try testing.expect(end.sink().send(.{ .id = 3, .from = no_reply, .method = .restart }));
+    try testing.expect(end.sink().send(.{ .id = 1, .method = .interrupt }));
+    try testing.expect(end.sink().send(.{ .id = 2, .method = .restart }));
+    try testing.expect(end.sink().send(.{ .id = 3, .method = .restart }));
 
     // A result that is not one fails only its request.
     var in: Io.Reader = .fixed(
@@ -445,7 +444,7 @@ test "after the UI's end stops reading, it refuses requests before it writes the
     var in: Io.Reader = .fixed("not a message\n");
     try testing.expectError(error.Untrusted, end.pump(&in, messages.sink()));
 
-    try testing.expect(!end.sink().send(.{ .id = 1, .from = no_reply, .method = .interrupt }));
+    try testing.expect(!end.sink().send(.{ .id = 1, .method = .interrupt }));
     try testing.expectEqualStrings("", out.written());
     try testing.expectEqual(0, end.waiting.count());
 }
@@ -455,7 +454,7 @@ test "a request that cannot be written waits for no response" {
     var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out };
     defer end.deinit();
 
-    try testing.expect(!end.sink().send(.{ .id = 1, .from = no_reply, .method = .interrupt }));
+    try testing.expect(!end.sink().send(.{ .id = 1, .method = .interrupt }));
 
     try testing.expectEqual(0, end.waiting.count());
 }
@@ -498,6 +497,7 @@ pub const TestLink = struct {
     script: helpers.Scripted,
     bindings: actions.Bindings,
     core: *Core,
+    link: Connection = undefined,
     to_core: TestPipe,
     to_ui: TestPipe,
     core_in: Io.File.Reader,
@@ -540,10 +540,11 @@ pub const TestLink = struct {
             .out = &self.core_out.interface,
             .log = &self.core_log.writer,
         };
+        self.link = self.core.connect(self.core_end.sink());
         self.serving = try io.concurrent(CoreEnd.serve, .{
             &self.core_end,
             &self.core_in.interface,
-            self.core.sink(),
+            self.link.requests(),
         });
         self.ui_in = self.to_ui.read.readerStreaming(io, &self.buffers[2]);
         self.ui_out = self.to_core.write.writerStreaming(io, &self.buffers[3]);
@@ -622,10 +623,10 @@ test "after a restart that the core refuses, the core's end reads on" {
     try link.pump(messages.sink());
 
     const core = link.ui_end.sink();
-    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
-    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .restart }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 1, .method = .restart }));
     try messages.waitFor(.response, 2);
-    try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .interrupt }));
+    try testing.expect(core.send(.{ .id = 2, .method = .interrupt }));
     try messages.waitFor(.response, 3);
 
     var responses: std.ArrayList(protocol.Response) = .empty;
@@ -698,10 +699,10 @@ test "accepted stop closes core remote while refused stop keeps it open" {
     try link.pump(messages.sink());
 
     const core = link.ui_end.sink();
-    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .stop }));
+    try testing.expect(core.send(.{ .id = 0, .method = .stop }));
     try messages.waitFor(.response, 1);
-    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .attach = .{} } }));
-    try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .stop }));
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 2, .method = .stop }));
     try messages.waitFor(.response, 3);
     var serving = link.serving.?;
     link.serving = null;
@@ -722,19 +723,19 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     try link.pump(messages.sink());
 
     const core = link.ui_end.sink();
-    try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
     try testing.expectEqualStrings("fake/model", messages.events.items[0].response.outcome.result.attach.session.model);
     try testing.expect(
         core.send(
-            .{ .id = 1, .from = messages.sink(), .method = .{ .subscribe = try testing.allocator.dupe(u8, "") } },
+            .{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, "") } },
         ),
     );
 
     // Longer than every buffer on the way.
     const prompt = try testing.allocator.alloc(u8, 100_000);
     @memset(prompt, 'x');
-    try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .{ .submit = prompt } }));
+    try testing.expect(core.send(.{ .id = 2, .method = .{ .submit = prompt } }));
     try messages.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
     try testing.expectEqual(100_000, link.script.requests.items[0].messages[0].user.len);

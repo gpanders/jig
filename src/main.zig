@@ -1954,7 +1954,8 @@ fn runCore(init: std.process.Init, options: Core) !void {
     // Before the core stops, so that no check reaches a core that is gone.
     defer if (options.shim_set) |set| set.stop();
 
-    try end.serve(&in.interface, core.sink());
+    var link = core.connect(end.sink());
+    try end.serve(&in.interface, link.requests());
 }
 
 /// Runs the TUI with the core on `adopted`, or with this executable as its
@@ -2916,6 +2917,7 @@ const CatalogTest = struct {
     log: helpers.EventLog(protocol.Message),
     bindings: actions.Bindings,
     core: *agent.Core,
+    link: agent.connection.Connection = undefined,
 
     const given = [_]config.Model{.{ .name = "s1", .id = "s1" }};
 
@@ -2968,7 +2970,8 @@ const CatalogTest = struct {
             .cwd = "/work",
         });
         try self.core.start();
-        _ = self.core.sink().send(.{ .id = 0, .from = self.log.sink(), .method = .{ .attach = .{} } });
+        self.link = self.core.connect(self.log.sink());
+        _ = self.link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } });
         try self.log.waitFor(.response, 1);
     }
 
@@ -3142,7 +3145,8 @@ test "the tools prompt shows every tool call as done and then the answer" {
     defer ui.deinit();
     try core.start();
     defer core.stop();
-    try ui.attach(core.sink().mayBlock());
+    var link = core.connect(ui.sink());
+    try ui.attach(link.requests().mayBlock());
     defer ui.detach();
     try ui.awaitBindings();
 
@@ -3200,7 +3204,8 @@ test "the tools prompt shows every tool call as done and then the answer" {
 fn shownRows(arena: std.mem.Allocator, core: *agent.Core, prompt: ?[]const u8) ![]const []const u8 {
     const ui = try tui.Tui.init(testing.allocator, testing.io);
     defer ui.deinit();
-    try ui.attach(core.sink().mayBlock());
+    var link = core.connect(ui.sink());
+    try ui.attach(link.requests().mayBlock());
     defer ui.detach();
     if (prompt) |text| {
         try ui.awaitBindings();
