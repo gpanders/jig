@@ -40,7 +40,10 @@ pub const CoreEnd = struct {
     stopped: std.atomic.Value(bool) = .init(false),
     /// Guards `out`.
     writing: Io.Mutex = .init,
-    /// `serve` returned, or the connection was hung up.
+    /// The longest line that `serve` reads. It skips longer lines.
+    max_line: usize = 16 << 20,
+    /// The `serve` of `serveUntilHangup` returned, or the connection was
+    /// hung up. It stays set, so `serveUntilHangup` runs once.
     ended: Io.Event = .unset,
     hung: std.atomic.Value(bool) = .init(false),
 
@@ -98,7 +101,14 @@ pub const CoreEnd = struct {
     ) ServeError!void {
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
-        while (try nextLine(in, &line)) |text| {
+        while (true) {
+            const text = nextLine(in, &line, .limited(self.max_line + 1)) catch |err| switch (err) {
+                error.LineTooLong => {
+                    self.report("a line is too long", "");
+                    continue;
+                },
+                else => |failure| return failure,
+            } orelse return;
             if (text.len == 0) {
                 continue;
             }
@@ -165,7 +175,8 @@ pub const CoreEnd = struct {
 
     fn report(self: *CoreEnd, problem: []const u8, line: []const u8) void {
         const shown = line[0..@min(line.len, 200)];
-        self.log.print("jig: {s}: {s}\n", .{ problem, shown }) catch return;
+        const separator = if (shown.len == 0) "" else ": ";
+        self.log.print("jig: {s}{s}{s}\n", .{ problem, separator, shown }) catch return;
         // ziglint-ignore: Z026
         self.log.flush() catch {};
     }
@@ -226,7 +237,10 @@ pub const UiEnd = struct {
         }
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
-        while (try nextLine(in, &line)) |text| {
+        while (nextLine(in, &line, .unlimited) catch |err| return switch (err) {
+            error.LineTooLong => unreachable,
+            else => |failure| failure,
+        }) |text| {
             if (text.len == 0) {
                 continue;
             }
@@ -265,16 +279,28 @@ fn methodOf(ctx: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Meth
 
 /// The next line of `in` without its line break, or null when `in` has no
 /// more lines. Drops a last line that has no line break, because it was cut.
-fn nextLine(in: *Io.Reader, line: *Io.Writer.Allocating) ReadError!?[]const u8 {
+/// Skips a line longer than `limit` and returns `error.LineTooLong`.
+fn nextLine(
+    in: *Io.Reader,
+    line: *Io.Writer.Allocating,
+    limit: Io.Limit,
+) (ReadError || error{LineTooLong})!?[]const u8 {
     line.clearRetainingCapacity();
-    _ = in.streamDelimiterEnding(&line.writer, '\n') catch |err| switch (err) {
+    _ = in.streamDelimiterLimit(&line.writer, '\n', limit) catch |err| switch (err) {
         error.ReadFailed => return error.ReadFailed,
         error.WriteFailed => return error.OutOfMemory,
+        error.StreamTooLong => {
+            _ = in.discardDelimiterInclusive('\n') catch |failure| switch (failure) {
+                error.ReadFailed => return error.ReadFailed,
+                error.EndOfStream => return null,
+            };
+            return error.LineTooLong;
+        },
     };
-    if (in.bufferedLen() == 0) {
-        return null;
-    }
-    in.toss(1);
+    _ = in.takeByte() catch |err| switch (err) {
+        error.ReadFailed => return error.ReadFailed,
+        error.EndOfStream => return null,
+    };
     return line.written();
 }
 
@@ -372,6 +398,27 @@ test "a request with a readable id but no valid method or params gets an error" 
         \\{"id":4,"error":{"code":"unsupported","message":""}}
         \\
     , fixture.out.written());
+}
+
+test "a line longer than the limit is reported and the next line still arrives" {
+    var fixture: CoreFixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    var requests: Requests = .{};
+    defer requests.deinit();
+
+    fixture.end.max_line = "{\"id\":1,\"method\":\"interrupt\"}".len;
+    var in: Io.Reader = .fixed(
+        \\{"id":0,"method":"submit","params":"a prompt that is too long"}
+        \\{"id":1,"method":"interrupt"}
+        \\
+    );
+    try fixture.end.serve(&in, requests.nonblockingSink());
+
+    requests.collect();
+    try testing.expectEqual(1, requests.events.items.len);
+    try testing.expectEqual(1, requests.events.items[0].id);
+    try testing.expectEqualStrings("jig: a line is too long\n", fixture.log.written());
 }
 
 test "a last line that was cut is dropped" {
