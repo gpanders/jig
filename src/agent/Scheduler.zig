@@ -769,7 +769,8 @@ fn handle(self: *Scheduler, incoming: connection.Incoming) void {
     if (std.mem.findScalar(u32, self.connections.items, reply.to.serial) == null) {
         self.connections.append(self.core.gpa, reply.to.serial) catch {
             request.deinit(self.core.gpa);
-            return;
+            const refused: protocol.Response = .{ .id = reply.id, .outcome = .{ .err = .{ .code = .busy } } };
+            return reply.to.send(.{ .response = refused }, .exempt);
         };
     }
     switch (request.method) {
