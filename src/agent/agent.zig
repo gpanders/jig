@@ -2792,6 +2792,120 @@ test "a new session ends the subscription of each subscriber" {
     try watcher.waitFor(.subscription_end, 1);
 }
 
+/// What a UI shows of a transcript: prompts, text and thinking with their
+/// deltas joined, and calls with their results, in order.
+const Shown = struct {
+    entries: std.ArrayList(Entry) = .empty,
+
+    const Entry = struct {
+        kind: enum { user, thinking, text, call, result },
+        text: std.ArrayList(u8) = .empty,
+    };
+
+    fn of(events: []const protocol.Message) !Shown {
+        var shown: Shown = .{};
+        errdefer shown.deinit();
+        for (events) |event| switch (event) {
+            .replay_start, .resync => shown.clear(),
+            .user_message, .prompt_start => |text| try shown.add(.user, text, false),
+            .thinking_delta => |text| try shown.add(.thinking, text, true),
+            .text_delta => |text| try shown.add(.text, text, true),
+            .tool_call => |call| try shown.add(.call, call.id, false),
+            .tool_result => |result| try shown.add(.result, result.call_id, false),
+            .stream_discard => return error.TestUnexpectedResult,
+            else => {},
+        };
+        return shown;
+    }
+
+    fn add(self: *Shown, kind: @FieldType(Entry, "kind"), text: []const u8, joins: bool) !void {
+        const items = self.entries.items;
+        if (joins and items.len > 0 and items[items.len - 1].kind == kind) {
+            return items[items.len - 1].text.appendSlice(testing.allocator, text);
+        }
+        try self.entries.append(testing.allocator, .{ .kind = kind });
+        try self.entries.items[self.entries.items.len - 1].text.appendSlice(testing.allocator, text);
+    }
+
+    fn clear(self: *Shown) void {
+        for (self.entries.items) |*entry| entry.text.deinit(testing.allocator);
+        self.entries.clearRetainingCapacity();
+    }
+
+    fn deinit(self: *Shown) void {
+        self.clear();
+        self.entries.deinit(testing.allocator);
+        self.* = undefined;
+    }
+
+    fn expectEqual(expected: Shown, actual: Shown) !void {
+        try testing.expectEqual(expected.entries.items.len, actual.entries.items.len);
+        for (expected.entries.items, actual.entries.items) |want, got| {
+            try testing.expectEqual(want.kind, got.kind);
+            try testing.expectEqualStrings(want.text.items, got.text.items);
+        }
+    }
+};
+
+const late_steps: []const Scripted.Step = &.{
+    .{
+        .thinking = &.{ "let", " me" },
+        .text = &.{ "lo", "ok" },
+        .calls = &.{toolCall("call-1", "nope", "{}")},
+        .finish = .tool_calls,
+    },
+    .{ .text = &.{ "do", "ne" }, .hold = true },
+};
+
+/// The transcript of `late_steps` that a UI shows when it attaches once the
+/// first UI got `count` messages of kind `tag`, or from the start for null.
+fn shownWhenAttached(at: ?struct { tag: std.meta.Tag(protocol.Message), count: usize }) !Shown {
+    var session_file: journal.Journal = undefined;
+    try session_file.createMemory(testing.allocator, testing.io, "/work");
+    defer session_file.close();
+    var options = testOptions(&.{});
+    options.journal = &session_file;
+    var late: EventLog = .{ .skip = helpers.isState };
+    defer late.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(late_steps, options);
+    defer harness.deinit();
+    const point = at orelse {
+        harness.script.release();
+        try harness.run("go");
+        return .of(harness.log.events.items);
+    };
+    try harness.submit("go");
+    try harness.log.waitFor(point.tag, point.count);
+    try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+    try harness.sendFrom(late.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(late.sink());
+    try late.waitFor(.replay_end, 1);
+    harness.script.release();
+    try late.waitForRunEnds(1);
+    return .of(late.events.items);
+}
+
+test "a UI that attaches during a run shows what a UI attached all along shows" {
+    var expected = try shownWhenAttached(null);
+    defer expected.deinit();
+    try testing.expectEqual(6, expected.entries.items.len);
+    const points = .{
+        .{ .tag = .response, .count = 1 },
+        .{ .tag = .prompt_start, .count = 1 },
+        .{ .tag = .thinking_delta, .count = 1 },
+        .{ .tag = .text_delta, .count = 1 },
+        .{ .tag = .tool_call, .count = 1 },
+        .{ .tag = .tool_result, .count = 1 },
+        .{ .tag = .text_delta, .count = 2 },
+    };
+    inline for (points) |point| {
+        var shown = try shownWhenAttached(.{ .tag = point.tag, .count = point.count });
+        defer shown.deinit();
+        try Shown.expectEqual(expected, shown);
+    }
+}
+
 test "a new session ends the subscription to the old root agent" {
     var harness: Harness = undefined;
     try harness.init(&.{});
