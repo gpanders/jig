@@ -201,8 +201,8 @@ function jig.notify(text, level) end
 
 ---@alias jig.SandboxCallbackDecision
 ---| jig.SandboxDecision
----| jig.Dialog # Pauses until the dialog closes. Runs with base rules if allowed. Canceling or running without a UI denies the command.
----| { [1]: jig.Dialog, [2]?: jig.SandboxRules } # Pauses until the dialog closes. Runs with these rules merged with the base policy if allowed. Canceling or running without a UI denies the command.
+---| jig.Dialog # Pauses until the dialog closes. Runs with base rules if allowed. Canceling denies the command.
+---| { [1]: jig.Dialog, [2]?: jig.SandboxRules } # Pauses until the dialog closes. Runs with these rules merged with the base policy if allowed. Canceling denies the command.
 
 ---@class jig.Sandbox: jig.SandboxRules
 ---@field commands? table<string, jig.SandboxDecision|fun(ctx: jig.Context, run: jig.SandboxRun): jig.SandboxCallbackDecision?> Per-command rules by command name. A function decides each time the command starts, may yield on waiting calls, and returns a decision, a dialog handle, `{ dialog, rules }`, or nil for base rules.

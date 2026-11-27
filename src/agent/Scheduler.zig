@@ -148,7 +148,8 @@ pub const Returned = struct { agent: *Agent, session: *Session };
 /// A worker's answer to one of the returned session's jobs.
 pub const Answer = struct { returned: Returned, event: Run.Event };
 
-const OpenDialog = struct { id: u32, handler: Core.DialogHandler };
+/// `dialog` is a copy for the next UI that attaches.
+const OpenDialog = struct { dialog: dialogs.Dialog, handler: Core.DialogHandler };
 
 const max_unseen = 16;
 
@@ -176,7 +177,10 @@ pub fn main(core: *Core, root: Session) void {
     defer self.agents.deinit();
     std.debug.assert(self.display.current() == null);
     defer self.streaming.deinit(core.gpa);
-    defer self.open_dialogs.deinit(core.gpa);
+    defer {
+        for (self.open_dialogs.items) |open| open.dialog.deinit(core.gpa);
+        self.open_dialogs.deinit(core.gpa);
+    }
     defer actions.freeList(core.gpa, self.custom_actions);
     self.refreshCustomActions();
     self.publish();
@@ -298,7 +302,7 @@ pub fn main(core: *Core, root: Session) void {
             .dialog_open => |open| self.openDialog(open.dialog, open.handler),
             .dialog_close => |id| if (self.dialogIndex(id)) |index| {
                 const before = self.blockedReason();
-                _ = self.open_dialogs.orderedRemove(index);
+                _ = self.removeDialog(index);
                 self.send(.{ .dialog_close = id });
                 if (self.blockedReason() != before) self.sendStatus();
             },
@@ -384,7 +388,6 @@ fn openOutbox(self: *Scheduler, sink: UiSink, seq: u32) ?*Outbox {
 fn detachUi(self: *Scheduler) *Outbox {
     const outbox = self.ui.?;
     self.ui = null;
-    self.cancelDialogs();
     return outbox;
 }
 
@@ -464,26 +467,37 @@ fn observe(self: *Scheduler, message: protocol.Message) void {
 
 fn dialogIndex(self: *Scheduler, id: u32) ?usize {
     for (self.open_dialogs.items, 0..) |open, index| {
-        if (open.id == id) return index;
+        if (open.dialog.id == id) return index;
     }
     return null;
 }
 
-/// Shows the dialog, which the scheduler owns, or tells its handler that it
-/// was cancelled when no UI can show it.
+/// Shows the dialog, which the scheduler owns, and keeps it open until it
+/// is answered or closed, also while no UI is attached. Tells its handler
+/// that it was cancelled when the scheduler stops.
 fn openDialog(self: *Scheduler, dialog: dialogs.Dialog, handler: Core.DialogHandler) void {
     const gpa = self.core.gpa;
     show: {
-        if (self.ui == null and self.pending == null) break :show;
         if (self.stopping) break :show;
+        const copy = wire.own(dialogs.Dialog, gpa, dialog) catch break :show;
         const before = self.blockedReason();
-        self.open_dialogs.append(gpa, .{ .id = dialog.id, .handler = handler }) catch break :show;
+        self.open_dialogs.append(gpa, .{ .dialog = copy, .handler = handler }) catch {
+            copy.deinit(gpa);
+            break :show;
+        };
         self.send(.{ .dialog_open = dialog });
         if (self.blockedReason() != before) self.sendStatus();
         return;
     }
+    const id = dialog.id;
     dialog.deinit(gpa);
-    self.deliver(handler, .{ .id = dialog.id, .answer = .cancel });
+    self.deliver(handler, .{ .id = id, .answer = .cancel });
+}
+
+fn removeDialog(self: *Scheduler, index: usize) Core.DialogHandler {
+    const open = self.open_dialogs.orderedRemove(index);
+    open.dialog.deinit(self.core.gpa);
+    return open.handler;
 }
 
 /// Gives owned `dialog_reply` to `handler`. The scheduler ends only after each
@@ -504,8 +518,10 @@ fn deliver(self: *Scheduler, handler: Core.DialogHandler, dialog_reply: dialogs.
 fn cancelDialogs(self: *Scheduler) void {
     const before = self.blockedReason();
     for (self.open_dialogs.items) |open| {
-        self.deliver(open.handler, .{ .id = open.id, .answer = .cancel });
-        self.send(.{ .dialog_close = open.id });
+        const id = open.dialog.id;
+        open.dialog.deinit(self.core.gpa);
+        self.deliver(open.handler, .{ .id = id, .answer = .cancel });
+        self.send(.{ .dialog_close = id });
     }
     self.open_dialogs.clearRetainingCapacity();
     if (before != null) self.sendStatus();
@@ -713,7 +729,7 @@ fn handle(self: *Scheduler, request: Request) void {
                 return self.fail(reply, .unknown_action);
             };
             const before = self.blockedReason();
-            const handler = self.open_dialogs.orderedRemove(index).handler;
+            const handler = self.removeDialog(index);
             self.answer(reply, .dialog_reply);
             self.send(.{ .dialog_close = dialog_reply.id });
             if (self.blockedReason() != before) self.sendStatus();
@@ -1023,6 +1039,10 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
 fn greet(self: *Scheduler, with_replay: bool) void {
     self.sendStatus();
     if (with_replay) self.replay();
+    for (self.open_dialogs.items) |open| {
+        const copy = wire.own(dialogs.Dialog, self.core.gpa, open.dialog) catch continue;
+        self.send(.{ .dialog_open = copy });
+    }
     // After the replay, so that replay_start does not clear it.
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     if (self.returned) |text| {
@@ -1081,7 +1101,6 @@ fn dropAttach(self: *Scheduler) *Outbox {
         .notice => |notice| if (self.startedWith(notice)) message.deinit(gpa) else self.send(message),
         else => self.send(message),
     };
-    self.cancelDialogs();
     return outbox;
 }
 

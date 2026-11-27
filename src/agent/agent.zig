@@ -4136,42 +4136,50 @@ test "run_action invokes core and custom extension actions by name" {
     try testing.expect(!hasAction(status_hints, "custom.greet"));
 }
 
-test "a dialog is cancelled if it cannot be displayed or the UI detaches" {
-    const Reject = struct {
-        fn send(ctx: *anyopaque, message: protocol.Message) bool {
-            if (message == .dialog_open) return false;
-            const log: *EventLog = @ptrCast(@alignCast(ctx));
-            return log.sink().send(message);
-        }
-    };
+test "a dialog stays open while no UI is attached and opens again in the next UI" {
     var received: DialogReplies = .{};
     defer received.deinit();
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
+    harness.log.skip = helpers.isActionState;
 
     const open = try harness.core.openDialog(picked_dialog, received.handler());
     try harness.log.waitFor(.dialog_open, 1);
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
-    const detached = try received.waitFor(1);
-    try testing.expectEqual(open, detached.id);
-    try testing.expectEqual(dialogs.Answer.cancel, detached.answer);
-
     const alone = try harness.core.openDialog(picked_dialog, received.handler());
-    const unseen = try received.waitFor(2);
-    try testing.expectEqual(alone, unseen.id);
-    try testing.expectEqual(dialogs.Answer.cancel, unseen.answer);
-    try testing.expectEqual(@as(usize, 1), harness.log.count(.dialog_open));
 
-    const reject: UiSink = .{ .ctx = &harness.log, .sendFn = Reject.send };
-    try testing.expectEqual(.ok, try harness.roundTripFrom(reject, .{ .attach = .{} }));
-    const rejected = try harness.core.openDialog(picked_dialog, received.handler());
-    const cancelled = try received.waitFor(3);
-    try testing.expectEqual(rejected, cancelled.id);
-    try testing.expectEqual(dialogs.Answer.cancel, cancelled.answer);
-    // A UI that refuses a message is detached.
-    const late: dialogs.Reply = .{ .id = rejected, .answer = .{ .select = 0 } };
-    try testing.expectEqual(.not_attached, try harness.roundTripFrom(reject, .{ .dialog_reply = late }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
+    try harness.log.waitFor(.dialog_open, 3);
+    var shown: [3]u32 = undefined;
+    var count: usize = 0;
+    var blocked: ?protocol.Status.Reason = null;
+    for (harness.log.events.items) |event| switch (event) {
+        .dialog_open => |dialog| if (count < shown.len) {
+            shown[count] = dialog.id;
+            count += 1;
+        },
+        .status => |status| if (count == 1) {
+            blocked = status.blocked;
+        },
+        else => {},
+    };
+    try testing.expectEqualSlices(u32, &.{ open, open, alone }, &shown);
+    try testing.expectEqual(.question, blocked);
+    try testing.expectEqual(0, received.replies.items.len);
+
+    const answer: dialogs.Reply = .{ .id = alone, .answer = .{ .select = 1 } };
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = answer }));
+    const got = try received.waitFor(1);
+    try testing.expectEqual(alone, got.id);
+    try testing.expectEqual(dialogs.Answer{ .select = 1 }, got.answer);
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+    const late: dialogs.Reply = .{ .id = open, .answer = .{ .select = 0 } };
+    try testing.expectEqual(.not_attached, try harness.roundTrip(.{ .dialog_reply = late }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = late }));
+    try testing.expectEqual(open, (try received.waitFor(2)).id);
 }
 
 const ConfirmAsk = struct {
@@ -4208,7 +4216,7 @@ test "confirm maps yes, no and cancel dialog answers" {
     }
 }
 
-test "confirm returns false on interrupt, abandon or missing UI" {
+test "confirm returns false on interrupt or abandon and waits for a UI to answer" {
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
@@ -4235,8 +4243,16 @@ test "confirm returns false on interrupt, abandon or missing UI" {
         try harness.roundTrip(.{ .dialog_reply = .{ .id = late, .answer = .{ .confirm = true } } }),
     );
 
-    try harness.send(.detach);
-    try testing.expect(!harness.core.confirm("Run jj?", null));
+    try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+    answer = null;
+    var waiting = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
+    try harness.log.waitFor(.dialog_open, 3);
+    const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open.id;
+    const yes: dialogs.Reply = .{ .id = shown, .answer = .{ .confirm = true } };
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = yes }));
+    waiting.await(testing.io);
+    try testing.expectEqual(true, answer.?);
 }
 
 test "confirm answers while the function of an action runs" {

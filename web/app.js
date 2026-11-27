@@ -240,6 +240,7 @@ function renderActions(list) {
 }
 
 function openDialog(dialog) {
+  if ($("dialogs").querySelector(`[data-id="${dialog.id}"]`)) return;
   const node = el("div", "dialog");
   node.dataset.id = dialog.id;
   const reply = (answer) => request("dialog_reply", { id: dialog.id, answer });

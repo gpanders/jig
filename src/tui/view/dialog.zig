@@ -117,9 +117,13 @@ pub const Dialogs = struct {
         return self.open.items.len == 0;
     }
 
-    /// Shows `dialog` on top, taking ownership of it.
+    /// Shows `dialog` on top, taking ownership of it. Ignores `dialog` when
+    /// `source` already shows one with its id.
     pub fn show(self: *Dialogs, dialog: Dialog, source: Source) !void {
         errdefer dialog.deinit(self.gpa);
+        for (self.open.items) |open| if (open.source == source and open.dialog.id == dialog.id) {
+            return dialog.deinit(self.gpa);
+        };
         var state: State = switch (dialog.body) {
             .confirm => .{ .list = .{ .selected = 1, .filter = .init(self.gpa) } },
             .select => |select| .{ .list = .{
@@ -711,6 +715,17 @@ test "close removes only the dialog of its source" {
     try testing.expectEqual(Source.model_picker, set.focused().?.source);
     set.pop();
     try testing.expect(set.isEmpty());
+}
+
+test "a dialog that is already open from its source stays as it is" {
+    var set: Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    try set.show(try owned(fruit), .core);
+    try set.open.items[0].state.list.filter.insert("b");
+    try set.show(try owned(fruit), .core);
+    try set.show(try owned(fruit), .model_picker);
+    try testing.expectEqual(2, set.open.items.len);
+    try testing.expectEqualStrings("b", set.open.items[0].state.list.filter.slice());
 }
 
 test "select filter supports readline editing, cursor placement, padding and bold match highlights" {
