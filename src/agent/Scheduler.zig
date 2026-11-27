@@ -1931,13 +1931,15 @@ fn newSession(self: *Scheduler, reply: Reply) void {
     const core = self.core;
     if (!self.canSwitchSession()) return self.fail(reply, .busy);
 
-    if (core.session_file == null and core.session_dir == null) {
+    const keeps_file = if (core.session_file) |session_file| session_file.memory == null else false;
+    if (!keeps_file and core.session_dir == null) {
         var random_bytes: [16]u8 = undefined;
         core.io.random(&random_bytes);
         core.affinity = std.fmt.bytesToHex(random_bytes, .lower);
         // ziglint-ignore: Z026
         if (core.on_session) |hook| hook.changed(hook.ctx, "", core.cwd, null) catch {};
-        self.resetSession(&.{}, null, 0, .{}, null);
+        if (core.session_file) |session_file| session_file.clear();
+        self.resetSession(&.{}, core.session_file, 0, .{}, null);
         self.finishSessionSwitch(null, null);
         return self.answer(reply, .new_session);
     }

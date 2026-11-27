@@ -1,4 +1,5 @@
-//! Append-only JSONL session files storing one conversation tree.
+//! Append-only JSONL journals storing one conversation tree, in a session
+//! file or in memory.
 //!
 //! Line 1 is the header. Each subsequent line is a record with an incrementing
 //! `id` (from 0) and a `parent` id. The active conversation is the path from
@@ -562,7 +563,8 @@ pub fn safeName(buffer: *[max_safe_name]u8, call_id: []const u8) []const u8 {
     return buffer[0..kept.len];
 }
 
-/// Writes the records of one session file. Only one task uses it.
+/// Writes the records of one session, to its file or to memory. One task
+/// writes them.
 pub const Journal = struct {
     io: Io,
     file: Io.File,
@@ -571,8 +573,49 @@ pub const Journal = struct {
     next_id: u32,
     leaf: ?u32,
     is_open: bool = false,
+    /// The records of a journal with no file.
+    memory: ?Io.Writer.Allocating = null,
+    /// The length of the header in `memory`.
+    header_len: usize = 0,
+    /// Guards `memory`, which `snapshot` reads from another task.
+    lock: Io.Mutex = .init,
 
     pub const Error = error{WriteFailed};
+
+    /// Makes a journal that keeps its records in memory and writes no
+    /// file.
+    pub fn createMemory(self: *Journal, gpa: Allocator, io: Io, cwd: []const u8) Error!void {
+        self.* = .{
+            .io = io,
+            .file = undefined,
+            .writer = undefined,
+            .buffer = undefined,
+            .next_id = 0,
+            .leaf = null,
+            .is_open = true,
+            .memory = .init(gpa),
+        };
+        errdefer self.close();
+        try self.write(Header{ .type = "session", .version = version, .id = "", .cwd = cwd, .time = self.now() });
+        self.header_len = self.memory.?.written().len;
+    }
+
+    /// Forgets the records of a journal with no file and frees their memory.
+    pub fn clear(self: *Journal) void {
+        const memory = &(self.memory orelse return);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        var fresh: Io.Writer.Allocating = .init(memory.allocator);
+        if (fresh.writer.writeAll(memory.written()[0..self.header_len])) {
+            memory.deinit();
+            memory.* = fresh;
+        } else |_| {
+            fresh.deinit();
+            memory.shrinkRetainingCapacity(self.header_len);
+        }
+        self.next_id = 0;
+        self.leaf = null;
+    }
 
     /// Makes the file of a new session with this id in `dir`. Do not move
     /// the journal after this.
@@ -678,10 +721,15 @@ pub const Journal = struct {
         self.writer.pos = offset;
     }
 
-    /// The text of the file as it is now. The caller owns it. Another task
+    /// The text of the journal as it is now. The caller owns it. Another task
     /// can call this while the task of the journal writes; the text then
     /// ends with the last record that was written whole, or inside the next.
-    pub fn snapshot(self: *const Journal, gpa: Allocator) ![]u8 {
+    pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
+        if (self.memory) |*memory| {
+            self.lock.lockUncancelable(self.io);
+            defer self.lock.unlock(self.io);
+            return gpa.dupe(u8, memory.written());
+        }
         var buffer: [4096]u8 = undefined;
         var reader = self.file.reader(self.io, &buffer);
         return reader.interface.allocRemaining(gpa, .limited(1 << 30));
@@ -690,6 +738,7 @@ pub const Journal = struct {
     pub fn close(self: *Journal) void {
         if (!self.is_open) return;
         self.is_open = false;
+        if (self.memory) |*memory| return memory.deinit();
         self.file.close(self.io);
     }
 
@@ -795,7 +844,15 @@ pub const Journal = struct {
     fn write(self: *Journal, value: anytype) Error!void {
         const span = trace.begin("session.write");
         defer span.end();
-        const out = &self.writer.interface;
+        if (self.memory) |*memory| {
+            self.lock.lockUncancelable(self.io);
+            defer self.lock.unlock(self.io);
+            return writeLine(&memory.writer, value);
+        }
+        return writeLine(&self.writer.interface, value);
+    }
+
+    fn writeLine(out: *Io.Writer, value: anytype) Error!void {
         std.json.Stringify.value(value, .{}, out) catch return error.WriteFailed;
         out.writeByte('\n') catch return error.WriteFailed;
         out.flush() catch return error.WriteFailed;
@@ -1876,4 +1933,20 @@ test "list scans cwd or all project dirs with previews, counts, lock state and s
     defer loaded.deinit(testing.allocator);
     defer reopen.close();
     try testing.expectEqualStrings(b1, loaded.id);
+}
+
+test "a journal in memory holds its records until it is cleared" {
+    var session_file: Journal = undefined;
+    try session_file.createMemory(testing.allocator, testing.io, "/work");
+    defer session_file.close();
+    try session_file.user("hi");
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const file = try read(arena, try session_file.snapshot(arena));
+    try testing.expectEqual(1, file.path.len);
+    try testing.expectEqualStrings("hi", file.path[0].user.text);
+
+    session_file.clear();
+    try testing.expectEqual(0, (try read(arena, try session_file.snapshot(arena))).path.len);
 }

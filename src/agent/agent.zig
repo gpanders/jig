@@ -2538,6 +2538,38 @@ test "an attach that asks for a replay gets the conversation of the session agai
     try testing.expectEqual(30, again[8].usage.context_tokens);
 }
 
+test "a session without a file replays its conversation until a new session starts" {
+    var session_file: journal.Journal = undefined;
+    try session_file.createMemory(testing.allocator, testing.io, "/work");
+    defer session_file.close();
+    var options = testOptions(&.{});
+    options.journal = &session_file;
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"done"} }}, options);
+    defer harness.deinit();
+    try harness.run("go");
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try second.waitFor(.replay_end, 1);
+    try testing.expectEqual(1, second.count(.user_message));
+    for (second.events.items) |event| switch (event) {
+        .user_message => |text| try testing.expectEqualStrings("go", text),
+        .text_delta => |text| try testing.expectEqualStrings("done", text),
+        else => {},
+    };
+
+    try harness.sendFrom(second.sink(), .new_session);
+    try second.waitFor(.response, 2);
+    try harness.sendFrom(second.sink(), .detach);
+    try second.waitFor(.response, 3);
+    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try second.waitFor(.replay_end, 2);
+    try testing.expectEqual(1, second.count(.user_message));
+}
+
 test "an attach during a streaming reply replays the reply so far" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

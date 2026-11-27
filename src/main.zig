@@ -1069,7 +1069,10 @@ pub fn main(init: std.process.Init) !void {
             session_id = &new_id;
         }
     }
-    defer if (flags.session != .none) session_file.close();
+    if (flags.session == .none) {
+        session_file.createMemory(gpa, io, cwd) catch fail("cannot start the session in memory", .{});
+    }
+    defer session_file.close();
     if (host) |lua_host| lua_host.setSession(session_id, cwd);
     const spill = if (session_dir) |dir| spillFor(arena, io, dir, session_id) catch |err|
         fail("cannot find the directory for sessions: {t}", .{err}) else null;
@@ -1245,7 +1248,7 @@ pub fn main(init: std.process.Init) !void {
         .sessions_root = sessions_root,
         .session_id = session_id,
         .on_session = session_env.hook(),
-        .journal = if (flags.session != .none) &session_file else null,
+        .journal = &session_file,
         .history = if (earlier) |earlier_session| earlier_session.history else &.{},
         .used = if (earlier) |earlier_session| earlier_session.used else .{},
         .last_request = if (earlier) |earlier_session| earlier_session.last_request else null,
