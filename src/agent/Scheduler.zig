@@ -92,12 +92,11 @@ pending_events: std.ArrayList(provider.Event) = .empty,
 unseen: std.ArrayList(Notice) = .empty,
 /// Prompts that an interrupt returned while no UI was attached, for the next one.
 returned: ?[]const u8 = null,
-display: ui_status.ActivityDisplay = .{},
+/// The activity that the UI shows.
+display: ui_status.ActivityDisplay = .{ .delay_ms = 0, .hold_ms = 0 },
 /// The text of the activity of the run, as a tool set it. Null for "Working".
 activity_text: ?[]const u8 = null,
 catalog: Core.CatalogState = .idle,
-/// When the shown activity may change.
-tick_at: ?std.Io.Clock.Timestamp = null,
 /// The UI whose ui_attach hooks run.
 pending: ?PendingAttach = null,
 /// Tells an attach from the attaches before it.
@@ -179,7 +178,6 @@ pub fn main(core: *Core, root: Session) void {
     var self: Scheduler = .{
         .core = core,
         .queued = .initBuffer(&buffer),
-        .display = core.activity_display,
     };
     self.agents.init(core.gpa, &root_agent);
     defer self.agents.deinit();
@@ -413,7 +411,7 @@ fn setActivityText(self: *Scheduler, text: ?[]const u8) void {
     self.showActivity();
 }
 
-/// Updates displayed activity according to `ActivityDisplay` timing rules.
+/// Sends the activity when it changed.
 fn showActivity(self: *Scheduler) void {
     const core = self.core;
     const wanted: ?ui_status.Activity = switch (self.catalog) {
@@ -423,12 +421,10 @@ fn showActivity(self: *Scheduler) void {
         } else if (self.running) .{ .text = self.activity_text orelse "Working" } else null,
     };
     const now = std.Io.Clock.awake.now(core.io).toMilliseconds();
-    const outcome = self.display.update(now, wanted);
-    if (outcome.changed) {
+    if (self.display.update(now, wanted).changed) {
         self.sendStatus();
         self.repaint();
     }
-    self.tick_at = if (outcome.next_ms) |at| fromNow(core.io, at - now) else null;
 }
 
 fn fromNow(io: std.Io, delay_ms: i64) std.Io.Clock.Timestamp {
@@ -436,17 +432,11 @@ fn fromNow(io: std.Io, delay_ms: i64) std.Io.Clock.Timestamp {
 }
 
 fn nextDeadline(self: *const Scheduler) ?std.Io.Clock.Timestamp {
-    const tick = self.tick_at orelse return self.refresh_at;
-    const refresh = self.refresh_at orelse return tick;
-    return if (tick.raw.nanoseconds < refresh.raw.nanoseconds) tick else refresh;
+    return self.refresh_at;
 }
 
 fn timersExpired(self: *Scheduler) void {
     const now = std.Io.Clock.awake.now(self.core.io).nanoseconds;
-    if (self.tick_at) |at| if (at.raw.nanoseconds <= now) {
-        self.tick_at = null;
-        self.showActivity();
-    };
     if (self.refresh_at) |at| if (at.raw.nanoseconds <= now) {
         self.refresh_at = null;
         self.repaint();

@@ -345,6 +345,9 @@ pub const Tui = struct {
     failure: ?[]u8 = null,
     /// Current core status.
     core_status: protocol.Status = .{},
+    /// The activity that shows. A short activity never shows, and one that
+    /// shows stays long enough to read.
+    activity: ui_status.ActivityDisplay = .{},
     /// Last reported terminal status and its message buffer.
     reported: ?ProgramStatus = null,
     reported_msg: [256]u8 = undefined,
@@ -682,21 +685,22 @@ pub const Tui = struct {
         if (self.view.working) return self.working();
         if (self.failure) |text| return .{ .state = .@"error", .msg = text, .app = app_name };
         if (self.unseen) return .{ .state = .done, .app = app_name };
-        if (self.core_status.activity != null) return self.working();
+        if (self.activity.current() != null) return self.working();
         return .{ .state = .idle, .app = app_name };
     }
 
     fn working(self: *const Tui) ProgramStatus {
-        const activity = self.core_status.activity orelse return .{ .state = .working, .app = app_name };
+        const activity = self.activity.current() orelse return .{ .state = .working, .app = app_name };
         return .{ .state = .working, .msg = activity.text, .progress = activity.progress, .app = app_name };
     }
 
     /// Takes ownership of `status`. The spinner follows the run, not the
     /// submit.
-    fn setStatus(self: *Tui, status: protocol.Status) void {
+    fn setStatus(self: *Tui, status: protocol.Status) !void {
         const was_running = self.core_status.run != null;
         self.core_status.deinit(self.gpa);
         self.core_status = status;
+        _ = try self.showActivity();
         const running = status.run != null;
         if (running == was_running) return;
         self.transcript.setRunning(running);
@@ -708,6 +712,36 @@ pub const Tui = struct {
         } else {
             self.unseen = !self.focused and self.failure == null;
         }
+    }
+
+    /// Shows the core's activity when its timing allows. Returns whether the
+    /// activity that shows changed.
+    fn showActivity(self: *Tui) !bool {
+        const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        const wanted: ?ui_status.Activity = if (self.core_status.activity) |activity|
+            .{ .text = activity.text, .progress = activity.progress }
+        else
+            null;
+        const outcome = self.activity.update(now, wanted);
+        if (outcome.next_ms) |at| {
+            try self.timers.arm(vxfw.Tick.in(self.io, @intCast(@max(at - now, 0)), self.activityWidget()).tick);
+        }
+        return outcome.changed;
+    }
+
+    fn activityWidget(self: *Tui) vxfw.Widget {
+        return .{ .userdata = self, .eventHandler = activityTick, .drawFn = drawNothing };
+    }
+
+    fn activityTick(ptr: *anyopaque, _: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *Tui = @ptrCast(@alignCast(ptr));
+        if (event != .tick) return;
+        if (try self.showActivity()) try self.showChrome();
+    }
+
+    fn drawNothing(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *Tui = @ptrCast(@alignCast(ptr));
+        return vxfw.Surface.empty(self.activityWidget());
     }
 
     const app_name = "jig";
@@ -877,7 +911,7 @@ pub const Tui = struct {
                         defer self.gpa.free(json.text);
                         try self.useVars(json.text);
                     },
-                    .status => |status| self.setStatus(status),
+                    .status => |status| try self.setStatus(status),
                     .dialog_open => |dialog| try self.dialogs.show(dialog, .core),
                     .dialog_close => |id| self.dialogs.close(.core, id),
                     .bindings => |list| try self.setBindings(update, list),
@@ -1339,9 +1373,7 @@ pub const Tui = struct {
             }
             status.actions = hints.items;
         }
-        if (self.core_status.activity) |activity| {
-            status.activity = .{ .text = activity.text, .progress = activity.progress };
-        }
+        status.activity = self.activity.current();
         return status;
     }
 
@@ -2534,6 +2566,7 @@ const Harness = struct {
         self.answered = 0;
         self.tui = try Tui.init(testing.allocator, testing.io);
         self.tui.width = 80;
+        self.tui.activity = .{ .delay_ms = 0, .hold_ms = 0 };
         try self.tui.attach(self.sent.sink());
         try self.respond(.{ .attach = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } });
         try self.apply(try defaultBindings());
@@ -3163,6 +3196,23 @@ fn sendUntilRefused(sink: protocol.Sink(protocol.Message, .blocking)) void {
     }
 }
 
+test "an activity shows after its delay and stays for its hold" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try harness.tui.timers.start(&harness.tui.loop.queue);
+    harness.tui.activity = .{ .delay_ms = 20, .hold_ms = 20 };
+
+    try harness.apply(.{ .status = .{ .run = test_run, .activity = .{ .text = try dupe("Reading") } } });
+    try testing.expectEqual(null, harness.tui.programStatus().msg);
+    try harness.applyUntilTick();
+    try testing.expectEqualStrings("Reading", harness.tui.programStatus().msg.?);
+    try harness.apply(.{ .status = .{ .run = test_run } });
+    try testing.expectEqualStrings("Reading", harness.tui.programStatus().msg.?);
+    try harness.applyUntilTick();
+    try testing.expectEqual(null, harness.tui.programStatus().msg);
+}
+
 test "spinners redraw at the fastest active interval and stop when none show" {
     var harness: Harness = undefined;
     try harness.init();
@@ -3282,6 +3332,7 @@ test "without rows from the core, the footer and the editor borders show the ses
     harness.answered = 0;
     harness.tui = try Tui.init(testing.allocator, testing.io);
     defer harness.deinit();
+    harness.tui.activity = .{ .delay_ms = 0, .hold_ms = 0 };
     try harness.tui.attach(harness.sent.sink());
     const choices = try testing.allocator.alloc(protocol.Session.Choice, 1);
     choices[0] = .{ .name = try dupe("fake/model"), .cost = .{ .input = 1, .output = 2 } };

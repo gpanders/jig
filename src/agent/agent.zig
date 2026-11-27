@@ -118,7 +118,6 @@ pub const Core = struct {
     actions_buffer: [4]u8 = undefined,
     /// Computes the values of the functions in the options of a UI.
     functions: ui_options.Functions,
-    activity_display: ui_status.ActivityDisplay = .{},
     retry: RetryPolicy = .{},
     outbox_bytes: u32,
     /// Guards the models and the fields that name it.
@@ -329,7 +328,6 @@ pub const Core = struct {
         /// Computes the values of the functions in the options of a UI.
         /// Pointed-to state must outlive the core.
         functions: ui_options.Functions = .none,
-        activity_display: ui_status.ActivityDisplay = .{},
         /// The key bindings. Must outlive the core.
         bindings: *actions.Bindings,
         /// The values that extensions publish. Must outlive the core.
@@ -519,7 +517,6 @@ pub const Core = struct {
             .events = .init(&self.doorbell, &self.events_buffer),
             .actions = .init(&self.actions_buffer),
             .functions = options.functions,
-            .activity_display = options.activity_display,
             .retry = options.retry,
             .outbox_bytes = options.outbox_bytes,
             .bindings = options.bindings,
@@ -1445,7 +1442,6 @@ fn testOptions(providers: []const Core.NamedProvider) Core.Options {
         .models = (&test_model)[0..1],
         .model = 0,
         .cwd = "/work",
-        .activity_display = .{ .delay_ms = 0, .hold_ms = 0 },
         .retry = .{ .base_delay_ms = 0, .jitter = false },
     };
 }
@@ -6237,8 +6233,7 @@ test "notices that come while no UI is attached reach the next UI that attaches"
 }
 
 test "a UI receives catalog download progress" {
-    var options = testOptions(&.{});
-    options.activity_display = .{ .delay_ms = 20, .hold_ms = 20 };
+    const options = testOptions(&.{});
     var harness: Harness = undefined;
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
@@ -6831,7 +6826,7 @@ test "activity text stays valid while options are evaluated concurrently with an
     try next.waitFor(.response, next.count(.response) + 1);
 }
 
-test "activity text stays valid during hold window after run ends and across identical updates" {
+test "a UI that attaches during a run gets the activity, and a repeated activity is sent once" {
     const Repeating = struct {
         const Self = @This();
         go: std.Io.Event = .unset,
@@ -6859,7 +6854,6 @@ test "activity text stays valid during hold window after run ends and across ide
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.activity_display = .{ .delay_ms = 0, .hold_ms = 5000 };
     var next: EventLog = .{ .skip = helpers.isActionState };
     defer next.deinit();
     var harness: Harness = undefined;
@@ -6873,14 +6867,20 @@ test "activity text stays valid during hold window after run ends and across ide
 
     try harness.submit("go");
     try expectActivity(&harness.log, "Reading tests");
-    repeating.go.set(testing.io);
-    try harness.log.waitForRunEnds(1);
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
     try expectActivity(&next, "Reading tests");
+    const shown = next.events.items.len;
+    repeating.go.set(testing.io);
+    try next.waitForRunEnds(1);
+    var reading: usize = 0;
+    for (next.events.items[shown..]) |event| if (event == .status) if (event.status.activity) |activity| {
+        reading += @intFromBool(std.mem.eql(u8, activity.text, "Reading tests"));
+    };
+    try testing.expectEqual(0, reading);
     try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
 }
