@@ -4396,6 +4396,16 @@ test "confirm maps yes, no and cancel dialog answers" {
     }
 }
 
+/// The id of the last dialog that `log` got.
+fn lastDialog(log: *const EventLog) u32 {
+    var index = log.events.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (log.events.items[index] == .dialog_open) return log.events.items[index].dialog_open.id;
+    }
+    unreachable;
+}
+
 test "confirm returns false on interrupt or abandon and waits for a UI to answer" {
     var harness: Harness = undefined;
     try harness.init(&.{});
@@ -4413,7 +4423,7 @@ test "confirm returns false on interrupt or abandon and waits for a UI to answer
     var gone: Latch = .{};
     var abandoned = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, &gone });
     try harness.log.waitFor(.dialog_open, 2);
-    const late = harness.log.events.items[harness.log.events.items.len - 1].dialog_open.id;
+    const late = lastDialog(&harness.log);
     gone.set(testing.io);
     abandoned.await(testing.io);
     try testing.expectEqual(false, answer.?);
@@ -4428,7 +4438,7 @@ test "confirm returns false on interrupt or abandon and waits for a UI to answer
     var waiting = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
     try harness.log.waitFor(.dialog_open, 3);
-    const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open.id;
+    const shown = lastDialog(&harness.log);
     const yes: dialogs.Reply = .{ .id = shown, .answer = .{ .confirm = true } };
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = yes }));
     waiting.await(testing.io);
