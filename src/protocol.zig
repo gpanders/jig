@@ -230,6 +230,8 @@ pub const Response = struct {
     pub const Result = union(std.meta.Tag(Request.Method)) {
         attach: Attached,
         detach,
+        subscribe,
+        unsubscribe,
         submit,
         interrupt,
         set_model,
@@ -291,6 +293,8 @@ pub const Response = struct {
             /// To `run_action`: no action has this name, or it cannot run
             /// now. To `dialog_reply`: the dialog is not open.
             unknown_action,
+            /// To `subscribe`: no agent has this id.
+            unknown_agent,
             /// The method is not offered here.
             unsupported,
             /// The UI could not read the result. The core never sends it.
@@ -314,13 +318,17 @@ pub const Response = struct {
 /// A message that the core sends without a request.
 pub const Message = union(enum) {
     response: Response,
-    /// Begins a state replay: prior conversation notifications, any active
-    /// run and queued prompts. UIs clear existing transcript and queue state
-    /// on receipt.
+    /// Begins the replay of a subscribed agent's transcript: the earlier
+    /// conversation, any active run and the queued prompts. Sent after the
+    /// response to `subscribe` and after a resync.
     replay_start,
     replay_end,
+    /// The core stopped sending the transcript of the agent with this id,
+    /// because the session changed.
+    subscription_end: []const u8,
     /// Sent when the UI fell behind and messages were dropped. Followed by full
-    /// core state and a replay.
+    /// core state and a replay of the subscribed transcript. A UI clears
+    /// what it shows on receipt.
     resync,
     /// User prompt replayed from the session.
     user_message: []const u8,
@@ -404,7 +412,7 @@ pub const Message = union(enum) {
     pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
         switch (self) {
             .response => |response| response.deinit(gpa),
-            .user_message, .queued_prompt, .prompt_start => |text| gpa.free(text),
+            .user_message, .queued_prompt, .prompt_start, .subscription_end => |text| gpa.free(text),
             .session => |info| {
                 gpa.free(info.id);
                 gpa.free(info.cwd);
@@ -494,16 +502,14 @@ pub const Request = struct {
     method: Method,
 
     pub const Method = union(enum) {
-        /// The core sends its messages to the sender from now on. `version`
-        /// is the protocol version of the UI. With `replay`, the core
-        /// sends a replay after the response. `name` names the UI.
+        /// The core sends its session messages to the sender from now on.
+        /// `version` is the protocol version of the UI. `name` names the UI.
         /// `options` holds the UI's default options, modified by
         /// `ui_attach` hooks. `actions` lists UI-handled actions and their
         /// default keys, bound as `name:action`.
         /// The request owns its strings and slices.
         attach: struct {
             version: u32 = version,
-            replay: bool = false,
             name: []const u8 = "",
             options: Json = .{},
             actions: []const UiAction = &.{},
@@ -511,6 +517,12 @@ pub const Request = struct {
         /// When the sender is attached, the response is the last message
         /// the core sends to it.
         detach,
+        /// The core sends the transcript of the agent with this id to the
+        /// attached sender: a replay after the response, then its live
+        /// messages. The root agent's id is the session's id.
+        subscribe: []const u8,
+        /// The core stops sending the transcript of the agent with this id.
+        unsubscribe: []const u8,
         /// The user submitted a prompt.
         submit: []const u8,
         /// The user wants the running prompt to stop and the queued prompts back.
@@ -551,6 +563,8 @@ pub const Request = struct {
         switch (self.method) {
             .submit,
             .set_model,
+            .subscribe,
+            .unsubscribe,
             => |text| gpa.free(text),
             .dialog_reply => |reply| reply.deinit(gpa),
             .run_action => |action| {

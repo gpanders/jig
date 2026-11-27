@@ -7274,7 +7274,12 @@ test "Lua tool and hook participate in an agent run" {
     try testing.expect(core.sink().send(.{ .id = 0, .from = log.sink(), .method = .{ .attach = .{} } }));
     try testing.expect(
         core.sink().send(
-            .{ .id = 1, .from = log.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "go") } },
+            .{ .id = 1, .from = log.sink(), .method = .{ .subscribe = try testing.allocator.dupe(u8, "") } },
+        ),
+    );
+    try testing.expect(
+        core.sink().send(
+            .{ .id = 2, .from = log.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "go") } },
         ),
     );
     try log.waitForRunEnds(1);
@@ -7292,6 +7297,9 @@ test "Lua tool and hook participate in an agent run" {
         &.{
             .response,
             .response,
+            .replay_start,
+            .replay_end,
+            .response,
             .status,
             .prompt_start,
             .tool_call,
@@ -7303,9 +7311,9 @@ test "Lua tool and hook participate in an agent run" {
         },
         try log.tags(arena),
     );
-    try testing.expectEqualStrings("adding", log.events.items[6].notice.text);
-    try testing.expectEqual(protocol.Notice.Kind.info, log.events.items[6].notice.kind);
-    try testing.expect(!log.events.items[7].tool_result.is_error);
+    try testing.expectEqualStrings("adding", log.events.items[9].notice.text);
+    try testing.expectEqual(protocol.Notice.Kind.info, log.events.items[9].notice.kind);
+    try testing.expect(!log.events.items[10].tool_result.is_error);
 }
 
 test "sandbox command function receives command and call, yields on wait, and stops on abandon" {

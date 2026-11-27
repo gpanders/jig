@@ -325,8 +325,9 @@ function listSessions() {
 function handle(message) {
   const params = message.params;
   switch (message.method) {
-    case "replay_start": clearTranscript(); break;
-    case "replay_end": case "resync": case "bindings": break;
+    case "resync": clearTranscript(); break;
+    case "subscription_end": clearTranscript(); subscribe(); break;
+    case "replay_start": case "replay_end": case "bindings": break;
     case "user_message": user(params); break;
     case "queued_prompt": queued.push(params); renderQueue(); break;
     case "prompt_start": queued.shift(); user(params); renderQueue(); break;
@@ -359,13 +360,19 @@ function handle(message) {
   }
 }
 
+function subscribe() {
+  request("subscribe", session.id ?? "");
+}
+
 function attach() {
-  request("attach", { version: 1, replay: true, name: "web" }, (result) => {
+  clearTranscript();
+  request("attach", { version: 1, name: "web" }, (result) => {
     if (!result) return;
     session = result.session;
     models = session.models;
     selection = { model: session.model, level: session.level };
     renderHeader();
+    subscribe();
   });
 }
 

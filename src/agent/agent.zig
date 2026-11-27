@@ -1557,10 +1557,25 @@ const Harness = struct {
         self.core = try Core.init(testing.allocator, testing.io, options);
         try self.core.start();
         try self.send(.{ .attach = .{} });
+        try self.subscribeFrom(self.log.sink());
         // The attach response is the first message; its own test checks it.
-        try self.log.waitFor(.response, 1);
+        try self.log.waitFor(.replay_end, 1);
         for (self.log.events.items) |event| event.deinit(testing.allocator);
         self.log.events.clearRetainingCapacity();
+    }
+
+    /// Subscribes `sink` to the transcript of the root agent, with an id
+    /// outside the sequence of the other requests.
+    fn subscribeFrom(self: *Harness, sink: UiSink) !void {
+        const message: Request = .{
+            .id = std.math.maxInt(protocol.RequestId),
+            .from = sink,
+            .method = .{ .subscribe = try testing.allocator.dupe(u8, self.core.session_id) },
+        };
+        if (!self.core.sink().send(message)) {
+            message.deinit(testing.allocator);
+            return error.Closed;
+        }
     }
 
     /// Detaches the UI of the harness and attaches `log` with `options`.
@@ -1986,21 +2001,21 @@ test "attach applies ui_attach hooks and warns on unknown options" {
     try harness.sendFrom(next.sink(), .{ .attach = .{
         .name = try testing.allocator.dupe(u8, "tui"),
         .options = .{ .text = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}") },
-        .replay = true,
     } });
+    try harness.subscribeFrom(next.sink());
     try next.waitFor(.notice, 2);
     const arena = arena_state.allocator();
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .replay_start, .replay_end, .notice, .notice },
+        &.{ .response, .response, .replay_start, .replay_end, .notice, .notice },
         try next.tags(arena),
     );
     try testing.expectEqualStrings(
         "{\"cursor\":{\"blink\":false,\"shape\":1},\"color\":2}",
         next.events.items[0].response.outcome.result.attach.options.text,
     );
-    try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[3].notice.text);
-    try testing.expectEqualStrings("the UI tui has no option color", next.events.items[4].notice.text);
+    try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[4].notice.text);
+    try testing.expectEqualStrings("the UI tui has no option color", next.events.items[5].notice.text);
 }
 
 test "an attach binds the UI's action keys under its name, before Lua's bindings" {
@@ -2184,7 +2199,8 @@ const Valve = struct {
         try testing.expectEqual(.ok, try harness.roundTrip(.detach));
         self.open.set(testing.io);
         try harness.sendFrom(self.sink(), .{ .attach = .{} });
-        try self.log.waitFor(.response, 1);
+        try harness.subscribeFrom(self.sink());
+        try self.log.waitFor(.replay_end, 1);
         self.open.reset();
     }
 };
@@ -2268,7 +2284,7 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
     try harness.sendFrom(valve.sink(), .{ .submit = try testing.allocator.dupe(u8, "go") });
     try ended.wait();
     valve.open.set(testing.io);
-    try shut.waitFor(.replay_end, 1);
+    try shut.waitFor(.replay_end, 2);
 
     const events = shut.events.items;
     const at = for (events, 0..) |event, index| {
@@ -2306,12 +2322,13 @@ test "the messages for a UI whose ui_attach hooks run wait in its outbox, with i
 
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
     try harness.sendFrom(next.sink(), .{ .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, "{}") } } });
+    try harness.subscribeFrom(next.sink());
     gate.entered.waitUncancelable(testing.io);
     const sent = 8;
     for (0..sent) |_| harness.core.notifier().send(harness.core, .info, "meanwhile");
 
     gate.open.set(testing.io);
-    try next.waitFor(.replay_end, 1);
+    try next.waitFor(.replay_end, 2);
     try testing.expect(next.events.items[0] == .response);
     try testing.expectEqual(1, next.count(.resync));
     try testing.expect(next.count(.notice) < sent);
@@ -2373,7 +2390,8 @@ test "agent resumes earlier history and usage on next request" {
     defer harness.deinit();
 
     try harness.send(.detach);
-    try harness.sendFrom(replayed.sink(), .{ .attach = .{ .replay = true } });
+    try harness.sendFrom(replayed.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(replayed.sink());
     try replayed.waitFor(.usage, 1);
     const resumed = for (replayed.events.items) |event| {
         if (event == .usage) break event.usage;
@@ -2517,25 +2535,78 @@ test "an attach that asks for a replay gets the conversation of the session agai
     };
 
     try harness.send(.detach);
-    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
-    try second.waitFor(.usage, 1);
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(second.sink());
+    try second.waitFor(.replay_end, 1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,  .replay_start, .user_message, .thinking_delta,
-        .tool_call, .tool_result,  .text_delta,   .replay_end,
-        .usage,
+        .response,     .usage,          .response,  .replay_start,
+        .user_message, .thinking_delta, .tool_call, .tool_result,
+        .text_delta,   .replay_end,
     }, try second.tags(arena));
     const again = second.events.items;
-    try testing.expectEqualStrings("go", again[2].user_message);
-    try testing.expectEqualStrings("hm", again[3].thinking_delta);
+    try testing.expectEqualStrings("go", again[4].user_message);
+    try testing.expectEqualStrings("hm", again[5].thinking_delta);
     try testing.expectEqualStrings("render 1", live[called.?].tool_call.summary.text);
-    try testing.expectEqualDeep(live[called.?].tool_call, again[4].tool_call);
-    try testing.expectEqualDeep(live[shown.?].tool_result, again[5].tool_result);
-    try testing.expectEqualStrings("done", again[6].text_delta);
-    const session_usage = again[8].usage.session.map.get("fake/model").?;
+    try testing.expectEqualDeep(live[called.?].tool_call, again[6].tool_call);
+    try testing.expectEqualDeep(live[shown.?].tool_result, again[7].tool_result);
+    try testing.expectEqualStrings("done", again[8].text_delta);
+    const session_usage = again[1].usage.session.map.get("fake/model").?;
     try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, session_usage);
-    try testing.expectEqual(provider.Usage{ .input = 20, .cache_read = 10 }, again[8].usage.request);
-    try testing.expectEqual(30, again[8].usage.context_tokens);
+    try testing.expectEqual(provider.Usage{ .input = 20, .cache_read = 10 }, again[1].usage.request);
+    try testing.expectEqual(30, again[1].usage.context_tokens);
+}
+
+test "a UI gets the transcript of an agent only while it subscribes, after a replay" {
+    var session_file: journal.Journal = undefined;
+    try session_file.createMemory(testing.allocator, testing.io, "/work");
+    defer session_file.close();
+    var options = testOptions(&.{});
+    options.journal = &session_file;
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{ .{ .text = &.{"one"} }, .{ .text = &.{"two"} } }, options);
+    defer harness.deinit();
+    try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.sendFrom(second.sink(), .{ .submit = try testing.allocator.dupe(u8, "first") });
+    try second.waitForRunEnds(1);
+    try testing.expectEqual(0, second.count(.text_delta));
+    try testing.expectEqual(1, second.count(.prompt_start));
+
+    try harness.sendFrom(second.sink(), .{ .subscribe = try testing.allocator.dupe(u8, "nobody") });
+    try second.waitFor(.response, 3);
+    try testing.expectEqual(.unknown_agent, second.events.getLast().response.outcome.err.code);
+    try harness.subscribeFrom(second.sink());
+    try second.waitFor(.replay_end, 1);
+    try testing.expectEqual(1, second.count(.user_message));
+    try testing.expectEqual(1, second.count(.text_delta));
+
+    try harness.sendFrom(second.sink(), .{ .submit = try testing.allocator.dupe(u8, "second") });
+    try second.waitForRunEnds(2);
+    try testing.expectEqual(2, second.count(.text_delta));
+    try harness.sendFrom(second.sink(), .{ .unsubscribe = try testing.allocator.dupe(u8, harness.core.session_id) });
+    try second.waitFor(.response, 6);
+    try harness.sendFrom(second.sink(), .new_session);
+    try second.waitFor(.response, 7);
+    try testing.expectEqual(0, second.count(.subscription_end));
+}
+
+test "a new session ends the subscription to the old root agent" {
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+    try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
+    try harness.log.waitFor(.subscription_end, 1);
+    var ended: ?[]const u8 = null;
+    for (harness.log.events.items) |event| switch (event) {
+        .subscription_end => |id| ended = id,
+        .replay_start => return error.TestUnexpectedResult,
+        else => {},
+    };
+    try testing.expectEqualStrings("", ended.?);
 }
 
 test "a session without a file replays its conversation until a new session starts" {
@@ -2552,7 +2623,8 @@ test "a session without a file replays its conversation until a new session star
     try harness.run("go");
 
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
-    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(second.sink());
     try second.waitFor(.replay_end, 1);
     try testing.expectEqual(1, second.count(.user_message));
     for (second.events.items) |event| switch (event) {
@@ -2565,7 +2637,8 @@ test "a session without a file replays its conversation until a new session star
     try second.waitFor(.response, 2);
     try harness.sendFrom(second.sink(), .detach);
     try second.waitFor(.response, 3);
-    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(second.sink());
     try second.waitFor(.replay_end, 2);
     try testing.expectEqual(1, second.count(.user_message));
 }
@@ -2599,20 +2672,21 @@ test "an attach during a streaming reply replays the reply so far" {
     try harness.submit("go");
     try harness.log.waitFor(.tool_call, 1);
     try harness.send(.detach);
-    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(second.sink());
     try second.waitFor(.replay_end, 1);
     harness.script.release();
     try second.waitForRunEnds(1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,   .status,     .replay_start, .user_message, .thinking_delta, .text_delta, .tool_call,
-        .replay_end, .tool_start, .tool_result,  .text_delta,   .status,
+        .response,  .status,     .response,   .replay_start, .user_message, .thinking_delta, .text_delta,
+        .tool_call, .replay_end, .tool_start, .tool_result,  .text_delta,   .status,
     }, try joinedTags(arena, &second));
     const events = second.events.items;
-    try testing.expectEqualStrings("hm", events[4].thinking_delta);
-    try testing.expectEqualStrings("partial", events[5].text_delta);
-    try testing.expectEqualStrings("call-1", events[6].tool_call.id);
-    try testing.expectEqualStrings("done", events[10].text_delta);
+    try testing.expectEqualStrings("hm", events[5].thinking_delta);
+    try testing.expectEqualStrings("partial", events[6].text_delta);
+    try testing.expectEqualStrings("call-1", events[7].tool_call.id);
+    try testing.expectEqualStrings("done", events[11].text_delta);
 }
 
 /// Holds its call until the test sets `open`.
@@ -2666,14 +2740,15 @@ test "an attach during a call gets the call, its start and its output so far, th
     try harness.submit("go");
     held.entered.waitUncancelable(testing.io);
     try harness.send(.detach);
-    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(second.sink());
     try second.waitFor(.replay_end, 1);
     held.open.set(testing.io);
     try second.waitForRunEnds(1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,    .status,     .replay_start, .user_message, .tool_call,   .tool_start,
-        .tool_output, .replay_end, .tool_result,  .text_delta,   .status,
+        .response,   .status,      .response,   .replay_start, .user_message, .tool_call,
+        .tool_start, .tool_output, .replay_end, .tool_result,  .text_delta,   .status,
     }, try joinedTags(arena, &second));
     const events = second.events.items;
     var live_start: ?i64 = null;
@@ -2682,10 +2757,10 @@ test "an attach during a call gets the call, its start and its output so far, th
         .tool_start => |start| live_start = start.started_ms,
         else => {},
     };
-    try testing.expectEqualStrings("call-1", events[5].tool_start.call_id);
-    try testing.expectEqual(live_start.?, events[5].tool_start.started_ms);
-    try testing.expectEqualStrings("half\n", events[6].tool_output.text);
-    try testing.expectEqualStrings("call-1", events[8].tool_result.call_id);
+    try testing.expectEqualStrings("call-1", events[6].tool_start.call_id);
+    try testing.expectEqual(live_start.?, events[6].tool_start.started_ms);
+    try testing.expectEqualStrings("half\n", events[7].tool_output.text);
+    try testing.expectEqualStrings("call-1", events[9].tool_result.call_id);
 }
 
 test "an attach after a failed stream does not replay partial deltas" {
@@ -2709,12 +2784,13 @@ test "an attach after a failed stream does not replay partial deltas" {
 
     try harness.run("go");
     try harness.send(.detach);
-    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(second.sink());
     try second.waitFor(.replay_end, 1);
 
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .replay_start, .user_message, .replay_end },
+        &.{ .response, .response, .replay_start, .user_message, .replay_end },
         try joinedTags(arena, &second),
     );
 }
@@ -2756,7 +2832,8 @@ test "an attach while a wake event waits in held replays the event" {
     harness.core.raise("bg", "job 1 ended");
     try harness.log.waitFor(.event, 1);
     try harness.send(.detach);
-    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(second.sink());
     try second.waitFor(.replay_end, 1);
     held.open.set(testing.io);
     try second.waitForRunEnds(1);
@@ -2807,7 +2884,8 @@ test "an attach after a steered prompt started replays the prompt once" {
     held.open.set(testing.io);
     try harness.log.waitFor(.prompt_start, 2);
     try harness.send(.detach);
-    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(second.sink());
     try second.waitFor(.replay_end, 1);
     harness.script.release();
     try second.waitForRunEnds(1);
@@ -2842,10 +2920,11 @@ test "a call that the session file holds without how it was shown replays with i
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
     try harness.send(.detach);
-    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(second.sink());
     try second.waitFor(.replay_end, 1);
 
-    const call = second.events.items[3].tool_call;
+    const call = second.events.items[4].tool_call;
     try testing.expectEqualStrings("nope", call.name);
     try testing.expectEqualStrings("{\"a\":1}", call.summary.text);
 }
@@ -2909,11 +2988,12 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
     try testing.expectEqual(1, quiet);
 
     try harness.send(.detach);
-    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(second.sink());
     try second.waitFor(.replay_end, 1);
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .replay_start, .user_message, .text_delta, .replay_end },
+        &.{ .response, .response, .replay_start, .user_message, .text_delta, .replay_end },
         try second.tags(arena),
     );
 }
@@ -4038,7 +4118,9 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
         const reopened = try check.open(testing.allocator, io, work_dir, initial_id, null);
         reopened.deinit(testing.allocator);
         check.close();
-        // Verify replay sent saved_work_id's user message.
+        try harness.log.waitFor(.subscription_end, 1);
+        try harness.subscribeFrom(harness.log.sink());
+        try harness.log.waitFor(.replay_end, 1);
         var saw_replayed = false;
         for (harness.log.events.items) |ev| {
             if (ev == .user_message and std.mem.eql(u8, ev.user_message, "saved work question")) saw_replayed = true;
@@ -5949,17 +6031,17 @@ test "attaching after a detached interrupt delivers the notice once and returns 
     // The run ends before the next UI asks.
     try testing.io.sleep(.fromMilliseconds(100), .awake);
 
-    try harness.sendFrom(second.sink(), .{ .attach = .{ .replay = true } });
-    try second.waitFor(.prompts_returned, 1);
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(second.sink());
+    try second.waitFor(.replay_end, 1);
 
-    try second.waitFor(.notice, 1);
     try testing.expectEqualSlices(Tag, &.{
-        .response, .replay_start, .replay_end, .prompts_returned, .notice,
+        .response, .prompts_returned, .notice, .response, .replay_start, .replay_end,
     }, try second.tags(arena));
     const got = second.events.items;
-    try testing.expectEqual(0, got[3].prompts_returned.count);
-    try testing.expectEqualStrings("two", got[3].prompts_returned.text);
-    try testing.expectEqual(.interrupted, got[4].notice.kind);
+    try testing.expectEqual(0, got[1].prompts_returned.count);
+    try testing.expectEqualStrings("two", got[1].prompts_returned.text);
+    try testing.expectEqual(.interrupted, got[2].notice.kind);
 }
 
 test "the calls of a reply that failed show as not run" {

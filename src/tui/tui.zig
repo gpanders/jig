@@ -379,8 +379,6 @@ pub const Tui = struct {
     core_answered: bool = false,
     /// The id of the `restart` that the core did not answer yet.
     restart_id: ?protocol.RequestId = null,
-    /// The next attach asks for a replay, because the core ended.
-    rebuild: bool = false,
     /// Why the last core ended, shown again after the replay of the next core.
     ended_notice: ?[]const u8 = null,
     /// Exit detail reported when the last core terminated.
@@ -914,18 +912,7 @@ pub const Tui = struct {
                     },
                     .replay_start => {
                         self.replaying = true;
-                        // The memo and the last frame point into the items.
-                        self.view.last = null;
-                        self.view.memo.reset();
-                        self.view.unselect();
-                        self.transcript.clear();
                         self.transcript.running = self.core_status.run != null;
-                        if (self.usage) |old| {
-                            old.deinit(self.gpa);
-                            self.usage = null;
-                        }
-                        for (self.queued.items) |prompt| self.gpa.free(prompt);
-                        self.queued.clearRetainingCapacity();
                     },
                     .replay_end => {
                         self.replaying = false;
@@ -992,8 +979,13 @@ pub const Tui = struct {
                         }
                         self.transcript.apply(update);
                     },
-                    // The replay that follows clears the transcript.
-                    .resync => {},
+                    // The replay that follows fills the transcript again.
+                    .resync => self.clearTranscript(),
+                    .subscription_end => {
+                        self.gpa.free(update.subscription_end);
+                        self.clearTranscript();
+                        try self.subscribe();
+                    },
                     .tool_call => |call| {
                         self.view.last = null;
                         const id = call.id.ptr;
@@ -1090,8 +1082,8 @@ pub const Tui = struct {
                     ),
                     .unreadable => try self.notify("the core sent an answer that this UI cannot read"),
                     .not_primary => try self.notify("only the primary UI of the session can do that"),
-                    // The action or the dialog ended before the key reached the core.
-                    .unknown_action, .unknown_model, .unsupported, .detached, .not_attached => {},
+                    // The action, the dialog or the agent ended before the request reached the core.
+                    .unknown_action, .unknown_model, .unknown_agent, .unsupported, .detached, .not_attached => {},
                 }
             },
             .result => |result| switch (result) {
@@ -1105,6 +1097,7 @@ pub const Tui = struct {
                     try self.useOptions(attached.options.text);
                     self.clearVars();
                     try self.useVars(attached.session.vars.text);
+                    try self.subscribe();
                 },
                 .submit => self.gpa.free(sent.prompt.?),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
@@ -1121,6 +1114,8 @@ pub const Tui = struct {
                 },
                 .restart => return true,
                 .detach,
+                .subscribe,
+                .unsubscribe,
                 .interrupt,
                 .set_model,
                 .set_thinking,
@@ -1140,8 +1135,6 @@ pub const Tui = struct {
     pub fn attach(self: *Tui, core: protocol.Sink(protocol.Request, .blocking)) !void {
         self.core = core;
         self.core_answered = false;
-        // A TUI that shows nothing yet, or what the core that ended showed,
-        // asks for the conversation of the session.
         const name = try self.gpa.dupe(u8, tui_options.name);
         const options = std.json.Stringify.valueAlloc(
             self.gpa,
@@ -1157,7 +1150,6 @@ pub const Tui = struct {
             return err;
         };
         const method: protocol.Request.Method = .{ .attach = .{
-            .replay = self.session == null or self.rebuild,
             .name = name,
             .options = .{ .text = options },
             .actions = own,
@@ -1166,8 +1158,32 @@ pub const Tui = struct {
             (protocol.Request{ .id = 0, .from = self.sink(), .method = method }).deinit(self.gpa);
             return error.CoreStopped;
         }
-        self.rebuild = false;
+        self.clearTranscript();
         self.attached = true;
+    }
+
+    /// Clears what the replay of a subscription shows again.
+    fn clearTranscript(self: *Tui) void {
+        // The memo and the last frame point into the items.
+        self.view.last = null;
+        self.view.memo.reset();
+        self.view.unselect();
+        self.transcript.clear();
+        if (self.usage) |old| {
+            old.deinit(self.gpa);
+            self.usage = null;
+        }
+        for (self.queued.items) |prompt| self.gpa.free(prompt);
+        self.queued.clearRetainingCapacity();
+    }
+
+    /// Asks for the transcript of the session's root agent.
+    fn subscribe(self: *Tui) !void {
+        const session = self.session orelse return;
+        const method: protocol.Request.Method = .{ .subscribe = try self.gpa.dupe(u8, session.id) };
+        if (!self.request(method, null)) {
+            (protocol.Request{ .id = 0, .from = self.sink(), .method = method }).deinit(self.gpa);
+        }
     }
 
     /// Detaches the core, restores unrun prompts to the editor oldest-first
@@ -1204,7 +1220,6 @@ pub const Tui = struct {
         try self.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .err, .text = text } });
         if (self.ended_notice) |old| self.gpa.free(old);
         self.ended_notice = copy;
-        self.rebuild = true;
     }
 
     /// Moves prompts from unanswered requests into `waiting` oldest-first and
@@ -1227,8 +1242,6 @@ pub const Tui = struct {
             return;
         }
         self.attached = false;
-        // What the core shows may change before the next attach.
-        self.rebuild = true;
         self.dialogs.clear();
         self.clearPaletteEntries();
         self.clearSessionChoices();
@@ -2658,6 +2671,7 @@ const Harness = struct {
         self.tui.hints_timing = .{ .delay_ms = 0 };
         try self.tui.attach(self.sent.sink());
         try self.respond(.{ .attach = .{ .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } } });
+        try self.respond(.ok);
         try self.apply(try defaultBindings());
     }
 
@@ -3779,7 +3793,6 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     defer next.deinit();
     try tui.attach(next.sink());
     try testing.expectEqual(1, next.count(.attach));
-    try testing.expect(next.requests.items[0].method.attach.replay);
     const session: protocol.Session = .{ .model = try dupe("next"), .cwd = try dupe("/tmp") };
     try testing.expect(
         try tui.handle(
@@ -3794,6 +3807,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
         ),
     );
     try testing.expectEqualStrings("next", tui.session.?.model);
+    try testing.expectEqual(1, next.count(.subscribe));
     try harness.apply(.replay_start);
     try harness.apply(.{ .user_message = try dupe("earlier") });
     try harness.apply(.replay_end);
@@ -3982,13 +3996,14 @@ test "refused restart reports reason without exiting TUI" {
     try testing.expect(tui.outcome != .restart);
 }
 
-test "a replay takes the place of the transcript and shows each prompt" {
+test "a resync replay takes the place of the transcript and shows each prompt" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(.{ .text_delta = try dupe("old") });
 
+    try harness.apply(.resync);
     try harness.apply(.replay_start);
     try testing.expectEqual(0, tui.transcript.items.items.len);
     try harness.apply(.{ .user_message = try dupe("go") });
@@ -4007,7 +4022,7 @@ test "a replay takes the place of the transcript and shows each prompt" {
     try testing.expectEqualStrings("more", items[2].user);
 }
 
-test "replay clears stale usage from the footer while post-replay usage restores it" {
+test "a resync clears stale usage from the footer while later usage restores it" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -4024,6 +4039,7 @@ test "replay clears stale usage from the footer while post-replay usage restores
     } });
     try testing.expect(tui.view.footer_rows[1][0].len > 0);
 
+    try harness.apply(.resync);
     try harness.apply(.replay_start);
     try harness.apply(.replay_end);
     try testing.expectEqual(@as(usize, 0), tui.view.footer_rows[1][0].len);
@@ -4050,6 +4066,7 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try harness.respond(.ok);
     try tui.editor.insert("draft");
 
+    try harness.apply(.resync);
     try harness.apply(.replay_start);
     try harness.apply(.{ .user_message = try dupe("go") });
     try harness.apply(.{ .text_delta = try dupe("par") });
@@ -4079,9 +4096,9 @@ test "responses match requests by id out of order and ignore unknown ids" {
     try harness.key(vaxis.Key.enter);
     const requests = harness.sent.requests.items;
 
-    try harness.apply(.{ .response = .{ .id = requests[2].id, .outcome = .{ .err = .{ .code = .refused } } } });
+    try harness.apply(.{ .response = .{ .id = requests[3].id, .outcome = .{ .err = .{ .code = .refused } } } });
     try harness.apply(.{ .response = .{ .id = 999, .outcome = .{ .result = .submit } } });
-    try harness.apply(.{ .response = .{ .id = requests[1].id, .outcome = .{ .result = .submit } } });
+    try harness.apply(.{ .response = .{ .id = requests[2].id, .outcome = .{ .result = .submit } } });
 
     try testing.expectEqualStrings("b", tui.editor.slice());
     try testing.expectEqual(0, tui.queued.items.len);
@@ -4102,20 +4119,21 @@ test "a result the UI could not read fails its request" {
     try testing.expectEqual(0, tui.pending.items.len);
 }
 
-test "detach closes dialogs and subsequent attach requests replay" {
+test "a detach closes dialogs and the next attach clears the transcript" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
     try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .select = .{ .items = &.{.{ .label = "one" }} } } }));
+    try harness.apply(.{ .text_delta = try dupe("old") });
 
     try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } } } });
     tui.detach();
     try testing.expect(tui.dialogs.isEmpty());
     try tui.attach(harness.sent.sink());
 
-    const requests = harness.sent.requests.items;
-    try testing.expect(requests[requests.len - 1].method.attach.replay);
+    try testing.expectEqual(2, harness.sent.count(.attach));
+    try testing.expectEqual(0, tui.transcript.items.items.len);
 }
 
 test "detach frees the core messages that arrive before its response" {

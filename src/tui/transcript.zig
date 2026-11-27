@@ -178,6 +178,7 @@ pub const Transcript = struct {
             .replay_start,
             .replay_end,
             .resync,
+            .subscription_end,
             .user_message,
             .queued_prompt,
             .prompt_start,

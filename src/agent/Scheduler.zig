@@ -28,6 +28,8 @@ const Scheduler = @This();
 core: *Core,
 /// The outbox of the attached UI.
 ui: ?*Outbox = null,
+/// The agent whose transcript the attached UI gets.
+subscribed: ?[]const u8 = null,
 /// Whether the messages that the scheduler sends now count toward the limit
 /// of the outbox.
 budget: Outbox.Budget = .limited,
@@ -339,6 +341,7 @@ pub fn main(core: *Core, root: Session) void {
     self.unseen.deinit(core.gpa);
     if (self.returned) |text| core.gpa.free(text);
     if (self.activity_text) |text| core.gpa.free(text);
+    self.unsubscribe();
 }
 
 /// Whether the scheduler takes more events. Once the work that it waits for
@@ -379,7 +382,7 @@ fn resync(self: *Scheduler) void {
     self.budget = .exempt;
     defer self.budget = .limited;
     self.send(.resync);
-    self.greet(true);
+    self.greet();
     self.sendBindings();
     self.sendSession();
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
@@ -741,6 +744,24 @@ fn handle(self: *Scheduler, request: Request) void {
             outbox.close();
         },
         .detach => self.detach(reply),
+        .subscribe => |id| {
+            if (!std.mem.eql(u8, id, self.core.session_id)) {
+                self.core.gpa.free(id);
+                return self.fail(reply, .unknown_agent);
+            }
+            self.unsubscribe();
+            self.subscribed = id;
+            self.answer(reply, .subscribe);
+            self.budget = .exempt;
+            defer self.budget = .limited;
+            self.replay();
+        },
+        .unsubscribe => |id| {
+            defer self.core.gpa.free(id);
+            if (!std.mem.eql(u8, id, self.core.session_id)) return self.fail(reply, .unknown_agent);
+            self.unsubscribe();
+            self.answer(reply, .unsubscribe);
+        },
         .stop => {
             self.answer(reply, .stop);
             self.ui.?.close();
@@ -1049,10 +1070,11 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
         return self.fail(reply, .busy);
     };
     self.pending = .{ .id = id, .outbox = outbox, .session = self.describeSession() };
+    self.unsubscribe();
     {
         self.budget = .exempt;
         defer self.budget = .limited;
-        self.greet(request.replay);
+        self.greet();
     }
     if (request.options.text.len > 0 or request.actions.len > 0) {
         const hooks: Core.Attach = .{
@@ -1080,14 +1102,13 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
 }
 
 /// Sends the core's state to a UI on attach or resync.
-fn greet(self: *Scheduler, with_replay: bool) void {
+fn greet(self: *Scheduler) void {
     self.sendStatus();
-    if (with_replay) self.replay();
+    if (self.subscribed != null) self.replay();
     for (self.open_dialogs.items) |open| {
         const copy = wire.own(dialogs.Dialog, self.core.gpa, open.dialog) catch continue;
         self.send(.{ .dialog_open = copy });
     }
-    // After the replay, so that replay_start does not clear it.
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     if (self.returned) |text| {
         self.returned = null;
@@ -1122,7 +1143,6 @@ fn finishAttach(self: *Scheduler, attached: Core.Attached) void {
     self.ui = pending.outbox;
     self.budget = .exempt;
     defer self.budget = .limited;
-    // After the replay, so that replay_start does not clear them.
     for (attached.notes) |note| self.sendNotice(note.kind, note.text);
 }
 
@@ -2134,7 +2154,10 @@ fn resetSession(
 fn finishSessionSwitch(self: *Scheduler, selection_changed: ?Core.Selection, unknown_model: ?[]const u8) void {
     self.sendSession();
     if (selection_changed) |picked| self.announce(picked);
-    self.replay();
+    if (self.subscribed) |id| {
+        self.subscribed = null;
+        self.send(.{ .subscription_end = id });
+    }
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     if (unknown_model) |name| {
         var buf: [256]u8 = undefined;
@@ -2166,8 +2189,10 @@ fn respond(self: *Scheduler, reply: Reply, outcome: protocol.Response.Outcome) v
 
 /// Sends a message to the attached UI, or to the UI whose attach is not
 /// done. Without them, keeps recent notices and returned prompts for the
-/// next UI and drops other messages.
+/// next UI and drops other messages. Drops transcript messages while the UI
+/// does not subscribe.
 fn send(self: *Scheduler, message: protocol.Message) void {
+    if (self.subscribed == null and forAgent(message)) return message.deinit(self.core.gpa);
     if (self.ui) |outbox| return outbox.put(message, self.budget);
     if (self.pending) |pending| return pending.outbox.put(message, self.budget);
     switch (message) {
@@ -2175,6 +2200,31 @@ fn send(self: *Scheduler, message: protocol.Message) void {
         .prompts_returned => |returned| self.keepReturned(returned.text),
         else => message.deinit(self.core.gpa),
     }
+}
+
+/// Whether `message` belongs to an agent's transcript, which only its
+/// subscribers get.
+fn forAgent(message: protocol.Message) bool {
+    return switch (message) {
+        .replay_start,
+        .replay_end,
+        .user_message,
+        .text_delta,
+        .thinking_delta,
+        .stream_discard,
+        .tool_call,
+        .tool_start,
+        .tool_output,
+        .tool_result,
+        .event,
+        => true,
+        else => false,
+    };
+}
+
+fn unsubscribe(self: *Scheduler) void {
+    if (self.subscribed) |id| self.core.gpa.free(id);
+    self.subscribed = null;
 }
 
 /// Keeps returned prompts, which it owns, for the next UI.

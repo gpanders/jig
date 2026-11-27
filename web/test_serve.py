@@ -86,7 +86,10 @@ class Client:
         return self.until(lambda message: message.get("id") == id)
 
     def attach(self):
-        return self.call("attach", {"version": 1, "replay": True, "name": "web"})
+        attached = self.call("attach", {"version": 1, "name": "web"})
+        if "result" in attached:
+            self.call("subscribe", attached["result"]["session"].get("id", ""))
+        return attached
 
     def close(self):
         self.stream.close()

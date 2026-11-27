@@ -40,13 +40,12 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(.{
                 .version = attach.version,
-                .replay = attach.replay,
                 .name = attach.name,
                 .options = attach.options,
                 .actions = attach.actions,
             });
         },
-        .submit, .set_model => |text| {
+        .submit, .set_model, .subscribe, .unsubscribe => |text| {
             try json.objectField("params");
             try json.write(text);
         },
@@ -103,7 +102,6 @@ pub fn readRequest(
         .attach => attach: {
             const params = try fromValue(struct {
                 version: u32,
-                replay: bool = false,
                 name: []const u8 = "",
                 options: protocol.Json = .{},
                 actions: []const protocol.UiAction = &.{},
@@ -114,7 +112,6 @@ pub fn readRequest(
             errdefer gpa.free(options);
             break :attach .{ .attach = .{
                 .version = params.version,
-                .replay = params.replay,
                 .name = name,
                 .options = .{ .text = options },
                 .actions = try actions.dupeUiActions(gpa, params.actions),
@@ -126,6 +123,12 @@ pub fn readRequest(
         },
         .set_model => .{
             .set_model = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
+        },
+        .subscribe => .{
+            .subscribe = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
+        },
+        .unsubscribe => .{
+            .unsubscribe = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
         },
         .set_thinking => .{
             .set_thinking = try fromValue(protocol.Level, arena, envelope.params),
@@ -623,6 +626,7 @@ test "every message is one line and reads back as the same message" {
         .{ .dialog_close = 4 },
         .{ .stream_discard = .{ .text = 12, .thinking = 7 } },
         .{ .prompt_start = "one" },
+        .{ .subscription_end = "20260102T030405-0123abcd" },
         .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
     };
     for (messages) |message| {
@@ -696,7 +700,6 @@ test "every request is one line and reads back as the same request, with the cha
     const requests = [_]Request{
         .{ .id = 0, .from = other, .method = .{ .attach = .{
             .version = 41,
-            .replay = true,
             .name = "tui",
             .options = .{ .text = tricky_json },
             .actions = &.{
@@ -712,6 +715,8 @@ test "every request is one line and reads back as the same request, with the cha
         .{ .id = 3, .from = other, .method = .{ .submit = "" } },
         .{ .id = 4, .from = other, .method = .interrupt },
         .{ .id = 5, .from = other, .method = .{ .set_model = "kimi-k2.6" } },
+        .{ .id = 5, .from = other, .method = .{ .subscribe = "20260102T030405-0123abcd" } },
+        .{ .id = 5, .from = other, .method = .{ .unsubscribe = "" } },
         .{ .id = 15, .from = other, .method = .{ .set_thinking = .high } },
         .{
             .id = 20,
@@ -746,13 +751,14 @@ test "every request is one line and reads back as the same request, with the cha
         switch (read.method) {
             .attach => |attach| {
                 try testing.expectEqual(@as(u32, 41), attach.version);
-                try testing.expect(attach.replay);
                 try testing.expectEqualStrings("tui", attach.name);
                 try testing.expectEqualStrings(tricky_json, attach.options.text);
                 try testing.expectEqualDeep(request.method.attach.actions, attach.actions);
             },
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),
             .set_model => |name| try testing.expectEqualStrings(request.method.set_model, name),
+            .subscribe => |id| try testing.expectEqualStrings(request.method.subscribe, id),
+            .unsubscribe => |id| try testing.expectEqualStrings(request.method.unsubscribe, id),
             .run_action => |action| try testing.expectEqualDeep(request.method.run_action, action),
             .sandbox_run => |check| try testing.expectEqualDeep(request.method.sandbox_run, check),
             .dialog_reply => |reply| try testing.expectEqualDeep(request.method.dialog_reply, reply),
@@ -831,7 +837,6 @@ test "a field that the reader does not know is ignored" {
     );
     defer request.deinit(testing.allocator);
     try testing.expectEqual(@as(u32, 1), request.method.attach.version);
-    try testing.expect(!request.method.attach.replay);
 }
 
 test "a line that is not a message is invalid and leaks nothing" {

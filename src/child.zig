@@ -388,6 +388,25 @@ const testing = std.testing;
 const helpers = @import("testing.zig");
 const Messages = helpers.EventLog(Message);
 
+/// Waits for the attach response, then subscribes to the session's root
+/// agent with an id outside the sequence of the other requests.
+fn subscribeRoot(core: protocol.Sink(Request, .blocking), messages: *Messages) !void {
+    try messages.waitFor(.response, 1);
+    const id = for (messages.events.items) |event| switch (event) {
+        .response => |response| switch (response.outcome) {
+            .result => |result| if (result == .attach) break result.attach.session.id,
+            .err => {},
+        },
+        else => {},
+    } else return error.TestUnexpectedResult;
+    const ends = messages.count(.replay_end);
+    const method: Request.Method = .{ .subscribe = try testing.allocator.dupe(u8, id) };
+    try testing.expect(
+        core.send(.{ .id = std.math.maxInt(protocol.RequestId), .from = messages.sink(), .method = method }),
+    );
+    try messages.waitFor(.replay_end, ends + 1);
+}
+
 fn tailOf(text: []const u8) Tail {
     var tail: Tail = .{};
     @memcpy(tail.buffer[0..text.len], text);
@@ -655,6 +674,7 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     const attached = messages.events.items[0].response.outcome.result.attach.session;
     try testing.expectEqualStrings("fake/fake", attached.model);
 
+    try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
@@ -664,7 +684,7 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
 
     try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .stop }));
-    try messages.waitFor(.response, 3);
+    try messages.waitFor(.response, 4);
     try testing.expectEqual(
         protocol.Response{ .id = 2, .outcome = .{ .result = .stop } },
         messages.events.items[messages.events.items.len - 1].response,
@@ -1098,14 +1118,17 @@ test "the built jig restarts into a new core that goes on with the session and s
         messages.events.items[before - 1].response,
     );
 
-    try testing.expect(core.send(.{ .id = 3, .from = messages.sink(), .method = .{ .attach = .{ .replay = true } } }));
+    try testing.expect(core.send(.{ .id = 3, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    const root = try testing.allocator.dupe(u8, first.id);
+    try testing.expect(core.send(.{ .id = 4, .from = messages.sink(), .method = .{ .subscribe = root } }));
     try messages.waitFor(.replay_end, 1);
     const after = messages.events.items[before..];
     try testing.expectEqualStrings(first.id, after[0].response.outcome.result.attach.session.id);
     try testing.expectEqualStrings("fake/fake", after[0].response.outcome.result.attach.session.model);
-    try testing.expectEqual(.replay_start, std.meta.activeTag(after[1]));
-    try testing.expectEqualStrings("ping", after[2].user_message);
-    try testing.expectEqualStrings("pong", after[3].text_delta);
+    try testing.expectEqual(.response, std.meta.activeTag(after[1]));
+    try testing.expectEqual(.replay_start, std.meta.activeTag(after[2]));
+    try testing.expectEqualStrings("ping", after[3].user_message);
+    try testing.expectEqualStrings("pong", after[4].text_delta);
 
     try testing.expect(
         core.send(
@@ -1154,6 +1177,7 @@ test "built jig reports unusable provider while working with another" {
         "the provider workers-ai is not available: CLOUDFLARE_ACCOUNT_ID is not set",
         messages.events.items[2].notice.text,
     );
+    try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
@@ -1272,6 +1296,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
     try testing.expectEqual(.info, messages.events.items[1].notice.kind);
     try testing.expectEqualStrings("init.lua:7: the rest is skipped", messages.events.items[2].notice.text);
 
+    try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } },
@@ -1382,6 +1407,7 @@ test "the built jig freezes Lua tool and hook registration after init" {
     defer child.stop();
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "$ ignored") } },
@@ -1625,6 +1651,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
         \\ echo '{{"id":1,"method":"interrupt"}}' | nc -U "$(dirname "$(dirname "$(command -v touch)")")/core.sock";
         \\ echo nc=$?
     , .{ work, touch_path, mkdir_path });
+    try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, script) } },
@@ -1698,6 +1725,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     const core = child.sink();
 
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
+    try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } },

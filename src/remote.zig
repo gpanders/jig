@@ -725,11 +725,16 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
     try testing.expectEqualStrings("fake/model", messages.events.items[0].response.outcome.result.attach.session.model);
+    try testing.expect(
+        core.send(
+            .{ .id = 1, .from = messages.sink(), .method = .{ .subscribe = try testing.allocator.dupe(u8, "") } },
+        ),
+    );
 
     // Longer than every buffer on the way.
     const prompt = try testing.allocator.alloc(u8, 100_000);
     @memset(prompt, 'x');
-    try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = prompt } }));
+    try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .{ .submit = prompt } }));
     try messages.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
     try testing.expectEqual(100_000, link.script.requests.items[0].messages[0].user.len);
