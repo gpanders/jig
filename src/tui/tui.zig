@@ -1286,7 +1286,9 @@ pub const Tui = struct {
     fn showChrome(self: *Tui) !void {
         _ = self.chrome_arena.reset(.retain_capacity);
         const arena = self.chrome_arena.allocator();
-        const status = try self.sessionStatus(arena);
+        var changes_at: ?i64 = null;
+        var status = try self.sessionStatus(arena);
+        status.changes_at = &changes_at;
         const footer_rows = self.options.footer orelse tui_options.default_footer;
         const made = try arena.alloc([]const protocol.Block, footer_rows.len);
         for (footer_rows, made) |row, *blocks| {
@@ -1298,6 +1300,22 @@ pub const Tui = struct {
             try blockRow(arena, try chrome.expandRow(arena, editor.top, status)),
             try blockRow(arena, try chrome.expandRow(arena, editor.bottom, status)),
         };
+        if (changes_at) |at| try self.armClock(at - status.now_ms);
+    }
+
+    fn armClock(self: *Tui, ms: i64) !void {
+        const wait: u32 = @intCast(std.math.clamp(ms, 0, std.math.maxInt(u32)));
+        try self.timers.arm(vxfw.Tick.in(self.io, wait, self.clockWidget()).tick);
+    }
+
+    /// Shows the chrome again when a value in it changes with the time.
+    fn clockWidget(self: *Tui) vxfw.Widget {
+        return .{ .userdata = self, .eventHandler = clockTick, .drawFn = drawNothing };
+    }
+
+    fn clockTick(ptr: *anyopaque, _: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *Tui = @ptrCast(@alignCast(ptr));
+        if (event == .tick) try self.showChrome();
     }
 
     /// Sets the values named in the JSON object `json` and removes the ones
@@ -1355,6 +1373,8 @@ pub const Tui = struct {
             .cwd = session.cwd,
             .home = session.home,
             .vars = self.vars,
+            .now_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
+            .run_started_ms = if (self.core_status.run) |started| started.started_ms else null,
         };
         if (self.usage) |message| {
             const report = message.usage;
@@ -2162,6 +2182,12 @@ pub const Tui = struct {
 
 /// Posts a `.tick` event when the deadline of a widget's timer passes. A
 /// widget has at most one timer: arming it again moves the deadline.
+/// Whether two timers are one: the same widget and the same handler. A
+/// widget can arm a timer for each of its handlers.
+fn sameTimer(a: vxfw.Widget, b: vxfw.Widget) bool {
+    return a.eql(b) and a.eventHandler == b.eventHandler;
+}
+
 const Timers = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -2199,7 +2225,7 @@ const Timers = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         for (self.armed.items) |*armed| {
-            if (armed.widget.eql(tick.widget)) {
+            if (sameTimer(armed.widget, tick.widget)) {
                 armed.deadline = tick.deadline;
                 break;
             }
@@ -2472,7 +2498,7 @@ const TimerTest = struct {
 
     fn expectTick(self: *TimerTest, widget: vxfw.Widget) !void {
         const event = try self.queue.pop();
-        try testing.expect(event == .tick and event.tick.eql(widget));
+        try testing.expect(event == .tick and sameTimer(event.tick, widget));
     }
 };
 
@@ -2523,6 +2549,23 @@ test "arming a widget again replaces its deadline" {
     try timers.timers.arm(tickIn(60_000, moved.widget()));
     try timers.timers.arm(tickIn(160, other.widget()));
     try timers.expectTick(other.widget());
+}
+
+test "two timers of one widget with different handlers both fire" {
+    var shared: RearmingWidget = .{};
+    const first = shared.widget();
+    var second = first;
+    second.eventHandler = struct {
+        fn handle(_: *anyopaque, _: *vxfw.EventContext, _: vxfw.Event) anyerror!void {}
+    }.handle;
+    var timers: TimerTest = undefined;
+    try timers.init();
+    defer timers.deinit();
+
+    try timers.timers.arm(tickIn(0, first));
+    try timers.timers.arm(tickIn(20, second));
+    try timers.expectTick(first);
+    try timers.expectTick(second);
 }
 
 const Fixture = @import("view/testing.zig").Fixture;
@@ -3211,6 +3254,22 @@ test "an activity shows after its delay and stays for its hold" {
     try testing.expectEqualStrings("Reading", harness.tui.programStatus().msg.?);
     try harness.applyUntilTick();
     try testing.expectEqual(null, harness.tui.programStatus().msg);
+}
+
+test "a footer that shows the time since the run started counts up each second" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try harness.tui.timers.start(&harness.tui.loop.queue);
+
+    try harness.apply(.{ .options = .{ .text = try dupe("{\"footer\":[[\"${run.started|elapsed}\"]]}") } });
+    const now = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    try harness.apply(.{ .status = .{ .run = .{ .started_ms = now - 800 } } });
+    try testing.expectEqualStrings("0s", try shownText(arena_state.allocator(), harness.tui.view.footer_rows[0][0]));
+    try harness.applyUntilTick();
+    try testing.expectEqualStrings("1s", try shownText(arena_state.allocator(), harness.tui.view.footer_rows[0][0]));
 }
 
 test "spinners redraw at the fastest active interval and stop when none show" {

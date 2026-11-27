@@ -96,6 +96,10 @@ The `editor` option is `{ top = segments, bottom = segments }`. The TUI fills ea
 `footer` and `editor` start with plain template strings in `event.options`. The TUI expands them against the session state whenever it renders:
 
 - `$name` or `${name}` inserts a variable value (or empty when absent).
+- `${name|filter}` inserts the value through a filter:
+  - `elapsed` shows a time in Unix milliseconds as the time since then, such as `5s`, `1m 05s` or `2h 01m`. The TUI updates it each second.
+  - `tokens` shows a number as a short token count, such as `999`, `1.2k` or `12M`.
+  - A value that is not a whole number, or an unknown filter, inserts nothing.
 - `(...)` is a conditional group. If it contains at least one variable, it renders only when at least one variable inside it is non-empty. A parenthesized group with no variable inside, such as `(12s)`, stays literal.
 - `\` escapes `$`, `(`, `)`, and `\`.
 - A span's `role` attribute can also be a `$name` variable, such as `{ "($usage.context.percent%/$usage.context.window)", { role = "$usage.context.role" } }`.
@@ -113,6 +117,7 @@ Available template variables:
 | `$usage.context.tokens`, `$usage.context.window`, `$usage.context.percent` | Last turn's context size, window, and percentage. |
 | `$usage.context.role` | `"normal"`, `"warning"` (>70%), or `"error"` (>90%). |
 | `$activity.text`, `$activity.progress` | Current activity label and integer progress percentage. |
+| `$run.started` | When the run started, in Unix milliseconds, or empty when idle. Use `${run.started\|elapsed}` to show how long the run takes. |
 | `$spinner` | Default activity spinner while active, or empty when idle. |
 | `$hints` | Keyed action hints joined by ` · `. |
 | `$var.name` | The value of `name` in `jig.var`. |
@@ -122,7 +127,10 @@ Available template variables:
 ```lua
 jig.var.branch = "main"
 jig.var.checks = { "1 failing", { role = "warning" } }
+jig.var.since = os.time() * 1000
 ```
+
+The footer can then show `(${var.since|elapsed})`.
 
 Edit `event.options.footer` or `event.options.editor` directly to extend the defaults:
 

@@ -7,6 +7,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const content = @import("../../ui/content.zig");
+const ui_status = @import("../../ui/status.zig");
 const Block = content.Block;
 const Theme = @import("theme.zig").Theme;
 const themes = @import("theme.zig");
@@ -575,7 +576,7 @@ const Header = struct {
         const summary = if (tool.state == .running and tool.started_ms != null)
             try arena.dupe(vaxis.Segment, &.{
                 .{
-                    .text = try elapsed(arena, self.now_ms - tool.started_ms.?),
+                    .text = try ui_status.formatElapsed(arena, self.now_ms - tool.started_ms.?),
                     .style = theme.role(.muted),
                 },
             })
@@ -672,13 +673,6 @@ const Header = struct {
 };
 
 /// A duration for a person: "3s", "1m 05s", "2h 01m".
-fn elapsed(arena: std.mem.Allocator, ms: i64) std.mem.Allocator.Error![]const u8 {
-    const seconds: u64 = @intCast(@max(ms, 0) / std.time.ms_per_s);
-    if (seconds < 60) return arena.print("{d}s", .{seconds});
-    if (seconds < 3600) return arena.print("{d}m {d:0>2}s", .{ seconds / 60, seconds % 60 });
-    return arena.print("{d}h {d:0>2}m", .{ seconds / 3600, seconds % 3600 / 60 });
-}
-
 /// The first line of the block.
 fn oneLine(arena: std.mem.Allocator, block: Block) std.mem.Allocator.Error!Block {
     const end = std.mem.findScalar(u8, block.text, '\n') orelse return block;

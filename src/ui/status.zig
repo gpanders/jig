@@ -38,6 +38,11 @@ pub const Status = struct {
     activity: ?Activity = null,
     /// When the state was taken, in Unix milliseconds.
     now_ms: i64 = 0,
+    /// When the run started, in Unix milliseconds. Null while idle.
+    run_started_ms: ?i64 = null,
+    /// When set, receives the earliest time, in Unix milliseconds, at which
+    /// a value shown from this state changes by itself.
+    changes_at: ?*?i64 = null,
     /// The JSON text of each value that extensions published, by name.
     vars: std.array_hash_map.String([]const u8) = .empty,
 
@@ -70,6 +75,14 @@ pub fn writeTokens(writer: *std.Io.Writer, count: u64) std.Io.Writer.Error!void 
         return writer.print("{d}.{d}{c}", .{ whole, tenth, suffix });
     }
     return writer.print("{d}{c}", .{ whole, suffix });
+}
+
+/// A duration such as `3s`, `1m 05s` or `2h 01m`. Rounds down.
+pub fn formatElapsed(arena: std.mem.Allocator, ms: i64) std.mem.Allocator.Error![]const u8 {
+    const seconds: u64 = @intCast(@max(ms, 0) / std.time.ms_per_s);
+    if (seconds < 60) return arena.print("{d}s", .{seconds});
+    if (seconds < 3600) return arena.print("{d}m {d:0>2}s", .{ seconds / 60, seconds % 60 });
+    return arena.print("{d}h {d:0>2}m", .{ seconds / 3600, seconds % 3600 / 60 });
 }
 
 /// Something that the core does while the user waits.
