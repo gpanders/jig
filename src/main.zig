@@ -2434,6 +2434,7 @@ test {
     _ = @import("subagents.zig");
     _ = @import("tui/view/markdown.zig");
     _ = @import("tui/tui.zig");
+    _ = @import("tui/chrome.zig");
     _ = @import("tui/view/row.zig");
     _ = @import("tui/view/dialog.zig");
     _ = @import("tui/view/Prompt.zig");
