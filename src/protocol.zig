@@ -91,10 +91,18 @@ pub const Activity = struct {
 };
 
 /// Current core status, sent on change and after the `attach` response.
-pub const Status = union(enum) {
-    idle,
-    working: Activity,
-    blocked: Reason,
+pub const Status = struct {
+    /// The run of the root session. Null while the core is idle.
+    run: ?Run = null,
+    /// What the core does now. Null when it does nothing to show.
+    activity: ?Activity = null,
+    /// Why the run waits for the user. Null when it does not wait.
+    blocked: ?Reason = null,
+
+    pub const Run = struct {
+        /// When the run started, in Unix milliseconds.
+        started_ms: i64,
+    };
 
     pub const Reason = enum {
         permission,
@@ -103,10 +111,7 @@ pub const Status = union(enum) {
     };
 
     pub fn deinit(self: Status, gpa: std.mem.Allocator) void {
-        switch (self) {
-            .working => |activity| gpa.free(activity.text),
-            .idle, .blocked => {},
-        }
+        if (self.activity) |activity| gpa.free(activity.text);
     }
 };
 
@@ -311,8 +316,8 @@ pub const Response = struct {
 pub const Message = union(enum) {
     response: Response,
     /// Begins a state replay: prior conversation notifications, any active
-    /// run, queued prompts and `agent_start` if running. UIs clear existing
-    /// transcript and queue state on receipt.
+    /// run and queued prompts. UIs clear existing transcript and queue state
+    /// on receipt.
     replay_start,
     replay_end,
     /// Sent when the UI fell behind and messages were dropped. Followed by full
@@ -387,7 +392,8 @@ pub const Message = union(enum) {
     /// Values that extensions published, by name, which take the place of
     /// the ones before. A null value removes one. Values not named stay.
     vars: Json,
-    /// Current core status. Sent on change and after the `attach` response.
+    /// Current core status. Sent when it changes and after the `attach`
+    /// response, before a replay. A run starts before its `prompt_start`.
     status: Status,
     /// The first queued prompt started running.
     prompt_start,
@@ -395,11 +401,6 @@ pub const Message = union(enum) {
     /// joins them in queue order with blank lines. A `count` of 0 after an
     /// attach returns the prompts of an interrupt while no UI was attached.
     prompts_returned: struct { count: usize, text: []const u8 },
-    /// The agent picked work up. Sent when a run starts, not when a prompt
-    /// was submitted, so queued prompts do not flicker the UI.
-    agent_start,
-    /// Nothing is queued any more.
-    agent_end,
 
     pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
         switch (self) {
@@ -471,7 +472,7 @@ pub const Message = union(enum) {
                 for (costs.map.keys()) |name| gpa.free(name);
                 costs.map.deinit(gpa);
             },
-            .replay_start, .replay_end, .resync, .stream_discard, .prompt_start, .agent_start, .agent_end => {},
+            .replay_start, .replay_end, .resync, .stream_discard, .prompt_start => {},
         }
     }
 };

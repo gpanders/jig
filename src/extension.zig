@@ -7847,7 +7847,7 @@ test "Lua tool and hook participate in an agent run" {
             .{ .id = 1, .from = log.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "go") } },
         ),
     );
-    try log.waitFor(.agent_end, 1);
+    try log.waitForRunEnds(1);
 
     const first = script.requests.items[0];
     try testing.expect(std.mem.startsWith(u8, first.system, "<section name=\"jig\">\nsystem\n(lua)\n\n# tools\n\n"));
@@ -7862,14 +7862,14 @@ test "Lua tool and hook participate in an agent run" {
         &.{
             .response,
             .response,
-            .agent_start,
+            .status,
             .prompt_start,
             .tool_call,
             .tool_start,
             .notice,
             .tool_result,
             .text_delta,
-            .agent_end,
+            .status,
         },
         try log.tags(arena),
     );

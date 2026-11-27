@@ -355,10 +355,10 @@ test "the core's end writes each message as one line and frees it" {
 
     const sink = fixture.end.sink();
     try testing.expect(sink.send(.{ .text_delta = try testing.allocator.dupe(u8, "a\nb") }));
-    try testing.expect(sink.send(.agent_end));
+    try testing.expect(sink.send(.prompt_start));
 
     try testing.expectEqualStrings(
-        "{\"method\":\"text_delta\",\"params\":\"a\\nb\"}\n{\"method\":\"agent_end\"}\n",
+        "{\"method\":\"text_delta\",\"params\":\"a\\nb\"}\n{\"method\":\"prompt_start\"}\n",
         fixture.out.written(),
     );
 }
@@ -472,7 +472,7 @@ test "the UI's end stops when the UI refuses a message" {
     var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
     defer end.deinit();
 
-    var in: Io.Reader = .fixed("{\"method\":\"text_delta\",\"params\":\"hi\"}\n{\"method\":\"agent_end\"}\n");
+    var in: Io.Reader = .fixed("{\"method\":\"text_delta\",\"params\":\"hi\"}\n{\"method\":\"prompt_start\"}\n");
     try end.pump(&in, .{ .ctx = undefined, .sendFn = refuseMessage });
 
     try testing.expect(in.bufferedLen() > 0);
@@ -730,7 +730,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     const prompt = try testing.allocator.alloc(u8, 100_000);
     @memset(prompt, 'x');
     try testing.expect(core.send(.{ .id = 1, .from = messages.sink(), .method = .{ .submit = prompt } }));
-    try messages.waitFor(.agent_end, 1);
+    try messages.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
     try testing.expectEqual(100_000, link.script.requests.items[0].messages[0].user.len);
 
@@ -757,10 +757,14 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
     {
         var watchdog: helpers.Watchdog(tuis.Queue) = try .start(&tui.loop.queue);
         defer watchdog.stop();
+        var running = false;
         var ended = false;
         while (!ended) {
             const event = try tui.loop.queue.pop();
-            ended = event == .core and event.core == .agent_end;
+            if (event == .core and event.core == .status) {
+                ended = running and event.core.status.run == null;
+                running = event.core.status.run != null;
+            }
             try testing.expect(try tui.handle(event));
         }
     }

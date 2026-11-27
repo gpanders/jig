@@ -185,7 +185,10 @@ pub fn EventLog(comptime T: type) type {
         events: std.ArrayList(T) = .empty,
         arrived: std.Io.Event = .unset,
         /// Says which events to drop, for a test that ignores when they come.
+        /// A status that starts or ends a run is never dropped.
         skip: ?*const fn (event: T) bool = null,
+        /// Whether the last status had a run.
+        running: bool = false,
 
         pub const Tag = std.meta.Tag(T);
 
@@ -215,13 +218,26 @@ pub fn EventLog(comptime T: type) type {
             return self.waitUntil(null, wanted);
         }
 
-        fn waitUntil(self: *Self, tag: anytype, wanted: usize) error{Timeout}!void {
+        /// Waits until `wanted` runs have ended in total.
+        pub fn waitForRunEnds(self: *Self, wanted: usize) error{Timeout}!void {
+            return self.waitUntil(.run_ends, wanted);
+        }
+
+        /// Counts events with a tag, all events for null, or run ends for
+        /// `.run_ends`.
+        fn waitUntil(self: *Self, query: anytype, wanted: usize) error{Timeout}!void {
             const deadline = event_timeout.toDeadline(io);
             while (true) {
                 // Reset before collecting so an event that arrives after the collect is not missed.
                 self.arrived.reset();
                 self.collect();
-                const have = if (@TypeOf(tag) == @TypeOf(null)) self.events.items.len else self.count(tag);
+                const Query = @TypeOf(query);
+                const have = if (Query == @TypeOf(null))
+                    self.events.items.len
+                else if (Query == @TypeOf(.enum_literal))
+                    self.runEnds()
+                else
+                    self.count(query);
                 if (have >= wanted) {
                     return;
                 }
@@ -240,6 +256,19 @@ pub fn EventLog(comptime T: type) type {
         pub fn count(self: *const Self, tag: Tag) usize {
             var total: usize = 0;
             for (self.events.items) |event| total += @intFromBool(event == tag);
+            return total;
+        }
+
+        /// How many statuses so far ended a run.
+        pub fn runEnds(self: *const Self) usize {
+            if (T != protocol.Message) return 0;
+            var running = false;
+            var total: usize = 0;
+            for (self.events.items) |event| if (event == .status) {
+                const now = event.status.run != null;
+                total += @intFromBool(running and !now);
+                running = now;
+            };
             return total;
         }
 
@@ -272,12 +301,18 @@ pub fn EventLog(comptime T: type) type {
 
         fn send(ctx: *anyopaque, event: T) bool {
             const self: *Self = @ptrCast(@alignCast(ctx));
-            if (self.skip) |skip| if (skip(event)) {
+            self.mutex.lockUncancelable(io);
+            const changed = if (T == protocol.Message)
+                event == .status and (event.status.run != null) != self.running
+            else
+                false;
+            if (changed) self.running = !self.running;
+            if (!changed) if (self.skip) |skip| if (skip(event)) {
+                self.mutex.unlock(io);
                 event.deinit(std.testing.allocator);
                 return true;
             };
             {
-                self.mutex.lockUncancelable(io);
                 defer self.mutex.unlock(io);
                 self.incoming.append(std.testing.allocator, event) catch return false;
             }

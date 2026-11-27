@@ -228,13 +228,17 @@ function renderUsage() {
 
 function renderStatus(status) {
   const node = $("status");
-  if ("working" in status) {
-    const { text, progress } = status.working;
-    node.textContent = progress == null ? text : `${text} ${progress}%`;
-    node.className = "working";
-  } else if ("blocked" in status) {
+  if (!status.run) open = null;
+  if (status.blocked) {
     node.textContent = `waiting: ${status.blocked}`;
     node.className = "blocked";
+  } else if (status.activity) {
+    const { text, progress } = status.activity;
+    node.textContent = progress == null ? text : `${text} ${progress}%`;
+    node.className = "working";
+  } else if (status.run) {
+    node.textContent = "working";
+    node.className = "working";
   } else {
     node.textContent = "idle";
     node.className = "muted";
@@ -336,7 +340,7 @@ function handle(message) {
   const params = message.params;
   switch (message.method) {
     case "replay_start": clearTranscript(); break;
-    case "replay_end": case "resync": case "options": case "bindings": case "agent_start": break;
+    case "replay_end": case "resync": case "options": case "bindings": break;
     case "user_message": user(params); break;
     case "queued_prompt": queued.push(params); renderQueue(); break;
     case "prompt_start": user(queued.shift() ?? ""); renderQueue(); break;
@@ -345,7 +349,6 @@ function handle(message) {
       renderQueue();
       if (params.text) $("prompt").value = params.text + ($("prompt").value ? `\n\n${$("prompt").value}` : "");
       break;
-    case "agent_end": open = null; break;
     case "text_delta": appendDelta("assistant", params); break;
     case "thinking_delta": appendDelta("thinking", params); break;
     case "stream_discard": discard("assistant", params.text); discard("thinking", params.thinking); break;

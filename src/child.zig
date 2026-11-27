@@ -660,7 +660,7 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
-    try messages.waitFor(.agent_end, 1);
+    try messages.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
 
     try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .stop }));
@@ -1040,7 +1040,7 @@ test "a new core goes on with the session file of an earlier core" {
                 .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
             ),
         );
-        try messages.waitFor(.agent_end, 1);
+        try messages.waitForRunEnds(1);
     }
 
     const dir = try sessions.openDir(io, try Io.Dir.path.join(arena, &.{ state, "jig", "sessions" }), state);
@@ -1088,7 +1088,7 @@ test "the built jig restarts into a new core that goes on with the session and s
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
-    try messages.waitFor(.agent_end, 1);
+    try messages.waitForRunEnds(1);
     const first = messages.events.items[0].response.outcome.result.attach;
 
     try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .restart }));
@@ -1114,7 +1114,7 @@ test "the built jig restarts into a new core that goes on with the session and s
             .{ .id = 4, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
-    try messages.waitFor(.agent_end, 2);
+    try messages.waitForRunEnds(2);
 }
 
 test "built jig reports unusable provider while working with another" {
@@ -1161,7 +1161,7 @@ test "built jig reports unusable provider while working with another" {
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
-    try messages.waitFor(.agent_end, 1);
+    try messages.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try messages.text(arena));
 }
 
@@ -1218,7 +1218,7 @@ test "a core that restarts before the first prompt keeps the model that it start
                 .{ .id = 3, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
             ),
         );
-        try messages.waitFor(.agent_end, 1);
+        try messages.waitForRunEnds(1);
     }
 }
 
@@ -1276,7 +1276,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } },
         ),
     );
-    try messages.waitFor(.agent_end, 1);
+    try messages.waitForRunEnds(1);
     messages.collect();
     // The hook blocks every call, so the script of the fake model writes no file here.
     var blocked: usize = 0;
@@ -1337,7 +1337,7 @@ test "built jig --no-init skips init.lua" {
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
-    try messages.waitFor(.agent_end, 1);
+    try messages.waitForRunEnds(1);
     try testing.expectEqual(0, messages.count(.notice));
 }
 
@@ -1386,7 +1386,7 @@ test "the built jig freezes Lua tool and hook registration after init" {
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "$ ignored") } },
         ),
     );
-    try messages.waitFor(.agent_end, 1);
+    try messages.waitForRunEnds(1);
     for (messages.events.items) |event| {
         if (event == .tool_result) {
             try testing.expectEqualStrings("original 1", event.tool_result.expanded.text);
@@ -1633,7 +1633,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, script) } },
         ),
     );
-    try messages.waitFor(.agent_end, 1);
+    try messages.waitForRunEnds(1);
     messages.collect();
 
     const output = for (messages.events.items) |event| switch (event) {
@@ -1706,7 +1706,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } },
         ),
     );
-    try messages.waitFor(.agent_end, 1);
+    try messages.waitForRunEnds(1);
     messages.collect();
 
     var refused: usize = 0;
@@ -1840,7 +1840,7 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
-    try messages.waitFor(.agent_end, 1);
+    try messages.waitForRunEnds(1);
     messages.collect();
 
     var told: ?[]const u8 = null;
@@ -1899,7 +1899,7 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
-    try messages.waitFor(.agent_end, 1);
+    try messages.waitForRunEnds(1);
     messages.collect();
     var told: ?[]const u8 = null;
     for (messages.events.items) |event| switch (event) {
@@ -1985,7 +1985,7 @@ test "built jig includes context files and skills in prompt and warns on duplica
             .{ .id = 1, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
         ),
     );
-    try messages.waitFor(.agent_end, 1);
+    try messages.waitForRunEnds(1);
     messages.collect();
 
     var duplicate = false;

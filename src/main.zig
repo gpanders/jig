@@ -3189,11 +3189,16 @@ fn shownRows(arena: std.mem.Allocator, core: *agent.Core, prompt: ?[]const u8) !
     {
         var watchdog: Watchdog(tui.Queue) = try .start(&ui.loop.queue);
         defer watchdog.stop();
+        var running = false;
         var ended = false;
         while (!ended) {
             const event = try ui.loop.queue.pop();
-            ended = ended or
-                event == .core and if (prompt == null) event.core == .replay_end else event.core == .agent_end;
+            if (prompt == null) {
+                ended = event == .core and event.core == .replay_end;
+            } else if (event == .core and event.core == .status) {
+                ended = running and event.core.status.run == null;
+                running = event.core.status.run != null;
+            }
             _ = try ui.handle(event);
         }
     }

@@ -40,6 +40,9 @@ restarting: ?Restarting = null,
 queued: std.ArrayList([]const u8),
 /// Active prompt run or compaction.
 running: bool = false,
+/// When the run that the UI shows started, in Unix milliseconds. Null
+/// while idle.
+run_started_ms: ?i64 = null,
 /// The prompts of a run whose `run_start` hooks run.
 starting: ?Core.Prompts = null,
 /// Every agent of the tree, the root first.
@@ -422,7 +425,7 @@ fn showActivity(self: *Scheduler) void {
     const now = std.Io.Clock.awake.now(core.io).toMilliseconds();
     const outcome = self.display.update(now, wanted);
     if (outcome.changed) {
-        if (self.blockedReason() == null) self.sendStatus();
+        self.sendStatus();
         self.repaint();
     }
     self.tick_at = if (outcome.next_ms) |at| fromNow(core.io, at - now) else null;
@@ -458,10 +461,20 @@ fn blockedReason(self: *const Scheduler) ?protocol.Status.Reason {
 
 /// Tells the UI the current core status.
 fn sendStatus(self: *Scheduler) void {
-    if (self.blockedReason()) |reason| return self.send(.{ .status = .{ .blocked = reason } });
-    const shown = self.display.current() orelse return self.send(.{ .status = .idle });
-    const text = self.core.gpa.dupe(u8, shown.text) catch return;
-    self.send(.{ .status = .{ .working = .{ .text = text, .progress = shown.progress } } });
+    var status: protocol.Status = .{ .blocked = self.blockedReason() };
+    if (self.run_started_ms) |ms| status.run = .{ .started_ms = ms };
+    if (self.display.current()) |shown| {
+        const text = self.core.gpa.dupe(u8, shown.text) catch return;
+        status.activity = .{ .text = text, .progress = shown.progress };
+    }
+    self.send(.{ .status = status });
+}
+
+/// Tells the UI that a run started now.
+fn showRun(self: *Scheduler) void {
+    const now = std.Io.Clock.real.now(self.core.io).toMilliseconds();
+    self.run_started_ms = now;
+    self.sendStatus();
 }
 
 /// Has the functions in the options of the UI evaluated again on a worker.
@@ -1055,7 +1068,6 @@ fn replay(self: *Scheduler) void {
         self.send(.{ .event = copy });
     }
     for (self.queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
-    if (self.running) self.send(.agent_start);
     const streaming = &self.streaming;
     if (streaming.thinking.items.len > 0) {
         self.send(.{ .thinking_delta = gpa.dupe(u8, streaming.thinking.items) catch return });
@@ -1347,7 +1359,7 @@ fn wake(self: *Scheduler, event: provider.Event) void {
     if (self.stopping) return event.deinit(gpa);
     self.pending_events.append(gpa, event) catch return event.deinit(gpa);
     if (!self.running and !self.waiting_for_user and !self.selection().isNone()) {
-        self.send(.agent_start);
+        self.showRun();
         self.startRun(.{}, false);
     }
 }
@@ -1696,7 +1708,7 @@ fn startCompact(self: *Scheduler, args_json: []const u8) bool {
         .prompt_arena = .init(core.gpa),
         .instructions = instructions,
     };
-    self.send(.agent_start);
+    self.showRun();
     self.running = true;
     self.publish();
     self.showActivity();
@@ -1721,7 +1733,7 @@ fn submit(self: *Scheduler, reply: Reply, prompt: []const u8) void {
     if (self.running) self.publish();
     self.answer(reply, .submit);
     if (!self.running) {
-        self.send(.agent_start);
+        self.showRun();
         self.startRun(self.takeQueued(), false);
     }
 }
@@ -1766,7 +1778,8 @@ fn finish(self: *Scheduler) void {
     if (self.pending_events.items.len > 0 and !self.waiting_for_user and !self.stopping) {
         return self.startRun(.{}, false);
     }
-    self.send(.agent_end);
+    self.run_started_ms = null;
+    self.sendStatus();
 }
 
 /// Ends the run and stops running key functions. The scheduler keeps running

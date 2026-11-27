@@ -611,9 +611,11 @@ test "every message is one line and reads back as the same message" {
         },
         .{ .actions = &.{} },
         .{ .options = .{ .text = "{\"footer\":[[\"~\"]]}" } },
-        .{ .status = .idle },
-        .{ .status = .{ .working = .{ .text = tricky, .progress = 45 } } },
-        .{ .status = .{ .blocked = .permission } },
+        .{ .status = .{} },
+        .{
+            .status = .{ .run = .{ .started_ms = 1_700_000_000_000 }, .activity = .{ .text = tricky, .progress = 45 } },
+        },
+        .{ .status = .{ .run = .{ .started_ms = 1 }, .blocked = .permission } },
         .{ .status = .{ .blocked = .question } },
         .{ .dialog_open = .{ .id = 4, .body = .{ .confirm = .{ .text = block } } } },
         .{ .dialog_open = .{ .id = 5, .body = .{ .select = .{
@@ -629,8 +631,6 @@ test "every message is one line and reads back as the same message" {
         .{ .stream_discard = .{ .text = 12, .thinking = 7 } },
         .prompt_start,
         .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
-        .agent_start,
-        .agent_end,
     };
     for (messages) |message| {
         const line = try oneLine(try encodeMessage(arena, message));
@@ -792,8 +792,8 @@ test "the lines have the documented form" {
         try encodeMessage(arena, .{ .text_delta = "hi" }),
     );
     try testing.expectEqualStrings(
-        "{\"method\":\"agent_end\"}\n",
-        try encodeMessage(arena, .agent_end),
+        "{\"method\":\"prompt_start\"}\n",
+        try encodeMessage(arena, .prompt_start),
     );
 }
 

@@ -344,7 +344,7 @@ pub const Tui = struct {
     /// The first line of the error that ended the last run.
     failure: ?[]u8 = null,
     /// Current core status.
-    core_status: protocol.Status = .idle,
+    core_status: protocol.Status = .{},
     /// Last reported terminal status and its message buffer.
     reported: ?ProgramStatus = null,
     reported_msg: [256]u8 = undefined,
@@ -670,41 +670,44 @@ pub const Tui = struct {
 
     /// What jig does now, for the terminal.
     pub fn programStatus(self: *const Tui) ProgramStatus {
-        switch (self.core_status) {
-            .blocked => |reason| return .{
-                .state = .blocked,
-                .kind = switch (reason) {
-                    .permission => .permission,
-                    .question => .question,
-                    .auth => .auth,
-                },
-                .app = app_name,
+        if (self.core_status.blocked) |reason| return .{
+            .state = .blocked,
+            .kind = switch (reason) {
+                .permission => .permission,
+                .question => .question,
+                .auth => .auth,
             },
-            else => {},
-        }
+            .app = app_name,
+        };
         if (self.view.working) return self.working();
         if (self.failure) |text| return .{ .state = .@"error", .msg = text, .app = app_name };
         if (self.unseen) return .{ .state = .done, .app = app_name };
-        if (self.core_status == .working) return self.working();
+        if (self.core_status.activity != null) return self.working();
         return .{ .state = .idle, .app = app_name };
     }
 
     fn working(self: *const Tui) ProgramStatus {
-        return switch (self.core_status) {
-            .working => |activity| .{
-                .state = .working,
-                .msg = activity.text,
-                .progress = activity.progress,
-                .app = app_name,
-            },
-            .idle, .blocked => .{ .state = .working, .app = app_name },
-        };
+        const activity = self.core_status.activity orelse return .{ .state = .working, .app = app_name };
+        return .{ .state = .working, .msg = activity.text, .progress = activity.progress, .app = app_name };
     }
 
-    /// Takes ownership of `status`.
+    /// Takes ownership of `status`. The spinner follows the run, not the
+    /// submit.
     fn setStatus(self: *Tui, status: protocol.Status) void {
+        const was_running = self.core_status.run != null;
         self.core_status.deinit(self.gpa);
         self.core_status = status;
+        const running = status.run != null;
+        if (running == was_running) return;
+        self.transcript.setRunning(running);
+        self.view.working = running;
+        if (running) {
+            self.unseen = false;
+            if (self.failure) |text| self.gpa.free(text);
+            self.failure = null;
+        } else {
+            self.unseen = !self.focused and self.failure == null;
+        }
     }
 
     const app_name = "jig";
@@ -804,20 +807,6 @@ pub const Tui = struct {
                         self.outcome = .restart;
                         return false;
                     },
-                    // The core reports when it picks work up and when it runs out, so
-                    // the spinner follows the run and not the submit.
-                    .agent_start => {
-                        self.transcript.apply(update);
-                        self.view.working = true;
-                        self.unseen = false;
-                        if (self.failure) |text| self.gpa.free(text);
-                        self.failure = null;
-                    },
-                    .agent_end => {
-                        self.transcript.apply(update);
-                        self.view.working = false;
-                        self.unseen = !self.focused and self.failure == null;
-                    },
                     .prompt_start => {
                         const prompt = self.queued.orderedRemove(0);
                         self.transcript.release();
@@ -842,13 +831,13 @@ pub const Tui = struct {
                         self.view.memo.reset();
                         self.view.unselect();
                         self.transcript.clear();
+                        self.transcript.running = self.core_status.run != null;
                         if (self.usage) |old| {
                             old.deinit(self.gpa);
                             self.usage = null;
                         }
                         for (self.queued.items) |prompt| self.gpa.free(prompt);
                         self.queued.clearRetainingCapacity();
-                        self.view.working = false;
                     },
                     .replay_end => {
                         self.replaying = false;
@@ -944,7 +933,7 @@ pub const Tui = struct {
                     },
                 }
                 switch (tag) {
-                    .tool_call, .tool_result, .agent_start, .agent_end, .replay_end => try self.animate(),
+                    .tool_call, .tool_result, .status, .replay_end => try self.animate(),
                     else => {},
                 }
                 switch (tag) {
@@ -1112,7 +1101,8 @@ pub const Tui = struct {
         self.clearSessionChoices();
         self.sessions_request = null;
         self.view.working = false;
-        self.setStatus(.idle);
+        self.core_status.deinit(self.gpa);
+        self.core_status = .{};
         _ = self.view.animate(null);
 
         var waiting: std.ArrayList(u8) = .empty;
@@ -1349,10 +1339,9 @@ pub const Tui = struct {
             }
             status.actions = hints.items;
         }
-        status.activity = switch (self.core_status) {
-            .working => |activity| .{ .text = activity.text, .progress = activity.progress },
-            .idle, .blocked => null,
-        };
+        if (self.core_status.activity) |activity| {
+            status.activity = .{ .text = activity.text, .progress = activity.progress };
+        }
         return status;
     }
 
@@ -2550,6 +2539,14 @@ const Harness = struct {
         try self.apply(try defaultBindings());
     }
 
+    fn startRun(self: *Harness) !void {
+        try self.apply(.{ .status = .{ .run = test_run } });
+    }
+
+    fn endRun(self: *Harness) !void {
+        try self.apply(.{ .status = .{} });
+    }
+
     /// Tells the TUI that the actions `names` of the core can run now.
     fn allow(self: *Harness, names: []const []const u8) !void {
         const list = try testing.allocator.alloc(protocol.Available, names.len);
@@ -2669,7 +2666,7 @@ test "ctrl c interrupts a run, else clears the prompt, else quits" {
     defer harness.deinit();
     const tui = harness.tui;
 
-    try harness.apply(.agent_start);
+    try harness.startRun();
     try harness.allow(&.{"interrupt"});
     try tui.editor.insert("draft");
     try testing.expect(try tui.handle(ctrl('c')));
@@ -3175,7 +3172,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     const animation = &harness.tui.view.animation;
     const running_ms = harness.tui.view.look.running.interval_ms;
 
-    try harness.apply(.agent_start);
+    try harness.startRun();
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
     try harness.apply(
         .{ .options = .{ .text = try dupe("{\"editor\":{\"top\":[[\" \",[\"a\\nb\",{\"spinner\":0.05}]]]}}") } },
@@ -3316,7 +3313,7 @@ test "without rows from the core, the footer and the editor borders show the ses
         .context_tokens = 45_000,
         .context_window = 1_048_576,
     } });
-    try harness.apply(.{ .status = .{ .working = .{ .text = try dupe("Working") } } });
+    try harness.apply(.{ .status = .{ .run = test_run, .activity = .{ .text = try dupe("Working") } } });
     const list = try testing.allocator.alloc(protocol.Available, 2);
     list[0] = .{ .name = try dupe("interrupt"), .label = try dupe("interrupt") };
     // A command of an extension stays out of the borders, though a key runs it.
@@ -3379,7 +3376,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     try tui.editor.insert("first");
     try harness.key(vaxis.Key.enter);
     try harness.respond(.ok);
-    try harness.apply(.agent_start);
+    try harness.startRun();
     try harness.apply(.prompt_start);
     try harness.apply(.{ .text_delta = try dupe("one") });
     try tui.editor.insert("second");
@@ -3407,7 +3404,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
 
     try harness.apply(.prompt_start);
     try harness.apply(.{ .text_delta = try dupe("two") });
-    try harness.apply(.agent_end);
+    try harness.endRun();
     try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
     try testing.expectEqualStrings("second", tui.transcript.items.items[2].user);
 }
@@ -3450,7 +3447,7 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     defer harness.deinit();
     const tui = harness.tui;
 
-    try harness.apply(.agent_start);
+    try harness.startRun();
     try harness.allow(&.{"interrupt"});
     for ([_][]const u8{ "second", "  ", "third" }) |prompt| {
         try tui.editor.insert(prompt);
@@ -3516,6 +3513,8 @@ test "the footer shows the values that the core published last" {
     try testing.expectEqualStrings("one", std.mem.trimEnd(u8, try screen.row(5, arena), " "));
 }
 
+const test_run: protocol.Status.Run = .{ .started_ms = 1 };
+
 test "an attach that finds another UI attached ends the TUI" {
     var sent: Sent = .{};
     defer sent.deinit();
@@ -3536,7 +3535,7 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.agent_start);
+    try harness.startRun();
     try harness.allow(&.{"interrupt"});
 
     for (0..protocol.inbox_capacity - 1) |_| {
@@ -3563,7 +3562,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.agent_start);
+    try harness.startRun();
     try tui.editor.insert("one");
     try harness.key(vaxis.Key.enter);
     try harness.respond(.ok);
@@ -3865,7 +3864,7 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try harness.apply(.{ .user_message = try dupe("go") });
     try harness.apply(.{ .text_delta = try dupe("par") });
     try harness.apply(.{ .queued_prompt = try dupe("next") });
-    try harness.apply(.agent_start);
+    try harness.startRun();
     try harness.apply(.replay_end);
 
     try testing.expectEqual(1, tui.queued.items.len);
@@ -3883,7 +3882,7 @@ test "responses match requests by id out of order and ignore unknown ids" {
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.agent_start);
+    try harness.startRun();
     try tui.editor.insert("a");
     try harness.key(vaxis.Key.enter);
     try tui.editor.insert("b");
@@ -3993,9 +3992,9 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
     const tui = harness.tui;
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
 
-    try harness.apply(.agent_start);
+    try harness.startRun();
     try testing.expectEqual(ProgramStatus.State.working, tui.programStatus().state);
-    try harness.apply(.{ .status = .{ .working = .{
+    try harness.apply(.{ .status = .{ .run = test_run, .activity = .{
         .text = try testing.allocator.dupe(u8, "Reading tests"),
         .progress = 40,
     } } });
@@ -4014,27 +4013,27 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
     ));
     try harness.key(vaxis.Key.escape);
 
-    try harness.apply(.{ .status = .{ .blocked = .question } });
+    try harness.apply(.{ .status = .{ .run = test_run, .blocked = .question } });
     try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .blocked, .kind = .question }));
-    try harness.apply(.{ .status = .{ .blocked = .permission } });
+    try harness.apply(.{ .status = .{ .run = test_run, .blocked = .permission } });
     try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .blocked, .kind = .permission }));
-    try harness.apply(.{ .status = .idle });
+    try harness.apply(.{ .status = .{ .run = test_run } });
     try testing.expectEqual(ProgramStatus.State.working, tui.programStatus().state);
 
     try harness.apply(
         .{ .notice = .{ .kind = .err, .text = try testing.allocator.dupe(u8, "rate limited\nretry later") } },
     );
-    try harness.apply(.agent_end);
+    try harness.endRun();
     try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .@"error", .msg = "rate limited" }));
 
-    try harness.apply(.agent_start);
+    try harness.startRun();
     try harness.apply(.{ .notice = .{ .kind = .interrupted, .text = try testing.allocator.dupe(u8, "interrupted") } });
-    try harness.apply(.agent_end);
+    try harness.endRun();
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
 
     try testing.expect(try tui.handle(.focus_out));
-    try harness.apply(.agent_start);
-    try harness.apply(.agent_end);
+    try harness.startRun();
+    try harness.endRun();
     try testing.expectEqual(ProgramStatus.State.done, tui.programStatus().state);
     try testing.expect(try tui.handle(.focus_in));
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
@@ -4045,11 +4044,11 @@ test "a status with a long message goes to the terminal once" {
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(.agent_start);
+    try harness.startRun();
     const long = try testing.allocator.alloc(u8, 300);
     @memset(long, 'x');
     try harness.apply(.{ .notice = .{ .kind = .err, .text = long } });
-    try harness.apply(.agent_end);
+    try harness.endRun();
 
     try testing.expect(tui.nextStatus() != null);
     try testing.expect(tui.nextStatus() == null);

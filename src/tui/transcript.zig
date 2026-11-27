@@ -98,6 +98,12 @@ pub const Transcript = struct {
         (if (growing) &self.held else &self.items).append(self.gpa, item) catch item.deinit(self.gpa);
     }
 
+    /// Holds asides while a run is active, and shows them when it ends.
+    pub fn setRunning(self: *Transcript, running: bool) void {
+        self.running = running;
+        if (!running) self.release();
+    }
+
     pub fn apply(self: *Transcript, event: protocol.Message) void {
         switch (event) {
             .text_delta => |text| self.appendText(.assistant, text),
@@ -158,11 +164,6 @@ pub const Transcript = struct {
             },
             .event => |happened| self.addAside(.{ .event = .{ .source = happened.source, .text = happened.text } }),
             .notice => |notice| self.addAside(.{ .notice = notice }),
-            .agent_start => self.running = true,
-            .agent_end => {
-                self.running = false;
-                self.release();
-            },
             .response,
             .session,
             .selection,
@@ -637,7 +638,7 @@ test "an event or a notice during a reply shows after it, so the reply stays who
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
 
-    transcript.apply(.agent_start);
+    transcript.setRunning(true);
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "- one\n") });
     transcript.apply(.{ .event = .{ .source = try gpa.dupe(u8, "bash"), .text = try gpa.dupe(u8, "job 1 ended") } });
     transcript.apply(.{ .notice = .{ .kind = .info, .text = try gpa.dupe(u8, "retrying") } });
@@ -645,7 +646,7 @@ test "an event or a notice during a reply shows after it, so the reply stays who
     try testing.expectEqual(1, transcript.items.items.len);
     try testing.expectEqualStrings("- one\n- two", transcript.items.items[0].assistant.items);
 
-    transcript.apply(.agent_end);
+    transcript.setRunning(false);
     try testing.expectEqual(3, transcript.items.items.len);
     try testing.expectEqualStrings("job 1 ended", transcript.items.items[1].event.text);
     try testing.expectEqualStrings("retrying", transcript.items.items[2].notice.text);
@@ -656,7 +657,7 @@ test "stream_discard removes failed partial thinking and text without touching e
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
 
-    transcript.apply(.agent_start);
+    transcript.setRunning(true);
     try transcript.items.append(gpa, .{ .user = try gpa.dupe(u8, "hello") });
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "partial thought") });
     transcript.apply(.{ .notice = .{ .kind = .info, .text = try gpa.dupe(u8, "mid-thought") } });
@@ -669,7 +670,7 @@ test "stream_discard removes failed partial thinking and text without touching e
     try testing.expectEqualStrings("held", transcript.items.items[2].notice.text);
 
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "full reply") });
-    transcript.apply(.agent_end);
+    transcript.setRunning(false);
     try testing.expectEqual(@as(usize, 4), transcript.items.items.len);
     try testing.expectEqualStrings("full reply", transcript.items.items[3].assistant.items);
 }
