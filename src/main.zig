@@ -1954,7 +1954,9 @@ fn runCore(init: std.process.Init, options: Core) !void {
     // Before the core stops, so that no check reaches a core that is gone.
     defer if (options.shim_set) |set| set.stop();
 
-    var link = core.connect(end.sink());
+    const link = try core.connect(end.sink(), null);
+
+    defer link.close();
     try end.serve(&in.interface, link.requests());
 }
 
@@ -2917,7 +2919,7 @@ const CatalogTest = struct {
     log: helpers.EventLog(protocol.Message),
     bindings: actions.Bindings,
     core: *agent.Core,
-    link: agent.connection.Connection = undefined,
+    link: *agent.connection.Connection = undefined,
 
     const given = [_]config.Model{.{ .name = "s1", .id = "s1" }};
 
@@ -2970,12 +2972,13 @@ const CatalogTest = struct {
             .cwd = "/work",
         });
         try self.core.start();
-        self.link = self.core.connect(self.log.sink());
+        self.link = try self.core.connect(self.log.sink(), null);
         _ = self.link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } });
         try self.log.waitFor(.response, 1);
     }
 
     fn deinit(self: *CatalogTest) void {
+        self.link.close();
         self.core.deinit();
         self.bindings.deinit();
         self.log.deinit();
@@ -3145,7 +3148,8 @@ test "the tools prompt shows every tool call as done and then the answer" {
     defer ui.deinit();
     try core.start();
     defer core.stop();
-    var link = core.connect(ui.sink());
+    const link = try core.connect(ui.sink(), null);
+    defer link.close();
     try ui.attach(link.requests().mayBlock());
     defer ui.detach();
     try ui.awaitBindings();
@@ -3204,7 +3208,8 @@ test "the tools prompt shows every tool call as done and then the answer" {
 fn shownRows(arena: std.mem.Allocator, core: *agent.Core, prompt: ?[]const u8) ![]const []const u8 {
     const ui = try tui.Tui.init(testing.allocator, testing.io);
     defer ui.deinit();
-    var link = core.connect(ui.sink());
+    const link = try core.connect(ui.sink(), null);
+    defer link.close();
     try ui.attach(link.requests().mayBlock());
     defer ui.detach();
     if (prompt) |text| {

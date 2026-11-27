@@ -20,6 +20,7 @@ const UiSink = protocol.Sink(protocol.Message, .blocking);
 const Core = @import("agent.zig").Core;
 const Outbox = @import("Outbox.zig");
 const connection = @import("connection.zig");
+const Peer = connection.Peer;
 const Session = @import("Session.zig");
 const Agents = @import("Agents.zig");
 const Run = @import("Run.zig");
@@ -27,18 +28,19 @@ const Run = @import("Run.zig");
 const Scheduler = @This();
 
 core: *Core,
-/// The outbox of the attached UI.
-ui: ?*Outbox = null,
-/// The agent whose transcript the attached UI gets.
+/// The attached UI.
+ui: ?Peer = null,
+/// The agent whose transcript `subscriber` gets.
 subscribed: ?[]const u8 = null,
+subscriber: ?Peer = null,
+/// The connections that sent a request and did not close.
+connections: std.ArrayList(u32) = .empty,
 /// Whether the messages that the scheduler sends now count toward the limit
 /// of the outbox.
 budget: Outbox.Budget = .limited,
-/// The writers of outboxes that have not reported `ended`.
-writers: u32 = 0,
-/// The outbox whose writer sends the response to a restart, after which
-/// the restart runs.
-restarting: ?Restarting = null,
+/// The connection that gets the response to a restart. The restart runs
+/// once that response went to its UI.
+restarting: ?u32 = null,
 /// Prompts queued for the next request.
 queued: std.ArrayList([]const u8),
 /// Active prompt run or compaction.
@@ -97,25 +99,18 @@ pending: ?PendingAttach = null,
 /// Tells an attach from the attaches before it.
 attach_seq: u32 = 0,
 
-/// Pending attach waiting on `ui_attach` hooks. Its outbox holds the
-/// messages for the UI until the response goes first.
+/// Pending attach waiting on `ui_attach` hooks. Its UI gets nothing else
+/// from the session until the response.
 const PendingAttach = struct {
     id: protocol.RequestId,
-    outbox: *Outbox,
-    /// The state of the session when the UI asked, without its options.
-    attached: protocol.Attached,
+    peer: Peer,
+    seq: u32,
 };
 
 /// How many times in a row `before_run_end` hooks can continue a run.
 pub const max_continues = 8;
 
-const Restarting = struct {
-    seq: u32,
-    /// The UI refused a message, so it may not have the response.
-    refused: bool = false,
-};
-
-pub const Reply = struct { id: protocol.RequestId, to: UiSink };
+pub const Reply = struct { id: protocol.RequestId, to: Peer };
 
 /// One agent of the tree: its session and the state of its run.
 pub const Agent = struct {
@@ -269,7 +264,16 @@ pub fn main(core: *Core, root: Session) void {
                 self.publish();
             },
             .delivered => self.deliveries -= 1,
-            .outbox => |report| self.outboxNews(report.seq, report.news),
+            .stale => |serial| self.resync(serial),
+            .marked => |serial| if (self.restarting == serial) {
+                self.restarting = null;
+                self.restart();
+                self.wakeHeld();
+            },
+            .disconnected => |closed| {
+                self.forget(closed.serial);
+                closed.forgotten.set(core.io);
+            },
             .wake => |event| self.wake(event),
             .chosen => {
                 const selected = self.selection();
@@ -349,46 +353,42 @@ pub fn main(core: *Core, root: Session) void {
     if (self.returned) |text| core.gpa.free(text);
     if (self.activity_text) |text| core.gpa.free(text);
     self.unsubscribe();
+    self.connections.deinit(core.gpa);
 }
 
-/// Whether the scheduler takes more events. Once the work that it waits for
-/// ended, it closes the outboxes and takes events until their writers ended.
+/// Whether the scheduler takes more events. It ends once the work that it
+/// waits for ended.
 fn goesOn(self: *Scheduler) bool {
     if (!self.ending) return true;
     if (self.running or self.functions > 0 or self.deliveries > 0 or self.working > 0) return true;
-    if (self.pending != null) self.dropAttach().close();
-    if (self.ui) |outbox| {
-        outbox.close();
+    if (self.pending != null) self.dropAttach();
+    self.ui = null;
+    return false;
+}
+
+/// Drops every reference to the connection `serial`.
+fn forget(self: *Scheduler, serial: u32) void {
+    if (std.mem.findScalar(u32, self.connections.items, serial)) |index| _ = self.connections.swapRemove(index);
+    if (self.ui) |peer| if (peer.serial == serial) {
         self.ui = null;
-    }
-    return self.writers > 0;
-}
-
-fn outboxNews(self: *Scheduler, seq: u32, news: Outbox.News) void {
-    switch (news) {
-        .stale => if (self.ui) |outbox| if (outbox.seq == seq) self.resync(),
-        .gone => {
-            if (self.restarting) |*restarting| if (restarting.seq == seq) {
-                restarting.refused = true;
-            };
-            if (self.ui) |outbox| if (outbox.seq == seq) self.detachUi().close();
-        },
-        .ended => {
-            self.writers -= 1;
-            const restarting = self.restarting orelse return;
-            if (restarting.seq != seq) return;
-            self.restarting = null;
-            if (restarting.refused) self.core.restart.?.cancel(self.core.restart.?.ctx) else self.restart();
-            self.wakeHeld();
-        },
+    };
+    if (self.pending) |pending| if (pending.peer.serial == serial) {
+        self.pending = null;
+    };
+    if (self.subscriber) |peer| if (peer.serial == serial) self.unsubscribe();
+    if (self.restarting == serial) {
+        self.restarting = null;
+        self.core.restart.?.cancel(self.core.restart.?.ctx);
+        self.wakeHeld();
     }
 }
 
-/// Gives the attached UI the whole state again, after it missed messages.
-fn resync(self: *Scheduler) void {
-    self.ui.?.synced();
+/// Gives the UI of `serial` its whole state again, after it missed messages.
+fn resync(self: *Scheduler, serial: u32) void {
     self.budget = .exempt;
     defer self.budget = .limited;
+    const ui = self.ui orelse return self.resyncSubscriber(serial);
+    if (ui.serial != serial) return self.resyncSubscriber(serial);
     self.send(.resync);
     self.greet();
     self.sendBindings();
@@ -400,34 +400,11 @@ fn resync(self: *Scheduler) void {
     } else |_| {};
 }
 
-/// An outbox for `sink` whose writer runs, or null when no task is free.
-fn openOutbox(self: *Scheduler, sink: UiSink, seq: u32) ?*Outbox {
-    const core = self.core;
-    const report = core.outboxReport();
-    const outbox = Outbox.create(core.gpa, core.io, sink, seq, core.outbox_bytes, report) catch return null;
-    self.workers.concurrent(core.io, Outbox.write, .{outbox}) catch |err| switch (err) {
-        error.ConcurrencyUnavailable => {
-            outbox.destroy();
-            return null;
-        },
-    };
-    self.writers += 1;
-    return outbox;
-}
-
-/// Closes the outbox of a UI that reads too slowly, as when its sink refuses.
-fn giveUp(self: *Scheduler, seq: u32, outbox: *Outbox) void {
-    if (self.restarting) |*restarting| if (restarting.seq == seq) {
-        restarting.refused = true;
-    };
-    outbox.close();
-}
-
-/// Forgets the attached UI and returns its outbox, which the caller closes.
-fn detachUi(self: *Scheduler) *Outbox {
-    const outbox = self.ui.?;
-    self.ui = null;
-    return outbox;
+fn resyncSubscriber(self: *Scheduler, serial: u32) void {
+    const peer = self.subscriber orelse return;
+    if (peer.serial != serial) return;
+    peer.send(.resync, .exempt);
+    self.replay();
 }
 
 /// Takes ownership of `text` and displays it instead of "Working".
@@ -782,6 +759,12 @@ fn runNamedAction(self: *Scheduler, name: []const u8, args_json: []const u8) Act
 fn handle(self: *Scheduler, incoming: connection.Incoming) void {
     const request = incoming.request;
     const reply: Reply = .{ .id = request.id, .to = incoming.from };
+    if (std.mem.findScalar(u32, self.connections.items, reply.to.serial) == null) {
+        self.connections.append(self.core.gpa, reply.to.serial) catch {
+            request.deinit(self.core.gpa);
+            return;
+        };
+    }
     switch (request.method) {
         .run_action, .dialog_reply => if (!self.isAttached(incoming.from)) {
             request.deinit(self.core.gpa);
@@ -801,9 +784,10 @@ fn handle(self: *Scheduler, incoming: connection.Incoming) void {
             // the restart fails. The restart runs once the UI has the
             // response.
             self.answer(reply, .restart);
-            const outbox = self.detachUi();
-            self.restarting = .{ .seq = outbox.seq };
-            outbox.close();
+            self.ui = null;
+            if (self.isSubscriber(reply.to)) self.unsubscribe();
+            self.restarting = reply.to.serial;
+            reply.to.mark();
         },
         .detach => self.detach(reply),
         .subscribe => |id| {
@@ -813,6 +797,7 @@ fn handle(self: *Scheduler, incoming: connection.Incoming) void {
             }
             self.unsubscribe();
             self.subscribed = id;
+            self.subscriber = reply.to;
             self.answer(reply, .subscribe);
             self.budget = .exempt;
             defer self.budget = .limited;
@@ -826,8 +811,8 @@ fn handle(self: *Scheduler, incoming: connection.Incoming) void {
         },
         .stop => {
             self.answer(reply, .stop);
-            self.ui.?.close();
             self.ui = null;
+            if (self.isSubscriber(reply.to)) self.unsubscribe();
             self.stop();
         },
         .run_action => |action| {
@@ -887,18 +872,22 @@ fn handle(self: *Scheduler, incoming: connection.Incoming) void {
 }
 
 /// Whether `ui` is the attached UI, or the UI whose attach is not done.
-fn isAttached(self: *Scheduler, ui: UiSink) bool {
+fn isAttached(self: *Scheduler, ui: Peer) bool {
     return self.isPrimary(ui) or self.isPending(ui);
 }
 
 /// Whether `ui` is the UI whose attach is in progress.
-fn isPending(self: *Scheduler, ui: UiSink) bool {
-    return if (self.pending) |pending| pending.outbox.sink.eql(ui) else false;
+fn isPending(self: *Scheduler, ui: Peer) bool {
+    return if (self.pending) |pending| pending.peer.eql(ui) else false;
 }
 
 /// Whether `ui` is the primary UI of the session.
-fn isPrimary(self: *Scheduler, ui: UiSink) bool {
-    return if (self.ui) |attached| attached.sink.eql(ui) else false;
+fn isPrimary(self: *Scheduler, ui: Peer) bool {
+    return if (self.ui) |attached| attached.eql(ui) else false;
+}
+
+fn isSubscriber(self: *Scheduler, ui: Peer) bool {
+    return if (self.subscriber) |peer| peer.eql(ui) else false;
 }
 
 /// Whether a prompt runs or waits, or a job runs. A new core cannot go on
@@ -1117,7 +1106,6 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
     const core = self.core;
     const gpa = core.gpa;
     const id = reply.id;
-    const ui = reply.to;
     const refused: ?protocol.Response.Error.Code = if (request.version != protocol.version)
         .incompatible
     else if (self.ui != null or self.pending != null)
@@ -1130,17 +1118,8 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
     }
     self.attach_seq +%= 1;
     const seq = self.attach_seq;
-    const outbox = self.openOutbox(ui, seq) orelse {
-        (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
-        return self.fail(reply, .busy);
-    };
     self.unsubscribe();
-    self.pending = .{ .id = id, .outbox = outbox, .attached = self.snapshot() };
-    {
-        self.budget = .exempt;
-        defer self.budget = .limited;
-        self.sendEvents();
-    }
+    self.pending = .{ .id = id, .peer = reply.to, .seq = seq };
     if (request.options.text.len > 0 or request.actions.len > 0) {
         const hooks: Core.Attach = .{
             .seq = seq,
@@ -1171,7 +1150,7 @@ fn greet(self: *Scheduler) void {
     self.sendStatus();
     const gpa = self.core.gpa;
     for (self.queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
-    if (self.subscribed != null) self.replay();
+    if (self.isSubscriber(self.ui.?)) self.replay();
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     self.sendEvents();
     self.sendActions();
@@ -1194,51 +1173,29 @@ fn sendEvents(self: *Scheduler) void {
 fn finishAttach(self: *Scheduler, attached: Core.Attached) void {
     const gpa = self.core.gpa;
     const pending = self.pending orelse return;
-    if (pending.outbox.seq != attached.seq) return;
+    if (pending.seq != attached.seq) return;
     self.pending = null;
     self.core.bindings.bindUi(attached.name, attached.actions) catch |err| switch (err) {
         // The UI attaches without the default keys of its actions.
         error.OutOfMemory => {},
     };
-    var reply = pending.attached;
+    var reply = self.snapshot();
     reply.options = .{ .text = gpa.dupe(u8, attached.options) catch "" };
-    if (self.bindingsMessage()) |bindings| pending.outbox.putFirst(bindings);
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = reply } };
-    pending.outbox.putFirst(.{ .response = .{ .id = pending.id, .outcome = outcome } });
-    pending.outbox.release();
-    self.ui = pending.outbox;
+    pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = outcome } }, .exempt);
+    if (self.bindingsMessage()) |bindings| pending.peer.send(bindings, .exempt);
+    self.ui = pending.peer;
     self.budget = .exempt;
     defer self.budget = .limited;
+    self.sendEvents();
     for (attached.notes) |note| self.sendNotice(note.kind, note.text);
 }
 
-/// Fails the pending attach and returns its outbox, which the caller
-/// closes. Its UI still gets the responses queued for it. The notices and
-/// returned prompts wait for the next UI.
-fn dropAttach(self: *Scheduler) *Outbox {
-    const gpa = self.core.gpa;
+/// Fails the pending attach.
+fn dropAttach(self: *Scheduler) void {
     const pending = self.pending.?;
     self.pending = null;
-    pending.attached.deinit(gpa);
-    const outbox = pending.outbox;
-    const held = outbox.takeHeld(gpa) catch &.{};
-    defer gpa.free(held);
-    outbox.putFirst(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .detached } } } });
-    outbox.release();
-    for (held) |message| switch (message) {
-        .response => outbox.put(message, .exempt),
-        // The next UI gets the startup notices when it attaches.
-        .notice => |notice| if (self.startedWith(notice)) message.deinit(gpa) else self.send(message),
-        else => self.send(message),
-    };
-    return outbox;
-}
-
-fn startedWith(self: *const Scheduler, notice: Notice) bool {
-    for (self.core.notices) |startup| {
-        if (startup.kind == notice.kind and std.mem.eql(u8, startup.text, notice.text)) return true;
-    }
-    return false;
+    pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .detached } } } }, .exempt);
 }
 
 /// A copy of the session for a UI. Empty when memory runs out, because
@@ -1292,17 +1249,10 @@ fn choices(self: *Scheduler) std.mem.Allocator.Error![]const protocol.Session.Ch
 }
 
 fn detach(self: *Scheduler, reply: Reply) void {
-    const response: protocol.Message = .{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } };
-    const outbox = if (self.isPending(reply.to))
-        self.dropAttach()
-    else if (self.isPrimary(reply.to))
-        self.detachUi()
-    else {
-        _ = reply.to.send(response);
-        return;
-    };
-    outbox.put(response, .exempt);
-    outbox.close();
+    if (self.isPending(reply.to)) self.dropAttach();
+    if (self.isPrimary(reply.to)) self.ui = null;
+    if (self.isSubscriber(reply.to)) self.unsubscribe();
+    reply.to.send(.{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } }, .exempt);
 }
 
 /// Displays an event to the user and delivers it to the model per `raise`.
@@ -2229,7 +2179,8 @@ fn finishSessionSwitch(self: *Scheduler, selection_changed: ?Core.Selection, unk
     if (selection_changed) |picked| self.announce(picked);
     if (self.subscribed) |id| {
         self.subscribed = null;
-        self.send(.{ .subscription_end = id });
+        self.subscriber.?.send(.{ .subscription_end = id }, .limited);
+        self.subscriber = null;
     }
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     if (unknown_model) |name| {
@@ -2252,30 +2203,24 @@ fn spillFor(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, id: []const u8)
     return .{ .dir = dir, .sub_path = sub_path, .path = path };
 }
 
-/// Sends a response to the UI that asked. A UI whose attach is not done
-/// gets it after the attach response.
+/// Sends a response to the UI that asked, unless its connection closed.
 fn respond(self: *Scheduler, reply: Reply, outcome: protocol.Response.Outcome) void {
     const message: protocol.Message = .{ .response = .{ .id = reply.id, .outcome = outcome } };
-    if (self.isAttached(reply.to)) return self.send(message);
-    if (!reply.to.send(message)) message.deinit(self.core.gpa);
+    if (std.mem.findScalar(u32, self.connections.items, reply.to.serial) == null) {
+        return message.deinit(self.core.gpa);
+    }
+    reply.to.send(message, self.budget);
 }
 
-/// Sends a message to the attached UI, or to the UI whose attach is not
-/// done. Without them, keeps recent notices and returned prompts for the
-/// next UI and drops other messages. Drops transcript messages while the UI
-/// does not subscribe.
+/// Sends transcript messages to the subscriber and other messages to the
+/// attached UI. Without a UI, keeps recent notices and returned prompts for
+/// the next UI and drops other messages.
 fn send(self: *Scheduler, message: protocol.Message) void {
-    if (self.subscribed == null and forAgent(message)) return message.deinit(self.core.gpa);
-    if (self.ui) |outbox| {
-        outbox.put(message, self.budget);
-        if (outbox.gave_up) self.giveUp(outbox.seq, self.detachUi());
-        return;
+    if (forAgent(message)) {
+        const peer = self.subscriber orelse return message.deinit(self.core.gpa);
+        return peer.send(message, self.budget);
     }
-    if (self.pending) |pending| {
-        pending.outbox.put(message, self.budget);
-        if (pending.outbox.gave_up) self.giveUp(pending.outbox.seq, self.dropAttach());
-        return;
-    }
+    if (self.ui) |peer| return peer.send(message, self.budget);
     switch (message) {
         .notice => |notice| self.keepUnseen(notice),
         .prompts_returned => |returned| self.keepReturned(returned.text),
@@ -2306,6 +2251,7 @@ fn forAgent(message: protocol.Message) bool {
 fn unsubscribe(self: *Scheduler) void {
     if (self.subscribed) |id| self.core.gpa.free(id);
     self.subscribed = null;
+    self.subscriber = null;
 }
 
 /// Keeps returned prompts, which it owns, for the next UI.

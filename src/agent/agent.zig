@@ -34,7 +34,6 @@ const Message = provider.Message;
 const ToolCall = provider.ToolCall;
 const Scheduler = @import("Scheduler.zig");
 const Doorbell = @import("Doorbell.zig");
-const Outbox = @import("Outbox.zig");
 pub const connection = @import("connection.zig");
 const Session = @import("Session.zig");
 const Run = @import("Run.zig");
@@ -115,6 +114,7 @@ pub const Core = struct {
     actions_buffer: [4]u8 = undefined,
     retry: RetryPolicy = .{},
     outbox_bytes: u32,
+    serials: std.atomic.Value(u32) = .init(0),
     /// Guards the models and the fields that name it.
     status_lock: std.Io.Mutex = .init,
     /// The actions that can run now (contextual core/tool actions first, then extension actions).
@@ -186,8 +186,13 @@ pub const Core = struct {
         action_ended,
         /// A handler of a dialog handled its reply.
         delivered,
-        /// The writer of the outbox `seq` reports.
-        outbox: struct { seq: u32, news: Outbox.News },
+        /// The connection `serial` closed. The scheduler sets `forgotten` once
+        /// it holds no reference to it.
+        disconnected: struct { serial: u32, forgotten: *std.Io.Event },
+        /// The UI of connection `serial` missed messages.
+        stale: u32,
+        /// What the scheduler sent to connection `serial` before its mark went out.
+        marked: u32,
     };
 
     /// Resolved UI options after `ui_attach` hooks, its actions and notices.
@@ -625,9 +630,27 @@ pub const Core = struct {
         self.raise("bash", text);
     }
 
-    /// A connection for `ui`. Valid after `start`.
-    pub fn connect(self: *Core, ui: UiSink) connection.Connection {
-        return .{ .core = self, .ui = ui };
+    /// Opens a connection to `ui`. Valid after `start`. The caller closes
+    /// it before the core stops.
+    pub fn connect(self: *Core, ui: UiSink, hangup: ?connection.Hangup) !*connection.Connection {
+        return connection.Connection.open(self, ui, hangup);
+    }
+
+    /// Returns once the scheduler holds no reference to the connection
+    /// `serial`. Runs on the task that stops the core.
+    pub fn disconnect(self: *Core, closed: u32) void {
+        if (self.scheduler_task == null) return;
+        var forgotten: std.Io.Event = .unset;
+        self.events.putUncancelable(self.io, .{ .disconnected = .{
+            .serial = closed,
+            .forgotten = &forgotten,
+        } }) catch unreachable;
+        forgotten.waitUncancelable(self.io);
+    }
+
+    /// A number that no other connection of the core has.
+    pub fn serial(self: *Core) u32 {
+        return self.serials.fetchAdd(1, .monotonic);
     }
 
     /// Queues a request without waiting. False when the inbox is full or
@@ -670,7 +693,8 @@ pub const Core = struct {
                 .err => |msg| self.gpa.free(msg),
             },
             .dialog_close, .catalog, .models, .compacting => {},
-            .action_ended, .delivered, .outbox => {},
+            .action_ended, .delivered, .stale, .marked => {},
+            .disconnected => |closed| closed.forgotten.set(self.io),
         };
         self.bindings.changed = null;
         if (self.vars) |vars| vars.changed = null;
@@ -970,16 +994,6 @@ pub const Core = struct {
     fn postActionEnded(ctx: *anyopaque) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         self.events.putUncancelable(self.io, .action_ended) catch unreachable;
-    }
-
-    /// Tells the scheduler what the writers of the outboxes report.
-    pub fn outboxReport(self: *Core) Outbox.Report {
-        return .{ .ctx = self, .run = postOutbox };
-    }
-
-    fn postOutbox(ctx: *anyopaque, seq: u32, news: Outbox.News) void {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        self.events.putUncancelable(self.io, .{ .outbox = .{ .seq = seq, .news = news } }) catch unreachable;
     }
 
     /// Tells the scheduler that a handler of a dialog handled its reply.
@@ -1526,6 +1540,8 @@ const Harness = struct {
     bindings: actions.Bindings,
     core: *Core,
     next_id: protocol.RequestId,
+    /// A connection for each UI sink that sent a request.
+    links: std.ArrayList(*connection.Connection),
 
     fn init(self: *Harness, steps: []const Scripted.Step) !void {
         return self.initWith(steps, &test_model);
@@ -1553,6 +1569,7 @@ const Harness = struct {
         self.log = .{ .skip = helpers.isState };
         self.script = .init(steps);
         self.next_id = 0;
+        self.links = .empty;
         self.bindings = try .init(testing.allocator, testing.io);
         errdefer self.bindings.deinit();
         var options = base;
@@ -1575,11 +1592,33 @@ const Harness = struct {
             .id = std.math.maxInt(protocol.RequestId),
             .method = .{ .subscribe = try testing.allocator.dupe(u8, self.core.session_id) },
         };
-        var link = self.core.connect(sink);
-        if (!link.requests().send(message)) {
+        if (!(try self.link(sink)).requests().send(message)) {
             message.deinit(testing.allocator);
             return error.Closed;
         }
+    }
+
+    /// The connection of `sink`, opened on first use.
+    fn link(self: *Harness, sink: UiSink) !*connection.Connection {
+        return self.linkWith(sink, null);
+    }
+
+    /// The connection of `sink`, opened with `hangup` on first use.
+    fn linkWith(self: *Harness, sink: UiSink, hangup: ?connection.Hangup) !*connection.Connection {
+        for (self.links.items) |open| if (open.outbox.ui.eql(sink)) return open;
+        const opened = try self.core.connect(sink, hangup);
+        errdefer opened.close();
+        try self.links.append(testing.allocator, opened);
+        return opened;
+    }
+
+    /// Closes the connection of `sink`.
+    fn unlink(self: *Harness, sink: UiSink) !void {
+        for (self.links.items, 0..) |open, index| if (open.outbox.ui.eql(sink)) {
+            _ = self.links.swapRemove(index);
+            return open.close();
+        };
+        return error.NotConnected;
     }
 
     /// Detaches the UI of the harness and attaches `log` with `options`.
@@ -1599,6 +1638,8 @@ const Harness = struct {
     fn deinit(self: *Harness) void {
         // A failed test must not leave the core task in a held step.
         self.script.release();
+        for (self.links.items) |open| open.close();
+        self.links.deinit(testing.allocator);
         self.core.deinit();
         self.bindings.deinit();
         self.script.deinit();
@@ -1690,8 +1731,7 @@ const Harness = struct {
     fn sendFrom(self: *Harness, from: UiSink, method: Request.Method) !void {
         const message: Request = .{ .id = self.next_id, .method = method };
         self.next_id += 1;
-        var link = self.core.connect(from);
-        if (!link.requests().send(message)) {
+        if (!(try self.link(from)).requests().send(message)) {
             message.deinit(testing.allocator);
             return error.Closed;
         }
@@ -1877,7 +1917,8 @@ test "attach answers with the model and the working directory" {
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();
-    var link = core.connect(log.sink());
+    const link = try core.connect(log.sink(), null);
+    defer link.close();
 
     try testing.expect(link.requests().send(.{ .id = 7, .method = .{ .attach = .{} } }));
 
@@ -1901,7 +1942,8 @@ test "an attach with another protocol version is answered incompatible and does 
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();
-    var link = core.connect(log.sink());
+    const link = try core.connect(log.sink(), null);
+    defer link.close();
 
     try testing.expect(
         link.requests().send(
@@ -2043,20 +2085,15 @@ test "attach applies ui_attach hooks and warns on unknown options" {
         .name = try testing.allocator.dupe(u8, "tui"),
         .options = .{ .text = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}") },
     } });
-    try harness.subscribeFrom(next.sink());
     try next.waitFor(.notice, 2);
     const arena = arena_state.allocator();
-    try testing.expectEqualSlices(
-        Tag,
-        &.{ .response, .response, .replay_start, .replay_end, .notice, .notice },
-        try next.tags(arena),
-    );
+    try testing.expectEqualSlices(Tag, &.{ .response, .notice, .notice }, try next.tags(arena));
     try testing.expectEqualStrings(
         "{\"cursor\":{\"blink\":false,\"shape\":1},\"color\":2}",
         next.events.items[0].response.outcome.result.attach.options.text,
     );
-    try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[4].notice.text);
-    try testing.expectEqualStrings("the UI tui has no option color", next.events.items[5].notice.text);
+    try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[1].notice.text);
+    try testing.expectEqualStrings("the UI tui has no option color", next.events.items[2].notice.text);
 }
 
 test "an attach binds the UI's action keys under its name, before Lua's bindings" {
@@ -2201,8 +2238,13 @@ test "detaching during attach fails attach, answers pending requests, allows nex
     try harness.sendFrom(gone.sink(), .interrupt);
     try harness.sendFrom(gone.sink(), .detach);
     try gone.waitFor(.response, 3);
-    try testing.expectEqual(protocol.Response.Error.Code.detached, gone.events.items[0].response.outcome.err.code);
-    try testing.expect(gone.events.items[1].response.outcome.result == .interrupt);
+    var detached = false;
+    var interrupted = false;
+    for (gone.events.items[0..2]) |event| switch (event.response.outcome) {
+        .err => |failure| detached = failure.code == .detached,
+        .result => |result| interrupted = result == .interrupt,
+    };
+    try testing.expect(detached and interrupted);
     try testing.expect(gone.events.items[2].response.outcome.result == .detach);
 
     gate.open.set(testing.io);
@@ -2340,11 +2382,97 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
     try testing.expect(events[at + 5] == .replay_end);
 }
 
+/// Tells when the core hung up a connection.
+const Hangup = struct {
+    valve: *Valve,
+    ran: std.Io.Event = .unset,
+
+    fn hangup(self: *Hangup) connection.Hangup {
+        return .{ .ctx = self, .run = run };
+    }
+
+    fn run(ctx: *anyopaque) void {
+        const self: *Hangup = @ptrCast(@alignCast(ctx));
+        self.valve.open.set(testing.io);
+        self.ran.set(testing.io);
+    }
+};
+
+test "a UI that sends requests and never reads is hung up, and another UI can attach" {
+    var options = testOptions(&.{});
+    options.outbox_bytes = 64;
+    var shut: EventLog = .{ .skip = helpers.isState };
+    defer shut.deinit();
+    var valve: Valve = .{ .log = &shut };
+    var hung: Hangup = .{ .valve = &valve };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    defer valve.open.set(testing.io);
+    const requests = (try harness.linkWith(valve.sink(), hung.hangup())).requests();
+    try valve.attach(&harness);
+
+    for (0..2_000) |id| {
+        const request: Request = .{
+            .id = @intCast(id),
+            .method = .{ .unsubscribe = try testing.allocator.dupe(u8, "x") },
+        };
+        var tries: usize = 0;
+        while (!requests.send(request)) : (tries += 1) {
+            if (tries == 10_000) return error.Timeout;
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+    try hung.ran.waitTimeout(testing.io, within);
+    try harness.unlink(valve.sink());
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
+}
+
+test "a UI that subscribes to a long transcript and never reads is hung up" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var session_file: journal.Journal = undefined;
+    try session_file.create(testing.io, tmp.dir, session_id, "/work");
+    defer session_file.close();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var ended: RunEnded = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.hook(ended.hook());
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.journal = &session_file;
+    options.outbox_bytes = 64;
+    const long: [20_000]u8 = @splat('a');
+    var shut: EventLog = .{ .skip = helpers.isState };
+    defer shut.deinit();
+    var valve: Valve = .{ .log = &shut };
+    var hung: Hangup = .{ .valve = &valve };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{&long} }}, options);
+    defer harness.deinit();
+    defer valve.open.set(testing.io);
+    try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+    try harness.send(.{ .submit = try testing.allocator.dupe(u8, "go") });
+    try ended.wait();
+    _ = try harness.linkWith(valve.sink(), hung.hangup());
+    valve.open.set(testing.io);
+    try harness.sendFrom(valve.sink(), .{ .attach = .{} });
+    try shut.waitFor(.response, 1);
+    valve.open.reset();
+
+    try harness.subscribeFrom(valve.sink());
+    try hung.ran.waitTimeout(testing.io, within);
+    try harness.unlink(valve.sink());
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
+}
+
 fn isLayout(message: protocol.Message) bool {
     return message != .status and helpers.isState(message);
 }
 
-test "the messages for a UI whose ui_attach hooks run wait in its outbox, with its limit" {
+test "a UI whose ui_attach hooks run gets the notices of meanwhile after its attach response" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var gate: Gate = .{};
@@ -2353,7 +2481,6 @@ test "the messages for a UI whose ui_attach hooks run wait in its outbox, with i
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.outbox_bytes = 64;
     var next: EventLog = .{ .skip = helpers.isState };
     defer next.deinit();
     var harness: Harness = undefined;
@@ -2363,16 +2490,17 @@ test "the messages for a UI whose ui_attach hooks run wait in its outbox, with i
 
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
     try harness.sendFrom(next.sink(), .{ .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, "{}") } } });
-    try harness.subscribeFrom(next.sink());
     gate.entered.waitUncancelable(testing.io);
-    const sent = 8;
-    for (0..sent) |_| harness.core.notifier().send(harness.core, .info, "meanwhile");
+    for (0..3) |_| harness.core.notifier().send(harness.core, .info, "meanwhile");
 
     gate.open.set(testing.io);
-    try next.waitFor(.replay_end, 2);
+    try next.waitFor(.notice, 4);
     try testing.expect(next.events.items[0] == .response);
-    try testing.expectEqual(1, next.count(.resync));
-    try testing.expect(next.count(.notice) < sent);
+    var meanwhile: u32 = 0;
+    for (next.events.items[1..]) |event| {
+        if (std.mem.eql(u8, event.notice.text, "meanwhile")) meanwhile += 1;
+    }
+    try testing.expectEqual(3, meanwhile);
 }
 
 test "an interrupted prompt is recorded with the partial text" {
@@ -2472,7 +2600,8 @@ test "each UI that attaches gets the notices of the core after the response" {
         const round: protocol.RequestId = @intCast(count);
         var log: EventLog = .{ .skip = helpers.isState };
         defer log.deinit();
-        var link = core.connect(log.sink());
+        const link = try core.connect(log.sink(), null);
+        defer link.close();
         try testing.expect(link.requests().send(.{ .id = round * 2, .method = .{ .attach = .{} } }));
         try log.waitFor(.notice, 2);
         try testing.expectEqualSlices(Tag, &.{ .response, .notice, .notice }, try log.tags(arena_state.allocator()));
@@ -2498,7 +2627,8 @@ test "the attach response carries the id of the session" {
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();
-    var link = core.connect(log.sink());
+    const link = try core.connect(log.sink(), null);
+    defer link.close();
 
     try testing.expect(link.requests().send(.{ .id = 7, .method = .{ .attach = .{} } }));
     try log.waitFor(.response, 1);
@@ -3444,7 +3574,7 @@ test "a wake while the answer to a restart is on its way waits for the restart" 
     while (harness.script.count() == 0) try testing.io.sleep(.fromMilliseconds(5), .awake);
 }
 
-test "a restart whose answer the UI refused cancels the restart" {
+test "a restart whose answer the UI refused is cancelled when the UI's connection closes" {
     const Refuser = struct {
         const Self = @This();
         log: *EventLog,
@@ -3475,6 +3605,7 @@ test "a restart whose answer the UI refused cancels the restart" {
 
     refuser.refusing.store(true, .release);
     try harness.sendFrom(refuser.sink(), .restart);
+    try harness.unlink(refuser.sink());
 
     try restart.cancelled.waitTimeout(testing.io, within);
     try testing.expect(!restart.asked);

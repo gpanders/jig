@@ -7270,7 +7270,8 @@ test "Lua tool and hook participate in an agent run" {
     t.host.sink = core.notifier();
     t.host.abort = &core.abort;
     try core.start();
-    var link = core.connect(log.sink());
+    const link = try core.connect(log.sink(), null);
+    defer link.close();
 
     try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(

@@ -1,10 +1,13 @@
-//! Per-UI non-blocking message outbox with delta coalescing and overflow resync.
+//! Per-connection non-blocking message outbox with delta coalescing and
+//! overflow resync.
 //!
-//! The scheduler queues messages without waiting while a dedicated writer task drains
-//! them to the UI sink. Adjacent text, thinking, and same-call tool output deltas
-//! coalesce in place. When queued bytes exceed `limit_bytes`, droppable messages
-//! are discarded (preserving responses, returned prompts, dialog messages and
-//! exempt state) until the writer catches up and requests a full state resync.
+//! The core queues messages through `sink` without waiting while a dedicated
+//! writer task drains them to the UI sink. Adjacent text, thinking, and
+//! same-call tool output deltas coalesce in place. When queued bytes exceed
+//! `limit_bytes`, droppable messages are discarded (preserving responses,
+//! returned prompts, dialog messages and exempt state) until the writer
+//! catches up and requests a full state resync.
+//! A `resync` message marks the UI current again.
 //! When everything queued exceeds `hard_factor` times `limit_bytes`, the outbox
 //! frees it all and sets `gave_up`, so a UI that never reads stays bounded.
 
@@ -24,8 +27,7 @@ const hard_factor = 256;
 
 gpa: Allocator,
 io: Io,
-sink: UiSink,
-seq: u32,
+ui: UiSink,
 limit_bytes: u32,
 report: Report,
 /// Guards the fields below.
@@ -34,7 +36,9 @@ changed: Io.Condition = .init,
 entries: std.ArrayList(Entry) = .empty,
 bytes: u32 = 0,
 queued: u64 = 0,
-phase: Phase = .held,
+closed: bool = false,
+/// A `mark` waits for the messages queued before it.
+marked: bool = false,
 sync: Sync = .current,
 /// Set by `put` once the queue passed the hard limit. Later messages are freed.
 gave_up: bool = false,
@@ -46,22 +50,35 @@ pub const Budget = enum {
     exempt,
 };
 
-/// Lifecycle notifications sent from the writer task to the scheduler.
-pub const News = enum {
-    /// Messages were dropped and the UI has drained again; scheduler must resync.
-    stale,
-    /// UI sink rejected a message; subsequent messages are dropped.
-    gone,
-    /// Final report emitted after the writer exits and frees the outbox.
-    ended,
+/// What the outbox has to put into `sink`.
+pub const Item = union(enum) {
+    message: struct { message: Message, budget: Budget = .limited },
+    /// Asks for `marked` once the messages queued before it went to the UI.
+    mark,
 };
 
+/// Where the core sends to a UI. Never blocks.
+pub const Sink = protocol.Sink(Item, .nonblocking);
+
+pub const News = enum {
+    /// Messages were dropped and the UI has drained again. The UI needs a resync.
+    stale,
+    /// The UI sink refused a message. Later messages are dropped.
+    gone,
+    /// The messages queued before a `mark` went to the UI.
+    marked,
+    /// Queued messages passed the hard limit. Later messages are freed.
+    gave_up,
+};
+
+/// Gets the news of the writer task, and `gave_up` from the task that puts.
+/// Must not wait.
 pub const Report = struct {
     ctx: *anyopaque,
-    run: *const fn (ctx: *anyopaque, seq: u32, news: News) void,
+    run: *const fn (ctx: *anyopaque, news: News) void,
 
-    fn deliver(self: Report, seq: u32, news: News) void {
-        self.run(self.ctx, seq, news);
+    fn deliver(self: Report, news: News) void {
+        self.run(self.ctx, news);
     }
 };
 
@@ -84,46 +101,61 @@ const Entry = struct {
     }
 };
 
-const Phase = enum {
-    /// Writer waits for `release` so the attach response can be prepended first.
-    held,
-    open,
-    closed,
-};
-
 const Sync = enum {
     current,
     lost,
     asked,
 };
 
-/// Creates a held outbox for `sink`. Caller must start `write` on a separate task.
-pub fn create(
-    gpa: Allocator,
-    io: Io,
-    sink: UiSink,
-    seq: u32,
-    limit_bytes: u32,
-    report: Report,
-) Allocator.Error!*Outbox {
+/// Creates an outbox for `ui`. Caller must start `write` on a separate task.
+pub fn create(gpa: Allocator, io: Io, ui: UiSink, limit_bytes: u32, report: Report) Allocator.Error!*Outbox {
     const self = try gpa.create(Outbox);
-    self.* = .{ .gpa = gpa, .io = io, .sink = sink, .seq = seq, .limit_bytes = limit_bytes, .report = report };
+    self.* = .{ .gpa = gpa, .io = io, .ui = ui, .limit_bytes = limit_bytes, .report = report };
     return self;
 }
 
-/// Frees an outbox whose writer task was never started.
+/// Frees the outbox once its writer returned, or when it never started.
 pub fn destroy(self: *Outbox) void {
     for (self.entries.items) |*entry| entry.settle(self.gpa).deinit(self.gpa);
     self.entries.deinit(self.gpa);
     self.gpa.destroy(self);
 }
 
+pub fn sink(self: *Outbox) Sink {
+    return .{ .ctx = self, .sendFn = take };
+}
+
+fn take(ctx: *anyopaque, item: Item) bool {
+    const self: *Outbox = @ptrCast(@alignCast(ctx));
+    switch (item) {
+        .message => |queued| self.put(queued.message, queued.budget),
+        .mark => self.mark(),
+    }
+    return true;
+}
+
 /// Takes ownership of `message` and queues it for the UI without waiting on the writer.
 pub fn put(self: *Outbox, message: Message, budget: Budget) void {
+    if (self.queue(message, budget) == .gave_up) self.report.deliver(.gave_up);
+}
+
+/// Asks the writer for `marked` once the messages queued before now went to the UI.
+pub fn mark(self: *Outbox) void {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
-    assert(self.phase != .closed);
-    if (self.gave_up) return message.deinit(self.gpa);
+    assert(!self.closed);
+    self.marked = true;
+    self.changed.signal(self.io);
+}
+
+fn queue(self: *Outbox, message: Message, budget: Budget) enum { queued, gave_up } {
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    assert(!self.closed);
+    if (self.gave_up) {
+        message.deinit(self.gpa);
+        return .queued;
+    }
     const full = sizeOf(message);
     if (self.queued + full > @as(u64, self.limit_bytes) * hard_factor) {
         for (self.entries.items) |*entry| entry.settle(self.gpa).deinit(self.gpa);
@@ -131,8 +163,15 @@ pub fn put(self: *Outbox, message: Message, budget: Budget) void {
         self.bytes = 0;
         self.queued = 0;
         self.gave_up = true;
-        return message.deinit(self.gpa);
+        message.deinit(self.gpa);
+        return .gave_up;
     }
+    if (message == .resync) self.sync = .current;
+    self.enqueue(message, budget, full);
+    return .queued;
+}
+
+fn enqueue(self: *Outbox, message: Message, budget: Budget, full: u32) void {
     const droppable = budget == .limited and canDrop(message);
     if (droppable and self.sync != .current) return message.deinit(self.gpa);
     const size: u32 = if (budget == .limited) full else 0;
@@ -156,99 +195,62 @@ pub fn put(self: *Outbox, message: Message, budget: Budget) void {
     self.queued += full;
 }
 
-/// Prepends `message` outside `limit_bytes`. Valid only while held.
-pub fn putFirst(self: *Outbox, message: Message) void {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    assert(self.phase == .held);
-    const entry: Entry = .{ .message = message, .budget = .exempt, .bytes = 0, .size = 0 };
-    self.entries.insert(self.gpa, 0, entry) catch message.deinit(self.gpa);
-}
-
-/// Drains and returns all queued messages from a held outbox. Caller owns the slice and messages.
-pub fn takeHeld(self: *Outbox, gpa: Allocator) Allocator.Error![]Message {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    assert(self.phase == .held);
-    const messages = try gpa.alloc(Message, self.entries.items.len);
-    for (self.entries.items, messages) |*entry, *message| message.* = entry.settle(self.gpa);
-    self.entries.clearRetainingCapacity();
-    self.bytes = 0;
-    self.queued = 0;
-    return messages;
-}
-
-/// Unblocks the writer task to start draining queued messages.
-pub fn release(self: *Outbox) void {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    assert(self.phase == .held);
-    self.phase = .open;
-    self.changed.signal(self.io);
-}
-
-/// Closes the outbox so the writer drains remaining messages and exits.
+/// Closes the outbox so the writer drains remaining messages and returns.
 pub fn close(self: *Outbox) void {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
-    assert(self.phase != .closed);
-    self.phase = .closed;
+    assert(!self.closed);
+    self.closed = true;
     self.changed.signal(self.io);
 }
 
-/// Marks the outbox synchronized before queueing a full state resync.
-pub fn synced(self: *Outbox) void {
-    self.lock.lockUncancelable(self.io);
-    defer self.lock.unlock(self.io);
-    self.sync = .current;
-}
-
-/// Drains queued messages to `sink` until closed and empty, then frees the outbox
-/// and reports `.ended`.
+/// Drains queued messages to the UI until closed and empty.
 pub fn write(self: *Outbox) void {
     const gpa = self.gpa;
     var batch: std.ArrayList(Entry) = .empty;
+    defer batch.deinit(gpa);
     var refused = false;
     while (true) switch (self.next(&batch)) {
-        .batch => {
+        .batch => |marked| {
             for (batch.items) |*entry| {
                 const message = entry.settle(gpa);
                 if (refused) {
                     message.deinit(gpa);
-                } else if (!self.sink.send(message)) {
+                } else if (!self.ui.send(message)) {
                     message.deinit(gpa);
                     refused = true;
-                    self.report.deliver(self.seq, .gone);
+                    self.report.deliver(.gone);
                 }
             }
             batch.clearRetainingCapacity();
+            if (marked and !refused) self.report.deliver(.marked);
         },
-        .stale => self.report.deliver(self.seq, .stale),
-        .end => break,
+        .stale => self.report.deliver(.stale),
+        .end => return,
     };
-    batch.deinit(gpa);
-    const report = self.report;
-    const seq = self.seq;
-    self.entries.deinit(gpa);
-    gpa.destroy(self);
-    report.deliver(seq, .ended);
 }
 
-const Next = enum { batch, stale, end };
+const Next = union(enum) {
+    /// Whether a `mark` follows the batch.
+    batch: bool,
+    stale,
+    end,
+};
 
 fn next(self: *Outbox, batch: *std.ArrayList(Entry)) Next {
     assert(batch.items.len == 0);
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
     while (true) {
-        if (self.phase != .held and self.entries.items.len > 0) {
+        if (self.entries.items.len > 0 or self.marked) {
             std.mem.swap(std.ArrayList(Entry), batch, &self.entries);
             self.bytes = 0;
             self.queued = 0;
-            return .batch;
+            defer self.marked = false;
+            return .{ .batch = self.marked };
         }
-        if (self.phase == .closed) return .end;
-        if (self.phase == .open and self.sync == .lost) {
+        if (self.closed) return .end;
+        if (self.sync == .lost) {
             self.sync = .asked;
             return .stale;
         }
@@ -382,9 +384,8 @@ const Reports = struct {
         return .{ .ctx = self, .run = deliver };
     }
 
-    fn deliver(ctx: *anyopaque, seq: u32, news: News) void {
+    fn deliver(ctx: *anyopaque, news: News) void {
         const self: *Reports = @ptrCast(@alignCast(ctx));
-        assert(seq == 7);
         self.lock.lockUncancelable(testing.io);
         defer self.lock.unlock(testing.io);
         self.news.append(testing.allocator, news) catch unreachable;
@@ -405,7 +406,7 @@ test "deltas that wait join the delta of their kind before them" {
     defer log.deinit();
     var reports: Reports = .{};
     defer reports.deinit();
-    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 7, 1 << 16, reports.report());
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 1 << 16, reports.report());
     outbox.put(.{ .text_delta = dupe("a") }, .limited);
     outbox.put(.{ .text_delta = dupe("b") }, .limited);
     outbox.put(.{ .thinking_delta = dupe("c") }, .limited);
@@ -413,9 +414,9 @@ test "deltas that wait join the delta of their kind before them" {
     outbox.put(toolOutput("1", "x"), .limited);
     outbox.put(toolOutput("1", "y"), .limited);
     outbox.put(toolOutput("2", "z"), .limited);
-    outbox.release();
     outbox.close();
     outbox.write();
+    outbox.destroy();
 
     log.collect();
     const events = log.events.items;
@@ -425,7 +426,7 @@ test "deltas that wait join the delta of their kind before them" {
     try testing.expectEqualStrings("d", events[2].text_delta);
     try testing.expectEqualStrings("xy", events[3].tool_output.text);
     try testing.expectEqualStrings("z", events[4].tool_output.text);
-    try testing.expectEqualSlices(News, &.{.ended}, reports.news.items);
+    try testing.expectEqual(0, reports.news.items.len);
 }
 
 test "an outbox over its limit keeps undroppable messages and reports stale once the UI reads" {
@@ -433,7 +434,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     defer log.deinit();
     var reports: Reports = .{};
     defer reports.deinit();
-    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 7, 64, reports.report());
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 64, reports.report());
     outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }, .limited);
     outbox.put(.{ .notice = .{ .kind = .info, .text = dupe("dropped") } }, .limited);
     outbox.put(.{ .prompts_returned = .{ .count = 1, .text = dupe("hi") } }, .limited);
@@ -441,15 +442,14 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     outbox.put(.{ .text_delta = dupe(&@as([64]u8, @splat('b'))) }, .limited);
     outbox.put(.{ .dialog_close = 3 }, .limited);
     outbox.put(.{ .text_delta = dupe("after") }, .limited);
-    outbox.release();
     var writer = try testing.io.concurrent(write, .{outbox});
     try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
 
-    outbox.synced();
     outbox.put(.resync, .exempt);
     outbox.put(.{ .text_delta = dupe(&@as([128]u8, @splat('c'))) }, .exempt);
     outbox.close();
     writer.await(testing.io);
+    outbox.destroy();
 
     log.collect();
     const events = log.events.items;
@@ -459,7 +459,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     try testing.expectEqual(3, events[2].dialog_close);
     try testing.expect(events[3] == .resync);
     try testing.expectEqual(128, events[4].text_delta.len);
-    try testing.expectEqualSlices(News, &.{ .stale, .ended }, reports.news.items);
+    try testing.expectEqualSlices(News, &.{.stale}, reports.news.items);
 }
 
 test "an outbox over its limit keeps the UI's state and reports stale only when it drops messages" {
@@ -467,14 +467,14 @@ test "an outbox over its limit keeps the UI's state and reports stale only when 
     defer log.deinit();
     var reports: Reports = .{};
     defer reports.deinit();
-    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 7, 16, reports.report());
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 16, reports.report());
     outbox.put(.resync, .exempt);
     outbox.put(.{ .user_message = dupe("state") }, .exempt);
     const failure: protocol.Response.Error = .{ .code = .detached, .message = dupe(&@as([32]u8, @splat('e'))) };
     outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .err = failure } } }, .limited);
-    outbox.release();
     outbox.close();
     outbox.write();
+    outbox.destroy();
 
     log.collect();
     const events = log.events.items;
@@ -482,7 +482,7 @@ test "an outbox over its limit keeps the UI's state and reports stale only when 
     try testing.expect(events[0] == .resync);
     try testing.expectEqualStrings("state", events[1].user_message);
     try testing.expect(events[2] == .response);
-    try testing.expectEqualSlices(News, &.{.ended}, reports.news.items);
+    try testing.expectEqual(0, reports.news.items.len);
 }
 
 fn refuse(_: *anyopaque, _: Message) bool {
@@ -493,32 +493,32 @@ test "a UI that refuses a message is reported gone once" {
     var reports: Reports = .{};
     defer reports.deinit();
     const nowhere: UiSink = .{ .ctx = undefined, .sendFn = refuse };
-    const outbox: *Outbox = try .create(testing.allocator, testing.io, nowhere, 7, 1 << 16, reports.report());
-    outbox.putFirst(.{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } });
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, nowhere, 1 << 16, reports.report());
+    outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }, .limited);
     outbox.put(.replay_end, .limited);
     outbox.put(.{ .notice = .{ .kind = .info, .text = dupe("lost") } }, .limited);
-    outbox.release();
     outbox.close();
     outbox.write();
-    try testing.expectEqualSlices(News, &.{ .gone, .ended }, reports.news.items);
+    outbox.destroy();
+    try testing.expectEqualSlices(News, &.{.gone}, reports.news.items);
 }
 
-test "a held outbox gives its messages back in order" {
+test "a mark is reported once the messages before it went to the UI" {
+    var log: EventLog = .{};
+    defer log.deinit();
     var reports: Reports = .{};
     defer reports.deinit();
-    const outbox: *Outbox = try .create(testing.allocator, testing.io, undefined, 7, 1 << 16, reports.report());
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 1 << 16, reports.report());
     defer outbox.destroy();
-    outbox.put(.{ .text_delta = dupe("a") }, .limited);
-    outbox.put(.{ .text_delta = dupe("b") }, .limited);
-    outbox.putFirst(.{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } });
-    const messages = try outbox.takeHeld(testing.allocator);
-    defer {
-        for (messages) |message| message.deinit(testing.allocator);
-        testing.allocator.free(messages);
-    }
-    try testing.expectEqual(2, messages.len);
-    try testing.expect(messages[0] == .response);
-    try testing.expectEqualStrings("ab", messages[1].text_delta);
+    outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .result = .restart } } }, .limited);
+    outbox.mark();
+    var writer = try testing.io.concurrent(write, .{outbox});
+    try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+    log.collect();
+    try testing.expectEqual(1, log.events.items.len);
+    try testing.expectEqualSlices(News, &.{.marked}, reports.news.items);
+    outbox.close();
+    writer.await(testing.io);
 }
 
 test "an outbox gives up on a UI once what it cannot drop passes a hard limit" {
@@ -526,7 +526,7 @@ test "an outbox gives up on a UI once what it cannot drop passes a hard limit" {
     defer log.deinit();
     var reports: Reports = .{};
     defer reports.deinit();
-    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 7, 64, reports.report());
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 64, reports.report());
     defer outbox.destroy();
     var sent: u32 = 0;
     while (!outbox.gave_up and sent < 2_000) : (sent += 1) {
@@ -537,4 +537,5 @@ test "an outbox gives up on a UI once what it cannot drop passes a hard limit" {
     try testing.expectEqual(0, outbox.entries.items.len);
     outbox.put(.{ .user_message = dupe("after") }, .exempt);
     try testing.expectEqual(0, outbox.entries.items.len);
+    try testing.expectEqualSlices(News, &.{.gave_up}, reports.news.items);
 }

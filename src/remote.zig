@@ -497,7 +497,7 @@ pub const TestLink = struct {
     script: helpers.Scripted,
     bindings: actions.Bindings,
     core: *Core,
-    link: Connection = undefined,
+    link: ?*Connection = null,
     to_core: TestPipe,
     to_ui: TestPipe,
     core_in: Io.File.Reader,
@@ -540,11 +540,13 @@ pub const TestLink = struct {
             .out = &self.core_out.interface,
             .log = &self.core_log.writer,
         };
-        self.link = self.core.connect(self.core_end.sink());
+        const link = try self.core.connect(self.core_end.sink(), null);
+        self.link = link;
+        errdefer self.closeLink();
         self.serving = try io.concurrent(CoreEnd.serve, .{
             &self.core_end,
             &self.core_in.interface,
-            self.link.requests(),
+            link.requests(),
         });
         self.ui_in = self.to_ui.read.readerStreaming(io, &self.buffers[2]);
         self.ui_out = self.to_core.write.writerStreaming(io, &self.buffers[3]);
@@ -570,13 +572,20 @@ pub const TestLink = struct {
         var serving = self.serving orelse return;
         self.serving = null;
         self.to_core.write.close(testing.io);
+        defer self.closeLink();
         return serving.await(testing.io);
+    }
+
+    fn closeLink(self: *TestLink) void {
+        if (self.link) |link| link.close();
+        self.link = null;
     }
 
     pub fn deinit(self: *TestLink) void {
         self.script.release();
         // ziglint-ignore: Z026
         self.hangUp() catch {};
+        self.closeLink();
         self.core.deinit();
         self.bindings.deinit();
         self.to_ui.write.close(testing.io);
