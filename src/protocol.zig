@@ -346,12 +346,12 @@ pub const Message = union(enum) {
     },
     /// A call started to run. `started_ms` is the wall-clock time, in
     /// Unix milliseconds. `actions` are the actions of the call, named
-    /// `tool.action`.
+    /// `tool.action`. A replay holds one for each running call.
     tool_start: struct { call_id: []const u8, started_ms: i64, actions: []const Action },
     /// Text that a running call printed, which follows the text of the
     /// earlier `tool_output` of the call. It ends at the end of a line.
     /// A UI can drop it, since `tool_result` takes its place. A replay
-    /// has none.
+    /// holds the end of the output of each running call in one message.
     tool_output: struct { call_id: []const u8, text: []const u8 },
     /// Completed tool call. `summary` is the collapsed one-line label;
     /// `expanded` is the body shown when open.

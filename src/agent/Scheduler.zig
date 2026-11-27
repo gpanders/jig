@@ -68,8 +68,8 @@ functions: u32 = 0,
 /// The replies that handlers of dialogs, other than those of the core, have
 /// not handled yet.
 deliveries: u32 = 0,
-/// Currently running tool call as shown to the UI, with its action names.
-call: ?RunningCall = null,
+/// The calls that run now, oldest first. The newest one gets the actions.
+calls: std.ArrayList(RunningCall) = .empty,
 /// Cached extension actions, refreshed at startup and on `.rebound`.
 custom_actions: []actions.Available = &.{},
 /// The dialogs that are open, oldest first.
@@ -155,12 +155,31 @@ const max_unseen = 16;
 
 const RunningCall = struct {
     id: []const u8,
+    started_ms: i64,
     /// Named `tool.action`.
     actions: []const actions.Available,
+    /// The end of the call's output, whole lines of at most
+    /// `tools.max_output_bytes`, for a replay.
+    output: std.ArrayList(u8) = .empty,
 
-    fn deinit(self: RunningCall, gpa: std.mem.Allocator) void {
+    fn deinit(self: *RunningCall, gpa: std.mem.Allocator) void {
         gpa.free(self.id);
         actions.freeList(gpa, self.actions);
+        self.output.deinit(gpa);
+        self.* = undefined;
+    }
+
+    fn show(self: *RunningCall, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!void {
+        try self.output.appendSlice(gpa, text);
+        if (self.output.items.len <= tools.max_output_bytes) return;
+        const cut = self.output.items.len - tools.max_output_bytes;
+        const start = if (std.mem.findScalarPos(
+            u8,
+            self.output.items,
+            cut,
+            '\n',
+        )) |end| end + 1 else self.output.items.len;
+        self.output.replaceRangeAssumeCapacity(0, start, &.{});
     }
 };
 
@@ -209,7 +228,7 @@ pub fn main(core: *Core, root: Session) void {
             },
             .done => {
                 self.working -= 1;
-                self.clearCall();
+                self.clearCalls();
                 self.finish();
             },
             .started => {
@@ -312,7 +331,8 @@ pub fn main(core: *Core, root: Session) void {
         error.Canceled => unreachable,
     };
     std.debug.assert(self.agents.all().len == 1);
-    self.clearCall();
+    self.clearCalls();
+    self.calls.deinit(core.gpa);
     for (self.pending_events.items) |event| event.deinit(core.gpa);
     self.pending_events.deinit(core.gpa);
     for (self.unseen.items) |notice| core.gpa.free(notice.text);
@@ -440,18 +460,24 @@ fn showRun(self: *Scheduler) void {
 fn observe(self: *Scheduler, message: protocol.Message) void {
     switch (message) {
         .tool_start => |start| {
-            self.clearCall();
             const gpa = self.core.gpa;
             const id = gpa.dupe(u8, start.call_id) catch return;
             const copy = actions.copyList(gpa, start.actions) catch return gpa.free(id);
-            self.call = .{ .id = id, .actions = copy };
+            self.calls.append(gpa, .{ .id = id, .started_ms = start.started_ms, .actions = copy }) catch {
+                gpa.free(id);
+                return actions.freeList(gpa, copy);
+            };
             self.publish();
         },
-        .tool_result => |result| if (self.call) |call| {
-            if (std.mem.eql(u8, call.id, result.call_id)) {
-                self.clearCall();
-                self.publish();
-            }
+        .tool_output => |output| if (self.runningCall(output.call_id)) |index| {
+            const call = &self.calls.items[index];
+            // ziglint-ignore: Z026
+            call.show(self.core.gpa, output.text) catch {};
+        },
+        .tool_result => |result| if (self.runningCall(result.call_id)) |index| {
+            var call = self.calls.orderedRemove(index);
+            call.deinit(self.core.gpa);
+            self.publish();
         },
         // Only the root session's reply sends deltas.
         .thinking_delta => |delta| self.streaming.thinking.appendSlice(self.core.gpa, delta) catch return,
@@ -527,9 +553,16 @@ fn cancelDialogs(self: *Scheduler) void {
     if (before != null) self.sendStatus();
 }
 
-fn clearCall(self: *Scheduler) void {
-    if (self.call) |call| call.deinit(self.core.gpa);
-    self.call = null;
+fn runningCall(self: *const Scheduler, id: []const u8) ?usize {
+    for (self.calls.items, 0..) |call, index| {
+        if (std.mem.eql(u8, call.id, id)) return index;
+    }
+    return null;
+}
+
+fn clearCalls(self: *Scheduler) void {
+    for (self.calls.items) |*call| call.deinit(self.core.gpa);
+    self.calls.clearRetainingCapacity();
 }
 
 fn refreshCustomActions(self: *Scheduler) void {
@@ -549,7 +582,7 @@ fn refreshCustomActions(self: *Scheduler) void {
 /// call, then `recall` and `interrupt` or `compact`.
 fn coreAvailable(self: *Scheduler, buffer: []actions.Available) []const actions.Available {
     var count: usize = 0;
-    if (self.call) |call| for (call.actions) |action| {
+    if (self.calls.getLastOrNull()) |call| for (call.actions) |action| {
         if (count == buffer.len - 2) break;
         buffer[count] = action;
         count += 1;
@@ -647,7 +680,7 @@ fn runAction(self: *Scheduler, name: []const u8, args_json: []const u8) bool {
         if (self.running or self.stopping or self.selection().isNone()) return false;
         return self.startCompact(args_json);
     }
-    const call = self.call orelse return false;
+    const call = self.calls.getLastOrNull() orelse return false;
     for (call.actions, 0..) |action, index| {
         if (!std.mem.eql(u8, action.name, name)) continue;
         const put = core.actions.putUncancelable(core.io, &.{@intCast(index)}, 0) catch 0;
@@ -919,6 +952,17 @@ fn replay(self: *Scheduler) void {
     for (streaming.calls.items) |call| {
         const shown = call.tool_call;
         self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
+    }
+    for (self.calls.items) |call| {
+        const start: @FieldType(protocol.Message, "tool_start") = .{
+            .call_id = call.id,
+            .started_ms = call.started_ms,
+            .actions = call.actions,
+        };
+        self.send(.{ .tool_start = wire.own(@TypeOf(start), gpa, start) catch return });
+        if (call.output.items.len == 0) continue;
+        const output: @FieldType(protocol.Message, "tool_output") = .{ .call_id = call.id, .text = call.output.items };
+        self.send(.{ .tool_output = wire.own(@TypeOf(output), gpa, output) catch return });
     }
 }
 
@@ -2156,4 +2200,18 @@ fn keepUnseen(self: *Scheduler, notice: Notice) void {
 fn sendNotice(self: *Scheduler, kind: Notice.Kind, text: []const u8) void {
     const copy = self.core.gpa.dupe(u8, text) catch return;
     self.send(.{ .notice = .{ .kind = kind, .text = copy } });
+}
+
+test "a running call keeps the whole lines at the end of its output" {
+    const gpa = std.testing.allocator;
+    var call: RunningCall = .{ .id = try gpa.dupe(u8, "c"), .started_ms = 0, .actions = &.{} };
+    defer call.deinit(gpa);
+    try call.show(gpa, "first\n");
+    const line: [tools.max_output_bytes / 2]u8 = @splat('x');
+    try call.show(gpa, &line ++ "\n");
+    try call.show(gpa, &line ++ "\n");
+    try std.testing.expect(call.output.items.len <= tools.max_output_bytes);
+    try std.testing.expect(!std.mem.startsWith(u8, call.output.items, "first"));
+    try std.testing.expect(std.mem.endsWith(u8, call.output.items, "x\n"));
+    try std.testing.expectEqual('x', call.output.items[0]);
 }

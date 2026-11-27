@@ -2619,16 +2619,19 @@ test "an attach during a streaming reply replays the reply so far" {
 const HeldTool = struct {
     entered: std.Io.Event = .unset,
     open: std.Io.Event = .unset,
+    /// Shown before the call waits.
+    output: []const u8 = "",
 
-    fn execute(tool: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+    fn execute(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
         const self: *HeldTool = @ptrCast(@alignCast(tool.ctx.?));
+        if (self.output.len > 0) ctx.show(self.output);
         self.entered.set(testing.io);
         self.open.waitUncancelable(testing.io);
         return tools.plainResult(arena, "held", false);
     }
 };
 
-test "an attach during a call gets the call and its result once" {
+test "an attach during a call gets the call, its start and its output so far, then its result once" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2637,7 +2640,7 @@ test "an attach during a call gets the call and its result once" {
     var session_file: journal.Journal = undefined;
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
     defer session_file.close();
-    var held: HeldTool = .{};
+    var held: HeldTool = .{ .output = "half\n" };
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{
         .name = "held",
@@ -2669,10 +2672,20 @@ test "an attach during a call gets the call and its result once" {
     try second.waitForRunEnds(1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,    .status,     .replay_start, .user_message, .tool_call, .replay_end,
-        .tool_result, .text_delta, .status,
+        .response,    .status,     .replay_start, .user_message, .tool_call,   .tool_start,
+        .tool_output, .replay_end, .tool_result,  .text_delta,   .status,
     }, try joinedTags(arena, &second));
-    try testing.expectEqualStrings("call-1", second.events.items[6].tool_result.call_id);
+    const events = second.events.items;
+    var live_start: ?i64 = null;
+    harness.log.collect();
+    for (harness.log.events.items) |event| switch (event) {
+        .tool_start => |start| live_start = start.started_ms,
+        else => {},
+    };
+    try testing.expectEqualStrings("call-1", events[5].tool_start.call_id);
+    try testing.expectEqual(live_start.?, events[5].tool_start.started_ms);
+    try testing.expectEqualStrings("half\n", events[6].tool_output.text);
+    try testing.expectEqualStrings("call-1", events[8].tool_result.call_id);
 }
 
 test "an attach after a failed stream does not replay partial deltas" {
