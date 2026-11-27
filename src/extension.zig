@@ -3644,7 +3644,7 @@ const OptionsRun = struct {
     }
 };
 
-const events = [_][:0]const u8{ "before_request", "tool_call", "tool_result", "run_end", "ui_attach" };
+const events = [_][:0]const u8{ "before_request", "tool_call", "tool_result", "run_start", "run_end", "ui_attach" };
 
 const LuaHook = struct {
     host: *Host,
@@ -3661,7 +3661,7 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         state,
         1,
         null,
-        &[_:null][*c]const u8{ events[0], events[1], events[2], events[3], events[4] },
+        &[_:null][*c]const u8{ events[0], events[1], events[2], events[3], events[4], events[5] },
     );
     c.luaL_checktype(state, 2, c.LUA_TFUNCTION);
 
@@ -3678,7 +3678,8 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         0 => hook.before_request = beforeRequest,
         1 => hook.tool_call = checkCall,
         2 => hook.tool_result = changeResult,
-        3 => hook.run_end = runEnd,
+        3 => hook.run_start = runStart,
+        4 => hook.run_end = runEnd,
         else => hook.ui_attach = attachUi,
     }
     builder.hook(hook) catch outOfMemory(state);
@@ -3909,13 +3910,13 @@ const HookRun = struct {
         }
     }
 
-    fn endStart(self: *HookRun, state: State) u16 {
+    fn emptyStart(self: *HookRun, state: State) u16 {
         self.function(state);
         c.lua_createtable(state, 0, 0);
         return 2;
     }
 
-    fn endFinish(_: *HookRun, _: State, _: c_int) void {}
+    fn emptyFinish(_: *HookRun, _: State, _: c_int) void {}
 
     fn run(
         self: *HookRun,
@@ -4132,9 +4133,14 @@ fn attachUi(
     try run.run(HookRun.attachStart, HookRun.attachFinish);
 }
 
+fn runStart(ctx: ?*anyopaque, diagnostics: *registry.Diagnostics) anyerror!void {
+    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .diagnostics = diagnostics };
+    try run.run(HookRun.emptyStart, HookRun.emptyFinish);
+}
+
 fn runEnd(ctx: ?*anyopaque, diagnostics: *registry.Diagnostics) anyerror!void {
     var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .diagnostics = diagnostics };
-    try run.run(HookRun.endStart, HookRun.endFinish);
+    try run.run(HookRun.emptyStart, HookRun.emptyFinish);
 }
 
 fn notify(state_or_null: ?State) callconv(.c) c_int {
@@ -5302,12 +5308,12 @@ const Notices = struct {
     }
 };
 
-test "Lua hooks handle request, tool_call, tool_result and run_end events" {
+test "Lua hooks handle request, tool_call, tool_result, run_start and run_end events" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
-        \\ended = 0
+        \\started, ended = 0, 0
         \\jig.on("before_request", function(_, event)
         \\  assert(event.messages == nil)
         \\  table.insert(event.prompt.jig, "Be kind.")
@@ -5321,9 +5327,10 @@ test "Lua hooks handle request, tool_call, tool_result and run_end events" {
         \\  if event.call.name == "nope" then event.text, event.is_error = "handled", false end
         \\  return "a return value changes nothing"
         \\end)
+        \\jig.on("run_start", function(_, event) assert(next(event) == nil) started = started + 1 end)
         \\jig.on("run_end", function(_, event) assert(next(event) == nil) ended = ended + 1 end)
         \\jig.tool { name = "shout", execute = function(_, args) return args.text end }
-        \\jig.tool { name = "ended", execute = function() return tostring(ended) end }
+        \\jig.tool { name = "ended", execute = function() return started .. " " .. ended end }
     );
     const made = t.builder.registry();
     const arena = t.dir.arena();
@@ -5344,9 +5351,10 @@ test "Lua hooks handle request, tool_call, tool_result and run_end events" {
     try testing.expect(!handled.is_error);
     try testing.expectEqualStrings("handled", handled.text);
 
+    made.runStart(null);
     made.runEnd(null);
     made.runEnd(null);
-    try testing.expectEqualStrings("2", t.call("ended", "{}").text);
+    try testing.expectEqualStrings("1 2", t.call("ended", "{}").text);
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
 }
 
@@ -6651,10 +6659,10 @@ test "example extensions load and run their tools and hooks" {
     try testing.expect(std.mem.find(u8, leaked.text, "sk-abc") == null);
     try testing.expect(std.mem.find(u8, leaked.text, "[redacted]") != null);
 
-    // A hook that tells the user how long a prompt took.
-    _ = made.beforeRequest(arena, .{ .sections = &.{} }, null);
+    // A hook that tells the user how long a run took.
+    made.runStart(t.host.sink);
     made.runEnd(t.host.sink);
-    try testing.expectStringStartsWith(t.lastNotice(), "the prompt took ");
+    try testing.expectStringStartsWith(t.lastNotice(), "the run took ");
 }
 
 fn expectRows(expected: []const []const []const u8, rows: std.json.Value) !void {

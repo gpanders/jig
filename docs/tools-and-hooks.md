@@ -183,6 +183,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `before_request` | `prompt`, `tools` | Change `prompt` or `tools`. |
 | `tool_call` | `name`, `args` | Return a reason or a dialog. |
 | `tool_result` | `call`, `text`, `is_error` | Change `text` or `is_error`. |
+| `run_start` | Empty | None. |
 | `run_end` | Empty | None. |
 | `ui_attach` | `name`, `options` | Change `options`. |
 
@@ -258,9 +259,9 @@ jig.on("tool_result", function(_, event)
 end)
 ```
 
-### `run_end`
+### `run_start` and `run_end`
 
-Runs when a top-level prompt run or manual compaction ends. Does not run for subagents. `event` is empty.
+A run starts when Jig sends a prompt or an event to the model while idle, or when a manual compaction starts. It ends when Jig is idle again. A prompt or event that waits when the model replies continues the run. `run_start` runs before the first request of a run. `run_end` runs when the run ends. Neither runs for subagents. `event` is empty.
 
 ```lua
 jig.on("run_end", function()
@@ -280,7 +281,7 @@ A hook that raises an error emits a notice:
 - A failing `tool_result` hook withholds the result.
 - Both omit the Lua error message from the notice.
 - If the user interrupts a run while `tool_result` hooks run, short hooks finish. Long hooks stop and withhold the result.
-- Errors in `before_request`, `run_end`, and `ui_attach` make no change.
+- Errors in `before_request`, `run_start`, `run_end`, and `ui_attach` make no change.
 
 ## Notices
 

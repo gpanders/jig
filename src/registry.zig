@@ -66,6 +66,7 @@ pub const Hook = struct {
         call: Call,
         result: *tools.Result,
     ) anyerror!void = null,
+    run_start: ?*const fn (ctx: ?*anyopaque, diagnostics: *Diagnostics) anyerror!void = null,
     run_end: ?*const fn (ctx: ?*anyopaque, diagnostics: *Diagnostics) anyerror!void = null,
     /// Mutates attaching UI options. Added slices must live at least as long
     /// as `arena`.
@@ -265,6 +266,19 @@ pub const Registry = struct {
             }
         }
         return current;
+    }
+
+    pub fn hasRunStart(self: *const Registry) bool {
+        for (self.hooks) |hook| if (hook.run_start != null) return true;
+        return false;
+    }
+
+    pub fn runStart(self: *const Registry, notify: ?tools.Notify) void {
+        for (self.hooks) |hook| {
+            const on_start = hook.run_start orelse continue;
+            var diagnostics: Diagnostics = .{};
+            on_start(hook.ctx, &diagnostics) catch |err| failed(notify, hook, "run_start", err, &diagnostics);
+        }
     }
 
     pub fn runEnd(self: *const Registry, notify: ?tools.Notify) void {

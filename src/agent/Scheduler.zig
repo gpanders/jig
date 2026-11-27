@@ -40,6 +40,8 @@ restarting: ?Restarting = null,
 queued: std.ArrayList([]const u8),
 /// Active prompt run or compaction.
 running: bool = false,
+/// The prompts of a run whose `run_start` hooks run.
+starting: ?Core.Prompts = null,
 /// Every agent of the tree, the root first.
 agents: Agents = undefined,
 /// The root session's reply so far, as sent to the UI, for a replay.
@@ -216,6 +218,12 @@ pub fn main(core: *Core, root: Session) void {
                 self.working -= 1;
                 self.clearCall();
                 self.finish();
+            },
+            .started => {
+                self.working -= 1;
+                const prompts = self.starting.?;
+                self.starting = null;
+                self.beginRun(prompts);
             },
             .run => |answered| {
                 self.working -= 1;
@@ -1340,11 +1348,13 @@ fn wake(self: *Scheduler, event: provider.Event) void {
     self.pending_events.append(gpa, event) catch return event.deinit(gpa);
     if (!self.running and !self.waiting_for_user and !self.selection().isNone()) {
         self.send(.agent_start);
-        self.startRun(.{});
+        self.startRun(.{}, false);
     }
 }
 
-fn startRun(self: *Scheduler, prompts: Core.Prompts) void {
+/// Starts a run with `prompts`. A run that `continues` the one before
+/// skips the `run_start` hooks.
+fn startRun(self: *Scheduler, prompts: Core.Prompts, continues: bool) void {
     std.debug.assert(!self.running);
     std.debug.assert(self.agents.root().run == null);
     const core = self.core;
@@ -1364,6 +1374,18 @@ fn startRun(self: *Scheduler, prompts: Core.Prompts) void {
     self.running = true;
     self.publish();
     self.showActivity();
+    if (!continues and core.registry.hasRunStart()) {
+        if (self.workers.concurrent(core.io, workStart, .{core})) {
+            self.working += 1;
+            self.starting = prompts;
+            return;
+        } else |_| {}
+    }
+    self.beginRun(prompts);
+}
+
+/// Sends the first request of the run that `startRun` set up.
+fn beginRun(self: *Scheduler, prompts: Core.Prompts) void {
     self.agents.root().session.?.out = self.ownSink();
     self.addInput(prompts) catch {
         self.endRun(self.agents.root(), .out_of_memory);
@@ -1518,6 +1540,11 @@ fn workBatch(agent: *Agent, session: *Session) void {
     core.events.putUncancelable(core.io, .{ .calls_ended = returned }) catch unreachable;
 }
 
+fn workStart(core: *Core) void {
+    core.registry.runStart(core.notifier());
+    core.events.putUncancelable(core.io, .started) catch unreachable;
+}
+
 fn workEnd(core: *Core) void {
     core.registry.runEnd(core.notifier());
     core.events.putUncancelable(core.io, .done) catch unreachable;
@@ -1632,6 +1659,7 @@ fn endRun(self: *Scheduler, agent: *Agent, outcome: Run.Outcome) void {
     self.streaming.clear(core.gpa);
     if (self.waited) |name| core.gpa.free(name);
     self.waited = null;
+    if (self.continueRun()) return;
     self.workers.concurrent(core.io, workEnd, .{core}) catch return self.finish();
     self.working += 1;
 }
@@ -1694,7 +1722,7 @@ fn submit(self: *Scheduler, reply: Reply, prompt: []const u8) void {
     self.answer(reply, .submit);
     if (!self.running) {
         self.send(.agent_start);
-        self.startRun(self.takeQueued());
+        self.startRun(self.takeQueued(), false);
     }
 }
 
@@ -1708,6 +1736,21 @@ fn takeQueued(self: *Scheduler) Core.Prompts {
     return taken;
 }
 
+/// Starts the next run at once when prompts or events wait, so the run goes
+/// on without `run_end`. False after an interrupt.
+fn continueRun(self: *Scheduler) bool {
+    if (self.core.abort.isSet() or self.stopping) return false;
+    const prompts: Core.Prompts = if (self.queued.items.len > 0)
+        self.takeQueued()
+    else if (self.pending_events.items.len > 0 and !self.waiting_for_user)
+        .{}
+    else
+        return false;
+    self.running = false;
+    self.startRun(prompts, true);
+    return true;
+}
+
 fn finish(self: *Scheduler) void {
     self.running = false;
     self.setActivityText(null);
@@ -1718,10 +1761,10 @@ fn finish(self: *Scheduler) void {
         self.waiting_for_user = true;
     }
     if (self.queued.items.len > 0) {
-        return self.startRun(self.takeQueued());
+        return self.startRun(self.takeQueued(), false);
     }
     if (self.pending_events.items.len > 0 and !self.waiting_for_user and !self.stopping) {
-        return self.startRun(.{});
+        return self.startRun(.{}, false);
     }
     self.send(.agent_end);
 }

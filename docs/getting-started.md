@@ -82,7 +82,7 @@ See [Keys and actions](keys.md) to change bindings or add custom actions.
 
 ## Queued prompts
 
-Prompts submitted while a run is active wait in a queue. Jig sends queued prompts with the next tool results. If the reply has no tool calls, the queued prompts start the next run.
+Prompts submitted while a run is active wait in a queue. Jig sends queued prompts with the next tool results. If the reply has no tool calls, Jig sends the queued prompts next, in the same run.
 
 Press `alt+up` to move queued prompts back into the editor while the run continues. Press `esc` to stop the run and move queued prompts back into the editor.
 

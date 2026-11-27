@@ -16,6 +16,6 @@ Copy any module to the configuration directory (`$XDG_CONFIG_HOME/jig`, default 
 | [tools/described_bash.lua](tools/described_bash.lua) | Extending a built-in tool's schema, prompt, and `rendercall`. |
 | [hooks/guard.lua](hooks/guard.lua) | Blocking commands in a `tool_call` hook. |
 | [hooks/redact.lua](hooks/redact.lua) | Redacting secrets in a `tool_result` hook. |
-| [hooks/timing.lua](hooks/timing.lua) | Sharing state between `before_request` and `run_end`, and calling `jig.notify`. |
+| [hooks/timing.lua](hooks/timing.lua) | Sharing state between `run_start` and `run_end`, and calling `jig.notify`. |
 
 Lua code in `init.lua` runs with the user's privileges outside the sandbox. Delegate file and command work to built-in tools through `ctx.tools`, as `strict_bash.lua` does, so the sandbox still applies.

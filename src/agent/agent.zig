@@ -159,6 +159,8 @@ pub const Core = struct {
         rebound,
         /// Extensions published values.
         published,
+        /// The `run_start` hooks ran.
+        started,
         /// A tool set the text of the activity of the run. The scheduler owns it.
         activity: []const u8,
         /// A worker started or ended a compaction.
@@ -697,7 +699,7 @@ pub const Core = struct {
             .trigger, .activity => |text| self.gpa.free(text),
             .dialog_open => |open| open.dialog.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
-            .done, .run, .calls_ended, .end, .chosen, .rebound, .published => {},
+            .done, .run, .calls_ended, .end, .chosen, .rebound, .published, .started => {},
             .spawn => |spawned| spawned.ended.set(self.io),
             .sessions_listed => |listed| switch (listed.result) {
                 .ok => |list| sessions.freeSummaries(self.gpa, list),
@@ -6584,15 +6586,41 @@ test "an interrupted request and a failed request still report their usage" {
     try testing.expectEqual(provider.Usage{ .input = 70, .output = 7 }, reports[1].session.map.get("fake/priced").?);
 }
 
-test "prompts queued during the last reply of a run start one run together in the same busy period" {
+/// Hooks that count the starts and ends of runs.
+const RunCounts = struct {
+    starts: std.atomic.Value(u32) = .init(0),
+    ends: std.atomic.Value(u32) = .init(0),
+
+    fn hook(self: *RunCounts) Hook {
+        return .{ .name = "counts", .ctx = self, .run_start = start, .run_end = end };
+    }
+
+    fn start(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
+        const self: *RunCounts = @ptrCast(@alignCast(ctx.?));
+        _ = self.starts.fetchAdd(1, .monotonic);
+    }
+
+    fn end(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
+        const self: *RunCounts = @ptrCast(@alignCast(ctx.?));
+        _ = self.ends.fetchAdd(1, .monotonic);
+    }
+};
+
+test "prompts queued during the last reply of a run continue the run" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    var counts: RunCounts = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.hook(counts.hook());
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
     var harness: Harness = undefined;
-    try harness.init(&.{
+    try harness.initOptions(&.{
         .{ .text = &.{"one"}, .hold = true },
         .{ .text = &.{"two"} },
-    });
+    }, options);
     defer harness.deinit();
 
     try harness.submit("first");
@@ -6629,6 +6657,8 @@ test "prompts queued during the last reply of a run start one run together in th
         .{ .user = "second" },
         .{ .user = "third" },
     }, harness.request(1).messages);
+    try testing.expectEqual(1, counts.starts.load(.monotonic));
+    try testing.expectEqual(1, counts.ends.load(.monotonic));
 }
 
 /// A tool that holds its call until `go` is set.

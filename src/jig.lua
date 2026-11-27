@@ -64,6 +64,8 @@ function jig.tool(tool) end
 ---@field text string Replacing `text` resets summary, details, and images.
 ---@field is_error boolean
 
+---@class jig.event.RunStart
+
 ---@class jig.event.RunEnd
 
 ---@class jig.event.UiAttach Attaching UI metadata and options.
@@ -83,12 +85,15 @@ function jig.tool(tool) end
 ---withholds the result. Both omit the error message from their notice.
 ---After an interrupt, Jig stops long `tool_result` hooks and withholds the
 ---result. Errors in other hooks make no change.
----`run_end` runs when a top-level prompt run or manual compaction ends. It
----does not run for subagents.
+---`run_start` runs when a top-level run or manual compaction starts, before
+---its first request. `run_end` runs when it ends and Jig is idle. A prompt
+---or event that waits when the model replies continues the run. Neither runs
+---for subagents.
 ---`ui_attach` runs when a UI attaches and can change `event.options`.
 ---@overload fun(event: "before_request", hook: fun(ctx: jig.Context, event: jig.event.BeforeRequest))
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Dialog)?)
 ---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, event: jig.event.ToolResult))
+---@overload fun(event: "run_start", hook: fun(ctx: jig.Context, event: jig.event.RunStart))
 ---@overload fun(event: "run_end", hook: fun(ctx: jig.Context, event: jig.event.RunEnd))
 ---@overload fun(event: "ui_attach", hook: fun(ctx: jig.Context, event: jig.event.UiAttach))
 ---@param event "before_request"|"tool_call"|"tool_result"|"run_end"|"ui_attach"
