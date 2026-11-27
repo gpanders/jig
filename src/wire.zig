@@ -307,6 +307,21 @@ fn readMethodFirst(gpa: Allocator, arena: Allocator, line: []const u8) ReadError
     }
 }
 
+/// The error response to a line that `readRequest` refused, or null when
+/// the line holds no request id.
+pub fn rejection(gpa: Allocator, line: []const u8) error{OutOfMemory}!?protocol.Response {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const envelope = parse(Envelope, arena_state.allocator(), line) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Invalid => return null,
+    };
+    const id = envelope.id orelse return null;
+    const name = envelope.method orelse "";
+    const known = std.meta.stringToEnum(std.meta.Tag(Request.Method), name) != null;
+    return .{ .id = id, .outcome = .{ .err = .{ .code = if (known) .invalid else .unsupported } } };
+}
+
 const Envelope = struct {
     id: ?protocol.RequestId = null,
     method: ?[]const u8 = null,

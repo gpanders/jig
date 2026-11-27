@@ -1081,6 +1081,7 @@ pub const Tui = struct {
                         if (err.message.len > 0) err.message else "session operation failed",
                     ),
                     .unreadable => try self.notify("the core sent an answer that this UI cannot read"),
+                    .invalid => try self.notify("the core cannot read a request from this UI"),
                     .not_primary => try self.notify("only the primary UI of the session can do that"),
                     // The action, the dialog or the agent ended before the request reached the core.
                     .unknown_action, .unknown_model, .unknown_agent, .unsupported, .detached, .not_attached => {},

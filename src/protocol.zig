@@ -313,6 +313,8 @@ pub const Response = struct {
             unknown_agent,
             /// The method is not offered here.
             unsupported,
+            /// The params do not fit the method.
+            invalid,
             /// The UI could not read the result. The core never sends it.
             unreadable,
         };

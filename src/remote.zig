@@ -106,6 +106,7 @@ pub const CoreEnd = struct {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.Invalid => {
                     self.report("not a request", text);
+                    if (try wire.rejection(self.gpa, text)) |response| _ = self.sink().send(.{ .response = response });
                     continue;
                 },
             };
@@ -349,6 +350,28 @@ test "a line that is not a request is reported and the next line still arrives" 
     try testing.expectEqual(1, requests.events.items.len);
     try testing.expectEqual(1, requests.events.items[0].id);
     try testing.expectEqualStrings("jig: not a request: {\"id\":0,\"method\":\"fly\"}\n", fixture.log.written());
+}
+
+test "a request with a readable id but no valid method or params gets an error" {
+    var fixture: CoreFixture = undefined;
+    fixture.init();
+    defer fixture.deinit();
+    var requests: Requests = .{};
+    defer requests.deinit();
+
+    var in: Io.Reader = .fixed(
+        \\{"id":3,"method":"submit","params":5}
+        \\{"id":4,"method":"fly"}
+        \\{"method":"interrupt"}
+        \\
+    );
+    try fixture.end.serve(&in, requests.nonblockingSink());
+
+    try testing.expectEqualStrings(
+        \\{"id":3,"error":{"code":"invalid","message":""}}
+        \\{"id":4,"error":{"code":"unsupported","message":""}}
+        \\
+    , fixture.out.written());
 }
 
 test "a last line that was cut is dropped" {
