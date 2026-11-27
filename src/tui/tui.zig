@@ -1277,12 +1277,7 @@ pub const Tui = struct {
         if (self.usage) |message| {
             const report = message.usage;
             status.usage = models.totalOf(report.session);
-            for (report.session.map.keys(), report.session.map.values()) |name, used| {
-                const prices = for (session.models) |choice| {
-                    if (std.mem.eql(u8, choice.name, name)) break choice.cost;
-                } else null;
-                if (prices) |known| status.cost.usd += models.cost(known, used) else status.cost.unpriced += 1;
-            }
+            status.cost = report.cost;
             if (report.context_window > 0) {
                 status.context = .{ .tokens = report.context_tokens, .window = report.context_window };
             }
@@ -3259,6 +3254,7 @@ test "without rows from the core, the footer and the editor borders show the ses
         .model = try dupe("fake/model"),
         .request = .{ .input = 3 },
         .session = used,
+        .cost = .{ .usd = 0.0144 },
         .context_tokens = 45_000,
         .context_window = 1_048_576,
     } });

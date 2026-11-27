@@ -810,21 +810,37 @@ pub const Core = struct {
     /// A report of the last request and of the session so far, from any
     /// task. Null before the first request, or when memory runs out.
     pub fn usageReport(self: *Core) ?protocol.UsageReport {
+        const entries = entries: {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            break :entries self.models;
+        };
         self.usage_lock.lockUncancelable(self.io);
         defer self.usage_lock.unlock(self.io);
         const last = self.last orelse return null;
-        var session = models.cloneUsed(self.gpa, self.used) catch return null;
-        const model = self.gpa.dupe(u8, last.model) catch {
-            models.freeUsed(self.gpa, &session);
-            return null;
-        };
-        return .{
-            .model = model,
+        var report: protocol.UsageReport = .{
+            .model = self.gpa.dupe(u8, last.model) catch return null,
             .request = last.request,
-            .session = session,
+            .session = models.cloneUsed(self.gpa, self.used) catch .{},
+            .cost = .of(entries, self.used),
             .context_tokens = last.context_tokens,
             .context_window = last.context_window,
         };
+        if (report.session.map.count() != self.used.map.count()) {
+            (protocol.Message{ .usage = report }).deinit(self.gpa);
+            return null;
+        }
+        for (self.used.map.keys(), self.used.map.values()) |name, usage| {
+            const index = models.indexOf(entries, name) orelse continue;
+            const prices = entries[index].cost orelse continue;
+            const key = self.gpa.dupe(u8, name) catch break;
+            report.costs.map.put(self.gpa, key, models.cost(prices, usage)) catch {
+                self.gpa.free(key);
+                break;
+            };
+        } else return report;
+        (protocol.Message{ .usage = report }).deinit(self.gpa);
+        return null;
     }
 
     fn rebound(ctx: *anyopaque) void {
@@ -6331,7 +6347,7 @@ const priced_model: models.Entry = .{
     .cost = .{ .input = 2, .output = 10, .cache_read = 1 },
 };
 
-test "each request reports its usage and what each model used in the session, which the footer prices" {
+test "each request reports its usage, what each model used in the session and its cost" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6372,6 +6388,10 @@ test "each request reports its usage and what each model used in the session, wh
         reports[2].session.map.get("fake/priced").?,
     );
     try testing.expectEqual(@as(u64, 1265), reports[2].context_tokens);
+    // 1210 * 2 + 155 * 10 + 2250 * 1 per million tokens.
+    try testing.expectApproxEqAbs(@as(f64, 0.00622), reports[2].cost.usd, 1e-12);
+    try testing.expectEqual(0, reports[2].cost.unpriced);
+    try testing.expectApproxEqAbs(@as(f64, 0.00622), reports[2].costs.map.get("fake/priced").?, 1e-12);
 
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
     try harness.core.fillUsage(arena, &status);
@@ -6474,6 +6494,11 @@ test "a model without a price leaves its use out of the cost until it has a pric
     try harness.core.fillUsage(arena, &status);
     try testing.expectApproxEqAbs(@as(f64, 0.009), status.cost.usd, 1e-12);
     try testing.expectEqual(0, status.cost.unpriced);
+    try harness.log.waitFor(.usage, 2);
+    const reports = try harness.usage(arena);
+    try testing.expectEqual(models.Spent{ .unpriced = 1 }, reports[0].cost);
+    try testing.expectEqual(0, reports[0].costs.map.count());
+    try testing.expectApproxEqAbs(@as(f64, 0.009), reports[1].cost.usd, 1e-12);
 }
 
 test "an interrupted request and a failed request still report their usage" {

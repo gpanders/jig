@@ -986,6 +986,7 @@ fn replaceModels(
         );
     }
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
+    if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     self.announce(now);
     self.publish();
 }

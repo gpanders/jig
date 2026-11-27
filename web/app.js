@@ -214,18 +214,15 @@ function renderHeader() {
 
 function renderUsage() {
   if (!usage) return ($("usage").textContent = "");
-  let input = 0, output = 0, cost = 0, unpriced = 0;
-  for (const [name, used] of Object.entries(usage.session)) {
+  let input = 0, output = 0;
+  for (const used of Object.values(usage.session)) {
     input += used.input + used.cache_read + used.cache_write;
     output += used.output;
-    const prices = models.find((choice) => choice.name === name)?.cost;
-    if (!prices) { unpriced++; continue; }
-    cost += (used.input * prices.input + used.output * prices.output +
-      used.cache_read * (prices.cache_read ?? 0) + used.cache_write * (prices.cache_write ?? 0)) / 1e6;
   }
   const parts = [`↑${input} ↓${output}`];
   if (usage.context_window) parts.push(`${Math.round(100 * usage.context_tokens / usage.context_window)}%`);
-  if (cost || unpriced) parts.push(`$${cost.toFixed(3)}${unpriced ? "+" : ""}`);
+  const { usd, unpriced } = usage.cost;
+  if (usd || unpriced) parts.push(`$${usd.toFixed(3)}${unpriced ? "+" : ""}`);
   $("usage").textContent = parts.join(" ");
 }
 

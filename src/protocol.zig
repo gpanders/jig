@@ -65,14 +65,18 @@ pub const Content = ui_content.Content;
 pub const Usage = provider.Usage;
 pub const Used = models.Used;
 
-/// Usage for one provider request and cumulative session totals. UIs price
-/// them using each model's `cost`.
+/// Usage for one provider request, cumulative session totals and what they
+/// cost. Sent after each request and when a price changes.
 pub const UsageReport = struct {
     /// The model of the request, as `provider/name`.
     model: []const u8,
     request: Usage,
     /// By model, also those of subagents.
     session: Used,
+    /// The cost of `session` at the current prices.
+    cost: models.Spent = .{},
+    /// In USD, by model. A model without a price is not in it.
+    costs: std.json.ArrayHashMap(f64) = .{},
     /// How many tokens the conversation holds after this request.
     context_tokens: u64,
     /// How many tokens the model can hold. Zero when unknown.
@@ -454,6 +458,9 @@ pub const Message = union(enum) {
                 gpa.free(report.model);
                 var session = report.session;
                 models.freeUsed(gpa, &session);
+                var costs = report.costs;
+                for (costs.map.keys()) |name| gpa.free(name);
+                costs.map.deinit(gpa);
             },
             .replay_start, .replay_end, .resync, .stream_discard, .prompt_start, .agent_start, .agent_end => {},
         }
