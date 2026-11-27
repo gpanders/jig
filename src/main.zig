@@ -2376,7 +2376,7 @@ test "writeResumeHint prints the resume command only when a session id is presen
 test {
     _ = @import("Latch.zig");
     _ = @import("library.zig");
-    _ = @import("ui/spinner.zig");
+    _ = @import("tui/spinner.zig");
     _ = @import("ui/status.zig");
     _ = @import("ui/keys.zig");
     _ = @import("ui/actions.zig");

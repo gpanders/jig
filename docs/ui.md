@@ -26,7 +26,6 @@ Supported `attrs` fields:
 | `bold` | `boolean` |
 | `italic` | `boolean` |
 | `prefix` | `boolean`. Marks text at the start of a line that is not content, such as a line number. Wrapped lines align after it. Mouse selection omits it. |
-| `spinner` | `number` (`0.05` to `60`). Animates each line of the span text as a frame at this interval in seconds. Only UI options accept it. Prefer `jig.ui.spinner()`. |
 
 ## Options
 
@@ -38,7 +37,7 @@ jig.on("ui_attach", function(_, event)
   local options = event.options --[[@as jig.ui.TuiOptions]]
   options.cursor = { style = "block", blink = false }
   options.marks.user = { "›", { role = "accent", bold = true } }
-  options.marks.running = jig.ui.spinner{ frames = { "⠋", "⠙", "⠹", "⠸" }, interval = 0.08 }
+  options.marks.running = { "⠋\n⠙\n⠹\n⠸", { spinner = 0.08 } }
 end)
 ```
 
@@ -59,6 +58,8 @@ Each hook gets the changes made by earlier hooks. Unknown option keys emit a not
 | `editor` | Template borders | Editor borders. Defaults to activity and action hints on top. `nil` resets to the default. |
 
 Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Only `marks.running` animates a spinner.
+
+A span in the TUI options can also set `spinner`, a number of seconds from `0.05` to `60`. The TUI then shows each line of the span text as a frame, and a new frame every `spinner` seconds.
 
 ### Values that change
 
@@ -124,10 +125,6 @@ More examples:
 
 - [examples/tui/footer.lua](../examples/tui/footer.lua) adds the cache hit rate to the footer.
 - [examples/tui/editor.lua](../examples/tui/editor.lua) adds the run time to the editor's top border.
-
-This function helps to make segments:
-
-- `jig.ui.spinner(opts?)` returns an animated span that supports `..` concatenation with strings, spans, and segments. Pass `{ frames = { "◐", "◓", "◑", "◒" }, interval = 0.1 }` to customize frames and speed (`interval` from `0.05` to `60` seconds).
 
 ## Dialogs
 

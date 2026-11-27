@@ -13,7 +13,7 @@
 ---@field user jig.Span User prompt.
 ---@field assistant jig.Span Assistant reply.
 ---@field event jig.Span Session event.
----@field running jig.Span Running tool call.
+---@field running jig.ui.TuiSpan Running tool call.
 ---@field done jig.Span Completed tool call.
 ---@field failed jig.Span Failed tool call.
 
@@ -24,3 +24,8 @@
 ---@class jig.ui.TuiCursor Editor cursor.
 ---@field style "block"|"beam"|"underline"
 ---@field blink boolean
+
+---@class jig.ui.TuiAttrs: jig.Attrs
+---@field spinner? number Seconds from `0.05` to `60`. The TUI shows each line of the text as a frame, and a new frame every `spinner` seconds.
+
+---@alias jig.ui.TuiSpan string|{ [1]: string, [2]: jig.ui.TuiAttrs? }

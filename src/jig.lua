@@ -334,7 +334,6 @@ jig.prompt = {}
 ---@field role? "normal"|"muted"|"accent"|"added"|"removed"|"warning"|"error"|"hint"
 ---@field bold? boolean
 ---@field italic? boolean
----@field spinner? number A spinner in place of the text, with a new frame every `spinner` seconds. Each line of the text is a frame. Only UI options accept it. `jig.ui.spinner()` makes one.
 ---@field prefix? boolean Text at the start of a line that is not content, such as a line number. Wrapped lines align after it. Selection leaves it out.
 
 ---@alias jig.Span string|{ [1]: string, [2]: jig.Attrs? } A piece of text: plain, or `{ "text", { bold = true } }`.
@@ -396,13 +395,6 @@ function jig.ui.confirm(text, fn) end
 ---@param fn? fun(ctx: jig.Context, text: string?): string?
 ---@return jig.Dialog
 function jig.ui.ask(prompt, opts, fn) end
-
----Returns an animated spinner span cycling through `frames` every `interval`
----seconds (from 0.05 to 60). Uses Jig's default spinner when omitted. `..`
----concatenates it with strings, spans, or segments into a segment.
----@param opts? { frames?: string[], interval?: number }
----@return jig.Span
-function jig.ui.spinner(opts) end
 
 ---@class jig.Action Currently available action.
 ---@field name string Such as `"interrupt"`, or `"bash.background"` for a tool action.

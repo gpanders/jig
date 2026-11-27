@@ -3,7 +3,7 @@
 const std = @import("std");
 
 const content = @import("../ui/content.zig");
-const ui_spinner = @import("../ui/spinner.zig");
+const ui_spinner = @import("spinner.zig");
 const ui_status = @import("../ui/status.zig");
 const tui_options = @import("options.zig");
 const row_view = @import("view/row.zig");
