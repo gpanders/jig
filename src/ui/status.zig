@@ -92,15 +92,21 @@ pub const Activity = struct {
     progress: ?u8 = null,
 };
 
-/// Shows an activity at once and keeps it for at least `hold_ms`, so short
-/// gaps between activities do not flicker. Stores the shown text inline so
-/// it never borrows caller memory.
+/// Debounces activities to prevent flicker. The first activity shows at
+/// once. A new activity replaces it only after it lasts `delay_ms`, and each
+/// activity shows for at least `hold_ms`. New progress shows at once. Stores
+/// the text inline so it never borrows caller memory.
 pub const ActivityDisplay = struct {
     pub const max_text_bytes = 256;
 
     stored: ?Stored = null,
     /// When `stored` started to show.
     since: ?i64 = null,
+    /// The activity that waits to replace `stored`.
+    pending: ?Stored = null,
+    /// When `pending` started.
+    pending_since: i64 = 0,
+    delay_ms: i64 = 200,
     hold_ms: i64 = 500,
 
     pub const Outcome = struct {
@@ -126,8 +132,11 @@ pub const ActivityDisplay = struct {
         }
 
         fn eql(self: *const Stored, other: *const Stored) bool {
-            return self.progress == other.progress and
-                std.mem.eql(u8, self.buffer[0..self.len], other.buffer[0..other.len]);
+            return self.progress == other.progress and self.sameText(other);
+        }
+
+        fn sameText(self: *const Stored, other: *const Stored) bool {
+            return std.mem.eql(u8, self.buffer[0..self.len], other.buffer[0..other.len]);
         }
     };
 
@@ -142,10 +151,23 @@ pub const ActivityDisplay = struct {
         if (self.stored) |*existing| {
             if (wanted) |next| {
                 const updated: Stored = .from(next);
-                if (existing.eql(&updated)) return .{ .changed = false, .next_ms = null };
+                if (existing.sameText(&updated)) {
+                    self.pending = null;
+                    if (existing.eql(&updated)) return .{ .changed = false, .next_ms = null };
+                    existing.* = updated;
+                    return .{ .changed = true, .next_ms = null };
+                }
+                const waiting = if (self.pending) |*pending| pending.sameText(&updated) else false;
+                if (!waiting) self.pending_since = now_ms;
+                self.pending = updated;
+                const at = @max(self.pending_since + self.delay_ms, self.since.? + self.hold_ms);
+                if (now_ms < at) return .{ .changed = false, .next_ms = at };
                 existing.* = updated;
+                self.pending = null;
+                self.since = now_ms;
                 return .{ .changed = true, .next_ms = null };
             }
+            self.pending = null;
             const until = self.since.? + self.hold_ms;
             if (now_ms < until) return .{ .changed = false, .next_ms = until };
             self.stored = null;
@@ -205,31 +227,44 @@ test "an activity shows at once and stays for its hold" {
     try testing.expectEqual(null, display.current());
 }
 
-test "a shown activity takes a new text or progress at once" {
+test "a new activity shows once it lasts its delay" {
+    const Outcome = ActivityDisplay.Outcome;
+    const working: Activity = .{ .text = "Working" };
+    const reading: Activity = .{ .text = "Reading" };
+    var display: ActivityDisplay = .{};
+    _ = display.update(0, working);
+    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 1200 }, display.update(1000, reading));
+    try testing.expectEqualStrings("Working", display.current().?.text);
+    // It ended before it showed.
+    try testing.expectEqual(Outcome{ .changed = false, .next_ms = null }, display.update(1010, working));
+    try testing.expectEqualStrings("Working", display.current().?.text);
+
+    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 2200 }, display.update(2000, reading));
+    try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(2200, reading));
+    try testing.expectEqualStrings("Reading", display.current().?.text);
+    try testing.expectEqual(Outcome{ .changed = false, .next_ms = 2700 }, display.update(2300, working));
+    try testing.expectEqual(Outcome{ .changed = true, .next_ms = null }, display.update(2700, working));
+    try testing.expectEqualStrings("Working", display.current().?.text);
+}
+
+test "a shown activity takes new progress at once" {
     const Outcome = ActivityDisplay.Outcome;
     var display: ActivityDisplay = .{};
     _ = display.update(0, .{ .text = "Downloading", .progress = 10 });
-    _ = display.update(200, .{ .text = "Downloading", .progress = 10 });
     try testing.expectEqual(
         Outcome{ .changed = false, .next_ms = null },
-        display.update(205, .{ .text = "Downloading", .progress = 10 }),
+        display.update(5, .{ .text = "Downloading", .progress = 10 }),
     );
     try testing.expectEqual(
         Outcome{ .changed = true, .next_ms = null },
-        display.update(210, .{ .text = "Downloading", .progress = 60 }),
+        display.update(10, .{ .text = "Downloading", .progress = 60 }),
     );
     try testing.expectEqual(@as(?u8, 60), display.current().?.progress);
-    try testing.expectEqual(
-        Outcome{ .changed = true, .next_ms = null },
-        display.update(220, .{ .text = "Working" }),
-    );
-    try testing.expectEqualStrings("Working", display.current().?.text);
-    try testing.expectEqual(null, display.current().?.progress);
 }
 
 test "activity display copies text inline and truncates on UTF-8 boundaries" {
     const max = ActivityDisplay.max_text_bytes;
-    var display: ActivityDisplay = .{ .hold_ms = 500 };
+    var display: ActivityDisplay = .{ .delay_ms = 0, .hold_ms = 500 };
     var buf = "Reading tests".*;
     _ = display.update(0, .{ .text = &buf });
     @memset(&buf, 'X');
@@ -246,6 +281,7 @@ test "activity display copies text inline and truncates on UTF-8 boundaries" {
         .{ .pad = max - 3, .glyph = "😀", .expect_len = max - 3 },
         .{ .pad = max - 4, .glyph = "😀", .expect_len = max },
     };
+    display.hold_ms = 0;
     var long: [max + 8]u8 = undefined;
     for (cases, 0..) |case, idx| {
         @memset(long[0..case.pad], 'a');

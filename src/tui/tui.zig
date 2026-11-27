@@ -2596,7 +2596,7 @@ const Harness = struct {
         self.answered = 0;
         self.tui = try Tui.init(testing.allocator, testing.io);
         self.tui.width = 80;
-        self.tui.activity = .{ .hold_ms = 0 };
+        self.tui.activity = .{ .delay_ms = 0, .hold_ms = 0 };
         try self.tui.attach(self.sent.sink());
         try self.respond(.{ .attach = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } });
         try self.apply(try defaultBindings());
@@ -3371,7 +3371,7 @@ test "without rows from the core, the footer and the editor borders show the ses
     harness.answered = 0;
     harness.tui = try Tui.init(testing.allocator, testing.io);
     defer harness.deinit();
-    harness.tui.activity = .{ .hold_ms = 0 };
+    harness.tui.activity = .{ .delay_ms = 0, .hold_ms = 0 };
     try harness.tui.attach(harness.sent.sink());
     const choices = try testing.allocator.alloc(protocol.Session.Choice, 1);
     choices[0] = .{ .name = try dupe("fake/model"), .cost = .{ .input = 1, .output = 2 } };
