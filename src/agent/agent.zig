@@ -129,7 +129,7 @@ pub const Core = struct {
     bindings: *actions.Bindings,
     /// The values that extensions publish. Must outlive the core.
     vars: ?*Vars,
-    /// Runs the functions that keys are bound to.
+    /// Runs the functions of extension actions.
     caller: ?actions.Caller,
     next_dialog: std.atomic.Value(u32) = .init(1),
     /// Pending `confirm` dialogs keyed by id.
@@ -184,8 +184,8 @@ pub const Core = struct {
         attached: Attached,
         /// The scheduler ends once its work ended.
         end,
-        /// A function of a key ended.
-        key_ended,
+        /// The function of an action ended.
+        action_ended,
         /// A handler of a dialog handled its reply.
         delivered,
         /// The writer of the outbox `seq` reports.
@@ -306,7 +306,7 @@ pub const Core = struct {
         bindings: *actions.Bindings,
         /// The values that extensions publish. Must outlive the core.
         vars: ?*Vars = null,
-        /// Runs the functions that keys are bound to.
+        /// Runs the functions of extension actions.
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
         subagents: subagents.Limits = .{},
@@ -677,7 +677,7 @@ pub const Core = struct {
                 .err => |msg| self.gpa.free(msg),
             },
             .dialog_close, .catalog, .models, .compacting => {},
-            .key_ended, .delivered, .outbox => {},
+            .action_ended, .delivered, .outbox => {},
         };
         self.bindings.changed = null;
         if (self.vars) |vars| vars.changed = null;
@@ -969,14 +969,14 @@ pub const Core = struct {
         waiter.done.set(self.io);
     }
 
-    /// Tells the scheduler that a function of a key ended.
-    pub fn endedKey(self: *Core) dialogs.Ended {
-        return .{ .ctx = self, .run = postKeyEnded };
+    /// Tells the scheduler that the function of an action ended.
+    pub fn endedAction(self: *Core) dialogs.Ended {
+        return .{ .ctx = self, .run = postActionEnded };
     }
 
-    fn postKeyEnded(ctx: *anyopaque) void {
+    fn postActionEnded(ctx: *anyopaque) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        self.events.putUncancelable(self.io, .key_ended) catch unreachable;
+        self.events.putUncancelable(self.io, .action_ended) catch unreachable;
     }
 
     /// Tells the scheduler what the writers of the outboxes report.
@@ -1059,8 +1059,8 @@ pub const Core = struct {
         if (ui.len == 0) return;
         const bound = self.bindings.snapshot(notes.arena) catch return;
         for (bound) |binding| {
-            if (binding.of_ui or binding.action != .name) continue;
-            const name = binding.action.name;
+            if (binding.of_ui) continue;
+            const name = binding.action;
             if (name.len <= ui.len or name[ui.len] != ':' or !std.mem.startsWith(u8, name, ui)) {
                 continue;
             }
@@ -2006,9 +2006,9 @@ test "an attach binds the UI's action keys under its name, before Lua's bindings
     defer harness.deinit();
     const bindings = harness.core.bindings;
     _ = try bindings.unbind(keys.parse("ctrl+z") catch unreachable, null);
-    try bindings.bind(keys.parse("ctrl+o") catch unreachable, .{ .name = "tui:quit" }, "");
-    try bindings.bind(keys.parse("ctrl+f") catch unreachable, .{ .name = "tui:fly" }, "");
-    try bindings.bind(keys.parse("ctrl+w") catch unreachable, .{ .name = "web:fly" }, "");
+    try bindings.bind(keys.parse("ctrl+o") catch unreachable, "tui:quit", "");
+    try bindings.bind(keys.parse("ctrl+f") catch unreachable, "tui:fly", "");
+    try bindings.bind(keys.parse("ctrl+w") catch unreachable, "web:fly", "");
 
     try harness.send(.detach);
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
@@ -2029,15 +2029,15 @@ test "an attach binds the UI's action keys under its name, before Lua's bindings
     try testing.expectEqualStrings("the UI tui has no action fly", next.events.items[2].notice.text);
 
     const bound = try bindings.snapshot(arena);
-    try testing.expectEqualStrings("tui:quit", bound[0].action.name);
+    try testing.expectEqualStrings("tui:quit", bound[0].action);
     try testing.expectEqualStrings("ctrl+c", try actions.spell(arena, bound[0].key));
-    try testing.expectEqualStrings("tui:toggle", bound[1].action.name);
+    try testing.expectEqualStrings("tui:toggle", bound[1].action);
     try testing.expectEqualStrings("ctrl+o", try actions.spell(arena, bound[1].key));
     for (bound) |binding| {
-        try testing.expect(!std.mem.eql(u8, binding.action.name, "tui:suspend"));
+        try testing.expect(!std.mem.eql(u8, binding.action, "tui:suspend"));
     }
     const last = bound[bound.len - 3];
-    try testing.expectEqualStrings("tui:quit", last.action.name);
+    try testing.expectEqualStrings("tui:quit", last.action);
     try testing.expectEqualStrings("ctrl+o", try actions.spell(arena, last.key));
 
     try harness.sendFrom(next.sink(), .detach);
@@ -2050,7 +2050,7 @@ test "an attach binds the UI's action keys under its name, before Lua's bindings
     try testing.expectEqualStrings("the UI tui has no action fly", again.events.items[1].notice.text);
     const rebound = try bindings.snapshot(arena);
     try testing.expectEqual(bound.len - 1, rebound.len);
-    try testing.expectEqualStrings("tui:quit", rebound[0].action.name);
+    try testing.expectEqualStrings("tui:quit", rebound[0].action);
     try testing.expectEqualStrings("ctrl+q", try actions.spell(arena, rebound[0].key));
     try harness.sendFrom(again.sink(), .detach);
     try again.waitFor(.response, 2);
@@ -3314,7 +3314,7 @@ test "a UI that is not attached cannot act on the state of a UI" {
     defer other.deinit();
 
     const methods = [_]Request.Method{
-        .{ .press = 0 },
+        try runAction("interrupt", ""),
         .{ .dialog_reply = .{ .id = 0, .answer = .cancel } },
     };
     for (methods, 1..) |method, answered| {
@@ -3497,19 +3497,15 @@ fn expectActions(harness: *Harness, names: []const []const u8) !void {
 }
 
 /// The id of the newest binding to `name`.
-fn bindingOf(harness: *Harness, name: []const u8) !u32 {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const all = try harness.core.bindings.snapshot(arena_state.allocator());
-    var index = all.len;
-    while (index > 0) {
-        index -= 1;
-        if (all[index].action == .name and std.mem.eql(u8, all[index].action.name, name)) return all[index].id;
-    }
-    return error.TestUnexpectedResult;
+/// A request to run the action `name` with the arguments `args_json`.
+fn runAction(name: []const u8, args_json: []const u8) !Request.Method {
+    return .{ .run_action = .{
+        .name = try testing.allocator.dupe(u8, name),
+        .args = .{ .text = try testing.allocator.dupe(u8, args_json) },
+    } };
 }
 
-test "running call exposes namespaced tool actions and interrupt via key or trigger" {
+test "running call exposes namespaced tool actions and interrupt by name or trigger" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3531,11 +3527,10 @@ test "running call exposes namespaced tool actions and interrupt via key or trig
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
-    try harness.core.bindings.bind(keys.parse("alt+s") catch unreachable, .{ .name = "waiter.stop" }, "");
-    const stop = try bindingOf(&harness, "waiter.stop");
+    try harness.core.bindings.bind(keys.parse("alt+s") catch unreachable, "waiter.stop", "");
 
     try expectActions(&harness, &.{"compact"});
-    try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .press = stop }));
+    try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("waiter.stop", "")));
     try testing.expect(!harness.core.trigger("waiter.stop"));
 
     try harness.submit("go");
@@ -3548,14 +3543,12 @@ test "running call exposes namespaced tool actions and interrupt via key or trig
     try testing.expectEqualStrings("esc", list[2].key.?);
 
     // An action of a UI and a name the call lacks are no actions of the core.
-    try harness.core.bindings.bind(keys.parse("ctrl+q") catch unreachable, .{ .name = "tui:quit" }, "");
-    try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .press = try bindingOf(&harness, "tui:quit") }));
-    try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .press = 999 }));
+    try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("tui:quit", "")));
     try testing.expect(!harness.core.trigger("waiter.fly"));
 
     try testing.expect(harness.core.trigger("waiter.background"));
     try harness.log.waitFor(.tool_start, 2);
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .press = stop }));
+    try testing.expectEqual(.ok, try harness.roundTrip(try runAction("waiter.stop", "")));
     try harness.log.waitForRunEnds(1);
     try testing.expectEqualStrings("got background", harness.request(1).messages[2].tool_result.text);
     try testing.expectEqualStrings("got stop", harness.request(2).messages[4].tool_result.text);
@@ -3616,7 +3609,7 @@ test "auto-compaction summarizes history above the token limit before the next r
     try testing.expect(std.mem.find(u8, shown, "the summary") == null);
 }
 
-test "compact action summarizes with binding instructions for subsequent prompts" {
+test "compact action summarizes with its instructions for subsequent prompts" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .text = &.{"answer"} },
@@ -3624,17 +3617,14 @@ test "compact action summarizes with binding instructions for subsequent prompts
         .{ .text = &.{"done"} },
     }, compactingOptions());
     defer harness.deinit();
-    try harness.core.bindings.bind(
-        keys.parse("ctrl+k") catch unreachable,
-        .{ .name = "compact" },
-        "{\"instructions\":\"keep the names\"}",
-    );
-    const key = try bindingOf(&harness, "compact");
 
     try harness.run("first");
     try expectActions(&harness, &.{"compact"});
     const ends = harness.log.runEnds();
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .press = key }));
+    try testing.expectEqual(
+        .ok,
+        try harness.roundTrip(try runAction("compact", "{\"instructions\":\"keep the names\"}")),
+    );
     try harness.log.waitForRunEnds(ends + 1);
     const asked = harness.request(1).messages;
     try testing.expectEqual(2, asked.len);
@@ -4065,7 +4055,7 @@ test "new_session in unrecorded mode clears history and rotates affinity" {
     try testing.expectEqual(1, harness.request(1).messages.len);
 }
 
-test "run_action invokes core and custom extension actions by name and supports binding" {
+test "run_action invokes core and custom extension actions by name" {
     const CustomCaller = struct {
         const Self = @This();
         called: std.ArrayList(u8) = .empty,
@@ -4126,16 +4116,7 @@ test "run_action invokes core and custom extension actions by name and supports 
         .name = try testing.allocator.dupe(u8, "nope"),
     } }));
 
-    // Binding a key to the custom action name invokes it through press,
-    // appears in actionList (jig.actions), and is excluded from statusActions (editor hints).
-    try harness.core.bindings.bind(
-        keys.parse("f9") catch unreachable,
-        .{ .name = "custom.greet" },
-        "{\"via\":\"key\"}",
-    );
-    const binding_id = try bindingOf(&harness, "custom.greet");
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .press = binding_id }));
-    try testing.expectEqualStrings("42:{\"who\":\"world\"};42:{\"via\":\"key\"};", custom.called.items);
+    // A custom action appears in actionList (jig.actions) and not in statusActions (editor hints).
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -4248,7 +4229,7 @@ test "confirm returns false on interrupt, abandon or missing UI" {
     try testing.expect(!harness.core.confirm("Run jj?", null));
 }
 
-test "confirm answers while a function bound to a key runs" {
+test "confirm answers while the function of an action runs" {
     var holding: Holding = .{};
     var options = testOptions(&.{});
     options.caller = holding.caller();
@@ -4268,7 +4249,7 @@ test "confirm answers while a function bound to a key runs" {
             self.done.set(testing.io);
         }
     };
-    _ = try holdKey(&harness, &holding);
+    try hold(&harness, &holding);
     var answering: Answering = .{};
     var asking = try testing.io.concurrent(Answering.run, .{ &answering, harness.core });
     defer asking.await(testing.io);
@@ -4282,7 +4263,7 @@ test "confirm answers while a function bound to a key runs" {
     try testing.expect(answering.answer);
 }
 
-test "esc stops a function bound to a key while no prompt runs" {
+test "interrupt stops the function of an action while no prompt runs" {
     var holding: Holding = .{};
     var options = testOptions(&.{});
     options.caller = holding.caller();
@@ -4292,9 +4273,9 @@ test "esc stops a function bound to a key while no prompt runs" {
     defer holding.finish();
 
     try expectActions(&harness, &.{"compact"});
-    _ = try holdKey(&harness, &holding);
+    try hold(&harness, &holding);
     try expectActions(&harness, &.{"interrupt"});
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .press = try bindingOf(&harness, "interrupt") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(try runAction("interrupt", "")));
     try holding.stopped.waitTimeout(testing.io, within);
     try expectActions(&harness, &.{"compact"});
 }
@@ -4318,58 +4299,12 @@ test "UI receives bindings and actions on attach and on change" {
     try testing.expectEqualStrings("ctrl+c", first[0].key);
     try testing.expectEqualStrings("interrupt", first[0].action);
 
-    try harness.core.bindings.bind(keys.parse("F5") catch unreachable, .{ .function = 3 }, "");
+    try harness.core.bindings.bind(keys.parse("F5") catch unreachable, "compact", "{\"instructions\":\"short\"}");
     try log.waitFor(.bindings, 2);
     const second = log.events.items[log.events.items.len - 1].bindings;
     try testing.expectEqualStrings("f5", second[second.len - 1].key);
-    try testing.expectEqualStrings("", second[second.len - 1].action);
-}
-
-const Calls = struct {
-    mutex: std.Io.Mutex = .init,
-    seen: std.ArrayList(u8) = .empty,
-
-    fn caller(self: *Calls) actions.Caller {
-        return .{ .ctx = self, .call = call, .stop = ignoreStop };
-    }
-
-    fn call(ctx: *anyopaque, function: i32, args_json: []const u8, ended: actions.Ended) error{OutOfMemory}!void {
-        const self: *Calls = @ptrCast(@alignCast(ctx));
-        defer ended.call();
-        self.mutex.lockUncancelable(testing.io);
-        defer self.mutex.unlock(testing.io);
-        try self.seen.print(testing.allocator, "{d}:{s};", .{ function, args_json });
-    }
-
-    fn ignoreStop(_: *anyopaque) void {}
-};
-
-test "a key bound to a function runs it with the arguments of the binding" {
-    var calls: Calls = .{};
-    defer calls.seen.deinit(testing.allocator);
-    var options = testOptions(&.{});
-    options.caller = calls.caller();
-    var harness: Harness = undefined;
-    try harness.initOptions(&.{}, options);
-    defer harness.deinit();
-    try harness.core.bindings.bind(keys.parse("f5") catch unreachable, .{ .function = 9 }, "{\"n\":1}");
-    const all = try harness.core.bindings.snapshot(testing.allocator);
-    defer testing.allocator.free(all);
-    const id = all[all.len - 1].id;
-    defer for (all) |binding| {
-        testing.allocator.free(binding.args_json);
-        if (binding.action == .name) testing.allocator.free(binding.action.name);
-    };
-
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .press = id }));
-    for (0..2000) |_| {
-        calls.mutex.lockUncancelable(testing.io);
-        const done = calls.seen.items.len > 0;
-        calls.mutex.unlock(testing.io);
-        if (done) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-    }
-    try testing.expectEqualStrings("9:{\"n\":1};", calls.seen.items);
+    try testing.expectEqualStrings("compact", second[second.len - 1].action);
+    try testing.expectEqualStrings("{\"instructions\":\"short\"}", second[second.len - 1].args);
 }
 
 const RunHook = struct {
@@ -5966,7 +5901,7 @@ test "the calls of a reply that failed show as not run" {
     try testing.expectEqualStrings("not run", result.summary.text);
 }
 
-/// A function of a key that runs until `finish` or a stop ends it.
+/// The function of the action `hold`, which runs until `finish` or a stop ends it.
 const Holding = struct {
     entered: std.Io.Event = .unset,
     stopped: std.Io.Event = .unset,
@@ -5974,7 +5909,11 @@ const Holding = struct {
     ended: ?actions.Ended = null,
 
     fn caller(self: *Holding) actions.Caller {
-        return .{ .ctx = self, .call = call, .stop = stop };
+        return .{ .ctx = self, .call = call, .stop = stop, .lookup = lookup };
+    }
+
+    fn lookup(_: *anyopaque, name: []const u8) ?i32 {
+        return if (std.mem.eql(u8, name, "hold")) 1 else null;
     }
 
     fn call(ctx: *anyopaque, _: i32, _: []const u8, ended: actions.Ended) error{OutOfMemory}!void {
@@ -6008,26 +5947,20 @@ const Holding = struct {
 
 const within: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
 
-/// Binds a key to a function and presses it, so that the function runs.
-fn holdKey(harness: *Harness, holding: *Holding) !u32 {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    try harness.core.bindings.bind(keys.parse("f5") catch unreachable, .{ .function = 1 }, "");
-    const all = try harness.core.bindings.snapshot(arena_state.allocator());
-    const key = all[all.len - 1].id;
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .press = key }));
+/// Runs the action `hold` and waits until its function runs.
+fn hold(harness: *Harness, holding: *Holding) !void {
+    try testing.expectEqual(.ok, try harness.roundTrip(try runAction("hold", "")));
     try holding.entered.waitTimeout(testing.io, within);
-    return key;
 }
 
-/// A function of a key that a stop does not end. It raises an event when
+/// The function of an action that a stop does not end. It raises an event when
 /// `finish` ends it.
 const Late = struct {
     holding: Holding = .{},
     core: ?*Core = null,
 
     fn caller(self: *Late) actions.Caller {
-        return .{ .ctx = self, .call = call, .stop = stop };
+        return .{ .ctx = self, .call = call, .stop = stop, .lookup = Holding.lookup };
     }
 
     fn call(ctx: *anyopaque, function: i32, args_json: []const u8, ended: actions.Ended) error{OutOfMemory}!void {
@@ -6046,7 +5979,7 @@ const Late = struct {
     }
 };
 
-test "stop cancels open dialogs and waits for the functions of keys" {
+test "stop cancels open dialogs and waits for the functions of actions" {
     var received: DialogReplies = .{};
     defer received.deinit();
     var late: Late = .{};
@@ -6059,7 +5992,7 @@ test "stop cancels open dialogs and waits for the functions of keys" {
 
     const open = try harness.core.openDialog(picked_dialog, received.handler());
     try harness.log.waitFor(.dialog_open, 1);
-    _ = try holdKey(&harness, &late.holding);
+    try hold(&harness, &late.holding);
     var stopping = try testing.io.concurrent(Core.stop, .{harness.core});
     var stopped = false;
     defer if (!stopped) {

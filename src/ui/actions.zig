@@ -148,29 +148,21 @@ pub const defaults = [_]struct { []const u8, []const u8 }{
     .{ "alt+b", "bash.background" },
 };
 
-/// Target invoked by a key binding.
-pub const Action = union(enum) {
-    name: []const u8,
-    /// Lua registry reference for a bound extension function.
-    function: i32,
-};
-
 pub const Binding = struct {
-    /// Monotonic binding ID, never reused.
-    id: u32,
     key: keys.Key,
-    action: Action,
+    /// The name of an action.
+    action: []const u8,
     args_json: []const u8 = "",
     of_ui: bool = false,
 };
 
-/// Dispatches key-bound and named extension action functions asynchronously.
+/// Dispatches the functions of extension actions asynchronously.
 pub const Caller = struct {
     ctx: *anyopaque,
     /// Starts `function` with optional `args_json` without blocking. Invokes
     /// `ended` from any task when finished.
     call: *const fn (ctx: *anyopaque, function: i32, args_json: []const u8, ended: Ended) error{OutOfMemory}!void,
-    /// Stops all running key-bound and action functions.
+    /// Stops all running action functions.
     stop: *const fn (ctx: *anyopaque) void,
     /// Returns registered extension actions allocated in `arena`.
     list: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const Available = null,
@@ -186,7 +178,6 @@ pub const Bindings = struct {
     list: std.ArrayList(Binding) = .empty,
     /// Keys or `(key, action)` pairs removed by `unbind`, skipped when a UI attaches later.
     removed: std.ArrayList(Removed) = .empty,
-    next_id: u32 = 1,
     changed: ?Changed = null,
 
     const Removed = struct {
@@ -204,7 +195,7 @@ pub const Bindings = struct {
         var self: Bindings = .{ .gpa = gpa, .io = io };
         errdefer self.deinit();
         for (defaults) |entry| {
-            try self.bind(keys.parse(entry[0]) catch unreachable, .{ .name = entry[1] }, "");
+            try self.bind(keys.parse(entry[0]) catch unreachable, entry[1], "");
         }
         return self;
     }
@@ -220,37 +211,25 @@ pub const Bindings = struct {
     }
 
     fn free(self: *Bindings, binding: Binding) void {
-        switch (binding.action) {
-            .name => |name| self.gpa.free(name),
-            .function => {},
-        }
+        self.gpa.free(binding.action);
         self.gpa.free(binding.args_json);
     }
 
-    /// Binds `key` to `action`. Copies the strings.
+    /// Binds `key` to the action `name`. Copies the strings.
     pub fn bind(
         self: *Bindings,
         key: keys.Key,
-        action: Action,
+        name: []const u8,
         args_json: []const u8,
     ) Allocator.Error!void {
-        const owned: Action = switch (action) {
-            .name => |name| .{ .name = try self.gpa.dupe(u8, name) },
-            .function => action,
-        };
-        errdefer if (owned == .name) self.gpa.free(owned.name);
+        const owned = try self.gpa.dupe(u8, name);
+        errdefer self.gpa.free(owned);
         const args = try self.gpa.dupe(u8, args_json);
         errdefer self.gpa.free(args);
         {
             self.lock.lockUncancelable(self.io);
             defer self.lock.unlock(self.io);
-            try self.list.append(self.gpa, .{
-                .id = self.next_id,
-                .key = key,
-                .action = owned,
-                .args_json = args,
-            });
-            self.next_id += 1;
+            try self.list.append(self.gpa, .{ .key = key, .action = owned, .args_json = args });
         }
         self.notify();
     }
@@ -281,13 +260,7 @@ pub const Bindings = struct {
                     self.gpa.free(name);
                     continue;
                 }
-                try self.list.insert(self.gpa, at, .{
-                    .id = self.next_id,
-                    .key = key,
-                    .action = .{ .name = name },
-                    .of_ui = true,
-                });
-                self.next_id += 1;
+                try self.list.insert(self.gpa, at, .{ .key = key, .action = name, .of_ui = true });
                 at += 1;
             }
         }
@@ -303,10 +276,7 @@ pub const Bindings = struct {
             var index: usize = 0;
             while (index < self.list.items.len) {
                 const binding = self.list.items[index];
-                const action_matches = if (name) |wanted| switch (binding.action) {
-                    .name => |bound| std.mem.eql(u8, bound, wanted),
-                    .function => false,
-                } else true;
+                const action_matches = if (name) |wanted| std.mem.eql(u8, binding.action, wanted) else true;
                 if (binding.key.eql(key) and action_matches) {
                     self.free(self.list.orderedRemove(index));
                     removed += 1;
@@ -354,19 +324,6 @@ pub const Bindings = struct {
         return copy;
     }
 
-    /// Returns a copy of the binding with `id` in `arena`, or null if missing.
-    pub fn get(self: *Bindings, arena: Allocator, id: u32) Allocator.Error!?Binding {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        for (self.list.items) |binding| {
-            if (binding.id == id) {
-                const value = try dupe(arena, binding);
-                return value;
-            }
-        }
-        return null;
-    }
-
     /// Returns the canonical key spelling of the newest binding to `name`, or null.
     pub fn keyOf(
         self: *Bindings,
@@ -379,12 +336,7 @@ pub const Bindings = struct {
         while (index > 0) {
             index -= 1;
             const binding = self.list.items[index];
-            switch (binding.action) {
-                .name => |bound| if (std.mem.eql(u8, bound, name)) {
-                    return try spell(arena, binding.key);
-                },
-                .function => {},
-            }
+            if (std.mem.eql(u8, binding.action, name)) return try spell(arena, binding.key);
         }
         return null;
     }
@@ -392,9 +344,7 @@ pub const Bindings = struct {
     fn dupe(arena: Allocator, binding: Binding) Allocator.Error!Binding {
         var copy = binding;
         copy.args_json = try arena.dupe(u8, binding.args_json);
-        if (binding.action == .name) {
-            copy.action = .{ .name = try arena.dupe(u8, binding.action.name) };
-        }
+        copy.action = try arena.dupe(u8, binding.action);
         return copy;
     }
 };
@@ -430,11 +380,11 @@ test "keyOf returns newest binding while unbind removes key or specific action" 
     defer bindings.deinit();
 
     try testing.expectEqualStrings("esc", (try bindings.keyOf(arena, "interrupt")).?);
-    try bindings.bind(parsed("ctrl+g"), .{ .name = "interrupt" }, "");
+    try bindings.bind(parsed("ctrl+g"), "interrupt", "");
     try testing.expectEqualStrings("ctrl+g", (try bindings.keyOf(arena, "interrupt")).?);
 
-    try bindings.bind(parsed("ctrl+c"), .{ .name = "quit" }, "");
-    try bindings.bind(parsed("ctrl+c"), .{ .name = "clear_prompt" }, "");
+    try bindings.bind(parsed("ctrl+c"), "quit", "");
+    try bindings.bind(parsed("ctrl+c"), "clear_prompt", "");
     try testing.expectEqual(@as(usize, 1), try bindings.unbind(parsed("ctrl+c"), "quit"));
     try testing.expectEqual(null, try bindings.keyOf(arena, "quit"));
     try testing.expectEqual(@as(usize, 2), try bindings.unbind(parsed("ctrl+c"), null));
@@ -454,8 +404,8 @@ test "unbind keeps a UI from binding the key, or the key to one action, when it 
     _ = try bindings.unbind(parsed("ctrl+z"), null);
     _ = try bindings.unbind(parsed("ctrl+z"), null);
     _ = try bindings.unbind(parsed("enter"), "tui:submit");
-    try bindings.bind(parsed("ctrl+z"), .{ .name = "tui:quit" }, "");
-    try bindings.bind(parsed("f2"), .{ .name = "noop" }, "");
+    try bindings.bind(parsed("ctrl+z"), "tui:quit", "");
+    try bindings.bind(parsed("f2"), "noop", "");
     try bindings.bindUi("", &.{.{ .name = "ignored", .keys = &.{"f3"} }});
     try bindings.bindUi("tui", &.{
         .{ .name = "suspend", .keys = &.{"ctrl+z"} },
@@ -470,7 +420,7 @@ test "unbind keeps a UI from binding the key, or the key to one action, when it 
             arena,
             try arena.print("{s} {s}", .{
                 try spell(arena, binding.key),
-                binding.action.name,
+                binding.action,
             }),
         );
     }
@@ -486,25 +436,6 @@ test "unbind keeps a UI from binding the key, or the key to one action, when it 
     try testing.expectEqual(null, try bindings.keyOf(arena, "noop"));
 }
 
-test "each binding has an id of its own that finds it until it is gone" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var bindings: Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-
-    try bindings.bind(parsed("f5"), .{ .function = 7 }, "{\"n\":1}");
-    const all = try bindings.snapshot(arena);
-    const last = all[all.len - 1];
-    try testing.expectEqual(@as(i32, 7), last.action.function);
-    for (all[0 .. all.len - 1]) |earlier| try testing.expect(earlier.id != last.id);
-    try testing.expectEqualStrings("{\"n\":1}", (try bindings.get(arena, last.id)).?.args_json);
-    _ = try bindings.unbind(parsed("f5"), null);
-    try testing.expectEqual(null, try bindings.get(arena, last.id));
-    try bindings.bind(parsed("f5"), .{ .name = "quit" }, "");
-    try testing.expect((try bindings.snapshot(arena))[all.len - 1].id != last.id);
-}
-
 const Counter = struct {
     count: usize = 0,
     fn notify(ctx: *anyopaque) void {
@@ -518,7 +449,7 @@ test "binding changes notify listener while no-op unbind does not" {
     defer bindings.deinit();
     var counter: Counter = .{};
     bindings.changed = .{ .ctx = &counter, .notify = Counter.notify };
-    try bindings.bind(parsed("f1"), .{ .name = "quit" }, "");
+    try bindings.bind(parsed("f1"), "quit", "");
     _ = try bindings.unbind(parsed("f1"), null);
     _ = try bindings.unbind(parsed("f1"), null);
     try bindings.bindUi("tui", &.{.{ .name = "submit", .keys = &.{"enter"} }});

@@ -62,7 +62,7 @@ If the core stops unexpectedly during a saved session, the terminal UI starts a 
 | --- | --- |
 | `enter` | Send the prompt. |
 | `shift+enter`, `alt+enter` | Insert a new line. |
-| `esc` | Stop the active run or any running key-bound function. |
+| `esc` | Stop the active run or any running extension action. |
 | `alt+up` | Return queued prompts to the editor without stopping the run. |
 | `ctrl+c` | Stop the run, or clear the editor if idle, or quit if the editor is empty. |
 | `ctrl+shift+p` | Open the command palette. |

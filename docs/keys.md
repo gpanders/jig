@@ -7,10 +7,12 @@ Use `jig.bind`, `jig.unbind`, and `jig.bindings` to manage key bindings.
 ```lua
 jig.bind("ctrl+g", "interrupt")
 jig.bind("ctrl+s", "tui:submit")
-jig.bind("f5", function(_, args) jig.notify("hello " .. args.who) end, { who = "you" })
+jig.bind("ctrl+k", "compact", { instructions = "Keep the test names." })
 jig.unbind("esc")
 jig.unbind("ctrl+c", "interrupt")
 ```
+
+Each binding names an action and can give it an `args` table. To bind a key to Lua code, register the code as an action with [`jig.action`](#extension-actions) and bind its name.
 
 A key specification joins modifiers and one base key with `+`, such as `ctrl+shift+r`, `alt+b`, `esc`, `enter`, `pageup`, or `f1`. Case and modifier order do not matter.
 
@@ -26,9 +28,9 @@ jig.unbind("ctrl+l")
 jig.bind("ctrl+l", "compact")
 ```
 
-Function bindings always handle their key and receive `(ctx, args)`. The optional `args` table must be JSON-encodable. Jig clones it on each call. Key-bound functions run asynchronously: the editor and other keys stay responsive while they run. `interrupt` stops them.
+The optional `args` table must be JSON-encodable. The action receives it each time the key runs it.
 
-`jig.unbind(key)` removes all bindings for `key`. `jig.unbind(key, action)` removes only bindings to the named string `action`. To remove a function binding, omit `action`. Later UI attaches also skip removed default bindings.
+`jig.unbind(key)` removes all bindings for `key`. `jig.unbind(key, action)` removes only the bindings of `key` to `action`. Later UI attaches also skip removed default bindings.
 
 `jig.bindings()` returns a list of `{ key, action, args? }` tables, oldest first (defaults first, newest last). The default keys of a UI are in the list once the UI attaches:
 
@@ -73,7 +75,7 @@ jig.bind("ctrl+y", "tui:copy_to_prompt", { as = "rendered" })
 
 Core actions are available only in specific states:
 
-- `interrupt`: available during an active run or while a key-bound function runs. Stops both.
+- `interrupt`: available during an active run or while the function of an extension action runs. Stops both.
 - `recall`: available while prompts are queued. Returns queued prompts to the editor while the run continues.
 - `compact`: available while idle with a usable model. Unbound by default. Accepts `{ instructions = "..." }` to guide the summary:
 
@@ -106,7 +108,7 @@ jig.bind("f5", "git.status")
 
 - `name` must be non-empty, cannot contain `:`, cannot have empty `.` segments, and cannot reuse built-in core action names (`interrupt`, `recall`, `compact`).
 - `label` is shown in the command palette. `description` is optional.
-- `execute(ctx, args)` runs asynchronously. `interrupt` stops it.
+- `execute(ctx, args)` runs asynchronously: the editor and other keys stay responsive while it runs. `interrupt` stops it.
 - Registering an existing name replaces its label, description, and function.
 
 ## Trigger actions from Lua

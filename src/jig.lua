@@ -437,11 +437,10 @@ jig.actions = {}
 ---The action is a UI action named `"ui:action"`, a core action
 ---(`"interrupt"`, `"recall"`, or `"compact"`, which takes
 ---`{ instructions = "..." }`), a tool action (`"bash.stop"`, `"bash.background"`),
----an action registered with `jig.action`, or a function that receives `args`
----and always handles its key.
+---or an action registered with `jig.action`. The action receives `args`.
 ---A UI binds its default keys when it attaches, before user bindings.
 ---@param key string
----@param action string|fun(ctx: jig.Context, args: table?)
+---@param action string
 ---@param args? table
 function jig.bind(key, action, args) end
 
@@ -453,7 +452,7 @@ function jig.unbind(key, action) end
 
 ---Returns every binding, Jig's defaults first and newest last. The default
 ---keys of a UI are in it once the UI attaches.
----@return { key: string, action: string|fun(ctx: jig.Context, args: table?), args?: table }[]
+---@return { key: string, action: string, args?: table }[]
 function jig.bindings() end
 
 ---@class jig.Paths Paths used by Jig. Any path Jig cannot determine is nil.

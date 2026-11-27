@@ -3386,7 +3386,7 @@ test "loadMcpSettings runs init.lua with jig.paths and jig.bind available" {
     const io = testing.io;
     _ = try temp.write("cfg/jig/init.lua",
         \\assert(type(jig.paths.config) == "string")
-        \\jig.bind("alt+x", function() end)
+        \\jig.bind("alt+x", "interrupt")
         \\jig.mcp["work"] = { url = "https://mcp.example.com/mcp" }
     );
     var env: std.process.Environ.Map = .init(arena);

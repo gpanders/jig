@@ -124,7 +124,6 @@ pub const Host = struct {
     abort: ?*const Latch = null,
     tool_registry: ?*const registry.Registry = null,
     /// Hash of the last UI option function error, or 0 after all functions succeed.
-
     const Running = struct {
         ctx: tools.Context,
         arena: Allocator,
@@ -1388,7 +1387,7 @@ pub const Host = struct {
         }
     };
 
-    /// Dispatches key-bound and named Lua action functions asynchronously.
+    /// Dispatches the functions of Lua actions asynchronously.
     pub fn caller(self: *Host) actions.Caller {
         return .{
             .ctx = self,
@@ -2908,15 +2907,10 @@ fn bind(state_or_null: ?State) callconv(.c) c_int {
         c.LUA_TTABLE => encode(state, host.jobArena(), 3, "jig.bind: args"),
         else => lua.raise(state, "jig.bind: args must be a table", .{}),
     };
-    const action: actions.Action = switch (c.lua_type(state, 2)) {
-        c.LUA_TSTRING => .{ .name = lua.string(state, 2).? },
-        c.LUA_TFUNCTION => function: {
-            c.lua_pushvalue(state, 2);
-            break :function .{ .function = c.luaL_ref(state, c.LUA_REGISTRYINDEX) };
-        },
-        else => lua.raise(state, "jig.bind: the action must be the name of an action or a function", .{}),
-    };
-    bindings.bind(key, action, args_json) catch outOfMemory(state);
+    if (c.lua_type(state, 2) != c.LUA_TSTRING) {
+        lua.raise(state, "jig.bind: the action must be the name of an action", .{});
+    }
+    bindings.bind(key, lua.string(state, 2).?, args_json) catch outOfMemory(state);
     return 0;
 }
 
@@ -2945,11 +2939,7 @@ fn bindingList(state_or_null: ?State) callconv(.c) c_int {
     for (all, 1..) |binding, index| {
         c.lua_createtable(state, 0, 3);
         setString(state, "key", actions.spell(arena, binding.key) catch outOfMemory(state));
-        switch (binding.action) {
-            .name => |name| lua.pushString(state, name),
-            .function => |function| _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, function),
-        }
-        c.lua_setfield(state, -2, "action");
+        setString(state, "action", binding.action);
         if (binding.args_json.len > 0) {
             const args = std.json.parseFromSliceLeaky(
                 std.json.Value,
@@ -6541,7 +6531,7 @@ test "jig.bind, jig.unbind and jig.bindings manage key bindings" {
 
     try t.load(
         \\jig.bind("Ctrl+Shift+G", "bash.background")
-        \\jig.bind("f5", function(_, args) jig.notify("f5 " .. args.n) end, { n = 2 })
+        \\jig.bind("f5", "compact", { instructions = "short" })
         \\jig.unbind("ctrl+c", "tui:quit")
         \\jig.unbind("pageup")
         \\local found = {}
@@ -6549,23 +6539,15 @@ test "jig.bind, jig.unbind and jig.bindings manage key bindings" {
         \\  found[binding.key] = binding
         \\end
         \\assert(found["ctrl+shift+g"].action == "bash.background")
-        \\assert(type(found["f5"].action) == "function" and found["f5"].args.n == 2)
+        \\assert(found["f5"].action == "compact" and found["f5"].args.instructions == "short")
         \\assert(found["esc"].action == "interrupt" and found["pageup"] == nil)
-        \\found["f5"].action({}, { n = 1 })
     );
-    try testing.expectEqualStrings("f5 1", t.lastNotice());
     try testing.expectEqualStrings("ctrl+shift+g", (try bindings.keyOf(arena, "bash.background")).?);
     try testing.expectEqual(null, try bindings.keyOf(arena, "tui:quit"));
     try testing.expectEqual(null, try bindings.keyOf(arena, "tui:page_up"));
     try testing.expectEqualStrings("ctrl+c", (try bindings.keyOf(arena, "tui:clear_prompt")).?);
-
-    // A key runs its function through the caller, with the arguments of the binding.
     const all = try bindings.snapshot(arena);
-    const f5 = for (all) |binding| {
-        if (binding.action == .function) break binding;
-    } else return error.TestUnexpectedResult;
-    try callKey(&t, f5.action.function, f5.args_json);
-    try testing.expectEqualStrings("f5 2", t.lastNotice());
+    try testing.expectEqualStrings("{\"instructions\":\"short\"}", all[all.len - 1].args_json);
 }
 
 test "assigning a key of jig.var publishes its value" {
@@ -6605,7 +6587,8 @@ test "jig.bind and jig.unbind report invalid arguments" {
 
     const wrong = [_]struct { []const u8, []const u8 }{
         .{ "jig.bind('ctrl+b>c', 'quit')", "jig.bind: cannot read the key ctrl+b>c" },
-        .{ "jig.bind('f1', 3)", "jig.bind: the action must be the name of an action or a function" },
+        .{ "jig.bind('f1', 3)", "jig.bind: the action must be the name of an action" },
+        .{ "jig.bind('f1', print)", "jig.bind: the action must be the name of an action" },
         .{ "jig.bind('f1', 'quit', 'now')", "jig.bind: args must be a table" },
         .{ "jig.unbind('hyper+x')", "jig.unbind: cannot read the key hyper+x" },
         .{ "jig.actions = {}", "jig.actions cannot be set; use jig.bind for keys" },
@@ -6616,21 +6599,18 @@ test "jig.bind and jig.unbind report invalid arguments" {
     }
 }
 
-test "a function bound to a key that fails gives a notice" {
+test "an action that fails gives a notice" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-    t.host.bindings = &bindings;
-    try t.loadClean("jig.bind('f6', function() error('no luck') end)");
-    const all = try bindings.snapshot(t.dir.arena());
-    try callKey(&t, all[all.len - 1].action.function, "");
+    try t.loadClean("jig.action { name = 'unlucky', label = 'Unlucky', execute = function() error('no luck') end }");
+    const caller = t.host.caller();
+    try callAction(&t, caller.lookup.?(caller.ctx, "unlucky").?, "");
     try testing.expect(std.mem.find(u8, t.lastNotice(), "no luck") != null);
 }
 
 /// Runs the function `function` of a key and waits until it ended.
-fn callKey(t: *TestHost, function: i32, args_json: []const u8) !void {
+fn callAction(t: *TestHost, function: i32, args_json: []const u8) !void {
     var ended: Io.Event = .unset;
     const caller = t.host.caller();
     try caller.call(caller.ctx, function, args_json, endedBy(&ended));
@@ -6648,58 +6628,48 @@ fn endedBy(event: *Io.Event) Ended {
     return .{ .ctx = event, .run = Set.run };
 }
 
-test "a function bound to a key runs until it is stopped" {
+test "the function of an action runs until it is stopped" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-    t.host.bindings = &bindings;
     t.host.cwd = t.dir.root;
-    try t.loadClean("jig.bind('f8', function() assert(jig.fs.write('started', '')); while true do end end)");
-    const all = try bindings.snapshot(t.dir.arena());
+    try t.loadClean(
+        \\jig.action { name = 'spin', label = 'Spin', execute = function()
+        \\  assert(jig.fs.write('started', '')); while true do end
+        \\end }
+    );
     var ended: Io.Event = .unset;
     const caller = t.host.caller();
-    try caller.call(caller.ctx, all[all.len - 1].action.function, "", endedBy(&ended));
+    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", endedBy(&ended));
     try waitForFile(&t, "started");
     caller.stop(caller.ctx);
     try ended.wait(testing.io);
     try testing.expect(std.mem.find(u8, t.lastNotice(), "interrupted") != null);
 }
 
-test "the host stops the functions of keys that run when it ends" {
+test "the host stops the functions of actions that run when it ends" {
     var t: TestHost = undefined;
     try t.init(.{});
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-    t.host.bindings = &bindings;
-    try t.loadClean("jig.bind('f8', function() while true do end end)");
-    const all = try bindings.snapshot(testing.allocator);
-    defer testing.allocator.free(all);
-    defer for (all) |binding| {
-        testing.allocator.free(binding.args_json);
-        if (binding.action == .name) testing.allocator.free(binding.action.name);
-    };
+    try t.loadClean("jig.action { name = 'spin', label = 'Spin', execute = function() while true do end end }");
     var ended: Io.Event = .unset;
     const caller = t.host.caller();
-    try caller.call(caller.ctx, all[all.len - 1].action.function, "", endedBy(&ended));
+    try caller.call(caller.ctx, caller.lookup.?(caller.ctx, "spin").?, "", endedBy(&ended));
     t.deinit();
     try testing.expect(ended.isSet());
 }
 
-test "a function bound to a key waits for a command while other Lua code runs" {
+test "an action waits for a command while other Lua code runs" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-    t.host.bindings = &bindings;
     var gate: CommandGate = undefined;
     try gate.init(&t);
     defer gate.deinit();
-    try t.loadClean("jig.bind('f7', function() code = jig.process.run(gate).code end)");
-    const all = try bindings.snapshot(t.dir.arena());
-    var calling = try testing.io.concurrent(callKey, .{ &t, all[all.len - 1].action.function, "" });
+    try t.loadClean(
+        \\jig.action { name = 'wait', label = 'Wait', execute = function() code = jig.process.run(gate).code end }
+    );
+    const caller = t.host.caller();
+    var calling = try testing.io.concurrent(callAction, .{ &t, caller.lookup.?(caller.ctx, "wait").?, "" });
     try gate.open(&t);
     try calling.await(testing.io);
     try t.loadClean("assert(code == 0)");
@@ -6760,7 +6730,7 @@ test "jig.action registers, replaces, validates and exposes custom actions" {
     try testing.expectEqualStrings("Show working tree changes", list[0].description);
 
     const ref = caller.lookup.?(caller.ctx, "git.status").?;
-    try callKey(&t, ref, "{\"mode\":\"short\"}");
+    try callAction(&t, ref, "{\"mode\":\"short\"}");
     try t.loadClean("assert(#calls == 1 and calls[1] == 'short')");
 
     // Replacing an action with the same name updates its metadata and function.
@@ -6775,7 +6745,7 @@ test "jig.action registers, replaces, validates and exposes custom actions" {
     try testing.expectEqual(@as(usize, 1), updated.len);
     try testing.expectEqualStrings("Status", updated[0].label);
     try testing.expectEqualStrings("", updated[0].description);
-    try callKey(&t, caller.lookup.?(caller.ctx, "git.status").?, "");
+    try callAction(&t, caller.lookup.?(caller.ctx, "git.status").?, "");
     try t.loadClean("assert(#calls == 2 and calls[2] == 'v2')");
 
     // Validation errors.

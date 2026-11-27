@@ -63,8 +63,8 @@ ending: bool = false,
 workers: std.Io.Group = .init,
 /// The workers that have not told that they ended.
 working: u32 = 0,
-/// The functions of keys that run.
-keys: u32 = 0,
+/// The functions of actions that run.
+functions: u32 = 0,
 /// The replies that handlers of dialogs, other than those of the core, have
 /// not handled yet.
 deliveries: u32 = 0,
@@ -233,8 +233,8 @@ pub fn main(core: *Core, root: Session) void {
                 self.ending = true;
                 self.stop();
             },
-            .key_ended => {
-                self.keys -= 1;
+            .action_ended => {
+                self.functions -= 1;
                 self.publish();
             },
             .delivered => self.deliveries -= 1,
@@ -321,7 +321,7 @@ pub fn main(core: *Core, root: Session) void {
 /// ended, it closes the outboxes and takes events until their writers ended.
 fn goesOn(self: *Scheduler) bool {
     if (!self.ending) return true;
-    if (self.running or self.keys > 0 or self.deliveries > 0 or self.working > 0) return true;
+    if (self.running or self.functions > 0 or self.deliveries > 0 or self.working > 0) return true;
     if (self.pending != null) self.dropAttach().close();
     if (self.ui) |outbox| {
         outbox.close();
@@ -539,7 +539,7 @@ fn coreAvailable(self: *Scheduler, buffer: []actions.Available) []const actions.
         count += 1;
     };
     if (self.selection().isNone()) {
-        if (self.keys > 0) {
+        if (self.functions > 0) {
             buffer[count] = actions.interrupt;
             count += 1;
         }
@@ -549,7 +549,7 @@ fn coreAvailable(self: *Scheduler, buffer: []actions.Available) []const actions.
         buffer[count] = actions.recall;
         count += 1;
     }
-    buffer[count] = if (self.running or self.keys > 0) actions.interrupt else actions.compact;
+    buffer[count] = if (self.running or self.functions > 0) actions.interrupt else actions.compact;
     count += 1;
     return buffer[0..count];
 }
@@ -597,20 +597,16 @@ fn bindingsMessage(self: *Scheduler) ?protocol.Message {
     var made: usize = 0;
     for (all, list) |binding, *out| {
         const key = actions.spell(gpa, binding.key) catch break;
-        const name = gpa.dupe(u8, switch (binding.action) {
-            .name => |name| name,
-            .function => "",
-        }) catch {
+        const name = gpa.dupe(u8, binding.action) catch {
             gpa.free(key);
             break;
         };
-        // A function's arguments stay with the core, which runs it.
-        const args: []const u8 = if (binding.action == .function) "" else gpa.dupe(u8, binding.args_json) catch {
+        const args = gpa.dupe(u8, binding.args_json) catch {
             gpa.free(key);
             gpa.free(name);
             break;
         };
-        out.* = .{ .id = binding.id, .key = key, .action = name, .args = args };
+        out.* = .{ .key = key, .action = name, .args = args };
         made += 1;
     }
     if (made < list.len) {
@@ -644,11 +640,11 @@ fn runAction(self: *Scheduler, name: []const u8, args_json: []const u8) bool {
     return false;
 }
 
-/// Ends the run and stops the functions of keys. False when neither runs.
+/// Ends the run and stops the functions of actions. False when neither runs.
 fn interrupt(self: *Scheduler) bool {
     const core = self.core;
-    if (!self.running and self.keys == 0) return false;
-    if (self.keys > 0) if (core.caller) |caller| caller.stop(caller.ctx);
+    if (!self.running and self.functions == 0) return false;
+    if (self.functions > 0) if (core.caller) |caller| caller.stop(caller.ctx);
     if (self.running) {
         core.abort.set(core.io);
         self.interruptRun();
@@ -664,41 +660,16 @@ fn runNamedAction(self: *Scheduler, name: []const u8, args_json: []const u8) Act
     const caller = core.caller orelse return .unknown;
     const lookup = caller.lookup orelse return .unknown;
     const function = lookup(caller.ctx, name) orelse return .unknown;
-    caller.call(caller.ctx, function, args_json, core.endedKey()) catch return .busy;
-    self.keys += 1;
+    caller.call(caller.ctx, function, args_json, core.endedAction()) catch return .busy;
+    self.functions += 1;
     self.publish();
     return .ran;
-}
-
-/// Executes the action bound to `binding_id`.
-fn press(self: *Scheduler, reply: Reply, binding_id: u32) void {
-    const core = self.core;
-    var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
-    defer arena_state.deinit();
-    const binding = (core.bindings.get(arena_state.allocator(), binding_id) catch null) orelse
-        return self.fail(reply, .unknown_action);
-    switch (binding.action) {
-        .function => |function| {
-            const caller = core.caller orelse return self.fail(reply, .unknown_action);
-            caller.call(caller.ctx, function, binding.args_json, core.endedKey()) catch {
-                return self.fail(reply, .busy);
-            };
-            self.keys += 1;
-            self.publish();
-            self.answer(reply, .press);
-        },
-        .name => |name| switch (self.runNamedAction(name, binding.args_json)) {
-            .ran => self.answer(reply, .press),
-            .busy => self.fail(reply, .busy),
-            .unknown => self.fail(reply, .unknown_action),
-        },
-    }
 }
 
 fn handle(self: *Scheduler, request: Request) void {
     const reply: Reply = .{ .id = request.id, .to = request.from };
     switch (request.method) {
-        .press, .run_action, .dialog_reply => if (!self.isAttached(request.from)) {
+        .run_action, .dialog_reply => if (!self.isAttached(request.from)) {
             request.deinit(self.core.gpa);
             return self.fail(reply, .not_attached);
         },
@@ -727,7 +698,6 @@ fn handle(self: *Scheduler, request: Request) void {
             self.ui = null;
             self.stop();
         },
-        .press => |binding| self.press(reply, binding),
         .run_action => |action| {
             defer self.core.gpa.free(action.name);
             defer self.core.gpa.free(action.args.text);
@@ -1675,7 +1645,7 @@ fn finish(self: *Scheduler) void {
     self.sendStatus();
 }
 
-/// Ends the run and stops running key functions. The scheduler keeps running
+/// Ends the run and stops running action functions. The scheduler keeps running
 /// until its workers are done, because they can still send to it.
 fn stop(self: *Scheduler) void {
     const core = self.core;
@@ -1775,7 +1745,7 @@ fn listSessionsWorker(core: *Core, reply: Reply, root: []u8, cwd: ?[]u8) void {
 
 fn canSwitchSession(self: *Scheduler) bool {
     return !self.busy() and
-        self.keys == 0 and self.deliveries == 0 and self.pending == null and self.restarting == null;
+        self.functions == 0 and self.deliveries == 0 and self.pending == null and self.restarting == null;
 }
 
 const PreparedSession = struct {

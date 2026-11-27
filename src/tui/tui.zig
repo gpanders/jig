@@ -47,10 +47,8 @@ pub const Queue = vaxis.Queue(Event, 512);
 
 /// A key binding as the TUI matches it.
 const Bound = struct {
-    id: u32,
     codepoint: u21,
     mods: vaxis.Key.Modifiers,
-    /// Empty for a function of an extension.
     action: []const u8,
     /// Action arguments as JSON, or empty.
     args: []const u8,
@@ -58,7 +56,6 @@ const Bound = struct {
     fn of(binding: protocol.Binding) ?Bound {
         const key = keys.parse(binding.key) catch return null;
         return .{
-            .id = binding.id,
             .codepoint = switch (key.base) {
                 .char => |char| char,
                 .named => |named| codepointOf(named),
@@ -1074,7 +1071,6 @@ pub const Tui = struct {
                 .interrupt,
                 .set_model,
                 .set_thinking,
-                .press,
                 .run_action,
                 .dialog_reply,
                 .new_session,
@@ -1635,8 +1631,8 @@ pub const Tui = struct {
                 return result;
             }
             if (dialog_open) continue;
-            if (bound.action.len > 0 and !self.canRun(bound.action)) continue;
-            try self.tryRequest(.{ .press = bound.id });
+            if (!self.canRun(bound.action)) continue;
+            try self.runCoreAction(bound.action, bound.args);
             return .handled;
         }
         if (outcome == .none) _ = try self.editor.handleKey(key, self.width);
@@ -2623,13 +2619,11 @@ const Harness = struct {
         try self.apply(.{ .actions = list });
     }
 
-    /// The actions of the bindings that the TUI pressed, in order.
-    fn pressed(self: *Harness, arena: std.mem.Allocator) ![]const []const u8 {
+    /// The actions that the TUI asked the core to run, in order.
+    fn ran(self: *Harness, arena: std.mem.Allocator) ![]const []const u8 {
         var names: std.ArrayList([]const u8) = .empty;
         for (self.sent.requests.items) |request| switch (request.method) {
-            .press => |id| try names.append(arena, for (self.tui.bindings.items) |bound| {
-                if (bound.id == id) break bound.action;
-            } else "gone"),
+            .run_action => |action| try names.append(arena, action.name),
             else => {},
         };
         return names.items;
@@ -2700,7 +2694,6 @@ fn dupe(text: []const u8) ![]const u8 {
     return testing.allocator.dupe(u8, text);
 }
 
-/// The bindings of jig as the core sends them, with ids from 1.
 /// The bindings that the core sends after the TUI attaches: the default
 /// keys of the TUI, then the defaults of the core.
 fn defaultBindings() !protocol.Message {
@@ -2708,17 +2701,11 @@ fn defaultBindings() !protocol.Message {
     for (own_actions) |action| {
         for (action.keys) |key| {
             const name = try testing.allocator.print("tui:{s}", .{action.name});
-            try list.append(
-                testing.allocator,
-                .{ .id = @intCast(list.items.len + 1), .key = try dupe(key), .action = name },
-            );
+            try list.append(testing.allocator, .{ .key = try dupe(key), .action = name });
         }
     }
     for (actions.defaults) |entry| {
-        try list.append(
-            testing.allocator,
-            .{ .id = @intCast(list.items.len + 1), .key = try dupe(entry[0]), .action = try dupe(entry[1]) },
-        );
+        try list.append(testing.allocator, .{ .key = try dupe(entry[0]), .action = try dupe(entry[1]) });
     }
     return .{ .bindings = try list.toOwnedSlice(testing.allocator) };
 }
@@ -2739,7 +2726,7 @@ test "ctrl c interrupts a run, else clears the prompt, else quits" {
     try harness.allow(&.{"interrupt"});
     try tui.editor.insert("draft");
     try testing.expect(try tui.handle(ctrl('c')));
-    try testing.expectEqualDeep(@as([]const []const u8, &.{"interrupt"}), try harness.pressed(arena_state.allocator()));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"interrupt"}), try harness.ran(arena_state.allocator()));
     try harness.respond(.ok);
     try testing.expectEqualStrings("draft", tui.editor.slice());
 
@@ -2758,10 +2745,10 @@ test "esc interrupts active run and otherwise goes to editor" {
     defer harness.deinit();
 
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqual(@as(usize, 0), harness.sent.count(.press));
+    try testing.expectEqual(@as(usize, 0), harness.sent.count(.run_action));
     try harness.allow(&.{"interrupt"});
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqualDeep(@as([]const []const u8, &.{"interrupt"}), try harness.pressed(arena_state.allocator()));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"interrupt"}), try harness.ran(arena_state.allocator()));
 }
 
 test "enter submits, modified enter inserts newline and page/ctrl+o reach view" {
@@ -2783,7 +2770,7 @@ test "enter submits, modified enter inserts newline and page/ctrl+o reach view" 
     try testing.expectEqual(!expanded, tui.transcript.expanded_all);
 }
 
-test "core bindings replace prior ones, latest key wins and function bindings fire" {
+test "core bindings replace prior ones and the newest that can run sends its action" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2793,10 +2780,10 @@ test "core bindings replace prior ones, latest key wins and function bindings fi
     const tui = harness.tui;
 
     const list = try testing.allocator.alloc(protocol.Binding, 4);
-    list[0] = .{ .id = 50, .key = try dupe("ctrl+g"), .action = try dupe("tui:pick_model") };
-    list[1] = .{ .id = 51, .key = try dupe("ctrl+g"), .action = try dupe("mine.go") };
-    list[2] = .{ .id = 52, .key = try dupe("f5"), .action = try dupe("") };
-    list[3] = .{ .id = 53, .key = try dupe("ctrl+k"), .action = try dupe("mine.go") };
+    list[0] = .{ .key = try dupe("ctrl+g"), .action = try dupe("tui:pick_model") };
+    list[1] = .{ .key = try dupe("ctrl+g"), .action = try dupe("mine.go") };
+    list[2] = .{ .key = try dupe("f5"), .action = try dupe("mine.go"), .args = try dupe("{\"n\":1}") };
+    list[3] = .{ .key = try dupe("ctrl+k"), .action = try dupe("mine.go") };
     try harness.apply(.{ .bindings = list });
 
     // ctrl+c is bound no more, so it goes to the editor.
@@ -2808,11 +2795,8 @@ test "core bindings replace prior ones, latest key wins and function bindings fi
     try harness.allow(&.{"mine.go"});
     try testing.expect(try tui.handle(ctrl('g')));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f5 } }));
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "mine.go", "" }), try harness.pressed(arena));
-    try testing.expectEqual(
-        @as(u32, 52),
-        harness.sent.requests.items[harness.sent.requests.items.len - 1].method.press,
-    );
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "mine.go", "mine.go" }), try harness.ran(arena));
+    try testing.expectEqualStrings("{\"n\":1}", lastMethod(&harness).run_action.args.text);
 }
 
 fn dialogOpen(dialog: dialogs_ui.Dialog) !protocol.Message {
@@ -2918,7 +2902,7 @@ test "open modal dialogs block global bindings except allowlisted TUI actions" {
 
     // Global Lua binding and restart are blocked while the dialog is open.
     try testing.expect(try tui.handle(ctrl('g')));
-    try testing.expectEqual(0, harness.sent.count(.press));
+    try testing.expectEqual(0, harness.sent.count(.run_action));
     try testing.expect(try tui.handle(restart_key));
     try testing.expectEqual(0, harness.sent.count(.restart));
 
@@ -3403,7 +3387,7 @@ test "without rows from the core, the footer and the editor borders show the ses
     var bindings = try defaultBindings();
     bindings.bindings = try testing.allocator.realloc(@constCast(bindings.bindings), bindings.bindings.len + 1);
     const last = bindings.bindings.len - 1;
-    @constCast(bindings.bindings)[last] = .{ .id = 999, .key = try dupe("ctrl+g"), .action = try dupe("git.status") };
+    @constCast(bindings.bindings)[last] = .{ .key = try dupe("ctrl+g"), .action = try dupe("git.status") };
     try harness.apply(bindings);
 
     try expectChrome(arena, harness.tui, &.{ &.{"~/src"}, &.{ "", "fake/model" } }, &.{ "", "" });
@@ -3561,7 +3545,7 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     }
     try tui.editor.insert("draft");
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqual(@as(usize, 1), harness.sent.count(.press));
+    try testing.expectEqual(@as(usize, 1), harness.sent.count(.run_action));
     try harness.respond(.ok);
     try harness.apply(.{ .prompts_returned = .{ .count = 3, .text = try dupe("second\n\nthird") } });
 
@@ -3653,7 +3637,7 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
 
     try testing.expectEqualStrings("last", tui.editor.slice());
     try testing.expectEqual(protocol.inbox_capacity - 1, harness.sent.count(.submit));
-    try testing.expectEqual(0, harness.sent.count(.press));
+    try testing.expectEqual(0, harness.sent.count(.run_action));
     try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[0].notice.text);
     try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[1].notice.text);
 
@@ -4623,7 +4607,7 @@ test "tool action key triggers action when offered and goes to editor otherwise"
     try harness.tui.editor.insert("X");
     try testing.expectEqualStrings("one Xtwo", harness.tui.editor.slice());
     try testing.expect(try harness.tui.handle(stop_key));
-    try testing.expectEqual(@as(usize, 0), harness.sent.count(.press));
+    try testing.expectEqual(@as(usize, 0), harness.sent.count(.run_action));
 
     try harness.allow(&.{ "bash.stop", "bash.background", "interrupt" });
     try testing.expect(try harness.tui.handle(background_key));
@@ -4633,7 +4617,7 @@ test "tool action key triggers action when offered and goes to editor otherwise"
     try testing.expectEqualStrings("one Xtwo", harness.tui.editor.slice());
     try testing.expectEqualDeep(
         @as([]const []const u8, &.{ "bash.background", "bash.stop" }),
-        try harness.pressed(arena_state.allocator()),
+        try harness.ran(arena_state.allocator()),
     );
     try testing.expectEqual(@as(usize, 0), harness.tui.transcript.items.items.len);
 }
@@ -4644,7 +4628,6 @@ fn withBinding(oldest: bool, key: []const u8, action: []const u8, args: []const 
     defer testing.allocator.free(defaults);
     const list = try testing.allocator.alloc(protocol.Binding, defaults.len + 1);
     const extra: protocol.Binding = .{
-        .id = 1000,
         .key = try dupe(key),
         .action = try dupe(action),
         .args = try dupe(args),
@@ -4720,11 +4703,11 @@ test "copy_to_prompt passes the key to an older binding without a selection" {
     try harness.tui.draw(screen.win);
 
     _ = try harness.tui.handle(ctrl('y'));
-    try testing.expectEqualDeep(@as([]const []const u8, &.{"recall"}), try harness.pressed(arena_state.allocator()));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"recall"}), try harness.ran(arena_state.allocator()));
 
     try selectReply(harness.tui, &screen);
     _ = try harness.tui.handle(ctrl('y'));
-    try testing.expectEqual(1, (try harness.pressed(arena_state.allocator())).len);
+    try testing.expectEqual(1, (try harness.ran(arena_state.allocator())).len);
     try testing.expect(!harness.tui.editor.isEmpty());
 }
 

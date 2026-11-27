@@ -50,10 +50,6 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(text);
         },
-        .press => |id| {
-            try json.objectField("params");
-            try json.write(id);
-        },
         .run_action => |action| {
             try json.objectField("params");
             try json.write(action);
@@ -134,7 +130,6 @@ pub fn readRequest(
         .set_thinking => .{
             .set_thinking = try fromValue(protocol.Level, arena, envelope.params),
         },
-        .press => .{ .press = try fromValue(u32, arena, envelope.params) },
         .run_action => .{
             .run_action = try own(
                 @FieldType(Request.Method, "run_action"),
@@ -598,8 +593,8 @@ test "every message is one line and reads back as the same message" {
         .{ .selection = .{ .model = "plain", .level = null } },
         .{
             .bindings = &.{
-                .{ .id = 1, .key = "ctrl+y", .action = "tui:copy_to_prompt", .args = "{\"as\":\"rendered\"}" },
-                .{ .id = 4_000_000_000, .key = "f5", .action = "" },
+                .{ .key = "ctrl+y", .action = "tui:copy_to_prompt", .args = "{\"as\":\"rendered\"}" },
+                .{ .key = "f5", .action = "compact" },
             },
         },
         .{ .bindings = &.{} },
@@ -713,7 +708,6 @@ test "every request is one line and reads back as the same request, with the cha
         .{ .id = 4, .from = other, .method = .interrupt },
         .{ .id = 5, .from = other, .method = .{ .set_model = "kimi-k2.6" } },
         .{ .id = 15, .from = other, .method = .{ .set_thinking = .high } },
-        .{ .id = 7, .from = other, .method = .{ .press = 4_000_000_000 } },
         .{
             .id = 20,
             .from = other,
@@ -754,7 +748,6 @@ test "every request is one line and reads back as the same request, with the cha
             },
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),
             .set_model => |name| try testing.expectEqualStrings(request.method.set_model, name),
-            .press => |id| try testing.expectEqual(@as(u32, 4_000_000_000), id),
             .run_action => |action| try testing.expectEqualDeep(request.method.run_action, action),
             .sandbox_run => |check| try testing.expectEqualDeep(request.method.sandbox_run, check),
             .dialog_reply => |reply| try testing.expectEqualDeep(request.method.dialog_reply, reply),

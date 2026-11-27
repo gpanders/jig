@@ -125,12 +125,9 @@ pub const UiAction = actions.UiAction;
 
 /// A key binding entry sent to a UI.
 pub const Binding = struct {
-    /// Identifier sent back in `press`.
-    id: u32,
     /// In its one spelling, such as `ctrl+shift+r`.
     key: []const u8,
-    /// The name of an action. Empty for a function of an extension,
-    /// which the core runs.
+    /// The name of the action the key runs.
     action: []const u8,
     /// Action arguments as JSON, or empty.
     args: []const u8 = "",
@@ -234,7 +231,6 @@ pub const Response = struct {
         interrupt,
         set_model,
         set_thinking,
-        press,
         run_action,
         dialog_reply,
         list_sessions: []const SessionSummary,
@@ -270,7 +266,7 @@ pub const Response = struct {
             incompatible,
             /// To `attach`: the UI detached before the attach was done.
             detached,
-            /// To `press` and `dialog_reply`: the sender is not attached.
+            /// To `run_action` and `dialog_reply`: the sender is not attached.
             not_attached,
             /// To `restart` and `stop`: the sender is not the primary UI of the
             /// session, the UI that is attached.
@@ -289,7 +285,7 @@ pub const Response = struct {
             restart_failed,
             /// To `list_sessions`, `new_session`, or `switch_session`: the session operation failed.
             session_failed,
-            /// To `press`: the binding is gone, or its action cannot run
+            /// To `run_action`: no action has this name, or it cannot run
             /// now. To `dialog_reply`: the dialog is not open.
             unknown_action,
             /// The method is not offered here.
@@ -524,9 +520,6 @@ pub const Request = struct {
         /// Requested reasoning level. Clamped to the nearest supported
         /// level and remembered across model switches.
         set_thinking: Level,
-        /// The user pressed the key of the binding with this id, whose
-        /// action the core runs.
-        press: u32,
         /// Runs a named core, tool, or extension action with optional arguments.
         run_action: struct { name: []const u8, args: Json = .{} },
         /// The user answered or cancelled an open dialog.
@@ -582,7 +575,6 @@ pub const Request = struct {
             .set_thinking,
             .restart,
             .stop,
-            .press,
             .list_sessions,
             .new_session,
             => {},
