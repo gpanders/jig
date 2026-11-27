@@ -490,6 +490,9 @@ test "every message is one line and reads back as the same message" {
                         .attach = .{
                             .session = .{ .model = "kimi", .level = .high, .cwd = "/work dir" },
                             .options = .{ .text = "{\"cursor\":{\"blink\":false}}" },
+                            .status = .{ .run = .{ .started_ms = 3 }, .blocked = .question },
+                            .actions = &.{.{ .name = "interrupt", .label = "Interrupt" }},
+                            .queue = &.{"next"},
                         },
                     },
                 },

@@ -372,6 +372,13 @@ function attach() {
     models = session.models;
     selection = { model: session.model, level: session.level };
     renderHeader();
+    queued = [];
+    handle({ method: "status", params: result.status ?? {} });
+    handle({ method: "actions", params: result.actions ?? [] });
+    if (result.usage) handle({ method: "usage", params: result.usage });
+    for (const dialog of result.dialogs ?? []) handle({ method: "dialog_open", params: dialog });
+    for (const prompt of result.queue ?? []) handle({ method: "queued_prompt", params: prompt });
+    renderQueue();
     subscribe();
   });
 }

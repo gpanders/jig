@@ -1404,6 +1404,12 @@ fn expectActivity(log: *EventLog, text: ?[]const u8) !void {
         var last: ?protocol.Status = null;
         for (log.events.items) |event| switch (event) {
             .status => |status| last = status,
+            .response => |response| switch (response.outcome) {
+                .result => |result| if (result == .attach) {
+                    last = result.attach.status;
+                },
+                .err => {},
+            },
             else => {},
         };
         if (last) |status| {
@@ -1454,7 +1460,7 @@ test "a UI receives a run's activity, and a UI that attaches later receives its 
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
-    try expectActivity(&next, null);
+    try testing.expectEqual(null, next.events.items[0].response.outcome.result.attach.status.activity);
     // The response to a detach is the last message, so none arrives after the log is gone.
     try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
@@ -1486,14 +1492,10 @@ test "a UI that attaches later gets the selection and the usage of the session" 
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
-    const attached = next.events.items[0].response.outcome.result.attach.session;
-    try testing.expectEqualStrings("fake/narrow", attached.model);
-    try testing.expectEqual(.low, attached.level);
-    try next.waitFor(.usage, 1);
-    for (next.events.items) |event| switch (event) {
-        .usage => |report| try testing.expectEqual(7, models.totalOf(report.session).input),
-        else => {},
-    };
+    const attached = next.events.items[0].response.outcome.result.attach;
+    try testing.expectEqualStrings("fake/narrow", attached.session.model);
+    try testing.expectEqual(.low, attached.session.level);
+    try testing.expectEqual(7, models.totalOf(attached.usage.?.session).input);
 }
 
 /// Outcome of a request: `ok` or the returned error code.
@@ -1769,6 +1771,13 @@ fn expectMessages(expected: []const Message, actual: []const Message) !void {
 const Tag = EventLog.Tag;
 
 /// `log`'s tags, with each run of deltas as one, since an outbox may join them.
+/// `tags` without the statuses, whose number depends on timing.
+fn withoutStatus(arena: std.mem.Allocator, tags: []const Tag) ![]const Tag {
+    var out: std.ArrayList(Tag) = .empty;
+    for (tags) |tag| if (tag != .status) try out.append(arena, tag);
+    return out.items;
+}
+
 fn joinedTags(arena: std.mem.Allocator, log: *const EventLog) ![]const Tag {
     var out: std.ArrayList(Tag) = .empty;
     for (log.events.items) |event| {
@@ -1824,6 +1833,33 @@ test "a text reply streams while a run is active" {
     try testing.expect(harness.log.events.items[1].status.run.?.started_ms >= before);
     try testing.expectEqual(null, harness.log.events.getLast().status.run);
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
+}
+
+test "attach answers with the status, the actions and the queue of the session" {
+    var second: EventLog = .{};
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.init(&.{ .{ .text = &.{"par"}, .wait_for_abort = true }, .{ .text = &.{"next"} } });
+    defer harness.deinit();
+    try harness.submit("one");
+    try harness.log.waitFor(.text_delta, 1);
+    try harness.submit("two");
+    try harness.log.waitFor(.response, 2);
+    try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try second.waitFor(.response, 1);
+    const attached = second.events.items[0].response.outcome.result.attach;
+    try testing.expect(attached.status.run != null);
+    try testing.expect(attached.actions.len > 0);
+    try testing.expectEqual(1, attached.queue.len);
+    try testing.expectEqualStrings("two", attached.queue[0]);
+    for (second.events.items[1..]) |event| switch (event) {
+        .status, .actions, .queued_prompt => return error.TestUnexpectedResult,
+        else => {},
+    };
+    try harness.sendFrom(second.sink(), .interrupt);
+    try second.waitFor(.response, 2);
 }
 
 test "attach answers with the model and the working directory" {
@@ -2391,11 +2427,8 @@ test "agent resumes earlier history and usage on next request" {
 
     try harness.send(.detach);
     try harness.sendFrom(replayed.sink(), .{ .attach = .{} });
-    try harness.subscribeFrom(replayed.sink());
-    try replayed.waitFor(.usage, 1);
-    const resumed = for (replayed.events.items) |event| {
-        if (event == .usage) break event.usage;
-    } else return error.TestExpectedUsage;
+    try replayed.waitFor(.response, 1);
+    const resumed = replayed.events.items[0].response.outcome.result.attach.usage.?;
     try testing.expectEqual(provider.Usage{ .input = 60, .output = 5 }, resumed.request);
     try testing.expectEqual(65, resumed.context_tokens);
     try harness.sendFrom(replayed.sink(), .detach);
@@ -2540,21 +2573,22 @@ test "an attach that asks for a replay gets the conversation of the session agai
     try second.waitFor(.replay_end, 1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,     .usage,          .response,  .replay_start,
-        .user_message, .thinking_delta, .tool_call, .tool_result,
-        .text_delta,   .replay_end,
+        .response,       .response,  .replay_start, .user_message,
+        .thinking_delta, .tool_call, .tool_result,  .text_delta,
+        .replay_end,
     }, try second.tags(arena));
     const again = second.events.items;
-    try testing.expectEqualStrings("go", again[4].user_message);
-    try testing.expectEqualStrings("hm", again[5].thinking_delta);
+    try testing.expectEqualStrings("go", again[3].user_message);
+    try testing.expectEqualStrings("hm", again[4].thinking_delta);
     try testing.expectEqualStrings("render 1", live[called.?].tool_call.summary.text);
-    try testing.expectEqualDeep(live[called.?].tool_call, again[6].tool_call);
-    try testing.expectEqualDeep(live[shown.?].tool_result, again[7].tool_result);
-    try testing.expectEqualStrings("done", again[8].text_delta);
-    const session_usage = again[1].usage.session.map.get("fake/model").?;
+    try testing.expectEqualDeep(live[called.?].tool_call, again[5].tool_call);
+    try testing.expectEqualDeep(live[shown.?].tool_result, again[6].tool_result);
+    try testing.expectEqualStrings("done", again[7].text_delta);
+    const usage = again[0].response.outcome.result.attach.usage.?;
+    const session_usage = usage.session.map.get("fake/model").?;
     try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, session_usage);
-    try testing.expectEqual(provider.Usage{ .input = 20, .cache_read = 10 }, again[1].usage.request);
-    try testing.expectEqual(30, again[1].usage.context_tokens);
+    try testing.expectEqual(provider.Usage{ .input = 20, .cache_read = 10 }, usage.request);
+    try testing.expectEqual(30, usage.context_tokens);
 }
 
 test "a UI gets the transcript of an agent only while it subscribes, after a replay" {
@@ -2679,14 +2713,14 @@ test "an attach during a streaming reply replays the reply so far" {
     try second.waitForRunEnds(1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,  .status,     .response,   .replay_start, .user_message, .thinking_delta, .text_delta,
-        .tool_call, .replay_end, .tool_start, .tool_result,  .text_delta,   .status,
-    }, try joinedTags(arena, &second));
+        .response,   .response,   .replay_start, .user_message, .thinking_delta, .text_delta, .tool_call,
+        .replay_end, .tool_start, .tool_result,  .text_delta,
+    }, try withoutStatus(arena, try joinedTags(arena, &second)));
     const events = second.events.items;
-    try testing.expectEqualStrings("hm", events[5].thinking_delta);
-    try testing.expectEqualStrings("partial", events[6].text_delta);
-    try testing.expectEqualStrings("call-1", events[7].tool_call.id);
-    try testing.expectEqualStrings("done", events[11].text_delta);
+    try testing.expectEqualStrings("hm", events[4].thinking_delta);
+    try testing.expectEqualStrings("partial", events[5].text_delta);
+    try testing.expectEqualStrings("call-1", events[6].tool_call.id);
+    try testing.expectEqualStrings("done", events[10].text_delta);
 }
 
 /// Holds its call until the test sets `open`.
@@ -2747,9 +2781,9 @@ test "an attach during a call gets the call, its start and its output so far, th
     try second.waitForRunEnds(1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,   .status,      .response,   .replay_start, .user_message, .tool_call,
-        .tool_start, .tool_output, .replay_end, .tool_result,  .text_delta,   .status,
-    }, try joinedTags(arena, &second));
+        .response,    .response,   .replay_start, .user_message, .tool_call, .tool_start,
+        .tool_output, .replay_end, .tool_result,  .text_delta,
+    }, try withoutStatus(arena, try joinedTags(arena, &second)));
     const events = second.events.items;
     var live_start: ?i64 = null;
     harness.log.collect();
@@ -2757,10 +2791,10 @@ test "an attach during a call gets the call, its start and its output so far, th
         .tool_start => |start| live_start = start.started_ms,
         else => {},
     };
-    try testing.expectEqualStrings("call-1", events[6].tool_start.call_id);
-    try testing.expectEqual(live_start.?, events[6].tool_start.started_ms);
-    try testing.expectEqualStrings("half\n", events[7].tool_output.text);
-    try testing.expectEqualStrings("call-1", events[9].tool_result.call_id);
+    try testing.expectEqualStrings("call-1", events[5].tool_start.call_id);
+    try testing.expectEqual(live_start.?, events[5].tool_start.started_ms);
+    try testing.expectEqualStrings("half\n", events[6].tool_output.text);
+    try testing.expectEqualStrings("call-1", events[8].tool_result.call_id);
 }
 
 test "a replay leaves out the running calls of subagents" {
@@ -4330,22 +4364,22 @@ test "a dialog stays open while no UI is attached and opens again in the next UI
     const alone = try harness.core.openDialog(picked_dialog, received.handler());
 
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
-    try harness.log.waitFor(.dialog_open, 3);
-    var shown: [3]u32 = undefined;
-    var count: usize = 0;
-    var blocked: ?protocol.Status.Reason = null;
-    for (harness.log.events.items) |event| switch (event) {
-        .dialog_open => |dialog| if (count < shown.len) {
-            shown[count] = dialog.id;
-            count += 1;
-        },
-        .status => |status| if (count == 1) {
-            blocked = status.blocked;
+    const attached = for (harness.log.events.items) |event| switch (event) {
+        .response => |response| switch (response.outcome) {
+            .result => |result| if (result == .attach) break result.attach,
+            .err => {},
         },
         else => {},
-    };
-    try testing.expectEqualSlices(u32, &.{ open, open, alone }, &shown);
-    try testing.expectEqual(.question, blocked);
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(open, attached.dialogs[0].id);
+    try testing.expectEqual(.question, attached.status.blocked);
+    // The core can take the request before it opens the second dialog.
+    if (attached.dialogs.len == 1) {
+        try harness.log.waitFor(.dialog_open, 2);
+        try testing.expectEqual(alone, lastDialog(&harness.log));
+    } else {
+        try testing.expectEqual(alone, attached.dialogs[1].id);
+    }
     try testing.expectEqual(0, received.replies.items.len);
 
     const answer: dialogs.Reply = .{ .id = alone, .answer = .{ .select = 1 } };
@@ -4505,7 +4539,8 @@ test "UI receives bindings and actions on attach and on change" {
     try harness.send(.detach);
     try harness.log.waitFor(.response, 1);
     try harness.sendFrom(log.sink(), .{ .attach = .{} });
-    try log.waitFor(.actions, 1);
+    try log.waitFor(.bindings, 1);
+    try testing.expect(log.events.items[0].response.outcome.result.attach.actions.len > 0);
 
     const first = for (log.events.items) |event| switch (event) {
         .bindings => |list| break list,

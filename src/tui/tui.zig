@@ -1097,6 +1097,7 @@ pub const Tui = struct {
                     try self.useOptions(attached.options.text);
                     self.clearVars();
                     try self.useVars(attached.session.vars.text);
+                    try self.useSnapshot(attached);
                     try self.subscribe();
                 },
                 .submit => self.gpa.free(sent.prompt.?),
@@ -1175,6 +1176,43 @@ pub const Tui = struct {
         }
         for (self.queued.items) |prompt| self.gpa.free(prompt);
         self.queued.clearRetainingCapacity();
+    }
+
+    /// Shows the state of the session in an attach response, which it
+    /// takes.
+    fn useSnapshot(self: *Tui, attached: protocol.Attached) !void {
+        const gpa = self.gpa;
+        var rest = attached;
+        rest.session = .{ .model = "", .cwd = "" };
+        rest.options = .{};
+        defer rest.deinit(gpa);
+        if (self.available) |old| old.deinit(gpa);
+        self.available = .{ .actions = rest.actions };
+        rest.actions = &.{};
+        if (rest.usage) |usage| {
+            if (self.usage) |old| old.deinit(gpa);
+            self.usage = .{ .usage = usage };
+            rest.usage = null;
+        }
+        const queue = rest.queue;
+        rest.queue = &.{};
+        defer gpa.free(queue);
+        for (queue, 0..) |prompt, index| self.queued.append(gpa, prompt) catch |err| {
+            for (queue[index..]) |left| gpa.free(left);
+            return err;
+        };
+        const shown = rest.dialogs;
+        rest.dialogs = &.{};
+        defer gpa.free(shown);
+        for (shown, 0..) |dialog, index| self.dialogs.show(dialog, .core) catch |err| {
+            for (shown[index + 1 ..]) |left| left.deinit(gpa);
+            return err;
+        };
+        const status = rest.status;
+        rest.status = .{};
+        try self.setStatus(status);
+        _ = try self.showHints(.fresh);
+        try self.showChrome();
     }
 
     /// Asks for the transcript of the session's root agent.
@@ -3994,6 +4032,30 @@ test "refused restart reports reason without exiting TUI" {
         items.items[items.items.len - 1].notice.text,
     );
     try testing.expect(tui.outcome != .restart);
+}
+
+test "an attach response shows the status, the queue and the dialogs of the session" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try tui.attach(harness.sent.sink());
+
+    const queue = try testing.allocator.alloc([]const u8, 1);
+    queue[0] = try dupe("next");
+    const shown = try testing.allocator.alloc(protocol.Dialog, 1);
+    shown[0] = (try dialogOpen(.{ .id = 5, .body = .{ .select = .{ .items = &.{.{ .label = "one" }} } } })).dialog_open;
+    try harness.respond(.{ .attach = .{
+        .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") },
+        .status = .{ .run = test_run },
+        .queue = queue,
+        .dialogs = shown,
+    } });
+
+    try testing.expectEqual(1, tui.queued.items.len);
+    try testing.expectEqualStrings("next", tui.queued.items[0]);
+    try testing.expect(tui.core_status.run != null);
+    try testing.expect(!tui.dialogs.isEmpty());
 }
 
 test "a resync replay takes the place of the transcript and shows each prompt" {

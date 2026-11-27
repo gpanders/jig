@@ -101,7 +101,8 @@ attach_seq: u32 = 0,
 const PendingAttach = struct {
     id: protocol.RequestId,
     outbox: *Outbox,
-    session: protocol.Session,
+    /// The state of the session when the UI asked, without its options.
+    attached: protocol.Attached,
 };
 
 /// How many times in a row `before_run_end` hooks can continue a run.
@@ -447,13 +448,45 @@ fn blockedReason(self: *const Scheduler) ?protocol.Status.Reason {
 
 /// Tells the UI the current core status.
 fn sendStatus(self: *Scheduler) void {
-    var status: protocol.Status = .{ .blocked = self.blockedReason() };
-    if (self.run_started_ms) |ms| status.run = .{ .started_ms = ms };
+    self.send(.{ .status = self.status() catch return });
+}
+
+fn status(self: *Scheduler) error{OutOfMemory}!protocol.Status {
+    var now: protocol.Status = .{ .blocked = self.blockedReason() };
+    if (self.run_started_ms) |ms| now.run = .{ .started_ms = ms };
     if (self.display.current()) |shown| {
-        const text = self.core.gpa.dupe(u8, shown.text) catch return;
-        status.activity = .{ .text = text, .progress = shown.progress };
+        now.activity = .{ .text = try self.core.gpa.dupe(u8, shown.text), .progress = shown.progress };
     }
-    self.send(.{ .status = status });
+    return now;
+}
+
+/// The state of the session for a UI that attaches. Leaves out what memory
+/// does not hold.
+fn snapshot(self: *Scheduler) protocol.Attached {
+    const gpa = self.core.gpa;
+    var attached: protocol.Attached = .{ .session = self.describeSession() };
+    attached.status = self.status() catch .{};
+    attached.actions = actions.copyList(gpa, self.core.available) catch &.{};
+    attached.usage = self.core.usageReport();
+    attached.dialogs = dialogs: {
+        const list = gpa.alloc(dialogs.Dialog, self.open_dialogs.items.len) catch break :dialogs &.{};
+        var copied: usize = 0;
+        for (self.open_dialogs.items) |open| {
+            list[copied] = wire.own(dialogs.Dialog, gpa, open.dialog) catch continue;
+            copied += 1;
+        }
+        break :dialogs gpa.realloc(list, copied) catch list[0..copied];
+    };
+    attached.queue = queue: {
+        const list = gpa.alloc([]const u8, self.queued.items.len) catch break :queue &.{};
+        var copied: usize = 0;
+        for (self.queued.items) |prompt| {
+            list[copied] = gpa.dupe(u8, prompt) catch continue;
+            copied += 1;
+        }
+        break :queue gpa.realloc(list, copied) catch list[0..copied];
+    };
+    return attached;
 }
 
 /// Tells the UI that a run started now.
@@ -980,7 +1013,6 @@ fn replay(self: *Scheduler) void {
         ) catch continue;
         self.send(.{ .event = copy });
     }
-    for (self.queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
     const streaming = &self.streaming;
     if (streaming.thinking.items.len > 0) {
         self.send(.{ .thinking_delta = gpa.dupe(u8, streaming.thinking.items) catch return });
@@ -1088,16 +1120,12 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
         (Request{ .id = id, .from = ui, .method = .{ .attach = request } }).deinit(gpa);
         return self.fail(reply, .busy);
     };
-    self.pending = .{ .id = id, .outbox = outbox, .session = self.describeSession() };
     self.unsubscribe();
+    self.pending = .{ .id = id, .outbox = outbox, .attached = self.snapshot() };
     {
         self.budget = .exempt;
         defer self.budget = .limited;
-        self.greet();
-        for (self.open_dialogs.items) |open| {
-            const copy = wire.own(dialogs.Dialog, gpa, open.dialog) catch continue;
-            self.send(.{ .dialog_open = copy });
-        }
+        self.sendEvents();
     }
     if (request.options.text.len > 0 or request.actions.len > 0) {
         const hooks: Core.Attach = .{
@@ -1124,11 +1152,19 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
     });
 }
 
-/// Sends the core's state to a UI on attach or resync.
+/// Sends the core's state to a UI that resyncs.
 fn greet(self: *Scheduler) void {
     self.sendStatus();
+    const gpa = self.core.gpa;
+    for (self.queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
     if (self.subscribed != null) self.replay();
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
+    self.sendEvents();
+    self.sendActions();
+}
+
+/// Sends the notices and the returned prompts that wait for a UI.
+fn sendEvents(self: *Scheduler) void {
     if (self.returned) |text| {
         self.returned = null;
         self.send(.{ .prompts_returned = .{ .count = 0, .text = text } });
@@ -1136,7 +1172,6 @@ fn greet(self: *Scheduler) void {
     for (self.core.notices) |notice| self.sendNotice(notice.kind, notice.text);
     for (self.unseen.items) |notice| self.send(.{ .notice = notice });
     self.unseen.clearRetainingCapacity();
-    self.sendActions();
 }
 
 /// Registers the default keys of the actions of the UI, replies to its
@@ -1151,10 +1186,8 @@ fn finishAttach(self: *Scheduler, attached: Core.Attached) void {
         // The UI attaches without the default keys of its actions.
         error.OutOfMemory => {},
     };
-    const reply: protocol.Attached = .{
-        .session = pending.session,
-        .options = .{ .text = gpa.dupe(u8, attached.options) catch "" },
-    };
+    var reply = pending.attached;
+    reply.options = .{ .text = gpa.dupe(u8, attached.options) catch "" };
     if (self.bindingsMessage()) |bindings| pending.outbox.putFirst(bindings);
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = reply } };
     pending.outbox.putFirst(.{ .response = .{ .id = pending.id, .outcome = outcome } });
@@ -1172,7 +1205,7 @@ fn dropAttach(self: *Scheduler) *Outbox {
     const gpa = self.core.gpa;
     const pending = self.pending.?;
     self.pending = null;
-    pending.session.deinit(gpa);
+    pending.attached.deinit(gpa);
     const outbox = pending.outbox;
     const held = outbox.takeHeld(gpa) catch &.{};
     defer gpa.free(held);

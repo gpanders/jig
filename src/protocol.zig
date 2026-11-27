@@ -201,16 +201,32 @@ pub const Session = struct {
     }
 };
 
-/// The response to `attach`.
+/// The response to `attach`: the state of the session when the UI
+/// attached. The messages after it change that state.
 pub const Attached = struct {
     session: Session,
     /// The options of the UI, after the `ui_attach` hooks. Empty when the
     /// UI sent none.
     options: Json = .{},
+    status: Status = .{},
+    /// The open dialogs, oldest first.
+    dialogs: []const Dialog = &.{},
+    actions: []const Available = &.{},
+    /// Null before the first request of the session.
+    usage: ?UsageReport = null,
+    /// The prompts that wait for the next request, oldest first.
+    queue: []const []const u8 = &.{},
 
     pub fn deinit(self: Attached, gpa: std.mem.Allocator) void {
         self.session.deinit(gpa);
         gpa.free(self.options.text);
+        self.status.deinit(gpa);
+        for (self.dialogs) |dialog| dialog.deinit(gpa);
+        gpa.free(self.dialogs);
+        actions.freeList(gpa, self.actions);
+        if (self.usage) |usage| (Message{ .usage = usage }).deinit(gpa);
+        for (self.queue) |prompt| gpa.free(prompt);
+        gpa.free(self.queue);
     }
 };
 
@@ -319,8 +335,8 @@ pub const Response = struct {
 pub const Message = union(enum) {
     response: Response,
     /// Begins the replay of a subscribed agent's transcript: the earlier
-    /// conversation, any active run and the queued prompts. Sent after the
-    /// response to `subscribe` and after a resync.
+    /// conversation and any active run. Sent after the response to
+    /// `subscribe` and after a resync.
     replay_start,
     replay_end,
     /// The core stopped sending the transcript of the agent with this id,

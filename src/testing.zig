@@ -259,16 +259,25 @@ pub fn EventLog(comptime T: type) type {
             return total;
         }
 
-        /// How many statuses so far ended a run.
+        /// How many statuses so far ended a run, with the status of an attach
+        /// response.
         pub fn runEnds(self: *const Self) usize {
             if (T != protocol.Message) return 0;
             var running = false;
             var total: usize = 0;
-            for (self.events.items) |event| if (event == .status) {
-                const now = event.status.run != null;
+            for (self.events.items) |event| {
+                const status = switch (event) {
+                    .status => |status| status,
+                    .response => |response| switch (response.outcome) {
+                        .result => |result| if (result == .attach) result.attach.status else continue,
+                        .err => continue,
+                    },
+                    else => continue,
+                };
+                const now = status.run != null;
                 total += @intFromBool(running and !now);
                 running = now;
-            };
+            }
             return total;
         }
 
