@@ -1047,10 +1047,12 @@ fn finishAttach(self: *Scheduler, attached: Core.Attached) void {
         // The UI attaches without the default keys of its actions.
         error.OutOfMemory => {},
     };
-    var session_reply = pending.session;
-    session_reply.options = .{ .text = gpa.dupe(u8, attached.options) catch "" };
+    const reply: protocol.Attached = .{
+        .session = pending.session,
+        .options = .{ .text = gpa.dupe(u8, attached.options) catch "" },
+    };
     if (self.bindingsMessage()) |bindings| pending.outbox.putFirst(bindings);
-    const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = session_reply } };
+    const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = reply } };
     pending.outbox.putFirst(.{ .response = .{ .id = pending.id, .outcome = outcome } });
     pending.outbox.release();
     self.ui = pending.outbox;
@@ -1103,14 +1105,11 @@ fn describeSession(self: *Scheduler) protocol.Session {
         return .{ .model = "", .cwd = "" };
     };
     const id = gpa.dupe(u8, self.core.session_id) catch "";
-    const home: ?[]const u8 = if (self.core.home) |home| gpa.dupe(u8, home) catch null else null;
     return .{
         .id = id,
-        .pid = self.core.pid,
         .model = model,
         .level = if (entry) |known| if (models.reasons(known)) selected.level else null else null,
         .cwd = cwd,
-        .home = home,
         .models = self.choices() catch &.{},
         .vars = .{ .text = if (self.core.vars) |vars| vars.snapshot(gpa) catch "" else "" },
     };

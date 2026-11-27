@@ -724,7 +724,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     const core = link.ui_end.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
-    try testing.expectEqualStrings("fake/model", messages.events.items[0].response.outcome.result.attach.model);
+    try testing.expectEqualStrings("fake/model", messages.events.items[0].response.outcome.result.attach.session.model);
 
     // Longer than every buffer on the way.
     const prompt = try testing.allocator.alloc(u8, 100_000);

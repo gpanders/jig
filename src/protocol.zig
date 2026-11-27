@@ -172,18 +172,11 @@ pub const Session = struct {
     /// How much the model reasons. Null for a model without reasoning.
     level: ?Level = null,
     cwd: []const u8,
-    /// The home directory of the user. Null when it is unknown.
-    home: ?[]const u8 = null,
     /// The models that can be selected, in order.
     models: []const Choice = &.{},
-    /// The options of the UI, after the `ui_attach` hooks. Empty when the
-    /// UI sent none.
-    options: Json = .{},
     /// The values that extensions published, by name. Empty when there
     /// are none.
     vars: Json = .{},
-    /// The process ID of the core. Zero when it is unknown.
-    pid: u32 = 0,
 
     pub const Choice = struct {
         /// `provider/name`.
@@ -199,14 +192,25 @@ pub const Session = struct {
         gpa.free(self.id);
         gpa.free(self.model);
         gpa.free(self.cwd);
-        if (self.home) |home| gpa.free(home);
-        gpa.free(self.options.text);
         gpa.free(self.vars.text);
         for (self.models) |choice| {
             gpa.free(choice.name);
             gpa.free(choice.levels);
         }
         gpa.free(self.models);
+    }
+};
+
+/// The response to `attach`.
+pub const Attached = struct {
+    session: Session,
+    /// The options of the UI, after the `ui_attach` hooks. Empty when the
+    /// UI sent none.
+    options: Json = .{},
+
+    pub fn deinit(self: Attached, gpa: std.mem.Allocator) void {
+        self.session.deinit(gpa);
+        gpa.free(self.options.text);
     }
 };
 
@@ -224,8 +228,7 @@ pub const Response = struct {
     /// Per-method result payload. Void variants confirm completion (for
     /// `submit`, that the prompt is queued behind earlier prompts).
     pub const Result = union(std.meta.Tag(Request.Method)) {
-        /// Initial core state returned on attach.
-        attach: Session,
+        attach: Attached,
         detach,
         submit,
         interrupt,
@@ -298,7 +301,7 @@ pub const Response = struct {
     pub fn deinit(self: Response, gpa: std.mem.Allocator) void {
         switch (self.outcome) {
             .result => |result| switch (result) {
-                .attach => |session| session.deinit(gpa),
+                .attach => |attached| attached.deinit(gpa),
                 .list_sessions => |list| sessions.freeSummaries(gpa, list),
                 .sandbox_run => |checked| checked.deinit(gpa),
                 else => {},
@@ -382,9 +385,6 @@ pub const Message = union(enum) {
     /// A dialog ended: it was answered, cancelled or closed. Sent to every
     /// UI. A UI ignores an id that is not open.
     dialog_close: u32,
-    /// The options of the UI, which take the place of the ones before.
-    /// Sent when a function in them returns another value.
-    options: Json,
     /// Values that extensions published, by name, which take the place of
     /// the ones before. A null value removes one. Values not named stay.
     vars: Json,
@@ -445,7 +445,6 @@ pub const Message = union(enum) {
                 }
                 gpa.free(list);
             },
-            .options => |options| gpa.free(options.text),
             .vars => |vars| gpa.free(vars.text),
             .status => |status| status.deinit(gpa),
             .dialog_open => |dialog| dialog.deinit(gpa),

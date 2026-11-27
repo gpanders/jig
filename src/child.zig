@@ -652,7 +652,7 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
-    const attached = messages.events.items[0].response.outcome.result.attach;
+    const attached = messages.events.items[0].response.outcome.result.attach.session;
     try testing.expectEqualStrings("fake/fake", attached.model);
 
     try testing.expect(
@@ -821,10 +821,8 @@ test "adopted core answers requests and stop reaps its PID" {
     try testing.expectEqual(@as(?std.process.Child.Id, null), child.process.id);
     try testing.expect(child.sink().send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
-    const answered = messages.events.items[0].response.outcome.result.attach.pid;
-    try testing.expectEqual(pid, @as(std.process.Child.Id, @intCast(answered)));
 
-    child.claim(answered);
+    child.claim(@intCast(pid));
     claimed = true;
     stopped = true;
     child.stop();
@@ -889,7 +887,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
 
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.notice, 2);
-    try testing.expectEqualStrings("", messages.events.items[0].response.outcome.result.attach.model);
+    try testing.expectEqualStrings("", messages.events.items[0].response.outcome.result.attach.session.model);
     try testing.expectEqualStrings(
         "the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: " ++
             "CLOUDFLARE_API_TOKEN is not set; set it or run `jig auth login workers-ai`",
@@ -1026,7 +1024,7 @@ test "a new core goes on with the session file of an earlier core" {
         const core = child.sink();
         try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
         try messages.waitFor(.response, 1);
-        const session = messages.events.items[0].response.outcome.result.attach;
+        const session = messages.events.items[0].response.outcome.result.attach.session;
         try testing.expectEqual(sessions.id_len, session.id.len);
         // The second core has no model flag: the session names the model.
         try testing.expectEqualStrings("fake/fake", session.model);
@@ -1089,7 +1087,7 @@ test "the built jig restarts into a new core that goes on with the session and s
         ),
     );
     try messages.waitForRunEnds(1);
-    const first = messages.events.items[0].response.outcome.result.attach;
+    const first = messages.events.items[0].response.outcome.result.attach.session;
 
     try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .restart }));
     try messages.waitFor(.response, 3);
@@ -1103,8 +1101,8 @@ test "the built jig restarts into a new core that goes on with the session and s
     try testing.expect(core.send(.{ .id = 3, .from = messages.sink(), .method = .{ .attach = .{ .replay = true } } }));
     try messages.waitFor(.replay_end, 1);
     const after = messages.events.items[before..];
-    try testing.expectEqualStrings(first.id, after[0].response.outcome.result.attach.id);
-    try testing.expectEqualStrings("fake/fake", after[0].response.outcome.result.attach.model);
+    try testing.expectEqualStrings(first.id, after[0].response.outcome.result.attach.session.id);
+    try testing.expectEqualStrings("fake/fake", after[0].response.outcome.result.attach.session.model);
     try testing.expectEqual(.replay_start, std.meta.activeTag(after[1]));
     try testing.expectEqualStrings("ping", after[2].user_message);
     try testing.expectEqualStrings("pong", after[3].text_delta);
@@ -1147,7 +1145,7 @@ test "built jig reports unusable provider while working with another" {
 
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.notice, 2);
-    try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.model);
+    try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.session.model);
     try testing.expectEqualStrings(
         "the provider cloudflare-ai-gateway is not available: CLOUDFLARE_ACCOUNT_ID is not set",
         messages.events.items[1].notice.text,
@@ -1212,7 +1210,10 @@ test "a core that restarts before the first prompt keeps the model that it start
         try testing.expect(core.send(.{ .id = 2, .from = messages.sink(), .method = .{ .attach = .{} } }));
         try messages.waitFor(.response, 3);
         messages.collect();
-        try testing.expectEqualStrings("fake/fake", messages.events.items[before].response.outcome.result.attach.model);
+        try testing.expectEqualStrings(
+            "fake/fake",
+            messages.events.items[before].response.outcome.result.attach.session.model,
+        );
         try testing.expect(
             core.send(
                 .{ .id = 3, .from = messages.sink(), .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
@@ -1266,7 +1267,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
 
     try testing.expect(core.send(.{ .id = 0, .from = messages.sink(), .method = .{ .attach = .{} } }));
     try messages.waitFor(.notice, 2);
-    try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.model);
+    try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.session.model);
     try testing.expectEqualStrings("loaded", messages.events.items[1].notice.text);
     try testing.expectEqual(.info, messages.events.items[1].notice.kind);
     try testing.expectEqualStrings("init.lua:7: the rest is skipped", messages.events.items[2].notice.text);

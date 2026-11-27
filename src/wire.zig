@@ -485,10 +485,7 @@ test "every message is one line and reads back as the same message" {
                 .outcome = .{
                     .result = .{
                         .attach = .{
-                            .model = "kimi",
-                            .level = .high,
-                            .cwd = "/work dir",
-                            .home = "/home/u",
+                            .session = .{ .model = "kimi", .level = .high, .cwd = "/work dir" },
                             .options = .{ .text = "{\"cursor\":{\"blink\":false}}" },
                         },
                     },
@@ -501,15 +498,17 @@ test "every message is one line and reads back as the same message" {
                 .outcome = .{
                     .result = .{
                         .attach = .{
-                            .model = "plain",
-                            .level = null,
-                            .cwd = "/",
-                            .models = &.{
-                                .{ .name = "fake/plain" },
-                                .{
-                                    .name = "fake/wide",
-                                    .levels = &.{ .off, .high },
-                                    .cost = .{ .input = 1.5, .output = 6 },
+                            .session = .{
+                                .model = "plain",
+                                .level = null,
+                                .cwd = "/",
+                                .models = &.{
+                                    .{ .name = "fake/plain" },
+                                    .{
+                                        .name = "fake/wide",
+                                        .levels = &.{ .off, .high },
+                                        .cost = .{ .input = 1.5, .output = 6 },
+                                    },
                                 },
                             },
                         },
@@ -605,7 +604,6 @@ test "every message is one line and reads back as the same message" {
             },
         },
         .{ .actions = &.{} },
-        .{ .options = .{ .text = "{\"footer\":[[\"~\"]]}" } },
         .{ .status = .{} },
         .{
             .status = .{ .run = .{ .started_ms = 1_700_000_000_000 }, .activity = .{ .text = tricky, .progress = 45 } },
@@ -669,8 +667,15 @@ test "options and action arguments are JSON values on the wire" {
         .run_action = .{ .name = "compact", .args = .{ .text = "{\"instructions\":\"short\"}" } },
     } }));
     try testing.expect(std.mem.find(u8, action, "\"args\":{\"instructions\":\"short\"}") != null);
-    const options = try oneLine(try encodeMessage(arena, .{ .options = .{ .text = "{\"a\":[1]}" } }));
-    try testing.expectEqualStrings("{\"method\":\"options\",\"params\":{\"a\":[1]}}", options);
+    const attached = try oneLine(try encodeMessage(arena, .{ .response = .{
+        .id = 1,
+        .outcome = .{
+            .result = .{
+                .attach = .{ .session = .{ .model = "", .cwd = "/" }, .options = .{ .text = "{\"a\":[1]}" } },
+            },
+        },
+    } }));
+    try testing.expect(std.mem.find(u8, attached, "\"options\":{\"a\":[1]}") != null);
 
     const read = try readRequest(
         testing.allocator,
@@ -811,12 +816,12 @@ test "a field that the reader does not know is ignored" {
 
     const response = try readMessage(
         testing.allocator,
-        \\{"id":3,"result":{"model":"m","level":null,"cwd":"/","theme":"dark"},"took_ms":4}
+        \\{"id":3,"result":{"session":{"model":"m","level":null,"cwd":"/","theme":"dark"}},"took_ms":4}
     ,
         test_methods,
     );
     defer response.deinit(testing.allocator);
-    try testing.expectEqualStrings("m", response.response.outcome.result.attach.model);
+    try testing.expectEqualStrings("m", response.response.outcome.result.attach.session.model);
 
     const request = try readRequest(
         testing.allocator,
@@ -882,7 +887,7 @@ test "a failed allocation while a message is read leaks nothing" {
         .{
             .response = .{
                 .id = 1,
-                .outcome = .{ .result = .{ .attach = .{ .model = "m", .level = .low, .cwd = "/w" } } },
+                .outcome = .{ .result = .{ .attach = .{ .session = .{ .model = "m", .level = .low, .cwd = "/w" } } } },
             },
         },
         .{

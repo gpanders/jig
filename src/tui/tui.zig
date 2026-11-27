@@ -356,6 +356,8 @@ pub const Tui = struct {
     /// Terminal columns, from the last resize.
     width: u16 = 0,
     session: ?protocol.Session = null,
+    /// The user's home directory, which shortens the paths that the TUI shows.
+    home: ?[]const u8 = null,
     /// Arena owning `view.look` strings.
     look_arena: std.heap.ArenaAllocator,
     /// Arena owning `options` strings and slices.
@@ -507,6 +509,7 @@ pub const Tui = struct {
         errdefer self.tty.deinit();
         self.vx = try vaxis.init(self.io, self.gpa, env_map, .{});
         errdefer self.vx.deinit(self.gpa, self.tty.writer());
+        self.home = env_map.get("HOME");
 
         self.loop.tty = &self.tty;
         self.loop.vaxis = &self.vx;
@@ -954,10 +957,6 @@ pub const Tui = struct {
                         if (self.usage) |old| old.deinit(self.gpa);
                         self.usage = update;
                     },
-                    .options => |json| {
-                        defer self.gpa.free(json.text);
-                        try self.useOptions(json.text);
-                    },
                     .vars => |json| {
                         defer self.gpa.free(json.text);
                         try self.useVars(json.text);
@@ -1031,7 +1030,6 @@ pub const Tui = struct {
                     .bindings,
                     .actions,
                     .status,
-                    .options,
                     .vars,
                     .replay_end,
                     => try self.showChrome(),
@@ -1097,15 +1095,16 @@ pub const Tui = struct {
                 }
             },
             .result => |result| switch (result) {
-                .attach => |session| {
+                .attach => |attached| {
+                    defer self.gpa.free(attached.options.text);
                     self.core_answered = true;
                     if (self.session) |old| {
                         old.deinit(self.gpa);
                     }
-                    self.session = session;
-                    try self.useOptions(session.options.text);
+                    self.session = attached.session;
+                    try self.useOptions(attached.options.text);
                     self.clearVars();
-                    try self.useVars(session.vars.text);
+                    try self.useVars(attached.session.vars.text);
                 },
                 .submit => self.queued.append(self.gpa, sent.prompt.?) catch |err| {
                     self.gpa.free(sent.prompt.?);
@@ -1418,7 +1417,7 @@ pub const Tui = struct {
             .model = session.model,
             .level = session.level,
             .cwd = session.cwd,
-            .home = session.home,
+            .home = self.home,
             .vars = self.vars,
             .now_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
             .run_started_ms = if (self.core_status.run) |started| started.started_ms else null,
@@ -2661,7 +2660,7 @@ const Harness = struct {
         self.tui.activity = .{ .timing = .{ .delay_ms = 0 } };
         self.tui.hints_timing = .{ .delay_ms = 0 };
         try self.tui.attach(self.sent.sink());
-        try self.respond(.{ .attach = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } });
+        try self.respond(.{ .attach = .{ .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } } });
         try self.apply(try defaultBindings());
     }
 
@@ -2700,11 +2699,16 @@ const Harness = struct {
         try testing.expect(try self.tui.handle(.{ .core = message }));
     }
 
+    fn setOptions(self: *Harness, json: []const u8) !void {
+        try self.tui.useOptions(json);
+        try self.tui.showChrome();
+    }
+
     /// Answers the oldest request without a response.
     const Reply = union(enum) {
         /// The method of the request was done.
         ok,
-        attach: protocol.Session,
+        attach: protocol.Attached,
         err: protocol.Response.Error.Code,
     };
 
@@ -2714,7 +2718,7 @@ const Harness = struct {
         self.answered += 1;
         const outcome: protocol.Response.Outcome = switch (reply) {
             .ok => .{ .result = .done(sent.method) },
-            .attach => |session| .{ .result = .{ .attach = session } },
+            .attach => |attached| .{ .result = .{ .attach = attached } },
             .err => |code| .{ .err = .{ .code = code } },
         };
         try self.apply(.{ .response = .{ .id = sent.id, .outcome = outcome } });
@@ -3345,7 +3349,7 @@ test "a footer that shows the time since the run started counts up each second" 
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.loop.queue);
 
-    try harness.apply(.{ .options = .{ .text = try dupe("{\"footer\":[[\"${run.started|elapsed}\"]]}") } });
+    try harness.setOptions("{\"footer\":[[\"${run.started|elapsed}\"]]}");
     const now = std.Io.Clock.real.now(testing.io).toMilliseconds();
     try harness.apply(.{ .status = .{ .run = .{ .started_ms = now - 800 } } });
     try testing.expectEqualStrings(
@@ -3370,12 +3374,10 @@ test "spinners redraw at the fastest active interval and stop when none show" {
 
     try harness.startRun();
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
-    try harness.apply(
-        .{ .options = .{ .text = try dupe("{\"editor\":{\"top\":[[\" \",[\"a\\nb\",{\"spinner\":0.05}]]]}}") } },
-    );
+    try harness.setOptions("{\"editor\":{\"top\":[[\" \",[\"a\\nb\",{\"spinner\":0.05}]]]}}");
     try testing.expectEqual(@as(?u16, 50), animation.interval_ms);
     try harness.applyUntilTick();
-    try harness.apply(.{ .options = .{ .text = try dupe("{\"editor\":{}}") } });
+    try harness.setOptions("{\"editor\":{}}");
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
 
     try harness.apply(
@@ -3479,15 +3481,15 @@ test "without rows from the core, the footer and the editor borders show the ses
     harness.tui = try Tui.init(testing.allocator, testing.io);
     defer harness.deinit();
     harness.tui.activity = .{ .timing = .{ .delay_ms = 0 } };
+    harness.tui.home = "/home/u";
     try harness.tui.attach(harness.sent.sink());
     const choices = try testing.allocator.alloc(protocol.Session.Choice, 1);
     choices[0] = .{ .name = try dupe("fake/model"), .cost = .{ .input = 1, .output = 2 } };
-    try harness.respond(.{ .attach = .{
+    try harness.respond(.{ .attach = .{ .session = .{
         .model = try dupe("fake/model"),
         .cwd = try dupe("/home/u/src"),
-        .home = try dupe("/home/u"),
         .models = choices,
-    } });
+    } } });
     var bindings = try defaultBindings();
     bindings.bindings = try testing.allocator.realloc(@constCast(bindings.bindings), bindings.bindings.len + 1);
     const last = bindings.bindings.len - 1;
@@ -3675,11 +3677,11 @@ test "the footer option takes the place of the footer of the TUI, and unknown op
     try harness.tui.draw(screen.win);
     try testing.expectEqualStrings("fake", std.mem.trim(u8, try screen.row(5, arena), " "));
 
-    try harness.apply(.{ .options = .{ .text = try dupe("{\"footer\":[[\"fake · /tmp\",\"1%\"]]}") } });
+    try harness.setOptions("{\"footer\":[[\"fake · /tmp\",\"1%\"]]}");
     try harness.tui.draw(screen.win);
     try testing.expectEqualStrings("fake · /tmp       1%", try screen.row(5, arena));
 
-    try harness.apply(.{ .options = .{ .text = try dupe("{\"sidebar\":1,\"footer\":[[\"one\"],[\"two\"]]}") } });
+    try harness.setOptions("{\"sidebar\":1,\"footer\":[[\"one\"],[\"two\"]]}");
     try harness.tui.draw(screen.win);
     try testing.expectEqualStrings("one", std.mem.trimEnd(u8, try screen.row(4, arena), " "));
     try testing.expectEqualStrings("two", std.mem.trimEnd(u8, try screen.row(5, arena), " "));
@@ -3696,7 +3698,7 @@ test "the footer shows the values that the core published last" {
     var screen: Fixture = undefined;
     try screen.init(6, 20);
     defer screen.deinit();
-    try harness.apply(.{ .options = .{ .text = try dupe("{\"footer\":[[\"$var.a ($var.b)\"]]}") } });
+    try harness.setOptions("{\"footer\":[[\"$var.a ($var.b)\"]]}");
     try harness.apply(.{ .vars = .{ .text = try dupe("{\"a\":\"one\",\"b\":2}") } });
     try harness.tui.draw(screen.win);
     try testing.expectEqualStrings("one 2", std.mem.trimEnd(u8, try screen.row(5, arena), " "));
@@ -3783,7 +3785,10 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
         try tui.handle(
             .{
                 .core = .{
-                    .response = .{ .id = next.requests.items[0].id, .outcome = .{ .result = .{ .attach = session } } },
+                    .response = .{
+                        .id = next.requests.items[0].id,
+                        .outcome = .{ .result = .{ .attach = .{ .session = session } } },
+                    },
                 },
             },
         ),
@@ -3917,8 +3922,7 @@ test "TUI attaches with default options and renders with core-returned options" 
     try harness.respond(
         .{
             .attach = .{
-                .model = try dupe("fake"),
-                .cwd = try dupe("/tmp"),
+                .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") },
                 .options = .{ .text = try dupe("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"}}") },
             },
         },
@@ -3932,13 +3936,7 @@ test "TUI attaches with default options and renders with core-returned options" 
     defer screen.deinit();
     try tui.draw(screen.win);
     try testing.expect(tui.view.last != null);
-    try harness.apply(
-        .{
-            .options = .{
-                .text = try dupe("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"},\"footer\":[[\"ok\"]]}"),
-            },
-        },
-    );
+    try harness.setOptions("{\"marks\":{\"user\":\">\"},\"cursor\":{\"style\":\"block\"},\"footer\":[[\"ok\"]]}");
     try testing.expect(tui.view.last != null);
     try testing.expectEqualStrings(">", tui.view.look.user.glyph);
     try testing.expect(tui.options.footer != null);
@@ -3947,8 +3945,7 @@ test "TUI attaches with default options and renders with core-returned options" 
     try harness.respond(
         .{
             .attach = .{
-                .model = try dupe("fake"),
-                .cwd = try dupe("/tmp"),
+                .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") },
                 .options = .{ .text = try dupe("{\"cursor\":{\"style\":\"square\"}}") },
             },
         },

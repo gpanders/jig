@@ -743,9 +743,14 @@ pub fn uiArgs(
     arena: std.mem.Allocator,
     exe: []const u8,
     fd: std.Io.File.Handle,
+    pid: ?std.process.Child.Id,
     args: []const []const u8,
 ) ![]const []const u8 {
-    const start = .{ exe, "attach", try arena.print("fd://{d}", .{fd}) };
+    const address = if (pid) |id|
+        try arena.print("fd://{d}?pid={d}", .{ fd, id })
+    else
+        try arena.print("fd://{d}", .{fd});
+    const start = .{ exe, "attach", address };
     return (try kept(arena, &start, args, true, true)).items;
 }
 
@@ -874,8 +879,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     if (!flags.stdio) {
-        const adopted: ?std.Io.File = if (attach) |found| found.connection else null;
-        const ended = try runUi(init, if (attach) |found| found.args else args, flags, adopted);
+        const ended = try runUi(init, if (attach) |found| found.args else args, flags, attach);
 
         if (ended.session_id.len > 0) {
             const stdout = std.Io.File.stdout();
@@ -1230,7 +1234,6 @@ pub fn main(init: std.process.Init) !void {
         .shim_set = shim_set,
         .notices = notices.items,
         .cwd = cwd,
-        .home = init.environ_map.get("HOME"),
         .sandbox = if (limits) |*found| found else null,
         .environ = if (limits) |*found| try commandEnviron(
             arena,
@@ -1242,8 +1245,6 @@ pub fn main(init: std.process.Init) !void {
         .sessions_root = sessions_root,
         .session_id = session_id,
         .on_session = session_env.hook(),
-        // std has no portable process ID; use std once it does.
-        .pid = @intCast(std.c.getpid()),
         .journal = if (flags.session != .none) &journal else null,
         .history = if (earlier) |earlier_session| earlier_session.history else &.{},
         .used = if (earlier) |earlier_session| earlier_session.used else .{},
@@ -1834,7 +1835,6 @@ const Core = struct {
     shim_set: ?*shims.Shims = null,
     notices: []const protocol.Notice,
     cwd: []const u8,
-    home: ?[]const u8 = null,
     sandbox: ?*const sandbox.Sandbox = null,
     /// The environment of the commands.
     environ: std.process.Environ,
@@ -1843,7 +1843,6 @@ const Core = struct {
     sessions_root: ?[]const u8 = null,
     session_id: []const u8,
     on_session: ?agent.Core.SessionChange = null,
-    pid: u32,
     journal: ?*sessions.Journal,
     history: []Message,
     used: models.Used,
@@ -1879,11 +1878,9 @@ fn runCore(init: std.process.Init, options: Core) !void {
         .model = options.model,
         .level = options.level,
         .cwd = options.cwd,
-        .home = options.home,
         .sessions_root = options.sessions_root,
         .session_id = options.session_id,
         .on_session = options.on_session,
-        .pid = options.pid,
         .journal = options.journal,
         .session_dir = options.session_dir,
         .spill = options.spill,
@@ -1957,7 +1954,7 @@ fn runCore(init: std.process.Init, options: Core) !void {
 /// session file. The core writes its problems to the log file of `flags`, or
 /// to a private log file of the TUI's own. Returns the active session ID and
 /// any failure reason. The terminal is free again on return.
-fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adopted: ?std.Io.File) !Ending {
+fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adopted: ?Attach) !Ending {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
@@ -1988,10 +1985,11 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
     while (true) {
         const started = std.Io.Timestamp.now(io, .awake);
         // A file that the user named could be one that blocks or never ends.
-        const child = if (connection) |file|
-            try Child.adopt(gpa, io, file, own_log, ui.sink(), ui.endSink())
-        else
-            try Child.start(gpa, io, core_args, core_cwd, null, own_log, ui.sink(), ui.endSink());
+        const child = if (connection) |found| child: {
+            const child = try Child.adopt(gpa, io, found.connection, own_log, ui.sink(), ui.endSink());
+            if (found.pid) |pid| child.claim(pid);
+            break :child child;
+        } else try Child.start(gpa, io, core_args, core_cwd, null, own_log, ui.sink(), ui.endSink());
         defer child.stop();
         connection = null;
         const outcome = ui.run(child.sink()) catch |err| switch (err) {
@@ -2007,9 +2005,6 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
             },
             else => |other| return other,
         };
-        if (child.process.id == null) {
-            if (ui.session) |session| child.claim(session.pid);
-        }
         // Complete once the core ended, unlike the output that the child still reads.
         const output = ui.end_reason orelse "";
         switch (outcome) {
@@ -2018,7 +2013,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                 .session_cwd = try sessionCwd(arena, ui.session),
             },
             .restart => {
-                const argv = try uiArgs(arena, exe, child.connection.handle, ui_args);
+                const argv = try uiArgs(arena, exe, child.connection.handle, child.process.id, ui_args);
                 const next_cwd = try sessionCwd(arena, ui.session);
                 ui.close();
                 if (next_cwd.len > 0) {
@@ -2109,6 +2104,8 @@ fn logPath(
 /// The arguments of `jig attach ADDRESS`.
 const Attach = struct {
     connection: std.Io.File,
+    /// The core's process ID. Null when the address does not name it.
+    pid: ?u32 = null,
     /// The arguments without `attach ADDRESS`, which are those of `jig`.
     args: []const []const u8,
 };
@@ -2118,13 +2115,25 @@ fn attachArgs(gpa: std.mem.Allocator, args: []const []const u8) !Attach {
     const scheme = "fd://";
     const address = args[2];
     if (!std.mem.startsWith(u8, address, scheme)) return error.UnknownAddress;
-    const fd = std.fmt.parseInt(u31, address[scheme.len..], 10) catch return error.UnknownAddress;
+    const body = address[scheme.len..];
+    const query_at = std.mem.findScalar(u8, body, '?');
+    const fd = std.fmt.parseInt(u31, body[0 .. query_at orelse body.len], 10) catch return error.UnknownAddress;
+    const pid: ?u32 = if (query_at) |at| pid: {
+        const query = body[at + 1 ..];
+        const key = "pid=";
+        if (!std.mem.startsWith(u8, query, key)) return error.UnknownAddress;
+        break :pid std.fmt.parseInt(u32, query[key.len..], 10) catch return error.UnknownAddress;
+    } else null;
     // The standard streams are the terminal.
     if (fd < 3) return error.UnknownAddress;
     const rest = try gpa.alloc([]const u8, args.len - 2);
     rest[0] = args[0];
     @memcpy(rest[1..], args[3..]);
-    return .{ .connection = .{ .handle = fd, .flags = .{ .nonblocking = false } }, .args = rest };
+    return .{
+        .connection = .{ .handle = fd, .flags = .{ .nonblocking = false } },
+        .pid = pid,
+        .args = rest,
+    };
 }
 
 const Ending = struct {
@@ -2504,12 +2513,22 @@ test "jig attach takes the address of a core and the flags of jig" {
     defer testing.allocator.free(attach.args);
     try testing.expectEqual(3, attach.connection.handle);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "jig", "--no-init" }), attach.args);
+    try testing.expectEqual(null, attach.pid);
+    const claimed = try attachArgs(testing.allocator, &.{ "jig", "attach", "fd://4?pid=77" });
+    defer testing.allocator.free(claimed.args);
+    try testing.expectEqual(4, claimed.connection.handle);
+    try testing.expectEqual(77, claimed.pid);
     try testing.expectError(error.MissingAddress, attachArgs(testing.allocator, &.{ "jig", "attach" }));
     for ([_][]const u8{
         "fd://",
         "fd://x",
         "fd://-1",
         "fd://2",
+        "fd://3?",
+        "fd://3?pid=",
+        "fd://3?pid=x",
+        "fd://3?pid=7?pid=8",
+        "fd://3?uid=7",
         "/tmp/core.sock",
         "unix:///tmp/core.sock",
         "localhost:7000",
@@ -2647,8 +2666,10 @@ test "initial core gets UI flags while restarted core resumes session and select
     try testing.expectEqualStrings("/bin/jig --stdio --no-session --session new", try std.mem.join(arena, " ", none));
 
     // A UI that starts again gets the session and the selection from its core.
-    const ui = try uiArgs(arena, "/bin/jig", 5, &args);
+    const ui = try uiArgs(arena, "/bin/jig", 5, null, &args);
     try testing.expectEqualStrings("/bin/jig attach fd://5 --no-session", try std.mem.join(arena, " ", ui));
+    const owned = try uiArgs(arena, "/bin/jig", 5, 77, &args);
+    try testing.expectEqualStrings("/bin/jig attach fd://5?pid=77 --no-session", try std.mem.join(arena, " ", owned));
 }
 
 const Loaded = struct {

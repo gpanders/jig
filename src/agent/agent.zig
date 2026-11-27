@@ -68,15 +68,12 @@ pub const Core = struct {
     /// the workers read it.
     selection: std.atomic.Value(u32),
     cwd: []const u8,
-    /// The home directory of the user, for a UI. Null when it is unknown.
-    home: ?[]const u8,
     /// Root directory holding per-project session subdirectories. Null when unavailable.
     sessions_root: ?[]const u8,
     /// Active session ID, owned by `gpa`. Empty when unrecorded.
     session_id: []const u8,
     /// Random affinity ID used for `session_header` when `session_id` is empty.
     affinity: [32]u8,
-    pid: u32,
     /// The active session file. May be closed and replaced on session switch.
     session_file: ?*sessions.Journal,
     /// Heap-allocated journal owned by the core after an in-process session switch.
@@ -271,16 +268,12 @@ pub const Core = struct {
         /// level that the model supports.
         level: models.Level = models.default_level,
         cwd: []const u8,
-        /// The home directory of the user. Must outlive the core.
-        home: ?[]const u8 = null,
         /// Root directory holding per-project session subdirectories. Must outlive the core.
         sessions_root: ?[]const u8 = null,
         /// The id of the session, for a UI. Copied by `init`.
         session_id: []const u8 = "",
         /// Called when the active session ID changes in-process.
         on_session: ?SessionChange = null,
-        /// The process ID of the core, for a UI. Zero when it is unknown.
-        pid: u32 = 0,
         /// Gets a record of each message, of the usage of each request and
         /// of each selection that a request used. Must outlive the core.
         journal: ?*sessions.Journal = null,
@@ -466,11 +459,9 @@ pub const Core = struct {
                 .wanted = options.level,
             } else .{ .model = Selection.none, .level = options.level, .wanted = options.level })),
             .cwd = owned_cwd,
-            .home = options.home,
             .sessions_root = options.sessions_root,
             .session_id = sid,
             .affinity = std.fmt.bytesToHex(random_bytes, .lower),
-            .pid = options.pid,
             .session_file = options.journal,
             .session_dir = options.session_dir,
             .spill = options.spill,
@@ -1400,7 +1391,7 @@ test "published values reach the UI as they change and in the attach snapshot" {
     var next: EventLog = .{ .skip = helpers.isActionState };
     defer next.deinit();
     const response = try harness.reattach(&next, "");
-    try testing.expectEqualStrings("{\"branch\":\"main\",\"count\":1}", response.result.attach.vars.text);
+    try testing.expectEqualStrings("{\"branch\":\"main\",\"count\":1}", response.result.attach.session.vars.text);
     try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
 }
@@ -1495,7 +1486,7 @@ test "a UI that attaches later gets the selection and the usage of the session" 
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
-    const attached = next.events.items[0].response.outcome.result.attach;
+    const attached = next.events.items[0].response.outcome.result.attach.session;
     try testing.expectEqualStrings("fake/narrow", attached.model);
     try testing.expectEqual(.low, attached.level);
     try next.waitFor(.usage, 1);
@@ -1799,7 +1790,7 @@ test "a text reply streams while a run is active" {
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
 }
 
-test "attach answers with the model, the working directory and the home directory" {
+test "attach answers with the model and the working directory" {
     var log: EventLog = .{ .skip = helpers.isState };
     defer log.deinit();
     var script: Scripted = .init(&.{});
@@ -1808,7 +1799,6 @@ test "attach answers with the model, the working directory and the home director
     defer bindings.deinit();
     var options = testOptions(&.{named(script.asProvider())});
     options.bindings = &bindings;
-    options.home = "/home/u";
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();
@@ -1818,10 +1808,9 @@ test "attach answers with the model, the working directory and the home director
     try log.waitFor(.response, 1);
     const response = log.events.items[0].response;
     try testing.expectEqual(7, response.id);
-    try testing.expectEqualStrings("fake/model", response.outcome.result.attach.model);
-    try testing.expectEqual(null, response.outcome.result.attach.level);
-    try testing.expectEqualStrings("/work", response.outcome.result.attach.cwd);
-    try testing.expectEqualStrings("/home/u", response.outcome.result.attach.home.?);
+    try testing.expectEqualStrings("fake/model", response.outcome.result.attach.session.model);
+    try testing.expectEqual(null, response.outcome.result.attach.session.level);
+    try testing.expectEqualStrings("/work", response.outcome.result.attach.session.cwd);
 }
 
 test "an attach with another protocol version is answered incompatible and does not attach" {
@@ -1850,7 +1839,7 @@ test "an attach with another protocol version is answered incompatible and does 
 
     try testing.expect(core.sink().send(.{ .id = 4, .from = log.sink(), .method = .{ .attach = .{} } }));
     try log.waitFor(.response, 2);
-    try testing.expectEqualStrings("fake/model", log.events.items[1].response.outcome.result.attach.model);
+    try testing.expectEqualStrings("fake/model", log.events.items[1].response.outcome.result.attach.session.model);
 }
 
 const session_id = "20260102T030405-0123abcd";
@@ -2434,7 +2423,7 @@ test "the attach response carries the id of the session" {
 
     try testing.expect(core.sink().send(.{ .id = 7, .from = log.sink(), .method = .{ .attach = .{} } }));
     try log.waitFor(.response, 1);
-    try testing.expectEqualStrings(session_id, log.events.items[0].response.outcome.result.attach.id);
+    try testing.expectEqualStrings(session_id, log.events.items[0].response.outcome.result.attach.session.id);
 }
 
 /// Renders each call of the tool differently from the one before.
@@ -6071,7 +6060,7 @@ test "attach answers with the reasoning level of a model that reasons" {
     try harness.sendFrom(log.sink(), .{ .attach = .{} });
     try log.waitFor(.response, 1);
 
-    const session = log.events.items[0].response.outcome.result.attach;
+    const session = log.events.items[0].response.outcome.result.attach.session;
     try testing.expectEqualStrings("fake/wide", session.model);
     try testing.expectEqual(models.Level.high, session.level.?);
 }
@@ -6101,7 +6090,7 @@ test "the session lists the models that can be selected, with their levels" {
     try harness.log.waitFor(.response, 1);
     try harness.sendFrom(log.sink(), .{ .attach = .{} });
     try log.waitFor(.response, 1);
-    const listed = log.events.items[0].response.outcome.result.attach.models;
+    const listed = log.events.items[0].response.outcome.result.attach.session.models;
     try testing.expectEqual(@as(usize, 3), listed.len);
     try testing.expectEqualStrings("fake/wide", listed[0].name);
     try testing.expectEqualSlices(models.Level, &.{ .off, .low, .high }, listed[0].levels);
