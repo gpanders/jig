@@ -66,6 +66,8 @@ function jig.tool(tool) end
 
 ---@class jig.event.RunStart
 
+---@class jig.event.BeforeRunEnd
+
 ---@class jig.event.RunEnd
 
 ---@class jig.event.UiAttach Attaching UI metadata and options.
@@ -87,16 +89,19 @@ function jig.tool(tool) end
 ---result. Errors in other hooks make no change.
 ---`run_start` runs when a top-level run or manual compaction starts, before
 ---its first request. `run_end` runs when it ends and Jig is idle. A prompt
----or event that waits when the model replies continues the run. Neither runs
----for subagents.
+---or event that waits when the model replies continues the run.
+---`before_run_end` runs when the model replies and nothing waits. It can
+---return a prompt to continue the run. It does not run after an interrupt or
+---after 8 continuations in a row. None of these run for subagents.
 ---`ui_attach` runs when a UI attaches and can change `event.options`.
 ---@overload fun(event: "before_request", hook: fun(ctx: jig.Context, event: jig.event.BeforeRequest))
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Dialog)?)
 ---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, event: jig.event.ToolResult))
 ---@overload fun(event: "run_start", hook: fun(ctx: jig.Context, event: jig.event.RunStart))
+---@overload fun(event: "before_run_end", hook: fun(ctx: jig.Context, event: jig.event.BeforeRunEnd): string?)
 ---@overload fun(event: "run_end", hook: fun(ctx: jig.Context, event: jig.event.RunEnd))
 ---@overload fun(event: "ui_attach", hook: fun(ctx: jig.Context, event: jig.event.UiAttach))
----@param event "before_request"|"tool_call"|"tool_result"|"run_end"|"ui_attach"
+---@param event "before_request"|"tool_call"|"tool_result"|"run_start"|"before_run_end"|"run_end"|"ui_attach"
 ---@param hook function
 function jig.on(event, hook) end
 

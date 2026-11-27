@@ -3644,7 +3644,15 @@ const OptionsRun = struct {
     }
 };
 
-const events = [_][:0]const u8{ "before_request", "tool_call", "tool_result", "run_start", "run_end", "ui_attach" };
+const events = [_][:0]const u8{
+    "before_request",
+    "tool_call",
+    "tool_result",
+    "run_start",
+    "before_run_end",
+    "run_end",
+    "ui_attach",
+};
 
 const LuaHook = struct {
     host: *Host,
@@ -3661,7 +3669,7 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         state,
         1,
         null,
-        &[_:null][*c]const u8{ events[0], events[1], events[2], events[3], events[4], events[5] },
+        &[_:null][*c]const u8{ events[0], events[1], events[2], events[3], events[4], events[5], events[6] },
     );
     c.luaL_checktype(state, 2, c.LUA_TFUNCTION);
 
@@ -3679,7 +3687,8 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         1 => hook.tool_call = checkCall,
         2 => hook.tool_result = changeResult,
         3 => hook.run_start = runStart,
-        4 => hook.run_end = runEnd,
+        4 => hook.before_run_end = beforeRunEnd,
+        5 => hook.run_end = runEnd,
         else => hook.ui_attach = attachUi,
     }
     builder.hook(hook) catch outOfMemory(state);
@@ -3918,6 +3927,12 @@ const HookRun = struct {
 
     fn emptyFinish(_: *HookRun, _: State, _: c_int) void {}
 
+    /// Keeps a returned string as the prompt that continues the run.
+    fn promptFinish(self: *HookRun, state: State, results: c_int) void {
+        keepFirst(state, results);
+        if (c.lua_type(state, -1) == c.LUA_TSTRING) self.reason = self.dupe(state, lua.string(state, -1).?);
+    }
+
     fn run(
         self: *HookRun,
         comptime pushes: fn (self: *HookRun, state: State) u16,
@@ -4136,6 +4151,12 @@ fn attachUi(
 fn runStart(ctx: ?*anyopaque, diagnostics: *registry.Diagnostics) anyerror!void {
     var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .diagnostics = diagnostics };
     try run.run(HookRun.emptyStart, HookRun.emptyFinish);
+}
+
+fn beforeRunEnd(ctx: ?*anyopaque, arena: Allocator, diagnostics: *registry.Diagnostics) anyerror!?[]const u8 {
+    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .diagnostics = diagnostics };
+    try run.run(HookRun.emptyStart, HookRun.promptFinish);
+    return run.reason;
 }
 
 fn runEnd(ctx: ?*anyopaque, diagnostics: *registry.Diagnostics) anyerror!void {
@@ -5308,7 +5329,7 @@ const Notices = struct {
     }
 };
 
-test "Lua hooks handle request, tool_call, tool_result, run_start and run_end events" {
+test "Lua hooks handle request, tool_call, tool_result, run_start, before_run_end and run_end events" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -5329,6 +5350,10 @@ test "Lua hooks handle request, tool_call, tool_result, run_start and run_end ev
         \\end)
         \\jig.on("run_start", function(_, event) assert(next(event) == nil) started = started + 1 end)
         \\jig.on("run_end", function(_, event) assert(next(event) == nil) ended = ended + 1 end)
+        \\jig.on("before_run_end", function(_, event)
+        \\  assert(next(event) == nil)
+        \\  if ended == 0 then return "Check the tests." end
+        \\end)
         \\jig.tool { name = "shout", execute = function(_, args) return args.text end }
         \\jig.tool { name = "ended", execute = function() return started .. " " .. ended end }
     );
@@ -5351,10 +5376,15 @@ test "Lua hooks handle request, tool_call, tool_result, run_start and run_end ev
     try testing.expect(!handled.is_error);
     try testing.expectEqualStrings("handled", handled.text);
 
+    var prompts: std.ArrayList([]const u8) = .empty;
     made.runStart(null);
+    try made.beforeRunEnd(arena, null, &prompts);
     made.runEnd(null);
+    try made.beforeRunEnd(arena, null, &prompts);
     made.runEnd(null);
     try testing.expectEqualStrings("1 2", t.call("ended", "{}").text);
+    try testing.expectEqual(1, prompts.items.len);
+    try testing.expectEqualStrings("Check the tests.", prompts.items[0]);
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
 }
 

@@ -67,6 +67,13 @@ pub const Hook = struct {
         result: *tools.Result,
     ) anyerror!void = null,
     run_start: ?*const fn (ctx: ?*anyopaque, diagnostics: *Diagnostics) anyerror!void = null,
+    /// Returns a prompt that continues the run, or null to let it end. The
+    /// prompt must live at least as long as `arena`.
+    before_run_end: ?*const fn (
+        ctx: ?*anyopaque,
+        arena: Allocator,
+        diagnostics: *Diagnostics,
+    ) anyerror!?[]const u8 = null,
     run_end: ?*const fn (ctx: ?*anyopaque, diagnostics: *Diagnostics) anyerror!void = null,
     /// Mutates attaching UI options. Added slices must live at least as long
     /// as `arena`.
@@ -278,6 +285,30 @@ pub const Registry = struct {
             const on_start = hook.run_start orelse continue;
             var diagnostics: Diagnostics = .{};
             on_start(hook.ctx, &diagnostics) catch |err| failed(notify, hook, "run_start", err, &diagnostics);
+        }
+    }
+
+    pub fn hasBeforeRunEnd(self: *const Registry) bool {
+        for (self.hooks) |hook| if (hook.before_run_end != null) return true;
+        return false;
+    }
+
+    /// Runs every `before_run_end` hook and appends the prompts they return
+    /// to `prompts`, which lives in `arena`.
+    pub fn beforeRunEnd(
+        self: *const Registry,
+        arena: Allocator,
+        notify: ?tools.Notify,
+        prompts: *std.ArrayList([]const u8),
+    ) Allocator.Error!void {
+        for (self.hooks) |hook| {
+            const before_end = hook.before_run_end orelse continue;
+            var diagnostics: Diagnostics = .{};
+            const prompt = before_end(hook.ctx, arena, &diagnostics) catch |err| {
+                failed(notify, hook, "before_run_end", err, &diagnostics);
+                continue;
+            } orelse continue;
+            try prompts.append(arena, prompt);
         }
     }
 

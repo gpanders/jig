@@ -176,7 +176,7 @@ See `examples/tools/described_bash.lua` and `examples/tools/strict_bash.lua` for
 
 Register hooks with `jig.on(event, fn)` during `init.lua`. Hooks for each event run in registration order.
 
-Every hook is `function(ctx, event)`. `ctx` describes the execution context (see [Callback context](#callback-context)) and must not be modified. `event` holds the hook payload. Mutate `event` to change the outcome. Each hook sees changes from earlier hooks. Only `tool_call` uses its return value.
+Every hook is `function(ctx, event)`. `ctx` describes the execution context (see [Callback context](#callback-context)) and must not be modified. `event` holds the hook payload. Mutate `event` to change the outcome. Each hook sees changes from earlier hooks. Only `tool_call` and `before_run_end` use their return values.
 
 | Event | `event` | To change the outcome |
 | --- | --- | --- |
@@ -184,6 +184,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `tool_call` | `name`, `args` | Return a reason or a dialog. |
 | `tool_result` | `call`, `text`, `is_error` | Change `text` or `is_error`. |
 | `run_start` | Empty | None. |
+| `before_run_end` | Empty | Return a prompt to continue the run. |
 | `run_end` | Empty | None. |
 | `ui_attach` | `name`, `options` | Change `options`. |
 
@@ -259,11 +260,19 @@ jig.on("tool_result", function(_, event)
 end)
 ```
 
-### `run_start` and `run_end`
+### `run_start`, `before_run_end` and `run_end`
 
-A run starts when Jig sends a prompt or an event to the model while idle, or when a manual compaction starts. It ends when Jig is idle again. A prompt or event that waits when the model replies continues the run. `run_start` runs before the first request of a run. `run_end` runs when the run ends. Neither runs for subagents. `event` is empty.
+A run starts when Jig sends a prompt or an event to the model while idle, or when a manual compaction starts. It ends when Jig is idle again. A prompt or event that waits when the model replies continues the run. None of these hooks run for subagents. `event` is empty.
+
+- `run_start` runs before the first request of a run.
+- `before_run_end` runs when the model replies and nothing waits. A hook that returns a string continues the run with that string as a new prompt. The prompt shows in the transcript like a prompt from the user. After an interrupt, `before_run_end` does not run. After 8 continuations in a row, the run ends with a notice. A prompt from the user resets the count.
+- `run_end` runs when the run ends.
 
 ```lua
+jig.on("before_run_end", function()
+  if not tests_pass() then return "The tests fail. Fix them." end
+end)
+
 jig.on("run_end", function()
   jig.notify("done")
 end)
@@ -281,7 +290,7 @@ A hook that raises an error emits a notice:
 - A failing `tool_result` hook withholds the result.
 - Both omit the Lua error message from the notice.
 - If the user interrupts a run while `tool_result` hooks run, short hooks finish. Long hooks stop and withhold the result.
-- Errors in `before_request`, `run_start`, `run_end`, and `ui_attach` make no change.
+- Errors in `before_request`, `run_start`, `before_run_end`, `run_end`, and `ui_attach` make no change.
 
 ## Notices
 

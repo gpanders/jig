@@ -45,6 +45,8 @@ running: bool = false,
 run_started_ms: ?i64 = null,
 /// The prompts of a run whose `run_start` hooks run.
 starting: ?Core.Prompts = null,
+/// How many times in a row `before_run_end` hooks continued the run.
+continues: u8 = 0,
 /// Every agent of the tree, the root first.
 agents: Agents = undefined,
 /// The root session's reply so far, as sent to the UI, for a replay.
@@ -109,6 +111,9 @@ const PendingAttach = struct {
     outbox: *Outbox,
     session: protocol.Session,
 };
+
+/// How many times in a row `before_run_end` hooks can continue a run.
+pub const max_continues = 8;
 
 const Restarting = struct {
     seq: u32,
@@ -225,6 +230,10 @@ pub fn main(core: *Core, root: Session) void {
                 const prompts = self.starting.?;
                 self.starting = null;
                 self.beginRun(prompts);
+            },
+            .ending => |prompts| {
+                self.working -= 1;
+                self.continueWith(prompts);
             },
             .run => |answered| {
                 self.working -= 1;
@@ -1547,6 +1556,21 @@ fn workStart(core: *Core) void {
     core.events.putUncancelable(core.io, .started) catch unreachable;
 }
 
+fn workBeforeEnd(core: *Core) void {
+    var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
+    defer arena_state.deinit();
+    var returned: std.ArrayList([]const u8) = .empty;
+    const arena = arena_state.allocator();
+    core.registry.beforeRunEnd(arena, core.notifier(), &returned) catch returned.clearRetainingCapacity();
+    var prompts: Core.Prompts = .{};
+    for (returned.items) |prompt| {
+        if (prompts.len == prompts.buffer.len) break;
+        prompts.buffer[prompts.len] = core.gpa.dupe(u8, prompt) catch break;
+        prompts.len += 1;
+    }
+    core.events.putUncancelable(core.io, .{ .ending = prompts }) catch unreachable;
+}
+
 fn workEnd(core: *Core) void {
     core.registry.runEnd(core.notifier());
     core.events.putUncancelable(core.io, .done) catch unreachable;
@@ -1662,8 +1686,48 @@ fn endRun(self: *Scheduler, agent: *Agent, outcome: Run.Outcome) void {
     if (self.waited) |name| core.gpa.free(name);
     self.waited = null;
     if (self.continueRun()) return;
+    if (self.askBeforeEnd()) return;
+    self.runEndHooks();
+}
+
+fn runEndHooks(self: *Scheduler) void {
+    const core = self.core;
     self.workers.concurrent(core.io, workEnd, .{core}) catch return self.finish();
     self.working += 1;
+}
+
+/// Runs the `before_run_end` hooks on a worker. False when they do not run:
+/// after an interrupt, or once they continued the run too often in a row.
+fn askBeforeEnd(self: *Scheduler) bool {
+    const core = self.core;
+    if (core.abort.isSet() or self.stopping or !core.registry.hasBeforeRunEnd()) return false;
+    if (self.continues >= max_continues) {
+        self.sendNotice(.info, std.fmt.comptimePrint(
+            "before_run_end hooks continued the run {d} times in a row, so it ends",
+            .{max_continues},
+        ));
+        return false;
+    }
+    self.workers.concurrent(core.io, workBeforeEnd, .{core}) catch return false;
+    self.working += 1;
+    return true;
+}
+
+/// Continues the run with the prompts of `before_run_end` hooks, or ends it
+/// when there are none. Takes ownership of `prompts`.
+fn continueWith(self: *Scheduler, prompts: Core.Prompts) void {
+    const gpa = self.core.gpa;
+    if (prompts.len == 0 or self.core.abort.isSet() or self.stopping) {
+        for (prompts.items()) |prompt| gpa.free(prompt);
+        return self.runEndHooks();
+    }
+    self.continues += 1;
+    for (prompts.items()) |prompt| {
+        const shown = gpa.dupe(u8, prompt) catch continue;
+        self.send(.{ .user_message = shown });
+    }
+    self.running = false;
+    self.startRun(prompts, true);
 }
 
 fn ownSink(self: *Scheduler) UiSink {
@@ -1733,6 +1797,7 @@ fn takeQueued(self: *Scheduler) Core.Prompts {
     var taken: Core.Prompts = .{ .len = self.queued.items.len };
     @memcpy(taken.buffer[0..taken.len], self.queued.items);
     self.queued.clearRetainingCapacity();
+    if (taken.len > 0) self.continues = 0;
     for (taken.items()) |_| self.send(.prompt_start);
     self.publish();
     return taken;
