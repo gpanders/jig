@@ -30,9 +30,11 @@ const Scheduler = @This();
 core: *Core,
 /// The attached UI.
 ui: ?Peer = null,
-/// The agent whose transcript `subscriber` gets.
+/// The agent whose transcript `subscribers` get.
 subscribed: ?[]const u8 = null,
-subscriber: ?Peer = null,
+subscribers: std.ArrayList(Peer) = .empty,
+/// The subscriber that gets the transcript while its replay runs.
+replaying: ?Peer = null,
 /// The connections that sent a request and did not close.
 connections: std.ArrayList(u32) = .empty,
 /// Whether the messages that the scheduler sends now count toward the limit
@@ -352,7 +354,9 @@ pub fn main(core: *Core, root: Session) void {
     self.unseen.deinit(core.gpa);
     if (self.returned) |text| core.gpa.free(text);
     if (self.activity_text) |text| core.gpa.free(text);
-    self.unsubscribe();
+    self.subscribers.clearRetainingCapacity();
+    self.endSubscriptions();
+    self.subscribers.deinit(core.gpa);
     self.connections.deinit(core.gpa);
 }
 
@@ -375,7 +379,7 @@ fn forget(self: *Scheduler, serial: u32) void {
     if (self.pending) |pending| if (pending.peer.serial == serial) {
         self.pending = null;
     };
-    if (self.subscriber) |peer| if (peer.serial == serial) self.unsubscribe();
+    self.unsubscribe(serial);
     if (self.restarting == serial) {
         self.restarting = null;
         self.core.restart.?.cancel(self.core.restart.?.ctx);
@@ -401,10 +405,10 @@ fn resync(self: *Scheduler, serial: u32) void {
 }
 
 fn resyncSubscriber(self: *Scheduler, serial: u32) void {
-    const peer = self.subscriber orelse return;
-    if (peer.serial != serial) return;
+    const index = self.subscriberIndex(serial) orelse return;
+    const peer = self.subscribers.items[index];
     peer.send(.resync, .exempt);
-    self.replay();
+    self.replayTo(peer);
 }
 
 /// Takes ownership of `text` and displays it instead of "Working".
@@ -785,7 +789,7 @@ fn handle(self: *Scheduler, incoming: connection.Incoming) void {
             // response.
             self.answer(reply, .restart);
             self.ui = null;
-            if (self.isSubscriber(reply.to)) self.unsubscribe();
+            self.unsubscribe(reply.to.serial);
             self.restarting = reply.to.serial;
             reply.to.mark();
         },
@@ -795,24 +799,25 @@ fn handle(self: *Scheduler, incoming: connection.Incoming) void {
                 self.core.gpa.free(id);
                 return self.fail(reply, .unknown_agent);
             }
-            self.unsubscribe();
-            self.subscribed = id;
-            self.subscriber = reply.to;
+            self.unsubscribe(reply.to.serial);
+            self.subscribers.append(self.core.gpa, reply.to) catch {
+                self.core.gpa.free(id);
+                return self.fail(reply, .busy);
+            };
+            if (self.subscribed == null) self.subscribed = id else self.core.gpa.free(id);
             self.answer(reply, .subscribe);
-            self.budget = .exempt;
-            defer self.budget = .limited;
-            self.replay();
+            self.replayTo(reply.to);
         },
         .unsubscribe => |id| {
             defer self.core.gpa.free(id);
             if (!std.mem.eql(u8, id, self.core.session_id)) return self.fail(reply, .unknown_agent);
-            self.unsubscribe();
+            self.unsubscribe(reply.to.serial);
             self.answer(reply, .unsubscribe);
         },
         .stop => {
             self.answer(reply, .stop);
             self.ui = null;
-            if (self.isSubscriber(reply.to)) self.unsubscribe();
+            self.unsubscribe(reply.to.serial);
             self.stop();
         },
         .run_action => |action| {
@@ -887,7 +892,12 @@ fn isPrimary(self: *Scheduler, ui: Peer) bool {
 }
 
 fn isSubscriber(self: *Scheduler, ui: Peer) bool {
-    return if (self.subscriber) |peer| peer.eql(ui) else false;
+    return self.subscriberIndex(ui.serial) != null;
+}
+
+fn subscriberIndex(self: *Scheduler, serial: u32) ?usize {
+    for (self.subscribers.items, 0..) |peer, index| if (peer.serial == serial) return index;
+    return null;
 }
 
 /// Whether a prompt runs or waits, or a job runs. A new core cannot go on
@@ -1118,7 +1128,6 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
     }
     self.attach_seq +%= 1;
     const seq = self.attach_seq;
-    self.unsubscribe();
     self.pending = .{ .id = id, .peer = reply.to, .seq = seq };
     if (request.options.text.len > 0 or request.actions.len > 0) {
         const hooks: Core.Attach = .{
@@ -1150,7 +1159,7 @@ fn greet(self: *Scheduler) void {
     self.sendStatus();
     const gpa = self.core.gpa;
     for (self.queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
-    if (self.isSubscriber(self.ui.?)) self.replay();
+    if (self.isSubscriber(self.ui.?)) self.replayTo(self.ui.?);
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     self.sendEvents();
     self.sendActions();
@@ -1251,7 +1260,7 @@ fn choices(self: *Scheduler) std.mem.Allocator.Error![]const protocol.Session.Ch
 fn detach(self: *Scheduler, reply: Reply) void {
     if (self.isPending(reply.to)) self.dropAttach();
     if (self.isPrimary(reply.to)) self.ui = null;
-    if (self.isSubscriber(reply.to)) self.unsubscribe();
+    self.unsubscribe(reply.to.serial);
     reply.to.send(.{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } }, .exempt);
 }
 
@@ -2177,11 +2186,11 @@ fn resetSession(
 fn finishSessionSwitch(self: *Scheduler, selection_changed: ?Core.Selection, unknown_model: ?[]const u8) void {
     self.sendSession();
     if (selection_changed) |picked| self.announce(picked);
-    if (self.subscribed) |id| {
-        self.subscribed = null;
-        self.subscriber.?.send(.{ .subscription_end = id }, .limited);
-        self.subscriber = null;
-    }
+    if (self.subscribed) |id| for (self.subscribers.items) |peer| {
+        peer.send(.{ .subscription_end = self.core.gpa.dupe(u8, id) catch continue }, .limited);
+    };
+    self.subscribers.clearRetainingCapacity();
+    self.endSubscriptions();
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     if (unknown_model) |name| {
         var buf: [256]u8 = undefined;
@@ -2212,13 +2221,18 @@ fn respond(self: *Scheduler, reply: Reply, outcome: protocol.Response.Outcome) v
     reply.to.send(message, self.budget);
 }
 
-/// Sends transcript messages to the subscriber and other messages to the
+/// Sends transcript messages to the subscribers and other messages to the
 /// attached UI. Without a UI, keeps recent notices and returned prompts for
 /// the next UI and drops other messages.
 fn send(self: *Scheduler, message: protocol.Message) void {
     if (forAgent(message)) {
-        const peer = self.subscriber orelse return message.deinit(self.core.gpa);
-        return peer.send(message, self.budget);
+        if (self.replaying) |peer| return peer.send(message, self.budget);
+        const peers = self.subscribers.items;
+        if (peers.len == 0) return message.deinit(self.core.gpa);
+        for (peers[1..]) |peer| {
+            peer.send(wire.own(protocol.Message, self.core.gpa, message) catch continue, self.budget);
+        }
+        return peers[0].send(message, self.budget);
     }
     if (self.ui) |peer| return peer.send(message, self.budget);
     switch (message) {
@@ -2248,10 +2262,25 @@ fn forAgent(message: protocol.Message) bool {
     };
 }
 
-fn unsubscribe(self: *Scheduler) void {
+fn unsubscribe(self: *Scheduler, serial: u32) void {
+    const index = self.subscriberIndex(serial) orelse return;
+    _ = self.subscribers.swapRemove(index);
+    if (self.subscribers.items.len == 0) self.endSubscriptions();
+}
+
+fn endSubscriptions(self: *Scheduler) void {
+    std.debug.assert(self.subscribers.items.len == 0);
     if (self.subscribed) |id| self.core.gpa.free(id);
     self.subscribed = null;
-    self.subscriber = null;
+}
+
+/// Replays the transcript to `peer` only.
+fn replayTo(self: *Scheduler, peer: Peer) void {
+    self.budget = .exempt;
+    defer self.budget = .limited;
+    self.replaying = peer;
+    defer self.replaying = null;
+    self.replay();
 }
 
 /// Keeps returned prompts, which it owns, for the next UI.

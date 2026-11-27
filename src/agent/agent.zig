@@ -2763,6 +2763,35 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
     try testing.expectEqual(0, second.count(.subscription_end));
 }
 
+test "each subscriber gets the transcript, also one that is not attached" {
+    var watcher: EventLog = .{ .skip = helpers.isState };
+    defer watcher.deinit();
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"hello"} }});
+    defer harness.deinit();
+    try harness.subscribeFrom(watcher.sink());
+    try watcher.waitFor(.replay_end, 1);
+
+    try harness.run("go");
+    try watcher.waitFor(.text_delta, 1);
+    try testing.expectEqual(1, harness.log.count(.text_delta));
+    try testing.expectEqual(0, watcher.count(.prompt_start));
+}
+
+test "a new session ends the subscription of each subscriber" {
+    var watcher: EventLog = .{ .skip = helpers.isState };
+    defer watcher.deinit();
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+    try harness.subscribeFrom(watcher.sink());
+    try watcher.waitFor(.replay_end, 1);
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
+    try harness.log.waitFor(.subscription_end, 1);
+    try watcher.waitFor(.subscription_end, 1);
+}
+
 test "a new session ends the subscription to the old root agent" {
     var harness: Harness = undefined;
     try harness.init(&.{});

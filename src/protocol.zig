@@ -534,8 +534,9 @@ pub const Request = struct {
         /// the core sends to it.
         detach,
         /// The core sends the transcript of the agent with this id to the
-        /// attached sender: a replay after the response, then its live
-        /// messages. The root agent's id is the session's id.
+        /// sender: a replay after the response, then its live messages. The
+        /// sender does not have to attach. The root agent's id is the
+        /// session's id.
         subscribe: []const u8,
         /// The core stops sending the transcript of the agent with this id.
         unsubscribe: []const u8,
