@@ -389,6 +389,9 @@ pub const Tui = struct {
     bindings_message: ?protocol.Message = null,
     /// The actions of the core that can run now, as the core sent them last.
     available: ?protocol.Message = null,
+    /// The actions of the core that show as hints. Owned.
+    hints: []const protocol.Available = &.{},
+    hints_timing: ui_status.Debounce = .{},
     /// Action targets matching each open command palette item.
     palette_entries: std.ArrayList(PaletteEntry) = .empty,
     /// Sessions shown by the open session picker.
@@ -493,6 +496,7 @@ pub const Tui = struct {
         self.clearSessionChoices();
         if (self.bindings_message) |message| message.deinit(self.gpa);
         if (self.available) |message| message.deinit(self.gpa);
+        actions.freeList(self.gpa, self.hints);
         self.bindings.deinit(self.gpa);
         self.gpa.destroy(self);
     }
@@ -721,6 +725,61 @@ pub const Tui = struct {
         return outcome.changed;
     }
 
+    /// Shows the actions of the core as hints when their timing allows.
+    /// Returns whether the hints changed.
+    fn showHints(self: *Tui, arrival: enum { fresh, waited }) !bool {
+        const latest: []const protocol.Available = if (self.available) |message| message.actions else &.{};
+        const wanted: ui_status.Debounce.Wanted = if (!hasHints(latest))
+            .none
+        else if (sameHints(latest, self.hints))
+            .shown
+        else if (arrival == .fresh) .new else .pending;
+        const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        const shown: []const protocol.Available = switch (self.hints_timing.step(now, wanted)) {
+            .keep => return false,
+            .wait => |at| {
+                const wait: u32 = @intCast(@max(at - now, 0));
+                try self.timers.arm(vxfw.Tick.in(self.io, wait, self.hintsWidget()).tick);
+                return false;
+            },
+            .show => try actions.copyList(self.gpa, latest),
+            .hide => &.{},
+        };
+        actions.freeList(self.gpa, self.hints);
+        self.hints = shown;
+        return true;
+    }
+
+    fn hasHints(list: []const protocol.Available) bool {
+        for (list) |action| if (action.source == .core) return true;
+        return false;
+    }
+
+    /// Whether two lists show the same hints.
+    fn sameHints(a: []const protocol.Available, b: []const protocol.Available) bool {
+        var left: usize = 0;
+        var right: usize = 0;
+        while (true) {
+            while (left < a.len and a[left].source != .core) left += 1;
+            while (right < b.len and b[right].source != .core) right += 1;
+            if (left == a.len or right == b.len) return left == a.len and right == b.len;
+            if (!std.mem.eql(u8, a[left].name, b[right].name)) return false;
+            if (!std.mem.eql(u8, a[left].label, b[right].label)) return false;
+            left += 1;
+            right += 1;
+        }
+    }
+
+    fn hintsWidget(self: *Tui) vxfw.Widget {
+        return .{ .userdata = self, .eventHandler = hintsTick, .drawFn = drawNothing };
+    }
+
+    fn hintsTick(ptr: *anyopaque, _: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *Tui = @ptrCast(@alignCast(ptr));
+        if (event != .tick) return;
+        if (try self.showHints(.waited)) try self.showChrome();
+    }
+
     fn activityWidget(self: *Tui) vxfw.Widget {
         return .{ .userdata = self, .eventHandler = activityTick, .drawFn = drawNothing };
     }
@@ -910,6 +969,7 @@ pub const Tui = struct {
                     .actions => {
                         if (self.available) |old| old.deinit(self.gpa);
                         self.available = update;
+                        _ = try self.showHints(.fresh);
                     },
                     .session => |info| if (self.session) |*session| {
                         self.gpa.free(session.id);
@@ -1371,15 +1431,13 @@ pub const Tui = struct {
                 status.context = .{ .tokens = report.context_tokens, .window = report.context_window };
             }
         }
-        if (self.available) |message| {
-            var hints: std.ArrayList(ui_status.Hint) = .empty;
-            for (message.actions) |action| {
-                if (action.source != .core) continue;
-                const key = self.keyForAction(action.name);
-                try hints.append(arena, .{ .name = action.name, .label = action.label, .key = key });
-            }
-            status.actions = hints.items;
+        var hints: std.ArrayList(ui_status.Hint) = .empty;
+        for (self.hints) |action| {
+            if (action.source != .core) continue;
+            const key = self.keyForAction(action.name);
+            try hints.append(arena, .{ .name = action.name, .label = action.label, .key = key });
         }
+        status.actions = hints.items;
         status.activity = self.activity.current();
         return status;
     }
@@ -2596,7 +2654,8 @@ const Harness = struct {
         self.answered = 0;
         self.tui = try Tui.init(testing.allocator, testing.io);
         self.tui.width = 80;
-        self.tui.activity = .{ .delay_ms = 0, .hold_ms = 0 };
+        self.tui.activity = .{ .timing = .{ .delay_ms = 0, .hold_ms = 0 } };
+        self.tui.hints_timing = .{ .delay_ms = 0, .hold_ms = 0 };
         try self.tui.attach(self.sent.sink());
         try self.respond(.{ .attach = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } });
         try self.apply(try defaultBindings());
@@ -3219,7 +3278,7 @@ test "an activity shows at once and stays for its hold" {
     try harness.init();
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.loop.queue);
-    harness.tui.activity = .{ .hold_ms = 20 };
+    harness.tui.activity = .{ .timing = .{ .hold_ms = 20 } };
 
     try harness.apply(.{ .status = .{ .run = test_run, .activity = .{ .text = try dupe("Reading") } } });
     try testing.expectEqualStrings("Reading", harness.tui.programStatus().msg.?);
@@ -3228,6 +3287,32 @@ test "an activity shows at once and stays for its hold" {
     try testing.expectEqualStrings("Reading", harness.tui.programStatus().msg.?);
     try harness.applyUntilTick();
     try testing.expectEqual(null, harness.tui.programStatus().msg);
+}
+
+test "action hints change once the new hints last their delay" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try harness.tui.timers.start(&harness.tui.loop.queue);
+    harness.tui.hints_timing = .{ .delay_ms = 20, .hold_ms = 0 };
+
+    try harness.allow(&.{"interrupt"});
+    try expectHints(&harness, &.{"interrupt"});
+    try harness.allow(&.{ "bash.stop", "interrupt" });
+    try expectHints(&harness, &.{"interrupt"});
+    try harness.allow(&.{"interrupt"});
+    try expectHints(&harness, &.{"interrupt"});
+    try harness.allow(&.{ "bash.stop", "interrupt" });
+    try harness.applyUntilTick();
+    try expectHints(&harness, &.{ "bash.stop", "interrupt" });
+}
+
+fn expectHints(harness: *Harness, names: []const []const u8) !void {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const status = try harness.tui.sessionStatus(arena_state.allocator());
+    try testing.expectEqual(names.len, status.actions.len);
+    for (names, status.actions) |name, hint| try testing.expectEqualStrings(name, hint.name);
 }
 
 test "a footer that shows the time since the run started counts up each second" {
@@ -3371,7 +3456,7 @@ test "without rows from the core, the footer and the editor borders show the ses
     harness.answered = 0;
     harness.tui = try Tui.init(testing.allocator, testing.io);
     defer harness.deinit();
-    harness.tui.activity = .{ .delay_ms = 0, .hold_ms = 0 };
+    harness.tui.activity = .{ .timing = .{ .delay_ms = 0, .hold_ms = 0 } };
     try harness.tui.attach(harness.sent.sink());
     const choices = try testing.allocator.alloc(protocol.Session.Choice, 1);
     choices[0] = .{ .name = try dupe("fake/model"), .cost = .{ .input = 1, .output = 2 } };

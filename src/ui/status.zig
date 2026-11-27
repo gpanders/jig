@@ -92,22 +92,71 @@ pub const Activity = struct {
     progress: ?u8 = null,
 };
 
-/// Debounces activities to prevent flicker. The first activity shows at
-/// once. A new activity replaces it only after it lasts `delay_ms`, and each
-/// activity shows for at least `hold_ms`. New progress shows at once. Stores
-/// the text inline so it never borrows caller memory.
+/// Times the changes of a shown value to prevent flicker. A value shows at
+/// once when nothing shows. A different value replaces the shown one once
+/// it lasts `delay_ms`, and each value shows for at least `hold_ms`. The
+/// caller stores the values.
+pub const Debounce = struct {
+    delay_ms: i64 = 200,
+    hold_ms: i64 = 500,
+    /// When the shown value started to show. Null when nothing shows.
+    shown_since: ?i64 = null,
+    /// When the value that waits to show started.
+    pending_since: ?i64 = null,
+
+    /// How the wanted value compares to the shown and the waiting one.
+    pub const Wanted = enum { none, shown, pending, new };
+
+    pub const Step = union(enum) {
+        keep,
+        /// Show the wanted value.
+        show,
+        /// Show nothing.
+        hide,
+        /// Step again at this time.
+        wait: i64,
+    };
+
+    pub fn step(self: *Debounce, now_ms: i64, wanted: Wanted) Step {
+        const since = self.shown_since orelse {
+            self.pending_since = null;
+            if (wanted == .none) return .keep;
+            self.shown_since = now_ms;
+            return .show;
+        };
+        switch (wanted) {
+            .shown => {
+                self.pending_since = null;
+                return .keep;
+            },
+            .none => {
+                self.pending_since = null;
+                const until = since + self.hold_ms;
+                if (now_ms < until) return .{ .wait = until };
+                self.shown_since = null;
+                return .hide;
+            },
+            .pending, .new => {
+                if (wanted == .new or self.pending_since == null) self.pending_since = now_ms;
+                const at = @max(self.pending_since.? + self.delay_ms, since + self.hold_ms);
+                if (now_ms < at) return .{ .wait = at };
+                self.shown_since = now_ms;
+                self.pending_since = null;
+                return .show;
+            },
+        }
+    }
+};
+
+/// Debounces activities with `Debounce`. New progress of the shown activity
+/// shows at once. Stores the text inline so it never borrows caller memory.
 pub const ActivityDisplay = struct {
     pub const max_text_bytes = 256;
 
     stored: ?Stored = null,
-    /// When `stored` started to show.
-    since: ?i64 = null,
     /// The activity that waits to replace `stored`.
     pending: ?Stored = null,
-    /// When `pending` started.
-    pending_since: i64 = 0,
-    delay_ms: i64 = 200,
-    hold_ms: i64 = 500,
+    timing: Debounce = .{},
 
     pub const Outcome = struct {
         changed: bool,
@@ -131,10 +180,6 @@ pub const ActivityDisplay = struct {
             return .{ .text = self.buffer[0..self.len], .progress = self.progress };
         }
 
-        fn eql(self: *const Stored, other: *const Stored) bool {
-            return self.progress == other.progress and self.sameText(other);
-        }
-
         fn sameText(self: *const Stored, other: *const Stored) bool {
             return std.mem.eql(u8, self.buffer[0..self.len], other.buffer[0..other.len]);
         }
@@ -148,35 +193,31 @@ pub const ActivityDisplay = struct {
     /// Takes the activity at `now_ms`. Reports whether the displayed activity
     /// changed and when to call `update` again, or null when nothing waits.
     pub fn update(self: *ActivityDisplay, now_ms: i64, wanted: ?Activity) Outcome {
-        if (self.stored) |*existing| {
-            if (wanted) |next| {
-                const updated: Stored = .from(next);
-                if (existing.sameText(&updated)) {
-                    self.pending = null;
-                    if (existing.eql(&updated)) return .{ .changed = false, .next_ms = null };
-                    existing.* = updated;
-                    return .{ .changed = true, .next_ms = null };
-                }
-                const waiting = if (self.pending) |*pending| pending.sameText(&updated) else false;
-                if (!waiting) self.pending_since = now_ms;
-                self.pending = updated;
-                const at = @max(self.pending_since + self.delay_ms, self.since.? + self.hold_ms);
-                if (now_ms < at) return .{ .changed = false, .next_ms = at };
-                existing.* = updated;
+        const next: ?Stored = if (wanted) |activity| .from(activity) else null;
+        const kind: Debounce.Wanted = if (next) |*incoming| kind: {
+            if (self.stored) |*shown| if (shown.sameText(incoming)) {
+                const progressed = shown.progress != incoming.progress;
+                shown.* = incoming.*;
                 self.pending = null;
-                self.since = now_ms;
-                return .{ .changed = true, .next_ms = null };
-            }
-            self.pending = null;
-            const until = self.since.? + self.hold_ms;
-            if (now_ms < until) return .{ .changed = false, .next_ms = until };
-            self.stored = null;
-            self.since = null;
-            return .{ .changed = true, .next_ms = null };
+                _ = self.timing.step(now_ms, .shown);
+                return .{ .changed = progressed, .next_ms = null };
+            };
+            const waiting = if (self.pending) |*pending| pending.sameText(incoming) else false;
+            self.pending = incoming.*;
+            break :kind if (waiting) .pending else .new;
+        } else .none;
+        switch (self.timing.step(now_ms, kind)) {
+            .keep => return .{ .changed = false, .next_ms = null },
+            .wait => |at| return .{ .changed = false, .next_ms = at },
+            .show => {
+                self.stored = self.pending;
+                self.pending = null;
+            },
+            .hide => {
+                self.stored = null;
+                self.pending = null;
+            },
         }
-        const next = wanted orelse return .{ .changed = false, .next_ms = null };
-        self.stored = .from(next);
-        self.since = now_ms;
         return .{ .changed = true, .next_ms = null };
     }
 };
@@ -264,7 +305,7 @@ test "a shown activity takes new progress at once" {
 
 test "activity display copies text inline and truncates on UTF-8 boundaries" {
     const max = ActivityDisplay.max_text_bytes;
-    var display: ActivityDisplay = .{ .delay_ms = 0, .hold_ms = 500 };
+    var display: ActivityDisplay = .{ .timing = .{ .delay_ms = 0, .hold_ms = 500 } };
     var buf = "Reading tests".*;
     _ = display.update(0, .{ .text = &buf });
     @memset(&buf, 'X');
@@ -281,7 +322,7 @@ test "activity display copies text inline and truncates on UTF-8 boundaries" {
         .{ .pad = max - 3, .glyph = "😀", .expect_len = max - 3 },
         .{ .pad = max - 4, .glyph = "😀", .expect_len = max },
     };
-    display.hold_ms = 0;
+    display.timing.hold_ms = 0;
     var long: [max + 8]u8 = undefined;
     for (cases, 0..) |case, idx| {
         @memset(long[0..case.pad], 'a');

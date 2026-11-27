@@ -83,7 +83,7 @@ unseen: std.ArrayList(Notice) = .empty,
 /// Prompts that an interrupt returned while no UI was attached, for the next one.
 returned: ?[]const u8 = null,
 /// The activity that the UI shows.
-display: ui_status.ActivityDisplay = .{ .delay_ms = 0, .hold_ms = 0 },
+display: ui_status.ActivityDisplay = .{ .timing = .{ .delay_ms = 0, .hold_ms = 0 } },
 /// The text of the activity of the run, as a tool set it. Null for "Working".
 activity_text: ?[]const u8 = null,
 catalog: Core.CatalogState = .idle,
