@@ -974,10 +974,7 @@ pub const Tui = struct {
                     .options,
                     .vars,
                     .replay_end,
-                    => {
-                        try self.showChrome();
-                        try self.animate();
-                    },
+                    => try self.showChrome(),
                     else => {},
                 }
             },
@@ -1290,6 +1287,7 @@ pub const Tui = struct {
             try chrome.expandRow(arena, editor.bottom, status),
         };
         if (changes_at) |at| try self.armClock(at - status.now_ms);
+        try self.animate();
     }
 
     fn armClock(self: *Tui, ms: i64) !void {
@@ -3227,6 +3225,7 @@ test "an activity shows after its delay and stays for its hold" {
     try testing.expectEqual(null, harness.tui.programStatus().msg);
     try harness.applyUntilTick();
     try testing.expectEqualStrings("Reading", harness.tui.programStatus().msg.?);
+    try testing.expect(harness.tui.view.animation.armed);
     try harness.apply(.{ .status = .{ .run = test_run } });
     try testing.expectEqualStrings("Reading", harness.tui.programStatus().msg.?);
     try harness.applyUntilTick();
