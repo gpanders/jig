@@ -414,6 +414,14 @@ fn openOutbox(self: *Scheduler, sink: UiSink, seq: u32) ?*Outbox {
     return outbox;
 }
 
+/// Closes the outbox of a UI that reads too slowly, as when its sink refuses.
+fn giveUp(self: *Scheduler, seq: u32, outbox: *Outbox) void {
+    if (self.restarting) |*restarting| if (restarting.seq == seq) {
+        restarting.refused = true;
+    };
+    outbox.close();
+}
+
 /// Forgets the attached UI and returns its outbox, which the caller closes.
 fn detachUi(self: *Scheduler) *Outbox {
     const outbox = self.ui.?;
@@ -2256,8 +2264,16 @@ fn respond(self: *Scheduler, reply: Reply, outcome: protocol.Response.Outcome) v
 /// does not subscribe.
 fn send(self: *Scheduler, message: protocol.Message) void {
     if (self.subscribed == null and forAgent(message)) return message.deinit(self.core.gpa);
-    if (self.ui) |outbox| return outbox.put(message, self.budget);
-    if (self.pending) |pending| return pending.outbox.put(message, self.budget);
+    if (self.ui) |outbox| {
+        outbox.put(message, self.budget);
+        if (outbox.gave_up) self.giveUp(outbox.seq, self.detachUi());
+        return;
+    }
+    if (self.pending) |pending| {
+        pending.outbox.put(message, self.budget);
+        if (pending.outbox.gave_up) self.giveUp(pending.outbox.seq, self.dropAttach());
+        return;
+    }
     switch (message) {
         .notice => |notice| self.keepUnseen(notice),
         .prompts_returned => |returned| self.keepReturned(returned.text),

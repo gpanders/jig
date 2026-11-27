@@ -5,6 +5,8 @@
 //! coalesce in place. When queued bytes exceed `limit_bytes`, droppable messages
 //! are discarded (preserving responses, returned prompts, dialog messages and
 //! exempt state) until the writer catches up and requests a full state resync.
+//! When everything queued exceeds `hard_factor` times `limit_bytes`, the outbox
+//! frees it all and sets `gave_up`, so a UI that never reads stays bounded.
 
 const std = @import("std");
 
@@ -18,6 +20,8 @@ const assert = std.debug.assert;
 
 const Outbox = @This();
 
+const hard_factor = 256;
+
 gpa: Allocator,
 io: Io,
 sink: UiSink,
@@ -29,8 +33,11 @@ lock: Io.Mutex = .init,
 changed: Io.Condition = .init,
 entries: std.ArrayList(Entry) = .empty,
 bytes: u32 = 0,
+queued: u64 = 0,
 phase: Phase = .held,
 sync: Sync = .current,
+/// Set by `put` once the queue passed the hard limit. Later messages are freed.
+gave_up: bool = false,
 
 /// Whether a message counts toward `limit_bytes`.
 pub const Budget = enum {
@@ -62,6 +69,7 @@ const Entry = struct {
     message: Message,
     budget: Budget,
     bytes: u32,
+    size: u32,
     /// Coalesced delta text replacing `message`'s text slice when non-empty.
     joined: std.ArrayList(u8) = .empty,
 
@@ -115,21 +123,37 @@ pub fn put(self: *Outbox, message: Message, budget: Budget) void {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
     assert(self.phase != .closed);
+    if (self.gave_up) return message.deinit(self.gpa);
+    const full = sizeOf(message);
+    if (self.queued + full > @as(u64, self.limit_bytes) * hard_factor) {
+        for (self.entries.items) |*entry| entry.settle(self.gpa).deinit(self.gpa);
+        self.entries.clearRetainingCapacity();
+        self.bytes = 0;
+        self.queued = 0;
+        self.gave_up = true;
+        return message.deinit(self.gpa);
+    }
     const droppable = budget == .limited and canDrop(message);
     if (droppable and self.sync != .current) return message.deinit(self.gpa);
-    const size: u32 = if (budget == .limited) sizeOf(message) else 0;
+    const size: u32 = if (budget == .limited) full else 0;
     if (self.limit_bytes -| self.bytes < size) {
         const dropped = self.dropAll();
         if (dropped > 0 or droppable) self.markMissed();
         if (droppable) return message.deinit(self.gpa);
     }
     defer self.changed.signal(self.io);
-    if (self.join(message, budget, size)) return;
-    self.entries.append(self.gpa, .{ .message = message, .budget = budget, .bytes = size }) catch {
+    if (self.join(message, budget, size, full)) return;
+    self.entries.append(self.gpa, .{
+        .message = message,
+        .budget = budget,
+        .bytes = size,
+        .size = full,
+    }) catch {
         if (droppable) self.markMissed();
         return message.deinit(self.gpa);
     };
     self.bytes +|= size;
+    self.queued += full;
 }
 
 /// Prepends `message` outside `limit_bytes`. Valid only while held.
@@ -137,7 +161,7 @@ pub fn putFirst(self: *Outbox, message: Message) void {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
     assert(self.phase == .held);
-    const entry: Entry = .{ .message = message, .budget = .exempt, .bytes = 0 };
+    const entry: Entry = .{ .message = message, .budget = .exempt, .bytes = 0, .size = 0 };
     self.entries.insert(self.gpa, 0, entry) catch message.deinit(self.gpa);
 }
 
@@ -150,6 +174,7 @@ pub fn takeHeld(self: *Outbox, gpa: Allocator) Allocator.Error![]Message {
     for (self.entries.items, messages) |*entry, *message| message.* = entry.settle(self.gpa);
     self.entries.clearRetainingCapacity();
     self.bytes = 0;
+    self.queued = 0;
     return messages;
 }
 
@@ -219,6 +244,7 @@ fn next(self: *Outbox, batch: *std.ArrayList(Entry)) Next {
         if (self.phase != .held and self.entries.items.len > 0) {
             std.mem.swap(std.ArrayList(Entry), batch, &self.entries);
             self.bytes = 0;
+            self.queued = 0;
             return .batch;
         }
         if (self.phase == .closed) return .end;
@@ -235,6 +261,7 @@ fn dropAll(self: *Outbox) u32 {
     var kept: u32 = 0;
     var dropped: u32 = 0;
     self.bytes = 0;
+    self.queued = 0;
     for (self.entries.items) |*entry| {
         if (entry.budget == .limited and canDrop(entry.message)) {
             entry.settle(self.gpa).deinit(self.gpa);
@@ -243,6 +270,7 @@ fn dropAll(self: *Outbox) u32 {
         }
         self.entries.items[kept] = entry.*;
         self.bytes += entry.bytes;
+        self.queued += entry.size;
         kept += 1;
     }
     self.entries.shrinkRetainingCapacity(kept);
@@ -255,7 +283,7 @@ fn markMissed(self: *Outbox) void {
     if (self.sync == .current) self.sync = .lost;
 }
 
-fn join(self: *Outbox, message: Message, budget: Budget, size: u32) bool {
+fn join(self: *Outbox, message: Message, budget: Budget, size: u32, full: u32) bool {
     if (self.entries.items.len == 0) return false;
     const last = &self.entries.items[self.entries.items.len - 1];
     if (last.budget != budget) return false;
@@ -274,7 +302,9 @@ fn join(self: *Outbox, message: Message, budget: Budget, size: u32) bool {
     last.joined.appendSlice(self.gpa, text) catch return false;
     message.deinit(self.gpa);
     last.bytes += size;
+    last.size +|= full;
     self.bytes +|= size;
+    self.queued += full;
     return true;
 }
 
@@ -489,4 +519,22 @@ test "a held outbox gives its messages back in order" {
     try testing.expectEqual(2, messages.len);
     try testing.expect(messages[0] == .response);
     try testing.expectEqualStrings("ab", messages[1].text_delta);
+}
+
+test "an outbox gives up on a UI once what it cannot drop passes a hard limit" {
+    var log: EventLog = .{};
+    defer log.deinit();
+    var reports: Reports = .{};
+    defer reports.deinit();
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 7, 64, reports.report());
+    defer outbox.destroy();
+    var sent: u32 = 0;
+    while (!outbox.gave_up and sent < 2_000) : (sent += 1) {
+        outbox.put(.{ .response = .{ .id = sent, .outcome = .{ .result = .submit } } }, .limited);
+        outbox.put(.{ .user_message = dupe("a prompt from the replay") }, .exempt);
+    }
+    try testing.expect(outbox.gave_up);
+    try testing.expectEqual(0, outbox.entries.items.len);
+    outbox.put(.{ .user_message = dupe("after") }, .exempt);
+    try testing.expectEqual(0, outbox.entries.items.len);
 }
