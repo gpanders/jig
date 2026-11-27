@@ -3858,7 +3858,7 @@ const picked_dialog: dialogs.Dialog = .{ .id = 0, .body = .{ .select = .{
     .items = &.{ .{ .label = "a" }, .{ .label = "b" } },
 } } };
 
-test "dialog replies route once to handler and close rejects further replies" {
+test "a dialog reply reaches its handler once and closes the dialog in every UI" {
     var received: DialogReplies = .{};
     defer received.deinit();
     var harness: Harness = undefined;
@@ -3874,7 +3874,9 @@ test "dialog replies route once to handler and close rejects further replies" {
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = .{ .id = id, .answer = .{ .select = 1 } } }));
     const submitted = try received.waitFor(1);
     try testing.expectEqual(dialogs.Answer{ .select = 1 }, submitted.answer);
-    // A reply closes the dialog.
+    // A reply closes the dialog in every UI.
+    try harness.log.waitFor(.dialog_close, 1);
+    try testing.expectEqual(id, lastDialogClose(&harness.log));
     try testing.expectEqual(
         .unknown_action,
         try harness.roundTrip(.{ .dialog_reply = .{ .id = id, .answer = .cancel } }),
@@ -3884,13 +3886,31 @@ test "dialog replies route once to handler and close rejects further replies" {
     try testing.expect(second != id);
     try harness.log.waitFor(.dialog_open, 2);
     harness.core.closeDialog(second);
-    try harness.log.waitFor(.dialog_close, 1);
-    try testing.expectEqual(second, harness.log.events.items[harness.log.events.items.len - 1].dialog_close);
+    try harness.log.waitFor(.dialog_close, 2);
+    try testing.expectEqual(second, lastDialogClose(&harness.log));
     try testing.expectEqual(
         .unknown_action,
         try harness.roundTrip(.{ .dialog_reply = .{ .id = second, .answer = .cancel } }),
     );
     try testing.expectEqual(@as(usize, 1), received.replies.items.len);
+
+    // A new session cancels the dialog and closes it.
+    const third = try harness.core.openDialog(picked_dialog, received.handler());
+    try harness.log.waitFor(.dialog_open, 3);
+    try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
+    try testing.expectEqual(dialogs.Answer.cancel, (try received.waitFor(2)).answer);
+    try harness.log.waitFor(.dialog_close, 3);
+    try testing.expectEqual(third, lastDialogClose(&harness.log));
+}
+
+/// The id of the last `dialog_close` in `log`.
+fn lastDialogClose(log: *const EventLog) ?u32 {
+    var index = log.events.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (log.events.items[index] == .dialog_close) return log.events.items[index].dialog_close;
+    }
+    return null;
 }
 
 test "core reports blocked status for open dialogs and restores status on close" {

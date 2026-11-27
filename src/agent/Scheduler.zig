@@ -616,10 +616,13 @@ fn deliver(self: *Scheduler, handler: Core.DialogHandler, dialog_reply: dialogs.
     self.deliveries += 1;
 }
 
-/// Cancels every open dialog, because no UI shows them.
+/// Cancels and closes every open dialog.
 fn cancelDialogs(self: *Scheduler) void {
     const before = self.blockedReason();
-    for (self.open_dialogs.items) |open| self.deliver(open.handler, .{ .id = open.id, .answer = .cancel });
+    for (self.open_dialogs.items) |open| {
+        self.deliver(open.handler, .{ .id = open.id, .answer = .cancel });
+        self.send(.{ .dialog_close = open.id });
+    }
     self.open_dialogs.clearRetainingCapacity();
     if (before != null) self.sendStatus();
 }
@@ -859,6 +862,7 @@ fn handle(self: *Scheduler, request: Request) void {
             const before = self.blockedReason();
             const handler = self.open_dialogs.orderedRemove(index).handler;
             self.answer(reply, .dialog_reply);
+            self.send(.{ .dialog_close = dialog_reply.id });
             if (self.blockedReason() != before) self.sendStatus();
             self.deliver(handler, dialog_reply);
         },

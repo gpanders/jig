@@ -253,8 +253,7 @@ function renderActions(list) {
 function openDialog(dialog) {
   const node = el("div", "dialog");
   node.dataset.id = dialog.id;
-  // The core sends no dialog_close after a reply, so the UI that answered closes it.
-  const reply = (answer) => request("dialog_reply", { id: dialog.id, answer }, (_, error) => !error && node.remove());
+  const reply = (answer) => request("dialog_reply", { id: dialog.id, answer });
   const cancel = el("button", "", "Cancel");
   cancel.onclick = () => reply({ cancel: {} });
   if ("confirm" in dialog.body) {

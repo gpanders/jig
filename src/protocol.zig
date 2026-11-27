@@ -374,7 +374,8 @@ pub const Message = union(enum) {
     actions: []const Available,
     /// A semantic dialog opens and requests one reply from the user.
     dialog_open: Dialog,
-    /// A dialog closes. A UI ignores an id that is not open.
+    /// A dialog ended: it was answered, cancelled or closed. Sent to every
+    /// UI. A UI ignores an id that is not open.
     dialog_close: u32,
     /// The options of the UI, which take the place of the ones before.
     /// Sent when a function in them returns another value.
