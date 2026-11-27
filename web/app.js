@@ -56,9 +56,9 @@ function renderBlock(block, className = "block") {
   const bytes = encoder.encode(block.text);
   for (const run of block.runs) {
     const text = decoder.decode(bytes.subarray(run.start, run.start + run.len));
-    const style = run.style;
+    const style = run.style || {};
     const span = el("span", [
-      style.role !== "normal" ? style.role : "",
+      style.role && style.role !== "normal" ? style.role : "",
       style.bold ? "bold" : "",
       style.italic ? "italic" : "",
       style.prefix ? "prefix" : "",

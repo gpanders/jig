@@ -36,7 +36,8 @@ pub const Role = enum {
 };
 
 /// Styling a tool may set on its own words. The UI owns the colors, the
-/// background, the width, the wrapping and the placement.
+/// background, the width, the wrapping and the placement. A field that is
+/// missing in JSON has its default value.
 pub const Style = struct {
     bold: bool = false,
     italic: bool = false,
@@ -46,6 +47,20 @@ pub const Style = struct {
     /// Text at the start of a line that is not content, such as a line
     /// number. Wrapped lines align after it. Selection leaves it out.
     prefix: bool = false,
+
+    /// Writes only the fields that differ from their default.
+    pub fn jsonStringify(self: Style, json: *std.json.Stringify) std.Io.Writer.Error!void {
+        try json.beginObject();
+        const defaults: Style = .{};
+        inline for (@typeInfo(Style).@"struct".field_names) |name| {
+            const value = @field(self, name);
+            if (!std.meta.eql(value, @field(defaults, name))) {
+                try json.objectField(name);
+                try json.write(value);
+            }
+        }
+        try json.endObject();
+    }
 };
 
 pub const Spinner = struct {
@@ -130,7 +145,22 @@ pub const Block = struct {
     pub const Run = struct {
         start: u32,
         len: u32,
-        style: Style,
+        /// A style that is missing in JSON is the default style.
+        style: Style = .{},
+
+        /// Leaves out a default style.
+        pub fn jsonStringify(self: Run, json: *std.json.Stringify) std.Io.Writer.Error!void {
+            try json.beginObject();
+            try json.objectField("start");
+            try json.write(self.start);
+            try json.objectField("len");
+            try json.write(self.len);
+            if (!std.meta.eql(self.style, Style{})) {
+                try json.objectField("style");
+                try json.write(self.style);
+            }
+            try json.endObject();
+        }
     };
 
     /// Copies `content`, replacing invalid UTF-8 with U+FFFD and normalizing CR
@@ -235,4 +265,24 @@ test "a block breaks lines at a CR or a CRLF and replaces invalid UTF-8" {
 
     try testing.expectEqualStrings("one\ntwo\nthree" ++ "a\u{FFFD}b", block.text);
     try testing.expectEqualStrings("a\u{FFFD}b", block.slice(block.runs[1]));
+}
+
+test "a run in JSON leaves out the fields of its style that have their default" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const block: Block = .{ .text = "abc", .runs = &.{
+        .{ .start = 0, .len = 1, .style = .{} },
+        .{ .start = 1, .len = 2, .style = .{ .bold = true, .role = .muted } },
+    } };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    var json: std.json.Stringify = .{ .writer = &out.writer };
+    try json.write(block);
+    try testing.expectEqualStrings(
+        "{\"text\":\"abc\",\"runs\":[{\"start\":0,\"len\":1},{\"start\":1,\"len\":2,\"style\":{\"bold\":true," ++
+            "\"role\":\"muted\"}}]}",
+        out.written(),
+    );
+    const read = try std.json.parseFromSliceLeaky(Block, arena, out.written(), .{});
+    try testing.expectEqualDeep(block, read);
 }
