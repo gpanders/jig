@@ -108,6 +108,7 @@ pub const builtin_providers: []const ProviderEntry = blk: {
 pub const Credential = struct {
     provider: []const u8,
     token: ?[]const u8 = null,
+    vars: std.array_hash_map.String([]const u8) = .empty,
     /// Why there is no token. The provider cannot be used.
     problem: ?[]const u8 = null,
     /// The credential is not there, rather than broken, so the provider
@@ -394,9 +395,11 @@ fn resolve(
     if (credential.problem != null) return error.NoCredential;
     const token = credential.token;
     missing.* = "";
-    const url = try httpUrl(try expand(arena, entry.url, env, missing));
+
+    const vars: Vars = .{ .env = env, .stored = credential.vars };
+    const url = try httpUrl(try expandVars(arena, entry.url, vars, missing));
     const base = std.Uri.parse(url) catch unreachable;
-    const headers = try expandHeaders(arena, entry.headers, env, missing);
+    const headers = try expandHeaders(arena, entry.headers, vars, missing);
     if (entry.session_header) |name| if (!isToken(name)) return error.BadHeaderName;
     if (entry.credential_header) |placement| {
         if (!isToken(placement.name)) return error.BadHeaderName;
@@ -413,7 +416,7 @@ fn resolve(
             arena,
             base,
             reference,
-            env,
+            vars,
             model.remote and sends_credentials,
             missing,
         ) catch |err| {
@@ -442,13 +445,13 @@ fn resolve(
         const resolved = resolveUrl(
             arena,
             base,
-            try expand(arena, source.url, env, missing),
+            try expandVars(arena, source.url, vars, missing),
         ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadUrl => return error.BadCatalogUrl,
         };
         const catalog_url = httpUrl(resolved) catch return error.BadCatalogUrl;
-        const own = try expandHeaders(arena, source.headers, env, missing);
+        const own = try expandHeaders(arena, source.headers, vars, missing);
         const trusted = sameOrigin(
             base,
             std.Uri.parse(catalog_url) catch return error.BadCatalogUrl,
@@ -496,7 +499,7 @@ fn modelUrl(
     arena: Allocator,
     base: std.Uri,
     reference: []const u8,
-    env: *const Environ.Map,
+    vars: Vars,
     guarded: bool,
     missing: *[]const u8,
 ) error{
@@ -506,7 +509,7 @@ fn modelUrl(
     OtherOrigin,
 }![]const u8 {
     const resolved = try httpUrl(
-        try resolveUrl(arena, base, try expand(arena, reference, env, missing)),
+        try resolveUrl(arena, base, try expandVars(arena, reference, vars, missing)),
     );
 
     if (guarded and !sameOrigin(base, std.Uri.parse(resolved) catch unreachable)) {
@@ -541,7 +544,7 @@ pub fn hasHeader(headers: []const Header, name: []const u8) bool {
 fn expandHeaders(
     arena: Allocator,
     headers: []const Header,
-    env: *const Environ.Map,
+    vars: Vars,
     missing: *[]const u8,
 ) ResolveError![]const Header {
     const out = try arena.alloc(Header, headers.len);
@@ -549,7 +552,7 @@ fn expandHeaders(
         if (!isToken(source.name)) return error.BadHeaderName;
         header.* = .{
             .name = source.name,
-            .value = try expand(arena, source.value, env, missing),
+            .value = try expandVars(arena, source.value, vars, missing),
         };
         if (!isValue(header.value)) {
             missing.* = source.name;
@@ -610,6 +613,140 @@ fn resolveUrl(
     return arena.print("{f}", .{resolved});
 }
 
+/// Iterator over vars in the format ${VAR} in the given string. Vars can have an optional fallback value using the
+/// syntax ${VAR:-fallback}.
+pub const VarIterator = struct {
+    /// Borrowed reference to the underlying string.
+    str: []const u8,
+
+    /// Current position of the iterator in the string.
+    pos: usize,
+
+    pub const Value = struct {
+        name: []const u8,
+        fallback: ?[]const u8,
+        start: usize,
+        end: usize,
+    };
+
+    pub fn init(str: []const u8) VarIterator {
+        return .{ .str = str, .pos = 0 };
+    }
+
+    pub fn next(self: *VarIterator) ?Value {
+        if (self.pos >= self.str.len) {
+            return null;
+        }
+
+        const start = std.mem.findPos(u8, self.str, self.pos, "${") orelse return null;
+        const end = std.mem.findScalarPos(u8, self.str, start, '}') orelse return null;
+
+        const inner = self.str[start + 2 .. end];
+        const split = std.mem.find(u8, inner, ":-");
+        const name = inner[0 .. split orelse inner.len];
+        const fallback = if (split) |at| inner[at + 2 ..] else null;
+
+        self.pos = end;
+
+        return .{
+            .name = name,
+            .fallback = fallback,
+            .start = start,
+            .end = end + 1,
+        };
+    }
+};
+
+test VarIterator {
+    {
+        const str = "https://example.com/${SOME_VAR}/foo/${BAZ:-default}";
+        var it: VarIterator = .init(str);
+
+        {
+            const next = it.next().?;
+            try testing.expectEqualStrings("SOME_VAR", next.name);
+            try testing.expect(next.fallback == null);
+            try testing.expectEqual(20, next.start);
+            try testing.expectEqual(31, next.end);
+        }
+
+        {
+            const next = it.next().?;
+            try testing.expectEqualStrings("BAZ", next.name);
+            try testing.expectEqualStrings("default", next.fallback.?);
+            try testing.expectEqual(36, next.start);
+            try testing.expectEqual(51, next.end);
+        }
+
+        try testing.expect(it.next() == null);
+        try testing.expect(it.next() == null);
+    }
+
+    {
+        const str = "";
+        var it: VarIterator = .init(str);
+
+        try testing.expect(it.next() == null);
+    }
+
+    {
+        const str = "no vars";
+        var it: VarIterator = .init(str);
+
+        try testing.expect(it.next() == null);
+    }
+
+    {
+        const str = "${OPEN_";
+        var it: VarIterator = .init(str);
+
+        try testing.expect(it.next() == null);
+    }
+
+    {
+        const str = "OPEN}";
+        var it: VarIterator = .init(str);
+
+        try testing.expect(it.next() == null);
+    }
+}
+
+/// Lookup table for `${VAR}`s. Checks the environment first then the stored vars in the credential file.
+pub const Vars = struct {
+    env: *const Environ.Map,
+    stored: std.array_hash_map.String([]const u8) = .empty,
+
+    fn get(self: Vars, name: []const u8) ?[]const u8 {
+        return self.env.get(name) orelse self.stored.get(name);
+    }
+};
+
+fn expandVars(
+    arena: Allocator,
+    text: []const u8,
+    vars: Vars,
+    missing: *[]const u8,
+) error{ OutOfMemory, NotSet }![]const u8 {
+    var it: VarIterator = .init(text);
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (it.next()) |v| {
+        try out.appendSlice(arena, text[i..v.start]);
+        const value = vars.get(v.name);
+        if (value != null and (v.fallback == null or value.?.len > 0)) {
+            try out.appendSlice(arena, value.?);
+        } else if (v.fallback) |fallback| {
+            try out.appendSlice(arena, fallback);
+        } else {
+            missing.* = v.name;
+            return error.NotSet;
+        }
+        i = v.end;
+    }
+    try out.appendSlice(arena, text[i..]);
+    return out.items;
+}
+
 /// `text` with the value of the environment variable NAME in the place of
 /// each `${NAME}`. `${NAME:-text}` expands to `text` when NAME is not set or
 /// empty. With `error.NotSet`, `missing` is the name of the variable.
@@ -619,31 +756,7 @@ pub fn expand(
     env: *const Environ.Map,
     missing: *[]const u8,
 ) error{ OutOfMemory, NotSet }![]const u8 {
-    if (std.mem.find(u8, text, "${") == null) {
-        return text;
-    }
-    var out: std.ArrayList(u8) = .empty;
-    var rest = text;
-    while (std.mem.find(u8, rest, "${")) |start| {
-        const end = std.mem.findScalarPos(u8, rest, start, '}') orelse break;
-        try out.appendSlice(arena, rest[0..start]);
-        const inner = rest[start + 2 .. end];
-        const split = std.mem.find(u8, inner, ":-");
-        const name = inner[0 .. split orelse inner.len];
-        const fallback = if (split) |at| inner[at + 2 ..] else null;
-        const value = env.get(name);
-        if (value != null and (fallback == null or value.?.len > 0)) {
-            try out.appendSlice(arena, value.?);
-        } else if (fallback) |text_instead| {
-            try out.appendSlice(arena, text_instead);
-        } else {
-            missing.* = name;
-            return error.NotSet;
-        }
-        rest = rest[end + 1 ..];
-    }
-    try out.appendSlice(arena, rest);
-    return out.items;
+    return expandVars(arena, text, .{ .env = env }, missing);
 }
 
 const testing = std.testing;
@@ -1040,6 +1153,43 @@ test "a model url with a variable that is not set makes its provider unavailable
         },
     });
     try testing.expectEqualStrings("NOT_SET is not set", built.whyNot("unset").?);
+}
+
+test "a provider's url, headers and model urls take its stored vars when the environment lacks them" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{.{ "ORG", "from-env" }});
+    defer fixture.deinit();
+    const arena = fixture.arena_state.allocator();
+    var vars: std.array_hash_map.String([]const u8) = .empty;
+    try vars.put(arena, "ACCOUNT", "acct");
+    try vars.put(arena, "ORG", "stored");
+    try vars.put(arena, "ROUTE", "chat");
+    const provider: ProviderEntry = .{
+        .name = "stored",
+        .url = "https://gw.example/${ACCOUNT}/v1/",
+        .headers = &.{.{ .name = "x-org", .value = "${ORG}" }},
+        .models = &.{.{ .name = "m", .id = "m", .url = "${ROUTE}/completions" }},
+    };
+    var other = provider;
+    other.name = "other";
+    const built = try fixture.build(.{
+        .providers = &.{ provider, other },
+        .credentials = &.{
+            .{ .provider = "stored", .token = "secret", .vars = vars },
+            .{ .provider = "other", .token = "secret" },
+        },
+    });
+
+    const stored = built.provider("stored") orelse {
+        std.debug.print("stored: {?s}\n", .{built.whyNot("stored")});
+        return error.Unavailable;
+    };
+    try testing.expectEqualStrings("https://gw.example/acct/v1/", stored.url);
+    try testing.expectEqualStrings("from-env", stored.headers[0].value);
+    const model = built.models[models.indexOf(built.models, "stored/m").?];
+    try testing.expectEqualStrings("https://gw.example/acct/v1/chat/completions", model.url);
+    // The vars of one provider do not fill another's.
+    try testing.expectEqualStrings("ACCOUNT is not set", built.whyNot("other").?);
 }
 
 test "invalid header or credential disables provider without leaking secret values" {

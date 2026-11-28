@@ -87,9 +87,20 @@ fn authCommand(
     }
     var in_buffer: [4096]u8 = undefined;
     var in = std.Io.File.stdin().readerStreaming(io, &in_buffer);
-    const hidden = hideInput(io);
-    defer if (hidden) |saved| showInput(saved);
-    return auth.command(arena, io, path, args, &in.interface, &out.interface);
+
+    var terminal: Terminal = .{ .io = io };
+    defer terminal.showInput();
+
+    return auth.command(
+        arena,
+        io,
+        path,
+        config.builtin_providers,
+        args,
+        &in.interface,
+        &out.interface,
+        .{ .ctx = &terminal, .echo = Terminal.echo },
+    );
 }
 
 fn mcpAuthCommand(
@@ -325,26 +336,44 @@ fn docsCommand(arena: std.mem.Allocator, io: std.Io, args: []const []const u8) !
     return docs.command(arena, io, try docs.dir(arena, io, exe), args, &out.interface, &err.interface);
 }
 
-const Echo = if (builtin.os.tag == .windows) void else std.posix.termios;
+const Terminal = struct {
+    const Echo = if (builtin.os.tag == .windows) void else std.posix.termios;
 
-/// Disables terminal echo on stdin and returns the previous termios to restore.
-/// Returns null if stdin is not a terminal.
-fn hideInput(io: std.Io) ?Echo {
-    if (builtin.os.tag == .windows) return null;
-    const stdin = std.Io.File.stdin();
-    if (!(stdin.isTty(io) catch false)) return null;
-    const saved = std.posix.tcgetattr(stdin.handle) catch return null;
-    var quiet = saved;
-    quiet.lflag.ECHO = false;
-    std.posix.tcsetattr(stdin.handle, .FLUSH, quiet) catch return null;
-    return saved;
-}
+    io: std.Io,
+    saved: ?Echo = null,
 
-fn showInput(saved: Echo) void {
-    if (builtin.os.tag == .windows) return;
-    // ziglint-ignore: Z026
-    std.posix.tcsetattr(std.Io.File.stdin().handle, .FLUSH, saved) catch {};
-}
+    fn echo(ctx: *anyopaque, on: bool) void {
+        const self: *Terminal = @ptrCast(@alignCast(ctx));
+        if (on) {
+            self.showInput();
+        } else {
+            self.hideInput();
+        }
+    }
+
+    /// Disables terminal echo on stdin and returns the previous termios to restore.
+    /// Returns null if stdin is not a terminal.
+    fn hideInput(self: *Terminal) void {
+        if (builtin.os.tag == .windows) return;
+        const stdin = std.Io.File.stdin();
+        if (!(stdin.isTty(self.io) catch false)) return;
+        const saved = std.posix.tcgetattr(stdin.handle) catch return;
+        var quiet = saved;
+        quiet.lflag.ECHO = false;
+        std.posix.tcsetattr(stdin.handle, .FLUSH, quiet) catch return;
+
+        if (self.saved == null) {
+            self.saved = saved;
+        }
+    }
+
+    fn showInput(self: *Terminal) void {
+        if (builtin.os.tag == .windows) return;
+        const saved = self.saved orelse return;
+        // ziglint-ignore: Z026
+        std.posix.tcsetattr(std.Io.File.stdin().handle, .FLUSH, saved) catch {};
+    }
+};
 
 const Found = struct { credentials: []const config.Credential, notice: ?[]const u8 = null };
 

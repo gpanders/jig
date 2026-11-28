@@ -21,12 +21,11 @@ Add `$PREFIX/bin` to `PATH`, or run `$PREFIX/bin/jig`.
 Configure a credential for a provider, then start Jig. For example, to use the built-in `workers-ai` provider:
 
 ```sh
-export CLOUDFLARE_ACCOUNT_ID=your-account-id
 jig auth login workers-ai
 jig --model workers-ai/deepseek-v4.1-flash
 ```
 
-`jig auth login` prompts for a credential and saves it in a file readable only by the current user. Providers also read credentials from environment variables or commands. See [Configuration](configuration.md#providers) to configure other providers or set a default model in `init.lua`.
+`jig auth login` prompts for a credential and for each value that the provider URL and headers use, such as the Cloudflare account ID. It saves them in a file readable only by the current user. Providers also read credentials from environment variables or commands. See [Configuration](configuration.md#providers) to configure other providers or set a default model in `init.lua`.
 
 ## Command-line options
 
@@ -42,7 +41,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 | `jig --stdio` | Run only the core, for one client on standard input and output. |
 | `jig --log-file <path>` | Write the core's standard error (including panics) to `<path>`. |
 | `jig attach fd://<n>[?pid=<p>] [options]` | Attach the TUI to a core on socket file descriptor `<n>` (`>= 3`). With `?pid=<p>`, the TUI collects the exit status of core process `<p>`, a child of the TUI's process. Additional options apply if the TUI starts a replacement core. |
-| `jig auth login <provider\|mcp:server>` | Store a provider API key or run OAuth 2.1 login for an MCP server. |
+| `jig auth login <provider\|mcp:server>` | Store a provider API key and the values its URL and headers use, or run OAuth 2.1 login for an MCP server. |
 | `jig auth logout <provider\|mcp:server>` | Remove stored credentials for a provider or MCP server. |
 | `jig docs [text...]` | Print the documentation directory, or search installed docs for `text`. |
 

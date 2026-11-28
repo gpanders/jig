@@ -66,6 +66,8 @@ Jig includes two built-in providers:
 | `cloudflare-ai-gateway` | `CLOUDFLARE_API_TOKEN` | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_GATEWAY_ID` (default: `default`) |
 | `workers-ai` | `CLOUDFLARE_API_TOKEN` | `CLOUDFLARE_ACCOUNT_ID` |
 
+Set the variables in the environment, or run `jig auth login <provider>` to store them with the credential.
+
 Edit a built-in provider in `jig.providers`, remove it by setting it to `nil` (`jig.providers["workers-ai"] = nil`), or add a new provider:
 
 ```lua
@@ -95,10 +97,10 @@ Only `url` is required. Define `models`, `catalog`, or both to expose models.
 | `responses` | `{ store = true }` lets the server store replies so Jig sends only subsequent messages. Default: `false`. |
 | `anthropic` | `{ threads = true }` keeps the conversation in a message thread on the server, so Jig sends only new messages. Jig starts a new thread if the system prompt, the tools, the thinking level or earlier messages change. Default: `false`. |
 
-URLs and header values expand environment variables:
+URLs and header values expand variables:
 
-- `${NAME}` expands to the value of `NAME` (which may be empty). If `NAME` is unset, the entry is unavailable.
-- `${NAME:-fallback}` expands to `fallback` when `NAME` is unset or empty.
+- `${NAME}` expands to the value of the environment variable `NAME` (which may be empty). If `NAME` is unset, Jig uses the value that `jig auth login` stored for the provider. If neither is set, the entry is unavailable.
+- `${NAME:-fallback}` expands to `fallback` when Jig finds no value for `NAME`, or when the value is empty.
 
 By default, Jig sends the provider credential in `Authorization: Bearer <credential>`, in `x-api-key: <credential>` for `anthropic_messages`, or in `x-goog-api-key: <credential>` for `gemini`. An explicit entry in `headers` with the same name (case-insensitive) takes precedence.
 
@@ -184,6 +186,15 @@ Catalog rules:
 jig.auth["local-llm"] = { command = "pass show local-llm" }
 jig.auth["my-gateway"] = { env = "GATEWAY_KEY" }
 ```
+
+`jig auth login <provider>` prompts for the key. For a built-in provider, it then prompts once for each `${NAME}` in the provider URL and headers:
+
+- Jig shows what you type for a value in the URL, such as an account ID. It hides what you type for the key and for values in headers.
+- An empty answer stores nothing for that value. A `${NAME:-fallback}` then uses its fallback.
+- An empty key with at least one value stores only the values. Use this when the key comes from `command` or `env`.
+- A new login replaces everything stored for the provider.
+
+`jig auth login` runs before `init.lua` loads, so it prompts only for the key of a provider defined in `init.lua`. Set the values of such a provider in environment variables.
 
 A provider with no `jig.auth` entry and no stored credential sends no credential. A provider whose required credential is missing is unavailable. Jig reports the reason if one of its models is selected.
 

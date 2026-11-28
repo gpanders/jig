@@ -30,9 +30,12 @@ pub const default_sources = [_]Source{
 
 /// One entry of the credential file.
 pub const Stored = struct {
-    kind: Kind,
+    kind: Kind = .none,
+    vars: ?std.json.ArrayHashMap([]const u8) = null,
 
     pub const Kind = union(enum) {
+        /// No credential stored in the file, only vars.
+        none,
         key: []const u8,
         oauth: oauth.Grant,
     };
@@ -42,6 +45,7 @@ pub const Stored = struct {
         try json.objectField("type");
         try json.write(@tagName(self.kind));
         switch (self.kind) {
+            .none => {},
             .key => |key| {
                 try json.objectField("key");
                 try json.write(key);
@@ -51,13 +55,18 @@ pub const Stored = struct {
                 try json.write(grant);
             },
         }
+        if (self.vars) |vars| {
+            try json.objectField("vars");
+            try json.write(vars);
+        }
         try json.endObject();
     }
 
     const Flat = struct {
-        type: std.meta.Tag(Kind),
+        type: std.meta.Tag(Kind) = .none,
         key: ?[]const u8 = null,
         oauth: ?oauth.Grant = null,
+        vars: ?std.json.ArrayHashMap([]const u8) = null,
     };
 
     pub fn jsonParse(
@@ -68,15 +77,51 @@ pub const Stored = struct {
         const flat = try std.json.innerParse(Flat, gpa, source, options);
         return .{
             .kind = switch (flat.type) {
+                .none => .none,
                 .key => .{ .key = flat.key orelse return error.MissingField },
                 .oauth => .{ .oauth = flat.oauth orelse return error.MissingField },
             },
+            .vars = flat.vars,
         };
     }
 };
 
 /// The credential file: entries by provider name.
 pub const Store = std.json.ArrayHashMap(Stored);
+
+pub const Terminal = struct {
+    ctx: *anyopaque,
+    echo: *const fn (ctx: *anyopaque, on: bool) void,
+
+    fn setEcho(self: Terminal, on: bool) void {
+        self.echo(self.ctx, on);
+    }
+
+    /// Prompt the user for input with an optional default value and optionally disabling echo.
+    fn promptUser(
+        self: Terminal,
+        gpa: Allocator,
+        in: *Io.Reader,
+        out: *Io.Writer,
+        default: ?[]const u8,
+        secret: bool,
+        // ziglint-ignore: Z023
+        comptime fmt: []const u8,
+        args: anytype,
+    ) ![]const u8 {
+        if (secret) self.setEcho(false);
+        defer if (secret) self.setEcho(true);
+
+        try out.print(fmt, args);
+        if (default) |v| try out.print(" (default {s})", .{v});
+        try out.writeAll(": ");
+        try out.flush();
+
+        const line = try in.takeDelimiter('\n') orelse "";
+        try out.writeAll("\n");
+        return gpa.dupe(u8, std.mem.trim(u8, line, " \t\r"));
+    }
+};
 
 /// The path of the credential file.
 pub fn filePath(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
@@ -213,16 +258,29 @@ pub const Options = struct {
 
 /// The credential of each provider that has a source or an entry in the
 /// file: from its command, else from the file, else from its variable.
-pub fn resolve(arena: Allocator, io: Io, options: Options) Allocator.Error![]const config.Credential {
+pub fn resolve(
+    arena: Allocator,
+    io: Io,
+    options: Options,
+) Allocator.Error![]const config.Credential {
     var found: std.ArrayList(config.Credential) = .empty;
     for (options.sources) |source| {
-        try found.append(arena, try resolveOne(arena, io, options, source.provider, source));
+        try found.append(
+            arena,
+            try resolveOne(arena, io, options, source.provider, source),
+        );
     }
     for (options.store.map.keys()) |provider| {
         const known = for (found.items) |credential| {
             if (std.mem.eql(u8, credential.provider, provider)) break true;
         } else false;
-        if (!known) try found.append(arena, try resolveOne(arena, io, options, provider, .{ .provider = provider }));
+
+        if (!known) {
+            try found.append(
+                arena,
+                try resolveOne(arena, io, options, provider, .{ .provider = provider }),
+            );
+        }
     }
     return found.items;
 }
@@ -234,21 +292,76 @@ fn resolveOne(
     provider: []const u8,
     source: Source,
 ) Allocator.Error!config.Credential {
-    if (source.command) |line| return run(arena, io, options, provider, line);
-    if (options.store.map.get(provider)) |stored| switch (stored.kind) {
-        .key => |key| return .{ .provider = provider, .token = key },
-        .oauth => |grant| {
-            if (grant.expires) |expires| if (expires <= options.now_ms) {
-                return problem(arena, provider, "its OAuth token expired; run `jig auth login {s}`", .{provider});
-            };
-            return .{ .provider = provider, .token = grant.access };
-        },
-    };
-    if (source.env) |name| {
-        if (options.env.get(name)) |value| if (value.len > 0) return .{ .provider = provider, .token = value };
-        return absent(arena, provider, "{s} is not set; set it or run `jig auth login {s}`", .{ name, provider });
+    const stored: Stored = options.store.map.get(provider) orelse .{};
+
+    const vars: std.array_hash_map.String([]const u8) = if (stored.vars) |vars|
+        vars.map
+    else
+        .empty;
+
+    if (source.command) |cmd| {
+        return run(
+            arena,
+            io,
+            options,
+            provider,
+            vars,
+            cmd,
+        );
     }
-    return absent(arena, provider, "it has no credential; run `jig auth login {s}`", .{provider});
+
+    switch (stored.kind) {
+        .key => |key| return .{
+            .provider = provider,
+            .token = key,
+            .vars = vars,
+        },
+        .oauth => |o| {
+            if (o.expires) |expires| {
+                if (expires <= options.now_ms) {
+                    return problem(
+                        arena,
+                        provider,
+                        "its OAuth token expired; run `jig auth login {s}`",
+                        .{provider},
+                    );
+                }
+            }
+
+            return .{
+                .provider = provider,
+                .token = o.access,
+                .vars = vars,
+            };
+        },
+        .none => {},
+    }
+
+    if (source.env) |name| {
+        if (options.env.get(name)) |value| {
+            if (value.len > 0) {
+                return .{
+                    .provider = provider,
+                    .token = value,
+                    .vars = vars,
+                };
+            }
+        }
+
+        return absent(
+            arena,
+            provider,
+            "{s} is not set; set it or run `jig auth login {s}`",
+            .{ name, provider },
+        );
+    }
+
+    return absent(
+        arena,
+        provider,
+        "it has no credential; run `jig auth login {s}`",
+        .{provider},
+    );
 }
 
 fn absent(
@@ -276,6 +389,7 @@ fn run(
     io: Io,
     options: Options,
     provider: []const u8,
+    vars: std.array_hash_map.String([]const u8),
     line: []const u8,
 ) Allocator.Error!config.Credential {
     const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{
@@ -283,20 +397,46 @@ fn run(
         "/c",
         line,
     } else &.{ "/bin/sh", "-c", line };
-    const Done = union(enum) { ran: std.process.RunError!std.process.RunResult, late: Io.Cancelable!void };
+
+    const Done = union(enum) {
+        ran: std.process.RunError!std.process.RunResult,
+        late: Io.Cancelable!void,
+    };
+
     var buffer: [2]Done = undefined;
     var select: Io.Select(Done) = .init(io, &buffer);
     defer select.cancelDiscard();
     const limit: Io.Limit = .limited(64 * 1024);
-    select.concurrent(.ran, std.process.run, .{ arena, io, std.process.RunOptions{
-        .argv = argv,
-        .environ_map = options.env,
-        .stdout_limit = limit,
-        .stderr_limit = limit,
-    } }) catch return problem(arena, provider, "its auth command cannot run", .{});
-    select.concurrent(.late, Io.sleep, .{ io, options.timeout, .awake }) catch
+
+    select.concurrent(
+        .ran,
+        std.process.run,
+        .{
+            arena,
+            io,
+            .{
+                .argv = argv,
+                .environ_map = options.env,
+                .stdout_limit = limit,
+                .stderr_limit = limit,
+            },
+        },
+    ) catch {
         return problem(arena, provider, "its auth command cannot run", .{});
-    const done = select.await() catch return problem(arena, provider, "its auth command was stopped", .{});
+    };
+
+    select.concurrent(
+        .late,
+        Io.sleep,
+        .{ io, options.timeout, .awake },
+    ) catch {
+        return problem(arena, provider, "its auth command cannot run", .{});
+    };
+
+    const done = select.await() catch {
+        return problem(arena, provider, "its auth command was stopped", .{});
+    };
+
     const result = switch (done) {
         .late => return problem(
             arena,
@@ -306,20 +446,40 @@ fn run(
         ),
         .ran => |ran| ran catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => return problem(arena, provider, "its auth command cannot run: {t}", .{err}),
+            else => return problem(
+                arena,
+                provider,
+                "its auth command cannot run: {t}",
+                .{err},
+            ),
         },
     };
+
     const failed = switch (result.term) {
         .exited => |code| code != 0,
         else => true,
     };
+
     if (failed) {
         const first = std.mem.sliceTo(std.mem.trim(u8, result.stderr, " \r\n"), '\n');
-        return problem(arena, provider, "its auth command failed{s}{s}", .{ if (first.len > 0) ": " else "", first });
+        return problem(
+            arena,
+            provider,
+            "its auth command failed{s}{s}",
+            .{ if (first.len > 0) ": " else "", first },
+        );
     }
+
     const token = std.mem.trim(u8, result.stdout, " \r\n");
-    if (token.len == 0) return problem(arena, provider, "its auth command printed nothing", .{});
-    return .{ .provider = provider, .token = token };
+    if (token.len == 0) {
+        return problem(arena, provider, "its auth command printed nothing", .{});
+    }
+
+    return .{
+        .provider = provider,
+        .token = token,
+        .vars = vars,
+    };
 }
 
 pub const usage =
@@ -335,53 +495,148 @@ pub fn command(
     arena: Allocator,
     io: Io,
     path: []const u8,
+    providers: []const config.ProviderEntry,
     args: []const []const u8,
     input: *Io.Reader,
     out: *Io.Writer,
+    terminal: Terminal,
 ) !u8 {
-    if (args.len != 2 or !(std.mem.eql(u8, args[0], "login") or std.mem.eql(u8, args[0], "logout"))) {
+    if (args.len != 2 or
+        !(std.mem.eql(u8, args[0], "login") or std.mem.eql(u8, args[0], "logout")))
+    {
         try out.writeAll(usage);
         return 2;
     }
+
     const provider = args[1];
+    const provider_entry = for (providers) |p| {
+        if (std.mem.eql(u8, p.name, provider)) {
+            break p;
+        }
+    } else null;
+
     var store = load(arena, io, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadFile => {
-            try out.print("the credential file {s} is not valid; fix or remove it\n", .{path});
+            try out.print("Credential file {s} is not valid; fix or remove it\n", .{
+                path,
+            });
             return 1;
         },
         error.Unreadable => {
-            try out.print("cannot read the credential file {s}\n", .{path});
+            try out.print("Cannot read the credential file {s}\n", .{
+                path,
+            });
             return 1;
         },
     };
+
     if (std.mem.eql(u8, args[0], "logout")) {
         if (!store.map.orderedRemove(provider)) {
-            try out.print("no credential of {s} is stored\n", .{provider});
+            try out.print("No credential for {s} is stored\n", .{
+                provider,
+            });
             return 1;
         }
         try save(arena, io, path, store);
-        try out.print("removed the credential of {s}\n", .{provider});
+        try out.print("Removed credentials for {s}\n", .{
+            provider,
+        });
         return 0;
     }
-    try out.print("key of {s}: ", .{provider});
-    try out.flush();
-    const line = input.takeDelimiter('\n') catch |err| switch (err) {
+
+    const key = terminal.promptUser(
+        arena,
+        input,
+        out,
+        null,
+        true,
+        "Key for {s}",
+        .{provider},
+    ) catch |err| switch (err) {
         error.StreamTooLong => {
-            try out.writeAll("\nthe key is too long\n");
+            try out.writeAll("\nKey is too long\n");
             return 1;
         },
         else => |other| return other,
-    } orelse "";
-    const key = std.mem.trim(u8, line, " \t\r");
-    try out.writeAll("\n");
-    if (key.len == 0) {
-        try out.writeAll("no key given; nothing is stored\n");
+    };
+
+    var vars: std.json.ArrayHashMap([]const u8) = .{};
+
+    if (provider_entry) |entry| {
+        // Keep track of which env vars we've already seen and prompted the user for so we don't ask for the
+        // same value twice.
+        var seen: std.array_hash_map.String(void) = .empty;
+
+        var url_it: config.VarIterator = .init(entry.url);
+        while (url_it.next()) |v| {
+            if (try seen.fetchPut(arena, v.name, {}) != null) {
+                continue;
+            }
+
+            const value = try terminal.promptUser(
+                arena,
+                input,
+                out,
+                v.fallback,
+                false,
+                "Value of {s}",
+                .{v.name},
+            );
+            if (value.len > 0) {
+                try vars.map.put(arena, v.name, value);
+            }
+        }
+
+        for (entry.headers) |header| {
+            var header_it: config.VarIterator = .init(header.value);
+            while (header_it.next()) |v| {
+                if (try seen.fetchPut(arena, v.name, {}) != null) {
+                    continue;
+                }
+
+                const value = try terminal.promptUser(
+                    arena,
+                    input,
+                    out,
+                    v.fallback,
+                    true,
+                    "Value of {s}",
+                    .{v.name},
+                );
+
+                if (value.len > 0) {
+                    try vars.map.put(arena, v.name, value);
+                }
+            }
+        }
+    }
+
+    const kind: Stored.Kind = if (key.len > 0)
+        .{ .key = try arena.dupe(u8, key) }
+    else
+        .none;
+
+    if (kind == .none and vars.map.entries.len == 0) {
+        try out.print("Nothing saved for {s}\n", .{provider});
         return 1;
     }
-    try store.map.put(arena, try arena.dupe(u8, provider), .{ .kind = .{ .key = try arena.dupe(u8, key) } });
+
+    try store.map.put(
+        arena,
+        try arena.dupe(u8, provider),
+        .{
+            .kind = kind,
+            .vars = if (vars.map.entries.len > 0) vars else null,
+        },
+    );
+
     try save(arena, io, path, store);
-    try out.print("stored the key of {s} in {s}\n", .{ provider, path });
+    try out.print("Stored credentials for {s} in {s}\n", .{
+        provider,
+        path,
+    });
+
     return 0;
 }
 
@@ -478,6 +733,54 @@ test "credential resolution prioritizes command over file over env var" {
     try expectProblem(credentials, "expired", "its OAuth token expired; run `jig auth login expired`", false);
 }
 
+test "stored vars reach the credential whichever source gives the token" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("CLOUD_TOKEN", "from-env");
+
+    var vars: std.json.ArrayHashMap([]const u8) = .{};
+    try vars.map.put(arena, "ACCOUNT", "acct");
+    var store: Store = .{};
+    try store.map.put(
+        arena,
+        "commanded",
+        .{ .kind = .{ .key = "from-file" }, .vars = vars },
+    );
+    try store.map.put(
+        arena,
+        "filed",
+        .{ .kind = .{ .key = "from-file" }, .vars = vars },
+    );
+    try store.map.put(
+        arena,
+        "env",
+        .{ .kind = .none, .vars = vars },
+    );
+
+    const credentials = try resolve(arena, testing.io, .{
+        .sources = &.{
+            .{ .provider = "commanded", .command = "printf 'from-command\\n'" },
+            .{ .provider = "env", .env = "CLOUD_TOKEN" },
+        },
+        .store = store,
+        .env = &env,
+        .now_ms = 0,
+    });
+    try testing.expectEqual(3, credentials.len);
+    try expectToken(credentials, "commanded", "from-command");
+    try expectToken(credentials, "filed", "from-file");
+    try expectToken(credentials, "env", "from-env");
+    for (credentials) |credential| {
+        try testing.expectEqualStrings(
+            "acct",
+            credential.vars.get("ACCOUNT") orelse return error.NoVar,
+        );
+    }
+}
+
 test "both Cloudflare providers take CLOUDFLARE_API_TOKEN by default" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -527,15 +830,20 @@ test "credential file entries are flat objects with a type field" {
     const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
     const path = try Io.Dir.path.join(arena, &.{ root, "auth.json" });
 
+    var vars: std.json.ArrayHashMap([]const u8) = .{};
+    try vars.map.put(arena, "ACCOUNT", "acct");
     var store: Store = .{};
-    try store.map.put(arena, "key", .{ .kind = .{ .key = "secret" } });
+    try store.map.put(arena, "key", .{ .kind = .{ .key = "secret" }, .vars = vars });
     try store.map.put(arena, "token", .{ .kind = .{ .oauth = .{ .access = "tok", .expires = 42 } } });
     try save(arena, testing.io, path, store);
     try testing.expectEqualStrings(
         \\{
         \\  "key": {
         \\    "type": "key",
-        \\    "key": "secret"
+        \\    "key": "secret",
+        \\    "vars": {
+        \\      "ACCOUNT": "acct"
+        \\    }
         \\  },
         \\  "token": {
         \\    "type": "oauth",
@@ -550,15 +858,17 @@ test "credential file entries are flat objects with a type field" {
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "auth.json", .data =
         \\{
-        \\  "reordered": { "key": "secret", "type": "key" }
+        \\  "reordered": { "vars": { "ACCOUNT": "acct" }, "key": "secret", "type": "key" },
+        \\  "only-vars": { "vars": { "ACCOUNT": "acct" } }
         \\}
     });
     const read = try load(arena, testing.io, path);
     try testing.expectEqualStrings("secret", read.map.get("reordered").?.kind.key);
+    try testing.expectEqualStrings("acct", read.map.get("reordered").?.vars.?.map.get("ACCOUNT").?);
+    try testing.expect(read.map.get("only-vars").?.kind == .none);
+    try testing.expectEqualStrings("acct", read.map.get("only-vars").?.vars.?.map.get("ACCOUNT").?);
 
     for ([_][]const u8{
-        \\{ "a": { "key": "secret" } }
-        ,
         \\{ "a": { "type": "key" } }
         ,
         \\{ "a": { "type": "oauth", "key": "secret" } }
@@ -582,12 +892,16 @@ test "credential file is private, round-trips entries and defaults to empty" {
 
     try testing.expectEqual(0, (try load(arena, testing.io, path)).map.count());
     var store: Store = .{};
-    try store.map.put(arena, "workers-ai", .{ .kind = .{ .key = "secret" } });
+    var vars: std.json.ArrayHashMap([]const u8) = .{};
+    try vars.map.put(arena, "CLOUDFLARE_ACCOUNT_ID", "acct");
+    try store.map.put(arena, "workers-ai", .{ .kind = .{ .key = "secret" }, .vars = vars });
     try store.map.put(arena, "sub", .{ .kind = .{ .oauth = .{ .access = "a", .refresh = "r", .expires = 42 } } });
     try save(arena, testing.io, path, store);
 
     const read = try load(arena, testing.io, path);
     try testing.expectEqualStrings("secret", read.map.get("workers-ai").?.kind.key);
+    try testing.expectEqualStrings("acct", read.map.get("workers-ai").?.vars.?.map.get("CLOUDFLARE_ACCOUNT_ID").?);
+    try testing.expectEqual(null, read.map.get("sub").?.vars);
     try testing.expect(read.map.get("sub").?.kind == .oauth);
     try testing.expectEqual(42, read.map.get("sub").?.kind.oauth.expires.?);
 
@@ -607,6 +921,7 @@ const Cli = struct {
     arena_state: std.heap.ArenaAllocator,
     path: []const u8,
     out: Io.Writer.Allocating,
+    providers: []const config.ProviderEntry,
 
     fn init(self: *Cli) !void {
         self.tmp = testing.tmpDir(.{});
@@ -615,6 +930,7 @@ const Cli = struct {
         const root = buffer[0..try self.tmp.dir.realPath(testing.io, &buffer)];
         self.path = try Io.Dir.path.join(self.arena_state.allocator(), &.{ root, "jig", "auth.json" });
         self.out = .init(testing.allocator);
+        self.providers = config.builtin_providers;
     }
 
     fn deinit(self: *Cli) void {
@@ -627,7 +943,31 @@ const Cli = struct {
     fn run(self: *Cli, args: []const []const u8, typed: []const u8) !u8 {
         self.out.clearRetainingCapacity();
         var input: Io.Reader = .fixed(typed);
-        return command(self.arena_state.allocator(), testing.io, self.path, args, &input, &self.out.writer);
+        return command(
+            self.arena_state.allocator(),
+            testing.io,
+            self.path,
+            self.providers,
+            args,
+            &input,
+            &self.out.writer,
+            .{ .ctx = self, .echo = echo },
+        );
+    }
+
+    fn echo(context: *anyopaque, on: bool) void {
+        const self: *Cli = @ptrCast(@alignCast(context));
+        // ziglint-ignore: Z026
+        self.out.writer.writeAll(if (on) "[echo on]" else "[echo off]") catch {};
+    }
+
+    /// Whether the terminal echoed the answer to the first prompt that names `name`.
+    fn echoed(self: *Cli, name: []const u8) !bool {
+        const text = self.out.written();
+        const at = std.mem.find(u8, text, name) orelse return error.NoPrompt;
+        const on = std.mem.findLast(u8, text[0..at], "[echo on]");
+        const off = std.mem.findLast(u8, text[0..at], "[echo off]") orelse return true;
+        return on != null and on.? > off;
     }
 
     fn stored(self: *Cli) !Store {
@@ -655,6 +995,69 @@ test "jig auth login stores entered key while preserving other entries" {
     try testing.expect(std.mem.find(u8, cli.out.written(), "secret") == null);
 }
 
+test "jig auth login asks once for each var in the provider's url and headers" {
+    var cli: Cli = undefined;
+    try cli.init();
+    defer cli.deinit();
+    cli.providers = &.{.{
+        .name = "gw",
+        .url = "https://gw.example/${ACCOUNT}/${ACCOUNT}/v1/",
+        .headers = &.{
+            .{ .name = "x-org", .value = "${ORG:-none}" },
+            .{ .name = "x-team", .value = "${TEAM}" },
+        },
+    }};
+
+    try testing.expectEqual(0, try cli.run(&.{ "login", "gw" }, "secret\nacct\n\nteam\n"));
+    const prompts = cli.out.written();
+    try testing.expectEqual(1, std.mem.count(u8, prompts, "ACCOUNT"));
+    const account = std.mem.find(u8, prompts, "ACCOUNT").?;
+    const org = std.mem.find(u8, prompts, "ORG").?;
+    const team = std.mem.find(u8, prompts, "TEAM").?;
+    try testing.expect(account < org and org < team);
+    // A var in the url is no secret. The key and header vars may be.
+    try testing.expect(!try cli.echoed("Key for gw"));
+    try testing.expect(try cli.echoed("ACCOUNT"));
+    try testing.expect(!try cli.echoed("ORG"));
+    try testing.expect(!try cli.echoed("TEAM"));
+    try testing.expect(std.mem.find(u8, prompts, "acct") == null);
+
+    var entry = (try cli.stored()).map.get("gw").?;
+    try testing.expectEqualStrings("secret", entry.kind.key);
+    try testing.expectEqual(2, entry.vars.?.map.count());
+    try testing.expectEqualStrings("acct", entry.vars.?.map.get("ACCOUNT").?);
+    try testing.expectEqualStrings("team", entry.vars.?.map.get("TEAM").?);
+
+    // A second login replaces the whole entry.
+    try testing.expectEqual(0, try cli.run(&.{ "login", "gw" }, "other\n\n\n\n"));
+    entry = (try cli.stored()).map.get("gw").?;
+    try testing.expectEqualStrings("other", entry.kind.key);
+    try testing.expectEqual(null, entry.vars);
+
+    // Vars without a key are stored for a token from elsewhere.
+    try testing.expectEqual(0, try cli.run(&.{ "login", "gw" }, "\nacct\n\n\n"));
+    entry = (try cli.stored()).map.get("gw").?;
+    try testing.expect(entry.kind == .none);
+    try testing.expectEqualStrings("acct", entry.vars.?.map.get("ACCOUNT").?);
+
+    // With no key and no vars, the stored entry stays.
+    try testing.expectEqual(1, try cli.run(&.{ "login", "gw" }, "\n\n\n\n"));
+    entry = (try cli.stored()).map.get("gw").?;
+    try testing.expectEqualStrings("acct", entry.vars.?.map.get("ACCOUNT").?);
+}
+
+test "jig auth login of Workers AI stores its account ID" {
+    var cli: Cli = undefined;
+    try cli.init();
+    defer cli.deinit();
+
+    try testing.expectEqual(0, try cli.run(&.{ "login", "workers-ai" }, "secret\nacct\n"));
+    try testing.expect(std.mem.find(u8, cli.out.written(), "CLOUDFLARE_ACCOUNT_ID") != null);
+    const entry = (try cli.stored()).map.get("workers-ai").?;
+    try testing.expectEqualStrings("secret", entry.kind.key);
+    try testing.expectEqualStrings("acct", entry.vars.?.map.get("CLOUDFLARE_ACCOUNT_ID").?);
+}
+
 test "jig auth logout removes entry and prints usage on bad args" {
     var cli: Cli = undefined;
     try cli.init();
@@ -664,7 +1067,7 @@ test "jig auth logout removes entry and prints usage on bad args" {
     try testing.expectEqual(0, try cli.run(&.{ "logout", "local" }, ""));
     try testing.expectEqual(0, (try cli.stored()).map.count());
     try testing.expectEqual(1, try cli.run(&.{ "logout", "local" }, ""));
-    try testing.expect(std.mem.find(u8, cli.out.written(), "no credential") != null);
+    try testing.expect(std.mem.find(u8, cli.out.written(), "No credential") != null);
 
     try testing.expectEqual(1, try cli.run(&.{ "login", "local" }, "\n"));
     try testing.expectEqual(0, (try cli.stored()).map.count());

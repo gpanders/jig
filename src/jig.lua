@@ -168,7 +168,7 @@ function jig.notify(text, level) end
 
 ---@class jig.Provider
 ---@field shape? jig.Shape The shape of a model that sets none. The default is "chat_completions".
----@field url string Provider URL. `${NAME}` expands environment variable NAME; `${NAME:-text}` falls back to `text` when unset or empty.
+---@field url string Provider URL. `${NAME}` expands environment variable NAME, or else the value that `jig auth login` stored for NAME; `${NAME:-text}` falls back to `text` when there is no value or the value is empty.
 ---@field session_header? string The header that carries the id of the session.
 ---@field headers? table<string, string> A value is expanded as `url` is.
 ---@field credential_header? jig.CredentialHeader Where the credential goes. The default is an `Authorization: Bearer` header, or the header of the shape. A header in `headers` with the same name wins.
