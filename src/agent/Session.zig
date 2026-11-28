@@ -327,7 +327,13 @@ fn prepare(self: *Session, ctx: *RunContext) !void {
     _ = ctx.prompt_arena.reset(.retain_capacity);
     const hooks = trace.begin("agent.before_request");
     defer hooks.end();
-    const metadata = self.core.metadata(self.agentDefinition(), now.entry, now.name, now.selection.level);
+    const metadata = self.core.metadata(
+        self.agentId(),
+        self.agentDefinition(),
+        now.entry,
+        now.name,
+        now.selection.level,
+    );
     ctx.prompt = try self.buildPrompt(ctx.prompt_arena.allocator(), metadata);
 }
 
@@ -511,7 +517,7 @@ fn callContext(
 ) tools.Context {
     const core = self.core;
     const now = self.chosen();
-    const metadata = core.metadata(self.agentDefinition(), now.entry, now.name, now.selection.level);
+    const metadata = core.metadata(self.agentId(), self.agentDefinition(), now.entry, now.name, now.selection.level);
     const hidden = self.hides(stream, raw_call_id);
     return .{
         .io = core.io,
@@ -745,7 +751,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     messages[at] = .{ .user = try compaction.request(arena, core.compaction, ctx.instructions) };
     const prompt = try self.buildPrompt(
         arena,
-        core.metadata(self.agentDefinition(), writer.entry, writer.name, writer.level),
+        core.metadata(self.agentId(), self.agentDefinition(), writer.entry, writer.name, writer.level),
     );
 
     const shows = self.parent == null;

@@ -1325,6 +1325,7 @@ pub const Core = struct {
     /// Request metadata for tool calls and hooks of `agent` with model `name`.
     pub fn metadata(
         self: *const Core,
+        agent_id: []const u8,
         agent: *const agents.Definition,
         entry: *const models.Entry,
         name: []const u8,
@@ -1335,6 +1336,7 @@ pub const Core = struct {
             .model = name,
             .thinking = if (models.reasons(entry)) @tagName(level) else null,
             .agent = agent,
+            .agent_id = agent_id,
         };
     }
 

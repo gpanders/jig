@@ -80,6 +80,9 @@ pub const Context = struct {
         thinking: ?[]const u8 = null,
         /// The agent that made the call. Null outside an agent's run.
         agent: ?*const agents.Definition = null,
+        /// The id of the agent that made the call. Null outside an agent's
+        /// run.
+        agent_id: ?[]const u8 = null,
     };
 
     pub const Spill = struct {

@@ -2209,7 +2209,7 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
 
 /// Pushes the common hook context to the top of the stack.
 fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: c_int) void {
-    c.lua_createtable(state, 0, 6 + more);
+    c.lua_createtable(state, 0, 7 + more);
     pushNow(state, @intCast(@divTrunc(Io.Clock.real.now(host.io).nanoseconds, std.time.ns_per_ms)));
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     setString(state, "cwd", host.readCwd(&cwd_buf));
@@ -2218,6 +2218,10 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     if (session.len > 0) {
         setString(state, "session", session);
     }
+    c.lua_pushlightuserdata(state, @constCast(host));
+    lua.pushString(state, run.agent_id orelse session);
+    c.lua_pushcclosure(state, ctxSelect, 2);
+    c.lua_setfield(state, -2, "select");
 
     if (run.agent) |agent| {
         pushAgent(state, agent);
@@ -2238,6 +2242,42 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     if (current.reasons) {
         setString(state, "thinking", @tagName(current.level));
     }
+}
+
+/// `ctx.select({ model, thinking })`: selects for the agent of the ctx.
+fn ctxSelect(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
+    const agent = lua.string(state, c.lua_upvalueindex(2)).?;
+    if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, "ctx.select takes a table", .{});
+    var model: ?[]const u8 = null;
+    switch (c.lua_getfield(state, 1, "model")) {
+        c.LUA_TNIL => {},
+        c.LUA_TSTRING => model = lua.string(state, -1).?,
+        else => lua.raise(state, "ctx.select: model must be a string", .{}),
+    }
+    var level: ?models.Level = null;
+    switch (c.lua_getfield(state, 1, "thinking")) {
+        c.LUA_TNIL => {},
+        else => level = std.meta.stringToEnum(models.Level, lua.string(state, -1) orelse "") orelse
+            lua.raise(state, "ctx.select: thinking must be one of off, low, medium, high, max", .{}),
+    }
+    const selector = host.selector orelse lua.raise(state, "ctx.select: no session runs", .{});
+    selector.set(selector.ctx, agent, model, level) catch |err| {
+        const name = model orelse "";
+        switch (err) {
+            error.UnknownAgent => lua.raise(state, "ctx.select: the agent does not run any more", .{}),
+            error.UnknownModel => lua.raise(state, "ctx.select: unknown model {s}", .{name}),
+            error.AmbiguousModel => lua.raise(
+                state,
+                "ctx.select: the model {s} is in more than one provider; name it as provider/name",
+                .{name},
+            ),
+            error.ProviderUnavailable => lua.raise(state, "ctx.select: the provider of {s} is not available", .{name}),
+            error.NoModel => lua.raise(state, "ctx.select: no model can be used yet", .{}),
+        }
+    };
+    return 0;
 }
 
 /// Pushes a new table with the fields of `agent`.
@@ -5712,6 +5752,59 @@ test "jig.model and jig.thinking read and update active core selection" {
         try testing.expect(std.mem.find(u8, failed.text, case[1]) != null);
     }
     try testing.expectEqualStrings("local/small", chooser.model);
+}
+
+test "ctx.select selects for the agent of the ctx" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const Chooser = struct {
+        agent: std.ArrayList(u8) = .empty,
+        model: std.ArrayList(u8) = .empty,
+        level: ?models.Level = null,
+
+        const Self = @This();
+
+        fn get(_: *anyopaque) Host.Selector.Current {
+            return .{ .model = "cloud/big", .level = .medium };
+        }
+
+        fn set(ctx: *anyopaque, agent: []const u8, model: ?[]const u8, level: ?models.Level) Host.Selector.Error!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (model) |name| if (std.mem.eql(u8, name, "nope")) return error.UnknownModel;
+            self.agent.clearRetainingCapacity();
+            self.agent.appendSlice(testing.allocator, agent) catch unreachable;
+            self.model.clearRetainingCapacity();
+            self.model.appendSlice(testing.allocator, model orelse "") catch unreachable;
+            self.level = level;
+        }
+    };
+    var chooser: Chooser = .{};
+    defer chooser.agent.deinit(testing.allocator);
+    defer chooser.model.deinit(testing.allocator);
+    t.host.selector = .{ .ctx = &chooser, .get = Chooser.get, .set = Chooser.set };
+    t.host.setSession("s1", "/work");
+    try t.loadClean(
+        \\jig.tool { name = "pick", execute = function(ctx, args)
+        \\  ctx.select({ model = args.model, thinking = "low" })
+        \\  return ctx.model
+        \\end }
+        \\jig.on("run_end", function(ctx) ctx.select({ thinking = "max" }) end)
+    );
+    t.dir.metadata = .{ .agent_id = "call-1", .model = "cloud/big" };
+    try testing.expectEqualStrings("cloud/big", t.call("pick", "{\"model\":\"small\"}").text);
+    try testing.expectEqualStrings("call-1", chooser.agent.items);
+    try testing.expectEqualStrings("small", chooser.model.items);
+    try testing.expectEqual(.low, chooser.level);
+
+    const failed = t.call("pick", "{\"model\":\"nope\"}");
+    try testing.expect(failed.is_error);
+    try testing.expect(std.mem.find(u8, failed.text, "ctx.select: unknown model nope") != null);
+
+    t.made.runEnd(null);
+    try testing.expectEqualStrings("s1", chooser.agent.items);
+    try testing.expectEqualStrings("", chooser.model.items);
+    try testing.expectEqual(.max, chooser.level);
 }
 
 test "unreadable provider or model emits notice and keeps defaults" {
