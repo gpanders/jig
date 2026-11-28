@@ -263,7 +263,8 @@ pub const Host = struct {
     pub const Selector = struct {
         ctx: *anyopaque,
         get: *const fn (ctx: *anyopaque) Current,
-        set: *const fn (ctx: *anyopaque, model: ?[]const u8, level: ?models.Level) Error!void,
+        /// Selects for the agent with the id `agent`.
+        set: *const fn (ctx: *anyopaque, agent: []const u8, model: ?[]const u8, level: ?models.Level) Error!void,
 
         pub const Current = struct {
             /// `provider/name`, empty when no model is usable. Lives as long as the core.
@@ -272,7 +273,7 @@ pub const Host = struct {
             reasons: bool = true,
         };
 
-        pub const Error = error{ UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
+        pub const Error = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
     };
 
     /// Lists and triggers currently available core actions. Safe from any task.
@@ -3948,9 +3949,11 @@ fn jigNewIndex(state_or_null: ?State) callconv(.c) c_int {
         if (level) |given| host.start_thinking = given;
         return 0;
     };
-    selector.set(selector.ctx, model, level) catch |err| {
+    var session_buf: [64]u8 = undefined;
+    selector.set(selector.ctx, host.readSession(&session_buf), model, level) catch |err| {
         const name = model orelse "";
         switch (err) {
+            error.UnknownAgent => lua.raise(state, "jig.model: the session ended", .{}),
             error.UnknownModel => lua.raise(state, "jig.model: unknown model {s}", .{name}),
             error.AmbiguousModel => lua.raise(
                 state,
@@ -5669,7 +5672,7 @@ test "jig.model and jig.thinking read and update active core selection" {
             return .{ .model = self.model, .level = self.level };
         }
 
-        fn set(ctx: *anyopaque, model: ?[]const u8, level: ?models.Level) Host.Selector.Error!void {
+        fn set(ctx: *anyopaque, _: []const u8, model: ?[]const u8, level: ?models.Level) Host.Selector.Error!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.calls += 1;
             if (model) |name| {
@@ -6407,7 +6410,7 @@ test "callbacks receive context with time, cwd, session and model" {
         fn get(_: *anyopaque) Host.Selector.Current {
             return .{ .model = "cloud/big", .level = .high, .reasons = true };
         }
-        fn set(_: *anyopaque, _: ?[]const u8, _: ?models.Level) Host.Selector.Error!void {}
+        fn set(_: *anyopaque, _: []const u8, _: ?[]const u8, _: ?models.Level) Host.Selector.Error!void {}
     };
     var chooser: u8 = 0;
     t.host.selector = .{ .ctx = &chooser, .get = Chooser.get, .set = Chooser.set };

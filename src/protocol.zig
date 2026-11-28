@@ -133,8 +133,10 @@ pub const Binding = struct {
     args: []const u8 = "",
 };
 
-/// The model that answers the next request.
+/// The model that answers an agent's next request.
 pub const Selection = struct {
+    /// The id of the agent.
+    agent: []const u8,
     model: []const u8,
     /// How much the model reasons. Null for a model without reasoning.
     level: ?Level,
@@ -309,7 +311,8 @@ pub const Response = struct {
             /// To `run_action`: no action has this name, or it cannot run
             /// now. To `dialog_reply`: the dialog is not open.
             unknown_action,
-            /// To `subscribe`: no agent has this id.
+            /// To `subscribe`, `set_model` and `set_thinking`: no agent that
+            /// runs or can run has this id.
             unknown_agent,
             /// The method is not offered here.
             unsupported,
@@ -466,7 +469,10 @@ pub const Message = union(enum) {
                 gpa.free(event.source);
                 gpa.free(event.text);
             },
-            .selection => |selection| gpa.free(selection.model),
+            .selection => |selection| {
+                gpa.free(selection.agent);
+                gpa.free(selection.model);
+            },
             .models => |list| {
                 for (list) |choice| {
                     gpa.free(choice.name);
@@ -544,13 +550,15 @@ pub const Request = struct {
         submit: []const u8,
         /// The user wants the running prompt to stop and the queued prompts back.
         interrupt,
-        /// Selects the model with this name, `provider/name` or the name
-        /// alone when one provider has it, at the level nearest to the one
-        /// the user asked for.
-        set_model: []const u8,
-        /// Requested reasoning level. Clamped to the nearest supported
-        /// level and remembered across model switches.
-        set_thinking: Level,
+        /// Selects the model with this name for the agent with this id.
+        /// The name is `provider/name`, or the name alone when one provider
+        /// has it. The level is the one nearest to the level the user asked
+        /// for.
+        set_model: struct { agent: []const u8, model: []const u8 },
+        /// Requested reasoning level for the agent with this id. Clamped to
+        /// the nearest supported level and remembered across model
+        /// switches.
+        set_thinking: struct { agent: []const u8, level: Level },
         /// Runs a named core, tool, or extension action with optional arguments.
         run_action: struct { name: []const u8, args: Json = .{} },
         /// The user answered or cancelled an open dialog.
@@ -578,8 +586,12 @@ pub const Request = struct {
 
     pub fn deinit(self: Request, gpa: std.mem.Allocator) void {
         switch (self.method) {
+            .set_model => |selected| {
+                gpa.free(selected.agent);
+                gpa.free(selected.model);
+            },
+            .set_thinking => |selected| gpa.free(selected.agent),
             .submit,
-            .set_model,
             .subscribe,
             .unsubscribe,
             => |text| gpa.free(text),
@@ -605,7 +617,6 @@ pub const Request = struct {
             },
             .detach,
             .interrupt,
-            .set_thinking,
             .restart,
             .stop,
             .list_sessions,

@@ -781,8 +781,14 @@ pub fn main(core: *Core, root: *Session) void {
                 closed.forgotten.set(core.io);
             },
             .wake => |event| self.wake(event),
-            .chosen => {
-                self.announce(self.selection());
+            .chosen => |agent| {
+                defer core.gpa.free(agent);
+                const selected: ?Core.Selection = selected: {
+                    core.status_lock.lockUncancelable(core.io);
+                    defer core.status_lock.unlock(core.io);
+                    break :selected (core.sessionWith(agent) orelse break :selected null).selection;
+                };
+                if (selected) |now| self.announce(agent, now);
                 self.checkModelAgain();
             },
             .rebound => {
@@ -882,7 +888,7 @@ fn resync(self: *Loop, serial: u32) void {
     self.sendBindings();
     self.sendSession();
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
-    self.announce(self.selection());
+    self.announce(self.core.session_id, self.selection());
     if (self.core.vars) |vars| if (vars.snapshot(self.core.gpa)) |all| {
         if (all.len > 0) self.send(.{ .vars = .{ .text = all } }) else self.core.gpa.free(all);
     } else |_| {};
@@ -1265,23 +1271,14 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.answer(reply, .interrupt);
             _ = self.interrupt();
         },
-        .set_model => |name| {
-            defer self.core.gpa.free(name);
-            const index = models.indexOf(self.core.models, name) orelse return self.fail(reply, .unknown_model);
-            if (!self.selectable(index)) {
-                return self.fail(reply, .unknown_model);
-            }
-            self.selectModel(reply, .set_model, index);
+        .set_model => |selected| {
+            defer self.core.gpa.free(selected.agent);
+            defer self.core.gpa.free(selected.model);
+            self.pick(reply, .set_model, selected.agent, selected.model, null);
         },
-        .set_thinking => |level| {
-            const current = self.selection();
-            if (current.isNone()) return self.fail(reply, .no_model);
-            const entry = &self.core.models[current.model];
-            self.select(
-                reply,
-                .set_thinking,
-                .{ .model = current.model, .level = models.clamp(entry, level), .wanted = level },
-            );
+        .set_thinking => |selected| {
+            defer self.core.gpa.free(selected.agent);
+            self.pick(reply, .set_thinking, selected.agent, null, selected.level);
         },
     }
 }
@@ -1361,7 +1358,7 @@ fn replaceModels(
     }
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
-    self.announce(now);
+    self.announce(core.session_id, now);
     self.publish();
 }
 
@@ -1385,35 +1382,34 @@ fn keptIndex(
     return null;
 }
 
-/// Selects a model, at the level nearest to the one the user asked for.
-fn selectModel(self: *Loop, reply: Reply, method: std.meta.Tag(Request.Method), index: usize) void {
-    const wanted = self.selection().wanted;
-    self.select(reply, method, .{
-        .model = @intCast(index),
-        .level = models.clamp(&self.core.models[index], wanted),
-        .wanted = wanted,
+/// Selects `model`, `level` or both for `agent`, tells the UIs and then
+/// answers the request that asked for it.
+fn pick(
+    self: *Loop,
+    reply: Reply,
+    method: std.meta.Tag(Request.Method),
+    agent: []const u8,
+    model: ?[]const u8,
+    level: ?models.Level,
+) void {
+    const selected = self.core.pick(agent, model, level) catch |err| return self.fail(reply, switch (err) {
+        error.UnknownAgent => .unknown_agent,
+        error.UnknownModel, error.AmbiguousModel, error.ProviderUnavailable => .unknown_model,
+        error.NoModel => .no_model,
     });
+    self.announce(agent, selected);
+    self.answer(reply, .done(method));
 }
 
-/// Makes `selected` the selection of the next request, tells the UI and
-/// then answers the request that asked for it.
-fn select(self: *Loop, reply: Reply, method: std.meta.Tag(Request.Method), selected: Core.Selection) void {
-    self.setSelection(&self.core.root, selected);
-    defer self.answer(reply, .done(method));
-    self.announce(selected);
-}
-
-fn setSelection(self: *Loop, session: *Session, selected: Core.Selection) void {
-    self.core.status_lock.lockUncancelable(self.core.io);
-    defer self.core.status_lock.unlock(self.core.io);
-    session.selection = selected;
-}
-
-fn announce(self: *Loop, selected: Core.Selection) void {
+/// Tells the UIs of the selection of `agent`.
+fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
     if (selected.isNone()) return;
+    const gpa = self.core.gpa;
     const entry = &self.core.models[selected.model];
-    const model = self.core.gpa.dupe(u8, self.core.full_names[selected.model]) catch return;
-    self.send(.{ .selection = .{ .model = model, .level = if (models.reasons(entry)) selected.level else null } });
+    const id = gpa.dupe(u8, agent) catch return;
+    const model = gpa.dupe(u8, self.core.full_names[selected.model]) catch return gpa.free(id);
+    const level = if (models.reasons(entry)) selected.level else null;
+    self.send(.{ .selection = .{ .agent = id, .model = model, .level = level } });
 }
 
 /// Replays session history, queued prompts, and active run state to the UI.
@@ -2557,8 +2553,12 @@ fn commitSession(
     core.session_dir = prepared.dir;
     core.own_spill = prepared.spill;
     core.spill = prepared.spill;
-    gpa.free(core.session_id);
-    core.session_id = prepared.id;
+    {
+        core.status_lock.lockUncancelable(core.io);
+        defer core.status_lock.unlock(core.io);
+        gpa.free(core.session_id);
+        core.session_id = prepared.id;
+    }
     gpa.free(core.cwd);
     core.cwd = prepared.cwd;
     self.resetSession(history, prepared.journal, context_tokens, used, last_request);
@@ -2604,7 +2604,7 @@ fn finishSessionSwitch(
     if (self.clients.uis.items.len > 0) {
         for (changed.problems) |problem| self.sendNotice(problem.kind, problem.text);
     }
-    if (selection_changed) |picked| self.announce(picked);
+    if (selection_changed) |picked| self.announce(self.core.session_id, picked);
     self.clients.endAllSubscriptions(self.core.gpa);
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     if (unknown) |text| self.sendNotice(.err, text);

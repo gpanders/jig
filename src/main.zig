@@ -517,9 +517,14 @@ fn fillUsage(ctx: *anyopaque, arena: std.mem.Allocator, status: *ui_status.Statu
     return core.fillUsage(arena, status);
 }
 
-fn chooseFor(ctx: *anyopaque, model: ?[]const u8, level: ?models.Level) extension.Host.Selector.Error!void {
+fn chooseFor(
+    ctx: *anyopaque,
+    agent: []const u8,
+    model: ?[]const u8,
+    level: ?models.Level,
+) extension.Host.Selector.Error!void {
     const core: *Core = @ptrCast(@alignCast(ctx));
-    return core.choose(model, level);
+    return core.choose(agent, model, level);
 }
 
 fn isFake(name: []const u8) bool {
@@ -2930,7 +2935,7 @@ test "fetched catalog updates running agent and caches copy for next start" {
     catalogs.run(core);
     try testing.expect(std.mem.startsWith(u8, try server.received(), "GET /v1/models HTTP/1.1\r\n"));
     var tries: usize = 0;
-    while (core.choose("mock/m1", null)) |_| break else |_| {
+    while (core.choose("", "mock/m1", null)) |_| break else |_| {
         tries += 1;
         if (tries == 500) return error.Timeout;
         try testing.io.sleep(.fromMilliseconds(10), .awake);
@@ -3068,7 +3073,7 @@ test "failed catalog fetch clears pending wait or falls back to cached copy" {
         const texts = try t.noticesAfterRun(1);
         try testing.expectEqual(1, texts.len);
         try testing.expectEqualStrings("the catalog of mock could not be fetched: HTTP 500; using the copy", texts[0]);
-        try t.core.choose("mock/m1", null);
+        try t.core.choose("", "mock/m1", null);
     }
 }
 
@@ -3103,7 +3108,7 @@ test "a catalog whose copy is current changes nothing" {
     try testing.expectEqual(0, (try t.noticesAfterRun(0)).len);
     try testing.expect(std.mem.find(u8, try t.server.received(), "\r\nif-none-match: \"v1\"\r\n") != null);
     try testing.expectEqual(0, t.log.count(.models));
-    try t.core.choose("mock/m1", null);
+    try t.core.choose("", "mock/m1", null);
 }
 
 test "a catalog keeps at most its first models, with a notice" {

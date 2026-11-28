@@ -70,6 +70,12 @@ pub fn deinit(self: *Session) void {
     self.* = undefined;
 }
 
+/// The id of the session's agent: the session's id for the root, or else
+/// the path of the calls that started it.
+pub fn agentId(self: *const Session) []const u8 {
+    return self.parent orelse self.core.session_id;
+}
+
 pub fn chosen(self: *Session) Core.Chosen {
     return self.core.chosen(self).?;
 }

@@ -1520,10 +1520,12 @@ pub const Tui = struct {
     /// Shows a new selection in the transcript. Takes ownership of the
     /// model name.
     fn select(self: *Tui, selection: protocol.Selection) !void {
+        defer self.gpa.free(selection.agent);
         const session = if (self.session) |*session| session else {
             self.gpa.free(selection.model);
             return;
         };
+        if (!std.mem.eql(u8, selection.agent, session.id)) return self.gpa.free(selection.model);
         self.gpa.free(session.model);
         session.model = selection.model;
         session.level = selection.level;
@@ -1768,11 +1770,7 @@ pub const Tui = struct {
                 switch (answered.reply.answer) {
                     .select => |index| {
                         const items = self.dialogs.top().?.dialog.body.select.items;
-                        const name = try self.gpa.dupe(u8, items[index].label);
-                        if (!self.canRequest() or !self.request(.{ .set_model = name }, null)) {
-                            self.gpa.free(name);
-                            try self.notify(busy);
-                        }
+                        try self.setModel(items[index].label);
                     },
                     else => {},
                 }
@@ -1783,7 +1781,7 @@ pub const Tui = struct {
                     .select => |index| {
                         const items = self.dialogs.top().?.dialog.body.select.items;
                         if (std.meta.stringToEnum(protocol.Level, items[index].label)) |level| {
-                            try self.tryRequest(.{ .set_thinking = level });
+                            try self.setThinking(level);
                         }
                     },
                     else => {},
@@ -2140,11 +2138,30 @@ pub const Tui = struct {
         const at = for (choices, 0..) |choice, index| {
             if (std.mem.eql(u8, choice.name, session.model)) break index;
         } else choices.len - 1;
-        const name = try self.gpa.dupe(u8, choices[(at + 1) % choices.len].name);
-        if (!self.canRequest() or !self.request(.{ .set_model = name }, null)) {
-            self.gpa.free(name);
-            try self.notify(busy);
-        }
+        try self.setModel(choices[(at + 1) % choices.len].name);
+    }
+
+    /// Selects the model named `name` for the session's agent.
+    fn setModel(self: *Tui, name: []const u8) !void {
+        const session = self.session orelse return;
+        const agent = try self.gpa.dupe(u8, session.id);
+        const model = self.gpa.dupe(u8, name) catch |err| {
+            self.gpa.free(agent);
+            return err;
+        };
+        if (self.canRequest() and self.request(.{ .set_model = .{ .agent = agent, .model = model } }, null)) return;
+        self.gpa.free(agent);
+        self.gpa.free(model);
+        try self.notify(busy);
+    }
+
+    /// Selects `level` for the session's agent.
+    fn setThinking(self: *Tui, level: protocol.Level) !void {
+        const session = self.session orelse return;
+        const agent = try self.gpa.dupe(u8, session.id);
+        if (self.canRequest() and self.request(.{ .set_thinking = .{ .agent = agent, .level = level } }, null)) return;
+        self.gpa.free(agent);
+        try self.notify(busy);
     }
 
     /// Cycles to the next supported thinking level, wrapping to the first.
@@ -2156,7 +2173,7 @@ pub const Tui = struct {
         } else return;
         if (levels.len < 2) return;
         const at = std.mem.findScalar(protocol.Level, levels, current) orelse levels.len - 1;
-        try self.tryRequest(.{ .set_thinking = levels[(at + 1) % levels.len] });
+        try self.setThinking(levels[(at + 1) % levels.len]);
     }
 
     fn runUiAction(self: *Tui, name: []const u8, args: []const u8) !KeyResult {
@@ -3094,7 +3111,7 @@ test "ctrl+l opens the model picker, which sets the model it picks" {
     choices[0] = .{ .name = try dupe("fake/a") };
     choices[1] = .{ .name = try dupe("fake/b") };
     tui.session.?.models = choices;
-    try harness.apply(.{ .selection = .{ .model = try dupe("fake/a"), .level = null } });
+    try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("fake/a"), .level = null } });
 
     const sent = harness.sent.requests.items.len;
     try testing.expect(try tui.handle(ctrl('l')));
@@ -3102,7 +3119,7 @@ test "ctrl+l opens the model picker, which sets the model it picks" {
     try testing.expectEqual(@as(u32, 0), tui.dialogs.open.items[0].state.list.selected);
     try harness.key(vaxis.Key.down);
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqualStrings("fake/b", lastMethod(&harness).set_model);
+    try testing.expectEqualStrings("fake/b", lastMethod(&harness).set_model.model);
     try harness.respond(.ok);
     try testing.expect(tui.dialogs.isEmpty());
 
@@ -3145,7 +3162,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     const choices = try gpa.alloc(protocol.Session.Choice, 1);
     choices[0] = .{ .name = try dupe("fake/a"), .levels = levels };
     tui.session.?.models = choices;
-    try harness.apply(.{ .selection = .{ .model = try dupe("fake/a"), .level = .medium } });
+    try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("fake/a"), .level = .medium } });
     try harness.apply(.{ .actions = try actions.copyList(gpa, &.{
         actions.compact,
         .{ .name = "bash.background", .label = "Run in background" },
@@ -3200,7 +3217,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try testing.expectEqual(@as(u32, 1), tui.dialogs.top().?.state.list.selected);
     try harness.key(vaxis.Key.down);
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqual(protocol.Level.high, lastMethod(&harness).set_thinking);
+    try testing.expectEqual(protocol.Level.high, lastMethod(&harness).set_thinking.level);
     try harness.respond(.ok);
 
     // New session sends new_session.
@@ -3463,7 +3480,7 @@ test "ctrl+t and ctrl+p cycle reasoning level and model with wraparound" {
     choices[0] = .{ .name = try dupe("fake/a"), .levels = try gpa.dupe(protocol.Level, &.{ .low, .high }) };
     choices[1] = .{ .name = try dupe("fake/b") };
     tui.session.?.models = choices;
-    try harness.apply(.{ .selection = .{ .model = try dupe("fake/a"), .level = .low } });
+    try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("fake/a"), .level = .low } });
     const last = struct {
         fn of(h: *Harness) protocol.Request.Method {
             return h.sent.requests.items[h.sent.requests.items.len - 1].method;
@@ -3471,23 +3488,23 @@ test "ctrl+t and ctrl+p cycle reasoning level and model with wraparound" {
     };
 
     try testing.expect(try tui.handle(ctrl('t')));
-    try testing.expectEqual(protocol.Level.high, last.of(&harness).set_thinking);
+    try testing.expectEqual(protocol.Level.high, last.of(&harness).set_thinking.level);
     try harness.respond(.ok);
-    try harness.apply(.{ .selection = .{ .model = try dupe("fake/a"), .level = .high } });
+    try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("fake/a"), .level = .high } });
     try testing.expect(try tui.handle(ctrl('t')));
-    try testing.expectEqual(protocol.Level.low, last.of(&harness).set_thinking);
+    try testing.expectEqual(protocol.Level.low, last.of(&harness).set_thinking.level);
     try harness.respond(.ok);
 
     try testing.expect(try tui.handle(ctrl('p')));
-    try testing.expectEqualStrings("fake/b", last.of(&harness).set_model);
+    try testing.expectEqualStrings("fake/b", last.of(&harness).set_model.model);
     try harness.respond(.ok);
-    try harness.apply(.{ .selection = .{ .model = try dupe("fake/b"), .level = null } });
+    try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("fake/b"), .level = null } });
     // A model without reasoning has no level to step to.
     const sent = harness.sent.requests.items.len;
     try testing.expect(try tui.handle(ctrl('t')));
     try testing.expectEqual(sent, harness.sent.requests.items.len);
     try testing.expect(try tui.handle(ctrl('p')));
-    try testing.expectEqualStrings("fake/a", last.of(&harness).set_model);
+    try testing.expectEqualStrings("fake/a", last.of(&harness).set_model.model);
     try harness.respond(.ok);
 
     // A new list of models takes the place of the one of the session.
@@ -3496,8 +3513,19 @@ test "ctrl+t and ctrl+p cycle reasoning level and model with wraparound" {
     next[1] = .{ .name = try dupe("fake/c") };
     try harness.apply(.{ .models = next });
     try testing.expect(try tui.handle(ctrl('p')));
-    try testing.expectEqualStrings("fake/c", last.of(&harness).set_model);
+    try testing.expectEqualStrings("fake/c", last.of(&harness).set_model.model);
     try harness.respond(.ok);
+}
+
+test "a selection for another agent changes nothing" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try harness.apply(.{ .selection = .{ .agent = try dupe("call-1"), .model = try dupe("kimi"), .level = .high } });
+    try testing.expectEqualStrings("fake", tui.session.?.model);
+    try testing.expectEqual(0, tui.transcript.items.items.len);
 }
 
 test "a new selection shows as a notice" {
@@ -3508,14 +3536,14 @@ test "a new selection shows as a notice" {
     try testing.expectEqualStrings("fake", tui.session.?.model);
     try testing.expectEqual(null, tui.session.?.level);
 
-    try harness.apply(.{ .selection = .{ .model = try dupe("kimi"), .level = .high } });
+    try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("kimi"), .level = .high } });
     try testing.expectEqualStrings("kimi", tui.session.?.model);
     try testing.expectEqual(protocol.Level.high, tui.session.?.level.?);
     const first = tui.transcript.items.items[0].notice;
     try testing.expectEqual(protocol.Notice.Kind.info, first.kind);
     try testing.expectEqualStrings("kimi • high", first.text);
 
-    try harness.apply(.{ .selection = .{ .model = try dupe("plain"), .level = null } });
+    try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("plain"), .level = null } });
     try testing.expectEqualStrings("plain", tui.session.?.model);
     try testing.expectEqual(null, tui.session.?.level);
     try testing.expectEqualStrings("plain", tui.transcript.items.items[1].notice.text);

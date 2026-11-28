@@ -45,7 +45,11 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
                 .actions = attach.actions,
             });
         },
-        .submit, .set_model, .subscribe, .unsubscribe => |text| {
+        .set_model => |selected| {
+            try json.objectField("params");
+            try json.write(selected);
+        },
+        .submit, .subscribe, .unsubscribe => |text| {
             try json.objectField("params");
             try json.write(text);
         },
@@ -69,9 +73,9 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(check);
         },
-        .set_thinking => |level| {
+        .set_thinking => |selected| {
             try json.objectField("params");
-            try json.write(level);
+            try json.write(selected);
         },
         .detach, .interrupt, .new_session, .restart, .stop => {},
     }
@@ -121,7 +125,11 @@ pub fn readRequest(
             .submit = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
         },
         .set_model => .{
-            .set_model = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
+            .set_model = try own(
+                @FieldType(Request.Method, "set_model"),
+                gpa,
+                try fromValue(@FieldType(Request.Method, "set_model"), arena, envelope.params),
+            ),
         },
         .subscribe => .{
             .subscribe = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
@@ -130,7 +138,11 @@ pub fn readRequest(
             .unsubscribe = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
         },
         .set_thinking => .{
-            .set_thinking = try fromValue(protocol.Level, arena, envelope.params),
+            .set_thinking = try own(
+                @FieldType(Request.Method, "set_thinking"),
+                gpa,
+                try fromValue(@FieldType(Request.Method, "set_thinking"), arena, envelope.params),
+            ),
         },
         .run_action => .{
             .run_action = try own(
@@ -600,8 +612,8 @@ test "every message is one line and reads back as the same message" {
         .{ .notice = .{ .kind = .info, .text = "kimi" } },
         .{ .session = .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir" } },
         .{ .session = .{ .id = "", .cwd = "/" } },
-        .{ .selection = .{ .model = "kimi", .level = .off } },
-        .{ .selection = .{ .model = "plain", .level = null } },
+        .{ .selection = .{ .agent = "20260102T030405-0123abcd", .model = "kimi", .level = .off } },
+        .{ .selection = .{ .agent = "call-1/call-2", .model = "plain", .level = null } },
         .{
             .bindings = &.{
                 .{ .key = "ctrl+y", .action = "tui:copy_to_prompt", .args = "{\"as\":\"rendered\"}" },
@@ -720,10 +732,10 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 2, .method = .{ .submit = tricky } },
         .{ .id = 3, .method = .{ .submit = "" } },
         .{ .id = 4, .method = .interrupt },
-        .{ .id = 5, .method = .{ .set_model = "kimi-k2.6" } },
+        .{ .id = 5, .method = .{ .set_model = .{ .agent = "call-1", .model = "kimi-k2.6" } } },
         .{ .id = 5, .method = .{ .subscribe = "20260102T030405-0123abcd" } },
         .{ .id = 5, .method = .{ .unsubscribe = "" } },
-        .{ .id = 15, .method = .{ .set_thinking = .high } },
+        .{ .id = 15, .method = .{ .set_thinking = .{ .agent = "", .level = .high } } },
         .{
             .id = 20,
             .method = .{ .run_action = .{ .name = "compact", .args = .{ .text = "{\"instructions\":\"short\"}" } } },
@@ -758,7 +770,7 @@ test "every request is one line and reads back as the same request" {
                 try testing.expectEqualDeep(request.method.attach.actions, attach.actions);
             },
             .submit => |text| try testing.expectEqualStrings(request.method.submit, text),
-            .set_model => |name| try testing.expectEqualStrings(request.method.set_model, name),
+            .set_model => |selected| try testing.expectEqualDeep(request.method.set_model, selected),
             .subscribe => |id| try testing.expectEqualStrings(request.method.subscribe, id),
             .unsubscribe => |id| try testing.expectEqualStrings(request.method.unsubscribe, id),
             .run_action => |action| try testing.expectEqualDeep(request.method.run_action, action),
@@ -766,7 +778,7 @@ test "every request is one line and reads back as the same request" {
             .dialog_reply => |reply| try testing.expectEqualDeep(request.method.dialog_reply, reply),
             .list_sessions => |params| try testing.expectEqual(request.method.list_sessions.all, params.all),
             .switch_session => |target| try testing.expectEqualDeep(request.method.switch_session, target),
-            .set_thinking => |level| try testing.expectEqual(request.method.set_thinking, level),
+            .set_thinking => |selected| try testing.expectEqualDeep(request.method.set_thinking, selected),
             .detach, .interrupt, .new_session, .restart, .stop => {},
         }
     }

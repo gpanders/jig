@@ -147,8 +147,9 @@ pub const Core = struct {
         spawn: *Spawn,
         /// An event for the model. The loop owns it.
         wake: provider.Event,
-        /// `choose` changed the selection.
-        chosen,
+        /// `choose` changed the selection of the agent with this id, which
+        /// the loop owns.
+        chosen: []const u8,
         /// The key bindings changed.
         rebound,
         /// Extensions published values.
@@ -592,29 +593,46 @@ pub const Core = struct {
         };
     }
 
-    pub const ChooseError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
+    pub const ChooseError = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
 
-    /// Selects `model`, `level` or both for the root session from any
-    /// task. Updates `current` immediately and notifies the attached UIs.
-    /// Clamps `level` to the nearest level supported by the model.
-    pub fn choose(self: *Core, model: ?[]const u8, level: ?models.Level) ChooseError!void {
-        {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            var selected = self.root.selection;
-            if (model) |name| {
-                const index = models.indexOf(self.models, name) orelse
-                    return if (models.count(self.models, name) > 1) error.AmbiguousModel else error.UnknownModel;
-                if (self.models[index].pending) return error.UnknownModel;
-                if (self.providerOf(&self.models[index]) == null) return error.ProviderUnavailable;
-                selected.model = @intCast(index);
-            }
-            if (selected.isNone()) return error.NoModel;
-            if (level) |wanted| selected.wanted = wanted;
-            selected.level = models.clamp(&self.models[selected.model], selected.wanted);
-            self.root.selection = selected;
+    /// Selects `model`, `level` or both for the agent with the id `agent`
+    /// from any task. Its next request uses them, and the attached UIs
+    /// learn of them. Clamps `level` to the nearest level supported by the
+    /// model.
+    pub fn choose(self: *Core, agent: []const u8, model: ?[]const u8, level: ?models.Level) ChooseError!void {
+        _ = try self.pick(agent, model, level);
+        const id = self.gpa.dupe(u8, agent) catch return;
+        self.events.putUncancelable(self.io, .{ .chosen = id }) catch unreachable;
+    }
+
+    /// Selects `model`, `level` or both for the agent with the id `agent`
+    /// from any task, as `choose` does, but tells no UI.
+    pub fn pick(self: *Core, agent: []const u8, model: ?[]const u8, level: ?models.Level) ChooseError!Selection {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return error.UnknownAgent;
+        var selected = session.selection;
+        if (model) |name| {
+            const index = models.indexOf(self.models, name) orelse
+                return if (models.count(self.models, name) > 1) error.AmbiguousModel else error.UnknownModel;
+            if (self.models[index].pending) return error.UnknownModel;
+            if (self.providerOf(&self.models[index]) == null) return error.ProviderUnavailable;
+            selected.model = @intCast(index);
         }
-        self.events.putUncancelable(self.io, .chosen) catch unreachable;
+        if (selected.isNone()) return error.NoModel;
+        if (level) |wanted| selected.wanted = wanted;
+        selected.level = models.clamp(&self.models[selected.model], selected.wanted);
+        session.selection = selected;
+        return selected;
+    }
+
+    /// The session of the agent with the id `agent`. The caller holds
+    /// `status_lock`.
+    pub fn sessionWith(self: *Core, agent: []const u8) ?*Session {
+        for (self.sessions.items) |session| {
+            if (std.mem.eql(u8, session.agentId(), agent)) return session;
+        }
+        return null;
     }
 
     /// Makes `entries` the models that can be selected, from any task. The
@@ -717,7 +735,8 @@ pub const Core = struct {
             .dialog_open => |open| open.dialog.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
             .ending => |prompts| for (prompts.items()) |prompt| self.gpa.free(prompt),
-            .done, .run, .calls_ended, .end, .chosen, .rebound, .published, .started => {},
+            .chosen => |agent| self.gpa.free(agent),
+            .done, .run, .calls_ended, .end, .rebound, .published, .started => {},
             .spawn => |spawned| spawned.ended.set(self.io),
             .sessions_listed => |listed| switch (listed.result) {
                 .ok => |list| journal.freeSummaries(self.gpa, list),
@@ -1645,8 +1664,8 @@ test "a UI that attaches later gets the selection and the usage of the session" 
     try harness.core.fillUsage(arena_state.allocator(), &status);
     try testing.expectEqual(@as(u64, 7), status.usage.input);
 
-    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
-    try harness.core.choose("narrow", .low);
+    _ = try harness.setModel("plain");
+    try harness.core.choose(harness.core.session_id, "narrow", .low);
     try harness.log.waitFor(.selection, 2);
 
     try harness.send(.detach);
@@ -1668,6 +1687,7 @@ const Answered = enum {
     incompatible,
     refused,
     unknown_model,
+    unknown_agent,
     no_model,
     busy,
     restart_failed,
@@ -1889,6 +1909,20 @@ const Harness = struct {
             message.deinit(testing.allocator);
             return error.Closed;
         }
+    }
+
+    /// Selects a model for the root session.
+    fn setModel(self: *Harness, name: []const u8) !Answered {
+        const agent = try testing.allocator.dupe(u8, self.core.session_id);
+        errdefer testing.allocator.free(agent);
+        return self.roundTrip(.{ .set_model = .{ .agent = agent, .model = try testing.allocator.dupe(u8, name) } });
+    }
+
+    /// Selects a level for the root session.
+    fn setThinking(self: *Harness, level: protocol.Level) !Answered {
+        return self.roundTrip(
+            .{ .set_thinking = .{ .agent = try testing.allocator.dupe(u8, self.core.session_id), .level = level } },
+        );
     }
 
     /// Interrupts the core and waits until the abort reaches the running prompt.
@@ -3757,7 +3791,7 @@ test "tool call metadata includes session, model, level and agent" {
     try harness.run("go");
     const first = harness.request(1).messages;
     try testing.expectEqualStrings(session_id ++ " fake/wide high default", first[first.len - 1].tool_result.text);
-    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
+    _ = try harness.setModel("plain");
     try harness.run("again");
     const second = harness.request(3).messages;
     try testing.expectEqualStrings(session_id ++ " fake/plain none default", second[second.len - 1].tool_result.text);
@@ -3879,7 +3913,7 @@ test "idle restart runs hook with selection and reports failure" {
 
     // The model that was selected last and the level that the user asked
     // for, also when no prompt used them.
-    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
+    _ = try harness.setModel("plain");
     try testing.expectEqual(.ok, try harness.roundTrip(.restart));
 
     try restart.called.waitTimeout(
@@ -5646,20 +5680,20 @@ test "an agent with no model of its own runs on its parent's model and level" {
     try testing.expectEqualStrings("narrow", harness.request(2).model);
     try testing.expectEqual(models.Level.low, harness.request(2).level);
 
-    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
+    _ = try harness.setModel("plain");
     try harness.run("again");
     try testing.expectEqualStrings("plain", harness.request(5).model);
     try testing.expectEqualStrings("plain", harness.request(6).model);
 }
 
-test "a subagent keeps its model when the root's selection changes" {
+test "a choice for a subagent changes only that subagent's model" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const Pick = struct {
         var core: *Core = undefined;
         fn execute(_: *const tools.Tool, _: tools.Context, _: std.mem.Allocator, _: []const u8) tools.Result {
-            core.choose("plain", null) catch unreachable;
+            core.choose("call-1", "plain", null) catch unreachable;
             return .{ .text = "picked" };
         }
     };
@@ -5695,8 +5729,8 @@ test "a subagent keeps its model when the root's selection changes" {
 
     try harness.run("go");
     try testing.expectEqualStrings("wide", harness.request(1).model);
-    try testing.expectEqualStrings("wide", harness.request(2).model);
-    try testing.expectEqualStrings("plain", harness.request(3).model);
+    try testing.expectEqualStrings("plain", harness.request(2).model);
+    try testing.expectEqualStrings("wide", harness.request(3).model);
 }
 
 test "a subagent with the agent tool starts a subagent above the depth limit" {
@@ -6731,7 +6765,7 @@ test "replaceModels keeps selection by full name and notifies UI of selectable m
     var harness: Harness = undefined;
     try harness.initModels(&.{.{ .text = &.{"hi"} }}, &catalog_models, .high);
     defer harness.deinit();
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "b") }));
+    try testing.expectEqual(.ok, try harness.setModel("b"));
 
     const next = [_]models.Entry{
         .{ .name = "c", .id = "c", .provider = "fake", .max_output = 0 },
@@ -6746,7 +6780,7 @@ test "replaceModels keeps selection by full name and notifies UI of selectable m
     try testing.expectEqualStrings("fake/b", names[2]);
     try testing.expectEqualStrings("fake/b", harness.core.current().model);
     try testing.expectEqual(models.Level.high, harness.core.current().level);
-    try testing.expectError(error.UnknownModel, harness.core.choose("later", null));
+    try testing.expectError(error.UnknownModel, harness.core.choose(harness.core.session_id, "later", null));
 
     try harness.run("go");
     try testing.expectEqualStrings("b", harness.request(0).model);
@@ -6765,8 +6799,8 @@ test "core without a model refuses work until models arrive" {
 
     try testing.expectEqualStrings("", harness.core.current().model);
     try testing.expectEqual(.no_model, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "go") }));
-    try testing.expectEqual(.no_model, try harness.roundTrip(.{ .set_thinking = .high }));
-    try testing.expectError(error.NoModel, harness.core.choose(null, .high));
+    try testing.expectEqual(.no_model, try harness.setThinking(.high));
+    try testing.expectError(error.NoModel, harness.core.choose(harness.core.session_id, null, .high));
     try testing.expect(!harness.core.trigger(actions.compact.name));
 
     try replaceWith(arena, harness.core, &catalog_models, "fake/b");
@@ -7100,17 +7134,35 @@ test "attach answers with the reasoning level of a model that reasons" {
     try testing.expectEqual(models.Level.high, session.level.?);
 }
 
+test "a selection for an agent that does not run fails" {
+    var harness: Harness = undefined;
+    try harness.initModels(&.{}, &choices, .high);
+    defer harness.deinit();
+
+    const agent = try testing.allocator.dupe(u8, "call-9");
+    const model = try testing.allocator.dupe(u8, "plain");
+    try testing.expectEqual(
+        .unknown_agent,
+        try harness.roundTrip(.{ .set_model = .{ .agent = agent, .model = model } }),
+    );
+    const other = try testing.allocator.dupe(u8, "call-9");
+    try testing.expectEqual(
+        .unknown_agent,
+        try harness.roundTrip(.{ .set_thinking = .{ .agent = other, .level = .low } }),
+    );
+}
+
 test "set_thinking selects the level, or the nearest one that the model supports" {
     var harness: Harness = undefined;
     try harness.initModels(&.{}, &choices, .high);
     defer harness.deinit();
 
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .set_thinking = .off }));
+    try testing.expectEqual(.ok, try harness.setThinking(.off));
     try expectSelection(&harness, "fake/wide", .off);
-    _ = try harness.roundTrip(.{ .set_thinking = .low });
+    _ = try harness.setThinking(.low);
     try expectSelection(&harness, "fake/wide", .low);
     // Wide has no medium, so it reasons at high.
-    _ = try harness.roundTrip(.{ .set_thinking = .medium });
+    _ = try harness.setThinking(.medium);
     try expectSelection(&harness, "fake/wide", .high);
 }
 
@@ -7141,9 +7193,9 @@ test "non-reasoning model stays off while preserving requested level for later m
     try harness.initModels(&.{}, &choices, .low);
     defer harness.deinit();
 
-    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
+    _ = try harness.setModel("plain");
     try expectSelection(&harness, "fake/plain", null);
-    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "narrow") });
+    _ = try harness.setModel("narrow");
     try expectSelection(&harness, "fake/narrow", .low);
 }
 
@@ -7152,24 +7204,24 @@ test "model selection accepts full or short name and rejects unknown or unavaila
     try harness.initModels(&.{}, &choices, .high);
     defer harness.deinit();
 
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "narrow") }));
+    try testing.expectEqual(.ok, try harness.setModel("narrow"));
     try expectSelection(&harness, "fake/narrow", .medium);
 
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "fake/plain") }));
+    try testing.expectEqual(.ok, try harness.setModel("fake/plain"));
     try expectSelection(&harness, "fake/plain", null);
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "narrow") }));
+    try testing.expectEqual(.ok, try harness.setModel("narrow"));
 
     try testing.expectEqual(
         .unknown_model,
-        try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "nope") }),
+        try harness.setModel("nope"),
     );
     try testing.expectEqual(
         .unknown_model,
-        try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "away/narrow") }),
+        try harness.setModel("away/narrow"),
     );
     try testing.expectEqual(
         .unknown_model,
-        try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "away") }),
+        try harness.setModel("away"),
     );
     try testing.expectEqual(@as(usize, 3), harness.log.count(.selection));
     try expectSelection(&harness, "fake/narrow", .medium);
@@ -7180,19 +7232,19 @@ test "external model choice notifies UI and applies to next request" {
     try harness.initModels(&.{.{ .text = &.{"a"} }}, &choices, .high);
     defer harness.deinit();
 
-    try harness.core.choose("narrow", null);
+    try harness.core.choose(harness.core.session_id, "narrow", null);
     // Seen at once by the one that chose.
     try testing.expectEqualStrings("fake/narrow", harness.core.current().model);
     try testing.expectEqual(models.Level.medium, harness.core.current().level);
     try harness.log.waitFor(.selection, 1);
     try expectSelection(&harness, "fake/narrow", .medium);
 
-    try harness.core.choose(null, .low);
+    try harness.core.choose(harness.core.session_id, null, .low);
     try harness.log.waitFor(.selection, 2);
     try expectSelection(&harness, "fake/narrow", .low);
 
-    try testing.expectError(error.UnknownModel, harness.core.choose("nope", null));
-    try testing.expectError(error.ProviderUnavailable, harness.core.choose("away", null));
+    try testing.expectError(error.UnknownModel, harness.core.choose(harness.core.session_id, "nope", null));
+    try testing.expectError(error.ProviderUnavailable, harness.core.choose(harness.core.session_id, "away", null));
     try testing.expectEqualStrings("fake/narrow", harness.core.current().model);
 
     try harness.run("go");
@@ -7200,7 +7252,7 @@ test "external model choice notifies UI and applies to next request" {
     try testing.expectEqual(models.Level.low, harness.request(0).level);
 
     // The level that was chosen comes back with a model that has it.
-    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "wide") });
+    _ = try harness.setModel("wide");
     try expectSelection(&harness, "fake/wide", .low);
 }
 
@@ -7214,8 +7266,8 @@ test "a change during a request applies from the next request of the same prompt
 
     try harness.submit("go");
     try harness.log.waitFor(.text_delta, 1);
-    _ = try harness.roundTrip(.{ .set_thinking = .off });
-    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "narrow") });
+    _ = try harness.setThinking(.off);
+    _ = try harness.setModel("narrow");
     harness.script.release();
     try harness.log.waitForRunEnds(1);
 

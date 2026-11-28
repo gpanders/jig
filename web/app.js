@@ -349,7 +349,11 @@ function handle(message) {
       add({ kind: "event", node: el("div", "item event", `${params.source}: ${params.text}`) });
       break;
     case "session": session = { ...session, ...params }; renderHeader(); break;
-    case "selection": selection = params; renderHeader(); break;
+    case "selection":
+      if (params.agent !== (session?.id ?? "")) break;
+      selection = params;
+      renderHeader();
+      break;
     case "models": models = params; renderHeader(); break;
     case "usage": usage = params; renderUsage(); break;
     case "actions": renderActions(params); break;
@@ -412,8 +416,8 @@ $("prompt").addEventListener("keydown", (event) => {
   request("submit", text);
   $("prompt").value = "";
 });
-$("model").onchange = (event) => request("set_model", event.target.value);
-$("level").onchange = (event) => request("set_thinking", event.target.value);
+$("model").onchange = (event) => request("set_model", { agent: session.id ?? "", model: event.target.value });
+$("level").onchange = (event) => request("set_thinking", { agent: session.id ?? "", level: event.target.value });
 $("new-session").onclick = () => request("new_session");
 $("list-sessions").onclick = listSessions;
 $("restart").onclick = () => request("restart", undefined, (result, error) => !error && attach());
