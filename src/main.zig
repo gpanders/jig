@@ -2405,7 +2405,6 @@ test {
     _ = @import("agent/agent.zig");
     _ = @import("agent/Outbox.zig");
     _ = @import("agent/Loop.zig");
-    _ = @import("agent/Doorbell.zig");
     _ = @import("agent/Run.zig");
     _ = @import("child.zig");
     _ = @import("denials.zig");
@@ -2449,7 +2448,6 @@ test {
     _ = @import("tui/chrome.zig");
     _ = @import("tui/view/row.zig");
     _ = @import("tui/view/dialog.zig");
-    _ = @import("tui/view/Prompt.zig");
     _ = @import("tui/view/root.zig");
     _ = @import("tui/view/testing.zig");
     _ = @import("tui/view/text.zig");
