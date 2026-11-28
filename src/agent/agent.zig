@@ -28,7 +28,7 @@ const compaction = @import("../compaction.zig");
 const subagents = @import("../subagents.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
-const UiSink = protocol.Sink(protocol.Message, .blocking);
+pub const UiSink = protocol.Sink(protocol.Message, .blocking);
 
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
@@ -1883,7 +1883,7 @@ test "a text reply streams while a run is active" {
         harness.log.events.items[0].response,
     );
     try testing.expect(harness.log.events.items[1].status.run.?.started_ms >= before);
-    try testing.expectEqual(null, harness.log.events.getLast().status.run);
+    try testing.expectEqual(null, harness.log.events.last().?.status.run);
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
 }
 
@@ -2756,7 +2756,7 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
 
     try harness.sendFrom(second.sink(), .{ .subscribe = try testing.allocator.dupe(u8, "nobody") });
     try second.waitFor(.response, 3);
-    try testing.expectEqual(.unknown_agent, second.events.getLast().response.outcome.err.code);
+    try testing.expectEqual(.unknown_agent, second.events.last().?.response.outcome.err.code);
     try harness.subscribeFrom(second.sink());
     try second.waitFor(.replay_end, 1);
     try testing.expectEqual(1, second.count(.user_message));

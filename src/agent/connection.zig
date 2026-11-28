@@ -7,8 +7,6 @@ const protocol = @import("../protocol.zig");
 const agent = @import("agent.zig");
 const Outbox = @import("Outbox.zig");
 
-const UiSink = protocol.Sink(protocol.Message, .blocking);
-
 /// The core's handle on a connection: an outbox that never blocks, and a
 /// serial that no other connection of the core shares.
 pub const Peer = struct {
@@ -58,7 +56,7 @@ pub const Connection = struct {
     /// free. `close` ends it.
     pub fn open(
         core: *agent.Core,
-        ui: UiSink,
+        ui: Outbox.UiSink,
         hangup: ?Hangup,
     ) error{ OutOfMemory, ConcurrencyUnavailable }!*Connection {
         const gpa = core.gpa;

@@ -633,7 +633,7 @@ fn refreshCustomActions(self: *Scheduler) void {
 /// call, then `recall` and `interrupt` or `compact`.
 fn coreAvailable(self: *Scheduler, buffer: []actions.Available) []const actions.Available {
     var count: usize = 0;
-    if (self.calls.getLastOrNull()) |call| for (call.actions) |action| {
+    if (self.calls.last()) |call| for (call.actions) |action| {
         if (count == buffer.len - 2) break;
         buffer[count] = action;
         count += 1;
@@ -731,7 +731,7 @@ fn runAction(self: *Scheduler, name: []const u8, args_json: []const u8) bool {
         if (self.running or self.stopping or self.selection().isNone()) return false;
         return self.startCompact(args_json);
     }
-    const call = self.calls.getLastOrNull() orelse return false;
+    const call = self.calls.last() orelse return false;
     for (call.actions, 0..) |action, index| {
         if (!std.mem.eql(u8, action.name, name)) continue;
         const put = core.actions.putUncancelable(core.io, &.{@intCast(index)}, 0) catch 0;

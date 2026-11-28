@@ -127,7 +127,7 @@ pub const Block = struct {
             try json.write(self.start);
             try json.objectField("len");
             try json.write(self.len);
-            if (!std.meta.eql(self.style, Style{})) {
+            if (!std.meta.eql(self.style, .{})) {
                 try json.objectField("style");
                 try json.write(self.style);
             }
