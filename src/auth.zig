@@ -4,6 +4,8 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+
+const oauth = @import("oauth.zig");
 const config = @import("config.zig");
 
 const Allocator = std.mem.Allocator;
@@ -28,23 +30,49 @@ pub const default_sources = [_]Source{
 
 /// One entry of the credential file.
 pub const Stored = struct {
-    type: Kind,
-    /// For `api_key`.
-    key: ?[]const u8 = null,
-    /// For `oauth`.
-    access: ?[]const u8 = null,
-    refresh: ?[]const u8 = null,
-    /// Expiry timestamp in milliseconds since the Unix epoch.
-    expires: ?i64 = null,
-    issuer: ?[]const u8 = null,
-    resource: ?[]const u8 = null,
-    token_endpoint: ?[]const u8 = null,
-    client_id: ?[]const u8 = null,
-    client_secret: ?[]const u8 = null,
-    token_auth_method: ?[]const u8 = null,
-    scope: ?[]const u8 = null,
+    kind: Kind,
 
-    pub const Kind = enum { api_key, oauth };
+    pub const Kind = union(enum) {
+        key: []const u8,
+        oauth: oauth.Grant,
+    };
+
+    pub fn jsonStringify(self: Stored, json: *std.json.Stringify) std.json.Stringify.Error!void {
+        try json.beginObject();
+        try json.objectField("type");
+        try json.write(@tagName(self.kind));
+        switch (self.kind) {
+            .key => |key| {
+                try json.objectField("key");
+                try json.write(key);
+            },
+            .oauth => |grant| {
+                try json.objectField("oauth");
+                try json.write(grant);
+            },
+        }
+        try json.endObject();
+    }
+
+    const Flat = struct {
+        type: std.meta.Tag(Kind),
+        key: ?[]const u8 = null,
+        oauth: ?oauth.Grant = null,
+    };
+
+    pub fn jsonParse(
+        gpa: Allocator,
+        source: anytype,
+        options: std.json.ParseOptions,
+    ) std.json.ParseError(@TypeOf(source.*))!Stored {
+        const flat = try std.json.innerParse(Flat, gpa, source, options);
+        return .{
+            .kind = switch (flat.type) {
+                .key => .{ .key = flat.key orelse return error.MissingField },
+                .oauth => .{ .oauth = flat.oauth orelse return error.MissingField },
+            },
+        };
+    }
 };
 
 /// The credential file: entries by provider name.
@@ -207,13 +235,13 @@ fn resolveOne(
     source: Source,
 ) Allocator.Error!config.Credential {
     if (source.command) |line| return run(arena, io, options, provider, line);
-    if (options.store.map.get(provider)) |stored| switch (stored.type) {
-        .api_key => if (stored.key) |key| return .{ .provider = provider, .token = key },
-        .oauth => if (stored.access) |access| {
-            if (stored.expires) |expires| if (expires <= options.now_ms) {
+    if (options.store.map.get(provider)) |stored| switch (stored.kind) {
+        .key => |key| return .{ .provider = provider, .token = key },
+        .oauth => |grant| {
+            if (grant.expires) |expires| if (expires <= options.now_ms) {
                 return problem(arena, provider, "its OAuth token expired; run `jig auth login {s}`", .{provider});
             };
-            return .{ .provider = provider, .token = access };
+            return .{ .provider = provider, .token = grant.access };
         },
     };
     if (source.env) |name| {
@@ -351,7 +379,7 @@ pub fn command(
         try out.writeAll("no key given; nothing is stored\n");
         return 1;
     }
-    try store.map.put(arena, try arena.dupe(u8, provider), .{ .type = .api_key, .key = try arena.dupe(u8, key) });
+    try store.map.put(arena, try arena.dupe(u8, provider), .{ .kind = .{ .key = try arena.dupe(u8, key) } });
     try save(arena, io, path, store);
     try out.print("stored the key of {s} in {s}\n", .{ provider, path });
     return 0;
@@ -386,10 +414,45 @@ test "credential resolution prioritizes command over file over env var" {
     try env.put("EMPTY", "");
 
     var store: Store = .{};
-    try store.map.put(arena, "commanded", .{ .type = .api_key, .key = "from-file" });
-    try store.map.put(arena, "filed", .{ .type = .api_key, .key = "from-file" });
-    try store.map.put(arena, "only-file", .{ .type = .oauth, .access = "access", .refresh = "r", .expires = 2000 });
-    try store.map.put(arena, "expired", .{ .type = .oauth, .access = "old", .expires = 1000 });
+    try store.map.put(
+        arena,
+        "commanded",
+        .{
+            .kind = .{
+                .key = "from-file",
+            },
+        },
+    );
+    try store.map.put(
+        arena,
+        "filed",
+        .{
+            .kind = .{
+                .key = "from-file",
+            },
+        },
+    );
+    try store.map.put(arena, "only-file", .{
+        .kind = .{
+            .oauth = .{
+                .access = "access",
+                .refresh = "r",
+                .expires = 2000,
+            },
+        },
+    });
+    try store.map.put(
+        arena,
+        "expired",
+        .{
+            .kind = .{
+                .oauth = .{
+                    .access = "old",
+                    .expires = 1000,
+                },
+            },
+        },
+    );
 
     const credentials = try resolve(arena, testing.io, .{
         .sources = &.{
@@ -454,6 +517,59 @@ test "a command that fails, prints nothing or takes too long gives a problem and
     try expectProblem(timed_out, "slow", "its auth command did not end within 0.1 seconds", false);
 }
 
+test "credential file entries are flat objects with a type field" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
+    const path = try Io.Dir.path.join(arena, &.{ root, "auth.json" });
+
+    var store: Store = .{};
+    try store.map.put(arena, "key", .{ .kind = .{ .key = "secret" } });
+    try store.map.put(arena, "token", .{ .kind = .{ .oauth = .{ .access = "tok", .expires = 42 } } });
+    try save(arena, testing.io, path, store);
+    try testing.expectEqualStrings(
+        \\{
+        \\  "key": {
+        \\    "type": "key",
+        \\    "key": "secret"
+        \\  },
+        \\  "token": {
+        \\    "type": "oauth",
+        \\    "oauth": {
+        \\      "access": "tok",
+        \\      "expires": 42
+        \\    }
+        \\  }
+        \\}
+        \\
+    , try tmp.dir.readFileAlloc(testing.io, "auth.json", arena, .limited(4096)));
+
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "auth.json", .data =
+        \\{
+        \\  "reordered": { "key": "secret", "type": "key" }
+        \\}
+    });
+    const read = try load(arena, testing.io, path);
+    try testing.expectEqualStrings("secret", read.map.get("reordered").?.kind.key);
+
+    for ([_][]const u8{
+        \\{ "a": { "key": "secret" } }
+        ,
+        \\{ "a": { "type": "key" } }
+        ,
+        \\{ "a": { "type": "oauth", "key": "secret" } }
+        ,
+        \\{ "a": { "type": "password", "key": "secret" } }
+    }) |text| {
+        try tmp.dir.writeFile(testing.io, .{ .sub_path = "auth.json", .data = text });
+        try testing.expectError(error.BadFile, load(arena, testing.io, path));
+    }
+}
+
 test "credential file is private, round-trips entries and defaults to empty" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -466,14 +582,14 @@ test "credential file is private, round-trips entries and defaults to empty" {
 
     try testing.expectEqual(0, (try load(arena, testing.io, path)).map.count());
     var store: Store = .{};
-    try store.map.put(arena, "workers-ai", .{ .type = .api_key, .key = "secret" });
-    try store.map.put(arena, "sub", .{ .type = .oauth, .access = "a", .refresh = "r", .expires = 42 });
+    try store.map.put(arena, "workers-ai", .{ .kind = .{ .key = "secret" } });
+    try store.map.put(arena, "sub", .{ .kind = .{ .oauth = .{ .access = "a", .refresh = "r", .expires = 42 } } });
     try save(arena, testing.io, path, store);
 
     const read = try load(arena, testing.io, path);
-    try testing.expectEqualStrings("secret", read.map.get("workers-ai").?.key.?);
-    try testing.expectEqual(Stored.Kind.oauth, read.map.get("sub").?.type);
-    try testing.expectEqual(42, read.map.get("sub").?.expires.?);
+    try testing.expectEqualStrings("secret", read.map.get("workers-ai").?.kind.key);
+    try testing.expect(read.map.get("sub").?.kind == .oauth);
+    try testing.expectEqual(42, read.map.get("sub").?.kind.oauth.expires.?);
 
     if (@hasDecl(Permissions, "toMode")) {
         const file_stat = try Io.Dir.cwd().statFile(testing.io, path, .{});
@@ -532,9 +648,9 @@ test "jig auth login stores entered key while preserving other entries" {
 
     const store = try cli.stored();
     try testing.expectEqual(2, store.map.count());
-    try testing.expectEqual(Stored.Kind.api_key, store.map.get("workers-ai").?.type);
-    try testing.expectEqualStrings("secret-three", store.map.get("workers-ai").?.key.?);
-    try testing.expectEqualStrings("secret-two", store.map.get("local").?.key.?);
+    try testing.expect(store.map.get("workers-ai").?.kind == .key);
+    try testing.expectEqualStrings("secret-three", store.map.get("workers-ai").?.kind.key);
+    try testing.expectEqualStrings("secret-two", store.map.get("local").?.kind.key);
     // The key is not shown.
     try testing.expect(std.mem.find(u8, cli.out.written(), "secret") == null);
 }
@@ -568,9 +684,8 @@ test "saveEntry and removeEntry preserve sibling entries and OAuth metadata" {
     const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
     const path = try Io.Dir.path.join(arena, &.{ root, "jig", "auth.json" });
 
-    try saveEntry(testing.allocator, testing.io, path, "workers-ai", .{ .type = .api_key, .key = "k1" });
-    try saveEntry(testing.allocator, testing.io, path, "https://mcp.example/mcp", .{
-        .type = .oauth,
+    try saveEntry(testing.allocator, testing.io, path, "workers-ai", .{ .kind = .{ .key = "k1" } });
+    try saveEntry(testing.allocator, testing.io, path, "https://mcp.example/mcp", .{ .kind = .{ .oauth = .{
         .access = "tok-1",
         .refresh = "ref-1",
         .expires = 9999,
@@ -580,13 +695,13 @@ test "saveEntry and removeEntry preserve sibling entries and OAuth metadata" {
         .client_id = "cid-1",
         .token_auth_method = "none",
         .scope = "read",
-    });
+    } } });
 
     const loaded = try load(arena, testing.io, path);
     try testing.expectEqual(2, loaded.map.count());
-    try testing.expectEqualStrings("k1", loaded.map.get("workers-ai").?.key.?);
-    const mcp_entry = loaded.map.get("https://mcp.example/mcp").?;
-    try testing.expectEqualStrings("tok-1", mcp_entry.access.?);
+    try testing.expectEqualStrings("k1", loaded.map.get("workers-ai").?.kind.key);
+    const mcp_entry = loaded.map.get("https://mcp.example/mcp").?.kind.oauth;
+    try testing.expectEqualStrings("tok-1", mcp_entry.access);
     try testing.expectEqualStrings("https://auth.example", mcp_entry.issuer.?);
     try testing.expectEqualStrings("cid-1", mcp_entry.client_id.?);
 
@@ -594,5 +709,5 @@ test "saveEntry and removeEntry preserve sibling entries and OAuth metadata" {
     try testing.expect(!try removeEntry(testing.allocator, testing.io, path, "https://mcp.example/mcp"));
     const after = try load(arena, testing.io, path);
     try testing.expectEqual(1, after.map.count());
-    try testing.expectEqualStrings("k1", after.map.get("workers-ai").?.key.?);
+    try testing.expectEqualStrings("k1", after.map.get("workers-ai").?.kind.key);
 }

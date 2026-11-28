@@ -2,7 +2,6 @@
 //! discovery, RFC 7591 Dynamic Client Registration, and token refresh.
 
 const std = @import("std");
-const auth = @import("auth.zig");
 const config = @import("config.zig");
 const http_client = @import("http.zig");
 const provider = @import("provider.zig");
@@ -22,6 +21,20 @@ pub const Diagnostics = provider.Diagnostics;
 fn fail(diagnostics: *Diagnostics, comptime fmt: []const u8, args: anytype) error{OAuth} {
     return diagnostics.failWith(error.OAuth, fmt, args);
 }
+
+pub const Grant = struct {
+    access: []const u8,
+    refresh: ?[]const u8 = null,
+    /// Expiry timestamp in milliseconds since the Unix epoch.
+    expires: ?i64 = null,
+    issuer: ?[]const u8 = null,
+    resource: ?[]const u8 = null,
+    token_endpoint: ?[]const u8 = null,
+    client_id: ?[]const u8 = null,
+    client_secret: ?[]const u8 = null,
+    token_auth_method: ?[]const u8 = null,
+    scope: ?[]const u8 = null,
+};
 
 pub const Error = error{
     OutOfMemory,
@@ -93,23 +106,48 @@ pub const Flow = struct {
         now_ms: i64,
         timeout: Io.Duration,
         diagnostics: *Diagnostics,
-    ) Error!auth.Stored {
+    ) Error!Grant {
         const scratch = self.arena_state.allocator();
         const callback = try self.waitForCallback(scratch, timeout, diagnostics);
         if (callback.err) |code| {
             if (callback.error_description) |desc| {
-                return fail(diagnostics, "authorization failed ({s}): {s}", .{ code, desc });
+                return fail(
+                    diagnostics,
+                    "authorization failed ({s}): {s}",
+                    .{ code, desc },
+                );
             }
-            return fail(diagnostics, "authorization failed: {s}", .{code});
+
+            return fail(
+                diagnostics,
+                "authorization failed: {s}",
+                .{code},
+            );
         }
         if (callback.iss) |iss| {
             if (!sameIssuer(iss, self.server_meta.issuer)) {
-                return fail(diagnostics, "callback issuer mismatch", .{});
+                return fail(
+                    diagnostics,
+                    "callback issuer mismatch",
+                    .{},
+                );
             }
         } else if (self.server_meta.iss_parameter_supported) {
-            return fail(diagnostics, "callback missing required iss parameter", .{});
+            return fail(
+                diagnostics,
+                "callback missing required iss parameter",
+                .{},
+            );
         }
-        const code = callback.code orelse return fail(diagnostics, "callback missing authorization code", .{});
+
+        const code = callback.code orelse {
+            return fail(
+                diagnostics,
+                "callback missing authorization code",
+                .{},
+            );
+        };
+
         return exchangeCode(self, out_arena, code, now_ms, diagnostics);
     }
 
@@ -292,10 +330,10 @@ pub fn startLogin(
 pub fn refresh(
     out_arena: Allocator,
     client: *http_client.Client,
-    stored: auth.Stored,
+    stored: Grant,
     now_ms: i64,
     diagnostics: *Diagnostics,
-) Error!auth.Stored {
+) Error!Grant {
     const refresh_token = stored.refresh orelse return fail(diagnostics, "no refresh token stored", .{});
     const token_endpoint = stored.token_endpoint orelse return fail(diagnostics, "no token endpoint stored", .{});
     const client_id = stored.client_id orelse return fail(diagnostics, "no client_id stored", .{});
@@ -318,7 +356,6 @@ pub fn refresh(
 
     const token = try postTokenRequest(out_arena, client, uri, form.items, basic_header, now_ms, diagnostics);
     return .{
-        .type = .oauth,
         .access = token.access,
         .refresh = token.refresh orelse try out_arena.dupe(u8, refresh_token),
         .expires = token.expires,
@@ -699,9 +736,11 @@ fn exchangeCode(
     code: []const u8,
     now_ms: i64,
     diagnostics: *Diagnostics,
-) Error!auth.Stored {
-    const uri = std.Uri.parse(self.server_meta.token_endpoint) catch
+) Error!Grant {
+    const uri = std.Uri.parse(self.server_meta.token_endpoint) catch {
         return fail(diagnostics, "invalid token endpoint", .{});
+    };
+
     var form: std.ArrayList(u8) = .empty;
     try appendFormParam(out_arena, &form, "grant_type", "authorization_code", true);
     try appendFormParam(out_arena, &form, "code", code, false);
@@ -719,7 +758,6 @@ fn exchangeCode(
 
     const token = try postTokenRequest(out_arena, self.client, uri, form.items, basic_header, now_ms, diagnostics);
     return .{
-        .type = .oauth,
         .access = token.access,
         .refresh = token.refresh,
         .expires = token.expires,
@@ -1464,8 +1502,7 @@ test "OAuth 2.1 DCR, PKCE S256, loopback callback, iss check, and refresh round-
 
     const stored = try flow.waitAndExchange(arena, 10_000, .fromSeconds(5), &diagnostics);
     bg.await(testing.io);
-    try testing.expectEqual(auth.Stored.Kind.oauth, stored.type);
-    try testing.expectEqualStrings("acc-1", stored.access.?);
+    try testing.expectEqualStrings("acc-1", stored.access);
     try testing.expectEqualStrings("ref-1", stored.refresh.?);
     try testing.expectEqual(@as(i64, 10_000 + 3600 * 1000), stored.expires.?);
     try testing.expectEqualStrings(mcp_url, stored.resource.?);
@@ -1473,12 +1510,12 @@ test "OAuth 2.1 DCR, PKCE S256, loopback callback, iss check, and refresh round-
     try testing.expectEqualStrings(mcp_url, fake.last_resource);
 
     const refreshed = try refresh(arena, &client, stored, 20_000, &diagnostics);
-    try testing.expectEqualStrings("acc-2", refreshed.access.?);
+    try testing.expectEqualStrings("acc-2", refreshed.access);
     try testing.expectEqualStrings("ref-2", refreshed.refresh.?);
 
     fake.rotate_refresh = false;
     const refreshed2 = try refresh(arena, &client, refreshed, 30_000, &diagnostics);
-    try testing.expectEqualStrings("acc-3", refreshed2.access.?);
+    try testing.expectEqualStrings("acc-3", refreshed2.access);
     try testing.expectEqualStrings("ref-2", refreshed2.refresh.?);
 }
 

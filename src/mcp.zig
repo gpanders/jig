@@ -221,17 +221,27 @@ pub const Servers = struct {
 
 const StoredToken = struct {
     arena_state: std.heap.ArenaAllocator,
-    stored: auth.Stored,
+    stored: oauth.Grant,
 
-    fn init(gpa: Allocator, src: auth.Stored) Allocator.Error!?StoredToken {
-        if (src.type != .oauth or src.access == null) return null;
+    fn init(gpa: Allocator, src: oauth.Grant) Allocator.Error!?StoredToken {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         errdefer arena_state.deinit();
         const a = arena_state.allocator();
         var copy = src;
-        inline for (@typeInfo(auth.Stored).@"struct".field_names) |name| {
-            if (@TypeOf(@field(copy, name)) == ?[]const u8) {
-                if (@field(copy, name)) |s| @field(copy, name) = try a.dupe(u8, s);
+        const type_info = @typeInfo(oauth.Grant).@"struct";
+        inline for (type_info.field_names, type_info.field_types) |name, ty| {
+            const field = &@field(copy, name);
+            switch (@typeInfo(ty)) {
+                .pointer => |p| if (p.size == .slice) {
+                    field.* = try a.dupe(p.child, field.*);
+                },
+                .optional => |o| switch (@typeInfo(o.child)) {
+                    .pointer => |p| if (p.size == .slice) {
+                        if (field.*) |s| field.* = try a.dupe(p.child, s);
+                    },
+                    else => {},
+                },
+                else => {},
             }
         }
         return .{ .arena_state = arena_state, .stored = copy };
@@ -1033,7 +1043,10 @@ const Connection = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.owner.gpa);
         defer arena_state.deinit();
         const store = auth.load(arena_state.allocator(), self.owner.io, auth_path) catch return;
-        const stored = store.map.get(key) orelse return;
+        const stored = if (store.map.get(key)) |stored| switch (stored.kind) {
+            .oauth => |o| o,
+            else => return,
+        } else return;
         const owned = StoredToken.init(self.owner.gpa, stored) catch return orelse return;
         self.token_lock.lockUncancelable(self.owner.io);
         defer self.token_lock.unlock(self.owner.io);
@@ -1126,7 +1139,13 @@ const Connection = struct {
             self.refresh_failed = false;
         }
         if (self.owner.auth_path) |path| if (self.resource_key) |key| {
-            auth.saveEntry(self.owner.gpa, self.owner.io, path, key, stored) catch |err| switch (err) {
+            auth.saveEntry(
+                self.owner.gpa,
+                self.owner.io,
+                path,
+                key,
+                .{ .kind = .{ .oauth = stored } },
+            ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => self.notifyErr("MCP server {s}: could not save credentials to {s}", .{ self.name, path }),
             };
@@ -1502,7 +1521,7 @@ const Connection = struct {
         self.token_lock.lockUncancelable(self.owner.io);
         defer self.token_lock.unlock(self.owner.io);
         const active = self.token orelse return null;
-        return try arena.print("Bearer {s}", .{active.stored.access.?});
+        return try arena.print("Bearer {s}", .{active.stored.access});
     }
 
     fn currentBearer(self: *Connection, arena: Allocator) Allocator.Error!?[]const u8 {
@@ -1525,7 +1544,7 @@ const Connection = struct {
             }
         }
         const active = self.token orelse return null;
-        return try arena.print("Bearer {s}", .{active.stored.access.?});
+        return try arena.print("Bearer {s}", .{active.stored.access});
     }
 
     fn refreshAfter401(self: *Connection, sent_bearer: ?[]const u8) Allocator.Error!RefreshOutcome {
@@ -1533,14 +1552,21 @@ const Connection = struct {
         defer self.token_lock.unlock(self.owner.io);
         const tok = self.token orelse return .reauth;
         if (sent_bearer) |sent| {
-            const current_access = tok.stored.access.?;
-            if (std.mem.startsWith(u8, sent, "Bearer ") and !std.mem.eql(u8, sent["Bearer ".len..], current_access)) {
+            if (std.mem.startsWith(u8, sent, "Bearer ") and
+                !std.mem.eql(u8, sent["Bearer ".len..], tok.stored.access))
+            {
                 return .refreshed;
             }
         }
         const now_ms: i64 = @intCast(Io.Clock.real.now(self.owner.io).toMilliseconds());
-        if (try self.adoptDiskTokenLocked(now_ms, true)) return .refreshed;
-        if (self.refresh_failed or tok.stored.refresh == null) return .reauth;
+        if (try self.adoptDiskTokenLocked(now_ms, true)) {
+            return .refreshed;
+        }
+
+        if (self.refresh_failed or tok.stored.refresh == null) {
+            return .reauth;
+        }
+
         return if (self.refreshLocked()) |ok|
             if (ok) .refreshed else .reauth
         else |err| switch (err) {
@@ -1564,17 +1590,26 @@ const Connection = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.BadFile, error.Unreadable => return false,
         };
-        const disk_entry = store.map.get(key) orelse return false;
-        if (disk_entry.type != .oauth) return false;
+        const stored = if (store.map.get(key)) |stored| switch (stored.kind) {
+            .oauth => |o| o,
+            else => return false,
+        } else return false;
+
         if (require_fresh) {
-            const disk_access = disk_entry.access orelse return false;
-            const fresh = if (disk_entry.expires) |exp| exp -| refresh_skew_ms > now_ms else true;
-            if (!fresh or std.mem.eql(u8, disk_access, tok.stored.access.?)) return false;
+            const fresh = if (stored.expires) |exp| exp -| refresh_skew_ms > now_ms else true;
+            if (!fresh or std.mem.eql(u8, stored.access, tok.stored.access)) {
+                return false;
+            }
         } else {
-            const disk_refresh = disk_entry.refresh orelse return false;
-            if (tok.stored.refresh) |cur| if (std.mem.eql(u8, disk_refresh, cur)) return false;
+            const disk_refresh = stored.refresh orelse return false;
+            if (tok.stored.refresh) |cur| {
+                if (std.mem.eql(u8, disk_refresh, cur)) {
+                    return false;
+                }
+            }
         }
-        const adopted = try StoredToken.init(self.owner.gpa, disk_entry) orelse return false;
+
+        const adopted = try StoredToken.init(self.owner.gpa, stored) orelse return false;
         if (self.token) |*old| old.deinit();
         self.token = adopted;
         self.refresh_failed = false;
@@ -1612,16 +1647,32 @@ const Connection = struct {
             if (self.token) |*old| old.deinit();
             self.token = owned;
             self.refresh_failed = false;
-            if (self.owner.auth_path) |path| if (self.resource_key) |key| {
-                const saved = if (guard != null)
-                    auth.saveEntryLocked(self.owner.gpa, self.owner.io, path, key, updated)
-                else
-                    auth.saveEntry(self.owner.gpa, self.owner.io, path, key, updated);
-                if (saved) |_| {} else |err| {
-                    if (err == error.OutOfMemory) return error.OutOfMemory;
-                    save_failed = true;
+            if (self.owner.auth_path) |path| {
+                if (self.resource_key) |key| {
+                    const saved = if (guard != null)
+                        auth.saveEntryLocked(
+                            self.owner.gpa,
+                            self.owner.io,
+                            path,
+                            key,
+                            .{ .kind = .{ .oauth = updated } },
+                        )
+                    else
+                        auth.saveEntry(
+                            self.owner.gpa,
+                            self.owner.io,
+                            path,
+                            key,
+                            .{ .kind = .{ .oauth = updated } },
+                        );
+
+                    if (saved) |_| {} else |err| {
+                        if (err == error.OutOfMemory) return error.OutOfMemory;
+                        save_failed = true;
+                    }
                 }
-            };
+            }
+
             break :locked true;
         };
         if (save_failed) {
@@ -1639,19 +1690,24 @@ const Connection = struct {
     fn refreshWithTimeout(
         self: *Connection,
         arena: Allocator,
-        stored: auth.Stored,
+        stored: oauth.Grant,
         now_ms: i64,
         diag: *Diagnostics,
-    ) oauth.Error!auth.Stored {
+    ) oauth.Error!oauth.Grant {
         const Done = union(enum) {
-            refreshed: oauth.Error!auth.Stored,
+            refreshed: oauth.Error!oauth.Grant,
             late: Io.Cancelable!void,
         };
         var buf: [2]Done = undefined;
         var select: Io.Select(Done) = .init(self.owner.io, &buf);
         defer select.cancelDiscard();
-        select.concurrent(.refreshed, oauth.refresh, .{ arena, &self.client, stored, now_ms, diag }) catch
+        select.concurrent(
+            .refreshed,
+            oauth.refresh,
+            .{ arena, &self.client, stored, now_ms, diag },
+        ) catch {
             return oauth.refresh(arena, &self.client, stored, now_ms, diag);
+        };
         // If scheduling the timeout fails, still wait on the in-flight refresh
         // rather than starting a second concurrent call on the same arena.
         select.concurrent(
@@ -2607,7 +2663,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     try testing.expectEqual(3, listed.len);
 
     const saved = try auth.load(arena, testing.io, auth_path);
-    try testing.expectEqualStrings("acc-1", saved.map.get(fake.url()).?.access.?);
+    try testing.expectEqualStrings("acc-1", saved.map.get(fake.url()).?.kind.oauth.access);
 
     {
         fake.lock.lockUncancelable(testing.io);
@@ -2621,7 +2677,7 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     try testing.expectEqualStrings("found cats\n[image left out]", refreshed_call.text);
 
     const saved2 = try auth.load(arena, testing.io, auth_path);
-    try testing.expectEqualStrings("acc-2", saved2.map.get(fake.url()).?.access.?);
+    try testing.expectEqualStrings("acc-2", saved2.map.get(fake.url()).?.kind.oauth.access);
 
     const notice_count = blk: {
         notices.lock.lockUncancelable(testing.io);
@@ -2679,8 +2735,7 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
     const auth_path = try Io.Dir.path.join(arena, &.{ root, "auth.json" });
 
     const now_ms: i64 = @intCast(Io.Clock.real.now(testing.io).toMilliseconds());
-    const initial: auth.Stored = .{
-        .type = .oauth,
+    const initial: oauth.Grant = .{
         .access = "acc-1",
         .refresh = "ref-1",
         .expires = now_ms + 3_600_000,
@@ -2690,7 +2745,7 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
         .client_id = "mcp-dcr-1",
         .token_auth_method = "none",
     };
-    try auth.saveEntry(testing.allocator, testing.io, auth_path, fake.url(), initial);
+    try auth.saveEntry(testing.allocator, testing.io, auth_path, fake.url(), .{ .kind = .{ .oauth = initial } });
 
     var env: std.process.Environ.Map = .init(testing.allocator);
     defer env.deinit();
@@ -2749,7 +2804,7 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
     external.access = "acc-3";
     external.refresh = "ref-3";
     external.expires = now_ms + 7_200_000;
-    try auth.saveEntry(testing.allocator, testing.io, auth_path, fake.url(), external);
+    try auth.saveEntry(testing.allocator, testing.io, auth_path, fake.url(), .{ .kind = .{ .oauth = external } });
 
     var abort: Latch = .{};
     const ctx: tools.Context = .{ .io = testing.io, .environ = .empty, .abort = &abort };

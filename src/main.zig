@@ -111,13 +111,17 @@ fn mcpAuthCommand(
     const target = for (servers) |srv| {
         if (std.mem.eql(u8, srv.name, server_name)) break srv;
     } else {
-        try out.print("MCP server `{s}` is not configured in init.lua\n", .{server_name});
+        try out.print("MCP server `{s}` is not configured in init.lua\n", .{
+            server_name,
+        });
         return 1;
     };
     const http_cfg = switch (target.transport) {
         .http => |h| h,
         .stdio => {
-            try out.print("MCP server `{s}` uses stdio transport and does not use OAuth\n", .{server_name});
+            try out.print("MCP server `{s}` uses stdio transport and does not use OAuth\n", .{
+                server_name,
+            });
             return 1;
         },
     };
@@ -125,18 +129,26 @@ fn mcpAuthCommand(
     const expanded_url = config.expand(arena, http_cfg.url, env, &missing) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NotSet => {
-            try out.print("MCP server `{s}` URL needs ${{{s}}}, which is not set\n", .{ server_name, missing });
+            try out.print("MCP server `{s}` URL needs ${{{s}}}, which is not set\n", .{
+                server_name,
+                missing,
+            });
             return 1;
         },
     };
     const valid_url = config.httpUrl(expanded_url) catch {
-        try out.print("MCP server `{s}` URL is not valid\n", .{server_name});
+        try out.print("MCP server `{s}` URL is not valid\n", .{
+            server_name,
+        });
         return 1;
     };
     const resource_key = oauth.canonicalResource(arena, valid_url) catch {
-        try out.print("MCP server `{s}` URL is not valid\n", .{server_name});
+        try out.print("MCP server `{s}` URL is not valid\n", .{
+            server_name,
+        });
         return 1;
     };
+
     if (std.mem.eql(u8, action, "logout")) {
         const removed = try auth.removeEntry(gpa, io, auth_path, resource_key);
         if (!removed) {
@@ -146,6 +158,7 @@ fn mcpAuthCommand(
         try out.print("removed credential for MCP server {s}\n", .{server_name});
         return 0;
     }
+
     for (http_cfg.headers) |hdr| {
         if (std.ascii.eqlIgnoreCase(hdr.name, "authorization")) {
             try out.print(
@@ -155,49 +168,85 @@ fn mcpAuthCommand(
             return 1;
         }
     }
+
     var client_cfg = http_cfg.oauth;
     if (client_cfg.client_secret) |raw_secret| {
         client_cfg.client_secret = config.expand(arena, raw_secret, env, &missing) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NotSet => {
-                try out.print("MCP server `{s}` client_secret needs ${{{s}}}\n", .{ server_name, missing });
+                try out.print("MCP server `{s}` client_secret needs ${{{s}}}\n", .{
+                    server_name,
+                    missing,
+                });
                 return 1;
             },
         };
     }
+
     var http: http_client.Client = .{
         .allocator = gpa,
         .io = io,
         .ssl_cert_file = env.get("SSL_CERT_FILE"),
     };
     defer http.deinit();
+
     const challenge = try oauth.probeChallenge(arena, &http, valid_url);
     var diagnostics: oauth.Diagnostics = .{};
-    var flow = oauth.startLogin(gpa, io, &http, valid_url, challenge, client_cfg, &diagnostics) catch |err| {
+
+    var flow = oauth.startLogin(
+        gpa,
+        io,
+        &http,
+        valid_url,
+        challenge,
+        client_cfg,
+        &diagnostics,
+    ) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        try out.print(
-            "MCP login failed for {s}: {s}\n",
-            .{ server_name, if (diagnostics.len > 0) diagnostics.message() else @errorName(err) },
-        );
+        try out.print("MCP login failed for {s}: {s}\n", .{
+            server_name,
+            if (diagnostics.len > 0) diagnostics.message() else @errorName(err),
+        });
         return 1;
     };
     defer flow.deinit();
+
     try out.print(
         "Open this URL to log in to MCP server {s}:\n{s}\nWaiting for authentication...\n",
         .{ server_name, flow.authorization_url },
     );
+
     try out.flush();
+
     const now_ms: i64 = @intCast(std.Io.Clock.real.now(io).toMilliseconds());
-    const stored = flow.waitAndExchange(arena, now_ms, .fromSeconds(300), &diagnostics) catch |err| {
+
+    const stored = flow.waitAndExchange(
+        arena,
+        now_ms,
+        .fromSeconds(300),
+        &diagnostics,
+    ) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        try out.print(
-            "MCP login failed for {s}: {s}\n",
-            .{ server_name, if (diagnostics.len > 0) diagnostics.message() else @errorName(err) },
-        );
+        try out.print("MCP login failed for {s}: {s}\n", .{
+            server_name,
+            if (diagnostics.len > 0) diagnostics.message() else @errorName(err),
+        });
         return 1;
     };
-    try auth.saveEntry(gpa, io, auth_path, resource_key, stored);
-    try out.print("stored credentials for MCP server {s} in {s}\n", .{ server_name, auth_path });
+
+    try auth.saveEntry(
+        gpa,
+        io,
+        auth_path,
+        resource_key,
+        .{ .kind = .{ .oauth = stored } },
+    );
+
+    try out.print("stored credentials for MCP server {s} in {s}\n", .{
+        server_name,
+        auth_path,
+    });
+
     return 0;
 }
 
