@@ -38,16 +38,14 @@ session_file: ?*journal.Journal = null,
 journaled: ?struct { model: []const u8, wanted: models.Level } = null,
 /// The context of the last request, or a guess after a compaction.
 context_tokens: u64 = 0,
-/// The lines of the section `jig` of each request.
-base_prompt: []const u8,
+/// The agent the session runs. Null for the core's root agent.
+agent: ?*const subagents.Definition = null,
 /// The model of a subagent. Null follows the selection of the core.
 model: ?Core.Chosen = null,
 /// The call that started this session. Null for the root session.
 parent: ?[]const u8 = null,
 /// How many agents sit above the session's agent. The root session is at 0.
 depth: u32 = 0,
-/// The tools the session can use. Null for all of them.
-allowed: ?[]const []const u8 = null,
 /// A subagent session's last problem, for its result.
 problem: std.ArrayList(u8) = .empty,
 /// Whether the UI shows nothing of the session.
@@ -133,15 +131,21 @@ pub fn addPrompts(self: *Session, prompts: []const []const u8) !void {
     }
 }
 
+fn agentDefinition(self: *const Session) *const subagents.Definition {
+    if (self.agent) |agent| return agent;
+    const agents = self.core.agents orelse return &subagents.default;
+    return agents.root();
+}
+
 fn mayUse(self: *const Session, name: []const u8) bool {
     if (std.mem.eql(u8, name, subagents.tool_name) and self.depth >= self.core.subagents.depth) return false;
-    return self.parent == null or subagents.mayUse(self.allowed, name);
+    return subagents.mayUse(self.agentDefinition().tools, name);
 }
 
 /// The set of tools that the run can use now, in `arena`.
 fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
     const all = try self.core.registry.definitions(arena);
-    if (self.parent == null and self.mayUse(subagents.tool_name)) return all;
+    if (self.agentDefinition().tools == null and self.mayUse(subagents.tool_name)) return all;
     var kept: tools.Set = .empty;
     try kept.ensureTotalCapacity(arena, all.count());
     for (all.keys(), all.values()) |name, definition| {
@@ -154,12 +158,14 @@ fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
 /// changed it. In `arena`.
 fn buildPrompt(self: *const Session, arena: std.mem.Allocator, metadata: tools.Context.Metadata) !Prompt {
     const core = self.core;
+    const own = self.agentDefinition().prompt;
+    const base = if (own.len > 0) own else core.base_prompt;
     const sections = if (core.prompt) |source|
-        try source.sections(arena, self.base_prompt, self.parent == null)
+        try source.sections(arena, base, self.parent == null)
     else
         try arena.dupe(
             system_prompt.Section,
-            &.{.{ .name = "jig", .lines = try arena.dupe([]const u8, &.{self.base_prompt}) }},
+            &.{.{ .name = "jig", .lines = try arena.dupe([]const u8, &.{base}) }},
         );
     const shown = core.registry.beforeRequest(
         arena,
@@ -1129,7 +1135,6 @@ test "onState replaces an earlier state without leaking it" {
     fake_agent.gpa = testing.allocator;
     var session: Session = .{
         .core = &fake_agent,
-        .base_prompt = "",
         .seen = .init(testing.allocator, ""),
     };
     defer session.seen.deinit();

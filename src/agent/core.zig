@@ -53,6 +53,7 @@ pub const Core = struct {
     base_prompt: []const u8,
     prompt: ?*const system_prompt.Source,
     registry: *const Registry,
+    agents: ?*const subagents.Agents,
     notices: []const Notice,
     /// The loop changes it, `full_names` and `selection` together while it
     /// holds `status_lock`. Other tasks read the three while they hold it.
@@ -263,6 +264,9 @@ pub const Core = struct {
         prompt: ?*const system_prompt.Source = null,
         /// The tools and the hooks. Must outlive the core.
         registry: *const Registry,
+        /// The agents that sessions run. Null runs the built-in agent alone.
+        /// Must outlive the core.
+        agents: ?*const subagents.Agents = null,
         /// The models a UI can select. Must outlive the core.
         models: []const models.Entry,
         /// The index in `models` of the model to start with. Its provider
@@ -456,6 +460,7 @@ pub const Core = struct {
             .base_prompt = options.base_prompt,
             .prompt = options.prompt,
             .registry = options.registry,
+            .agents = options.agents,
             .models = options.models,
             .full_names = full_names,
             .own_names = full_names,
@@ -478,7 +483,6 @@ pub const Core = struct {
                 .core = self,
                 .history = .fromOwnedSlice(options.history),
                 .session_file = options.journal,
-                .base_prompt = options.base_prompt,
                 .seen = .init(gpa, owned_cwd),
             },
             .compaction = options.compaction,
@@ -1194,12 +1198,11 @@ pub const Core = struct {
         var session: Session = .{
             .core = self,
             .session_file = if (recorded) &session_file else null,
-            .base_prompt = definition.base,
+            .agent = definition,
             .model = model,
             .parent = call_id,
             .depth = depth + 1,
             .quiet = hidden,
-            .allowed = definition.tools,
             .seen = .init(self.gpa, self.cwd),
         };
         defer session.deinit();
@@ -3193,7 +3196,7 @@ test "a replay leaves out the running calls of subagents" {
         .{ .name = "held", .description = "", .parameters_json = "{}", .ctx = &held, .execute = HeldTool.execute },
     );
     try builder.register(kinds.tool());
-    kinds.definitions = try arena.dupe(subagents.Definition, &.{subagents.general});
+    kinds.definitions = try arena.dupe(subagents.Definition, &.{subagents.default});
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.journal = &session_file;
@@ -5310,9 +5313,9 @@ fn subagentRegistry(arena: std.mem.Allocator, kinds: *subagents.Agents) !Registr
         },
     );
     try builder.register(kinds.tool());
-    var general = subagents.general;
-    general.base = "sub system";
-    kinds.definitions = try arena.dupe(subagents.Definition, &.{general});
+    var default = subagents.default;
+    default.prompt = "sub system";
+    kinds.definitions = try arena.dupe(subagents.Definition, &.{default});
     return builder.registry();
 }
 
@@ -5346,12 +5349,13 @@ test "subagent runs in fresh context without agent tool and reports calls under 
 
     try harness.run("go");
 
+    const task = subagents.preamble ++ "\n\nfind x";
     const sub = harness.request(1);
     try testing.expectStringStartsWith(sub.system, "<section name=\"jig\">\nsub system\n");
-    try expectMessages(&.{.{ .user = "find x" }}, sub.messages);
+    try expectMessages(&.{.{ .user = task }}, sub.messages);
     for (sub.tools) |name| try testing.expect(!std.mem.eql(u8, name, "agent"));
     try expectMessages(&.{
-        .{ .user = "find x" },
+        .{ .user = task },
         .{
             .assistant = .{
                 .text = "let me see",
@@ -5395,6 +5399,31 @@ test "subagent runs in fresh context without agent tool and reports calls under 
     try testing.expectEqualStrings("call-1", harness.log.events.items[11].tool_result.call_id);
 }
 
+test "the root agent has the prompt and tools of the default agent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: subagents.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var root = subagents.default;
+    root.prompt = "root system";
+    root.tools = &.{"echo"};
+    kinds.definitions = &.{root};
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.agents = &kinds;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"done"} }}, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+
+    const request = harness.request(0);
+    try testing.expectStringStartsWith(request.system, "<section name=\"jig\">\nroot system\n");
+    try testing.expectEqual(1, request.tools.len);
+    try testing.expectEqualStrings("echo", request.tools[0]);
+}
+
 test "a subagent starts a subagent when jig.subagents.depth allows it" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -5424,7 +5453,7 @@ test "a subagent starts a subagent when jig.subagents.depth allows it" {
     try harness.run("go");
     try testing.expectEqual(5, harness.script.count());
     try testing.expect(hasTool(harness.request(1).tools, "agent"));
-    try expectMessages(&.{.{ .user = "inner" }}, harness.request(2).messages);
+    try expectMessages(&.{.{ .user = subagents.preamble ++ "\n\ninner" }}, harness.request(2).messages);
     try testing.expect(!hasTool(harness.request(2).tools, "agent"));
     const middle = harness.request(3).messages;
     try testing.expectEqualStrings("deep", middle[middle.len - 1].tool_result.text);
@@ -5480,7 +5509,7 @@ test "parallel disallowed tool calls do not run in a subagent" {
     try harness.run("go");
 
     try expectMessages(&.{
-        .{ .user = "find x" },
+        .{ .user = subagents.preamble ++ "\n\nfind x" },
         .{ .assistant = .{ .text = "", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "sub-1", .text = "not run: this agent cannot use the tool" } },
         .{ .tool_result = .{ .call_id = "sub-2", .text = "not run: this agent cannot use the tool" } },

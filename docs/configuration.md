@@ -335,14 +335,16 @@ Read the diff and the affected files. List bugs with file names and line numbers
 - `description` tells the model when to use the subagent.
 - `tools` accepts a comma-separated list or YAML list of registered tool names. Omit to inherit the session tools.
 - `model` and `thinking` default to the session values. If a specified `model` is unavailable, the `agent` call fails.
-- The Markdown body replaces Jig's default opening prompt for that subagent. An empty body keeps the default prompt.
+- The Markdown body replaces Jig's base prompt for that subagent. An empty body keeps the base prompt.
 
-Jig provides one built-in subagent named `general` with all session tools. Define a subagent named `general` to replace it.
+Jig provides one built-in agent named `default` with the base prompt and all session tools. The session runs it as the root agent. The `agent` tool starts it when a call names no agent. Define an agent named `default` to change it. Its `tools` and body then apply to the root agent too. The root agent uses the session's model and thinking level.
 
-`jig.agents` sets subagents by name in `init.lua`. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field set in `jig.agents` replaces the same field of the file or of the built-in subagent. A name with no file adds a subagent.
+The `agent` tool puts a short text before each task. The text tells the subagent that another agent started it and that its last reply is the result.
+
+`jig.agents` sets agents by name in `init.lua`. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field in `jig.agents` overrides that field in the agent's file or in the built-in agent. A name with no file adds an agent.
 
 ```lua
-jig.agents.general = { model = "local-llm/qwen" }
+jig.agents.default = { tools = { "read", "bash", "agent" } }
 jig.agents.reviewer = {
   description = "Review a change for bugs.",
   tools = { "read", "bash" },

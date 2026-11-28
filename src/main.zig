@@ -403,7 +403,7 @@ const SessionEnv = struct {
                 self.agent_settings,
             );
             next_agents_text = try subagents.section(arena, found.definitions);
-            next_agent_defs = try subagentPrompts(agents_alloc, found.definitions);
+            next_agent_defs = found.definitions;
         } else {
             next_agents_text = try arena.dupe(u8, self.prompt_source.agents);
         }
@@ -1184,7 +1184,7 @@ pub fn main(init: std.process.Init) !void {
         .docs = if (docs_dir) |path| try docs.section(arena, path) else "",
         .sandbox = if (limits) |found| try found.policy.describe(arena) else "",
     };
-    agent_kinds.definitions = try subagentPrompts(arena, found_agents.definitions);
+    agent_kinds.definitions = found_agents.definitions;
     var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = args };
 
     var fake: providers.fake.Fake = .{ .io = io, .cwd = cwd };
@@ -1285,19 +1285,6 @@ fn findAgents(
 ) !subagents.Found {
     const found = try subagents.find(arena, io, try resources.expand(arena, environ, cwd, dirs));
     return .{ .definitions = try subagents.apply(arena, found.definitions, set), .notices = found.notices };
-}
-
-/// `definitions` with the base of the system prompt of each: the prompt of
-/// the agent, or else the base of jig with that of a subagent.
-fn subagentPrompts(arena: std.mem.Allocator, definitions: []const subagents.Definition) ![]const subagents.Definition {
-    const made = try arena.dupe(subagents.Definition, definitions);
-    for (made) |*definition| {
-        definition.base = if (definition.prompt.len > 0)
-            definition.prompt
-        else
-            try arena.print("{s}\n\n{s}", .{ system_prompt.base, subagents.general_prompt });
-    }
-    return made;
 }
 
 const SandboxInputs = struct {
@@ -1900,6 +1887,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .base_prompt = system_prompt.base,
         .prompt = options.prompt,
         .registry = options.registry,
+        .agents = options.agents,
         .models = options.models,
         .model = options.model,
         .level = options.level,

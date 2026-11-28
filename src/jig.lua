@@ -234,11 +234,11 @@ jig.skills = {}
 ---@field tools? string[] Registered tool names. Omit to use the session tools.
 ---@field model? string Model as `provider/name`. Omit to use the session model.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Thinking level. Omit to use the session level.
----@field prompt? string Opening prompt in place of Jig's default.
+---@field prompt? string System prompt in place of Jig's base prompt.
 
----Agents for the `agent` tool by name. A field set here replaces the same
----field of the agent's Markdown file or of the built-in agent. A name with
----no file adds an agent.
+---Agents by name. `default` is the root agent and the `agent` tool's default.
+---A field here overrides that field in the agent's Markdown file or in the
+---built-in agent. A name with no file adds an agent.
 ---@type table<string, jig.Agent>
 jig.agents = {}
 
