@@ -11,7 +11,7 @@ table.insert(jig.context, "CLAUDE.md")
 jig.prompt.tests = "Run the tests before reporting a change as complete."
 ```
 
-Structured settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.agents`, `jig.compaction`, `jig.subagents`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.context`, `jig.skills`, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.compaction` or `jig.subagents` resets it to its defaults.
+Structured settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.agents`, `jig.compaction`, `jig.limits`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.context`, `jig.skills`, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.compaction` or `jig.limits` resets it to its defaults.
 
 Place extensions in separate `.lua` modules and load them with `require`:
 
@@ -316,7 +316,7 @@ The system prompt lists each skill's name and description. The model reads `SKIL
 
 ### Subagents
 
-The model starts a subagent with the `agent` tool. A subagent starts with the given prompt and an empty conversation, runs until it replies, and returns its last reply as the tool result. Consecutive `agent` calls in one reply run in parallel. `esc` interrupts active subagents. A subagent can start its own subagents while it is above the depth limit.
+The model starts a subagent with the `agent` tool. A subagent starts with the given prompt and an empty conversation, runs until it replies, and returns its last reply as the tool result. Consecutive `agent` calls in one reply run in parallel. `esc` interrupts active subagents. An agent can start subagents when its tools include `agent` and it is above the depth limit.
 
 Define a subagent as a Markdown file (maximum 256 KiB), such as `.agents/agents/reviewer.md`:
 
@@ -352,10 +352,10 @@ jig.agents.reviewer = {
 }
 ```
 
-| Field in `jig.subagents` | Default | Description |
+| Field in `jig.limits` | Default | Description |
 | --- | --- | --- |
-| `max` | `8` | How many subagents run at once, at all depths. An `agent` call past the limit fails without starting a subagent. |
-| `depth` | `1` | How many levels of subagents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns subagents off. |
+| `subagents` | `8` | How many subagents run at once, at all depths. An `agent` call past the limit fails without starting a subagent. |
+| `depth` | `2` | How many levels of subagents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns subagents off. |
 
 When session saving is active, Jig writes each subagent's conversation to `<session id>/agents/<call id>.jsonl` beside the session file.
 

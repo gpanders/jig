@@ -138,7 +138,7 @@ fn agentDefinition(self: *const Session) *const subagents.Definition {
 }
 
 fn mayUse(self: *const Session, name: []const u8) bool {
-    if (std.mem.eql(u8, name, subagents.tool_name) and self.depth >= self.core.subagents.depth) return false;
+    if (std.mem.eql(u8, name, subagents.tool_name) and self.depth >= self.core.limits.depth) return false;
     return subagents.mayUse(self.agentDefinition().tools, name);
 }
 
@@ -161,7 +161,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, metadata: tools.C
     const own = self.agentDefinition().prompt;
     const base = if (own.len > 0) own else core.base_prompt;
     const sections = if (core.prompt) |source|
-        try source.sections(arena, base, self.parent == null)
+        try source.sections(arena, base, self.mayUse(subagents.tool_name))
     else
         try arena.dupe(
             system_prompt.Section,

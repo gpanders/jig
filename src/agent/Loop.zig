@@ -1474,7 +1474,7 @@ fn addEvents(self: *Loop) !void {
 /// Drives a subagent's run until it ends, then wakes `spawn`.
 fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     if (self.core.abort.isSet()) return endSpawn(spawn, .done);
-    if (self.agents.all().len - 1 >= self.core.subagents.max) return endSpawn(spawn, .full);
+    if (self.agents.all().len - 1 >= self.core.limits.subagents) return endSpawn(spawn, .full);
     const gpa = self.core.gpa;
     const child = gpa.create(Agent) catch return endSpawn(spawn, .out_of_memory);
     child.* = .{

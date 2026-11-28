@@ -242,13 +242,13 @@ jig.skills = {}
 ---@type table<string, jig.Agent>
 jig.agents = {}
 
----@class jig.Subagents
----@field max integer How many subagents run at once. An `agent` call past the limit fails.
----@field depth integer How many levels of subagents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns subagents off.
+---@class jig.Limits
+---@field subagents integer How many agents below the root run at once. An `agent` call past the limit fails.
+---@field depth integer How many levels of agents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns subagents off.
 
----Limits on the subagents that the `agent` tool starts.
----@type jig.Subagents
-jig.subagents = { max = 8, depth = 1 }
+---Limits for the whole agent tree.
+---@type jig.Limits
+jig.limits = { subagents = 8, depth = 2 }
 
 ---@class jig.Compaction
 ---@field auto boolean Compact by itself when the context of the last request is above the context window less `reserve`.

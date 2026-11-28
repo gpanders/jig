@@ -1258,7 +1258,7 @@ pub fn main(init: std.process.Init) !void {
         .used = if (earlier) |earlier_session| earlier_session.used else .{},
         .last_request = if (earlier) |earlier_session| earlier_session.last_request else null,
         .compaction = settings.compaction,
-        .subagents = settings.subagents,
+        .limits = settings.limits,
         .servers = servers,
         .session_dir = session_dir,
         .spill = spill,
@@ -1861,7 +1861,7 @@ const CoreSetup = struct {
     used: models.Used,
     last_request: ?journal.Request,
     compaction: compaction.Settings = .{},
-    subagents: subagents.Limits = .{},
+    limits: subagents.Limits = .{},
     /// The MCP servers, which connect once the core runs.
     servers: ?*mcp.Servers = null,
     /// The directory of the session files. Null when the session is not recorded.
@@ -1907,7 +1907,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .vars = if (options.host) |host| &host.vars else null,
         .caller = if (options.host) |host| host.caller() else null,
         .compaction = options.compaction,
-        .subagents = options.subagents,
+        .limits = options.limits,
     });
     defer core.deinit();
     // Lua finalizers can still run when the host ends, after the core.

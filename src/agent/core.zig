@@ -26,6 +26,7 @@ const keys = @import("../ui/keys.zig");
 const journal = @import("../journal.zig");
 const compaction = @import("../compaction.zig");
 const subagents = @import("../subagents.zig");
+const FileCache = @import("../FileCache.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
 pub const ClientSink = protocol.Sink(protocol.Message, .blocking);
@@ -91,7 +92,7 @@ pub const Core = struct {
     /// loop.
     root: ?Session,
     compaction: compaction.Settings,
-    subagents: subagents.Limits,
+    limits: subagents.Limits,
     /// Per-model usage for this session. Guarded by `usage_lock` along with `last`.
     used: models.Used = .{},
     /// The last request that reported usage. Null until one did.
@@ -311,7 +312,7 @@ pub const Core = struct {
         /// Runs the functions of extension actions.
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
-        subagents: subagents.Limits = .{},
+        limits: subagents.Limits = .{},
         retry: RetryPolicy = .{},
         /// How many bytes of messages wait for a client before it misses
         /// messages and gets the whole state again.
@@ -486,7 +487,7 @@ pub const Core = struct {
                 .seen = .init(gpa, owned_cwd),
             },
             .compaction = options.compaction,
-            .subagents = options.subagents,
+            .limits = options.limits,
             .used = used,
             .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.doorbell, &self.inbox_buffer),
@@ -1216,8 +1217,8 @@ pub const Core = struct {
             .done => subagentResult(arena, &session, self.abort.isSet()),
             .out_of_memory => tools.plainResult(arena, out_of_memory, true),
             .full => tools.plainResult(arena, arena.print(
-                "not run: jig.subagents.max allows {d} subagent{s} at once",
-                .{ self.subagents.max, if (self.subagents.max == 1) "" else "s" },
+                "not run: jig.limits.subagents allows {d} subagent{s} at once",
+                .{ self.limits.subagents, if (self.limits.subagents == 1) "" else "s" },
             ) catch "not run: too many subagents run at once", true),
         };
     }
@@ -1257,7 +1258,7 @@ pub const Core = struct {
         pub const Outcome = enum {
             done,
             out_of_memory,
-            /// As many subagents run as `jig.subagents.max` allows.
+            /// As many subagents run as `jig.limits.subagents` allows.
             full,
         };
     };
@@ -5319,7 +5320,7 @@ fn subagentRegistry(arena: std.mem.Allocator, kinds: *subagents.Agents) !Registr
     return builder.registry();
 }
 
-test "subagent runs in fresh context without agent tool and reports calls under parent" {
+test "a subagent at the depth limit runs in a fresh context without the agent tool" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5327,6 +5328,7 @@ test "subagent runs in fresh context without agent tool and reports calls under 
     const registry = try subagentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
+    options.limits = .{ .depth = 1 };
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
@@ -5424,15 +5426,25 @@ test "the root agent has the prompt and tools of the default agent" {
     try testing.expectEqualStrings("echo", request.tools[0]);
 }
 
-test "a subagent starts a subagent when jig.subagents.depth allows it" {
+test "a subagent with the agent tool starts a subagent above the depth limit" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: subagents.Agents = .{};
     const registry = try subagentRegistry(arena, &kinds);
+    var context_cache: FileCache = .{ .gpa = testing.allocator };
+    defer context_cache.deinit();
+    var skill_cache: FileCache = .{ .gpa = testing.allocator };
+    defer skill_cache.deinit();
+    const source: system_prompt.Source = .{
+        .io = testing.io,
+        .context_cache = &context_cache,
+        .skill_cache = &skill_cache,
+        .agents = "The agents.",
+    };
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.subagents = .{ .depth = 2 };
+    options.prompt = &source;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
@@ -5453,15 +5465,17 @@ test "a subagent starts a subagent when jig.subagents.depth allows it" {
     try harness.run("go");
     try testing.expectEqual(5, harness.script.count());
     try testing.expect(hasTool(harness.request(1).tools, "agent"));
+    try testing.expect(std.mem.find(u8, harness.request(1).system, "# agents") != null);
     try expectMessages(&.{.{ .user = subagents.preamble ++ "\n\ninner" }}, harness.request(2).messages);
     try testing.expect(!hasTool(harness.request(2).tools, "agent"));
+    try testing.expect(std.mem.find(u8, harness.request(2).system, "# agents") == null);
     const middle = harness.request(3).messages;
     try testing.expectEqualStrings("deep", middle[middle.len - 1].tool_result.text);
     const back = harness.request(4).messages;
     try testing.expectEqualStrings("middle", back[back.len - 1].tool_result.text);
 }
 
-test "jig.subagents.depth 0 leaves out the agent tool" {
+test "jig.limits.depth 0 leaves out the agent tool" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5469,7 +5483,7 @@ test "jig.subagents.depth 0 leaves out the agent tool" {
     const registry = try subagentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.subagents = .{ .depth = 0 };
+    options.limits = .{ .depth = 0 };
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"done"} }}, options);
     defer harness.deinit();
@@ -5493,6 +5507,7 @@ test "parallel disallowed tool calls do not run in a subagent" {
     const registry = try subagentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
+    options.limits = .{ .depth = 1 };
     const task = "{\"description\":\"look\",\"prompt\":\"find x\"}";
     const nested = "{\"description\":\"d\",\"prompt\":\"p\"}";
     const calls = [_]ToolCall{ toolCall("sub-1", "agent", nested), toolCall("sub-2", "agent", nested) };
@@ -5560,7 +5575,7 @@ test "parallel subagent calls run concurrently and match each result to its call
     }, harness.request(3).messages);
 }
 
-test "a subagent past jig.subagents.max does not run" {
+test "a subagent past jig.limits.subagents does not run" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5568,7 +5583,7 @@ test "a subagent past jig.subagents.max does not run" {
     const registry = try subagentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.subagents = .{ .max = 0 };
+    options.limits = .{ .subagents = 0 };
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
@@ -5583,7 +5598,7 @@ test "a subagent past jig.subagents.max does not run" {
     try harness.run("go");
     try testing.expectEqual(2, harness.script.count());
     try testing.expectEqualStrings(
-        "not run: jig.subagents.max allows 0 subagents at once",
+        "not run: jig.limits.subagents allows 0 subagents at once",
         harness.request(1).messages[2].tool_result.text,
     );
 }

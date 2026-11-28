@@ -547,7 +547,7 @@ pub const Host = struct {
         /// The reasoning level that a new session starts with.
         thinking: models.Level = models.default_level,
         compaction: compaction.Settings = .{},
-        subagents: subagents.Limits = .{},
+        limits: subagents.Limits = .{},
         /// The MCP servers, sorted by name.
         mcp: []const mcp.Server = &.{},
     };
@@ -588,11 +588,11 @@ pub const Host = struct {
             pushCompaction(state, self.settings.compaction);
             c.lua_setfield(state, -2, "compaction");
             c.lua_createtable(state, 0, 2);
-            c.lua_pushinteger(state, self.settings.subagents.max);
-            c.lua_setfield(state, -2, "max");
-            c.lua_pushinteger(state, self.settings.subagents.depth);
-            c.lua_setfield(state, -2, "depth");
+            c.lua_pushinteger(state, self.settings.limits.subagents);
             c.lua_setfield(state, -2, "subagents");
+            c.lua_pushinteger(state, self.settings.limits.depth);
+            c.lua_setfield(state, -2, "depth");
+            c.lua_setfield(state, -2, "limits");
             c.lua_createtable(state, 0, 0);
             c.lua_setfield(state, -2, "mcp");
             c.lua_settop(state, 0);
@@ -5840,18 +5840,18 @@ test "jig.agents reads agents by name" {
     try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.agents.bad") != null);
 }
 
-test "jig.subagents reads its default and a new limit" {
+test "jig.limits reads its default and a new limit" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean(
-        \\assert(jig.subagents.max == 8 and jig.subagents.depth == 1)
-        \\jig.subagents.max = 2
-        \\jig.subagents.depth = 3
+        \\assert(jig.limits.subagents == 8 and jig.limits.depth == 2)
+        \\jig.limits.subagents = 2
+        \\jig.limits.depth = 3
     );
     const read = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(subagents.Limits{ .max = 2, .depth = 3 }, read.subagents);
+    try testing.expectEqual(subagents.Limits{ .subagents = 2, .depth = 3 }, read.limits);
     try testing.expectEqual(0, t.host.notices.items.len);
 }
 

@@ -212,7 +212,7 @@ Today is Monday.
 </section>
 ```
 
-`event.prompt.jig` contains Jig's built-in sections. Its array lines hold the base prompt. Its subsections are `agents` (omitted for subagents), `context`, `directory`, `docs`, `sandbox`, and `skills` (each omitted when empty). Jig re-checks context files and skills on every request. After `before_request` hooks finish, Jig adds `event.prompt.jig.tools` with the guidelines for the offered tools. `event.prompt` also includes sections from [`jig.prompt`](configuration.md#context-files-and-system-prompt).
+`event.prompt.jig` contains Jig's built-in sections. Its array lines hold the base prompt. Its subsections are `agents` (omitted when the agent cannot use the `agent` tool), `context`, `directory`, `docs`, `sandbox`, and `skills` (each omitted when empty). Jig re-checks context files and skills on every request. After `before_request` hooks finish, Jig adds `event.prompt.jig.tools` with the guidelines for the offered tools. `event.prompt` also includes sections from [`jig.prompt`](configuration.md#context-files-and-system-prompt).
 
 `event.tools` maps each tool name in the request to a copy of the tool definition sent to the model: `{ description, parameters, prompt }`. Set a tool to `nil` to omit it and its guidelines from the request. Calls to an omitted tool are rejected. A hook can edit tool fields, but cannot add new tools. The tool still receives the model's raw arguments, so narrowing a schema is safe. Unknown parameters fail if the model uses them. Changing the tool list across requests invalidates the provider's prompt cache.
 

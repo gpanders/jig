@@ -13,12 +13,12 @@ const Io = std.Io;
 
 pub const tool_name = "agent";
 
-/// `jig.subagents`.
+/// `jig.limits`.
 pub const Limits = struct {
-    /// How many subagents run at once.
-    max: u32 = 8,
-    /// How many levels of subagents the root agent can have below it.
-    depth: u32 = 1,
+    /// How many agents below the root run at once.
+    subagents: u32 = 8,
+    /// How many levels of agents the root agent can have below it.
+    depth: u32 = 2,
 };
 
 /// Subagent definition: system prompt, allowed tools and model selection.
