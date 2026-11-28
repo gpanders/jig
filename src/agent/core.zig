@@ -5183,6 +5183,7 @@ test "an interrupt during run_start hooks ends the run after they finish" {
     try testing.expectEqual(1, gate.ended.load(.seq_cst));
     try testing.expect(!gate.ended_early.load(.seq_cst));
     try testing.expectEqual(0, harness.script.requests.items.len);
+    try expectNotice(&harness, "interrupted");
 
     try harness.run("again");
     try testing.expectEqual(2, gate.ended.load(.seq_cst));

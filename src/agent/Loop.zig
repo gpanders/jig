@@ -1664,8 +1664,7 @@ fn beginRun(self: *Loop, prompts: Core.Prompts) void {
         self.endRun(self.agents.root(), .out_of_memory);
         return;
     };
-    if (self.core.abort.isSet()) return self.endRun(self.agents.root(), .done);
-    _ = self.advance(self.agents.root(), null);
+    _ = self.advance(self.agents.root(), if (self.core.abort.isSet()) .interrupt else null);
 }
 
 /// Takes ownership of `self.held` and `prompts`.
