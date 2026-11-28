@@ -869,7 +869,13 @@ pub const Host = struct {
             const name = keyAt(state, arena, -2, "jig.agents");
             const who = arena.print("jig.agents.{s}", .{name}) catch outOfMemory(state);
             if (c.lua_type(state, -1) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
-            const settings = readAt(state, agents.Settings, arena, c.lua_gettop(state), who);
+            const agent = c.lua_gettop(state);
+            // An empty table encodes as a JSON object, not as an empty list.
+            var settings = readAt(state, agents.Settings, arena, copyWithout(state, agent, "tools"), who);
+            const kind = c.lua_getfield(state, agent, "tools");
+            if (kind != c.LUA_TNIL) settings.tools = readList(state, arena, c.lua_gettop(state), kind) orelse
+                lua.raise(state, "{s}.tools must be a list of strings", .{who});
+            c.lua_settop(state, agent);
             named.append(arena, .{ .name = name, .settings = settings }) catch outOfMemory(state);
         }
         std.sort.heap(agents.Named, named.items, {}, struct {
@@ -5862,14 +5868,16 @@ test "jig.agents reads agents by name" {
     try t.loadClean(
         \\assert(next(jig.agents) == nil)
         \\jig.agents.reviewer = { description = "Reviews.", tools = { "read" }, thinking = "high" }
-        \\jig.agents.general = { model = "local/qwen" }
+        \\jig.agents.helper = { model = "local/qwen" }
+        \\jig.agents.silent = { description = "Says nothing.", tools = {} }
     );
     const read = try t.host.readSettings(t.dir.arena(), .{});
     try testing.expectEqual(0, t.host.notices.items.len);
-    try testing.expectEqual(2, read.agents.len);
-    try testing.expectEqualStrings("general", read.agents[0].name);
+    try testing.expectEqual(3, read.agents.len);
+    try testing.expectEqualStrings("helper", read.agents[0].name);
     try testing.expectEqualStrings("local/qwen", read.agents[0].settings.model.?);
     try testing.expectEqual(null, read.agents[0].settings.tools);
+    try testing.expectEqual(0, read.agents[2].settings.tools.?.len);
     const reviewer = read.agents[1];
     try testing.expectEqualStrings("reviewer", reviewer.name);
     try testing.expectEqualStrings("Reviews.", reviewer.settings.description.?);
@@ -5879,6 +5887,10 @@ test "jig.agents reads agents by name" {
     try t.loadClean("jig.agents.bad = { color = 1 }");
     _ = try t.host.readSettings(t.dir.arena(), .{});
     try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.agents.bad") != null);
+
+    try t.loadClean("jig.agents.bad = { tools = 'read' }");
+    _ = try t.host.readSettings(t.dir.arena(), .{});
+    try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.agents.bad.tools must be a list of strings") != null);
 }
 
 test "jig.limits reads its default and a new limit" {
