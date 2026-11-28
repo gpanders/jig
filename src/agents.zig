@@ -21,15 +21,17 @@ pub const Definition = struct {
     name: []const u8,
     description: []const u8,
     /// The tools it can use, or null for the session tools apart from
-    /// `without`. Before `resolve`, it can hold `+name` and `-name` entries.
+    /// `without`. Before `inherit`, it can hold `+name` and `-name` entries,
+    /// and null takes the tools of the parent.
     tools: ?[]const []const u8 = null,
     /// The tools it cannot use when `tools` is null.
     without: []const []const u8 = &.{},
-    /// Null for the model of the session.
+    /// Null for the model of the parent, or of the session at the root.
     model: ?[]const u8 = null,
-    /// Null for the level of the session.
+    /// Null for the level of the parent, or of the session at the root.
     thinking: ?models.Level = null,
-    /// System prompt in place of Jig's base prompt. Empty keeps the base prompt.
+    /// System prompt in place of Jig's base prompt. Empty takes the prompt of
+    /// the parent, or the base prompt at the root.
     prompt: []const u8 = "",
     /// Its file. Empty for the built-in one.
     path: []const u8 = "",
@@ -59,6 +61,8 @@ pub fn defaults(
 pub const Found = struct {
     /// Sorted by name, one for each name, `default` among them.
     definitions: []const Definition,
+    /// `default` as the root session runs it.
+    root: Definition = default,
     /// Discovery warnings, one line each.
     notices: []const []const u8,
 };
@@ -128,9 +132,7 @@ pub const Named = struct { name: []const u8, settings: Settings };
 
 /// The agents of `found` with the fields that `set` names, sorted by name.
 /// A name in `set` that `found` lacks adds an agent. An agent other than
-/// `default` with no description is left out with a notice. Then each
-/// optional field that an agent leaves unset takes the value of the
-/// `default` agent.
+/// `default` with no description is left out with a notice.
 pub fn resolve(arena: Allocator, found: Found, set: []const Named) Allocator.Error!Found {
     var definitions: std.ArrayList(Definition) = .empty;
     try definitions.appendSlice(arena, found.definitions);
@@ -167,25 +169,33 @@ pub fn resolve(arena: Allocator, found: Found, set: []const Named) Allocator.Err
         kept += 1;
     }
     definitions.shrinkRetainingCapacity(kept);
-    const base = for (definitions.items) |*definition| {
+    const base = for (definitions.items) |definition| {
         if (std.mem.eql(u8, definition.name, default.name)) break definition;
     } else added: {
         try definitions.append(arena, default);
-        break :added &definitions.items[definitions.items.len - 1];
+        break :added default;
     };
-    if (base.tools) |entries| try editTools(arena, base, entries, .{ .name = "", .description = "" });
-    for (definitions.items) |*definition| {
-        if (definition == base) continue;
-        if (definition.tools) |entries| try editTools(arena, definition, entries, base.*) else {
-            definition.tools = base.tools;
-            definition.without = base.without;
-        }
-        if (definition.model == null) definition.model = base.model;
-        if (definition.thinking == null) definition.thinking = base.thinking;
-        if (definition.prompt.len == 0) definition.prompt = base.prompt;
-    }
     std.sort.heap(Definition, definitions.items, {}, byName);
-    return .{ .definitions = definitions.items, .notices = notices.items };
+    return .{
+        .definitions = definitions.items,
+        .root = try inherit(arena, base, .{ .name = "", .description = "" }),
+        .notices = notices.items,
+    };
+}
+
+/// `definition` as an agent below `parent` runs it. Each optional field
+/// that `definition` leaves unset takes the value from `parent`. A tools
+/// list of only `+name` and `-name` entries changes the tools of `parent`.
+pub fn inherit(arena: Allocator, definition: Definition, parent: Definition) Allocator.Error!Definition {
+    var out = definition;
+    if (definition.tools) |entries| try editTools(arena, &out, entries, parent) else {
+        out.tools = parent.tools;
+        out.without = parent.without;
+    }
+    if (out.model == null) out.model = parent.model;
+    if (out.thinking == null) out.thinking = parent.thinking;
+    if (out.prompt.len == 0) out.prompt = parent.prompt;
+    return out;
 }
 
 const Front = struct {
@@ -434,7 +444,7 @@ test "an agent may use the tools that its list allows" {
     try testing.expect(!without.mayUse("agent"));
 }
 
-test "a tools list of only + and - entries changes the tools of the default agent" {
+test "a tools list of only + and - entries changes the tools of the parent agent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -451,21 +461,27 @@ test "a tools list of only + and - entries changes the tools of the default agen
         .{ .name = "reviewer", .settings = .{ .tools = &.{"+edit"} } },
         .{ .name = "silent", .settings = .{ .tools = &.{ "+edit", "+read", "-edit" } } },
     });
+    const root = resolved.root;
+    try testing.expect(root.mayUse("bash"));
+    try testing.expect(!root.mayUse("agent"));
     const set = resolved.definitions;
-    try testing.expectEqualStrings("default", set[0].name);
-    try testing.expect(set[0].mayUse("bash"));
-    try testing.expect(!set[0].mayUse("agent"));
-    try testing.expectEqualDeep(@as([]const []const u8, &.{"edit"}), set[1].tools.?);
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "read", "bash", "edit" }), set[2].tools.?);
-    try testing.expect(set[3].mayUse("read"));
-    try testing.expect(!set[3].mayUse("bash"));
-    try testing.expect(!set[3].mayUse("agent"));
-    try testing.expectEqualDeep(@as([]const []const u8, &.{"read"}), set[4].tools.?);
-    try testing.expect(set[5].mayUse("bash"));
-    try testing.expect(!set[5].mayUse("agent"));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"edit"}), (try inherit(arena, set[1], root)).tools.?);
+    const reviewer = try inherit(arena, set[2], root);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "read", "bash", "edit" }), reviewer.tools.?);
+    const scout = try inherit(arena, set[3], root);
+    try testing.expect(scout.mayUse("read"));
+    try testing.expect(!scout.mayUse("bash"));
+    try testing.expect(!scout.mayUse("agent"));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"read"}), (try inherit(arena, set[4], root)).tools.?);
+    const writer = try inherit(arena, set[5], root);
+    try testing.expect(writer.mayUse("bash"));
+    try testing.expect(!writer.mayUse("agent"));
+
+    const below = try inherit(arena, set[3], reviewer);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "read", "edit" }), below.tools.?);
 }
 
-test "an agent takes the fields that jig.agents sets, then those of the default agent" {
+test "an agent takes the fields that jig.agents sets over those of its file" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -490,17 +506,51 @@ test "an agent takes the fields that jig.agents sets, then those of the default 
     try testing.expectEqualStrings("default", set[0].name);
     try testing.expectEqualStrings(default.description, set[0].description);
     try testing.expectEqualStrings("read", set[0].tools.?[0]);
+    try testing.expectEqualStrings("Be brief.", resolved.root.prompt);
+    try testing.expectEqual(models.Level.high, resolved.root.thinking.?);
     try testing.expectEqualStrings("helper", set[1].name);
     try testing.expectEqualStrings("Help.", set[1].prompt);
-    try testing.expectEqualStrings("read", set[1].tools.?[0]);
+    try testing.expectEqual(null, set[1].tools);
     try testing.expectEqualStrings("reviewer", set[2].name);
     try testing.expectEqualStrings("c/d", set[2].model.?);
     try testing.expectEqualStrings("Review.", set[2].prompt);
-    try testing.expectEqual(models.Level.high, set[2].thinking.?);
+    try testing.expectEqual(null, set[2].thinking);
     try testing.expectEqualStrings("scout", set[3].name);
-    try testing.expectEqualStrings("Be brief.", set[3].prompt);
-    try testing.expectEqual(null, set[3].model);
+    try testing.expectEqualStrings("", set[3].prompt);
     try testing.expectEqual(2, resolved.notices.len);
     try testing.expect(std.mem.find(u8, resolved.notices[0], "mute in /m.md") != null);
     try testing.expect(std.mem.find(u8, resolved.notices[1], "jig.agents.nameless") != null);
+}
+
+test "an agent takes each field that it leaves unset from its parent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const parent: Definition = .{
+        .name = "reviewer",
+        .description = "Reviews.",
+        .tools = &.{"read"},
+        .model = "a/b",
+        .thinking = .high,
+        .prompt = "Review.",
+    };
+    const scout = try inherit(arena, .{ .name = "scout", .description = "Looks." }, parent);
+    try testing.expectEqualStrings("scout", scout.name);
+    try testing.expectEqualStrings("Looks.", scout.description);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"read"}), scout.tools.?);
+    try testing.expectEqualStrings("a/b", scout.model.?);
+    try testing.expectEqual(models.Level.high, scout.thinking.?);
+    try testing.expectEqualStrings("Review.", scout.prompt);
+
+    const own: Definition = .{
+        .name = "own",
+        .description = "Own.",
+        .model = "c/d",
+        .thinking = .low,
+        .prompt = "Mine.",
+    };
+    const kept = try inherit(arena, own, parent);
+    try testing.expectEqualStrings("c/d", kept.model.?);
+    try testing.expectEqual(models.Level.low, kept.thinking.?);
+    try testing.expectEqualStrings("Mine.", kept.prompt);
 }

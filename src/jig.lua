@@ -19,8 +19,8 @@ jig = {}
 ---@field description string When to use the agent.
 ---@field tools? string[] The tools that it may use, or nil for the session tools less those in `without`.
 ---@field without string[] The session tools that it may not use when `tools` is nil.
----@field model? string The model that its definition sets.
----@field thinking? "off"|"low"|"medium"|"high"|"max" The thinking level that its definition sets.
+---@field model? string The model that its definition sets or takes from its parent agent.
+---@field thinking? "off"|"low"|"medium"|"high"|"max" The thinking level that its definition sets or takes from its parent agent.
 
 ---@class jig.RenderContext: jig.Context
 ---@field tools table<string, jig.ToolMethods> Tools callable in this scope, by name. Unavailable tools are nil. The tool's own name refers to the tool it replaced.
@@ -242,10 +242,10 @@ jig.resources.context = { "AGENTS.md" }
 jig.resources.skills = {}
 
 ---@class jig.DefaultAgent
----@field tools? string[] Registered tool names. A list of only `"+name"` and `"-name"` entries adds and removes tools from the ones the agent would otherwise get. Omit to use the value from `default`, or else the session tools.
----@field model? string Model as `provider/name`. Omit to use the value from `default`, or else the session model.
----@field thinking? "off"|"low"|"medium"|"high"|"max" Thinking level. Omit to use the value from `default`, or else the session level.
----@field prompt? string System prompt in place of Jig's base prompt. Omit to use the value from `default`.
+---@field tools? string[] Registered tool names. A list of only `"+name"` and `"-name"` entries adds and removes tools from the parent agent's tools. Omit to use the parent agent's tools.
+---@field model? string Model as `provider/name`. Omit to use the model that the parent agent runs with.
+---@field thinking? "off"|"low"|"medium"|"high"|"max" Thinking level. Omit to use the level that the parent agent runs with.
+---@field prompt? string System prompt in place of Jig's base prompt. Omit to use the parent agent's prompt.
 
 ---@class jig.Agent: jig.DefaultAgent
 ---@field description? string When to use the agent. An agent other than `default` needs one, here or in its file.
@@ -255,7 +255,9 @@ jig.resources.skills = {}
 
 ---Agents by name. A field here overrides that field in the agent's Markdown
 ---file or in the built-in agent. A name with no file adds an agent. An
----optional field that an agent leaves unset takes the value from `default`.
+---optional field that an agent leaves unset takes the parent agent's value
+---when the agent starts. The root agent has no parent and uses the session's
+---values.
 ---@type jig.Agents
 jig.agents = {}
 

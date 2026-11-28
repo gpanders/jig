@@ -390,7 +390,7 @@ const SessionEnv = struct {
         var next_agents_arena: ?std.heap.ArenaAllocator = null;
         errdefer if (next_agents_arena) |*a| a.deinit();
         var next_agents_text: []const u8 = "";
-        var next_agent_defs: ?[]const agents.Definition = null;
+        var next_agents: ?agents.Found = null;
         if (cwd_changed) {
             next_agents_arena = .init(self.gpa);
             const agents_alloc = next_agents_arena.?.allocator();
@@ -403,7 +403,7 @@ const SessionEnv = struct {
                 self.agent_settings,
             );
             next_agents_text = try agents.section(arena, found.definitions);
-            next_agent_defs = found.definitions;
+            next_agents = found;
         } else {
             next_agents_text = try arena.dupe(u8, self.prompt_source.agents);
         }
@@ -452,7 +452,10 @@ const SessionEnv = struct {
         self.prompt_source.cwd = owned_cwd;
         self.prompt_source.skills = owned_skills;
         self.prompt_source.agents = next_agents_text;
-        if (next_agent_defs) |defs| self.agent_kinds.definitions = defs;
+        if (next_agents) |found| {
+            self.agent_kinds.definitions = found.definitions;
+            self.agent_kinds.root_agent = found.root;
+        }
         self.fake.cwd = owned_cwd;
         if (self.host) |host| host.setSession(session_id, owned_cwd);
 
@@ -1092,7 +1095,7 @@ pub fn main(init: std.process.Init) !void {
 
     // A flag wins over the session, the session over the default agent, and
     // the default agent over jig.model.
-    const root_agent = (tools.agent.Agents{ .definitions = found_agents.definitions }).root();
+    const root_agent = found_agents.root;
     var name: []const u8 = root_agent.model orelse loaded.model;
     var level = root_agent.thinking orelse loaded.level;
     if (earlier) |earlier_session| {
@@ -1189,6 +1192,7 @@ pub fn main(init: std.process.Init) !void {
         .sandbox = if (limits) |found| try found.policy.describe(arena) else "",
     };
     agent_kinds.definitions = found_agents.definitions;
+    agent_kinds.root_agent = found_agents.root;
     var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = args };
 
     var fake: providers.fake.Fake = .{ .io = io, .cwd = cwd };

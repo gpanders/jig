@@ -333,13 +333,13 @@ Read the diff and the affected files. List bugs with file names and line numbers
 
 - `name` defaults to the filename without `.md`.
 - `description` tells the model when to use the subagent. It is required, either in the file or in `jig.agents`. Jig leaves out an agent without one and reports a notice.
-- `tools` accepts a comma-separated list or YAML list of registered tool names. A list of only `+name` and `-name` entries changes the tools that the agent would otherwise get: `+name` adds a tool and `-name` removes one. For example, `tools: -agent` gives the `default` agent's tools without `agent`. A list with any plain name replaces them. Its `+name` and `-name` entries then apply in order.
+- `tools` accepts a comma-separated list or YAML list of registered tool names. A list of only `+name` and `-name` entries changes the tools that the agent would otherwise get: `+name` adds a tool and `-name` removes one. For example, `tools: -agent` gives the parent agent's tools without `agent`. A list with any plain name replaces them. Its `+name` and `-name` entries then apply in order.
 - `model` and `thinking` set the model and level. If a specified `model` is unavailable, the `agent` call fails.
 - The Markdown body replaces Jig's base prompt for that subagent.
 
-All fields except `name` and `description` are optional. An agent that leaves one unset takes the value from the `default` agent. If `default` sets none either, the agent uses all session tools, the session's model and level, and Jig's base prompt.
+All fields except `name` and `description` are optional. An agent that leaves one unset takes the value that its parent agent has when the agent starts. The parent's model and level are the ones it runs with at that time. The root agent has no parent. For a field that it leaves unset, it uses all session tools, the session's model and level, or Jig's base prompt.
 
-Jig provides one built-in agent named `default` with the base prompt and all session tools. The session runs it as the root agent. The `agent` tool starts it when a call names no agent. Define an agent named `default` to change it. Its fields then apply to the root agent and to every agent that leaves them unset. It needs no description. Its `model` and `thinking` set the model and level that a new session starts with, in place of `jig.model` and `jig.thinking`. A model picked while the session runs replaces them.
+Jig provides one built-in agent named `default` with the base prompt and all session tools. The session runs it as the root agent. The `agent` tool starts it when a call names no agent. Define an agent named `default` to change it. Its fields then apply to the root agent. It needs no description. Its `model` and `thinking` set the model and level that a new session starts with, in place of `jig.model` and `jig.thinking`. A model picked while the session runs replaces them.
 
 The `agent` tool puts a short text before each task. The text tells the subagent that another agent started it and that its last reply is the result.
 

@@ -1176,14 +1176,21 @@ pub const Core = struct {
         call_id: []const u8,
         hidden: bool,
         depth: u32,
+        parent: tools.Context.Metadata,
         definition: *const agents.Definition,
         task: []const u8,
     ) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        const model = self.modelOf(definition) orelse {
+        const out_of_memory = "the subagent ran out of memory";
+        var above = (parent.agent orelse if (self.agents) |set| set.root() else &agents.default).*;
+        if (parent.model) |name| above.model = name;
+        if (parent.thinking) |text| above.thinking = std.meta.stringToEnum(models.Level, text) orelse above.thinking;
+        const agent = arena.create(agents.Definition) catch return tools.plainResult(arena, out_of_memory, true);
+        agent.* = agents.inherit(arena, definition.*, above) catch return tools.plainResult(arena, out_of_memory, true);
+        const model = self.modelOf(agent) orelse {
             const text = arena.print(
                 "not run: the model {s} of the agent {s} is not available",
-                .{ definition.model.?, definition.name },
+                .{ agent.model.?, agent.name },
             ) catch "not run: the model of the agent is not available";
             return tools.plainResult(arena, text, true);
         };
@@ -1199,7 +1206,7 @@ pub const Core = struct {
         var session: Session = .{
             .core = self,
             .session_file = if (recorded) &session_file else null,
-            .agent = definition,
+            .agent = agent,
             .model = model,
             .parent = call_id,
             .depth = depth + 1,
@@ -1207,7 +1214,6 @@ pub const Core = struct {
             .seen = .init(self.gpa, self.cwd),
         };
         defer session.deinit();
-        const out_of_memory = "the subagent ran out of memory";
         const prompt = self.gpa.dupe(u8, task) catch return tools.plainResult(arena, out_of_memory, true);
         session.addPrompt(prompt) catch return tools.plainResult(arena, out_of_memory, true);
         var spawned: Spawn = .{ .session = &session };
@@ -1224,7 +1230,7 @@ pub const Core = struct {
     }
 
     /// The model and level of a subagent: those of its definition, or else
-    /// those of the session.
+    /// those of the session. Null when its model cannot be used.
     fn modelOf(self: *Core, definition: *const agents.Definition) ?Chosen {
         var now = self.chosen().?;
         if (definition.model) |name| {
@@ -5431,6 +5437,54 @@ test "the root agent has the prompt and tools of the default agent" {
     try testing.expectStringStartsWith(request.system, "<section name=\"jig\">\nroot system\n");
     try testing.expectEqual(1, request.tools.len);
     try testing.expectEqualStrings("echo", request.tools[0]);
+}
+
+test "an agent with no model of its own runs on its parent's model and level" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    kinds.definitions = &.{
+        agents.default,
+        .{ .name = "scout", .description = "Looks.", .model = "fake/narrow", .thinking = .low },
+    };
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.models = &choices;
+    options.level = .high;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\",\"agent\":\"scout\"}")},
+            .finish = .tool_calls,
+        },
+        .{
+            .calls = &.{toolCall("sub-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .finish = .tool_calls,
+        },
+        .{ .text = &.{"deep"} },
+        .{ .text = &.{"middle"} },
+        .{ .text = &.{"done"} },
+        .{
+            .calls = &.{toolCall("call-2", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .finish = .tool_calls,
+        },
+        .{ .text = &.{"plain"} },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+    try testing.expectEqualStrings("narrow", harness.request(1).model);
+    try testing.expectEqualStrings("narrow", harness.request(2).model);
+    try testing.expectEqual(models.Level.low, harness.request(2).level);
+
+    _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
+    try harness.run("again");
+    try testing.expectEqualStrings("plain", harness.request(5).model);
+    try testing.expectEqualStrings("plain", harness.request(6).model);
 }
 
 test "a subagent with the agent tool starts a subagent above the depth limit" {
