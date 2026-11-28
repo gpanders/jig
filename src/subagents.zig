@@ -4,7 +4,7 @@
 const std = @import("std");
 const tools = @import("tools.zig");
 const models = @import("models.zig");
-const skills = @import("skills.zig");
+const resources = @import("resources.zig");
 const schema = tools.schema;
 
 const Allocator = std.mem.Allocator;
@@ -152,7 +152,7 @@ pub fn defaults(
     env: *const std.process.Environ.Map,
     config_dir: ?[]const u8,
 ) Allocator.Error![]const []const u8 {
-    return skills.places(arena, env, config_dir, "agents");
+    return resources.places(arena, env, config_dir, "agents");
 }
 
 pub const Found = struct {
@@ -189,7 +189,7 @@ pub fn find(arena: Allocator, io: Io, dirs: []const []const u8) Allocator.Error!
                 if (std.mem.eql(u8, other.name, definition.name)) break other;
             } else null;
             if (known) |other| {
-                if (try skills.samePlace(arena, io, other.path, path)) continue;
+                if (try resources.samePlace(arena, io, other.path, path)) continue;
                 try notices.append(
                     arena,
                     try arena.print(
@@ -226,12 +226,12 @@ fn parse(
     path: []const u8,
     notices: *std.ArrayList([]const u8),
 ) Allocator.Error!Definition {
-    const front = skills.frontMatter(Front, text);
+    const front = resources.frontMatter(Front, text);
     var definition: Definition = .{
         .name = front.name orelse stem,
         .description = front.description orelse "",
         .model = front.model,
-        .prompt = std.mem.trim(u8, skills.body(text), " \r\n"),
+        .prompt = std.mem.trim(u8, resources.body(text), " \r\n"),
         .path = path,
     };
     if (front.tools) |list| definition.tools = try toolList(arena, list);

@@ -28,6 +28,7 @@ const journal = @import("journal.zig");
 const sandbox = @import("sandbox.zig");
 const context = @import("context.zig");
 const skills = @import("skills.zig");
+const resources = @import("resources.zig");
 const FileCache = @import("FileCache.zig");
 const subagents = @import("subagents.zig");
 const system_prompt = @import("prompt.zig");
@@ -379,7 +380,7 @@ const SessionEnv = struct {
 
         const owned_cwd = try arena.dupe(u8, if (new_cwd.len > 0) new_cwd else self.prompt_source.cwd);
         const owned_skills = if (cwd_changed)
-            try skills.expand(arena, self.environ, owned_cwd, self.skill_specs)
+            try resources.expand(arena, self.environ, owned_cwd, self.skill_specs)
         else
             try dupeStrings(arena, self.prompt_source.skills);
 
@@ -393,7 +394,7 @@ const SessionEnv = struct {
             const found = try subagents.find(
                 agents_alloc,
                 self.io,
-                try skills.expand(agents_alloc, self.environ, owned_cwd, self.agent_specs),
+                try resources.expand(agents_alloc, self.environ, owned_cwd, self.agent_specs),
             );
             next_agents_text = try subagents.section(arena, found.definitions);
             next_agent_defs = try subagentPrompts(agents_alloc, found.definitions);
@@ -1154,7 +1155,7 @@ pub fn main(init: std.process.Init) !void {
         null;
     defer if (servers) |found| found.deinit();
     if (servers) |found| registry.dynamic = found.dynamic();
-    const skill_dirs = try skills.expand(arena, init.environ_map, cwd, settings.skills);
+    const skill_dirs = try resources.expand(arena, init.environ_map, cwd, settings.skills);
     var skill_cache: FileCache = .{ .gpa = gpa };
     defer skill_cache.deinit();
     const found_skills = try skills.find(arena, io, &skill_cache, skill_dirs);
@@ -1163,7 +1164,7 @@ pub fn main(init: std.process.Init) !void {
     const found_agents = try subagents.find(
         arena,
         io,
-        try skills.expand(arena, init.environ_map, cwd, settings.agents),
+        try resources.expand(arena, init.environ_map, cwd, settings.agents),
     );
     for (found_agents.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
@@ -2443,6 +2444,7 @@ test {
     _ = @import("context.zig");
     _ = @import("FileCache.zig");
     _ = @import("skills.zig");
+    _ = @import("resources.zig");
     _ = @import("subagents.zig");
     _ = @import("tui/view/markdown.zig");
     _ = @import("tui/tui.zig");
