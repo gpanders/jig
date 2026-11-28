@@ -1,7 +1,7 @@
 //! Per-connection non-blocking message outbox with delta coalescing and
 //! overflow resync.
 //!
-//! The core queues messages through `sink` without waiting while a dedicated
+//! The core queues messages with `put` without waiting while a dedicated
 //! writer task drains them to the UI sink. Adjacent text, thinking, and
 //! same-call tool output deltas coalesce in place. When queued bytes exceed
 //! `limit_bytes`, droppable messages are discarded (preserving responses,
@@ -49,16 +49,6 @@ pub const Budget = enum {
     /// Attach/resync state snapshots, already bounded by the session.
     exempt,
 };
-
-/// What the outbox has to put into `sink`.
-pub const Item = union(enum) {
-    message: struct { message: Message, budget: Budget = .limited },
-    /// Asks for `marked` once the messages queued before it went to the UI.
-    mark,
-};
-
-/// Where the core sends to a UI. Never blocks.
-pub const Sink = protocol.Sink(Item, .nonblocking);
 
 pub const News = enum {
     /// Messages were dropped and the UI has drained again. The UI needs a resync.
@@ -119,19 +109,6 @@ pub fn destroy(self: *Outbox) void {
     for (self.entries.items) |*entry| entry.settle(self.gpa).deinit(self.gpa);
     self.entries.deinit(self.gpa);
     self.gpa.destroy(self);
-}
-
-pub fn sink(self: *Outbox) Sink {
-    return .{ .ctx = self, .sendFn = take };
-}
-
-fn take(ctx: *anyopaque, item: Item) bool {
-    const self: *Outbox = @ptrCast(@alignCast(ctx));
-    switch (item) {
-        .message => |queued| self.put(queued.message, queued.budget),
-        .mark => self.mark(),
-    }
-    return true;
 }
 
 /// Takes ownership of `message` and queues it for the UI without waiting on the writer.

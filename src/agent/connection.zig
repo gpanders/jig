@@ -11,19 +11,19 @@ const Outbox = @import("Outbox.zig");
 /// serial that no other connection of the core shares.
 pub const Peer = struct {
     serial: u32,
-    sink: Outbox.Sink,
+    outbox: *Outbox,
 
     pub fn eql(self: Peer, other: Peer) bool {
         return self.serial == other.serial;
     }
 
     pub fn send(self: Peer, message: protocol.Message, budget: Outbox.Budget) void {
-        _ = self.sink.send(.{ .message = .{ .message = message, .budget = budget } });
+        self.outbox.put(message, budget);
     }
 
     /// Asks for `marked` once the messages sent before now went to the UI.
     pub fn mark(self: Peer) void {
-        _ = self.sink.send(.mark);
+        self.outbox.mark();
     }
 };
 
@@ -93,7 +93,7 @@ pub const Connection = struct {
     }
 
     fn peer(self: *Connection) Peer {
-        return .{ .serial = self.serial, .sink = self.outbox.sink() };
+        return .{ .serial = self.serial, .outbox = self.outbox };
     }
 
     fn send(ctx: *anyopaque, request: protocol.Request) bool {
