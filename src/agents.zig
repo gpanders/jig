@@ -281,7 +281,21 @@ fn layerTools(
     const below = under orelse return over;
     if (over.len == 0) return over;
     for (over) |entry| if (!isChange(entry)) return over;
-    return std.mem.concat(arena, []const u8, &.{ below, over });
+    if (below.len > 0) return std.mem.concat(arena, []const u8, &.{ below, over });
+    // An empty list has no plain name to mark it as a list that replaces.
+    var names: std.ArrayList([]const u8) = .empty;
+    for (over) |entry| {
+        const name = entry[1..];
+        if (entry[0] == '+') {
+            if (!contains(names.items, name)) try names.append(arena, name);
+        } else for (names.items, 0..) |other, index| {
+            if (std.mem.eql(u8, other, name)) {
+                _ = names.orderedRemove(index);
+                break;
+            }
+        }
+    }
+    return names.items;
 }
 
 /// Sets the tools of `definition` from `entries`. Plain names replace the
@@ -429,11 +443,13 @@ test "a tools list of only + and - entries changes the tools of the default agen
         .{ .name = "lister", .description = "Lists.", .tools = &.{ "read", "+edit", "-read" } },
         .{ .name = "reviewer", .description = "Reviews.", .tools = &.{ "read", "bash" } },
         .{ .name = "scout", .description = "Looks.", .tools = &.{"-bash"} },
+        .{ .name = "silent", .description = "Says nothing.", .tools = &.{} },
         .{ .name = "writer", .description = "Writes." },
     };
     const resolved = try resolve(arena, .{ .definitions = &files, .notices = &.{} }, &.{
         .{ .name = "default", .settings = .{ .tools = &.{"-agent"} } },
         .{ .name = "reviewer", .settings = .{ .tools = &.{"+edit"} } },
+        .{ .name = "silent", .settings = .{ .tools = &.{ "+edit", "+read", "-edit" } } },
     });
     const set = resolved.definitions;
     try testing.expectEqualStrings("default", set[0].name);
@@ -444,8 +460,9 @@ test "a tools list of only + and - entries changes the tools of the default agen
     try testing.expect(set[3].mayUse("read"));
     try testing.expect(!set[3].mayUse("bash"));
     try testing.expect(!set[3].mayUse("agent"));
-    try testing.expect(set[4].mayUse("bash"));
-    try testing.expect(!set[4].mayUse("agent"));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"read"}), set[4].tools.?);
+    try testing.expect(set[5].mayUse("bash"));
+    try testing.expect(!set[5].mayUse("agent"));
 }
 
 test "an agent takes the fields that jig.agents sets, then those of the default agent" {
