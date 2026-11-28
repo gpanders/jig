@@ -218,7 +218,7 @@ fn parse(
             try notices.append(
                 arena,
                 try arena.print(
-                    "the agent {s} has the thinking level {s}, which is not known; it uses the level of the session",
+                    "the agent {s} has the thinking level {s}, which is not known; it is left unset",
                     .{ definition.name, level },
                 ),
             );

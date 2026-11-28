@@ -242,10 +242,10 @@ jig.resources.context = { "AGENTS.md" }
 jig.resources.skills = {}
 
 ---@class jig.DefaultAgent
----@field tools? string[] Registered tool names. A list of only `"+name"` and `"-name"` entries adds and removes tools from the ones the agent would otherwise get. Omit to use the session tools.
----@field model? string Model as `provider/name`. Omit to use the session model.
----@field thinking? "off"|"low"|"medium"|"high"|"max" Thinking level. Omit to use the session level.
----@field prompt? string System prompt in place of Jig's base prompt.
+---@field tools? string[] Registered tool names. A list of only `"+name"` and `"-name"` entries adds and removes tools from the ones the agent would otherwise get. Omit to use the value from `default`, or else the session tools.
+---@field model? string Model as `provider/name`. Omit to use the value from `default`, or else the session model.
+---@field thinking? "off"|"low"|"medium"|"high"|"max" Thinking level. Omit to use the value from `default`, or else the session level.
+---@field prompt? string System prompt in place of Jig's base prompt. Omit to use the value from `default`.
 
 ---@class jig.Agent: jig.DefaultAgent
 ---@field description string When to use the agent. Required.
