@@ -5109,6 +5109,56 @@ test "run hooks mutate requests without changing session prompt, block calls and
     try testing.expectEqual(2, state.ended);
 }
 
+const StartGate = struct {
+    entered: std.Io.Event = .unset,
+    open: std.Io.Event = .unset,
+    started: std.atomic.Value(bool) = .init(false),
+    ended_early: std.atomic.Value(bool) = .init(false),
+    ended: std.atomic.Value(u32) = .init(0),
+
+    fn start(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
+        const self: *StartGate = @ptrCast(@alignCast(ctx.?));
+        self.entered.set(testing.io);
+        self.open.waitUncancelable(testing.io);
+        self.started.store(true, .seq_cst);
+    }
+
+    fn end(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
+        const self: *StartGate = @ptrCast(@alignCast(ctx.?));
+        if (!self.started.load(.seq_cst)) self.ended_early.store(true, .seq_cst);
+        _ = self.ended.fetchAdd(1, .seq_cst);
+    }
+};
+
+test "an interrupt during run_start hooks ends the run after they finish" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var gate: StartGate = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.hook(.{ .name = "gate", .ctx = &gate, .run_start = StartGate.start, .run_end = StartGate.end });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"unused"} }}, options);
+    defer harness.deinit();
+    defer gate.open.set(testing.io);
+
+    try harness.submit("go");
+    gate.entered.waitUncancelable(testing.io);
+    try testing.expectEqual(.ok, try harness.roundTrip(.interrupt));
+    gate.open.set(testing.io);
+    try harness.log.waitForRunEnds(1);
+
+    try testing.expectEqual(1, gate.ended.load(.seq_cst));
+    try testing.expect(!gate.ended_early.load(.seq_cst));
+    try testing.expectEqual(0, harness.script.requests.items.len);
+
+    try harness.run("again");
+    try testing.expectEqual(2, gate.ended.load(.seq_cst));
+    try testing.expectEqual(1, harness.script.requests.items.len);
+}
+
 fn hideBash(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
     var kept = try prompt.tools.clone(arena);
     _ = kept.orderedRemove("bash");

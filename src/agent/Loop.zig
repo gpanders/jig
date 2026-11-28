@@ -1447,6 +1447,7 @@ fn beginRun(self: *Loop, prompts: Core.Prompts) void {
         self.endRun(self.agents.root(), .out_of_memory);
         return;
     };
+    if (self.core.abort.isSet()) return self.endRun(self.agents.root(), .done);
     _ = self.advance(self.agents.root(), null);
 }
 
@@ -1633,6 +1634,8 @@ fn interruptRun(self: *Loop) void {
 
 fn interruptOne(self: *Loop, agent: *Agent) void {
     if (agent.run == null or agent.session == null) return;
+    // The run starts once the run_start hooks finish, and sees the abort then.
+    if (agent == self.agents.root() and self.starting != null) return;
     _ = self.advance(agent, .interrupt);
 }
 
