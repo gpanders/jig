@@ -55,7 +55,8 @@ pub const Core = struct {
     prompt: ?*const system_prompt.Source,
     registry: *const Registry,
     agents: ?*const tools.agent.Agents,
-    notices: []const Notice,
+    problems: []const Problem,
+    startup_events: []const Notice,
     /// The loop changes it, `full_names` and `selection` together while it
     /// holds `status_lock`. Other tasks read the three while they hold it.
     models: []const models.Entry,
@@ -303,8 +304,11 @@ pub const Core = struct {
         last_request: ?journal.Request = null,
         /// Makes `restart` possible.
         restart: ?Restart = null,
-        /// Startup notices sent to every attaching UI. Must outlive the core.
-        notices: []const Notice = &.{},
+        /// The problems at the start, which each UI gets when it attaches
+        /// until their source is read again. Must outlive the core.
+        problems: []const Problem = &.{},
+        /// What happened at the start, for the first UI that attaches.
+        events: []const Notice = &.{},
         /// The key bindings. Must outlive the core.
         bindings: *actions.Bindings,
         /// The values that extensions publish. Must outlive the core.
@@ -352,6 +356,25 @@ pub const Core = struct {
     };
 
     /// Callback notified when the active session ID changes in-process.
+    /// A problem that holds until its source is read again.
+    pub const Problem = struct {
+        source: Source,
+        kind: Notice.Kind = .err,
+        text: []const u8,
+
+        pub const Source = enum {
+            config,
+            credentials,
+            init,
+            catalogs,
+            models,
+            sandbox,
+            agents,
+            skills,
+            sandbox_rules,
+        };
+    };
+
     pub const SessionChange = struct {
         ctx: *anyopaque,
         changed: *const fn (
@@ -362,9 +385,11 @@ pub const Core = struct {
         ) anyerror!Changed,
 
         pub const Changed = struct {
-            /// Problems with the agents and skills that the new directory
-            /// uses, global ones included. Valid until the next change.
-            notices: []const []const u8 = &.{},
+            /// The sources that the change read again.
+            read: std.EnumSet(Problem.Source) = .empty,
+            /// The problems of the sources in `read`, which replace their
+            /// earlier problems. Valid until the next change.
+            problems: []const Problem = &.{},
             /// The default agent's model and level in the new directory,
             /// for a session that has no selection.
             model: ?[]const u8 = null,
@@ -467,7 +492,8 @@ pub const Core = struct {
             .sandbox = options.sandbox,
             .jobs = options.jobs,
             .providers = providers,
-            .notices = options.notices,
+            .problems = options.problems,
+            .startup_events = options.events,
             .base_prompt = options.base_prompt,
             .prompt = options.prompt,
             .registry = options.registry,
@@ -2355,7 +2381,7 @@ test "detaching during attach fails attach, answers pending requests, allows nex
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.notices = &.{.{ .kind = .info, .text = "started" }};
+    options.problems = &.{.{ .source = .config, .text = "started" }};
     var gone: EventLog = .{ .skip = helpers.isState };
     defer gone.deinit();
     var next: EventLog = .{ .skip = helpers.isState };
@@ -2714,13 +2740,16 @@ test "agent resumes earlier history and usage on next request" {
     try testing.expectEqual(provider.Usage{ .output = 1 }, report.session.map.get("fake/gone").?);
 }
 
-test "each UI that attaches gets the notices of the core after the response" {
+test "each UI that attaches gets the current problems after the response" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var script: Scripted = .init(&.{});
     defer script.deinit();
     var options = testOptions(&.{named(script.asProvider())});
-    options.notices = &.{ .{ .kind = .err, .text = "first" }, .{ .kind = .info, .text = "second" } };
+    options.problems = &.{
+        .{ .source = .config, .text = "first" },
+        .{ .source = .sandbox, .kind = .info, .text = "second" },
+    };
     var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
     defer bindings.deinit();
     options.bindings = &bindings;
@@ -2744,6 +2773,60 @@ test "each UI that attaches gets the notices of the core after the response" {
         try testing.expect(link.requests().send(.{ .id = round * 2 + 1, .method = .detach }));
         try log.waitFor(.response, 2);
     }
+}
+
+test "only the first UI that attaches gets the startup events" {
+    var script: Scripted = .init(&.{});
+    defer script.deinit();
+    var options = testOptions(&.{named(script.asProvider())});
+    options.events = &.{.{ .kind = .info, .text = "started" }};
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+    options.bindings = &bindings;
+    const core = try Core.init(testing.allocator, testing.io, options);
+    defer core.deinit();
+    try core.start();
+
+    for (0..2) |count| {
+        const round: protocol.RequestId = @intCast(count);
+        var log: EventLog = .{ .skip = helpers.isState };
+        defer log.deinit();
+        const link = try core.connect(log.sink(), null);
+        defer link.close();
+        try testing.expect(link.requests().send(.{ .id = round * 2, .method = .{ .attach = .{} } }));
+        try testing.expect(link.requests().send(.{ .id = round * 2 + 1, .method = .detach }));
+        try log.waitFor(.response, 2);
+        try testing.expectEqual(1 - count, log.count(.notice));
+    }
+}
+
+test "a session change replaces the problems of the sources it reads again" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const Change = struct {
+        fn changed(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!Core.SessionChange.Changed {
+            return .{ .read = .initOne(.agents), .problems = &.{.{ .source = .agents, .text = "new agent" }} };
+        }
+    };
+    var options = testOptions(&.{});
+    options.problems = &.{ .{ .source = .config, .text = "config" }, .{ .source = .agents, .text = "old agent" } };
+    var unused: u8 = 0;
+    options.on_session = .{ .ctx = &unused, .changed = Change.changed };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+
+    _ = try harness.call(.new_session);
+    try expectNotice(&harness, "new agent");
+    var next: EventLog = .{ .skip = helpers.isState };
+    defer next.deinit();
+    try harness.sendFrom(next.sink(), .{ .attach = .{} });
+    try next.waitFor(.notice, 2);
+    var texts: std.ArrayList([]const u8) = .empty;
+    for (next.events.items) |event| if (event == .notice) try texts.append(arena_state.allocator(), event.notice.text);
+    try testing.expectEqual(2, texts.items.len);
+    try testing.expectEqualStrings("config", texts.items[0]);
+    try testing.expectEqualStrings("new agent", texts.items[1]);
 }
 
 test "the attach response carries the id of the session" {
@@ -4610,7 +4693,12 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
             self.cwd_len = @min(cwd.len, self.cwd.len);
             @memcpy(self.cwd[0..self.cwd_len], cwd[0..self.cwd_len]);
             if (std.mem.endsWith(u8, cwd, "work")) return .{ .model = "fake/missing" };
-            return .{ .notices = &.{"an agent in other is broken"}, .model = "fake/narrow", .level = .low };
+            return .{
+                .read = .initOne(.agents),
+                .problems = &.{.{ .source = .agents, .text = "an agent in other is broken" }},
+                .model = "fake/narrow",
+                .level = .low,
+            };
         }
     };
     var tracker: Tracker = .{};

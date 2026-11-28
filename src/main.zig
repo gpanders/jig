@@ -391,7 +391,8 @@ const SessionEnv = struct {
             try resources.expand(arena, self.environ, owned_cwd, self.skill_specs)
         else
             try dupeStrings(arena, self.prompt_source.skills);
-        var notices: std.ArrayList([]const u8) = .empty;
+        var read: std.EnumSet(Core.Problem.Source) = .empty;
+        var problems: std.ArrayList(Core.Problem) = .empty;
 
         var next_agents_arena: ?std.heap.ArenaAllocator = null;
         errdefer if (next_agents_arena) |*a| a.deinit();
@@ -410,7 +411,8 @@ const SessionEnv = struct {
             );
             next_agents_text = try agents.section(arena, found.definitions);
             next_agents = found;
-            try notices.appendSlice(arena, found.notices);
+            read.insert(.agents);
+            for (found.notices) |text| try problems.append(arena, .{ .source = .agents, .text = text });
         } else {
             next_agents_text = try arena.dupe(u8, self.prompt_source.agents);
         }
@@ -428,8 +430,10 @@ const SessionEnv = struct {
                 try arena.dupe([]const u8, &.{try arena.dupe(u8, path)})
             else
                 &.{};
-            var problems: std.ArrayList([]const u8) = .empty;
-            var policy = try sandbox.build(arena, self.io, limits.specs, next_places, &problems);
+            var rules: std.ArrayList([]const u8) = .empty;
+            var policy = try sandbox.build(arena, self.io, limits.specs, next_places, &rules);
+            read.insert(.sandbox_rules);
+            for (rules.items) |text| try problems.append(arena, .{ .source = .sandbox_rules, .text = text });
             if (self.policies != null) {
                 policy.shims = limits.policy.shims;
                 policy.blocked_exec = try dupeStrings(arena, limits.policy.blocked_exec);
@@ -442,7 +446,8 @@ const SessionEnv = struct {
 
         if (cwd_changed) {
             const found = try skills.find(arena, self.io, self.prompt_source.skill_cache, owned_skills);
-            try notices.appendSlice(arena, found.notices);
+            read.insert(.skills);
+            for (found.notices) |text| try problems.append(arena, .{ .source = .skills, .text = text });
         }
 
         if (cwd_changed) {
@@ -477,8 +482,8 @@ const SessionEnv = struct {
         }
         self.arena.deinit();
         self.arena = next_arena;
-        const root = if (next_agents) |found| found.root else return .{};
-        return .{ .notices = notices.items, .model = root.model, .level = root.thinking };
+        const root = if (next_agents) |found| found.root else return .{ .read = read, .problems = problems.items };
+        return .{ .read = read, .problems = problems.items, .model = root.model, .level = root.thinking };
     }
 };
 
@@ -1013,9 +1018,14 @@ pub fn main(init: std.process.Init) !void {
     };
 
     const known = try credentialsFor(arena, io, init.environ_map, settings.auth);
-    var notices: std.ArrayList(protocol.Notice) = .empty;
+    var problems: std.ArrayList(Core.Problem) = .empty;
+    var events: std.ArrayList(protocol.Notice) = .empty;
+    var catalog_notices: std.ArrayList(protocol.Notice) = .empty;
     var catalogs: Catalogs = undefined;
-    try catalogs.init(gpa, arena, io, init.environ_map, host, &settings, known.credentials, &notices);
+    try catalogs.init(gpa, arena, io, init.environ_map, host, &settings, known.credentials, &catalog_notices);
+    for (catalog_notices.items) |notice| {
+        try problems.append(arena, .{ .source = .catalogs, .kind = notice.kind, .text = notice.text });
+    }
     defer catalogs.deinit();
     var loaded = try config.build(arena, .{
         .providers = catalogs.merged,
@@ -1024,14 +1034,12 @@ pub fn main(init: std.process.Init) !void {
         .level = settings.thinking,
     }, init.environ_map);
     catalogs.loaded = &loaded;
-    if (known.notice) |text| try notices.append(arena, .{ .kind = .err, .text = text });
-    if (host) |lua_host| for (lua_host.notices.items) |notice| {
-        try notices.append(arena, .{ .kind = switch (notice.level) {
-            .info => .info,
-            .err => .err,
-        }, .text = notice.text });
+    if (known.notice) |text| try problems.append(arena, .{ .source = .credentials, .text = text });
+    if (host) |lua_host| for (lua_host.notices.items) |notice| switch (notice.level) {
+        .info => try events.append(arena, .{ .kind = .info, .text = notice.text }),
+        .err => try problems.append(arena, .{ .source = .init, .text = notice.text }),
     };
-    for (loaded.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
+    for (loaded.notices) |text| try problems.append(arena, .{ .source = .config, .text = text });
 
     var session_file: journal.Journal = undefined;
     var earlier: ?journal.Loaded = null;
@@ -1105,7 +1113,7 @@ pub fn main(init: std.process.Init) !void {
 
     const agent_dirs = try agents.defaults(arena, init.environ_map, config_dir);
     const found_agents = try findAgents(arena, io, init.environ_map, cwd, agent_dirs, settings.agents);
-    for (found_agents.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
+    for (found_agents.notices) |text| try problems.append(arena, .{ .source = .agents, .text = text });
 
     // A flag wins over the session, the session over the default agent, and
     // the default agent over jig.model.
@@ -1119,7 +1127,7 @@ pub fn main(init: std.process.Init) !void {
             if (models.indexOf(loaded.models, selection.model) != null or isFake(selection.model)) {
                 name = try arena.dupe(u8, selection.model);
             } else {
-                try notices.append(
+                try events.append(
                     arena,
                     .{
                         .kind = .err,
@@ -1137,14 +1145,17 @@ pub fn main(init: std.process.Init) !void {
     const entries = try entriesFor(arena, &loaded, name);
     catalogs.fake = entries.len > loaded.models.len;
     const started = try startModel(arena, &loaded, entries, name);
-    if (started.notice) |text| try notices.append(arena, .{ .kind = .err, .text = text });
+    if (started.notice) |text| try events.append(arena, .{ .kind = .err, .text = text });
     const catalog_waits = for (try catalogs.waiting(arena)) |provider| {
         if (loaded.provider(provider) != null) break true;
     } else false;
     if (started.model == null and !catalog_waits) {
-        try notices.append(
+        try problems.append(
             arena,
-            .{ .kind = .err, .text = "no model can be used; give a provider its key, or add a provider in init.lua" },
+            .{
+                .source = .models,
+                .text = "no model can be used; give a provider its key, or add a provider in init.lua",
+            },
         );
     }
 
@@ -1169,7 +1180,7 @@ pub fn main(init: std.process.Init) !void {
         .judge = if (host) |found| found.judge() else null,
         .sessions_root = sessions_root,
         .output = if (spill) |found| found.path else null,
-    }, &notices, &shim_set);
+    }, &problems, &shim_set);
     defer if (limits) |found| if (found.watch) |watch| watch.stop();
     const auth_path: ?[]const u8 = auth.filePath(arena, init.environ_map) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1189,7 +1200,7 @@ pub fn main(init: std.process.Init) !void {
     var skill_cache: FileCache = .{ .gpa = gpa };
     defer skill_cache.deinit();
     const found_skills = try skills.find(arena, io, &skill_cache, skill_dirs);
-    for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
+    for (found_skills.notices) |text| try problems.append(arena, .{ .source = .skills, .text = text });
 
     var context_cache: FileCache = .{ .gpa = gpa };
     defer context_cache.deinit();
@@ -1262,7 +1273,8 @@ pub fn main(init: std.process.Init) !void {
         .host = host,
         .bindings = &bindings,
         .shim_set = shim_set,
-        .notices = notices.items,
+        .problems = problems.items,
+        .events = events.items,
         .cwd = cwd,
         .sandbox = if (limits) |*found| found else null,
         .environ = if (limits) |*found| try commandEnviron(
@@ -1324,20 +1336,20 @@ const SandboxInputs = struct {
 };
 
 /// The limits of the agent, from `init.lua` alone, or null when it set none.
-/// Problems go to `notices`. When commands have their own rules, makes
+/// Problems go to `problems`. When commands have their own rules, makes
 /// their shims in `shim_set`.
 fn sandboxFor(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
     inputs: SandboxInputs,
-    notices: *std.ArrayList(protocol.Notice),
+    problems: *std.ArrayList(Core.Problem),
     shim_set: *?*shims.Shims,
 ) !?sandbox.Sandbox {
     if (inputs.specs.len == 0) {
         return null;
     }
-    var problems: std.ArrayList([]const u8) = .empty;
+    var rules: std.ArrayList([]const u8) = .empty;
     const closed: []const []const u8 = if (auth.filePath(
         arena,
         inputs.environ,
@@ -1355,12 +1367,13 @@ fn sandboxFor(
     for (inputs.specs) |spec| commands = try std.mem.concat(arena, sandbox.Command, &.{ commands, spec.commands });
     // Protect other cores that share the same runtime parent.
     if (inputs.runtime) |staged| places.sealed = try arena.dupe([]const u8, &.{std.Io.Dir.path.dirname(staged.root).?});
-    var policy = try sandbox.build(arena, io, base_specs, places, &problems);
-    for (problems.items) |text| try notices.append(arena, .{ .kind = .err, .text = text });
+    var policy = try sandbox.build(arena, io, base_specs, places, &rules);
+    for (rules.items) |text| try problems.append(arena, .{ .source = .sandbox_rules, .text = text });
     if (!sandbox.supported) {
-        try notices.append(
+        try problems.append(
             arena,
             .{
+                .source = .sandbox,
                 .kind = .info,
                 .text = "this system has no sandbox for commands yet; the limits hold only for read, write and edit",
             },
@@ -1377,7 +1390,7 @@ fn sandboxFor(
             inputs.environ.get("PATH") orelse "",
             &policy,
             commands,
-            notices,
+            problems,
         );
         const base_policy = try arena.create(sandbox.Policy);
         base_policy.* = policy;
@@ -1399,10 +1412,10 @@ fn sandboxFor(
             policy.blocked_exec = resolved.blocked_exec;
             policy.hidden_sockets = try arena.dupe([]const u8, &.{dir});
         } else |err| {
-            try notices.append(
+            try problems.append(
                 arena,
                 .{
-                    .kind = .err,
+                    .source = .sandbox,
                     .text = try arena.print(
                         "the sandbox commands get no command rules: cannot make their shims in {s}: {t}",
                         .{ dir, err },
@@ -1413,10 +1426,10 @@ fn sandboxFor(
     }
     const profile = try policy.profile(arena);
     const watch = denials.Watch.start(gpa, io) catch |err| watch: {
-        try notices.append(
+        try problems.append(
             arena,
             .{
-                .kind = .err,
+                .source = .sandbox,
                 .text = try arena.print(
                     "the results of commands do not say what the sandbox denied: cannot read the system log: {t}",
                     .{err},
@@ -1474,7 +1487,7 @@ fn resolveShims(
     path_env: []const u8,
     policy: *const sandbox.Policy,
     commands: []const sandbox.Command,
-    notices: *std.ArrayList(protocol.Notice),
+    problems: *std.ArrayList(Core.Problem),
 ) std.mem.Allocator.Error!ResolvedShims {
     var names: std.ArrayList([]const u8) = .empty;
     var blocked: std.ArrayList([]const u8) = .empty;
@@ -1487,8 +1500,8 @@ fn resolveShims(
             const real = try resolvePathOrKeep(arena, io, cwd, path);
             // A writable binary or symlink would grant the command's elevated rules to agent-written code.
             if (policy.allows(.write, link_path) or policy.allows(.write, real)) {
-                try notices.append(arena, .{
-                    .kind = .err,
+                try problems.append(arena, .{
+                    .source = .sandbox,
                     .text = try arena.print(
                         "the sandbox can write {s}, so {s} gets no command rules",
                         .{ if (policy.allows(.write, real)) real else link_path, command.name },
@@ -1868,7 +1881,8 @@ const CoreSetup = struct {
     bindings: *actions.Bindings,
     /// The shims of the commands with command rules, when there are any.
     shim_set: ?*shims.Shims = null,
-    notices: []const protocol.Notice,
+    problems: []const Core.Problem,
+    events: []const protocol.Notice,
     cwd: []const u8,
     sandbox: ?*const sandbox.Sandbox = null,
     /// The environment of the commands.
@@ -1924,7 +1938,8 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .used = options.used,
         .last_request = options.last_request,
         .restart = options.replacer.hook(),
-        .notices = options.notices,
+        .problems = options.problems,
+        .events = options.events,
         .bindings = options.bindings,
         .vars = if (options.host) |host| &host.vars else null,
         .caller = if (options.host) |host| host.caller() else null,
@@ -3341,7 +3356,7 @@ test "sandbox seals launcher and checks command rules even without shims" {
         .{ &.{.{ .name = "jig_test_missing_command", .decision = .{ .rules = .{} } }}, true },
     };
     for (cases) |case| {
-        var notices: std.ArrayList(protocol.Notice) = .empty;
+        var problems: std.ArrayList(Core.Problem) = .empty;
         var shim_set: ?*shims.Shims = null;
         defer if (shim_set) |set| set.destroy();
         const spec: sandbox.Spec = .{ .write = .{ .allow = &.{"/"} }, .commands = case[0] };
@@ -3350,15 +3365,15 @@ test "sandbox seals launcher and checks command rules even without shims" {
             arena,
             io,
             .{ .cwd = temp.root, .runtime = runtime, .environ = &environ, .specs = &.{spec} },
-            &notices,
+            &problems,
             &shim_set,
         )).?;
         defer if (limits.watch) |watch| watch.stop();
         try testing.expectEqualStrings(runtime.launcher, limits.launcher.?);
         try testing.expect(!limits.policy.allows(.write, runtime.launcher));
         // Where the socket cannot be bound, the attempt shows as a notice.
-        const unbound = for (notices.items) |notice| {
-            if (std.mem.find(u8, notice.text, "cannot make their shims") != null) break true;
+        const unbound = for (problems.items) |problem| {
+            if (std.mem.find(u8, problem.text, "cannot make their shims") != null) break true;
         } else false;
         try testing.expectEqual(case[1], shim_set != null or unbound);
         try testing.expectEqual(shim_set != null, limits.hints != null);
@@ -3422,17 +3437,17 @@ test "resolveShims collects resolved executable paths for shimmed commands and s
     const rw_link = try std.Io.Dir.path.join(arena, &.{ temp.root, "rw_link" });
     const path_env = try arena.print("{s}:{s}:{s}", .{ ro1, ro2, rw_link });
 
-    var problems: std.ArrayList([]const u8) = .empty;
+    var rules: std.ArrayList([]const u8) = .empty;
     const spec: sandbox.Spec = .{ .write = .{ .allow = &.{rw} } };
-    const policy = try sandbox.build(arena, io, &.{spec}, .{ .cwd = temp.root }, &problems);
+    const policy = try sandbox.build(arena, io, &.{spec}, .{ .cwd = temp.root }, &rules);
     const commands: []const sandbox.Command = &.{
         .{ .name = "allowed_cmd", .decision = .{ .rules = .{} } },
         .{ .name = "denied_cmd", .decision = .{ .deny = "nope" } },
         .{ .name = "writable_cmd", .decision = .{ .rules = .{} } },
         .{ .name = "link_to_ro", .decision = .{ .rules = .{} } },
     };
-    var notices: std.ArrayList(protocol.Notice) = .empty;
-    const resolved = try resolveShims(arena, io, temp.root, path_env, &policy, commands, &notices);
+    var problems: std.ArrayList(Core.Problem) = .empty;
+    const resolved = try resolveShims(arena, io, temp.root, path_env, &policy, commands, &problems);
 
     try testing.expectEqual(@as(usize, 2), resolved.names.len);
     try testing.expectEqualStrings("allowed_cmd", resolved.names[0]);
@@ -3441,7 +3456,7 @@ test "resolveShims collects resolved executable paths for shimmed commands and s
     try testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ ro1, "target" }), resolved.blocked_exec[0]);
     try testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ ro2, "allowed_cmd" }), resolved.blocked_exec[1]);
     try testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ ro1, "denied_cmd" }), resolved.blocked_exec[2]);
-    try testing.expectEqual(@as(usize, 2), notices.items.len);
+    try testing.expectEqual(@as(usize, 2), problems.items.len);
 }
 
 test "loadMcpSettings runs init.lua with jig.paths and jig.bind available" {
@@ -3526,14 +3541,18 @@ test "a session change to another directory gives its problems and the default a
     defer session_env.deinit();
 
     const moved = try SessionEnv.changed(&session_env, "s1", dir_b, null);
-    try testing.expectEqual(2, moved.notices.len);
-    try testing.expect(std.mem.find(u8, moved.notices[0], "bare") != null);
-    try testing.expect(std.mem.startsWith(u8, moved.notices[1], "the skill zig is in more than one place"));
+    try testing.expect(moved.read.eql(.initMany(&.{ .agents, .skills })));
+    try testing.expectEqual(2, moved.problems.len);
+    try testing.expectEqual(.agents, moved.problems[0].source);
+    try testing.expect(std.mem.find(u8, moved.problems[0].text, "bare") != null);
+    try testing.expectEqual(.skills, moved.problems[1].source);
+    try testing.expect(std.mem.startsWith(u8, moved.problems[1].text, "the skill zig is in more than one place"));
     try testing.expectEqualStrings("fake/narrow", moved.model.?);
     try testing.expectEqual(.low, moved.level.?);
 
     const stayed = try SessionEnv.changed(&session_env, "s2", dir_b, null);
-    try testing.expectEqual(0, stayed.notices.len);
+    try testing.expect(stayed.read.eql(.empty));
+    try testing.expectEqual(0, stayed.problems.len);
     try testing.expectEqual(null, stayed.model);
 }
 

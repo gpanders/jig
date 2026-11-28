@@ -912,12 +912,12 @@ test "built jig starts without key, reports notice and refuses prompts" {
     try messages.waitFor(.notice, 2);
     try testing.expectEqualStrings("", messages.events.items[0].response.outcome.result.attach.session.model);
     try testing.expectEqualStrings(
-        "the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: " ++
-            "CLOUDFLARE_API_TOKEN is not set; set it or run `jig auth login workers-ai`",
+        "no model can be used; give a provider its key, or add a provider in init.lua",
         messages.events.items[1].notice.text,
     );
     try testing.expectEqualStrings(
-        "no model can be used; give a provider its key, or add a provider in init.lua",
+        "the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: " ++
+            "CLOUDFLARE_API_TOKEN is not set; set it or run `jig auth login workers-ai`",
         messages.events.items[2].notice.text,
     );
     try testing.expect(
@@ -1295,9 +1295,9 @@ test "built jig runs init.lua defaults, notices and hooks" {
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.notice, 2);
     try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.session.model);
-    try testing.expectEqualStrings("loaded", messages.events.items[1].notice.text);
-    try testing.expectEqual(.info, messages.events.items[1].notice.kind);
-    try testing.expectEqualStrings("init.lua:7: the rest is skipped", messages.events.items[2].notice.text);
+    try testing.expectEqualStrings("init.lua:7: the rest is skipped", messages.events.items[1].notice.text);
+    try testing.expectEqualStrings("loaded", messages.events.items[2].notice.text);
+    try testing.expectEqual(.info, messages.events.items[2].notice.kind);
 
     try subscribeRoot(core, &messages);
     try testing.expect(

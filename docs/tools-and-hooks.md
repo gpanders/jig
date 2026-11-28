@@ -300,7 +300,7 @@ jig.notify("tests passed")
 jig.notify("tests failed", "error")
 ```
 
-`jig.notify(text, level?)` shows a notice to the user. `level` is `"info"` (default) or `"error"`. Any other value raises an error. Notices emitted during `init.lua` are shown once the UI attaches.
+`jig.notify(text, level?)` shows a notice to the user. `level` is `"info"` (default) or `"error"`. Any other value raises an error. An `"info"` notice emitted during `init.lua` reaches the first UI that attaches. An `"error"` notice emitted then reaches each UI that attaches.
 
 ## Session usage
 

@@ -30,6 +30,7 @@ const Loop = @This();
 
 core: *Core,
 clients: Clients = .{},
+problems: Problems,
 /// The connection that gets the response to a restart. The restart runs
 /// once that response went to its UI.
 restarting: ?u32 = null,
@@ -333,6 +334,45 @@ const Clients = struct {
             if (self.unseen.append(gpa, notice)) return else |_| {}
         }
         gpa.free(notice.text);
+    }
+};
+
+/// The problems that hold now, which each UI gets when it attaches.
+const Problems = struct {
+    items: []const Core.Problem,
+    /// Holds the items after the first replace.
+    arena: ?std.heap.ArenaAllocator = null,
+
+    fn deinit(self: *Problems) void {
+        if (self.arena) |*arena| arena.deinit();
+        self.* = undefined;
+    }
+
+    /// Replaces the problems of the sources in `read` with `found`.
+    fn replace(
+        self: *Problems,
+        gpa: Allocator,
+        read: std.EnumSet(Core.Problem.Source),
+        found: []const Core.Problem,
+    ) error{OutOfMemory}!void {
+        var next: std.heap.ArenaAllocator = .init(gpa);
+        errdefer next.deinit();
+        const arena = next.allocator();
+        var items: std.ArrayList(Core.Problem) = .empty;
+        for (self.items) |problem| {
+            if (!read.contains(problem.source)) try items.append(arena, try copies(arena, problem));
+        }
+        for (found) |problem| {
+            assert(read.contains(problem.source));
+            try items.append(arena, try copies(arena, problem));
+        }
+        if (self.arena) |*old| old.deinit();
+        self.arena = next;
+        self.items = items.items;
+    }
+
+    fn copies(arena: Allocator, problem: Core.Problem) error{OutOfMemory}!Core.Problem {
+        return .{ .source = problem.source, .kind = problem.kind, .text = try arena.dupe(u8, problem.text) };
     }
 };
 
@@ -660,9 +700,12 @@ pub fn main(core: *Core, root: Session) void {
     var self: Loop = .{
         .core = core,
         .queued = .initBuffer(&buffer),
+        .problems = .{ .items = core.problems },
     };
     self.agents.init(core.gpa, &root_agent);
     defer self.agents.deinit();
+    defer self.problems.deinit();
+    for (core.startup_events) |event| self.sendNotice(event.kind, event.text);
     defer self.streaming.deinit(core.gpa);
     defer self.open_dialogs.deinit(core.gpa);
     defer actions.freeList(core.gpa, self.custom_actions);
@@ -1519,7 +1562,7 @@ fn sendEvents(self: *Loop) void {
         self.clients.returned = null;
         self.send(.{ .prompts_returned = .{ .count = 0, .text = text } });
     }
-    for (self.core.notices) |notice| self.sendNotice(notice.kind, notice.text);
+    for (self.problems.items) |problem| self.sendNotice(problem.kind, problem.text);
     for (self.clients.unseen.items) |notice| self.send(.{ .notice = notice });
     self.clients.unseen.clearRetainingCapacity();
 }
@@ -2371,11 +2414,13 @@ fn newSession(self: *Loop, reply: Reply) void {
         var random_bytes: [16]u8 = undefined;
         core.io.random(&random_bytes);
         core.affinity = std.fmt.bytesToHex(random_bytes, .lower);
-        // ziglint-ignore: Z026
-        if (core.on_session) |hook| _ = hook.changed(hook.ctx, "", core.cwd, null) catch .{};
+        const changed: Core.SessionChange.Changed = if (core.on_session) |hook|
+            hook.changed(hook.ctx, "", core.cwd, null) catch .{}
+        else
+            .{};
         if (core.session_file) |session_file| session_file.clear();
         self.resetSession(&.{}, core.session_file, 0, .{}, null);
-        self.finishSessionSwitch(null, null, &.{});
+        self.finishSessionSwitch(null, null, changed);
         return self.answer(reply, .new_session);
     }
 
@@ -2397,7 +2442,7 @@ fn newSession(self: *Loop, reply: Reply) void {
         };
     }
     self.commitSession(prepared, &.{}, 0, .{}, null);
-    self.finishSessionSwitch(null, null, changed.notices);
+    self.finishSessionSwitch(null, null, changed);
     self.answer(reply, .new_session);
 }
 
@@ -2472,7 +2517,7 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
         }
     }
 
-    self.finishSessionSwitch(new_selection, unknown, changed.notices);
+    self.finishSessionSwitch(new_selection, unknown, changed);
     self.answer(reply, .switch_session);
 }
 
@@ -2534,10 +2579,13 @@ fn finishSessionSwitch(
     self: *Loop,
     selection_changed: ?Core.Selection,
     unknown: ?[]const u8,
-    notices: []const []const u8,
+    changed: Core.SessionChange.Changed,
 ) void {
+    self.problems.replace(self.core.gpa, changed.read, changed.problems) catch self.sendNotice(.err, "out of memory");
     self.sendSession();
-    for (notices) |text| self.sendNotice(.err, text);
+    if (self.clients.uis.items.len > 0) {
+        for (changed.problems) |problem| self.sendNotice(problem.kind, problem.text);
+    }
     if (selection_changed) |picked| self.announce(picked);
     self.clients.endAllSubscriptions(self.core.gpa);
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
