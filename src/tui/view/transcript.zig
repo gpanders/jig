@@ -326,7 +326,7 @@ const Item = struct {
             .{ .width = width, .height = 0 },
             .{ .width = width, .height = null },
         ));
-        // A hidden item adds no separator row of its own.
+        // A hidden item adds no separator row.
         const top: u16 = @intFromBool(self.separator and surface.size.height > 0);
         const children = try ctx.arena.alloc(vxfw.SubSurface, 1);
         children[0] = .{ .origin = .{ .row = top, .col = 0 }, .surface = surface };

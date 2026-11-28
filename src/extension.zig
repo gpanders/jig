@@ -927,7 +927,7 @@ pub const Host = struct {
 
     fn readRules(state: State, arena: Allocator, index: c_int, who: []const u8) sandbox.Spec {
         if (c.lua_getfield(state, index, "commands") != c.LUA_TNIL) {
-            lua.raise(state, "{s}: a command has no commands of its own", .{who});
+            lua.raise(state, "{s}: a command cannot have nested commands", .{who});
         }
         c.lua_settop(state, -2);
         return readAt(state, sandbox.Spec, arena, index, who);
@@ -5847,7 +5847,7 @@ test "jig.sandbox.commands gives each command its rules or a deny with a reason,
     try testing.expectEqualStrings("the sandbox does not run xh", commands[4].decision.deny);
 }
 
-test "a command of the sandbox can ask the user, with or without rules of its own, or be a function" {
+test "a command of the sandbox can ask the user, with or without command rules, or be a function" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -5980,7 +5980,7 @@ test "unreadable sandbox command emits notice and clears rules" {
         },
         .{
             "jig.sandbox = { commands = { jj = { \"ask\", { commands = {} } } } }",
-            "jig.sandbox.commands.jj: a command has no commands of its own",
+            "jig.sandbox.commands.jj: a command cannot have nested commands",
         },
         .{
             "jig.sandbox = { commands = { jj = { \"deny\", \"why\" } } }",
@@ -5997,7 +5997,7 @@ test "unreadable sandbox command emits notice and clears rules" {
         .{ "jig.sandbox = { commands = \"jj\" }", "jig.sandbox.commands must be a table of commands by name" },
         .{
             "jig.sandbox = { commands = { jj = { commands = { git = \"deny\" } } } }",
-            "jig.sandbox.commands.jj: a command has no commands of its own",
+            "jig.sandbox.commands.jj: a command cannot have nested commands",
         },
     };
     for (wrong) |case| {

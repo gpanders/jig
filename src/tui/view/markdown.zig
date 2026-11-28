@@ -581,7 +581,7 @@ pub const Parse = struct {
             std.debug.assert(cut < rest.len);
             const start = self.stable_text.items.len;
             try self.stable_text.appendSlice(arena, rest[0..cut]);
-            // The copy grows, so the new part gets a copy of its own that never moves.
+            // The copy grows, so the new part gets a separate copy that never moves.
             const part = try arena.dupe(u8, self.stable_text.items[start..]);
             try self.stable.appendSlice(arena, (try markdown.parse(arena, part, .{ .sources = false })).blocks);
             const tail = try markdown.parse(frame, rest[cut..], .{ .sources = false });

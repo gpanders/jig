@@ -611,7 +611,7 @@ test "the output of a running call keeps its last lines" {
     try testing.expect(std.unicode.utf8ValidateSlice(single));
 }
 
-test "an event is an item of its own, with where it came from" {
+test "an event is a separate item, with its source" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();

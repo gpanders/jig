@@ -427,7 +427,7 @@ test "the time that a request waits does not count toward its deadline" {
     try testing.expectEqual(7, waiting.result.?);
 }
 
-test "Lua code cannot wait inside a coroutine of its own or yield to jig" {
+test "Lua code cannot wait inside a coroutine that it made or yield to jig" {
     var t: TestActor = undefined;
     try t.init();
     defer t.deinit();

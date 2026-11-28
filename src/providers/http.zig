@@ -20,7 +20,7 @@ const Diagnostics = provider.Diagnostics;
 const max_error_bytes = 16 * 1024;
 
 pub const Options = struct {
-    /// The endpoint of a model without a url of its own.
+    /// The endpoint of a model that sets no url.
     url: []const u8,
     /// Null for a server that takes none.
     token: ?[]const u8,
@@ -885,7 +885,7 @@ test "a redirect of a generation request is not followed, so the credential stay
     try testing.expectEqual(1, std.mem.count(u8, try server.received(), "POST "));
 }
 
-test "a model with a url of its own is asked there" {
+test "a model that sets a url is asked there" {
     var server: TestServer = undefined;
     try server.start(stream_head ++
         \\data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}

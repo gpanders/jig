@@ -63,7 +63,7 @@ A span in the TUI options can also set `spinner`, a number of seconds from `0.05
 
 ### Values that change
 
-Options are data. A function in the options fails the `ui_attach` hook. To show a value that changes, use a template in `footer` or `editor`, such as `${run.started|elapsed}` (see [Templates](#templates)). To show a value of your own, publish it with `jig.var` and insert it with `$var.name`.
+Options are data. A function in the options fails the `ui_attach` hook. To show a value that changes, use a template in `footer` or `editor`, such as `${run.started|elapsed}` (see [Templates](#templates)). To show a custom value, publish it with `jig.var` and insert it with `$var.name`.
 
 ## Footer and editor borders
 

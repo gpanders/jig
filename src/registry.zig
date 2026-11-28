@@ -429,7 +429,7 @@ test "a registered tool is listed after the built-in ones and runs" {
     try testing.expectEqualStrings("shout", definitions.keys()[5]);
     try testing.expectEqualStrings("Shouts.", definitions.values()[5].description);
     try testing.expectEqualStrings("shout!{}", registry.call(dir.context(), dir.arena(), "shout", "{}").text);
-    // A tool without a form of its own, and an unknown tool, show the raw arguments.
+    // A tool without a form shows the raw arguments, as an unknown tool does.
     const shown = (try registry.renderCall(dir.arena(), .{}, "shout", "{\"a\":1}")).?;
     const plain = (try registry.renderCall(dir.arena(), .{}, "nope", "{\"a\":1}")).?;
     try testing.expectEqualStrings("{\"a\":1}", shown.summary[0].text);
@@ -482,7 +482,7 @@ test "a tool that replaces read keeps its place, runs in its stead and can run t
     // Each of the two replacements ran once and added its mark.
     try testing.expect(std.mem.startsWith(u8, result.text, "[2] [2] "));
     try testing.expect(std.mem.find(u8, result.text, "hello") != null);
-    // The replacement has no form of its own, and the first read still has one.
+    // The replacement has no form. The first read still has one.
     try testing.expect(registry.find("read").?.previous.?.previous.?.render_call != null);
 }
 

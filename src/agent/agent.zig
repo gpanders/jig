@@ -1012,7 +1012,7 @@ pub const Core = struct {
     }
 
     /// Runs the ui_attach hooks of `attach` and sends the loop what they
-    /// made. Runs on a task of its own, which the loop started.
+    /// made. Runs on a worker task that the loop started.
     pub fn attachWorker(self: *Core, attach: Attach) void {
         defer attach.deinit(self.gpa);
         const attached = self.hookAttach(attach);

@@ -1377,7 +1377,7 @@ fn sandboxFor(
                 .{
                     .kind = .err,
                     .text = try arena.print(
-                        "the commands of the sandbox get no rules of their own: cannot make their shims in {s}: {t}",
+                        "the sandbox commands get no command rules: cannot make their shims in {s}: {t}",
                         .{ dir, err },
                     ),
                 },
@@ -1463,7 +1463,7 @@ fn resolveShims(
                 try notices.append(arena, .{
                     .kind = .err,
                     .text = try arena.print(
-                        "the sandbox can write {s}, so {s} gets no rules of its own",
+                        "the sandbox can write {s}, so {s} gets no command rules",
                         .{ if (policy.allows(.write, real)) real else link_path, command.name },
                     ),
                 });
@@ -1839,7 +1839,7 @@ const Core = struct {
     /// The Lua of the user, when there is an `init.lua`.
     host: ?*extension.Host,
     bindings: *actions.Bindings,
-    /// The shims of the commands with rules of their own, when there are any.
+    /// The shims of the commands with command rules, when there are any.
     shim_set: ?*shims.Shims = null,
     notices: []const protocol.Notice,
     cwd: []const u8,
@@ -2559,7 +2559,7 @@ test "an argument that jig does not know is an error that names it" {
     try testing.expectEqualStrings("--contineu", unknown);
     try testing.expectError(error.UnknownArgument, parseFlagsNaming(&.{ "jig", "prompt" }, &unknown));
     try testing.expectEqualStrings("prompt", unknown);
-    // The value of a flag is not an argument of its own.
+    // The value of a flag is not a separate argument.
     try testing.expectEqualStrings("-x", (try parseFlags(&.{ "jig", "--session", "-x" })).session.id);
 }
 

@@ -612,7 +612,7 @@ fn markdownWidget(arena: Allocator, text: []const u8) !vxfw.Widget {
     return view_markdown.widget(arena, text, &themes.default, .{}, .join, true);
 }
 
-test "a cell of a table that fits is a region of its own" {
+test "a table cell that fits is a separate region" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

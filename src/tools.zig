@@ -110,7 +110,7 @@ pub const Tools = struct {
     ctx: ?*const anyopaque = null,
     /// Whether the call may run the tool `name`. Null allows every tool.
     allows: ?*const fn (ctx: ?*const anyopaque, name: []const u8) bool = null,
-    /// How many calls run the call through tools of their own.
+    /// How many calls above this one ran it through their tools.
     depth: u8 = 0,
 
     /// The tool `name`, or null when there is none or the call may not run it.
@@ -1125,7 +1125,7 @@ test "write and edit reject non-regular, read-only or hard-linked files unchange
     try testing.expectEqual(2, (try dir.tmp.dir.statFile(io, "linked.txt", .{})).nlink);
 }
 
-test "a call with no renderer of its own or bad arguments shows the raw arguments" {
+test "a call without a renderer or with bad arguments shows the raw arguments" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

@@ -153,7 +153,7 @@ function jig.notify(text, level) end
 ---| "gemini" # The Gemini API of Google AI Studio. The URL is the `streamGenerateContent?alt=sse` endpoint of the model. The credential goes in an `x-goog-api-key` header by default.
 
 ---@class jig.Provider
----@field shape? jig.Shape The shape of a model without one of its own. The default is "chat_completions".
+---@field shape? jig.Shape The shape of a model that sets none. The default is "chat_completions".
 ---@field url string Provider URL. `${NAME}` expands environment variable NAME; `${NAME:-text}` falls back to `text` when unset or empty.
 ---@field session_header? string The header that carries the id of the session.
 ---@field headers? table<string, string> A value is expanded as `url` is.

@@ -310,7 +310,7 @@ const UsageMetadata = struct {
 };
 
 /// Reads the server-sent events of one streamed reply. The stream ends
-/// without an event of its own after the chunk with the finish reason.
+/// without a separate end event after the chunk with the finish reason.
 pub const Parser = struct {
     gpa: Allocator,
     /// Holds the parsed event; reset for each line.

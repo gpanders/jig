@@ -54,7 +54,7 @@ pub const Model = struct {
 /// A provider as it is given.
 pub const ProviderEntry = struct {
     name: []const u8,
-    /// The shape of a model without one of its own.
+    /// The shape of a model that sets none.
     shape: models.Shape = .chat_completions,
     /// Provider URL (`${NAME}` expands env var NAME; `${NAME:-text}` falls
     /// back to `text` when unset or empty).

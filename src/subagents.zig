@@ -44,7 +44,7 @@ pub const general: Definition = .{
     .description = "Researches a question or does a task of several steps, with the tools of the session.",
 };
 
-/// The base of the system prompt of an agent without a prompt of its own.
+/// The base system prompt for an agent that sets no prompt.
 pub const general_prompt =
     \\You are a subagent: another agent gave you a task. Do it with the tools
     \\you have. Your last reply is all that the other agent sees, so end with

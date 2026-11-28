@@ -1786,7 +1786,7 @@ test "the parse matches CommonMark and GFM for each supported construct" {
     try testing.expectEqual(0, failed);
 }
 
-test "text without markup is one paragraph of its own words" {
+test "text without markup is one paragraph of the same words" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

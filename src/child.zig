@@ -697,7 +697,7 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     child.stop();
 }
 
-test "a core runs in a process group of its own" {
+test "a core runs in a new process group" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var messages: Messages = .{};
     defer messages.deinit();

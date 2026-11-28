@@ -1157,7 +1157,7 @@ test "bash merges stderr into the output in order, including a syntax error on t
     try testing.expect(std.mem.find(u8, syntax.text, "syntax error") != null);
 }
 
-test "bash runs the command in a session of its own with no terminal" {
+test "bash runs the command in a new session with no terminal" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 

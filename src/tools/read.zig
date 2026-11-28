@@ -374,7 +374,7 @@ test "read cuts a line longer than the output cap at a character boundary" {
     const note = "\n[line 2 was cut; continue with offset=3]\n";
     try testing.expectStringEndsWith(result.text, note);
     try testing.expect(std.unicode.utf8ValidateSlice(result.text[0 .. result.text.len - note.len]));
-    // The open view puts the note on a line of its own.
+    // The open view puts the note on a separate line.
     try testing.expectStringEndsWith(try tools.content.plain(dir.arena(), result.expanded), "\u{e9}" ++ note);
 }
 

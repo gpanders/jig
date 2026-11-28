@@ -86,7 +86,7 @@ Per-command behavior:
 - Command rules merge with the base policy. On equal prefix length, a command rule overrides a base rule (allowing `jj` to write `.jj`). A broader command rule never lifts a narrower base deny (such as `~/.ssh`).
 - Rules apply per process and its children, not per shell command line. In `jj log | tee .jj/x`, `jj` gets its rules and `tee` gets the base rules.
 - Per-command rules apply to commands resolved through `PATH`. On macOS, the base sandbox also blocks running shimmed binaries directly by path (such as `/usr/bin/curl`), so they cannot bypass the shim.
-- If the base sandbox allows writing to a command's executable, Jig reports a notice and applies no rules of its own to that command.
+- If the base sandbox allows writing to a command's executable, Jig reports a notice and applies no command rules to that command.
 - Once a process enters a command's own sandbox, child commands run directly under that command's sandbox without re-evaluating inner `commands` entries.
 
 ## Interactive and dynamic rules
