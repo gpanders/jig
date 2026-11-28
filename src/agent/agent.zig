@@ -1300,7 +1300,7 @@ pub const Core = struct {
 };
 
 /// Notices that the loop sends once a UI can get them.
-pub const Notes = struct {
+const Notes = struct {
     arena: std.mem.Allocator,
     list: std.ArrayList(Note) = .empty,
 
