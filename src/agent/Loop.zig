@@ -1535,15 +1535,16 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
         // The UI attaches without the default keys of its actions.
         error.OutOfMemory => {},
     };
+    self.clients.uis.ensureUnusedCapacity(gpa, 1) catch {
+        pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .busy } } } }, .exempt);
+        return;
+    };
     var reply = self.snapshot();
     reply.options = .{ .text = gpa.dupe(u8, attached.options) catch "" };
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = reply } };
     pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = outcome } }, .exempt);
     if (self.bindingsMessage()) |bindings| pending.peer.send(bindings, .exempt);
-    self.clients.uis.append(gpa, pending.peer) catch {
-        pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .busy } } } }, .exempt);
-        return;
-    };
+    self.clients.uis.appendAssumeCapacity(pending.peer);
     const before = self.clients.focus(pending.peer);
     defer self.clients.unfocus(before);
     self.sendEvents();
