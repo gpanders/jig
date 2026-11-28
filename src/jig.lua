@@ -17,7 +17,8 @@ jig = {}
 ---@class jig.AgentView
 ---@field name string The agent's name.
 ---@field description string When to use the agent.
----@field tools? string[] The tools that its definition allows, or nil for the session tools.
+---@field tools? string[] The tools that it may use, or nil for the session tools less those in `without`.
+---@field without string[] The session tools that it may not use when `tools` is nil.
 ---@field model? string The model that its definition sets.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" The thinking level that its definition sets.
 

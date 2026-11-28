@@ -2241,13 +2241,15 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
 
 /// Pushes a new table with the fields of `agent`.
 fn pushAgent(state: State, agent: *const agents.Definition) void {
-    c.lua_createtable(state, 0, 5);
+    c.lua_createtable(state, 0, 6);
     setString(state, "name", agent.name);
     setString(state, "description", agent.description);
     if (agent.tools) |names| {
         pushList(state, names);
         c.lua_setfield(state, -2, "tools");
     }
+    pushList(state, agent.without);
+    c.lua_setfield(state, -2, "without");
     if (agent.model) |model| setString(state, "model", model);
     if (agent.thinking) |level| setString(state, "thinking", @tagName(level));
 }
@@ -6454,6 +6456,10 @@ test "ctx.agent is a copy of the agent of the call" {
         \\  end,
         \\}
         \\jig.tool { name = "none", execute = function(ctx) return tostring(ctx.agent) end }
+        \\jig.tool {
+        \\  name = "removed",
+        \\  execute = function(ctx) return tostring(ctx.agent.tools) .. " " .. table.concat(ctx.agent.without, ",") end,
+        \\}
     );
     try testing.expectEqualStrings("nil", t.call("none", "{}").text);
     const agent: agents.Definition = .{
@@ -6466,6 +6472,10 @@ test "ctx.agent is a copy of the agent of the call" {
     t.dir.metadata = .{ .agent = &agent };
     try testing.expectEqualStrings("reviewer Reviews. read a/b high nil", t.call("who", "{}").text);
     try testing.expectEqualStrings("reviewer Reviews. read a/b high nil", t.call("who", "{}").text);
+
+    const scout: agents.Definition = .{ .name = "scout", .description = "Looks.", .without = &.{ "bash", "agent" } };
+    t.dir.metadata = .{ .agent = &scout };
+    try testing.expectEqualStrings("nil bash,agent", t.call("removed", "{}").text);
 }
 
 const FakeActor = struct {
