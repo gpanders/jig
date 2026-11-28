@@ -1165,8 +1165,7 @@ fn coreAvailable(self: *Loop, buffer: []actions.Available) []const actions.Avail
     return buffer[0..count];
 }
 
-/// Tells the core, the UI and the footer which actions can run now, when
-/// that changed.
+/// Tells the core and the UI which actions can run now.
 fn publish(self: *Loop) void {
     const core = self.core;
     var buffer: [16]actions.Available = undefined;
@@ -2290,19 +2289,23 @@ fn askBeforeEnd(self: *Loop) bool {
     return true;
 }
 
-/// Continues the run with the prompts of `before_run_end` hooks, or ends it
-/// when there are none. Takes ownership of `prompts`.
+/// Continues the run with the prompts of `before_run_end` hooks, or with
+/// prompts and events that wait. Ends the run when there are none. Takes
+/// ownership of `prompts`.
 fn continueWith(self: *Loop, prompts: Core.Prompts) void {
     const gpa = self.core.gpa;
     if (prompts.len == 0 or self.core.root.abort.isSet() or self.stopping) {
         for (prompts.items()) |prompt| gpa.free(prompt);
+        if (self.continueRun()) return;
         return self.runEndHooks();
     }
+
     self.continues += 1;
     for (prompts.items()) |prompt| {
         const shown = gpa.dupe(u8, prompt) catch continue;
         self.send(.{ .user_message = shown });
     }
+
     self.running = false;
     self.startRun(prompts, true);
 }

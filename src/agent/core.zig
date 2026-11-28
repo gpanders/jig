@@ -7986,6 +7986,59 @@ test "an interrupted run ends without the before_run_end hooks" {
     try testing.expectEqual(1, counts.ends.load(.monotonic));
 }
 
+/// Holds its first `before_run_end` call until `go` is set. Returns no prompt.
+const HeldEnd = struct {
+    entered: std.Io.Event = .unset,
+    go: std.Io.Event = .unset,
+    calls: std.atomic.Value(u32) = .init(0),
+
+    fn hook(self: *HeldEnd) Hook {
+        return .{ .name = "held", .ctx = self, .before_run_end = beforeEnd };
+    }
+
+    fn beforeEnd(ctx: ?*anyopaque, _: std.mem.Allocator, _: *Diagnostics) anyerror!?[]const u8 {
+        const self: *HeldEnd = @ptrCast(@alignCast(ctx.?));
+        if (self.calls.fetchAdd(1, .monotonic) == 0) {
+            self.entered.set(testing.io);
+            self.go.waitUncancelable(testing.io);
+        }
+        return null;
+    }
+};
+
+test "a prompt queued during before_run_end hooks continues the run" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var counts: RunCounts = .{};
+    var held: HeldEnd = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.hook(counts.hook());
+    try builder.hook(held.hook());
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{ .{ .text = &.{"one"} }, .{ .text = &.{"two"} } }, options);
+    defer harness.deinit();
+
+    try harness.submit("first");
+    held.entered.waitUncancelable(testing.io);
+    try harness.submit("second");
+    held.go.set(testing.io);
+    try harness.log.waitForRunEnds(1);
+
+    try testing.expectEqual(2, harness.script.requests.items.len);
+    try expectMessages(&.{
+        .{ .user = "first" },
+        .{ .assistant = .{ .text = "one", .tool_calls = &.{} } },
+        .{ .user = "second" },
+    }, harness.request(1).messages);
+    try testing.expectEqual(1, counts.starts.load(.monotonic));
+    try testing.expectEqual(1, counts.ends.load(.monotonic));
+    try testing.expectEqual(1, harness.log.runEnds());
+}
+
 /// A tool that holds its call until `go` is set.
 const Blocker = struct {
     entered: std.Io.Event = .unset,
