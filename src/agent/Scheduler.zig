@@ -19,6 +19,7 @@ const ClientSink = protocol.Sink(protocol.Message, .blocking);
 
 const Core = @import("agent.zig").Core;
 const Outbox = @import("Outbox.zig");
+const Workers = @import("Workers.zig");
 const connection = @import("connection.zig");
 const Peer = connection.Peer;
 const Session = @import("Session.zig");
@@ -69,9 +70,7 @@ stopping: bool = false,
 /// The core stops. The scheduler ends once its work ended.
 ending: bool = false,
 /// The worker tasks that the scheduler started (runs, jobs and UI attach).
-workers: std.Io.Group = .init,
-/// The workers that have not told that they ended.
-working: u32 = 0,
+workers: Workers = .{},
 /// The functions of actions that run.
 functions: u32 = 0,
 /// The replies that handlers of dialogs, other than those of the core, have
@@ -230,31 +229,31 @@ pub fn main(core: *Core, root: Session) void {
             },
             .attached => |attached| {
                 defer attached.deinit(core.gpa);
-                self.working -= 1;
+                self.workers.ended();
                 self.finishAttach(attached);
             },
             .done => {
-                self.working -= 1;
+                self.workers.ended();
                 self.clearCalls();
                 self.finish();
             },
             .started => {
-                self.working -= 1;
+                self.workers.ended();
                 const prompts = self.starting.?;
                 self.starting = null;
                 self.beginRun(prompts);
             },
             .ending => |prompts| {
-                self.working -= 1;
+                self.workers.ended();
                 self.continueWith(prompts);
             },
             .run => |answered| {
-                self.working -= 1;
+                self.workers.ended();
                 self.restore(answered.returned);
                 self.workerAnswered(answered.returned.agent, answered.event);
             },
             .calls_ended => |returned| {
-                self.working -= 1;
+                self.workers.ended();
                 self.restore(returned);
                 self.workerAnswered(returned.agent, recordCalls(returned.agent));
             },
@@ -321,7 +320,7 @@ pub fn main(core: *Core, root: Session) void {
                 _ = self.runNamedAction(name, "");
             },
             .sessions_listed => |listed| {
-                self.working -= 1;
+                self.workers.ended();
                 switch (listed.result) {
                     .ok => |list| {
                         if (core.session_id.len > 0) {
@@ -346,9 +345,7 @@ pub fn main(core: *Core, root: Session) void {
             },
         }
     }
-    self.workers.await(core.io) catch |err| switch (err) {
-        error.Canceled => unreachable,
-    };
+    self.workers.await(core.io);
     std.debug.assert(self.agents.all().len == 1);
     self.clearCalls();
     self.calls.deinit(core.gpa);
@@ -371,7 +368,7 @@ pub fn main(core: *Core, root: Session) void {
 /// waits for ended.
 fn goesOn(self: *Scheduler) bool {
     if (!self.ending) return true;
-    if (self.running or self.functions > 0 or self.deliveries > 0 or self.working > 0) return true;
+    if (self.running or self.functions > 0 or self.deliveries > 0 or !self.workers.idle()) return true;
     while (self.pending.items.len > 0) self.dropAttach(0);
     self.uis.clearRetainingCapacity();
     return false;
@@ -1161,8 +1158,7 @@ fn attach(self: *Scheduler, reply: Reply, request: @FieldType(Request.Method, "a
             .options = request.options.text,
             .actions = request.actions,
         };
-        if (self.workers.concurrent(core.io, Core.attachWorker, .{ core, hooks })) {
-            self.working += 1;
+        if (self.workers.start(core.io, Core.attachWorker, .{ core, hooks })) {
             return;
         } else |err| switch (err) {
             // Without a task, the UI attaches without the hooks.
@@ -1339,8 +1335,7 @@ fn startRun(self: *Scheduler, prompts: Core.Prompts, continues: bool) void {
     self.publish();
     self.showActivity();
     if (!continues and core.registry.hasRunStart()) {
-        if (self.workers.concurrent(core.io, workStart, .{core})) {
-            self.working += 1;
+        if (self.workers.start(core.io, workStart, .{core})) {
             self.starting = prompts;
             return;
         } else |_| {}
@@ -1461,12 +1456,11 @@ fn execute(self: *Scheduler, agent: *Agent, commands: []const Run.Command) ?Step
 fn runCommand(self: *Scheduler, agent: *Agent, command: Run.Command) ?Run.Event {
     const io = self.core.io;
     const session = handOff(agent);
-    self.workers.concurrent(io, worker, .{ agent, session, command }) catch {
+    self.workers.start(io, worker, .{ agent, session, command }) catch {
         self.restore(.{ .agent = agent, .session = session });
         session.notify(.err, "no task is free to run the request");
         return .out_of_memory;
     };
-    self.working += 1;
     return null;
 }
 
@@ -1564,13 +1558,12 @@ fn startCalls(self: *Scheduler, agent: *Agent, index: u32) ?Run.Event {
         session.sendStart(batch.stream, call) catch {};
     }
     _ = handOff(agent);
-    self.workers.concurrent(core.io, workBatch, .{ agent, session }) catch {
+    self.workers.start(core.io, workBatch, .{ agent, session }) catch {
         const text = "not run: no task is free to run the call";
         for (batch.results) |*outcome| outcome.result = tools.plainResult(outcome.arena.allocator(), text, true);
         self.restore(.{ .agent = agent, .session = session });
         return recordCalls(agent);
     };
-    self.working += 1;
     return null;
 }
 
@@ -1645,8 +1638,7 @@ fn endRun(self: *Scheduler, agent: *Agent, outcome: Run.Outcome) void {
 
 fn runEndHooks(self: *Scheduler) void {
     const core = self.core;
-    self.workers.concurrent(core.io, workEnd, .{core}) catch return self.finish();
-    self.working += 1;
+    self.workers.start(core.io, workEnd, .{core}) catch return self.finish();
 }
 
 /// Runs the `before_run_end` hooks on a worker. False when they do not run:
@@ -1661,8 +1653,7 @@ fn askBeforeEnd(self: *Scheduler) bool {
         ));
         return false;
     }
-    self.workers.concurrent(core.io, workBeforeEnd, .{core}) catch return false;
-    self.working += 1;
+    self.workers.start(core.io, workBeforeEnd, .{core}) catch return false;
     return true;
 }
 
@@ -1864,12 +1855,11 @@ fn listSessions(self: *Scheduler, reply: Reply, all: bool) void {
         core.gpa.free(root_copy);
         return self.fail(reply, .busy);
     };
-    self.workers.concurrent(core.io, listSessionsWorker, .{ core, reply, root_copy, cwd_copy }) catch {
+    self.workers.start(core.io, listSessionsWorker, .{ core, reply, root_copy, cwd_copy }) catch {
         core.gpa.free(root_copy);
         if (cwd_copy) |path| core.gpa.free(path);
         return self.fail(reply, .busy);
     };
-    self.working += 1;
 }
 
 fn listSessionsWorker(core: *Core, reply: Reply, root: []u8, cwd: ?[]u8) void {
