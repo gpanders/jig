@@ -12,7 +12,7 @@ const protocol = @import("../protocol.zig");
 const actions = @import("../ui/actions.zig");
 const journal = @import("../journal.zig");
 const compaction = @import("../compaction.zig");
-const subagents = @import("../subagents.zig");
+const agents = @import("../agents.zig");
 const system_prompt = @import("../prompt.zig");
 const Block = protocol.Block;
 const Notice = protocol.Notice;
@@ -39,7 +39,7 @@ journaled: ?struct { model: []const u8, wanted: models.Level } = null,
 /// The context of the last request, or a guess after a compaction.
 context_tokens: u64 = 0,
 /// The agent the session runs. Null for the core's root agent.
-agent: ?*const subagents.Definition = null,
+agent: ?*const agents.Definition = null,
 /// The model of a subagent. Null follows the selection of the core.
 model: ?Core.Chosen = null,
 /// The call that started this session. Null for the root session.
@@ -131,21 +131,21 @@ pub fn addPrompts(self: *Session, prompts: []const []const u8) !void {
     }
 }
 
-fn agentDefinition(self: *const Session) *const subagents.Definition {
+fn agentDefinition(self: *const Session) *const agents.Definition {
     if (self.agent) |agent| return agent;
-    const agents = self.core.agents orelse return &subagents.default;
-    return agents.root();
+    const set = self.core.agents orelse return &agents.default;
+    return set.root();
 }
 
 fn mayUse(self: *const Session, name: []const u8) bool {
-    if (std.mem.eql(u8, name, subagents.tool_name) and self.depth >= self.core.limits.depth) return false;
-    return subagents.mayUse(self.agentDefinition().tools, name);
+    if (std.mem.eql(u8, name, tools.agent.tool_name) and self.depth >= self.core.limits.depth) return false;
+    return agents.mayUse(self.agentDefinition().tools, name);
 }
 
 /// The set of tools that the run can use now, in `arena`.
 fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
     const all = try self.core.registry.definitions(arena);
-    if (self.agentDefinition().tools == null and self.mayUse(subagents.tool_name)) return all;
+    if (self.agentDefinition().tools == null and self.mayUse(tools.agent.tool_name)) return all;
     var kept: tools.Set = .empty;
     try kept.ensureTotalCapacity(arena, all.count());
     for (all.keys(), all.values()) |name, definition| {
@@ -161,7 +161,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, metadata: tools.C
     const own = self.agentDefinition().prompt;
     const base = if (own.len > 0) own else core.base_prompt;
     const sections = if (core.prompt) |source|
-        try source.sections(arena, base, self.mayUse(subagents.tool_name))
+        try source.sections(arena, base, self.mayUse(tools.agent.tool_name))
     else
         try arena.dupe(
             system_prompt.Section,

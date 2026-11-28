@@ -30,7 +30,7 @@ const context = @import("context.zig");
 const skills = @import("skills.zig");
 const resources = @import("resources.zig");
 const FileCache = @import("FileCache.zig");
-const subagents = @import("subagents.zig");
+const agents = @import("agents.zig");
 const system_prompt = @import("prompt.zig");
 const docs = @import("docs.zig");
 const shims = @import("shims.zig");
@@ -348,12 +348,12 @@ const SessionEnv = struct {
     limits: ?*sandbox.Sandbox,
     policies: ?*shims.Policies,
     prompt_source: *system_prompt.Source,
-    agent_kinds: *subagents.Agents,
+    agent_kinds: *tools.agent.Agents,
     skill_specs: []const []const u8,
     /// Where agent files are, highest priority first.
     agent_dirs: []const []const u8,
     /// The agents that `init.lua` set.
-    agent_settings: []const subagents.Named,
+    agent_settings: []const agents.Named,
     fake: *providers.fake.Fake,
     arena: std.heap.ArenaAllocator,
     agents_arena: std.heap.ArenaAllocator,
@@ -390,7 +390,7 @@ const SessionEnv = struct {
         var next_agents_arena: ?std.heap.ArenaAllocator = null;
         errdefer if (next_agents_arena) |*a| a.deinit();
         var next_agents_text: []const u8 = "";
-        var next_agent_defs: ?[]const subagents.Definition = null;
+        var next_agent_defs: ?[]const agents.Definition = null;
         if (cwd_changed) {
             next_agents_arena = .init(self.gpa);
             const agents_alloc = next_agents_arena.?.allocator();
@@ -402,7 +402,7 @@ const SessionEnv = struct {
                 self.agent_dirs,
                 self.agent_settings,
             );
-            next_agents_text = try subagents.section(arena, found.definitions);
+            next_agents_text = try agents.section(arena, found.definitions);
             next_agent_defs = found.definitions;
         } else {
             next_agents_text = try arena.dupe(u8, self.prompt_source.agents);
@@ -952,7 +952,7 @@ pub fn main(init: std.process.Init) !void {
 
     // The VM starts only for a user who has an `init.lua`.
     var builder: Registry.Builder = try .init(arena);
-    var agent_kinds: subagents.Agents = .{};
+    var agent_kinds: tools.agent.Agents = .{};
     try builder.register(agent_kinds.tool());
     var bindings: actions.Bindings = try .init(gpa, io);
     defer bindings.deinit();
@@ -1166,7 +1166,7 @@ pub fn main(init: std.process.Init) !void {
     const found_skills = try skills.find(arena, io, &skill_cache, skill_dirs);
     for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
-    const agent_dirs = try subagents.defaults(arena, init.environ_map, config_dir);
+    const agent_dirs = try agents.defaults(arena, init.environ_map, config_dir);
     const found_agents = try findAgents(arena, io, init.environ_map, cwd, agent_dirs, settings.agents);
     for (found_agents.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
@@ -1180,7 +1180,7 @@ pub fn main(init: std.process.Init) !void {
         .context_cache = &context_cache,
         .skills = skill_dirs,
         .skill_cache = &skill_cache,
-        .agents = try subagents.section(arena, found_agents.definitions),
+        .agents = try agents.section(arena, found_agents.definitions),
         .docs = if (docs_dir) |path| try docs.section(arena, path) else "",
         .sandbox = if (limits) |found| try found.policy.describe(arena) else "",
     };
@@ -1281,10 +1281,10 @@ fn findAgents(
     environ: *const std.process.Environ.Map,
     cwd: []const u8,
     dirs: []const []const u8,
-    set: []const subagents.Named,
-) !subagents.Found {
-    const found = try subagents.find(arena, io, try resources.expand(arena, environ, cwd, dirs));
-    return .{ .definitions = try subagents.apply(arena, found.definitions, set), .notices = found.notices };
+    set: []const agents.Named,
+) !agents.Found {
+    const found = try agents.find(arena, io, try resources.expand(arena, environ, cwd, dirs));
+    return .{ .definitions = try agents.apply(arena, found.definitions, set), .notices = found.notices };
 }
 
 const SandboxInputs = struct {
@@ -1861,7 +1861,7 @@ const CoreSetup = struct {
     used: models.Used,
     last_request: ?journal.Request,
     compaction: compaction.Settings = .{},
-    limits: subagents.Limits = .{},
+    limits: agents.Limits = .{},
     /// The MCP servers, which connect once the core runs.
     servers: ?*mcp.Servers = null,
     /// The directory of the session files. Null when the session is not recorded.
@@ -1869,7 +1869,7 @@ const CoreSetup = struct {
     /// Where calls keep long output. Null when the session is not recorded.
     spill: ?tools.Context.Spill = null,
     /// Subagent definitions served by the `agent` tool once running.
-    agents: ?*subagents.Agents = null,
+    agents: ?*tools.agent.Agents = null,
 };
 
 /// Serves the client on the other side of the standard streams until the input ends.
@@ -2449,7 +2449,7 @@ test {
     _ = @import("FileCache.zig");
     _ = @import("skills.zig");
     _ = @import("resources.zig");
-    _ = @import("subagents.zig");
+    _ = @import("agents.zig");
     _ = @import("tui/view/markdown.zig");
     _ = @import("tui/tui.zig");
     _ = @import("tui/chrome.zig");
@@ -3478,7 +3478,7 @@ test "SessionEnv keeps subagent definitions alive across a second same-cwd sessi
         .context_cache = &context_cache,
         .skill_cache = &skill_cache,
     };
-    var agent_kinds: subagents.Agents = .{ .definitions = &.{} };
+    var agent_kinds: tools.agent.Agents = .{ .definitions = &.{} };
     var fake: providers.fake.Fake = .{ .io = io, .cwd = dir_a };
     var session_env: SessionEnv = .{
         .gpa = testing.allocator,

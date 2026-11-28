@@ -25,7 +25,7 @@ const ui_options = @import("../ui/options.zig");
 const keys = @import("../ui/keys.zig");
 const journal = @import("../journal.zig");
 const compaction = @import("../compaction.zig");
-const subagents = @import("../subagents.zig");
+const agents = @import("../agents.zig");
 const FileCache = @import("../FileCache.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
@@ -54,7 +54,7 @@ pub const Core = struct {
     base_prompt: []const u8,
     prompt: ?*const system_prompt.Source,
     registry: *const Registry,
-    agents: ?*const subagents.Agents,
+    agents: ?*const tools.agent.Agents,
     notices: []const Notice,
     /// The loop changes it, `full_names` and `selection` together while it
     /// holds `status_lock`. Other tasks read the three while they hold it.
@@ -92,7 +92,7 @@ pub const Core = struct {
     /// loop.
     root: ?Session,
     compaction: compaction.Settings,
-    limits: subagents.Limits,
+    limits: agents.Limits,
     /// Per-model usage for this session. Guarded by `usage_lock` along with `last`.
     used: models.Used = .{},
     /// The last request that reported usage. Null until one did.
@@ -267,7 +267,7 @@ pub const Core = struct {
         registry: *const Registry,
         /// The agents that sessions run. Null runs the built-in agent alone.
         /// Must outlive the core.
-        agents: ?*const subagents.Agents = null,
+        agents: ?*const tools.agent.Agents = null,
         /// The models a UI can select. Must outlive the core.
         models: []const models.Entry,
         /// The index in `models` of the model to start with. Its provider
@@ -312,7 +312,7 @@ pub const Core = struct {
         /// Runs the functions of extension actions.
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
-        limits: subagents.Limits = .{},
+        limits: agents.Limits = .{},
         retry: RetryPolicy = .{},
         /// How many bytes of messages wait for a client before it misses
         /// messages and gets the whole state again.
@@ -1166,7 +1166,7 @@ pub const Core = struct {
     }
 
     /// Starts the subagents that the `agent` tool asks for.
-    pub fn spawner(self: *Core) subagents.Spawner {
+    pub fn spawner(self: *Core) tools.agent.Spawner {
         return .{ .ctx = self, .run = spawn };
     }
 
@@ -1176,7 +1176,7 @@ pub const Core = struct {
         call_id: []const u8,
         hidden: bool,
         depth: u32,
-        definition: *const subagents.Definition,
+        definition: *const agents.Definition,
         task: []const u8,
     ) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
@@ -1225,7 +1225,7 @@ pub const Core = struct {
 
     /// The model and level of a subagent: those of its definition, or else
     /// those of the session.
-    fn modelOf(self: *Core, definition: *const subagents.Definition) ?Chosen {
+    fn modelOf(self: *Core, definition: *const agents.Definition) ?Chosen {
         var now = self.chosen().?;
         if (definition.model) |name| {
             self.status_lock.lockUncancelable(self.io);
@@ -1269,7 +1269,7 @@ pub const Core = struct {
     /// Request metadata for tool calls and hooks of `agent` with model `name`.
     pub fn metadata(
         self: *const Core,
-        agent: *const subagents.Definition,
+        agent: *const agents.Definition,
         entry: *const models.Entry,
         name: []const u8,
         level: models.Level,
@@ -3193,13 +3193,13 @@ test "a replay leaves out the running calls of subagents" {
     try session_file.createMemory(testing.allocator, testing.io, "/work");
     defer session_file.close();
     var held: HeldTool = .{ .output = "half\n" };
-    var kinds: subagents.Agents = .{};
+    var kinds: tools.agent.Agents = .{};
     var builder: Registry.Builder = try .init(arena);
     try builder.register(
         .{ .name = "held", .description = "", .parameters_json = "{}", .ctx = &held, .execute = HeldTool.execute },
     );
     try builder.register(kinds.tool());
-    kinds.definitions = try arena.dupe(subagents.Definition, &.{subagents.default});
+    kinds.definitions = try arena.dupe(agents.Definition, &.{agents.default});
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.journal = &session_file;
@@ -3590,7 +3590,7 @@ test "the calls of a subagent that a call shown as nothing starts show nothing e
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var kinds: subagents.Agents = .{};
+    var kinds: tools.agent.Agents = .{};
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{ .name = "echo", .description = "", .parameters_json = "{}", .execute = echoTool });
     var hidden = kinds.tool();
@@ -3683,7 +3683,7 @@ test "the calls of the session and of its subagents keep long output in the dire
         .{ .dir = tmp.dir, .sub_path = "id/output", .path = "/s/id/output" },
         null,
     }) |spill| {
-        var kinds: subagents.Agents = .{};
+        var kinds: tools.agent.Agents = .{};
         var builder: Registry.Builder = try .init(arena);
         try builder.register(.{ .name = "where", .description = "", .parameters_json = "{}", .execute = whereTool });
         try builder.register(kinds.tool());
@@ -5265,7 +5265,7 @@ test "the result of a subagent tells the parent which files that it read the sub
         .{ .path = path, .edits = &.{.{ .old = "old", .new = "new" }} },
         .{},
     );
-    var kinds: subagents.Agents = .{};
+    var kinds: tools.agent.Agents = .{};
     const registry = try subagentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
@@ -5307,7 +5307,7 @@ fn reachTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator,
 
 /// A registry with `echo`, `reach` and the `agent` tool of `kinds`, whose
 /// one agent has the system prompt "sub system".
-fn subagentRegistry(arena: std.mem.Allocator, kinds: *subagents.Agents) !Registry {
+fn subagentRegistry(arena: std.mem.Allocator, kinds: *tools.agent.Agents) !Registry {
     var builder: Registry.Builder = try .init(arena);
     try builder.register(
         .{ .name = "echo", .description = "Echoes.", .parameters_json = "{\"type\":\"object\"}", .execute = echoTool },
@@ -5321,9 +5321,9 @@ fn subagentRegistry(arena: std.mem.Allocator, kinds: *subagents.Agents) !Registr
         },
     );
     try builder.register(kinds.tool());
-    var default = subagents.default;
+    var default = agents.default;
     default.prompt = "sub system";
-    kinds.definitions = try arena.dupe(subagents.Definition, &.{default});
+    kinds.definitions = try arena.dupe(agents.Definition, &.{default});
     return builder.registry();
 }
 
@@ -5331,7 +5331,7 @@ test "a subagent at the depth limit runs in a fresh context without the agent to
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var kinds: subagents.Agents = .{};
+    var kinds: tools.agent.Agents = .{};
     const registry = try subagentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
@@ -5358,7 +5358,7 @@ test "a subagent at the depth limit runs in a fresh context without the agent to
 
     try harness.run("go");
 
-    const task = subagents.preamble ++ "\n\nfind x";
+    const task = tools.agent.preamble ++ "\n\nfind x";
     const sub = harness.request(1);
     try testing.expectStringStartsWith(sub.system, "<section name=\"jig\">\nsub system\n");
     try expectMessages(&.{.{ .user = task }}, sub.messages);
@@ -5412,9 +5412,9 @@ test "the root agent has the prompt and tools of the default agent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var kinds: subagents.Agents = .{};
+    var kinds: tools.agent.Agents = .{};
     const registry = try subagentRegistry(arena, &kinds);
-    var root = subagents.default;
+    var root = agents.default;
     root.prompt = "root system";
     root.tools = &.{"echo"};
     kinds.definitions = &.{root};
@@ -5437,7 +5437,7 @@ test "a subagent with the agent tool starts a subagent above the depth limit" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var kinds: subagents.Agents = .{};
+    var kinds: tools.agent.Agents = .{};
     const registry = try subagentRegistry(arena, &kinds);
     var context_cache: FileCache = .{ .gpa = testing.allocator };
     defer context_cache.deinit();
@@ -5473,7 +5473,7 @@ test "a subagent with the agent tool starts a subagent above the depth limit" {
     try testing.expectEqual(5, harness.script.count());
     try testing.expect(hasTool(harness.request(1).tools, "agent"));
     try testing.expect(std.mem.find(u8, harness.request(1).system, "# agents") != null);
-    try expectMessages(&.{.{ .user = subagents.preamble ++ "\n\ninner" }}, harness.request(2).messages);
+    try expectMessages(&.{.{ .user = tools.agent.preamble ++ "\n\ninner" }}, harness.request(2).messages);
     try testing.expect(!hasTool(harness.request(2).tools, "agent"));
     try testing.expect(std.mem.find(u8, harness.request(2).system, "# agents") == null);
     const middle = harness.request(3).messages;
@@ -5486,7 +5486,7 @@ test "jig.limits.depth 0 leaves out the agent tool" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var kinds: subagents.Agents = .{};
+    var kinds: tools.agent.Agents = .{};
     const registry = try subagentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
@@ -5510,7 +5510,7 @@ test "parallel disallowed tool calls do not run in a subagent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var kinds: subagents.Agents = .{};
+    var kinds: tools.agent.Agents = .{};
     const registry = try subagentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
@@ -5531,7 +5531,7 @@ test "parallel disallowed tool calls do not run in a subagent" {
     try harness.run("go");
 
     try expectMessages(&.{
-        .{ .user = subagents.preamble ++ "\n\nfind x" },
+        .{ .user = tools.agent.preamble ++ "\n\nfind x" },
         .{ .assistant = .{ .text = "", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "sub-1", .text = "not run: this agent cannot use the tool" } },
         .{ .tool_result = .{ .call_id = "sub-2", .text = "not run: this agent cannot use the tool" } },
@@ -5542,7 +5542,7 @@ test "parallel subagent calls run concurrently and match each result to its call
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var kinds: subagents.Agents = .{};
+    var kinds: tools.agent.Agents = .{};
     const registry = try subagentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
@@ -5586,7 +5586,7 @@ test "a subagent past jig.limits.subagents does not run" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var kinds: subagents.Agents = .{};
+    var kinds: tools.agent.Agents = .{};
     const registry = try subagentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
@@ -5828,7 +5828,7 @@ test "interrupted subagent returns partial reply with notice and ends run" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var kinds: subagents.Agents = .{};
+    var kinds: tools.agent.Agents = .{};
     const registry = try subagentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
@@ -7022,7 +7022,7 @@ test "a subagent's usage keeps the root session's context size" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var kinds: subagents.Agents = .{};
+    var kinds: tools.agent.Agents = .{};
     const registry = try subagentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;

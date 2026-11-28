@@ -9,12 +9,13 @@ pub const write = @import("tools/write.zig");
 pub const edit = @import("tools/edit.zig");
 pub const bash = @import("tools/bash.zig");
 pub const job = @import("tools/job.zig");
+pub const agent = @import("tools/agent.zig");
 pub const schema = @import("tools/schema.zig");
 pub const diff = @import("tools/diff.zig");
 pub const content = @import("ui/content.zig");
 const Registry = @import("registry.zig").Registry;
 const sandbox = @import("sandbox.zig");
-const subagents = @import("subagents.zig");
+const agents = @import("agents.zig");
 pub const Jobs = @import("tools/bash/jobs.zig").Jobs;
 pub const Seen = @import("tools/seen.zig").Seen;
 
@@ -78,7 +79,7 @@ pub const Context = struct {
         /// The thinking level of the call. Null for a model that does not reason.
         thinking: ?[]const u8 = null,
         /// The agent that made the call. Null outside an agent's run.
-        agent: ?*const subagents.Definition = null,
+        agent: ?*const agents.Definition = null,
     };
 
     pub const Spill = struct {

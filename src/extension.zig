@@ -4,7 +4,7 @@
 const std = @import("std");
 const auth = @import("auth.zig");
 const compaction = @import("compaction.zig");
-const subagents = @import("subagents.zig");
+const agents = @import("agents.zig");
 const config = @import("config.zig");
 const lua = @import("lua.zig");
 const LuaActor = @import("LuaActor.zig");
@@ -536,7 +536,7 @@ pub const Host = struct {
         /// The places of skills, highest priority first.
         skills: []const []const u8 = &.{},
         /// The agents that `init.lua` set, sorted by name.
-        agents: []const subagents.Named = &.{},
+        agents: []const agents.Named = &.{},
         /// Null: no sandbox.
         sandbox: ?sandbox.Spec = null,
         providers: []const config.ProviderEntry = &.{},
@@ -547,7 +547,7 @@ pub const Host = struct {
         /// The reasoning level that a new session starts with.
         thinking: models.Level = models.default_level,
         compaction: compaction.Settings = .{},
-        limits: subagents.Limits = .{},
+        limits: agents.Limits = .{},
         /// The MCP servers, sorted by name.
         mcp: []const mcp.Server = &.{},
     };
@@ -803,7 +803,7 @@ pub const Host = struct {
                         readSources(state, self.arena, index),
                     []const []const u8 => field.* = readList(state, self.arena, index, kind) orelse
                         lua.raise(state, who ++ " must be a list of strings", .{}),
-                    []const subagents.Named => field.* = switch (kind) {
+                    []const agents.Named => field.* = switch (kind) {
                         c.LUA_TNIL => &.{},
                         c.LUA_TTABLE => readAgents(state, self.arena, index),
                         else => lua.raise(state, who ++ " must be a table of agents by name", .{}),
@@ -812,7 +812,7 @@ pub const Host = struct {
                         &.{}
                     else
                         readServers(state, self.arena, index),
-                    compaction.Settings, subagents.Limits => field.* = switch (kind) {
+                    compaction.Settings, agents.Limits => field.* = switch (kind) {
                         c.LUA_TNIL => .{},
                         c.LUA_TTABLE => readAt(state, @TypeOf(field.*), self.arena, index, who),
                         else => lua.raise(state, who ++ " must be a table", .{}),
@@ -840,22 +840,22 @@ pub const Host = struct {
     }
 
     /// The table of agents at `index`, sorted by name.
-    fn readAgents(state: State, arena: Allocator, index: c_int) []const subagents.Named {
-        var agents: std.ArrayList(subagents.Named) = .empty;
+    fn readAgents(state: State, arena: Allocator, index: c_int) []const agents.Named {
+        var named: std.ArrayList(agents.Named) = .empty;
         c.lua_pushnil(state);
         while (c.lua_next(state, index) != 0) : (c.lua_settop(state, -2)) {
             const name = keyAt(state, arena, -2, "jig.agents");
             const who = arena.print("jig.agents.{s}", .{name}) catch outOfMemory(state);
             if (c.lua_type(state, -1) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
-            const settings = readAt(state, subagents.Settings, arena, c.lua_gettop(state), who);
-            agents.append(arena, .{ .name = name, .settings = settings }) catch outOfMemory(state);
+            const settings = readAt(state, agents.Settings, arena, c.lua_gettop(state), who);
+            named.append(arena, .{ .name = name, .settings = settings }) catch outOfMemory(state);
         }
-        std.sort.heap(subagents.Named, agents.items, {}, struct {
-            fn lessThan(_: void, a: subagents.Named, b: subagents.Named) bool {
+        std.sort.heap(agents.Named, named.items, {}, struct {
+            fn lessThan(_: void, a: agents.Named, b: agents.Named) bool {
                 return std.mem.order(u8, a.name, b.name) == .lt;
             }
         }.lessThan);
-        return agents.items;
+        return named.items;
     }
 
     /// The table of commands at `index`, sorted by name.
@@ -2212,7 +2212,7 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
 }
 
 /// Pushes a new table with the fields of `agent`.
-fn pushAgent(state: State, agent: *const subagents.Definition) void {
+fn pushAgent(state: State, agent: *const agents.Definition) void {
     c.lua_createtable(state, 0, 5);
     setString(state, "name", agent.name);
     setString(state, "description", agent.description);
@@ -5869,7 +5869,7 @@ test "jig.limits reads its default and a new limit" {
         \\jig.limits.depth = 3
     );
     const read = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(subagents.Limits{ .subagents = 2, .depth = 3 }, read.limits);
+    try testing.expectEqual(agents.Limits{ .subagents = 2, .depth = 3 }, read.limits);
     try testing.expectEqual(0, t.host.notices.items.len);
 }
 
@@ -6418,7 +6418,7 @@ test "ctx.agent is a copy of the agent of the call" {
         \\jig.tool { name = "none", execute = function(ctx) return tostring(ctx.agent) end }
     );
     try testing.expectEqualStrings("nil", t.call("none", "{}").text);
-    const agent: subagents.Definition = .{
+    const agent: agents.Definition = .{
         .name = "reviewer",
         .description = "Reviews.",
         .tools = &.{"read"},
