@@ -225,17 +225,20 @@ function jig.notify(text, level) end
 -- Data settings. Jig sets them to their defaults before init.lua runs and
 -- reads them after, so plain Lua edits apply.
 
+---Resources that every agent finds. A list set to `nil` is empty.
+jig.resources = {}
+
 ---Context file names read from the configuration directory and every directory
 ---from `/` down to the working directory.
 ---@type string[]
-jig.context = { "AGENTS.md" }
+jig.resources.context = { "AGENTS.md" }
 
 ---Skill search directories, highest priority first. `~/` expands to the home
 ---directory. Relative paths resolve from the working directory. Defaults to
 ---`.agents/skills`, `$XDG_DATA_HOME/jig/skills`, `$XDG_CONFIG_HOME/jig/skills`
 ---and `~/.agents/skills`.
 ---@type string[]
-jig.skills = {}
+jig.resources.skills = {}
 
 ---@class jig.DefaultAgent
 ---@field tools? string[] Registered tool names. A list of only `"+name"` and `"-name"` entries adds and removes tools from the ones the agent would otherwise get. Omit to use the session tools.

@@ -942,8 +942,10 @@ pub fn main(init: std.process.Init) !void {
     const docs_dir = try docs.dir(arena, io, exe);
     // The settings on `jig` before `init.lua` changes them, and all there is without one.
     const defaults: extension.Host.Settings = .{
-        .context = &context.default_names,
-        .skills = try skills.defaults(arena, init.environ_map, config_dir),
+        .resources = .{
+            .context = &context.default_names,
+            .skills = try skills.defaults(arena, init.environ_map, config_dir),
+        },
         .providers = config.builtin_providers,
         .auth = &auth.default_sources,
         .thinking = models.default_level,
@@ -1166,7 +1168,7 @@ pub fn main(init: std.process.Init) !void {
         null;
     defer if (servers) |found| found.deinit();
     if (servers) |found| registry.dynamic = found.dynamic();
-    const skill_dirs = try resources.expand(arena, init.environ_map, cwd, settings.skills);
+    const skill_dirs = try resources.expand(arena, init.environ_map, cwd, settings.resources.skills);
     var skill_cache: FileCache = .{ .gpa = gpa };
     defer skill_cache.deinit();
     const found_skills = try skills.find(arena, io, &skill_cache, skill_dirs);
@@ -1178,7 +1180,7 @@ pub fn main(init: std.process.Init) !void {
         .io = io,
         .cwd = cwd,
         .config_dir = config_dir,
-        .context = settings.context,
+        .context = settings.resources.context,
         .context_cache = &context_cache,
         .skills = skill_dirs,
         .skill_cache = &skill_cache,
@@ -1199,7 +1201,7 @@ pub fn main(init: std.process.Init) !void {
         .policies = if (shim_set) |set| @ptrCast(@alignCast(set.decider.ctx)) else null,
         .prompt_source = &prompt_source,
         .agent_kinds = &agent_kinds,
-        .skill_specs = settings.skills,
+        .skill_specs = settings.resources.skills,
         .agent_dirs = agent_dirs,
         .agent_settings = settings.agents,
         .fake = &fake,

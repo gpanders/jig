@@ -529,12 +529,17 @@ pub const Host = struct {
         }
     };
 
-    /// The settings on `jig` that the core reads after `init.lua` ran.
-    pub const Settings = struct {
+    /// The files and places where every agent finds its resources.
+    pub const Resources = struct {
         /// The names of context files.
         context: []const []const u8 = &.{},
         /// The places of skills, highest priority first.
         skills: []const []const u8 = &.{},
+    };
+
+    /// The settings on `jig` that the core reads after `init.lua` ran.
+    pub const Settings = struct {
+        resources: Resources = .{},
         /// The agents that `init.lua` set, sorted by name.
         agents: []const agents.Named = &.{},
         /// Null: no sandbox.
@@ -566,10 +571,12 @@ pub const Host = struct {
         fn body(vm: *lua.Vm, self: *SettingsWrite) void {
             const state = vm.state;
             _ = c.lua_getglobal(state, "jig");
-            pushList(state, self.settings.context);
+            c.lua_createtable(state, 0, 2);
+            pushList(state, self.settings.resources.context);
             c.lua_setfield(state, -2, "context");
-            pushList(state, self.settings.skills);
+            pushList(state, self.settings.resources.skills);
             c.lua_setfield(state, -2, "skills");
+            c.lua_setfield(state, -2, "resources");
             c.lua_createtable(state, 0, 0);
             c.lua_setfield(state, -2, "agents");
             c.lua_createtable(state, 0, 0);
@@ -801,8 +808,11 @@ pub const Host = struct {
                         &.{}
                     else
                         readSources(state, self.arena, index),
-                    []const []const u8 => field.* = readList(state, self.arena, index, kind) orelse
-                        lua.raise(state, who ++ " must be a list of strings", .{}),
+                    Resources => field.* = switch (kind) {
+                        c.LUA_TNIL => .{},
+                        c.LUA_TTABLE => readResources(state, self.arena, index),
+                        else => lua.raise(state, who ++ " must be a table", .{}),
+                    },
                     []const agents.Named => field.* = switch (kind) {
                         c.LUA_TNIL => &.{},
                         c.LUA_TTABLE => readAgents(state, self.arena, index),
@@ -837,6 +847,18 @@ pub const Host = struct {
         }
         c.lua_settop(state, -2);
         return spec;
+    }
+
+    fn readResources(state: State, arena: Allocator, index: c_int) Resources {
+        checkFields(state, index, Resources, "jig.resources");
+        var resources: Resources = .{};
+        inline for (comptime @typeInfo(Resources).@"struct".field_names) |name| {
+            const kind = c.lua_getfield(state, index, name ++ "");
+            @field(resources, name) = readList(state, arena, c.lua_gettop(state), kind) orelse
+                lua.raise(state, "jig.resources." ++ name ++ " must be a list of strings", .{});
+            c.lua_settop(state, index);
+        }
+        return resources;
     }
 
     /// The table of agents at `index`, sorted by name.
@@ -5729,25 +5751,26 @@ test "jig settings seed defaults and read back init.lua changes" {
     defer t.deinit();
     const arena = t.dir.arena();
     const defaults: Host.Settings = .{
-        .context = &.{"AGENTS.md"},
-        .skills = &.{ ".agents/skills", "/home/me/.agents/skills" },
+        .resources = .{ .context = &.{"AGENTS.md"}, .skills = &.{ ".agents/skills", "/home/me/.agents/skills" } },
         .model = "small",
     };
     try t.host.setSettings(defaults);
     try t.loadClean(
-        \\assert(jig.context[1] == "AGENTS.md" and #jig.skills == 2 and jig.sandbox == nil and next(jig.prompt) == nil)
+        \\local resources = jig.resources
+        \\assert(resources.context[1] == "AGENTS.md" and #resources.skills == 2)
+        \\assert(jig.sandbox == nil and next(jig.prompt) == nil)
         \\assert(jig.model == "small" and jig.thinking == "medium")
-        \\table.insert(jig.context, "AGENTS.user.md")
-        \\jig.skills = { "~/team/skills", jig.skills[1] }
+        \\table.insert(resources.context, "AGENTS.user.md")
+        \\resources.skills = { "~/team/skills", resources.skills[1] }
         \\jig.sandbox = { write = { allow = { "." } }, network = "none", env = { allow = { "EDITOR" } } }
         \\jig.thinking = "high"
     );
     const read = try t.host.readSettings(arena, defaults);
-    try testing.expectEqual(2, read.context.len);
-    try testing.expectEqualStrings("AGENTS.user.md", read.context[1]);
-    try testing.expectEqual(2, read.skills.len);
-    try testing.expectEqualStrings("~/team/skills", read.skills[0]);
-    try testing.expectEqualStrings(".agents/skills", read.skills[1]);
+    try testing.expectEqual(2, read.resources.context.len);
+    try testing.expectEqualStrings("AGENTS.user.md", read.resources.context[1]);
+    try testing.expectEqual(2, read.resources.skills.len);
+    try testing.expectEqualStrings("~/team/skills", read.resources.skills[0]);
+    try testing.expectEqualStrings(".agents/skills", read.resources.skills[1]);
     const spec = read.sandbox.?;
     try testing.expectEqualStrings(".", spec.write.allow[0]);
     try testing.expectEqual(.none, spec.network.?);
@@ -6085,26 +6108,29 @@ test "invalid settings fall back to defaults with notices and nil clears lists" 
     try t.init(.{});
     defer t.deinit();
     const arena = t.dir.arena();
-    const defaults: Host.Settings = .{ .context = &.{"AGENTS.md"}, .skills = &.{"/s"}, .model = "small" };
+    const defaults: Host.Settings = .{
+        .resources = .{ .context = &.{"AGENTS.md"}, .skills = &.{"/s"} },
+        .model = "small",
+    };
     try t.host.setSettings(defaults);
     try t.loadClean(
-        \\jig.context = "AGENTS.md"
-        \\jig.skills = { "/a", 5 }
+        \\jig.resources.context = "AGENTS.md"
+        \\jig.resources.skills = { "/a", 5 }
     );
     const read = try t.host.readSettings(arena, defaults);
-    try testing.expectEqualStrings("AGENTS.md", read.context[0]);
-    try testing.expectEqualStrings("/s", read.skills[0]);
-    var texts: std.ArrayList([]const u8) = .empty;
-    for (t.host.notices.items) |notice| try texts.append(arena, notice.text);
-    const all = try std.mem.join(arena, "\n", texts.items);
-    errdefer std.debug.print("{s}\n", .{all});
-    try testing.expect(std.mem.find(u8, all, "jig.context must be a list of strings") != null);
-    try testing.expect(std.mem.find(u8, all, "jig.skills must be a list of strings") != null);
+    try testing.expectEqualStrings("AGENTS.md", read.resources.context[0]);
+    try testing.expectEqualStrings("/s", read.resources.skills[0]);
+    try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.resources.context must be a list of strings") != null);
+
+    try t.loadClean("jig.resources = { context = {}, themes = {} }");
+    _ = try t.host.readSettings(arena, defaults);
+    try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.resources") != null);
 
     // A list that is nil is empty.
-    try t.loadClean("jig.context = nil");
+    try t.loadClean("jig.resources = { skills = { '/b' } }");
     const cleared = try t.host.readSettings(arena, defaults);
-    try testing.expectEqual(0, cleared.context.len);
+    try testing.expectEqual(0, cleared.resources.context.len);
+    try testing.expectEqualStrings("/b", cleared.resources.skills[0]);
 }
 
 test "invalid jig.sandbox enables sandbox with no rules and reports notice" {

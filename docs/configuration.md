@@ -7,11 +7,11 @@ Jig loads `$XDG_CONFIG_HOME/jig/init.lua` (default: `~/.config/jig/init.lua`) on
 ```lua
 jig.model = "local-llm/qwen"
 jig.thinking = "high"
-table.insert(jig.context, "CLAUDE.md")
+table.insert(jig.resources.context, "CLAUDE.md")
 jig.prompt.tests = "Run the tests before reporting a change as complete."
 ```
 
-Structured settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.agents`, `jig.compaction`, `jig.limits`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.context`, `jig.skills`, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.compaction` or `jig.limits` resets it to its defaults.
+Structured settings (`jig.resources`, `jig.providers`, `jig.auth`, `jig.mcp`, `jig.agents`, `jig.compaction`, `jig.limits`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.resources` and its lists, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.compaction` or `jig.limits` resets it to its defaults.
 
 Place extensions in separate `.lua` modules and load them with `require`:
 
@@ -274,12 +274,12 @@ jig.providers["local-llm"].models.qwen.compaction = {
 
 ## Context files and system prompt
 
-For each filename in `jig.context` (default: `{ "AGENTS.md" }`), Jig checks the configuration directory and every directory from `/` down to the working directory. Matching files are added to the system prompt. Jig checks them on each request, so edits apply on the next request. Files larger than 256 KiB are truncated.
+Every agent finds the same context files and skills. For each filename in `jig.resources.context` (default: `{ "AGENTS.md" }`), Jig checks the configuration directory and every directory from `/` down to the working directory. Matching files are added to the system prompt. Jig checks them on each request, so edits apply on the next request. Files larger than 256 KiB are truncated.
 
 `jig.prompt` stores system prompt sections by name, using the same format as `event.prompt` in [`before_request`](tools-and-hooks.md#before_request). Jig includes these sections on every request, so changes apply on the next request. Naming a section `jig` is an error because `jig` is reserved for Jig's built-in sections (including installed documentation paths).
 
 ```lua
-table.insert(jig.context, "CLAUDE.md")
+table.insert(jig.resources.context, "CLAUDE.md")
 jig.prompt.tests = "Run `zig build test` before reporting a change as complete."
 ```
 
@@ -287,17 +287,17 @@ jig.prompt.tests = "Run `zig build test` before reporting a change as complete."
 
 Jig searches these directories in order. The first match for a given name wins.
 
-| Priority | Default `jig.skills` | Subagent directories |
+| Priority | Default `jig.resources.skills` | Subagent directories |
 | --- | --- | --- |
 | 1 | `.agents/skills` | `.agents/agents` |
 | 2 | `$XDG_DATA_HOME/jig/skills` | `$XDG_DATA_HOME/jig/agents` |
 | 3 | `$XDG_CONFIG_HOME/jig/skills` | `$XDG_CONFIG_HOME/jig/agents` |
 | 4 | `~/.agents/skills` | `~/.agents/agents` |
 
-Default data and configuration directories are `~/.local/share` and `~/.config`. Entries in `jig.skills` may be absolute paths, paths starting with `~/`, or paths relative to the working directory. Prepend a directory to give it higher priority:
+Default data and configuration directories are `~/.local/share` and `~/.config`. Entries in `jig.resources.skills` may be absolute paths, paths starting with `~/`, or paths relative to the working directory. Prepend a directory to give it higher priority:
 
 ```lua
-table.insert(jig.skills, 1, "~/work/skills")
+table.insert(jig.resources.skills, 1, "~/work/skills")
 ```
 
 ### Skills

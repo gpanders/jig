@@ -1970,7 +1970,7 @@ test "built jig includes context files and skills in prompt and warns on duplica
         .{
             "config/jig/init.lua",
             \\jig.model = "fake"
-            \\table.insert(jig.context, "NOTES.md")
+            \\table.insert(jig.resources.context, "NOTES.md")
             \\jig.on("before_request", function(_, event)
             \\  local text = event.prompt.jig.context[1] .. event.prompt.jig.skills[1]
             \\  for _, part in ipairs({ "GLOBAL RULES", "GLOBAL NOTES", "- demo (", "The data one." }) do
