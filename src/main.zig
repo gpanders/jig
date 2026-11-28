@@ -2884,12 +2884,14 @@ const Loaded = struct {
 
 test "fake model is enabled only when requested at startup without env vars" {
     var loaded: Loaded = undefined;
-    try loaded.init(&.{}, .{});
+    try loaded.init(&.{}, .{ .providers = &.{
+        .{ .name = "local", .url = "http://localhost/v1", .models = &.{.{ .name = "small", .id = "s" }} },
+    } });
     defer loaded.deinit();
     try testing.expectEqualStrings("fake", (try loaded.start("fake")).id);
     try testing.expectEqual(
         null,
-        models.indexOf(try entriesFor(loaded.arena_state.allocator(), &loaded.config, "deepseek-v4.1-flash"), "fake"),
+        models.indexOf(try entriesFor(loaded.arena_state.allocator(), &loaded.config, "small"), "fake"),
     );
 }
 
@@ -2946,13 +2948,18 @@ test "ambiguous short model name lists full names while full name selects it" {
 }
 
 test "model whose provider lacks env var or key reports why and starts without a model" {
+    const hosted: []const config.ProviderEntry = &.{.{
+        .name = "hosted",
+        .url = "https://llm.example/${HOSTED_ACCOUNT}/v1",
+        .models = &.{.{ .name = "big", .id = "hosted-big" }},
+    }};
     var loaded: Loaded = undefined;
-    try loaded.init(&.{.{ "CLOUDFLARE_API_TOKEN", "t" }}, .{});
+    try loaded.init(&.{}, .{ .providers = hosted });
     defer loaded.deinit();
-    const unset = try loaded.start("workers-ai/deepseek-v4.1-flash");
+    const unset = try loaded.start("hosted/big");
     try testing.expectEqualStrings(
-        "the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: " ++
-            "CLOUDFLARE_ACCOUNT_ID is not set",
+        "the model hosted/big cannot be used: the provider hosted is not available: " ++
+            "HOSTED_ACCOUNT is not set",
         unset.notice,
     );
     try testing.expectEqualStrings("", unset.id);
@@ -2961,24 +2968,22 @@ test "model whose provider lacks env var or key reports why and starts without a
     loaded.config = try config.build(
         arena,
         .{
+            .providers = hosted,
             .credentials = &.{
-                .{ .provider = "workers-ai", .problem = "CLOUDFLARE_API_TOKEN is not set", .missing = true },
+                .{ .provider = "hosted", .problem = "HOSTED_API_KEY is not set", .missing = true },
             },
         },
         &loaded.env,
     );
     try testing.expectEqualStrings(
-        "the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: " ++
-            "CLOUDFLARE_API_TOKEN is not set",
-        (try loaded.start("workers-ai/deepseek-v4.1-flash")).notice,
+        "the model hosted/big cannot be used: the provider hosted is not available: " ++
+            "HOSTED_API_KEY is not set",
+        (try loaded.start("hosted/big")).notice,
     );
 
-    try loaded.env.put("CLOUDFLARE_ACCOUNT_ID", "1");
-    loaded.config = try config.build(arena, .{}, &loaded.env);
-    try testing.expectEqualStrings(
-        "@cf/deepseek-ai/deepseek-v4.1-flash-1017",
-        (try loaded.start("workers-ai/deepseek-v4.1-flash")).id,
-    );
+    try loaded.env.put("HOSTED_ACCOUNT", "1");
+    loaded.config = try config.build(arena, .{ .providers = hosted }, &loaded.env);
+    try testing.expectEqualStrings("hosted-big", (try loaded.start("hosted/big")).id);
 }
 
 test "pending catalog model uses placeholder by full name or unique short name" {

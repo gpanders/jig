@@ -783,7 +783,7 @@ const Fixture = struct {
 };
 
 const config = @This();
-const cloudflare = [_][2][]const u8{
+const builtin_env = [_][2][]const u8{
     .{ "CLOUDFLARE_ACCOUNT_ID", "acct" },
     .{ "CLOUDFLARE_API_TOKEN", "secret" },
 };
@@ -794,7 +794,7 @@ const builtin_credentials = [_]Credential{
 
 test "built-in config provides Workers AI models" {
     var fixture: Fixture = undefined;
-    try fixture.init(&cloudflare);
+    try fixture.init(&builtin_env);
     defer fixture.deinit();
     const built = try fixture.build(.{ .credentials = &builtin_credentials });
 
@@ -842,7 +842,7 @@ test "built-in config provides Workers AI models" {
 
 test "built-in AI Gateway provider expands id and routes Anthropic and OpenAI models" {
     var fixture: Fixture = undefined;
-    try fixture.init(&cloudflare);
+    try fixture.init(&builtin_env);
     defer fixture.deinit();
     const built = try fixture.build(.{ .credentials = &builtin_credentials });
     const gateway = built.provider("cloudflare-ai-gateway").?;
@@ -894,7 +894,7 @@ test "built-in AI Gateway provider expands id and routes Anthropic and OpenAI mo
 
 test "only models that accept images see them" {
     var fixture: Fixture = undefined;
-    try fixture.init(&cloudflare);
+    try fixture.init(&builtin_env);
     defer fixture.deinit();
     const built = try fixture.build(.{ .credentials = &builtin_credentials });
 
@@ -974,9 +974,19 @@ test "providers and models sort by name while allowing duplicate model names acr
 
 test "unavailable providers emit notices except for missing credentials while others stay usable" {
     var fixture: Fixture = undefined;
-    try fixture.init(&.{.{ "CLOUDFLARE_ACCOUNT_ID", "acct" }});
+    try fixture.init(&.{});
     defer fixture.deinit();
-    const providers = builtin_providers ++ [_]ProviderEntry{
+    const providers = [_]ProviderEntry{
+        .{
+            .name = "broker",
+            .url = "https://broker.example/v1",
+            .models = &.{.{ .name = "small", .id = "s" }},
+        },
+        .{
+            .name = "hosted",
+            .url = "https://hosted.example/v1",
+            .models = &.{.{ .name = "medium", .id = "m" }},
+        },
         .{
             .name = "local",
             .url = "http://localhost/v1",
@@ -988,26 +998,26 @@ test "unavailable providers emit notices except for missing credentials while ot
             .models = &.{.{ .name = "big", .id = "b" }},
         },
     };
-    const built = try fixture.build(.{ .providers = providers, .credentials = &.{
+    const built = try fixture.build(.{ .providers = &providers, .credentials = &.{
         .{
-            .provider = "workers-ai",
-            .problem = "CLOUDFLARE_API_TOKEN is not set",
+            .provider = "hosted",
+            .problem = "HOSTED_API_KEY is not set",
             .missing = true,
         },
         .{
-            .provider = "cloudflare-ai-gateway",
+            .provider = "broker",
             .problem = "its auth command failed",
         },
     } });
     try testing.expectEqual(1, built.providers.len);
     try testing.expectEqual(null, built.provider("local").?.token);
-    try testing.expectEqual(null, built.provider("workers-ai"));
+    try testing.expectEqual(null, built.provider("hosted"));
     try testing.expectEqual(null, built.whyNot("local"));
-    try testing.expectEqualStrings("CLOUDFLARE_API_TOKEN is not set", built.whyNot("workers-ai").?);
+    try testing.expectEqualStrings("HOSTED_API_KEY is not set", built.whyNot("hosted").?);
     try testing.expectEqualStrings("FAR_HOST is not set", built.whyNot("far").?);
     try testing.expectEqual(2, built.notices.len);
     try testing.expectEqualStrings(
-        "the provider cloudflare-ai-gateway is not available: its auth command failed",
+        "the provider broker is not available: its auth command failed",
         built.notices[0],
     );
     try testing.expectEqualStrings(
@@ -1015,13 +1025,13 @@ test "unavailable providers emit notices except for missing credentials while ot
         built.notices[1],
     );
     // The models stay known.
-    try testing.expect(models.indexOf(built.models, "workers-ai/deepseek-v4.1-flash") != null);
+    try testing.expect(models.indexOf(built.models, "hosted/medium") != null);
     try testing.expect(models.indexOf(built.models, "far/big") != null);
 }
 
 test "a provider with the name fake and a provider with a bad url are left out with a notice" {
     var fixture: Fixture = undefined;
-    try fixture.init(&cloudflare);
+    try fixture.init(&.{});
     defer fixture.deinit();
     const built = try fixture.build(.{ .providers = &.{
         .{
@@ -1092,7 +1102,7 @@ test "model url resolves against provider url and model options override provide
             .{
                 .name = "a",
                 .id = "a",
-                .url = "workers-ai/v1/chat/completions",
+                .url = "compat/v1/chat/completions",
                 .chat_completions = .{ .include_usage = false },
             },
             .{
@@ -1120,7 +1130,7 @@ test "model url resolves against provider url and model options override provide
         built.provider("gateway").?.url,
     );
     try testing.expectEqualStrings(
-        "https://gateway.example/v1/a1/default/workers-ai/v1/chat/completions",
+        "https://gateway.example/v1/a1/default/compat/v1/chat/completions",
         built.models[0].url,
     );
     try testing.expectEqual(false, built.models[0].chat_completions.include_usage.?);

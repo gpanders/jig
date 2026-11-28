@@ -1,0 +1,24 @@
+data: {"id":"id-1793746373922","created":1793746373,"model":"model-a","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":""},"logprobs":null,"finish_reason":null}],"usage":{"prompt_tokens":291,"completion_tokens":0,"total_tokens":291,"prompt_tokens_details":{"cached_tokens":0},"neurons":7.93636417388916}}
+
+data: {"id":"id-1793746373922","created":1793746373,"model":"model-a","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"id":"chatcmpl-tool-9a7d87ebf664f0ee","type":"function","index":0,"function":{"name":"bash"}}]},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":13,"total_tokens":13,"prompt_tokens_details":{"cached_tokens":0},"neurons":1.4181817770004272}}
+
+data: {"id":"id-1793746373922","created":1793746373,"model":"model-a","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"command\": \""}}]},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":12,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":0},"neurons":1.3090908527374268}}
+
+data: {"id":"id-1793746373922","created":1793746373,"model":"model-a","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"echo a"}}]},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":6,"total_tokens":6,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.6545454263687134}}
+
+data: {"id":"id-1793746373922","created":1793746373,"model":"model-a","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"}"}}]},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":6,"total_tokens":6,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.6545454263687134}}
+
+data: {"id":"id-1793746373922","created":1793746373,"model":"model-a","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"id":"chatcmpl-tool-85384a238bb11129","type":"function","index":1,"function":{"name":"bash"}}]},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":6,"total_tokens":6,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.6545454263687134}}
+
+data: {"id":"id-1793746373922","created":1793746373,"model":"model-a","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"{\"command\": \""}}]},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":12,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":0},"neurons":1.3090908527374268}}
+
+data: {"id":"id-1793746373922","created":1793746373,"model":"model-a","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"echo b\"}"}}]},"logprobs":null,"finish_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":6,"total_tokens":6,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.6545454263687134}}
+
+data: {"id":"id-1793746373922","created":1793746373,"model":"model-a","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"logprobs":null,"finish_reason":"tool_calls","stop_reason":null,"token_ids":null}],"usage":{"prompt_tokens":0,"completion_tokens":5,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":0},"neurons":0.5454545617103577}}
+
+data: {"id":"id-1793746373922","object":"chat.completion.chunk","created":1793746373,"model":"model-a","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0,"prompt_tokens_details":{"cached_tokens":0},"neurons":0}}
+
+data: {"id":"id-1793746373922","object":"chat.completion.chunk","created":1793746373,"model":"model-a","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":291,"completion_tokens":66,"total_tokens":357,"prompt_tokens_details":{"cached_tokens":0},"neurons":15.136363923549652}}
+
+data: [DONE]
+

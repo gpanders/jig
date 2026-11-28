@@ -339,7 +339,7 @@ const Recorder = http.Recorder;
 
 const test_model: models.Entry = .{
     .name = "model",
-    .id = "@cf/model",
+    .id = "org/model",
     .provider = "fake",
     .levels = .init(.{ .off = "none", .low = "low", .medium = null, .high = "high", .max = "max" }),
     .max_output = 4096,
@@ -425,7 +425,7 @@ test "the body holds the model, the system prompt, each message and the tools" {
 
     const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, body.written(), .{});
     const object = root.object;
-    try testing.expectEqualStrings("@cf/model", object.get("model").?.string);
+    try testing.expectEqualStrings("org/model", object.get("model").?.string);
     try testing.expect(object.get("stream").?.bool);
     try testing.expectEqualStrings("none", object.get("reasoning_effort").?.string);
     try testing.expectEqual(@as(i64, 4096), object.get("max_completion_tokens").?.integer);
@@ -476,7 +476,7 @@ test "a recorded text reply reaches the sink and ends with stop" {
 
     try testing.expectEqual(
         provider.Finish.stop,
-        try http.replay(Parser, &recorder, @embedFile("testdata/workers_ai_text.sse")),
+        try http.replay(Parser, &recorder, @embedFile("testdata/model_a_text.sse")),
     );
     try testing.expectEqualStrings("Hello there, friend!", recorder.text.items);
     try testing.expectEqualStrings("", recorder.thinking.items);
@@ -488,7 +488,7 @@ test "recorded parallel tool call fragments join by index and reach the sink whe
 
     try testing.expectEqual(
         provider.Finish.tool_calls,
-        try http.replay(Parser, &recorder, @embedFile("testdata/workers_ai_tools.sse")),
+        try http.replay(Parser, &recorder, @embedFile("testdata/model_a_tools.sse")),
     );
     try testing.expectEqual(@as(usize, 2), recorder.calls.items.len);
     try testing.expectEqualStrings("chatcmpl-tool-9a7d87ebf664f0ee", recorder.calls.items[0].id);
@@ -503,12 +503,12 @@ test "recorded reasoning reaches the thinking sink once" {
     var recorder: Recorder = .{ .gpa = testing.allocator };
     defer recorder.deinit();
 
-    _ = try http.replay(Parser, &recorder, @embedFile("testdata/workers_ai_reasoning.sse"));
+    _ = try http.replay(Parser, &recorder, @embedFile("testdata/model_a_reasoning.sse"));
     try testing.expect(std.mem.startsWith(u8, recorder.thinking.items, "We need answer only number."));
     try testing.expectEqualStrings("391", recorder.text.items);
 }
 
-test "recorded replies of the other Workers AI models give the same text, calls, thinking and usage" {
+test "recorded replies of other models give the same text, calls, thinking and usage" {
     const Case = struct {
         events: []const u8,
         text: []const u8 = "",
@@ -518,35 +518,35 @@ test "recorded replies of the other Workers AI models give the same text, calls,
         usage: provider.Usage,
     };
     const cases = [_]Case{
-        .{ .events = @embedFile("testdata/kimi_text.sse"), .text = "pong", .usage = .{ .input = 20, .output = 3 } },
+        .{ .events = @embedFile("testdata/model_b_text.sse"), .text = "pong", .usage = .{ .input = 20, .output = 3 } },
         .{
-            .events = @embedFile("testdata/kimi_tools.sse"),
+            .events = @embedFile("testdata/model_b_tools.sse"),
             .calls = &.{ "functions.read:0 read {\"path\": \"a.txt\"}", "functions.read:1 read {\"path\": \"b.txt\"}" },
             .finish = .tool_calls,
             .usage = .{ .input = 80, .output = 31 },
         },
         .{
-            .events = @embedFile("testdata/kimi_reasoning.sse"),
+            .events = @embedFile("testdata/model_b_reasoning.sse"),
             .text = "391",
             .thinking = "The user wants the product of 17 and 23.",
             .usage = .{ .input = 31, .output = 118 },
         },
         // This model sends each thinking delta in two fields. It must arrive once.
         .{
-            .events = @embedFile("testdata/gpt_oss_text.sse"),
+            .events = @embedFile("testdata/model_c_text.sse"),
             .text = "Pong!",
             .thinking = "Need to respond \"pong\".",
             .usage = .{ .input = 74, .output = 19 },
         },
         .{
-            .events = @embedFile("testdata/gpt_oss_tools.sse"),
+            .events = @embedFile("testdata/model_c_tools.sse"),
             .thinking = "We need to call read twice.",
             .calls = &.{"chatcmpl-tool-a214dc2132783e0d read {\n  \"path\": \"a.txt\"\n}"},
             .finish = .tool_calls,
             .usage = .{ .input = 147, .output = 35 },
         },
         .{
-            .events = @embedFile("testdata/gpt_oss_reasoning.sse"),
+            .events = @embedFile("testdata/model_c_reasoning.sse"),
             .text = "391",
             .thinking = "The user asks: \"What is 17 * 23? Answer with the number.\"",
             .usage = .{ .input = 86, .output = 80 },
@@ -678,9 +678,9 @@ test "the body asks for usage only when the provider needs to be asked" {
 
 test "each recorded reply reports its usage once" {
     const cases = [_]struct { events: []const u8, input: u64, output: u64 }{
-        .{ .events = @embedFile("testdata/workers_ai_text.sse"), .input = 10, .output = 6 },
-        .{ .events = @embedFile("testdata/workers_ai_reasoning.sse"), .input = 42, .output = 30 },
-        .{ .events = @embedFile("testdata/workers_ai_tools.sse"), .input = 291, .output = 66 },
+        .{ .events = @embedFile("testdata/model_a_text.sse"), .input = 10, .output = 6 },
+        .{ .events = @embedFile("testdata/model_a_reasoning.sse"), .input = 42, .output = 30 },
+        .{ .events = @embedFile("testdata/model_a_tools.sse"), .input = 291, .output = 66 },
     };
     for (cases) |case| {
         var recorder: Recorder = .{ .gpa = testing.allocator };

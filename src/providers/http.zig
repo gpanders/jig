@@ -586,7 +586,7 @@ const testing = std.testing;
 
 const test_model: models.Entry = .{
     .name = "model",
-    .id = "@cf/model",
+    .id = "org/model",
     .provider = "fake",
     .levels = .init(.{ .off = "none", .low = "low", .medium = null, .high = "high", .max = "max" }),
     .max_output = 4096,
@@ -1237,7 +1237,7 @@ test "the request carries the extra headers" {
 }
 
 test "an error status gives the message from the error body" {
-    const body = @embedFile("testdata/workers_ai_error.json");
+    const body = @embedFile("testdata/error_list.json");
     var server: TestServer = undefined;
     try server.start(
         std.fmt.comptimePrint("HTTP/1.1 400 Bad Request\r\ncontent-length: {d}\r\n\r\n", .{body.len}) ++ body,
@@ -1251,7 +1251,7 @@ test "an error status gives the message from the error body" {
 
     try testing.expectError(error.Provider, streamPrompt(&recorder, server.url(), &abort, &diagnostics));
     try testing.expect(
-        std.mem.startsWith(u8, diagnostics.message(), "HTTP 400: AiError: No such model: No such model @cf/nope/nope"),
+        std.mem.startsWith(u8, diagnostics.message(), "HTTP 400: AiError: No such model: No such model nope"),
     );
 }
 

@@ -893,14 +893,14 @@ test "credential file is private, round-trips entries and defaults to empty" {
     try testing.expectEqual(0, (try load(arena, testing.io, path)).map.count());
     var store: Store = .{};
     var vars: std.json.ArrayHashMap([]const u8) = .{};
-    try vars.map.put(arena, "CLOUDFLARE_ACCOUNT_ID", "acct");
-    try store.map.put(arena, "workers-ai", .{ .kind = .{ .key = "secret" }, .vars = vars });
+    try vars.map.put(arena, "ACCOUNT", "acct");
+    try store.map.put(arena, "acme", .{ .kind = .{ .key = "secret" }, .vars = vars });
     try store.map.put(arena, "sub", .{ .kind = .{ .oauth = .{ .access = "a", .refresh = "r", .expires = 42 } } });
     try save(arena, testing.io, path, store);
 
     const read = try load(arena, testing.io, path);
-    try testing.expectEqualStrings("secret", read.map.get("workers-ai").?.kind.key);
-    try testing.expectEqualStrings("acct", read.map.get("workers-ai").?.vars.?.map.get("CLOUDFLARE_ACCOUNT_ID").?);
+    try testing.expectEqualStrings("secret", read.map.get("acme").?.kind.key);
+    try testing.expectEqualStrings("acct", read.map.get("acme").?.vars.?.map.get("ACCOUNT").?);
     try testing.expectEqual(null, read.map.get("sub").?.vars);
     try testing.expect(read.map.get("sub").?.kind == .oauth);
     try testing.expectEqual(42, read.map.get("sub").?.kind.oauth.expires.?);
@@ -930,7 +930,7 @@ const Cli = struct {
         const root = buffer[0..try self.tmp.dir.realPath(testing.io, &buffer)];
         self.path = try Io.Dir.path.join(self.arena_state.allocator(), &.{ root, "jig", "auth.json" });
         self.out = .init(testing.allocator);
-        self.providers = config.builtin_providers;
+        self.providers = &.{};
     }
 
     fn deinit(self: *Cli) void {
@@ -980,16 +980,16 @@ test "jig auth login stores entered key while preserving other entries" {
     try cli.init();
     defer cli.deinit();
 
-    try testing.expectEqual(0, try cli.run(&.{ "login", "workers-ai" }, "secret-one\n"));
+    try testing.expectEqual(0, try cli.run(&.{ "login", "acme" }, "secret-one\n"));
     try testing.expectEqual(0, try cli.run(&.{ "login", "local" }, "  secret-two \r\n"));
     try testing.expect(std.mem.find(u8, cli.out.written(), "local") != null);
     // A second login replaces the key.
-    try testing.expectEqual(0, try cli.run(&.{ "login", "workers-ai" }, "secret-three"));
+    try testing.expectEqual(0, try cli.run(&.{ "login", "acme" }, "secret-three"));
 
     const store = try cli.stored();
     try testing.expectEqual(2, store.map.count());
-    try testing.expect(store.map.get("workers-ai").?.kind == .key);
-    try testing.expectEqualStrings("secret-three", store.map.get("workers-ai").?.kind.key);
+    try testing.expect(store.map.get("acme").?.kind == .key);
+    try testing.expectEqualStrings("secret-three", store.map.get("acme").?.kind.key);
     try testing.expectEqualStrings("secret-two", store.map.get("local").?.kind.key);
     // The key is not shown.
     try testing.expect(std.mem.find(u8, cli.out.written(), "secret") == null);
@@ -1046,18 +1046,6 @@ test "jig auth login asks once for each var in the provider's url and headers" {
     try testing.expectEqualStrings("acct", entry.vars.?.map.get("ACCOUNT").?);
 }
 
-test "jig auth login of Workers AI stores its account ID" {
-    var cli: Cli = undefined;
-    try cli.init();
-    defer cli.deinit();
-
-    try testing.expectEqual(0, try cli.run(&.{ "login", "workers-ai" }, "secret\nacct\n"));
-    try testing.expect(std.mem.find(u8, cli.out.written(), "CLOUDFLARE_ACCOUNT_ID") != null);
-    const entry = (try cli.stored()).map.get("workers-ai").?;
-    try testing.expectEqualStrings("secret", entry.kind.key);
-    try testing.expectEqualStrings("acct", entry.vars.?.map.get("CLOUDFLARE_ACCOUNT_ID").?);
-}
-
 test "jig auth logout removes entry and prints usage on bad args" {
     var cli: Cli = undefined;
     try cli.init();
@@ -1087,7 +1075,7 @@ test "saveEntry and removeEntry preserve sibling entries and OAuth metadata" {
     const root = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
     const path = try Io.Dir.path.join(arena, &.{ root, "jig", "auth.json" });
 
-    try saveEntry(testing.allocator, testing.io, path, "workers-ai", .{ .kind = .{ .key = "k1" } });
+    try saveEntry(testing.allocator, testing.io, path, "acme", .{ .kind = .{ .key = "k1" } });
     try saveEntry(testing.allocator, testing.io, path, "https://mcp.example/mcp", .{ .kind = .{ .oauth = .{
         .access = "tok-1",
         .refresh = "ref-1",
@@ -1102,7 +1090,7 @@ test "saveEntry and removeEntry preserve sibling entries and OAuth metadata" {
 
     const loaded = try load(arena, testing.io, path);
     try testing.expectEqual(2, loaded.map.count());
-    try testing.expectEqualStrings("k1", loaded.map.get("workers-ai").?.kind.key);
+    try testing.expectEqualStrings("k1", loaded.map.get("acme").?.kind.key);
     const mcp_entry = loaded.map.get("https://mcp.example/mcp").?.kind.oauth;
     try testing.expectEqualStrings("tok-1", mcp_entry.access);
     try testing.expectEqualStrings("https://auth.example", mcp_entry.issuer.?);
@@ -1112,5 +1100,5 @@ test "saveEntry and removeEntry preserve sibling entries and OAuth metadata" {
     try testing.expect(!try removeEntry(testing.allocator, testing.io, path, "https://mcp.example/mcp"));
     const after = try load(arena, testing.io, path);
     try testing.expectEqual(1, after.map.count());
-    try testing.expectEqualStrings("k1", after.map.get("workers-ai").?.kind.key);
+    try testing.expectEqualStrings("k1", after.map.get("acme").?.kind.key);
 }

@@ -1531,7 +1531,7 @@ test "OAuth 2.1 rejects foreign PRM resource, missing S256, and iss mismatch" {
     const arena = arena_state.allocator();
     const mcp_url = try arena.print("{s}/mcp", .{fake.baseUrl()});
 
-    fake.override_resource = "https://mcp.cloudflare.com/mcp";
+    fake.override_resource = "https://mcp.other.example/mcp";
     var diagnostics: Diagnostics = .{};
     try testing.expectError(
         error.OAuth,

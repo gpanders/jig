@@ -1050,7 +1050,7 @@ test "sandbox passes only allow-listed env vars with additive calls" {
     try testing.expect(policy.passes("PATH"));
     try testing.expect(policy.passes("XDG_CONFIG_HOME"));
     try testing.expect(policy.passes("HOME"));
-    try testing.expect(!policy.passes("CLOUDFLARE_API_TOKEN"));
+    try testing.expect(!policy.passes("SECRET_TOKEN"));
     try testing.expect(!policy.passes("MY_PATH"));
 
     const empty = try fixture.policy(&.{.{}});

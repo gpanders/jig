@@ -889,6 +889,11 @@ test "built jig starts without key, reports notice and refuses prompts" {
     defer testing.allocator.free(exe);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "jig");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "jig/init.lua", .data =
+        \\jig.providers["hosted"] = { url = "https://llm.example/v1", models = { big = {} } }
+        \\jig.auth["hosted"] = { env = "HOSTED_API_KEY" }
+    });
     const environ = try testEnviron(arena_state.allocator(), tmp.dir);
 
     var messages: Messages = .{ .skip = helpers.isState };
@@ -898,7 +903,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
     const child = try Child.start(
         testing.allocator,
         testing.io,
-        &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "workers-ai/deepseek-v4.1-flash" },
+        &.{ exe, "--stdio", "--no-session", "--model", "hosted/big" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -916,8 +921,8 @@ test "built jig starts without key, reports notice and refuses prompts" {
         messages.events.items[1].notice.text,
     );
     try testing.expectEqualStrings(
-        "the model workers-ai/deepseek-v4.1-flash cannot be used: the provider workers-ai is not available: " ++
-            "CLOUDFLARE_API_TOKEN is not set; set it or run `jig auth login workers-ai`",
+        "the model hosted/big cannot be used: the provider hosted is not available: " ++
+            "HOSTED_API_KEY is not set; set it or run `jig auth login hosted`",
         messages.events.items[2].notice.text,
     );
     try testing.expect(
@@ -1149,8 +1154,11 @@ test "built jig reports unusable provider while working with another" {
     defer testing.allocator.free(exe);
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var environ = try testEnviron(arena, tmp.dir);
-    try environ.put("CLOUDFLARE_API_TOKEN", "t");
+    try tmp.dir.createDirPath(testing.io, "jig");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "jig/init.lua", .data =
+        \\jig.providers["hosted"] = { url = "https://llm.example/${HOSTED_ACCOUNT}/v1", models = { big = {} } }
+    });
+    const environ = try testEnviron(arena, tmp.dir);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -1159,7 +1167,7 @@ test "built jig reports unusable provider while working with another" {
     const child = try Child.start(
         testing.allocator,
         testing.io,
-        &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" },
+        &.{ exe, "--stdio", "--no-session", "--model", "fake" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -1170,15 +1178,11 @@ test "built jig reports unusable provider while working with another" {
     const core = child.sink();
 
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try messages.waitFor(.notice, 2);
+    try messages.waitFor(.notice, 1);
     try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.session.model);
     try testing.expectEqualStrings(
-        "the provider cloudflare-ai-gateway is not available: CLOUDFLARE_ACCOUNT_ID is not set",
+        "the provider hosted is not available: HOSTED_ACCOUNT is not set",
         messages.events.items[1].notice.text,
-    );
-    try testing.expectEqualStrings(
-        "the provider workers-ai is not available: CLOUDFLARE_ACCOUNT_ID is not set",
-        messages.events.items[2].notice.text,
     );
     try subscribeRoot(core, &messages);
     try testing.expect(
@@ -1272,8 +1276,6 @@ test "built jig runs init.lua defaults, notices and hooks" {
         \\error("the rest is skipped")
     });
     var environ = try testEnviron(arena, tmp.dir);
-    try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
-    try environ.put("CLOUDFLARE_API_TOKEN", "t");
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -1707,8 +1709,6 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
         \\end)
     });
     var environ = try testEnviron(arena, tmp.dir);
-    try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
-    try environ.put("CLOUDFLARE_API_TOKEN", "t");
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -1844,8 +1844,6 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
         \\end)
     });
     var environ = try testEnviron(arena, tmp.dir);
-    try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
-    try environ.put("CLOUDFLARE_API_TOKEN", "t");
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -1989,8 +1987,6 @@ test "built jig includes context files and skills in prompt and warns on duplica
     var environ = try testEnviron(arena, tmp.dir);
     try environ.put("XDG_CONFIG_HOME", try Io.Dir.path.join(arena, &.{ root, "config" }));
     try environ.put("XDG_DATA_HOME", try Io.Dir.path.join(arena, &.{ root, "data" }));
-    try environ.put("CLOUDFLARE_ACCOUNT_ID", "a");
-    try environ.put("CLOUDFLARE_API_TOKEN", "t");
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
