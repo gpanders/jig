@@ -1084,9 +1084,15 @@ pub fn main(init: std.process.Init) !void {
     const spill = if (session_dir) |dir| spillFor(arena, io, dir, session_id) catch |err|
         fail("cannot find the directory for sessions: {t}", .{err}) else null;
 
-    // A flag wins over the session, and the session wins over the default.
-    var name: []const u8 = loaded.model;
-    var level = loaded.level;
+    const agent_dirs = try agents.defaults(arena, init.environ_map, config_dir);
+    const found_agents = try findAgents(arena, io, init.environ_map, cwd, agent_dirs, settings.agents);
+    for (found_agents.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
+
+    // A flag wins over the session, the session over the default agent, and
+    // the default agent over jig.model.
+    const root_agent = (tools.agent.Agents{ .definitions = found_agents.definitions }).root();
+    var name: []const u8 = root_agent.model orelse loaded.model;
+    var level = root_agent.thinking orelse loaded.level;
     if (earlier) |earlier_session| {
         if (earlier_session.selection) |selection| {
             level = selection.level;
@@ -1165,10 +1171,6 @@ pub fn main(init: std.process.Init) !void {
     defer skill_cache.deinit();
     const found_skills = try skills.find(arena, io, &skill_cache, skill_dirs);
     for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
-
-    const agent_dirs = try agents.defaults(arena, init.environ_map, config_dir);
-    const found_agents = try findAgents(arena, io, init.environ_map, cwd, agent_dirs, settings.agents);
-    for (found_agents.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
     var context_cache: FileCache = .{ .gpa = gpa };
     defer context_cache.deinit();

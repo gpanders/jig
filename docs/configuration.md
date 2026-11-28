@@ -339,7 +339,7 @@ Read the diff and the affected files. List bugs with file names and line numbers
 
 All fields except `name` and `description` are optional. An agent that leaves one unset takes the value from the `default` agent. If `default` sets none either, the agent uses all session tools, the session's model and level, and Jig's base prompt.
 
-Jig provides one built-in agent named `default` with the base prompt and all session tools. The session runs it as the root agent. The `agent` tool starts it when a call names no agent. Define an agent named `default` to change it. Its fields then apply to the root agent and to every agent that leaves them unset. It needs no description. The root agent uses the session's model and thinking level.
+Jig provides one built-in agent named `default` with the base prompt and all session tools. The session runs it as the root agent. The `agent` tool starts it when a call names no agent. Define an agent named `default` to change it. Its fields then apply to the root agent and to every agent that leaves them unset. It needs no description. Its `model` and `thinking` set the model and level that a new session starts with, in place of `jig.model` and `jig.thinking`. A model picked while the session runs replaces them.
 
 The `agent` tool puts a short text before each task. The text tells the subagent that another agent started it and that its last reply is the result.
 
