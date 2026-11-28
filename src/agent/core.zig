@@ -4608,7 +4608,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
             @memcpy(self.last[0..self.len], id[0..self.len]);
             self.cwd_len = @min(cwd.len, self.cwd.len);
             @memcpy(self.cwd[0..self.cwd_len], cwd[0..self.cwd_len]);
-            if (!std.mem.endsWith(u8, cwd, "other")) return .{};
+            if (std.mem.endsWith(u8, cwd, "work")) return .{ .model = "fake/missing" };
             return .{ .notices = &.{"an agent in other is broken"}, .model = "fake/narrow", .level = .low };
         }
     };
@@ -4693,6 +4693,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
             if (ev == .user_message and std.mem.eql(u8, ev.user_message, "saved work question")) saw_replayed = true;
         }
         try testing.expect(saw_replayed);
+        try expectNotice(&harness, "the model fake/missing of the default agent is not known");
     }
 
     // Switching to a session in another directory updates cwd and notifies tracker and UI.
@@ -4721,12 +4722,11 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
         try testing.expect(saw_session_cwd);
         try testing.expectEqualStrings("fake/narrow", harness.selection().?.model);
         try testing.expectEqual(.low, harness.selection().?.level);
-        try harness.log.waitFor(.notice, 1);
+        try expectNotice(&harness, "an agent in other is broken");
         const events = harness.log.events.items;
         const notice = for (events, 0..) |ev, index| {
-            if (ev == .notice) break index;
+            if (ev == .notice and std.mem.eql(u8, ev.notice.text, "an agent in other is broken")) break index;
         } else unreachable;
-        try testing.expectEqualStrings("an agent in other is broken", events[notice].notice.text);
         const session = for (events, 0..) |ev, index| {
             if (ev == .session and std.mem.eql(u8, ev.session.id, saved_other_id)) break index;
         } else unreachable;
@@ -6577,6 +6577,13 @@ fn lastModels(harness: *Harness, arena: std.mem.Allocator) ![]const []const u8 {
         }
     }
     unreachable;
+}
+
+fn expectNotice(harness: *Harness, text: []const u8) !void {
+    for (harness.log.events.items) |event| {
+        if (event == .notice and std.mem.eql(u8, event.notice.text, text)) return;
+    }
+    return error.TestExpectedNotice;
 }
 
 fn noticeTexts(harness: *Harness, arena: std.mem.Allocator) ![]const []const u8 {

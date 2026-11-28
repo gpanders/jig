@@ -2218,8 +2218,8 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
     self.commitSession(prepared, loaded.history, context_tokens, loaded.used, loaded.last_request);
     if (loaded.last_request) |last| gpa.free(last.model);
 
-    var unknown_model: ?[]const u8 = null;
-    defer if (unknown_model) |name| gpa.free(name);
+    var unknown: ?[]const u8 = null;
+    defer if (unknown) |text| gpa.free(text);
     var new_selection: ?Core.Selection = null;
     const now = self.selection();
     const wanted: ?struct { model: []const u8, level: models.Level } = if (loaded.selection) |saved|
@@ -2248,12 +2248,13 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
             };
             core.selection.store(picked.pack(), .release);
             new_selection = picked;
-        } else if (loaded.selection != null) {
-            unknown_model = gpa.dupe(u8, saved.model) catch null;
+        } else {
+            const of = if (loaded.selection != null) "the session" else "the default agent";
+            unknown = gpa.print("the model {s} of {s} is not known", .{ saved.model, of }) catch null;
         }
     }
 
-    self.finishSessionSwitch(new_selection, unknown_model, changed.notices);
+    self.finishSessionSwitch(new_selection, unknown, changed.notices);
     self.answer(reply, .switch_session);
 }
 
@@ -2319,7 +2320,7 @@ fn resetSession(
 fn finishSessionSwitch(
     self: *Loop,
     selection_changed: ?Core.Selection,
-    unknown_model: ?[]const u8,
+    unknown: ?[]const u8,
     notices: []const []const u8,
 ) void {
     self.sendSession();
@@ -2331,15 +2332,7 @@ fn finishSessionSwitch(
     self.subscribers.clearRetainingCapacity();
     self.endSubscriptions();
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
-    if (unknown_model) |name| {
-        var buf: [256]u8 = undefined;
-        const msg = std.mem.print(
-            &buf,
-            "the model {s} of the session is not known",
-            .{name},
-        ) catch "the model of the session is not known";
-        self.sendNotice(.err, msg);
-    }
+    if (unknown) |text| self.sendNotice(.err, text);
     self.publish();
 }
 
