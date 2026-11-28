@@ -1,5 +1,5 @@
 //! One request's reply. Collects the streamed answer and forwards every
-//! delta toward the UI. After the reply is kept, holds its calls until the
+//! delta toward clients. After the reply is kept, holds its calls until the
 //! next request.
 
 const std = @import("std");
@@ -30,7 +30,7 @@ out_of_memory: bool = false,
 diagnostics: provider.Diagnostics = .{},
 /// The kept reply's calls. The history owns them.
 kept_calls: []const ToolCall = &.{},
-/// The ids of the kept calls hidden from the UI. In `arena`.
+/// The ids of the kept calls hidden from clients. In `arena`.
 hidden: []const []const u8 = &.{},
 
 pub fn deinit(self: *Stream) void {
@@ -116,7 +116,7 @@ fn failOutOfMemory(self: *Stream) void {
 
 fn show(self: *Stream, call: ToolCall, shown: journal.Assistant.View) !void {
     const gpa = self.session.core.gpa;
-    const id = try self.session.uiId(call.id);
+    const id = try self.session.wireId(call.id);
     errdefer gpa.free(id);
     const parent: ?[]const u8 = if (self.session.parent) |call_id| try gpa.dupe(u8, call_id) else null;
     errdefer if (parent) |owned| gpa.free(owned);

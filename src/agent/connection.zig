@@ -1,5 +1,5 @@
-//! A UI's connection to the core: where its requests go and where the core
-//! sends what it has for the UI.
+//! A client's connection to the core: where its requests go and where the
+//! core sends what it has for the client.
 
 const std = @import("std");
 
@@ -21,7 +21,7 @@ pub const Peer = struct {
         self.outbox.put(message, budget);
     }
 
-    /// Asks for `marked` once the messages sent before now went to the UI.
+    /// Asks for `marked` once the messages sent before now went to the client.
     pub fn mark(self: Peer) void {
         self.outbox.mark();
     }
@@ -37,7 +37,7 @@ pub const Incoming = struct {
     }
 };
 
-/// Ends a connection from a task that must not wait, as when its UI
+/// Ends a connection from a task that must not wait, as when its client
 /// stops reading. The connection's reader should then see its end.
 pub const Hangup = struct {
     ctx: *anyopaque,
@@ -52,25 +52,25 @@ pub const Connection = struct {
     hangup: ?Hangup,
     hung: std.atomic.Value(bool) = .init(false),
 
-    /// Starts the writer of a connection to `ui`. Fails when no task is
+    /// Starts the writer of a connection to `client`. Fails when no task is
     /// free. `close` ends it.
     pub fn open(
         core: *agent.Core,
-        ui: Outbox.UiSink,
+        client: Outbox.ClientSink,
         hangup: ?Hangup,
     ) error{ OutOfMemory, ConcurrencyUnavailable }!*Connection {
         const gpa = core.gpa;
         const self = try gpa.create(Connection);
         errdefer gpa.destroy(self);
-        const outbox = try Outbox.create(gpa, core.io, ui, core.outbox_bytes, .{ .ctx = self, .run = report });
+        const outbox = try Outbox.create(gpa, core.io, client, core.outbox_bytes, .{ .ctx = self, .run = report });
         errdefer outbox.destroy();
         self.* = .{ .core = core, .serial = core.serial(), .outbox = outbox, .writer = undefined, .hangup = hangup };
         self.writer = try core.io.concurrent(Outbox.write, .{outbox});
         return self;
     }
 
-    /// Tells the core that the UI is gone, sends what waits for it, and
-    /// frees the connection. Sends nothing more to a UI that went away or
+    /// Tells the core that the client is gone, sends what waits for it, and
+    /// frees the connection. Sends nothing more to a client that went away or
     /// stopped reading. Call it once no more requests come, on the task
     /// that stops the core.
     pub fn close(self: *Connection) void {
@@ -86,7 +86,7 @@ pub const Connection = struct {
         core.gpa.destroy(self);
     }
 
-    /// Where the UI sends its requests. Never blocks. Refuses a request when
+    /// Where the client sends its requests. Never blocks. Refuses a request when
     /// the core's inbox is full or the core stopped.
     pub fn requests(self: *Connection) protocol.Sink(protocol.Request, .nonblocking) {
         return .{ .ctx = self, .sendFn = send };

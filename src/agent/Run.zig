@@ -127,7 +127,7 @@ pub const Command = union(enum) {
     record_usage,
     /// Marks each call shown during the stream as not run.
     drop_shown,
-    /// Tells UIs to discard partial output from a failed stream before retry.
+    /// Tells clients to discard partial output from a failed stream before retry.
     discard_stream,
     /// Waits before retrying attempt `1..max_retries`. Answers with `retried`.
     wait_retry: u8,

@@ -498,7 +498,7 @@ fn isFake(name: []const u8) bool {
 
 /// Parsed command-line options.
 pub const Flags = struct {
-    /// Be a core for one UI on the standard streams: requests arrive on the
+    /// Be a core for one client on the standard streams: requests arrive on the
     /// standard input and messages leave on the standard output.
     stdio: bool = false,
     model: ?[]const u8 = null,
@@ -1498,7 +1498,7 @@ fn commandEnviron(
 }
 
 /// Execs the binary at this executable's path in place, keeping standard
-/// streams open so the new core continues reading UI messages.
+/// streams open so the new core continues reading the client's requests.
 const Replacer = struct {
     io: std.Io,
     arena: std.mem.Allocator,
@@ -1867,7 +1867,7 @@ const Core = struct {
     agents: ?*subagents.Agents = null,
 };
 
-/// Serves the UI on the other side of the standard streams until the input ends.
+/// Serves the client on the other side of the standard streams until the input ends.
 fn runCore(init: std.process.Init, options: Core) !void {
     const io = init.io;
     const policies: ?*shims.Policies = if (options.shim_set) |set| @ptrCast(@alignCast(set.decider.ctx)) else null;

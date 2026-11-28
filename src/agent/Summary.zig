@@ -1,4 +1,4 @@
-//! Takes the reply that holds a summary. Nothing of it goes to the UI.
+//! Takes the reply that holds a summary. Nothing of it goes to clients.
 
 const std = @import("std");
 

@@ -28,7 +28,7 @@ const compaction = @import("../compaction.zig");
 const subagents = @import("../subagents.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
-pub const UiSink = protocol.Sink(protocol.Message, .blocking);
+pub const ClientSink = protocol.Sink(protocol.Message, .blocking);
 
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
@@ -40,7 +40,7 @@ const Run = @import("Run.zig");
 
 pub const Core = struct {
     // The scheduler holds the root session, the attached UIs and the queued prompts.
-    // Only the scheduler sends to the UI. Workers do the blocking work: the
+    // Only the scheduler sends to clients. Workers do the blocking work: the
     // provider streams, the calls and the hooks. Each posts its result to the
     // scheduler. Requests and events have a queue each. The scheduler takes requests
     // first, so the workers' events cannot delay a request. The scheduler never
@@ -100,8 +100,8 @@ pub const Core = struct {
     /// Ends the running prompt. The scheduler clears it only before it starts a
     /// run, when nothing waits on it.
     abort: Latch = .{},
-    /// Where the workers send their messages for the UI.
-    out: UiSink,
+    /// Where the workers send their messages for clients.
+    out: ClientSink,
     /// Rings when `inbox` or `events` gets an item.
     doorbell: Doorbell = .{},
     inbox: Doorbell.Queue(connection.Incoming),
@@ -189,7 +189,7 @@ pub const Core = struct {
         /// The connection `serial` closed. The scheduler sets `forgotten` once
         /// it holds no reference to it.
         disconnected: struct { serial: u32, forgotten: *std.Io.Event },
-        /// The UI of connection `serial` missed messages.
+        /// The client of connection `serial` missed messages.
         stale: u32,
         /// What the scheduler sent to connection `serial` before its mark went out.
         marked: u32,
@@ -310,7 +310,7 @@ pub const Core = struct {
         compaction: compaction.Settings = .{},
         subagents: subagents.Limits = .{},
         retry: RetryPolicy = .{},
-        /// How many bytes of messages wait for a UI before it misses
+        /// How many bytes of messages wait for a client before it misses
         /// messages and gets the whole state again.
         outbox_bytes: u32 = 1 << 20,
     };
@@ -632,8 +632,8 @@ pub const Core = struct {
 
     /// Opens a connection to `ui`. Valid after `start`. The caller closes
     /// it before the core stops.
-    pub fn connect(self: *Core, ui: UiSink, hangup: ?connection.Hangup) !*connection.Connection {
-        return connection.Connection.open(self, ui, hangup);
+    pub fn connect(self: *Core, client: ClientSink, hangup: ?connection.Hangup) !*connection.Connection {
+        return connection.Connection.open(self, client, hangup);
     }
 
     /// Returns once the scheduler holds no reference to the connection
@@ -1540,7 +1540,7 @@ const Harness = struct {
     bindings: actions.Bindings,
     core: *Core,
     next_id: protocol.RequestId,
-    /// A connection for each UI sink that sent a request.
+    /// A connection for each client sink that sent a request.
     links: std.ArrayList(*connection.Connection),
 
     fn init(self: *Harness, steps: []const Scripted.Step) !void {
@@ -1587,7 +1587,7 @@ const Harness = struct {
 
     /// Subscribes `sink` to the transcript of the root agent, with an id
     /// outside the sequence of the other requests.
-    fn subscribeFrom(self: *Harness, sink: UiSink) !void {
+    fn subscribeFrom(self: *Harness, sink: ClientSink) !void {
         const message: Request = .{
             .id = std.math.maxInt(protocol.RequestId),
             .method = .{ .subscribe = try testing.allocator.dupe(u8, self.core.session_id) },
@@ -1599,13 +1599,13 @@ const Harness = struct {
     }
 
     /// The connection of `sink`, opened on first use.
-    fn link(self: *Harness, sink: UiSink) !*connection.Connection {
+    fn link(self: *Harness, sink: ClientSink) !*connection.Connection {
         return self.linkWith(sink, null);
     }
 
     /// The connection of `sink`, opened with `hangup` on first use.
-    fn linkWith(self: *Harness, sink: UiSink, hangup: ?connection.Hangup) !*connection.Connection {
-        for (self.links.items) |open| if (open.outbox.ui.eql(sink)) return open;
+    fn linkWith(self: *Harness, sink: ClientSink, hangup: ?connection.Hangup) !*connection.Connection {
+        for (self.links.items) |open| if (open.outbox.client.eql(sink)) return open;
         const opened = try self.core.connect(sink, hangup);
         errdefer opened.close();
         try self.links.append(testing.allocator, opened);
@@ -1613,8 +1613,8 @@ const Harness = struct {
     }
 
     /// Closes the connection of `sink`.
-    fn unlink(self: *Harness, sink: UiSink) !void {
-        for (self.links.items, 0..) |open, index| if (open.outbox.ui.eql(sink)) {
+    fn unlink(self: *Harness, sink: ClientSink) !void {
+        for (self.links.items, 0..) |open, index| if (open.outbox.client.eql(sink)) {
             _ = self.links.swapRemove(index);
             return open.close();
         };
@@ -1687,16 +1687,16 @@ const Harness = struct {
     }
 
     /// `roundTrip` from `from`, whose responses reach the log.
-    fn roundTripFrom(self: *Harness, from: UiSink, method: Request.Method) !Answered {
+    fn roundTripFrom(self: *Harness, from: ClientSink, method: Request.Method) !Answered {
         return self.answeredOn(&self.log, from, method);
     }
 
-    /// `roundTrip` from the UI of `log`.
+    /// `roundTrip` from the client of `log`.
     fn roundTripOn(self: *Harness, log: *EventLog, method: Request.Method) !Answered {
         return self.answeredOn(log, log.sink(), method);
     }
 
-    fn answeredOn(self: *Harness, log: *EventLog, from: UiSink, method: Request.Method) !Answered {
+    fn answeredOn(self: *Harness, log: *EventLog, from: ClientSink, method: Request.Method) !Answered {
         log.collect();
         const count = log.count(.response);
         const id = self.next_id;
@@ -1737,7 +1737,7 @@ const Harness = struct {
     }
 
     /// Sends a request from `from` and takes ownership of its method.
-    fn sendFrom(self: *Harness, from: UiSink, method: Request.Method) !void {
+    fn sendFrom(self: *Harness, from: ClientSink, method: Request.Method) !void {
         const message: Request = .{ .id = self.next_id, .method = method };
         self.next_id += 1;
         if (!(try self.link(from)).requests().send(message)) {
@@ -2270,13 +2270,13 @@ test "detaching during attach fails attach, answers pending requests, allows nex
     try testing.expectEqual(3, gone.events.items.len);
 }
 
-/// A UI that takes no message while it is shut, as a terminal that stops
+/// A client that takes no message while it is shut, as a terminal that stops
 /// reading.
 const Valve = struct {
     log: *EventLog,
     open: std.Io.Event = .unset,
 
-    fn sink(self: *Valve) UiSink {
+    fn sink(self: *Valve) ClientSink {
         return .{ .ctx = self, .sendFn = send };
     }
 
@@ -3723,7 +3723,7 @@ test "a restart whose answer the UI refused is cancelled when the UI's connectio
         log: *EventLog,
         refusing: std.atomic.Value(bool) = .init(false),
 
-        fn sink(self: *Self) UiSink {
+        fn sink(self: *Self) ClientSink {
             return .{ .ctx = self, .sendFn = send };
         }
 
@@ -3857,7 +3857,7 @@ test "detach is the last message on a sink while the run continues for the next 
     );
 }
 
-test "a request from a UI that is not attached is answered on its own sink" {
+test "a request from a client that is not attached is answered on its own sink" {
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
@@ -3875,7 +3875,7 @@ test "a request from a UI that is not attached is answered on its own sink" {
     try testing.expectEqual(0, harness.log.count(.response));
 }
 
-test "a UI that is not attached cannot act on the state of a UI" {
+test "a client that is not attached cannot act on the state of a UI" {
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
@@ -3893,7 +3893,7 @@ test "a UI that is not attached cannot act on the state of a UI" {
     }
 }
 
-test "a detach from a UI that is not attached is answered and leaves the attached UI" {
+test "a detach from a client that is not attached is answered and leaves the attached UI" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var harness: Harness = undefined;
@@ -4171,7 +4171,7 @@ test "auto-compaction summarizes history above the token limit before the next r
     try testing.expect(std.mem.startsWith(u8, asked.messages[2].user, compaction.default_prompt));
     try expectMessages(&.{ .{ .summary = "the summary" }, .{ .user = "second" } }, harness.request(2).messages);
     try testing.expect(hasNotice(&harness, "compacted 1k to 1k tokens"));
-    // The summary is no reply: its text never goes to the UI.
+    // The summary is no reply: its text never goes to clients.
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const shown = try harness.log.text(arena_state.allocator());
@@ -5265,7 +5265,7 @@ test "subagent runs in fresh context without agent tool and reports calls under 
     const back = harness.request(3).messages;
     try testing.expectEqualStrings("x is here", back[back.len - 1].tool_result.text);
 
-    // Only the root session's reply streams to the UI.
+    // Only the root session's reply streams to clients.
     try testing.expectEqualSlices(
         Tag,
         &.{

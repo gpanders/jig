@@ -1,4 +1,4 @@
-//! The two ends of the connection between a core and a UI in two processes.
+//! The two ends of the connection between a core and a client in two processes.
 //! Each end reads `wire` lines from one byte stream and writes them to
 //! another.
 
@@ -21,7 +21,7 @@ pub const ReadError = error{
 };
 
 pub const ServeError = ReadError || Io.Cancelable || error{
-    /// The core refused a request, so the UI would wait for its response.
+    /// The core refused a request, so the client would wait for its response.
     Refused,
 };
 
@@ -29,7 +29,7 @@ pub const ServeError = ReadError || Io.Cancelable || error{
 pub const CoreEnd = struct {
     gpa: Allocator,
     io: Io,
-    /// Gets each message for the UI as one line.
+    /// Gets each message for the client as one line.
     out: *Io.Writer,
     /// Gets one line of text for each problem.
     log: *Io.Writer,
@@ -49,7 +49,7 @@ pub const CoreEnd = struct {
 
     const none = std.math.maxInt(u64);
 
-    /// Where the core sends its messages. A message is on its way to the UI
+    /// Where the core sends its messages. A message is on its way to the client
     /// when `send` returns.
     pub fn sink(self: *CoreEnd) protocol.Sink(Message, .blocking) {
         return .{ .ctx = self, .sendFn = send };
@@ -93,7 +93,7 @@ pub const CoreEnd = struct {
     /// refuses a request, reports it and returns `error.Refused`.
     ///
     /// Pauses reading after `restart` until refused or resumed via `readOn` so
-    /// a replacement core reads subsequent UI input. A `restart` with buffered
+    /// a replacement core reads subsequent client input. A `restart` with buffered
     /// trailing input returns `busy`. Stops after an accepted `stop`.
     pub fn serve(
         self: *CoreEnd,
@@ -183,8 +183,8 @@ pub const CoreEnd = struct {
     }
 };
 
-/// The end in the process of the UI. Do not move it after `sink`.
-pub const UiEnd = struct {
+/// The end in the process of the client. Do not move it after `sink`.
+pub const ClientEnd = struct {
     gpa: Allocator,
     io: Io,
     /// Gets each request for the core as one line.
@@ -197,20 +197,20 @@ pub const UiEnd = struct {
     /// Guards `waiting` and `closed`.
     lock: Io.Mutex = .init,
 
-    pub fn deinit(self: *UiEnd) void {
+    pub fn deinit(self: *ClientEnd) void {
         self.waiting.deinit(self.gpa);
         self.* = undefined;
     }
 
-    /// Request sink for the UI. Once `send` returns true, the request is in
+    /// Request sink for the client. Once `send` returns true, the request is in
     /// flight and receives exactly one response. Rejects requests after `pump`
     /// exits. Call from one task at a time.
-    pub fn sink(self: *UiEnd) protocol.Sink(Request, .blocking) {
+    pub fn sink(self: *ClientEnd) protocol.Sink(Request, .blocking) {
         return .{ .ctx = self, .sendFn = send };
     }
 
     fn send(ctx: *anyopaque, request: Request) bool {
-        const self: *UiEnd = @ptrCast(@alignCast(ctx));
+        const self: *ClientEnd = @ptrCast(@alignCast(ctx));
         {
             self.lock.lockUncancelable(self.io);
             defer self.lock.unlock(self.io);
@@ -227,10 +227,10 @@ pub const UiEnd = struct {
         return false;
     }
 
-    /// Gives each message from `in` to `ui` until `in` ends or `ui` refuses
+    /// Gives each message from `in` to `client` until `in` ends or `client` refuses
     /// a message. Stops with `Untrusted` at a line that is not a message,
     /// because the lines after it cannot be trusted either.
-    pub fn pump(self: *UiEnd, in: *Io.Reader, ui: protocol.Sink(Message, .blocking)) ReadError!void {
+    pub fn pump(self: *ClientEnd, in: *Io.Reader, client: protocol.Sink(Message, .blocking)) ReadError!void {
         defer {
             self.lock.lockUncancelable(self.io);
             defer self.lock.unlock(self.io);
@@ -261,7 +261,7 @@ pub const UiEnd = struct {
                 defer self.lock.unlock(self.io);
                 self.waiting.clearRetainingCapacity();
             }
-            if (!ui.send(message)) {
+            if (!client.send(message)) {
                 message.deinit(self.gpa);
                 return;
             }
@@ -271,7 +271,7 @@ pub const UiEnd = struct {
 
 /// The method of the request `id`, which its response answers now.
 fn methodOf(ctx: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method) {
-    const self: *UiEnd = @ptrCast(@alignCast(ctx.?));
+    const self: *ClientEnd = @ptrCast(@alignCast(ctx.?));
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
     const entry = self.waiting.fetchRemove(id) orelse return null;
@@ -456,7 +456,7 @@ const HangingCore = struct {
     }
 };
 
-test "a hangup ends serving a UI whose input stays open" {
+test "a hangup ends serving a client whose input stays open" {
     var fixture: CoreFixture = undefined;
     fixture.init();
     defer fixture.deinit();
@@ -500,10 +500,10 @@ test "the core's end writes each message as one line and frees it" {
     );
 }
 
-test "the UI's end writes each request as one line and frees it" {
+test "the client's end writes each request as one line and frees it" {
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
+    var end: ClientEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
     defer end.deinit();
 
     try testing.expect(
@@ -516,15 +516,15 @@ test "the UI's end writes each request as one line and frees it" {
     try testing.expectEqualStrings("{\"id\":4,\"method\":\"submit\",\"params\":\"hi\"}\n", out.written());
 }
 
-test "UI remote forwards messages and stops on unreadable line" {
+test "the client's end forwards messages and stops on unreadable line" {
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
+    var end: ClientEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
     defer end.deinit();
     var messages: Messages = .{};
     defer messages.deinit();
 
-    // The UI asked something, so the end can decode the answer to it.
+    // The client asked something, so the end can decode the answer to it.
     try testing.expect(end.sink().send(.{ .id = 3, .method = .interrupt }));
     var in: Io.Reader = .fixed(
         \\{"method":"text_delta","params":"hi"}
@@ -545,7 +545,7 @@ test "UI remote forwards messages and stops on unreadable line" {
 test "a restart result ends the wait for the requests that the old core did not answer" {
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
+    var end: ClientEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
     defer end.deinit();
     var messages: Messages = .{};
     defer messages.deinit();
@@ -570,10 +570,10 @@ test "a restart result ends the wait for the requests that the old core did not 
     try testing.expectEqual(0, end.waiting.count());
 }
 
-test "after the UI's end stops reading, it refuses requests before it writes them" {
+test "after the client's end stops reading, it refuses requests before it writes them" {
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
+    var end: ClientEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
     defer end.deinit();
     var messages: Messages = .{};
     defer messages.deinit();
@@ -588,7 +588,7 @@ test "after the UI's end stops reading, it refuses requests before it writes the
 
 test "a request that cannot be written waits for no response" {
     var out: Io.Writer = .failing;
-    var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out };
+    var end: ClientEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out };
     defer end.deinit();
 
     try testing.expect(!end.sink().send(.{ .id = 1, .method = .interrupt }));
@@ -602,10 +602,10 @@ fn refuseMessage(_: *anyopaque, _: Message) bool {
 
 const no_reply: protocol.Sink(Message, .blocking) = .{ .ctx = undefined, .sendFn = refuseMessage };
 
-test "the UI's end stops when the UI refuses a message" {
+test "the client's end stops when the client refuses a message" {
     var out: Io.Writer.Allocating = .init(testing.allocator);
     defer out.deinit();
-    var end: UiEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
+    var end: ClientEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
     defer end.deinit();
 
     var in: Io.Reader = .fixed("{\"method\":\"text_delta\",\"params\":\"hi\"}\n{\"method\":\"replay_end\"}\n");
@@ -628,7 +628,7 @@ pub const TestPipe = struct {
     }
 };
 
-/// Test rig pairing a running core (scripted provider) with a UI remote over
+/// Test rig pairing a running core (scripted provider) with a client's end over
 /// pipes. Do not move after `init`.
 pub const TestLink = struct {
     script: helpers.Scripted,
@@ -636,15 +636,15 @@ pub const TestLink = struct {
     core: *Core,
     link: ?*Connection = null,
     to_core: TestPipe,
-    to_ui: TestPipe,
+    to_client: TestPipe,
     core_in: Io.File.Reader,
     core_out: Io.File.Writer,
     core_log: Io.Writer.Allocating,
     core_end: CoreEnd,
     serving: ?Io.Future(ServeError!void),
-    ui_in: Io.File.Reader,
-    ui_out: Io.File.Writer,
-    ui_end: UiEnd,
+    client_in: Io.File.Reader,
+    client_out: Io.File.Writer,
+    client_end: ClientEnd,
     pumping: ?Io.Future(ReadError!void),
     // Small, so that most lines are longer than a buffer.
     buffers: [4][64]u8,
@@ -667,9 +667,9 @@ pub const TestLink = struct {
         });
         try self.core.start();
         self.to_core = try .open();
-        self.to_ui = try .open();
+        self.to_client = try .open();
         self.core_in = self.to_core.read.readerStreaming(io, &self.buffers[0]);
-        self.core_out = self.to_ui.write.writerStreaming(io, &self.buffers[1]);
+        self.core_out = self.to_client.write.writerStreaming(io, &self.buffers[1]);
         self.core_log = .init(testing.allocator);
         self.core_end = .{
             .gpa = testing.allocator,
@@ -685,22 +685,22 @@ pub const TestLink = struct {
             &self.core_in.interface,
             link.requests(),
         });
-        self.ui_in = self.to_ui.read.readerStreaming(io, &self.buffers[2]);
-        self.ui_out = self.to_core.write.writerStreaming(io, &self.buffers[3]);
-        self.ui_end = .{
+        self.client_in = self.to_client.read.readerStreaming(io, &self.buffers[2]);
+        self.client_out = self.to_core.write.writerStreaming(io, &self.buffers[3]);
+        self.client_end = .{
             .gpa = testing.allocator,
             .io = testing.io,
-            .out = &self.ui_out.interface,
+            .out = &self.client_out.interface,
         };
         self.pumping = null;
     }
 
-    /// Starts the task that reads `ui_in` and passes its messages to `ui`.
-    pub fn pump(self: *TestLink, ui: protocol.Sink(Message, .blocking)) !void {
-        self.pumping = try testing.io.concurrent(UiEnd.pump, .{
-            &self.ui_end,
-            &self.ui_in.interface,
-            ui,
+    /// Starts the task that reads `client_in` and passes its messages to `client`.
+    pub fn pump(self: *TestLink, client: protocol.Sink(Message, .blocking)) !void {
+        self.pumping = try testing.io.concurrent(ClientEnd.pump, .{
+            &self.client_end,
+            &self.client_in.interface,
+            client,
         });
     }
 
@@ -725,11 +725,11 @@ pub const TestLink = struct {
         self.closeLink();
         self.core.deinit();
         self.bindings.deinit();
-        self.to_ui.write.close(testing.io);
+        self.to_client.write.close(testing.io);
         // ziglint-ignore: Z026
         if (self.pumping) |*pumping| pumping.await(testing.io) catch {};
-        self.ui_end.deinit();
-        self.to_ui.read.close(testing.io);
+        self.client_end.deinit();
+        self.to_client.read.close(testing.io);
         self.to_core.read.close(testing.io);
         self.core_log.deinit();
         self.script.deinit();
@@ -768,7 +768,7 @@ test "after a restart that the core refuses, the core's end reads on" {
     defer link.deinit();
     try link.pump(messages.sink());
 
-    const core = link.ui_end.sink();
+    const core = link.client_end.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(core.send(.{ .id = 1, .method = .restart }));
     try messages.waitFor(.response, 2);
@@ -844,7 +844,7 @@ test "accepted stop closes core remote while refused stop keeps it open" {
     defer link.deinit();
     try link.pump(messages.sink());
 
-    const core = link.ui_end.sink();
+    const core = link.client_end.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .stop }));
     try messages.waitFor(.response, 1);
     try testing.expect(core.send(.{ .id = 1, .method = .{ .attach = .{} } }));
@@ -868,7 +868,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     defer link.deinit();
     try link.pump(messages.sink());
 
-    const core = link.ui_end.sink();
+    const core = link.client_end.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
     try testing.expectEqualStrings("fake/model", messages.events.items[0].response.outcome.result.attach.session.model);
@@ -902,7 +902,7 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
     defer link.deinit();
     try link.pump(tui.sink());
 
-    try tui.attach(link.ui_end.sink());
+    try tui.attach(link.client_end.sink());
     try tui.awaitBindings();
     try tui.editor.insert("ping");
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));

@@ -1,4 +1,4 @@
-//! The core as a child process of the UI. The child's input and output are
+//! The core as a child process of a client. The child's input and output are
 //! one end of a socket pair, which carries the requests and the messages.
 
 const std = @import("std");
@@ -21,7 +21,7 @@ pub const Child = struct {
     gpa: Allocator,
     io: Io,
     process: std.process.Child,
-    /// The UI's end of the connection.
+    /// The client's end of the connection.
     connection: Io.File,
     stderr: ?Io.File,
     /// The file that the core writes its problems to, if any.
@@ -30,8 +30,8 @@ pub const Child = struct {
     out: Io.File.Writer,
     in_buffer: [4096]u8,
     out_buffer: [4096]u8,
-    end: remote.UiEnd,
-    ui: protocol.Sink(Message, .blocking),
+    end: remote.ClientEnd,
+    client: protocol.Sink(Message, .blocking),
     ended: protocol.Sink([]const u8, .blocking),
     errors: Tail,
     listening: Io.Future(void),
@@ -46,8 +46,8 @@ pub const Child = struct {
     done: Io.Event = .unset,
 
     /// Starts the core in `cwd`. Null `environ` inherits the parent environment.
-    /// After the last message to `ui`, `ended` gets the last lines of stderr
-    /// and of the `log`, or why the UI stopped reading the core.
+    /// After the last message to `client`, `ended` gets the last lines of stderr
+    /// and of the `log`, or why the client stopped reading the core.
     /// The receiver owns the text if it accepts it. `stop` frees the child.
     pub fn start(
         gpa: Allocator,
@@ -56,7 +56,7 @@ pub const Child = struct {
         cwd: std.process.Child.Cwd,
         environ: ?*const std.process.Environ.Map,
         log: ?[]const u8,
-        ui: protocol.Sink(Message, .blocking),
+        client: protocol.Sink(Message, .blocking),
         ended: protocol.Sink([]const u8, .blocking),
     ) !*Child {
         const self = try gpa.create(Child);
@@ -84,7 +84,7 @@ pub const Child = struct {
         const stderr = process.stderr.?;
         process.stderr = null;
         errdefer killNow(&process, io);
-        try self.connect(gpa, io, process, ours, stderr, log, ui, ended);
+        try self.connect(gpa, io, process, ours, stderr, log, client, ended);
         return self;
     }
 
@@ -96,7 +96,7 @@ pub const Child = struct {
         io: Io,
         connection: Io.File,
         log: ?[]const u8,
-        ui: protocol.Sink(Message, .blocking),
+        client: protocol.Sink(Message, .blocking),
         ended: protocol.Sink([]const u8, .blocking),
     ) !*Child {
         const self = gpa.create(Child) catch |err| {
@@ -112,7 +112,7 @@ pub const Child = struct {
             .stderr = null,
             .request_resource_usage_statistics = false,
         };
-        try self.connect(gpa, io, process, connection, null, log, ui, ended);
+        try self.connect(gpa, io, process, connection, null, log, client, ended);
         return self;
     }
 
@@ -146,7 +146,7 @@ pub const Child = struct {
         connection: Io.File,
         stderr: ?Io.File,
         log: ?[]const u8,
-        ui: protocol.Sink(Message, .blocking),
+        client: protocol.Sink(Message, .blocking),
         ended: protocol.Sink([]const u8, .blocking),
     ) !void {
         self.* = .{
@@ -161,7 +161,7 @@ pub const Child = struct {
             .in_buffer = undefined,
             .out_buffer = undefined,
             .end = undefined,
-            .ui = ui,
+            .client = client,
             .ended = ended,
             .errors = .{},
             .listening = undefined,
@@ -182,7 +182,7 @@ pub const Child = struct {
         self.reading = try io.concurrent(read, .{self});
     }
 
-    /// Request sink for the UI. Call from one task at a time; invalid after `stop`.
+    /// Request sink for the client. Call from one task at a time; invalid after `stop`.
     pub fn sink(self: *Child) protocol.Sink(Request, .blocking) {
         return self.end.sink();
     }
@@ -257,8 +257,11 @@ pub const Child = struct {
     fn read(self: *Child) void {
         const io = self.io;
         defer self.done.set(io);
-        const failure: ?[]const u8 = if (self.end.pump(&self.in.interface, self.ui)) |_| null else |err| switch (err) {
-            error.Untrusted => "the core sent a line that this UI cannot read",
+        const failure: ?[]const u8 = if (self.end.pump(
+            &self.in.interface,
+            self.client,
+        )) |_| null else |err| switch (err) {
+            error.Untrusted => "the core sent a line that this client cannot read",
             error.ReadFailed => if (self.in.err != null and self.in.err.? == error.Canceled) {
                 // `stop` stopped waiting for the output; no one waits for the end any more.
                 _ = self.listening.cancel(io);
@@ -267,7 +270,7 @@ pub const Child = struct {
             error.OutOfMemory => "out of memory while reading what the core sends",
         };
         if (failure) |reason| {
-            // The core may keep running, so report to the UI now that the connection
+            // The core may keep running, so report to the client now that the connection
             // ended, with what the core wrote about its problems so far.
             _ = self.listening.cancel(io);
             self.report(reason);
@@ -774,7 +777,7 @@ test "the built jig with --log-file writes its problems to the file, but not a b
     try testing.expect(std.mem.startsWith(u8, bad.stderr, "unknown argument: --bogus"));
 }
 
-test "the built jig ends when the UI hangs up" {
+test "the built jig ends when the client hangs up" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);

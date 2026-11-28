@@ -2,14 +2,14 @@
 //! overflow resync.
 //!
 //! The core queues messages with `put` without waiting while a dedicated
-//! writer task drains them to the UI sink. Adjacent text, thinking, and
+//! writer task drains them to the client's sink. Adjacent text, thinking, and
 //! same-call tool output deltas coalesce in place. When queued bytes exceed
 //! `limit_bytes`, droppable messages are discarded (preserving responses,
 //! returned prompts, dialog messages, subscription ends and exempt state)
 //! until the writer catches up and requests a full state resync.
-//! A `resync` message marks the UI current again.
+//! A `resync` message marks the client current again.
 //! When everything queued exceeds `hard_factor` times `limit_bytes`, the outbox
-//! frees it all and sets `gave_up`, so a UI that never reads stays bounded.
+//! frees it all and sets `gave_up`, so a client that never reads stays bounded.
 
 const std = @import("std");
 
@@ -18,7 +18,7 @@ const protocol = @import("../protocol.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Message = protocol.Message;
-pub const UiSink = protocol.Sink(Message, .blocking);
+pub const ClientSink = protocol.Sink(Message, .blocking);
 const assert = std.debug.assert;
 
 const Outbox = @This();
@@ -27,7 +27,7 @@ const hard_factor = 256;
 
 gpa: Allocator,
 io: Io,
-ui: UiSink,
+client: ClientSink,
 limit_bytes: u32,
 report: Report,
 /// Guards the fields below.
@@ -51,11 +51,11 @@ pub const Budget = enum {
 };
 
 pub const News = enum {
-    /// Messages were dropped and the UI has drained again. The UI needs a resync.
+    /// Messages were dropped and the client has drained again. The client needs a resync.
     stale,
-    /// The UI sink refused a message. Later messages are dropped.
+    /// The client's sink refused a message. Later messages are dropped.
     gone,
-    /// The messages queued before a `mark` went to the UI.
+    /// The messages queued before a `mark` went to the client.
     marked,
     /// Queued messages passed the hard limit. Later messages are freed.
     gave_up,
@@ -97,10 +97,10 @@ const Sync = enum {
     asked,
 };
 
-/// Creates an outbox for `ui`. Caller must start `write` on a separate task.
-pub fn create(gpa: Allocator, io: Io, ui: UiSink, limit_bytes: u32, report: Report) Allocator.Error!*Outbox {
+/// Creates an outbox for `client`. Caller must start `write` on a separate task.
+pub fn create(gpa: Allocator, io: Io, client: ClientSink, limit_bytes: u32, report: Report) Allocator.Error!*Outbox {
     const self = try gpa.create(Outbox);
-    self.* = .{ .gpa = gpa, .io = io, .ui = ui, .limit_bytes = limit_bytes, .report = report };
+    self.* = .{ .gpa = gpa, .io = io, .client = client, .limit_bytes = limit_bytes, .report = report };
     return self;
 }
 
@@ -111,13 +111,13 @@ pub fn destroy(self: *Outbox) void {
     self.gpa.destroy(self);
 }
 
-/// Takes ownership of `message` and queues it for the UI without waiting on the writer.
+/// Takes ownership of `message` and queues it for the client without waiting on the writer.
 pub fn put(self: *Outbox, message: Message, budget: Budget) void {
     if (self.queue(message, budget) == .gave_up) self.report.deliver(.gave_up);
 }
 
 /// Asks the writer for `marked` once the messages queued before now went to
-/// the UI. An outbox that gave up reports no mark.
+/// the client. An outbox that gave up reports no mark.
 pub fn mark(self: *Outbox) void {
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
@@ -184,7 +184,7 @@ pub fn close(self: *Outbox) void {
     self.changed.signal(self.io);
 }
 
-/// Drains queued messages to the UI until closed and empty.
+/// Drains queued messages to the client until closed and empty.
 pub fn write(self: *Outbox) void {
     const gpa = self.gpa;
     var batch: std.ArrayList(Entry) = .empty;
@@ -196,7 +196,7 @@ pub fn write(self: *Outbox) void {
                 const message = entry.settle(gpa);
                 if (refused) {
                     message.deinit(gpa);
-                } else if (!self.ui.send(message)) {
+                } else if (!self.client.send(message)) {
                     message.deinit(gpa);
                     refused = true;
                     self.report.deliver(.gone);
@@ -259,7 +259,7 @@ fn dropAll(self: *Outbox) u32 {
     return dropped;
 }
 
-/// Notes that the UI misses messages. Once the writer reported `stale`,
+/// Notes that the client misses messages. Once the writer reported `stale`,
 /// the state that the scheduler sends covers them.
 fn markMissed(self: *Outbox) void {
     if (self.sync == .current) self.sync = .lost;
@@ -409,7 +409,7 @@ test "deltas that wait join the delta of their kind before them" {
     try testing.expectEqual(0, reports.news.items.len);
 }
 
-test "an outbox over its limit keeps undroppable messages and reports stale once the UI reads" {
+test "an outbox over its limit keeps undroppable messages and reports stale once the client reads" {
     var log: EventLog = .{};
     defer log.deinit();
     var reports: Reports = .{};
@@ -444,7 +444,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     try testing.expectEqualSlices(News, &.{.stale}, reports.news.items);
 }
 
-test "an outbox over its limit keeps the UI's state and reports stale only when it drops messages" {
+test "an outbox over its limit keeps the client's state and reports stale only when it drops messages" {
     var log: EventLog = .{};
     defer log.deinit();
     var reports: Reports = .{};
@@ -471,10 +471,10 @@ fn refuse(_: *anyopaque, _: Message) bool {
     return false;
 }
 
-test "a UI that refuses a message is reported gone once" {
+test "a client that refuses a message is reported gone once" {
     var reports: Reports = .{};
     defer reports.deinit();
-    const nowhere: UiSink = .{ .ctx = undefined, .sendFn = refuse };
+    const nowhere: ClientSink = .{ .ctx = undefined, .sendFn = refuse };
     const outbox: *Outbox = try .create(testing.allocator, testing.io, nowhere, 1 << 16, reports.report());
     outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }, .limited);
     outbox.put(.replay_end, .limited);
@@ -485,7 +485,7 @@ test "a UI that refuses a message is reported gone once" {
     try testing.expectEqualSlices(News, &.{.gone}, reports.news.items);
 }
 
-test "a mark is reported once the messages before it went to the UI" {
+test "a mark is reported once the messages before it went to the client" {
     var log: EventLog = .{};
     defer log.deinit();
     var reports: Reports = .{};
@@ -503,7 +503,7 @@ test "a mark is reported once the messages before it went to the UI" {
     writer.await(testing.io);
 }
 
-test "an outbox gives up on a UI once what it cannot drop passes a hard limit" {
+test "an outbox gives up on a client once what it cannot drop passes a hard limit" {
     var log: EventLog = .{};
     defer log.deinit();
     var reports: Reports = .{};

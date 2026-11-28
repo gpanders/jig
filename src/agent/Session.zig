@@ -1,6 +1,6 @@
 //! A session's state and its run's commands. A subagent's session nests its
 //! tool calls under its parent call. It returns errors as tool results instead
-//! of UI notices.
+//! of notices.
 
 const std = @import("std");
 
@@ -27,7 +27,7 @@ const Run = @import("Run.zig");
 const assert = std.debug.assert;
 
 const Session = @This();
-const UiSink = protocol.Sink(protocol.Message, .blocking);
+const ClientSink = protocol.Sink(protocol.Message, .blocking);
 
 /// How long a request waits for the tools of servers that still connect.
 const tools_wait: std.Io.Duration = .fromSeconds(30);
@@ -57,8 +57,8 @@ quiet: bool = false,
 /// The files whose contents went to the session's model. Only the session's
 /// calls change it, one at a time.
 seen: tools.Seen,
-/// Takes the session's messages for the UI. Null uses the core's sink.
-out: ?UiSink = null,
+/// Takes the session's messages for clients. Null uses the core's sink.
+out: ?ClientSink = null,
 /// The data of the run in progress. Null between runs.
 run_context: ?RunContext = null,
 /// The calls that run now.
@@ -77,7 +77,7 @@ pub fn chosen(self: *Session) Core.Chosen {
     return self.model orelse self.core.chosen().?;
 }
 
-/// Sends `message` toward the UI and takes ownership of it.
+/// Sends `message` toward clients and takes ownership of it.
 pub fn send(self: *const Session, message: protocol.Message) void {
     const out = self.out orelse self.core.out;
     if (!out.send(message)) message.deinit(self.core.gpa);
@@ -647,15 +647,15 @@ fn noteChanges(self: *Session, arena: std.mem.Allocator, result: tools.Result) !
     return noted;
 }
 
-/// The id of a call for a UI. The calls of a subagent are under
+/// The id of a call in the messages to clients. The calls of a subagent are under
 /// its own call, so that two sessions cannot produce the same id.
-pub fn uiId(self: *const Session, call_id: []const u8) ![]u8 {
+pub fn wireId(self: *const Session, call_id: []const u8) ![]u8 {
     const gpa = self.core.gpa;
     const parent = self.parent orelse return gpa.dupe(u8, call_id);
     return gpa.print("{s}/{s}", .{ parent, call_id });
 }
 
-/// Notifies the UI that a tool call has started along with its actions.
+/// Tells clients that a tool call has started along with its actions.
 pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
     if (self.hides(stream, call.id)) return;
     const core = self.core;
@@ -672,13 +672,13 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
         action.* = .{ .name = name, .label = try gpa.dupe(u8, source.label) };
         done += 1;
     }
-    const id = try self.uiId(call.id);
+    const id = try self.wireId(call.id);
     const now = std.Io.Clock.real.now(core.io);
     const started_ms: i64 = @intCast(@divTrunc(now.nanoseconds, std.time.ns_per_ms));
     self.send(.{ .tool_start = .{ .call_id = id, .started_ms = started_ms, .actions = offered } });
 }
 
-/// Adds the usage of one request to the session and tells the UI.
+/// Adds the usage of one request to the session and tells clients.
 fn recordUsage(self: *Session, model: *const models.Entry, name: []const u8, usage: provider.Usage) void {
     self.context_tokens = usage.total();
     self.reportUsage(model, name, usage, self.context_tokens);
@@ -867,7 +867,7 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
         },
     });
     // A call without a result breaks every later request, so a failure here
-    // only hides the result from the UI.
+    // only hides the result from clients.
     self.showResult(stream, call_id, text, result) catch {
         if (self.session_file) |session_file| {
             self.keep(
@@ -884,14 +884,14 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
     };
 }
 
-/// Tells the UI that the calls that a dropped reply showed do not run.
+/// Tells clients that the calls that a dropped reply showed do not run.
 /// Neither the history nor the journal has them.
 fn dropShown(self: *Session, stream: *const Stream) void {
     if (self.quiet) return;
     const gpa = self.core.gpa;
     for (stream.calls.items, 0..) |call, index| {
         if (showsNothing(stream.shown.items, index)) continue;
-        const id = self.uiId(call.id) catch continue;
+        const id = self.wireId(call.id) catch continue;
         const text = gpa.dupe(u8, "not run") catch {
             gpa.free(id);
             continue;
@@ -905,7 +905,7 @@ fn dropShown(self: *Session, stream: *const Stream) void {
     }
 }
 
-/// Records the tool result and notifies the UI. `text` is sent to the model.
+/// Records the tool result and tells clients. `text` is sent to the model.
 fn showResult(
     self: *Session,
     stream: *const Stream,
@@ -914,7 +914,7 @@ fn showResult(
     result: tools.Result,
 ) !void {
     const gpa = self.core.gpa;
-    const id = try self.uiId(call_id);
+    const id = try self.wireId(call_id);
     errdefer gpa.free(id);
     const summary: Block = try .init(gpa, result.summary);
     errdefer summary.deinit(gpa);

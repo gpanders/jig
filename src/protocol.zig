@@ -11,10 +11,10 @@ const actions = @import("ui/actions.zig");
 const ui_content = @import("ui/content.zig");
 const journal = @import("journal.zig");
 
-/// Picked by the UI. The response to a request carries the same id.
+/// Picked by the client. The response to a request carries the same id.
 pub const RequestId = u32;
 
-/// The version of this protocol. A core and a UI must have the same one.
+/// The version of this protocol. A core and a client must have the same one.
 pub const version: u32 = 1;
 
 /// A JSON value, held as its text. Empty text means no value. The wire
@@ -48,7 +48,7 @@ pub const Json = struct {
     }
 };
 
-/// How many requests the core holds before it reads them. A UI keeps at most
+/// How many requests the core holds before it reads them. A client keeps at most
 /// `inbox_capacity - 1` requests without a response, so a request is never
 /// refused for room and `detach` always fits.
 pub const inbox_capacity = 16;
@@ -283,9 +283,9 @@ pub const Response = struct {
         pub const Code = enum {
             /// To `attach`: this connection is already attached.
             already_attached,
-            /// To `attach`: the UI has another protocol version than the core.
+            /// To `attach`: the client has another protocol version than the core.
             incompatible,
-            /// To `attach`: the UI detached before the attach was done.
+            /// To `attach`: the client detached before the attach was done.
             detached,
             /// To `run_action` and `dialog_reply`: the sender is not attached.
             not_attached,
@@ -315,7 +315,7 @@ pub const Response = struct {
             unsupported,
             /// The params do not fit the method.
             invalid,
-            /// The UI could not read the result. The core never sends it.
+            /// The client could not read the result. The core never sends it.
             unreadable,
         };
     };
@@ -344,8 +344,8 @@ pub const Message = union(enum) {
     /// The core stopped sending the transcript of the agent with this id,
     /// because the session changed.
     subscription_end: []const u8,
-    /// Sent when the UI fell behind and messages were dropped. Followed by full
-    /// core state and a replay of the subscribed transcript. A UI clears
+    /// Sent when the client fell behind and messages were dropped. Followed by
+    /// full core state and a replay of the subscribed transcript. A client clears
     /// what it shows on receipt.
     resync,
     /// User prompt replayed from the session.
@@ -376,7 +376,7 @@ pub const Message = union(enum) {
     tool_start: struct { call_id: []const u8, started_ms: i64, actions: []const Action },
     /// Text that a running call printed, which follows the text of the
     /// earlier `tool_output` of the call. It ends at the end of a line.
-    /// A UI can drop it, since `tool_result` takes its place. A replay
+    /// A client can drop it, since `tool_result` takes its place. A replay
     /// holds the end of the output of each running call in one message.
     tool_output: struct { call_id: []const u8, text: []const u8 },
     /// Completed tool call. `summary` is the collapsed one-line label;
@@ -519,7 +519,7 @@ pub const Request = struct {
 
     pub const Method = union(enum) {
         /// The core sends its session messages to the sender from now on.
-        /// `version` is the protocol version of the UI. `name` names the UI.
+        /// `version` is the sender's protocol version. `name` names the UI.
         /// `options` holds the UI's default options, modified by
         /// `ui_attach` hooks. `actions` lists UI-handled actions and their
         /// default keys, bound as `name:action`.

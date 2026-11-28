@@ -39,7 +39,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 | `jig --model <name>` | Select the starting model (`provider/name` or unambiguous `name`). |
 | `jig --thinking <level>` | Set the starting thinking level: `off`, `low`, `medium`, `high`, or `max`. |
 | `jig --no-init` | Start without loading `init.lua`. |
-| `jig --stdio` | Run only the core, for one UI on standard input and output. |
+| `jig --stdio` | Run only the core, for one client on standard input and output. |
 | `jig --log-file <path>` | Write the core's standard error (including panics) to `<path>`. |
 | `jig attach fd://<n>[?pid=<p>] [options]` | Attach the TUI to a core on socket file descriptor `<n>` (`>= 3`). With `?pid=<p>`, the TUI collects the exit status of core process `<p>`, a child of the TUI's process. Additional options apply if the TUI starts a replacement core. |
 | `jig auth login <provider\|mcp:server>` | Store a provider API key or run OAuth 2.1 login for an MCP server. |

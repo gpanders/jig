@@ -15,7 +15,7 @@ const compaction = @import("../compaction.zig");
 const wire = @import("../wire.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
-const UiSink = protocol.Sink(protocol.Message, .blocking);
+const ClientSink = protocol.Sink(protocol.Message, .blocking);
 
 const Core = @import("agent.zig").Core;
 const Outbox = @import("Outbox.zig");
@@ -34,7 +34,7 @@ uis: std.ArrayList(Peer) = .empty,
 /// The agent whose transcript `subscribers` get.
 subscribed: ?[]const u8 = null,
 subscribers: std.ArrayList(Peer) = .empty,
-/// The only connection that gets messages while one UI resyncs, attaches
+/// The only connection that gets messages while one client resyncs, attaches
 /// or gets a replay.
 only: ?Peer = null,
 /// The connections that sent a request and did not close.
@@ -390,7 +390,7 @@ fn forget(self: *Scheduler, serial: u32) void {
     }
 }
 
-/// Gives the UI of `serial` its whole state again, after it missed messages.
+/// Gives the client of `serial` its whole state again, after it missed messages.
 fn resync(self: *Scheduler, serial: u32) void {
     const index = self.uiIndex(serial) orelse return self.resyncSubscriber(serial);
     const ui = self.uis.items[index];
@@ -1683,7 +1683,7 @@ fn continueWith(self: *Scheduler, prompts: Core.Prompts) void {
     self.startRun(prompts, true);
 }
 
-fn ownSink(self: *Scheduler) UiSink {
+fn ownSink(self: *Scheduler) ClientSink {
     return .{ .ctx = self, .sendFn = sendOwn };
 }
 
@@ -2243,7 +2243,7 @@ fn spillFor(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, id: []const u8)
     return .{ .dir = dir, .sub_path = sub_path, .path = path };
 }
 
-/// Sends a response to the UI that asked, unless its connection closed.
+/// Sends a response to the client that asked, unless its connection closed.
 fn respond(self: *Scheduler, reply: Reply, outcome: protocol.Response.Outcome) void {
     const message: protocol.Message = .{ .response = .{ .id = reply.id, .outcome = outcome } };
     if (std.mem.findScalar(u32, self.connections.items, reply.to.serial) == null) {
@@ -2253,7 +2253,7 @@ fn respond(self: *Scheduler, reply: Reply, outcome: protocol.Response.Outcome) v
 }
 
 /// Sends transcript messages to the subscribers and other messages to the
-/// attached UI. Without a UI, keeps recent notices and returned prompts for
+/// attached UIs. Without a UI, keeps recent notices and returned prompts for
 /// the next UI and drops other messages.
 fn send(self: *Scheduler, message: protocol.Message) void {
     if (self.only) |peer| return peer.send(message, self.budget);

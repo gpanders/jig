@@ -1,4 +1,4 @@
-//! JSON-lines wire encoding for core-UI IPC (one JSON object per line).
+//! JSON-lines wire encoding for core-client IPC (one JSON object per line).
 //!
 //! Request: `{"id":1,"method":"submit","params":"text"}`.
 //! Response: method result (`{"id":1,"result":null}` for void methods) or error
