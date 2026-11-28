@@ -359,7 +359,16 @@ pub const Core = struct {
             session_id: []const u8,
             cwd: []const u8,
             spill_path: ?[]const u8,
-        ) anyerror!void,
+        ) anyerror!Changed,
+
+        pub const Changed = struct {
+            /// Problems in the new directory. Valid until the next change.
+            notices: []const []const u8 = &.{},
+            /// The default agent's model and level in the new directory,
+            /// for a session that has no selection.
+            model: ?[]const u8 = null,
+            level: ?models.Level = null,
+        };
     };
 
     /// Callback that replaces the core process. `run` receives the active
@@ -4587,12 +4596,19 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
         len: usize = 0,
         cwd: [std.fs.max_path_bytes]u8 = undefined,
         cwd_len: usize = 0,
-        fn changed(ctx: *anyopaque, id: []const u8, cwd: []const u8, _: ?[]const u8) anyerror!void {
+        fn changed(
+            ctx: *anyopaque,
+            id: []const u8,
+            cwd: []const u8,
+            _: ?[]const u8,
+        ) anyerror!Core.SessionChange.Changed {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.len = @min(id.len, self.last.len);
             @memcpy(self.last[0..self.len], id[0..self.len]);
             self.cwd_len = @min(cwd.len, self.cwd.len);
             @memcpy(self.cwd[0..self.cwd_len], cwd[0..self.cwd_len]);
+            if (!std.mem.endsWith(u8, cwd, "other")) return .{};
+            return .{ .notices = &.{"an agent in other is broken"}, .model = "fake/narrow", .level = .low };
         }
     };
     var tracker: Tracker = .{};
@@ -4604,6 +4620,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     options.journal = &initial_journal;
     options.session_dir = work_dir;
     options.on_session = .{ .ctx = &tracker, .changed = Tracker.changed };
+    options.models = &choices;
 
     var harness: Harness = undefined;
     try harness.initOptions(&.{
@@ -4701,6 +4718,18 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
             }
         }
         try testing.expect(saw_session_cwd);
+        try testing.expectEqualStrings("fake/narrow", harness.selection().?.model);
+        try testing.expectEqual(.low, harness.selection().?.level);
+        try harness.log.waitFor(.notice, 1);
+        const events = harness.log.events.items;
+        const notice = for (events, 0..) |ev, index| {
+            if (ev == .notice) break index;
+        } else unreachable;
+        try testing.expectEqualStrings("an agent in other is broken", events[notice].notice.text);
+        const session = for (events, 0..) |ev, index| {
+            if (ev == .session and std.mem.eql(u8, ev.session.id, saved_other_id)) break index;
+        } else unreachable;
+        try testing.expect(session < notice);
     }
 
     // new_session starts a brand-new empty session under `work` and clears history.

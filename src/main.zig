@@ -374,7 +374,12 @@ const SessionEnv = struct {
         return out;
     }
 
-    fn changed(ctx: *anyopaque, session_id: []const u8, new_cwd: []const u8, spill_path: ?[]const u8) anyerror!void {
+    fn changed(
+        ctx: *anyopaque,
+        session_id: []const u8,
+        new_cwd: []const u8,
+        spill_path: ?[]const u8,
+    ) anyerror!Core.SessionChange.Changed {
         const self: *SessionEnv = @ptrCast(@alignCast(ctx));
         const cwd_changed = new_cwd.len > 0 and !std.mem.eql(u8, new_cwd, self.prompt_source.cwd);
         var next_arena: std.heap.ArenaAllocator = .init(self.gpa);
@@ -386,6 +391,7 @@ const SessionEnv = struct {
             try resources.expand(arena, self.environ, owned_cwd, self.skill_specs)
         else
             try dupeStrings(arena, self.prompt_source.skills);
+        var notices: std.ArrayList([]const u8) = .empty;
 
         var next_agents_arena: ?std.heap.ArenaAllocator = null;
         errdefer if (next_agents_arena) |*a| a.deinit();
@@ -404,6 +410,7 @@ const SessionEnv = struct {
             );
             next_agents_text = try agents.section(arena, found.definitions);
             next_agents = found;
+            try notices.appendSlice(arena, found.notices);
         } else {
             next_agents_text = try arena.dupe(u8, self.prompt_source.agents);
         }
@@ -432,6 +439,11 @@ const SessionEnv = struct {
             next_sandbox_desc = try policy.describe(arena);
             next_policy = policy;
         };
+
+        if (cwd_changed) {
+            const found = try skills.find(arena, self.io, self.prompt_source.skill_cache, owned_skills);
+            try notices.appendSlice(arena, found.notices);
+        }
 
         if (cwd_changed) {
             const dir = try std.Io.Dir.cwd().openDir(self.io, owned_cwd, .{});
@@ -465,6 +477,8 @@ const SessionEnv = struct {
         }
         self.arena.deinit();
         self.arena = next_arena;
+        const root = if (next_agents) |found| found.root else return .{};
+        return .{ .notices = notices.items, .model = root.model, .level = root.thinking };
     }
 };
 
@@ -3449,6 +3463,80 @@ test "loadMcpSettings runs init.lua with jig.paths and jig.bind available" {
     try testing.expectEqualStrings("https://mcp.example.com/mcp", list[0].transport.http.url);
 }
 
+test "a session change to another directory gives its problems and the default agent's model" {
+    var temp = try tools.TestDir.init();
+    defer temp.deinit();
+    const io = testing.io;
+    var orig_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const orig_cwd = orig_buf[0..try std.Io.Dir.cwd().realPath(io, &orig_buf)];
+    defer {
+        if (std.Io.Dir.cwd().openDir(io, orig_cwd, .{})) |dir| {
+            defer dir.close(io);
+            // ziglint-ignore: Z026
+            std.process.setCurrentDir(io, dir) catch {};
+        } else |_| {}
+    }
+
+    const dir_a = try std.Io.Dir.path.join(temp.arena(), &.{ temp.root, "proj_a" });
+    const dir_b = try std.Io.Dir.path.join(temp.arena(), &.{ temp.root, "proj_b" });
+    try temp.tmp.dir.createDirPath(io, "proj_a");
+    try temp.tmp.dir.createDirPath(io, "proj_b/.jig/agents");
+    try temp.tmp.dir.createDirPath(io, "proj_b/.jig/skills/zig");
+    try temp.tmp.dir.createDirPath(io, "proj_b/.agents/skills/zig");
+    _ = try temp.write("proj_b/.jig/agents/default.md",
+        \\---
+        \\model: fake/narrow
+        \\thinking: low
+        \\---
+    );
+    _ = try temp.write("proj_b/.jig/agents/bare.md", "Help out.");
+    const skill = "---\nname: zig\ndescription: Zig.\n---\n";
+    _ = try temp.write("proj_b/.jig/skills/zig/SKILL.md", skill);
+    _ = try temp.write("proj_b/.agents/skills/zig/SKILL.md", skill);
+
+    var env_map: std.process.Environ.Map = .init(temp.arena());
+    var context_cache: FileCache = .{ .gpa = testing.allocator };
+    defer context_cache.deinit();
+    var skill_cache: FileCache = .{ .gpa = testing.allocator };
+    defer skill_cache.deinit();
+    var prompt_source: system_prompt.Source = .{
+        .io = io,
+        .cwd = dir_a,
+        .context_cache = &context_cache,
+        .skill_cache = &skill_cache,
+    };
+    var agent_kinds: tools.agent.Agents = .{ .definitions = &.{} };
+    var fake: providers.fake.Fake = .{ .io = io, .cwd = dir_a };
+    var session_env: SessionEnv = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .environ = &env_map,
+        .host = null,
+        .limits = null,
+        .policies = null,
+        .prompt_source = &prompt_source,
+        .agent_kinds = &agent_kinds,
+        .skill_specs = &.{ ".jig/skills", ".agents/skills" },
+        .agent_dirs = &.{".jig/agents"},
+        .agent_settings = &.{},
+        .fake = &fake,
+        .arena = .init(testing.allocator),
+        .agents_arena = .init(testing.allocator),
+    };
+    defer session_env.deinit();
+
+    const moved = try SessionEnv.changed(&session_env, "s1", dir_b, null);
+    try testing.expectEqual(2, moved.notices.len);
+    try testing.expect(std.mem.find(u8, moved.notices[0], "bare") != null);
+    try testing.expect(std.mem.startsWith(u8, moved.notices[1], "the skill zig is in more than one place"));
+    try testing.expectEqualStrings("fake/narrow", moved.model.?);
+    try testing.expectEqual(.low, moved.level.?);
+
+    const stayed = try SessionEnv.changed(&session_env, "s2", dir_b, null);
+    try testing.expectEqual(0, stayed.notices.len);
+    try testing.expectEqual(null, stayed.model);
+}
+
 test "SessionEnv keeps subagent definitions alive across a second same-cwd session switch" {
     var temp = try tools.TestDir.init();
     defer temp.deinit();
@@ -3506,13 +3594,13 @@ test "SessionEnv keeps subagent definitions alive across a second same-cwd sessi
     };
     defer session_env.deinit();
 
-    try SessionEnv.changed(&session_env, "s1", dir_b, null);
+    _ = try SessionEnv.changed(&session_env, "s1", dir_b, null);
     const first_helper = for (agent_kinds.definitions) |def| {
         if (std.mem.eql(u8, def.name, "helper")) break def;
     } else return error.TestUnexpectedResult;
     try testing.expectEqualStrings("Helper subagent", first_helper.description);
 
-    try SessionEnv.changed(&session_env, "s2", dir_b, null);
+    _ = try SessionEnv.changed(&session_env, "s2", dir_b, null);
     const second_helper = for (agent_kinds.definitions) |def| {
         if (std.mem.eql(u8, def.name, "helper")) break def;
     } else return error.TestUnexpectedResult;

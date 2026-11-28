@@ -2154,10 +2154,10 @@ fn newSession(self: *Loop, reply: Reply) void {
         core.io.random(&random_bytes);
         core.affinity = std.fmt.bytesToHex(random_bytes, .lower);
         // ziglint-ignore: Z026
-        if (core.on_session) |hook| hook.changed(hook.ctx, "", core.cwd, null) catch {};
+        if (core.on_session) |hook| _ = hook.changed(hook.ctx, "", core.cwd, null) catch .{};
         if (core.session_file) |session_file| session_file.clear();
         self.resetSession(&.{}, core.session_file, 0, .{}, null);
-        self.finishSessionSwitch(null, null);
+        self.finishSessionSwitch(null, null, &.{});
         return self.answer(reply, .new_session);
     }
 
@@ -2166,8 +2166,9 @@ fn newSession(self: *Loop, reply: Reply) void {
     var prepared = self.prepareNewSession(&err_buf, &err_msg) catch {
         return self.failMessage(reply, .session_failed, err_msg);
     };
+    var changed: Core.SessionChange.Changed = .{};
     if (core.on_session) |hook| {
-        hook.changed(hook.ctx, prepared.id, prepared.cwd, prepared.spill.path) catch |err| {
+        changed = hook.changed(hook.ctx, prepared.id, prepared.cwd, prepared.spill.path) catch |err| {
             prepared.deinit(core.gpa, core.io);
             const msg = std.mem.print(
                 &err_buf,
@@ -2178,7 +2179,7 @@ fn newSession(self: *Loop, reply: Reply) void {
         };
     }
     self.commitSession(prepared, &.{}, 0, .{}, null);
-    self.finishSessionSwitch(null, null);
+    self.finishSessionSwitch(null, null, changed.notices);
     self.answer(reply, .new_session);
 }
 
@@ -2197,8 +2198,9 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
     var prepared = self.prepareSwitchSession(id, target_cwd, &err_buf, &err_msg) catch {
         return self.failMessage(reply, .session_failed, err_msg);
     };
+    var changed: Core.SessionChange.Changed = .{};
     if (core.on_session) |hook| {
-        hook.changed(hook.ctx, prepared.id, prepared.cwd, prepared.spill.path) catch |err| {
+        changed = hook.changed(hook.ctx, prepared.id, prepared.cwd, prepared.spill.path) catch |err| {
             prepared.deinit(gpa, core.io);
             const msg = std.mem.print(
                 &err_buf,
@@ -2219,8 +2221,18 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
     var unknown_model: ?[]const u8 = null;
     defer if (unknown_model) |name| gpa.free(name);
     var new_selection: ?Core.Selection = null;
-    if (loaded.selection) |saved| {
-        defer gpa.free(saved.model);
+    const now = self.selection();
+    const wanted: ?struct { model: []const u8, level: models.Level } = if (loaded.selection) |saved|
+        .{ .model = saved.model, .level = saved.level }
+    else if (changed.model != null or changed.level != null)
+        .{
+            .model = changed.model orelse if (now.isNone()) "" else core.full_names[now.model],
+            .level = changed.level orelse core.wanted_level,
+        }
+    else
+        null;
+    defer if (loaded.selection) |saved| gpa.free(saved.model);
+    if (wanted) |saved| {
         core.status_lock.lockUncancelable(core.io);
         defer core.status_lock.unlock(core.io);
         const usable_index: ?usize = if (models.indexOf(core.models, saved.model)) |index|
@@ -2236,12 +2248,12 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
             };
             core.selection.store(picked.pack(), .release);
             new_selection = picked;
-        } else {
+        } else if (loaded.selection != null) {
             unknown_model = gpa.dupe(u8, saved.model) catch null;
         }
     }
 
-    self.finishSessionSwitch(new_selection, unknown_model);
+    self.finishSessionSwitch(new_selection, unknown_model, changed.notices);
     self.answer(reply, .switch_session);
 }
 
@@ -2304,8 +2316,14 @@ fn resetSession(
     self.cancelDialogs();
 }
 
-fn finishSessionSwitch(self: *Loop, selection_changed: ?Core.Selection, unknown_model: ?[]const u8) void {
+fn finishSessionSwitch(
+    self: *Loop,
+    selection_changed: ?Core.Selection,
+    unknown_model: ?[]const u8,
+    notices: []const []const u8,
+) void {
     self.sendSession();
+    for (notices) |text| self.sendNotice(.err, text);
     if (selection_changed) |picked| self.announce(picked);
     if (self.subscribed) |id| for (self.subscribers.items) |peer| {
         peer.send(.{ .subscription_end = self.core.gpa.dupe(u8, id) catch continue }, .limited);
