@@ -6,7 +6,7 @@ const provider = @import("../provider.zig");
 const trace = @import("../trace.zig");
 const models = @import("../models.zig");
 const protocol = @import("../protocol.zig");
-const ui_status = @import("../ui/status.zig");
+const content = @import("../ui/content.zig");
 const actions = @import("../ui/actions.zig");
 const dialogs = @import("../ui/dialog.zig");
 const journal = @import("../journal.zig");
@@ -75,8 +75,8 @@ open_dialogs: std.ArrayList(OpenDialog) = .empty,
 waiting_for_user: bool = false,
 /// Events for the model. They go into the history before the next request.
 pending_events: std.ArrayList(provider.Event) = .empty,
-/// The activity that the UI shows.
-display: ui_status.ActivityDisplay = .{ .timing = .{ .delay_ms = 0 } },
+/// The activity that the last status reported.
+reported: ?Reported = null,
 /// The text of the activity of the run, as a tool set it. Null for "Working".
 activity_text: ?[]const u8 = null,
 catalog: Core.CatalogState = .idle,
@@ -338,6 +338,33 @@ const Clients = struct {
     }
 };
 
+/// A copy of an activity, with its text cut to a bounded size.
+const Reported = struct {
+    buffer: [max_bytes]u8 = undefined,
+    len: u16 = 0,
+    progress: ?u8 = null,
+
+    const max_bytes = 256;
+
+    fn from(activity: protocol.Activity) Reported {
+        var reported: Reported = .{ .progress = activity.progress };
+        const cut = content.cut(activity.text, max_bytes);
+        @memcpy(reported.buffer[0..cut], activity.text[0..cut]);
+        reported.len = @intCast(cut);
+        return reported;
+    }
+
+    fn text(self: *const Reported) []const u8 {
+        return self.buffer[0..self.len];
+    }
+
+    fn same(a: ?Reported, b: ?Reported) bool {
+        const left = a orelse return b == null;
+        const right = b orelse return false;
+        return left.progress == right.progress and std.mem.eql(u8, left.text(), right.text());
+    }
+};
+
 /// One agent of the tree: its session and the state of its run.
 const Agent = struct {
     /// Null while a worker holds the session.
@@ -518,7 +545,6 @@ pub fn main(core: *Core, root: Session) void {
     };
     self.agents.init(core.gpa, &root_agent);
     defer self.agents.deinit();
-    assert(self.display.current() == null);
     defer self.streaming.deinit(core.gpa);
     defer {
         for (self.open_dialogs.items) |open| open.dialog.deinit(core.gpa);
@@ -724,17 +750,18 @@ fn setActivityText(self: *Loop, text: ?[]const u8) void {
     self.showActivity();
 }
 
-/// Sends the activity when it changed.
+/// Sends the status when the activity changed.
 fn showActivity(self: *Loop) void {
-    const core = self.core;
-    const wanted: ?ui_status.Activity = switch (self.catalog) {
+    const wanted: ?protocol.Activity = switch (self.catalog) {
         .loading => |progress| .{ .text = "Downloading model catalog", .progress = progress },
         .idle => if (self.compacting) .{
             .text = "Compacting",
         } else if (self.running) .{ .text = self.activity_text orelse "Working" } else null,
     };
-    const now = std.Io.Clock.awake.now(core.io).toMilliseconds();
-    if (self.display.update(now, wanted).changed) self.sendStatus();
+    const next: ?Reported = if (wanted) |activity| .from(activity) else null;
+    if (Reported.same(self.reported, next)) return;
+    self.reported = next;
+    self.sendStatus();
 }
 
 fn blockedReason(self: *const Loop) ?protocol.Status.Reason {
@@ -751,8 +778,8 @@ fn sendStatus(self: *Loop) void {
 fn status(self: *Loop) error{OutOfMemory}!protocol.Status {
     var now: protocol.Status = .{ .blocked = self.blockedReason() };
     if (self.run_started_ms) |ms| now.run = .{ .started_ms = ms };
-    if (self.display.current()) |shown| {
-        now.activity = .{ .text = try self.core.gpa.dupe(u8, shown.text), .progress = shown.progress };
+    if (self.reported) |*shown| {
+        now.activity = .{ .text = try self.core.gpa.dupe(u8, shown.text()), .progress = shown.progress };
     }
     return now;
 }
