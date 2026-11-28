@@ -29,20 +29,7 @@ const Run = @import("Run.zig");
 const Loop = @This();
 
 core: *Core,
-/// The attached UIs, in the order they attached. The first one is the
-/// primary UI.
-uis: std.ArrayList(Peer) = .empty,
-/// The agent whose transcript `subscribers` get.
-subscribed: ?[]const u8 = null,
-subscribers: std.ArrayList(Peer) = .empty,
-/// The only connection that gets messages while one client resyncs, attaches
-/// or gets a replay.
-only: ?Peer = null,
-/// The connections that sent a request and did not close.
-connections: std.ArrayList(u32) = .empty,
-/// Whether the messages that the loop sends now count toward the limit
-/// of the outbox.
-budget: Outbox.Budget = .limited,
+clients: Clients = .{},
 /// The connection that gets the response to a restart. The restart runs
 /// once that response went to its UI.
 restarting: ?u32 = null,
@@ -88,35 +75,271 @@ open_dialogs: std.ArrayList(OpenDialog) = .empty,
 waiting_for_user: bool = false,
 /// Events for the model. They go into the history before the next request.
 pending_events: std.ArrayList(provider.Event) = .empty,
-/// The notices that came while no UI was attached, for the next one.
-unseen: std.ArrayList(Notice) = .empty,
-/// Prompts that an interrupt returned while no UI was attached, for the next one.
-returned: ?[]const u8 = null,
 /// The activity that the UI shows.
 display: ui_status.ActivityDisplay = .{ .timing = .{ .delay_ms = 0 } },
 /// The text of the activity of the run, as a tool set it. Null for "Working".
 activity_text: ?[]const u8 = null,
 catalog: Core.CatalogState = .idle,
-/// The UIs whose ui_attach hooks run.
-pending: std.ArrayList(PendingAttach) = .empty,
-/// Tells an attach from the attaches before it.
-attach_seq: u32 = 0,
-
-/// Pending attach waiting on `ui_attach` hooks. Its UI gets nothing else
-/// from the session until the response.
-const PendingAttach = struct {
-    id: protocol.RequestId,
-    peer: Peer,
-    seq: u32,
-};
 
 /// How many times in a row `before_run_end` hooks can continue a run.
 pub const max_continues = 8;
 
 pub const Reply = struct { id: protocol.RequestId, to: Peer };
 
+/// The connections and the UIs and subscribers among them.
+const Clients = struct {
+    /// The attached UIs, in the order they attached. The first one is the
+    /// primary UI.
+    uis: std.ArrayList(Peer) = .empty,
+    /// The agent whose transcript `subscribers` get.
+    subscribed: ?[]const u8 = null,
+    subscribers: std.ArrayList(Peer) = .empty,
+    /// The only connection that gets messages while one client resyncs,
+    /// attaches or gets a replay.
+    only: ?Peer = null,
+    /// The connections that sent a request and did not close.
+    connections: std.ArrayList(u32) = .empty,
+    /// Whether the messages sent now count toward the outbox's limit.
+    budget: Outbox.Budget = .limited,
+    /// The UIs whose ui_attach hooks run.
+    pending: std.ArrayList(PendingAttach) = .empty,
+    /// Tells an attach from the attaches before it.
+    attach_seq: u32 = 0,
+    /// The notices that came while no UI was attached, for the next one.
+    unseen: std.ArrayList(Notice) = .empty,
+    /// Prompts that an interrupt returned while no UI was attached, for the next one.
+    returned: ?[]const u8 = null,
+
+    const max_unseen = 16;
+
+    /// An attach that waits on `ui_attach` hooks. Its UI gets nothing else
+    /// from the session until the response.
+    const PendingAttach = struct {
+        id: protocol.RequestId,
+        peer: Peer,
+        seq: u32,
+    };
+
+    fn deinit(self: *Clients, gpa: Allocator) void {
+        for (self.unseen.items) |notice| gpa.free(notice.text);
+        self.unseen.deinit(gpa);
+        if (self.returned) |text| gpa.free(text);
+        self.subscribers.clearRetainingCapacity();
+        self.endSubscriptions(gpa);
+        self.subscribers.deinit(gpa);
+        self.uis.deinit(gpa);
+        self.pending.deinit(gpa);
+        self.connections.deinit(gpa);
+        self.* = undefined;
+    }
+
+    /// Adds the connection `serial` once it sent a request.
+    fn add(self: *Clients, gpa: Allocator, serial: u32) Allocator.Error!void {
+        if (std.mem.findScalar(u32, self.connections.items, serial) != null) return;
+        try self.connections.append(gpa, serial);
+    }
+
+    /// Drops every reference to the connection `serial`.
+    fn forget(self: *Clients, gpa: Allocator, serial: u32) void {
+        if (std.mem.findScalar(u32, self.connections.items, serial)) |index| _ = self.connections.swapRemove(index);
+        self.removeUi(serial);
+        if (self.pendingIndex(serial)) |index| _ = self.pending.orderedRemove(index);
+        self.unsubscribe(gpa, serial);
+    }
+
+    /// Fails each attach that waits and detaches each UI.
+    fn close(self: *Clients) void {
+        while (self.pending.items.len > 0) self.dropAttach(0);
+        self.uis.clearRetainingCapacity();
+    }
+
+    /// Sends the messages that follow only to `peer`, outside the outbox's
+    /// limit, until `unfocus`. Returns what `unfocus` takes.
+    fn focus(self: *Clients, peer: Peer) ?Peer {
+        const before = self.only;
+        self.only = peer;
+        self.budget = .exempt;
+        return before;
+    }
+
+    fn unfocus(self: *Clients, before: ?Peer) void {
+        self.only = before;
+        self.budget = .limited;
+    }
+
+    /// Adds `peer` to the subscribers of the agent `id`. Takes ownership of `id`.
+    fn subscribe(self: *Clients, gpa: Allocator, peer: Peer, id: []const u8) Allocator.Error!void {
+        errdefer gpa.free(id);
+        try self.subscribers.append(gpa, peer);
+        if (self.subscribed == null) self.subscribed = id else gpa.free(id);
+    }
+
+    /// Tells each subscriber that its subscription ended, then drops them all.
+    fn endAllSubscriptions(self: *Clients, gpa: Allocator) void {
+        if (self.subscribed) |id| for (self.subscribers.items) |peer| {
+            peer.send(.{ .subscription_end = gpa.dupe(u8, id) catch continue }, .limited);
+        };
+        self.subscribers.clearRetainingCapacity();
+        self.endSubscriptions(gpa);
+    }
+
+    /// Adds an attach that waits on its hooks. Returns its sequence number.
+    fn queueAttach(self: *Clients, gpa: Allocator, id: protocol.RequestId, peer: Peer) Allocator.Error!u32 {
+        const seq = self.attach_seq +% 1;
+        try self.pending.append(gpa, .{ .id = id, .peer = peer, .seq = seq });
+        self.attach_seq = seq;
+        return seq;
+    }
+
+    /// Removes the attach `seq` and returns it. Null when it is gone.
+    fn takeAttach(self: *Clients, seq: u32) ?PendingAttach {
+        for (self.pending.items, 0..) |pending, index| {
+            if (pending.seq == seq) return self.pending.orderedRemove(index);
+        }
+        return null;
+    }
+
+    /// Fails the attach at `index`.
+    fn dropAttach(self: *Clients, index: usize) void {
+        const pending = self.pending.orderedRemove(index);
+        pending.peer.send(
+            .{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .detached } } } },
+            .exempt,
+        );
+    }
+
+    /// Frees the notices and the returned prompts kept for the next UI.
+    fn dropKept(self: *Clients, gpa: Allocator) void {
+        for (self.unseen.items) |notice| gpa.free(notice.text);
+        self.unseen.clearRetainingCapacity();
+        if (self.returned) |text| gpa.free(text);
+        self.returned = null;
+    }
+
+    /// Whether `ui` is attached or attaches now.
+    fn isAttached(self: *const Clients, ui: Peer) bool {
+        return self.uiIndex(ui.serial) != null or self.isPending(ui);
+    }
+
+    /// Whether `ui` is a UI whose attach is in progress.
+    fn isPending(self: *const Clients, ui: Peer) bool {
+        return self.pendingIndex(ui.serial) != null;
+    }
+
+    /// Whether `ui` is the primary UI of the session: the UI that attached
+    /// first of those still attached.
+    fn isPrimary(self: *const Clients, ui: Peer) bool {
+        return self.uis.items.len > 0 and self.uis.items[0].eql(ui);
+    }
+
+    fn isSubscriber(self: *const Clients, ui: Peer) bool {
+        return self.subscriberIndex(ui.serial) != null;
+    }
+
+    fn uiIndex(self: *const Clients, serial: u32) ?usize {
+        for (self.uis.items, 0..) |peer, index| if (peer.serial == serial) return index;
+        return null;
+    }
+
+    fn pendingIndex(self: *const Clients, serial: u32) ?usize {
+        for (self.pending.items, 0..) |pending, index| if (pending.peer.serial == serial) return index;
+        return null;
+    }
+
+    fn subscriberIndex(self: *const Clients, serial: u32) ?usize {
+        for (self.subscribers.items, 0..) |peer, index| if (peer.serial == serial) return index;
+        return null;
+    }
+
+    fn removeUi(self: *Clients, serial: u32) void {
+        if (self.uiIndex(serial)) |index| _ = self.uis.orderedRemove(index);
+    }
+
+    fn unsubscribe(self: *Clients, gpa: Allocator, serial: u32) void {
+        const index = self.subscriberIndex(serial) orelse return;
+        _ = self.subscribers.swapRemove(index);
+        if (self.subscribers.items.len == 0) self.endSubscriptions(gpa);
+    }
+
+    fn endSubscriptions(self: *Clients, gpa: Allocator) void {
+        assert(self.subscribers.items.len == 0);
+        if (self.subscribed) |id| gpa.free(id);
+        self.subscribed = null;
+    }
+
+    /// Sends a response to the client that asked, unless its connection closed.
+    fn respond(self: *Clients, gpa: Allocator, reply: Reply, outcome: protocol.Response.Outcome) void {
+        const message: protocol.Message = .{ .response = .{ .id = reply.id, .outcome = outcome } };
+        if (std.mem.findScalar(u32, self.connections.items, reply.to.serial) == null) {
+            return message.deinit(gpa);
+        }
+        reply.to.send(message, self.budget);
+    }
+
+    /// Sends transcript messages to the subscribers and other messages to the
+    /// attached UIs. Without a UI, keeps recent notices and returned prompts
+    /// for the next UI and drops other messages.
+    fn send(self: *Clients, gpa: Allocator, message: protocol.Message) void {
+        if (self.only) |peer| return peer.send(message, self.budget);
+        if (forAgent(message)) return self.sendAll(gpa, self.subscribers.items, message);
+        if (self.uis.items.len > 0) return self.sendAll(gpa, self.uis.items, message);
+        switch (message) {
+            .notice => |notice| self.keepUnseen(gpa, notice),
+            .prompts_returned => |returned| self.keepReturned(gpa, returned.text),
+            else => message.deinit(gpa),
+        }
+    }
+
+    fn sendAll(self: *Clients, gpa: Allocator, peers: []const Peer, message: protocol.Message) void {
+        if (peers.len == 0) return message.deinit(gpa);
+        for (peers[1..]) |peer| {
+            peer.send(wire.own(protocol.Message, gpa, message) catch continue, self.budget);
+        }
+        peers[0].send(message, self.budget);
+    }
+
+    /// Whether `message` belongs to an agent's transcript, which only its
+    /// subscribers get.
+    fn forAgent(message: protocol.Message) bool {
+        return switch (message) {
+            .replay_start,
+            .replay_end,
+            .user_message,
+            .text_delta,
+            .thinking_delta,
+            .stream_discard,
+            .tool_call,
+            .tool_start,
+            .tool_output,
+            .tool_result,
+            .event,
+            => true,
+            else => false,
+        };
+    }
+
+    /// Keeps returned prompts, which it owns, for the next UI.
+    fn keepReturned(self: *Clients, gpa: Allocator, text: []const u8) void {
+        const old = self.returned orelse {
+            self.returned = text;
+            return;
+        };
+        defer gpa.free(text);
+        self.returned = std.mem.join(gpa, "\n\n", &.{ old, text }) catch return;
+        gpa.free(old);
+    }
+
+    /// Keeps a notice, which it owns, for the next UI, or frees it.
+    fn keepUnseen(self: *Clients, gpa: Allocator, notice: Notice) void {
+        if (self.unseen.items.len < max_unseen) {
+            if (self.unseen.append(gpa, notice)) return else |_| {}
+        }
+        gpa.free(notice.text);
+    }
+};
+
 /// One agent of the tree: its session and the state of its run.
-pub const Agent = struct {
+const Agent = struct {
     /// Null while a worker holds the session.
     session: ?*Session,
     run: ?Run = null,
@@ -166,7 +389,7 @@ const Agents = struct {
 
     /// Starts the list with the root, `first_agent`. The list takes more memory from `fallback`
     /// once it holds more than fit inline.
-    pub fn init(self: *Agents, fallback: Allocator, first_agent: *Agent) void {
+    fn init(self: *Agents, fallback: Allocator, first_agent: *Agent) void {
         self.* = .{ .first = undefined, .storage = undefined, .list = .empty, .pinned = self };
         self.storage = .init(std.mem.sliceAsBytes(&self.first), fallback);
         self.list.ensureTotalCapacityPrecise(self.allocator(), inline_count) catch unreachable;
@@ -174,30 +397,30 @@ const Agents = struct {
         self.list.appendAssumeCapacity(first_agent);
     }
 
-    pub fn deinit(self: *Agents) void {
+    fn deinit(self: *Agents) void {
         self.list.deinit(self.allocator());
         self.* = undefined;
     }
 
-    pub fn root(self: *const Agents) *Agent {
+    fn root(self: *const Agents) *Agent {
         assert(self.pinned == self);
         return self.list.items[0];
     }
 
     /// All agents, the root first.
-    pub fn all(self: *const Agents) []const *Agent {
+    fn all(self: *const Agents) []const *Agent {
         assert(self.pinned == self);
         assert(self.list.items.len > 0);
         return self.list.items;
     }
 
-    pub fn add(self: *Agents, agent: *Agent) Allocator.Error!void {
+    fn add(self: *Agents, agent: *Agent) Allocator.Error!void {
         assert(std.mem.findScalar(*Agent, self.list.items, agent) == null);
         try self.list.append(self.allocator(), agent);
     }
 
     /// Removes `agent`, which must not be the root. The root stays first.
-    pub fn remove(self: *Agents, agent: *Agent) void {
+    fn remove(self: *Agents, agent: *Agent) void {
         assert(self.pinned == self);
         const index = std.mem.findScalar(*Agent, self.list.items, agent).?;
         assert(index > 0);
@@ -220,7 +443,7 @@ const Workers = struct {
 
     /// Runs `function` on a new task. Fails when no task is free. The worker
     /// counts as working until `ended`.
-    pub fn start(
+    fn start(
         self: *Workers,
         io: std.Io,
         function: anytype,
@@ -231,17 +454,17 @@ const Workers = struct {
     }
 
     /// Notes that a worker told the loop that it ended.
-    pub fn ended(self: *Workers) void {
+    fn ended(self: *Workers) void {
         assert(self.working > 0);
         self.working -= 1;
     }
 
-    pub fn idle(self: Workers) bool {
+    fn idle(self: Workers) bool {
         return self.working == 0;
     }
 
     /// Waits for the workers' tasks, once each one told that it ended.
-    pub fn await(self: *Workers, io: std.Io) void {
+    fn await(self: *Workers, io: std.Io) void {
         assert(self.idle());
         self.group.await(io) catch |err| switch (err) {
             error.Canceled => unreachable,
@@ -251,8 +474,6 @@ const Workers = struct {
 
 /// `dialog` is a copy for the next UI that attaches.
 const OpenDialog = struct { dialog: dialogs.Dialog, handler: Core.DialogHandler };
-
-const max_unseen = 16;
 
 const RunningCall = struct {
     id: []const u8,
@@ -449,16 +670,8 @@ pub fn main(core: *Core, root: Session) void {
     self.nested.deinit(core.gpa);
     for (self.pending_events.items) |event| event.deinit(core.gpa);
     self.pending_events.deinit(core.gpa);
-    for (self.unseen.items) |notice| core.gpa.free(notice.text);
-    self.unseen.deinit(core.gpa);
-    if (self.returned) |text| core.gpa.free(text);
     if (self.activity_text) |text| core.gpa.free(text);
-    self.subscribers.clearRetainingCapacity();
-    self.endSubscriptions();
-    self.subscribers.deinit(core.gpa);
-    self.uis.deinit(core.gpa);
-    self.pending.deinit(core.gpa);
-    self.connections.deinit(core.gpa);
+    self.clients.deinit(core.gpa);
 }
 
 /// Whether the loop takes more events. It ends once the work that it
@@ -466,17 +679,13 @@ pub fn main(core: *Core, root: Session) void {
 fn goesOn(self: *Loop) bool {
     if (!self.ending) return true;
     if (self.running or self.functions > 0 or self.deliveries > 0 or !self.workers.idle()) return true;
-    while (self.pending.items.len > 0) self.dropAttach(0);
-    self.uis.clearRetainingCapacity();
+    self.clients.close();
     return false;
 }
 
 /// Drops every reference to the connection `serial`.
 fn forget(self: *Loop, serial: u32) void {
-    if (std.mem.findScalar(u32, self.connections.items, serial)) |index| _ = self.connections.swapRemove(index);
-    self.removeUi(serial);
-    if (self.pendingIndex(serial)) |index| _ = self.pending.orderedRemove(index);
-    self.unsubscribe(serial);
+    self.clients.forget(self.core.gpa, serial);
     if (self.restarting == serial) {
         self.restarting = null;
         self.core.restart.?.cancel(self.core.restart.?.ctx);
@@ -486,13 +695,10 @@ fn forget(self: *Loop, serial: u32) void {
 
 /// Gives the client of `serial` its whole state again, after it missed messages.
 fn resync(self: *Loop, serial: u32) void {
-    const index = self.uiIndex(serial) orelse return self.resyncSubscriber(serial);
-    const ui = self.uis.items[index];
-    self.budget = .exempt;
-    defer self.budget = .limited;
-    const before = self.only;
-    self.only = ui;
-    defer self.only = before;
+    const index = self.clients.uiIndex(serial) orelse return self.resyncSubscriber(serial);
+    const ui = self.clients.uis.items[index];
+    const before = self.clients.focus(ui);
+    defer self.clients.unfocus(before);
     self.send(.resync);
     self.greet(ui);
     self.sendBindings();
@@ -505,8 +711,8 @@ fn resync(self: *Loop, serial: u32) void {
 }
 
 fn resyncSubscriber(self: *Loop, serial: u32) void {
-    const index = self.subscriberIndex(serial) orelse return;
-    const peer = self.subscribers.items[index];
+    const index = self.clients.subscriberIndex(serial) orelse return;
+    const peer = self.clients.subscribers.items[index];
     peer.send(.resync, .exempt);
     self.replayTo(peer);
 }
@@ -863,20 +1069,18 @@ fn runNamedAction(self: *Loop, name: []const u8, args_json: []const u8) ActionRu
 fn handle(self: *Loop, incoming: connection.Incoming) void {
     const request = incoming.request;
     const reply: Reply = .{ .id = request.id, .to = incoming.from };
-    if (std.mem.findScalar(u32, self.connections.items, reply.to.serial) == null) {
-        self.connections.append(self.core.gpa, reply.to.serial) catch {
-            request.deinit(self.core.gpa);
-            const refused: protocol.Response = .{ .id = reply.id, .outcome = .{ .err = .{ .code = .busy } } };
-            return reply.to.send(.{ .response = refused }, .exempt);
-        };
-    }
+    self.clients.add(self.core.gpa, reply.to.serial) catch {
+        request.deinit(self.core.gpa);
+        const refused: protocol.Response = .{ .id = reply.id, .outcome = .{ .err = .{ .code = .busy } } };
+        return reply.to.send(.{ .response = refused }, .exempt);
+    };
     switch (request.method) {
-        .run_action, .dialog_reply => if (!self.isAttached(incoming.from)) {
+        .run_action, .dialog_reply => if (!self.clients.isAttached(incoming.from)) {
             request.deinit(self.core.gpa);
             return self.fail(reply, .not_attached);
         },
-        .restart, .stop => if (!self.isPrimary(incoming.from)) {
-            return self.fail(reply, if (self.isPending(incoming.from)) .busy else .not_primary);
+        .restart, .stop => if (!self.clients.isPrimary(incoming.from)) {
+            return self.fail(reply, if (self.clients.isPending(incoming.from)) .busy else .not_primary);
         },
         else => {},
     }
@@ -889,8 +1093,8 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             // the restart fails. The restart runs once the UI has the
             // response.
             self.answer(reply, .restart);
-            self.removeUi(reply.to.serial);
-            self.unsubscribe(reply.to.serial);
+            self.clients.removeUi(reply.to.serial);
+            self.clients.unsubscribe(self.core.gpa, reply.to.serial);
             self.restarting = reply.to.serial;
             reply.to.mark();
         },
@@ -900,25 +1104,21 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 self.core.gpa.free(id);
                 return self.fail(reply, .unknown_agent);
             }
-            self.unsubscribe(reply.to.serial);
-            self.subscribers.append(self.core.gpa, reply.to) catch {
-                self.core.gpa.free(id);
-                return self.fail(reply, .busy);
-            };
-            if (self.subscribed == null) self.subscribed = id else self.core.gpa.free(id);
+            self.clients.unsubscribe(self.core.gpa, reply.to.serial);
+            self.clients.subscribe(self.core.gpa, reply.to, id) catch return self.fail(reply, .busy);
             self.answer(reply, .subscribe);
             self.replayTo(reply.to);
         },
         .unsubscribe => |id| {
             defer self.core.gpa.free(id);
             if (!std.mem.eql(u8, id, self.core.session_id)) return self.fail(reply, .unknown_agent);
-            self.unsubscribe(reply.to.serial);
+            self.clients.unsubscribe(self.core.gpa, reply.to.serial);
             self.answer(reply, .unsubscribe);
         },
         .stop => {
             self.answer(reply, .stop);
-            self.removeUi(reply.to.serial);
-            self.unsubscribe(reply.to.serial);
+            self.clients.removeUi(reply.to.serial);
+            self.clients.unsubscribe(self.core.gpa, reply.to.serial);
             self.stop();
         },
         .run_action => |action| {
@@ -975,45 +1175,6 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             );
         },
     }
-}
-
-/// Whether `ui` is an attached UI, or a UI whose attach is not done.
-fn isAttached(self: *Loop, ui: Peer) bool {
-    return self.uiIndex(ui.serial) != null or self.isPending(ui);
-}
-
-/// Whether `ui` is a UI whose attach is in progress.
-fn isPending(self: *Loop, ui: Peer) bool {
-    return self.pendingIndex(ui.serial) != null;
-}
-
-/// Whether `ui` is the primary UI of the session: the UI that attached
-/// first of those still attached.
-fn isPrimary(self: *Loop, ui: Peer) bool {
-    return self.uis.items.len > 0 and self.uis.items[0].eql(ui);
-}
-
-fn uiIndex(self: *Loop, serial: u32) ?usize {
-    for (self.uis.items, 0..) |peer, index| if (peer.serial == serial) return index;
-    return null;
-}
-
-fn pendingIndex(self: *Loop, serial: u32) ?usize {
-    for (self.pending.items, 0..) |pending, index| if (pending.peer.serial == serial) return index;
-    return null;
-}
-
-fn removeUi(self: *Loop, serial: u32) void {
-    if (self.uiIndex(serial)) |index| _ = self.uis.orderedRemove(index);
-}
-
-fn isSubscriber(self: *Loop, ui: Peer) bool {
-    return self.subscriberIndex(ui.serial) != null;
-}
-
-fn subscriberIndex(self: *Loop, serial: u32) ?usize {
-    for (self.subscribers.items, 0..) |peer, index| if (peer.serial == serial) return index;
-    return null;
 }
 
 /// Whether a prompt runs or waits, or a job runs. A new core cannot go on
@@ -1234,7 +1395,7 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
     const id = reply.id;
     const refused: ?protocol.Response.Error.Code = if (request.version != protocol.version)
         .incompatible
-    else if (self.isAttached(reply.to))
+    else if (self.clients.isAttached(reply.to))
         .already_attached
     else
         null;
@@ -1242,9 +1403,7 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
         (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
         return self.fail(reply, code);
     }
-    self.attach_seq +%= 1;
-    const seq = self.attach_seq;
-    self.pending.append(gpa, .{ .id = id, .peer = reply.to, .seq = seq }) catch {
+    const seq = self.clients.queueAttach(gpa, id, reply.to) catch {
         (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
         return self.fail(reply, .busy);
     };
@@ -1277,7 +1436,7 @@ fn greet(self: *Loop, ui: Peer) void {
     self.sendStatus();
     const gpa = self.core.gpa;
     for (self.queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
-    if (self.isSubscriber(ui)) self.replayTo(ui);
+    if (self.clients.isSubscriber(ui)) self.replayTo(ui);
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     self.sendEvents();
     self.sendActions();
@@ -1285,13 +1444,13 @@ fn greet(self: *Loop, ui: Peer) void {
 
 /// Sends the notices and the returned prompts that wait for a UI.
 fn sendEvents(self: *Loop) void {
-    if (self.returned) |text| {
-        self.returned = null;
+    if (self.clients.returned) |text| {
+        self.clients.returned = null;
         self.send(.{ .prompts_returned = .{ .count = 0, .text = text } });
     }
     for (self.core.notices) |notice| self.sendNotice(notice.kind, notice.text);
-    for (self.unseen.items) |notice| self.send(.{ .notice = notice });
-    self.unseen.clearRetainingCapacity();
+    for (self.clients.unseen.items) |notice| self.send(.{ .notice = notice });
+    self.clients.unseen.clearRetainingCapacity();
 }
 
 /// Registers the default keys of the actions of the UI, replies to its
@@ -1299,10 +1458,7 @@ fn sendEvents(self: *Loop) void {
 /// is no longer pending.
 fn finishAttach(self: *Loop, attached: Core.Attached) void {
     const gpa = self.core.gpa;
-    const index = for (self.pending.items, 0..) |pending, index| {
-        if (pending.seq == attached.seq) break index;
-    } else return;
-    const pending = self.pending.orderedRemove(index);
+    const pending = self.clients.takeAttach(attached.seq) orelse return;
     self.core.bindings.bindUi(attached.name, attached.actions) catch |err| switch (err) {
         // The UI attaches without the default keys of its actions.
         error.OutOfMemory => {},
@@ -1312,23 +1468,14 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = reply } };
     pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = outcome } }, .exempt);
     if (self.bindingsMessage()) |bindings| pending.peer.send(bindings, .exempt);
-    self.uis.append(gpa, pending.peer) catch {
+    self.clients.uis.append(gpa, pending.peer) catch {
         pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .busy } } } }, .exempt);
         return;
     };
-    self.budget = .exempt;
-    defer self.budget = .limited;
-    const before = self.only;
-    self.only = pending.peer;
-    defer self.only = before;
+    const before = self.clients.focus(pending.peer);
+    defer self.clients.unfocus(before);
     self.sendEvents();
     for (attached.notes) |note| self.sendNotice(note.kind, note.text);
-}
-
-/// Fails the pending attach at `index`.
-fn dropAttach(self: *Loop, index: usize) void {
-    const pending = self.pending.orderedRemove(index);
-    pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .detached } } } }, .exempt);
 }
 
 /// A copy of the session for a UI. Empty when memory runs out, because
@@ -1382,9 +1529,9 @@ fn choices(self: *Loop) Allocator.Error![]const protocol.Session.Choice {
 }
 
 fn detach(self: *Loop, reply: Reply) void {
-    if (self.pendingIndex(reply.to.serial)) |index| self.dropAttach(index);
-    self.removeUi(reply.to.serial);
-    self.unsubscribe(reply.to.serial);
+    if (self.clients.pendingIndex(reply.to.serial)) |index| self.clients.dropAttach(index);
+    self.clients.removeUi(reply.to.serial);
+    self.clients.unsubscribe(self.core.gpa, reply.to.serial);
     reply.to.send(.{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } }, .exempt);
 }
 
@@ -1980,8 +2127,8 @@ fn listSessionsWorker(core: *Core, reply: Reply, root: []u8, cwd: ?[]u8) void {
 }
 
 fn canSwitchSession(self: *Loop) bool {
-    return !self.busy() and
-        self.functions == 0 and self.deliveries == 0 and self.pending.items.len == 0 and self.restarting == null;
+    return !self.busy() and self.functions == 0 and self.deliveries == 0 and
+        self.clients.pending.items.len == 0 and self.restarting == null;
 }
 
 const PreparedSession = struct {
@@ -2308,12 +2455,7 @@ fn resetSession(
     for (self.pending_events.items) |event| event.deinit(gpa);
     self.pending_events.clearRetainingCapacity();
     self.waiting_for_user = false;
-    for (self.unseen.items) |notice| gpa.free(notice.text);
-    self.unseen.clearRetainingCapacity();
-    if (self.returned) |text| {
-        gpa.free(text);
-        self.returned = null;
-    }
+    self.clients.dropKept(gpa);
     self.cancelDialogs();
 }
 
@@ -2326,11 +2468,7 @@ fn finishSessionSwitch(
     self.sendSession();
     for (notices) |text| self.sendNotice(.err, text);
     if (selection_changed) |picked| self.announce(picked);
-    if (self.subscribed) |id| for (self.subscribers.items) |peer| {
-        peer.send(.{ .subscription_end = self.core.gpa.dupe(u8, id) catch continue }, .limited);
-    };
-    self.subscribers.clearRetainingCapacity();
-    self.endSubscriptions();
+    self.clients.endAllSubscriptions(self.core.gpa);
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     if (unknown) |text| self.sendNotice(.err, text);
     self.publish();
@@ -2344,98 +2482,19 @@ fn spillFor(gpa: Allocator, io: std.Io, dir: std.Io.Dir, id: []const u8) !tools.
     return .{ .dir = dir, .sub_path = sub_path, .path = path };
 }
 
-/// Sends a response to the client that asked, unless its connection closed.
-fn respond(self: *Loop, reply: Reply, outcome: protocol.Response.Outcome) void {
-    const message: protocol.Message = .{ .response = .{ .id = reply.id, .outcome = outcome } };
-    if (std.mem.findScalar(u32, self.connections.items, reply.to.serial) == null) {
-        return message.deinit(self.core.gpa);
-    }
-    reply.to.send(message, self.budget);
-}
-
-/// Sends transcript messages to the subscribers and other messages to the
-/// attached UIs. Without a UI, keeps recent notices and returned prompts for
-/// the next UI and drops other messages.
 fn send(self: *Loop, message: protocol.Message) void {
-    if (self.only) |peer| return peer.send(message, self.budget);
-    if (forAgent(message)) return self.sendAll(self.subscribers.items, message);
-    if (self.uis.items.len > 0) return self.sendAll(self.uis.items, message);
-    switch (message) {
-        .notice => |notice| self.keepUnseen(notice),
-        .prompts_returned => |returned| self.keepReturned(returned.text),
-        else => message.deinit(self.core.gpa),
-    }
+    self.clients.send(self.core.gpa, message);
 }
 
-/// Sends `message` to each of `peers`.
-fn sendAll(self: *Loop, peers: []const Peer, message: protocol.Message) void {
-    if (peers.len == 0) return message.deinit(self.core.gpa);
-    for (peers[1..]) |peer| {
-        peer.send(wire.own(protocol.Message, self.core.gpa, message) catch continue, self.budget);
-    }
-    peers[0].send(message, self.budget);
-}
-
-/// Whether `message` belongs to an agent's transcript, which only its
-/// subscribers get.
-fn forAgent(message: protocol.Message) bool {
-    return switch (message) {
-        .replay_start,
-        .replay_end,
-        .user_message,
-        .text_delta,
-        .thinking_delta,
-        .stream_discard,
-        .tool_call,
-        .tool_start,
-        .tool_output,
-        .tool_result,
-        .event,
-        => true,
-        else => false,
-    };
-}
-
-fn unsubscribe(self: *Loop, serial: u32) void {
-    const index = self.subscriberIndex(serial) orelse return;
-    _ = self.subscribers.swapRemove(index);
-    if (self.subscribers.items.len == 0) self.endSubscriptions();
-}
-
-fn endSubscriptions(self: *Loop) void {
-    assert(self.subscribers.items.len == 0);
-    if (self.subscribed) |id| self.core.gpa.free(id);
-    self.subscribed = null;
+fn respond(self: *Loop, reply: Reply, outcome: protocol.Response.Outcome) void {
+    self.clients.respond(self.core.gpa, reply, outcome);
 }
 
 /// Replays the transcript to `peer` only.
 fn replayTo(self: *Loop, peer: Peer) void {
-    self.budget = .exempt;
-    defer self.budget = .limited;
-    const before = self.only;
-    self.only = peer;
-    defer self.only = before;
+    const before = self.clients.focus(peer);
+    defer self.clients.unfocus(before);
     self.replay();
-}
-
-/// Keeps returned prompts, which it owns, for the next UI.
-fn keepReturned(self: *Loop, text: []const u8) void {
-    const gpa = self.core.gpa;
-    const old = self.returned orelse {
-        self.returned = text;
-        return;
-    };
-    defer gpa.free(text);
-    self.returned = std.mem.join(gpa, "\n\n", &.{ old, text }) catch return;
-    gpa.free(old);
-}
-
-/// Keeps a notice, which it owns, for the next UI, or frees it.
-fn keepUnseen(self: *Loop, notice: Notice) void {
-    if (self.unseen.items.len < max_unseen) {
-        if (self.unseen.append(self.core.gpa, notice)) return else |_| {}
-    }
-    self.core.gpa.free(notice.text);
 }
 
 fn sendNotice(self: *Loop, kind: Notice.Kind, text: []const u8) void {
