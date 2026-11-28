@@ -752,10 +752,10 @@ pub fn main(core: *Core, root: *Session) void {
                 self.restore(answered.returned);
                 self.workerAnswered(answered.returned.agent, answered.event);
             },
-            .calls_ended => |returned| {
+            .batch => |returned| {
                 self.workers.ended();
                 self.restore(returned);
-                self.workerAnswered(returned.agent, recordCalls(returned.agent));
+                self.workerAnswered(returned.agent, stepEnded(returned.agent));
             },
             .spawn => |spawn| self.startChild(spawn),
             .end => {
@@ -1803,8 +1803,16 @@ fn execute(self: *Loop, agent: *Agent, commands: []const Run.Command) ?Step {
             if (self.runCommand(agent, command)) |event| return .{ .next = event };
             return null;
         },
-        .call => |index| {
+        .check => |index| {
             if (self.startCalls(agent, index)) |event| return .{ .next = event };
+            return null;
+        },
+        .call => {
+            if (self.continueCalls(agent, .run)) |event| return .{ .next = event };
+            return null;
+        },
+        .change => {
+            if (self.continueCalls(agent, .change)) |event| return .{ .next = event };
             return null;
         },
         .add_prompts => {
@@ -1867,9 +1875,9 @@ fn worker(agent: *Agent, session: *Session, command: Run.Command) void {
 
 fn workBatch(agent: *Agent, session: *Session) void {
     const core = session.core;
-    session.runBatch(&session.batch.?);
+    session.runStep(&session.batch.?);
     const returned: Returned = .{ .agent = agent, .session = session };
-    core.events.putUncancelable(core.io, .{ .calls_ended = returned }) catch unreachable;
+    core.events.putUncancelable(core.io, .{ .batch = returned }) catch unreachable;
 }
 
 fn workStart(core: *Core) void {
@@ -1916,36 +1924,65 @@ fn interruptOne(self: *Loop, agent: *Agent) void {
 }
 
 fn startCalls(self: *Loop, agent: *Agent, index: u32) ?Run.Event {
-    const core = self.core;
     const session = agent.session.?;
     assert(session.batch == null);
     assert(index < session.run_context.?.stream.?.kept_calls.len);
-    assert(!core.abort.isSet());
     session.batch = Session.Batch.init(session, index) catch return .out_of_memory;
+    return self.startStep(agent);
+}
+
+fn continueCalls(self: *Loop, agent: *Agent, step: Session.Batch.Step) ?Run.Event {
+    const core = self.core;
+    const session = agent.session.?;
     const batch = &session.batch.?;
-    if (session.parent == null) {
-        // An action that came after the last call ended is not for this one. Drop it
-        // before tool_start publishes this call's actions, so no new action is dropped.
-        var stale: [4]u8 = undefined;
-        _ = core.actions.getUncancelable(core.io, &stale, 0) catch 0;
+    batch.step = step;
+    if (step == .run and batch.busy()) {
+        assert(!core.abort.isSet());
+        if (session.parent == null) {
+            // An action that came after the last call ended is not for this one. Drop it
+            // before tool_start publishes this call's actions, so no new action is dropped.
+            var stale: [4]u8 = undefined;
+            _ = core.actions.getUncancelable(core.io, &stale, 0) catch 0;
+        }
+        for (batch.calls, batch.results) |call, outcome| {
+            if (outcome.state != .allowed) continue;
+            // ziglint-ignore: Z026
+            session.sendStart(batch.stream, call) catch {};
+        }
     }
-    for (batch.calls) |call| {
-        // ziglint-ignore: Z026
-        session.sendStart(batch.stream, call) catch {};
+    return self.startStep(agent);
+}
+
+/// Hands the batch's current step to a worker. Answers at once when the
+/// step has no work.
+fn startStep(self: *Loop, agent: *Agent) ?Run.Event {
+    const core = self.core;
+    const session = agent.session.?;
+    const batch = &session.batch.?;
+    if (!batch.busy()) {
+        if (batch.step == .change) batch.answer(Session.Batch.aborted);
+        return stepEnded(agent);
     }
     _ = handOff(agent);
     self.workers.start(core.io, workBatch, .{ agent, session }) catch {
-        const text = "not run: no task is free to run the call";
-        for (batch.results) |*outcome| outcome.result = tools.plainResult(outcome.arena.allocator(), text, true);
         self.restore(.{ .agent = agent, .session = session });
-        return recordCalls(agent);
+        batch.answer(switch (batch.step) {
+            .check, .run => "not run: no task is free to run the call",
+            .change => "the result is withheld: no task is free to run the hooks",
+        });
+        return stepEnded(agent);
     };
     return null;
 }
 
-fn recordCalls(agent: *Agent) Run.Event {
+fn stepEnded(agent: *Agent) Run.Event {
     const session = agent.session.?;
     var batch = session.batch.?;
+    switch (batch.step) {
+        .check => return .checked,
+        .run => return .ran,
+        .change => {},
+    }
     session.batch = null;
     defer batch.deinit();
     session.recordBatch(&batch) catch return .out_of_memory;

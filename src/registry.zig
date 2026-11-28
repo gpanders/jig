@@ -194,33 +194,59 @@ pub const Registry = struct {
         args_json: []const u8,
     ) tools.Result {
         const made: Call = .{ .name = name, .args_json = args_json, .run = ctx.metadata };
-        for (self.hooks) |hook| {
-            const check = hook.tool_call orelse continue;
-            const reason = check(hook.ctx, arena, made) catch |err| {
-                failed(ctx.notify, hook, "tool_call", err, null);
-                return tools.fail(arena, "not run: the hook {s} failed in tool_call", .{hook.name});
-            };
-            if (reason) |text| {
-                return tools.plainResult(arena, text, true);
-            }
-        }
+        if (self.checkCall(ctx.notify, arena, made)) |blocked| return blocked;
         // The user can interrupt while a hook waits for an answer.
         if (ctx.abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
-        var result = if (found) |tool|
-            tool.execute(tool, ctx, arena, args_json)
-        else
-            tools.fail(arena, "unknown tool: {s}", .{name});
+        const result = execute(ctx, arena, name, found, args_json);
+        return self.changeResult(ctx.notify, arena, made, result);
+    }
+
+    /// Runs the `tool_call` hooks. Returns the result of a blocked call, or
+    /// null when every hook allows it.
+    pub fn checkCall(self: *const Registry, notify: ?tools.Notify, arena: Allocator, made: Call) ?tools.Result {
         for (self.hooks) |hook| {
-            const change = hook.tool_result orelse continue;
-            var changed = result;
-            if (change(hook.ctx, arena, made, &changed)) {
-                result = changed;
+            const allow = hook.tool_call orelse continue;
+            const reason = allow(hook.ctx, arena, made) catch |err| {
+                failed(notify, hook, "tool_call", err, null);
+                return tools.fail(arena, "not run: the hook {s} failed in tool_call", .{hook.name});
+            };
+            if (reason) |text| return tools.plainResult(arena, text, true);
+        }
+        return null;
+    }
+
+    /// Executes `found` without hooks, or fails when no tool was found.
+    pub fn execute(
+        ctx: tools.Context,
+        arena: Allocator,
+        name: []const u8,
+        found: ?*const Tool,
+        args_json: []const u8,
+    ) tools.Result {
+        const tool = found orelse return tools.fail(arena, "unknown tool: {s}", .{name});
+        return tool.execute(tool, ctx, arena, args_json);
+    }
+
+    /// `result` changed by the `tool_result` hooks.
+    pub fn changeResult(
+        self: *const Registry,
+        notify: ?tools.Notify,
+        arena: Allocator,
+        made: Call,
+        result: tools.Result,
+    ) tools.Result {
+        var current = result;
+        for (self.hooks) |hook| {
+            const edit = hook.tool_result orelse continue;
+            var changed = current;
+            if (edit(hook.ctx, arena, made, &changed)) {
+                current = changed;
             } else |err| {
-                failed(ctx.notify, hook, "tool_result", err, null);
+                failed(notify, hook, "tool_result", err, null);
                 return tools.fail(arena, "the result is withheld: the hook {s} failed in tool_result", .{hook.name});
             }
         }
-        return result;
+        return current;
     }
 
     /// Renders a tool call for the UI. Returns null if the tool hides the call,

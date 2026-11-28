@@ -21,6 +21,8 @@ const Message = provider.Message;
 const ToolCall = provider.ToolCall;
 const Core = @import("core.zig").Core;
 const Run = @import("Run.zig");
+const Registry = @import("../registry.zig").Registry;
+const HookCall = @import("../registry.zig").Call;
 
 const assert = std.debug.assert;
 
@@ -236,7 +238,7 @@ fn endStream(ctx: *RunContext) void {
 }
 
 /// Runs one `Run.Command`. Returns the run's next event when the command
-/// has an answer. The loop runs `call`, `add_prompts`,
+/// has an answer. The loop runs `check`, `call`, `change`, `add_prompts`,
 /// `add_events` and `end` itself.
 pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
     const ctx = &self.run_context.?;
@@ -287,7 +289,7 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
         },
         .skip_calls => |index| try self.skipRemaining(&ctx.stream.?, index),
         .notice => |problem| self.showProblem(ctx, problem),
-        .call, .add_prompts, .add_events, .end => unreachable,
+        .check, .call, .change, .add_prompts, .add_events, .end => unreachable,
     }
     return null;
 }
@@ -510,15 +512,16 @@ pub fn together(self: *const Session, calls: []const ToolCall) usize {
 
 fn callContext(
     self: *Session,
-    stream: *const Stream,
-    raw_call_id: []const u8,
-    scoped_call_id: []const u8,
+    batch: *const Batch,
+    arena: std.mem.Allocator,
+    call: ToolCall,
     queue: ?*tools.Actions,
-) tools.Context {
+) !tools.Context {
     const core = self.core;
     const now = self.chosen();
     const metadata = core.metadata(self.agentId(), self.agentDefinition(), now.entry, now.name, now.selection.level);
-    const hidden = self.hides(stream, raw_call_id);
+    const hidden = self.hides(batch.stream, call.id);
+    const scoped_id = if (self.parent) |parent| try arena.print("{s}/{s}", .{ parent, call.id }) else call.id;
     return .{
         .io = core.io,
         .environ = core.environ,
@@ -528,7 +531,7 @@ fn callContext(
         .sandbox = core.sandbox,
         .actions = queue,
         .jobs = core.jobs,
-        .call_id = scoped_call_id,
+        .call_id = scoped_id,
         .hidden = hidden,
         .depth = self.depth,
         .tools = .{ .registry = core.registry, .ctx = self, .allows = allows },
@@ -544,19 +547,36 @@ pub fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
     return self.mayUse(name);
 }
 
-/// Concurrent tool calls from one reply and their results. A worker executes
-/// them. The loop records the results in order.
+/// Concurrent tool calls from one reply and their results. A worker runs
+/// each step for every call. The loop records the results in order.
 pub const Batch = struct {
     session: *Session,
     tools: tools.Set,
     stream: *const Stream,
     calls: []const ToolCall,
     results: []Outcome,
+    step: Step = .check,
+
+    pub const Step = enum {
+        /// Runs the `tool_call` hooks.
+        check,
+        /// Runs the calls that the hooks allow.
+        run,
+        /// Runs the `tool_result` hooks on the results of the calls that ran.
+        change,
+    };
 
     pub const Outcome = struct {
         arena: std.heap.ArenaAllocator,
-        /// Null when the call ran out of memory.
-        result: ?tools.Result = null,
+        state: State = .unchecked,
+    };
+
+    pub const State = union(enum) {
+        unchecked,
+        allowed,
+        ran: tools.Result,
+        done: tools.Result,
+        out_of_memory,
     };
 
     /// The calls from `index` on in the current reply that run together.
@@ -582,77 +602,122 @@ pub const Batch = struct {
         self.session.core.gpa.free(self.results);
         self.* = undefined;
     }
+
+    /// Whether the current step has work for some call.
+    pub fn busy(self: *const Batch) bool {
+        for (self.results) |outcome| switch (outcome.state) {
+            .unchecked => return true,
+            .allowed => if (self.step == .run) return true,
+            .ran => if (self.step == .change) return true,
+            .done, .out_of_memory => {},
+        };
+        return false;
+    }
+
+    /// The result of an allowed call that an interrupt kept from running.
+    pub const aborted = "not run: aborted by user";
+
+    /// Gives every call that has no result `text`.
+    pub fn answer(self: *Batch, text: []const u8) void {
+        for (self.results) |*outcome| switch (outcome.state) {
+            .unchecked, .allowed, .ran => {
+                outcome.state = .{ .done = tools.plainResult(outcome.arena.allocator(), text, true) };
+            },
+            .done, .out_of_memory => {},
+        };
+    }
 };
 
-/// Executes `batch`'s calls and populates each result. Mutates only `self.seen`.
-pub fn runBatch(self: *Session, batch: *Batch) void {
+/// Runs `batch`'s current step for each call. Mutates only `self.seen`.
+pub fn runStep(self: *Session, batch: *Batch) void {
     const core = self.core;
     if (batch.calls.len == 1) {
-        // Only the root session forwards running-call actions.
-        const queue: ?*tools.Actions = if (self.parent == null) &core.actions else null;
-        const outcome = &batch.results[0];
-        outcome.result = self.runCall(batch, outcome.arena.allocator(), batch.calls[0], queue, .alone) catch null;
-        return;
-    }
-    const Slot = struct {
-        fn work(session: *Session, shared: *const Batch, outcome: *Batch.Outcome, call: ToolCall) void {
-            outcome.result = session.runCall(shared, outcome.arena.allocator(), call, null, .together) catch null;
+        self.stepCall(batch, &batch.results[0], batch.calls[0]);
+    } else {
+        var group: std.Io.Group = .init;
+        defer group.cancel(core.io);
+        for (batch.results, batch.calls) |*outcome, call| {
+            const args = .{ self, batch, outcome, call };
+            group.concurrent(core.io, stepCall, args) catch @call(.auto, stepCall, args);
         }
-    };
-    var group: std.Io.Group = .init;
-    defer group.cancel(core.io);
-    for (batch.results, batch.calls) |*outcome, call| {
-        const args = .{ self, batch, outcome, call };
-        group.concurrent(core.io, Slot.work, args) catch @call(.auto, Slot.work, args);
+        group.await(core.io) catch |err| switch (err) {
+            error.Canceled => core.io.recancel(),
+        };
     }
-    group.await(core.io) catch |err| switch (err) {
-        error.Canceled => core.io.recancel(),
+    if (batch.step != .change) return;
+    for (batch.results) |*outcome| switch (outcome.state) {
+        .ran => |result| outcome.state = if (self.noteChanges(outcome.arena.allocator(), result)) |noted|
+            .{ .done = noted }
+        else |_|
+            .out_of_memory,
+        .unchecked, .allowed, .done, .out_of_memory => {},
     };
-    for (batch.results) |*outcome| {
-        const result = outcome.result orelse continue;
-        outcome.result = self.noteChanges(outcome.arena.allocator(), result) catch null;
-    }
+    batch.answer(Batch.aborted);
 }
 
 pub fn recordBatch(self: *Session, batch: *const Batch) !void {
-    for (batch.calls, batch.results) |call, outcome| {
-        try self.recordResult(batch.stream, call.id, outcome.result orelse return error.OutOfMemory);
-    }
+    for (batch.calls, batch.results) |call, outcome| switch (outcome.state) {
+        .done => |result| try self.recordResult(batch.stream, call.id, result),
+        .out_of_memory => return error.OutOfMemory,
+        .unchecked, .allowed, .ran => unreachable,
+    };
 }
 
-const Sharing = enum { alone, together };
+fn stepCall(self: *Session, batch: *const Batch, outcome: *Batch.Outcome, call: ToolCall) void {
+    const arena = outcome.arena.allocator();
+    const next: Batch.State = switch (batch.step) {
+        .check => switch (outcome.state) {
+            .unchecked => self.checkCall(batch, arena, call),
+            else => return,
+        },
+        .run => switch (outcome.state) {
+            .allowed => self.runCall(batch, arena, call),
+            else => return,
+        },
+        .change => switch (outcome.state) {
+            .ran => |result| self.changeResult(batch, arena, call, result),
+            else => return,
+        },
+    } catch .out_of_memory;
+    outcome.state = next;
+}
 
-fn runCall(
+fn checkCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call: ToolCall) !Batch.State {
+    if (!self.mayUse(call.name)) {
+        return .{ .done = tools.plainResult(arena, "not run: this agent cannot use the tool", true) };
+    }
+    if (!batch.tools.contains(call.name)) {
+        return .{ .done = tools.plainResult(arena, "not run: the request did not offer the tool", true) };
+    }
+    const ctx = try self.callContext(batch, arena, call, null);
+    const made: HookCall = .{ .name = call.name, .args_json = call.args_json, .run = ctx.metadata };
+    if (self.core.registry.checkCall(ctx.notify, arena, made)) |blocked| return .{ .done = blocked };
+    return .allowed;
+}
+
+fn runCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call: ToolCall) !Batch.State {
+    const span = trace.begin("agent.tool");
+    defer span.end();
+    const core = self.core;
+    // Only the root session forwards running-call actions.
+    const queue: ?*tools.Actions = if (batch.calls.len == 1 and self.parent == null) &core.actions else null;
+    const ctx = try self.callContext(batch, arena, call, queue);
+    // The user can interrupt after the checks.
+    if (ctx.abort.isSet()) return .allowed;
+    const found = core.registry.find(call.name);
+    return .{ .ran = Registry.execute(ctx, arena, call.name, found, call.args_json) };
+}
+
+fn changeResult(
     self: *Session,
     batch: *const Batch,
     arena: std.mem.Allocator,
     call: ToolCall,
-    queue: ?*tools.Actions,
-    sharing: Sharing,
-) !tools.Result {
-    const span = trace.begin("agent.tool");
-    defer span.end();
-    const core = self.core;
-    const scoped_id = if (self.parent) |parent|
-        try arena.print("{s}/{s}", .{ parent, call.id })
-    else
-        call.id;
-
-    if (!self.mayUse(call.name)) {
-        return tools.plainResult(arena, "not run: this agent cannot use the tool", true);
-    }
-
-    if (!batch.tools.contains(call.name)) {
-        return tools.plainResult(arena, "not run: the request did not offer the tool", true);
-    }
-
-    const ctx = self.callContext(batch.stream, call.id, scoped_id, queue);
-    const result = core.registry.call(ctx, arena, call.name, call.args_json);
-    return switch (sharing) {
-        .alone => self.noteChanges(arena, result),
-        // The batch notes the changes once every call ended.
-        .together => result,
-    };
+    result: tools.Result,
+) !Batch.State {
+    const ctx = try self.callContext(batch, arena, call, null);
+    const made: HookCall = .{ .name = call.name, .args_json = call.args_json, .run = ctx.metadata };
+    return .{ .ran = self.core.registry.changeResult(ctx.notify, arena, made, result) };
 }
 
 /// `result` with a note at the end of its text, for the model, when files

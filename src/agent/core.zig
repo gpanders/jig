@@ -141,8 +141,8 @@ pub const Core = struct {
         done,
         /// A worker's answer to a command.
         run: Loop.Answer,
-        /// A turn's calls ended.
-        calls_ended: Loop.Returned,
+        /// A worker ran the current step of a session's batch of calls.
+        batch: Loop.Returned,
         /// A subagent waits for the loop to drive its run.
         spawn: *Spawn,
         /// An event for the model. The loop owns it.
@@ -736,7 +736,7 @@ pub const Core = struct {
             .attached => |attached| attached.deinit(self.gpa),
             .ending => |prompts| for (prompts.items()) |prompt| self.gpa.free(prompt),
             .chosen => |agent| self.gpa.free(agent),
-            .done, .run, .calls_ended, .end, .rebound, .published, .started => {},
+            .done, .run, .batch, .end, .rebound, .published, .started => {},
             .spawn => |spawned| spawned.ended.set(self.io),
             .sessions_listed => |listed| switch (listed.result) {
                 .ok => |list| journal.freeSummaries(self.gpa, list),
@@ -3232,14 +3232,14 @@ test "an attach during a streaming reply replays the reply so far" {
     try second.waitForRunEnds(1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,   .response,   .replay_start, .user_message, .thinking_delta, .text_delta, .tool_call,
-        .replay_end, .tool_start, .tool_result,  .text_delta,
+        .response,   .response,    .replay_start, .user_message, .thinking_delta, .text_delta, .tool_call,
+        .replay_end, .tool_result, .text_delta,
     }, try withoutStatus(arena, try joinedTags(arena, &second)));
     const events = second.events.items;
     try testing.expectEqualStrings("hm", events[4].thinking_delta);
     try testing.expectEqualStrings("partial", events[5].text_delta);
     try testing.expectEqualStrings("call-1", events[6].tool_call.id);
-    try testing.expectEqualStrings("done", events[10].text_delta);
+    try testing.expectEqualStrings("done", events[9].text_delta);
 }
 
 /// Holds its call until the test sets `open`.
@@ -5237,7 +5237,6 @@ test "run hooks mutate requests without changing session prompt, block calls and
             .status,
             .prompt_start,
             .tool_call,
-            .tool_start,
             .tool_result,
             .text_delta,
             .notice,
@@ -5245,8 +5244,8 @@ test "run hooks mutate requests without changing session prompt, block calls and
         },
         try harness.log.tags(arena),
     );
-    try testing.expect(events[5].tool_result.is_error);
-    try testing.expectEqualStrings("the hook run failed in run_end: Tired", events[7].notice.text);
+    try testing.expect(events[4].tool_result.is_error);
+    try testing.expectEqualStrings("the hook run failed in run_end: Tired", events[6].notice.text);
     try testing.expectEqual(1, state.ended);
 
     // The run after a hook failed is a run like any other.
@@ -5257,6 +5256,60 @@ test "run hooks mutate requests without changing session prompt, block calls and
     };
     try harness.run("more");
     try testing.expectEqual(2, state.ended);
+}
+
+const HeldCall = struct {
+    entered: std.Io.Event = .unset,
+    abort: ?*Latch = null,
+    changed: usize = 0,
+
+    fn hook(self: *HeldCall) Hook {
+        return .{ .name = "held", .ctx = self, .tool_call = check, .tool_result = change };
+    }
+
+    fn check(ctx: ?*anyopaque, _: std.mem.Allocator, _: HookCall) anyerror!?[]const u8 {
+        const self: *HeldCall = @ptrCast(@alignCast(ctx.?));
+        self.entered.set(testing.io);
+        _ = self.abort.?.wait(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
+        return null;
+    }
+
+    fn change(ctx: ?*anyopaque, _: std.mem.Allocator, _: HookCall, _: *tools.Result) anyerror!void {
+        const self: *HeldCall = @ptrCast(@alignCast(ctx.?));
+        self.changed += 1;
+    }
+};
+
+test "an interrupt during the tool_call hooks answers the call without running it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var held: HeldCall = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{ .name = "echo", .description = "", .parameters_json = "{}", .execute = echoTool });
+    try builder.hook(held.hook());
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "echo", "{}")}, .finish = .tool_calls },
+    }, options);
+    defer harness.deinit();
+    held.abort = &harness.core.abort;
+
+    try harness.submit("go");
+    try held.entered.wait(testing.io);
+    try harness.interrupt();
+    try harness.log.waitForRunEnds(1);
+
+    try testing.expectEqualSlices(
+        Tag,
+        &.{ .response, .status, .prompt_start, .tool_call, .response, .tool_result, .notice, .status },
+        try harness.log.tags(arena),
+    );
+    try testing.expectEqualStrings("not run: aborted by user", harness.log.events.items[5].tool_result.expanded.text);
+    try testing.expectEqual(0, held.changed);
 }
 
 const StartGate = struct {
@@ -5600,7 +5653,6 @@ test "a subagent at the depth limit runs in a fresh context without the agent to
             .tool_call,
             .tool_start,
             .tool_result,
-            .tool_start,
             .tool_result,
             .tool_result,
             .text_delta,
@@ -5612,7 +5664,7 @@ test "a subagent at the depth limit runs in a fresh context without the agent to
     try testing.expectEqualStrings("call-1/sub-1", shown.id);
     try testing.expectEqualStrings("call-1", shown.parent.?);
     try testing.expectEqualStrings("call-1/sub-1", harness.log.events.items[8].tool_result.call_id);
-    try testing.expectEqualStrings("call-1", harness.log.events.items[11].tool_result.call_id);
+    try testing.expectEqualStrings("call-1", harness.log.events.items[10].tool_result.call_id);
 }
 
 test "the root agent has the prompt and tools of the default agent" {
@@ -6207,10 +6259,10 @@ test "a failed tool call is a result for the model, not the end of the run" {
 
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .tool_call, .tool_start, .tool_result, .text_delta, .status },
+        &.{ .response, .status, .prompt_start, .tool_call, .tool_result, .text_delta, .status },
         try harness.log.tags(arena),
     );
-    const result = harness.log.events.items[5].tool_result;
+    const result = harness.log.events.items[4].tool_result;
     try testing.expect(result.is_error);
     try expectMessages(&.{
         .{ .user = "go" },
@@ -6269,7 +6321,9 @@ fn driveRun(session: *Session) !void {
                     .done => {},
                     .out_of_memory => error.OutOfMemory,
                 },
-                .call => |index| callBatch(session, index),
+                .check => |index| callStep(session, index, .check),
+                .call => callStep(session, null, .run),
+                .change => callStep(session, null, .change),
                 .add_prompts, .add_events => null,
                 else => session.execute(command) catch .out_of_memory,
             };
@@ -6280,15 +6334,26 @@ fn driveRun(session: *Session) !void {
     }
 }
 
-fn callBatch(session: *Session, index: u32) Run.Event {
-    var batch: Session.Batch = Session.Batch.init(session, index) catch return .out_of_memory;
-    defer batch.deinit();
-    for (batch.calls) |call| {
+/// Runs one step of the session's batch, which starts at `index`.
+fn callStep(session: *Session, index: ?u32, step: Session.Batch.Step) Run.Event {
+    if (index) |first| session.batch = Session.Batch.init(session, first) catch return .out_of_memory;
+    const batch = &session.batch.?;
+    batch.step = step;
+    if (step == .run) for (batch.calls, batch.results) |call, outcome| {
         // ziglint-ignore: Z026
-        session.sendStart(batch.stream, call) catch {};
+        if (outcome.state == .allowed) session.sendStart(batch.stream, call) catch {};
+    };
+    session.runStep(batch);
+    switch (step) {
+        .check => return .checked,
+        .run => return .ran,
+        .change => {},
     }
-    session.runBatch(&batch);
-    session.recordBatch(&batch) catch return .out_of_memory;
+    defer {
+        batch.deinit();
+        session.batch = null;
+    }
+    session.recordBatch(batch) catch return .out_of_memory;
     return .{ .called = @intCast(batch.calls.len) };
 }
 
@@ -6653,7 +6718,6 @@ test "thinking and the state of the provider go back to the model with their rep
             .prompt_start,
             .thinking_delta,
             .tool_call,
-            .tool_start,
             .tool_result,
             .text_delta,
             .status,
@@ -7403,7 +7467,6 @@ test "usage arrives after the reply it belongs to and before the tool results" {
             .text_delta,
             .tool_call,
             .usage,
-            .tool_start,
             .tool_result,
             .text_delta,
             .status,
