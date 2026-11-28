@@ -2404,7 +2404,7 @@ test {
     _ = @import("ui/options.zig");
     _ = @import("agent/agent.zig");
     _ = @import("agent/Outbox.zig");
-    _ = @import("agent/Scheduler.zig");
+    _ = @import("agent/Loop.zig");
     _ = @import("agent/Workers.zig");
     _ = @import("agent/Doorbell.zig");
     _ = @import("agent/Run.zig");

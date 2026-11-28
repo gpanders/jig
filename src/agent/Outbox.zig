@@ -260,7 +260,7 @@ fn dropAll(self: *Outbox) u32 {
 }
 
 /// Notes that the client misses messages. Once the writer reported `stale`,
-/// the state that the scheduler sends covers them.
+/// the state that the loop sends covers them.
 fn markMissed(self: *Outbox) void {
     if (self.sync == .current) self.sync = .lost;
 }

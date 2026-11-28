@@ -67,7 +67,7 @@ pub const Compaction = enum {
     auto,
     /// The provider refused the request as too long.
     overflow,
-    /// The user asked for it. Only the scheduler sends it, outside a run.
+    /// The user asked for it. Only the loop sends it, outside a run.
     manual,
 };
 

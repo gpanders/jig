@@ -5,7 +5,7 @@ const std = @import("std");
 const assert = std.debug.assert;
 const testing = std.testing;
 const Allocator = std.mem.Allocator;
-const Agent = @import("Scheduler.zig").Agent;
+const Agent = @import("Loop.zig").Agent;
 
 const Agents = @This();
 

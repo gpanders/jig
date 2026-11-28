@@ -32,18 +32,18 @@ pub const ClientSink = protocol.Sink(protocol.Message, .blocking);
 
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
-const Scheduler = @import("Scheduler.zig");
+const Loop = @import("Loop.zig");
 const Doorbell = @import("Doorbell.zig");
 pub const connection = @import("connection.zig");
 const Session = @import("Session.zig");
 const Run = @import("Run.zig");
 
 pub const Core = struct {
-    // The scheduler holds the root session, the attached UIs and the queued prompts.
-    // Only the scheduler sends to clients. Workers do the blocking work: the
+    // The loop holds the root session, the attached UIs and the queued prompts.
+    // Only the loop sends to clients. Workers do the blocking work: the
     // provider streams, the calls and the hooks. Each posts its result to the
-    // scheduler. Requests and events have a queue each. The scheduler takes requests
-    // first, so the workers' events cannot delay a request. The scheduler never
+    // loop. Requests and events have a queue each. The loop takes requests
+    // first, so the workers' events cannot delay a request. The loop never
     // waits on a worker, so the waits cannot form a cycle.
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -55,16 +55,16 @@ pub const Core = struct {
     prompt: ?*const system_prompt.Source,
     registry: *const Registry,
     notices: []const Notice,
-    /// The scheduler changes it, `full_names` and `selection` together while it
+    /// The loop changes it, `full_names` and `selection` together while it
     /// holds `status_lock`. Other tasks read the three while they hold it.
     models: []const models.Entry,
     /// `provider/name` of each model, which a UI and the session file get.
     full_names: []const []const u8,
     /// The names of the models that the core started with, which it frees.
     own_names: []const []const u8,
-    /// The level the user asked for. Only the scheduler uses it after the start.
+    /// The level the user asked for. Only the loop uses it after the start.
     wanted_level: models.Level,
-    /// The model and the level of the next request. The scheduler writes it and
+    /// The model and the level of the next request. The loop writes it and
     /// the workers read it.
     selection: std.atomic.Value(u32),
     cwd: []const u8,
@@ -88,7 +88,7 @@ pub const Core = struct {
     on_session: ?SessionChange = null,
     restart: ?Restart,
     /// The root session of the agent tree, until `start` moves it to the
-    /// scheduler.
+    /// loop.
     root: ?Session,
     compaction: compaction.Settings,
     subagents: subagents.Limits,
@@ -97,7 +97,7 @@ pub const Core = struct {
     /// The last request that reported usage. Null until one did.
     last: ?Last = null,
     usage_lock: std.Io.Mutex = .init,
-    /// Ends the running prompt. The scheduler clears it only before it starts a
+    /// Ends the running prompt. The loop clears it only before it starts a
     /// run, when nothing waits on it.
     abort: Latch = .{},
     /// Where the workers send their messages for clients.
@@ -106,10 +106,10 @@ pub const Core = struct {
     doorbell: Doorbell = .{},
     inbox: Doorbell.Queue(connection.Incoming),
     inbox_buffer: [protocol.inbox_capacity]connection.Incoming = undefined,
-    /// Everything the scheduler handles. Never closed.
+    /// Everything the loop handles. Never closed.
     events: Doorbell.Queue(Event),
     events_buffer: [64]Event = undefined,
-    /// The actions that the scheduler passes to the running call.
+    /// The actions that the loop passes to the running call.
     actions: tools.Actions,
     actions_buffer: [4]u8 = undefined,
     retry: RetryPolicy = .{},
@@ -133,19 +133,19 @@ pub const Core = struct {
     /// Pending `confirm` dialogs keyed by id.
     confirms: std.AutoHashMapUnmanaged(u32, *Reply) = .empty,
     confirms_lock: std.Io.Mutex = .init,
-    scheduler_task: ?std.Io.Future(void) = null,
+    loop_task: ?std.Io.Future(void) = null,
 
     const Event = union(enum) {
         message: protocol.Message,
         /// The `run_end` hooks ran.
         done,
         /// A worker's answer to a command.
-        run: Scheduler.Answer,
+        run: Loop.Answer,
         /// A turn's calls ended.
-        calls_ended: Scheduler.Returned,
-        /// A subagent waits for the scheduler to drive its run.
+        calls_ended: Loop.Returned,
+        /// A subagent waits for the loop to drive its run.
         spawn: *Spawn,
-        /// An event for the model. The scheduler owns it.
+        /// An event for the model. The loop owns it.
         wake: provider.Event,
         /// `choose` changed the selection.
         chosen,
@@ -156,42 +156,42 @@ pub const Core = struct {
         /// The `run_start` hooks ran.
         started,
         /// The `before_run_end` hooks ran and gave these prompts. The
-        /// scheduler owns them.
+        /// loop owns them.
         ending: Prompts,
-        /// A tool set the text of the activity of the run. The scheduler owns it.
+        /// A tool set the text of the activity of the run. The loop owns it.
         activity: []const u8,
         /// A worker started or ended a compaction.
         compacting: bool,
         /// A new list of models.
         models: struct { entries: []const models.Entry, full_names: []const []const u8, fallback: []const u8 },
         catalog: CatalogState,
-        /// `trigger` asks for an action by name. The scheduler owns the name.
+        /// `trigger` asks for an action by name. The loop owns the name.
         trigger: []const u8,
         /// A worker listed the saved sessions.
         sessions_listed: struct {
-            reply: Scheduler.Reply,
+            reply: Loop.Reply,
             result: union(enum) {
                 ok: []journal.Summary,
                 err: []const u8,
             },
         },
-        /// The scheduler owns the dialog.
+        /// The loop owns the dialog.
         dialog_open: struct { dialog: dialogs.Dialog, handler: DialogHandler },
         dialog_close: u32,
-        /// The ui_attach hooks ran. The scheduler owns it.
+        /// The ui_attach hooks ran. The loop owns it.
         attached: Attached,
-        /// The scheduler ends once its work ended.
+        /// The loop ends once its work ended.
         end,
         /// The function of an action ended.
         action_ended,
         /// A handler of a dialog handled its reply.
         delivered,
-        /// The connection `serial` closed. The scheduler sets `forgotten` once
+        /// The connection `serial` closed. The loop sets `forgotten` once
         /// it holds no reference to it.
         disconnected: struct { serial: u32, forgotten: *std.Io.Event },
         /// The client of connection `serial` missed messages.
         stale: u32,
-        /// What the scheduler sent to connection `serial` before its mark went out.
+        /// What the loop sent to connection `serial` before its mark went out.
         marked: u32,
     };
 
@@ -224,7 +224,7 @@ pub const Core = struct {
         }
     };
 
-    /// The scheduler passes the prompts to the taker and then sets `done`.
+    /// The loop passes the prompts to the taker and then sets `done`.
     /// Whether a catalog of models downloads that no copy stands in for.
     pub const CatalogState = union(enum) {
         idle,
@@ -513,7 +513,7 @@ pub const Core = struct {
     /// the prompts they submit. No UI is attached yet.
     pub fn start(self: *Core) !void {
         errdefer self.stop();
-        self.scheduler_task = try self.io.concurrent(Scheduler.main, .{ self, self.root.? });
+        self.loop_task = try self.io.concurrent(Loop.main, .{ self, self.root.? });
         self.root = null;
         if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
     }
@@ -636,10 +636,10 @@ pub const Core = struct {
         return connection.Connection.open(self, client, hangup);
     }
 
-    /// Returns once the scheduler holds no reference to the connection
+    /// Returns once the loop holds no reference to the connection
     /// `serial`. Runs on the task that stops the core.
     pub fn disconnect(self: *Core, closed: u32) void {
-        if (self.scheduler_task == null) return;
+        if (self.loop_task == null) return;
         var forgotten: std.Io.Event = .unset;
         self.events.putUncancelable(self.io, .{ .disconnected = .{
             .serial = closed,
@@ -663,16 +663,16 @@ pub const Core = struct {
     /// Ends the running prompt, stops the tasks and frees the prompts that
     /// wait. An attached UI must not block forever meanwhile.
     pub fn stop(self: *Core) void {
-        // While the scheduler runs, so that a report on its way can still reach it.
-        if (self.scheduler_task != null) {
+        // While the loop runs, so that a report on its way can still reach it.
+        if (self.loop_task != null) {
             if (self.jobs) |jobs| jobs.listen(null);
         }
-        // The scheduler takes the queued requests before `stop`.
+        // The loop takes the queued requests before `stop`.
         self.inbox.close(self.io);
-        if (self.scheduler_task) |*task| {
+        if (self.loop_task) |*task| {
             self.events.putUncancelable(self.io, .end) catch unreachable;
             task.await(self.io);
-            self.scheduler_task = null;
+            self.loop_task = null;
         }
     }
 
@@ -923,7 +923,7 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, open) catch unreachable;
     }
 
-    /// Whether the scheduler handles the reply of a dialog itself, at once.
+    /// Whether the loop handles the reply of a dialog itself, at once.
     pub fn native(handler: DialogHandler) bool {
         return handler.deliver == confirmReply;
     }
@@ -986,7 +986,7 @@ pub const Core = struct {
         waiter.done.set(self.io);
     }
 
-    /// Tells the scheduler that the function of an action ended.
+    /// Tells the loop that the function of an action ended.
     pub fn endedAction(self: *Core) dialogs.Ended {
         return .{ .ctx = self, .run = postActionEnded };
     }
@@ -996,7 +996,7 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .action_ended) catch unreachable;
     }
 
-    /// Tells the scheduler that a handler of a dialog handled its reply.
+    /// Tells the loop that a handler of a dialog handled its reply.
     pub fn endedDelivery(self: *Core) dialogs.Ended {
         return .{ .ctx = self, .run = postDelivered };
     }
@@ -1011,8 +1011,8 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .dialog_close = id }) catch unreachable;
     }
 
-    /// Runs the ui_attach hooks of `attach` and sends the scheduler what they
-    /// made. Runs on a task of its own, which the scheduler started.
+    /// Runs the ui_attach hooks of `attach` and sends the loop what they
+    /// made. Runs on a task of its own, which the loop started.
     pub fn attachWorker(self: *Core, attach: Attach) void {
         defer attach.deinit(self.gpa);
         const attached = self.hookAttach(attach);
@@ -1100,7 +1100,7 @@ pub const Core = struct {
     }
 
     /// Shows the output of a running call, on any task. The tool never waits
-    /// for the scheduler: output that finds the queue full is dropped.
+    /// for the loop: output that finds the queue full is dropped.
     pub fn outputSender(self: *Core) tools.Output {
         return .{ .ctx = self, .send = sendOutput };
     }
@@ -1246,7 +1246,7 @@ pub const Core = struct {
         return now;
     }
 
-    /// A subagent's session. The scheduler drives its run until it ends.
+    /// A subagent's session. The loop drives its run until it ends.
     pub const Spawn = struct {
         session: *Session,
         outcome: Outcome = .out_of_memory,
@@ -1299,7 +1299,7 @@ pub const Core = struct {
     pub const max_queued = 8;
 };
 
-/// Notices that the scheduler sends once a UI can get them.
+/// Notices that the loop sends once a UI can get them.
 pub const Notes = struct {
     arena: std.mem.Allocator,
     list: std.ArrayList(Note) = .empty,
@@ -5858,7 +5858,7 @@ test "allocation failure during a run leaks nothing" {
 
         core.out = log.sink();
         const prompt = gpa.dupe(u8, "go") catch continue;
-        // The scheduler never starts, so the root session stays with the core.
+        // The loop never starts, so the root session stays with the core.
         const root = &core.root.?;
         root.addPrompt(prompt) catch continue;
         driveRun(root) catch |err| {
@@ -7126,7 +7126,7 @@ test "before_run_end hooks continue a run a limited number of times in a row" {
     const registry = try continuingRegistry(arena, &counts, &continuer);
     var options = testOptions(&.{});
     options.registry = &registry;
-    const replies: [Scheduler.max_continues + 1]Scripted.Step = @splat(.{ .text = &.{"more"} });
+    const replies: [Loop.max_continues + 1]Scripted.Step = @splat(.{ .text = &.{"more"} });
     var harness: Harness = undefined;
     try harness.initOptions(&replies, options);
     defer harness.deinit();
@@ -7134,7 +7134,7 @@ test "before_run_end hooks continue a run a limited number of times in a row" {
     try harness.run("go");
     try testing.expectEqual(replies.len, harness.script.requests.items.len);
     try testing.expectEqual(1, counts.ends.load(.monotonic));
-    try testing.expectEqual(Scheduler.max_continues, continuer.calls.load(.monotonic));
+    try testing.expectEqual(Loop.max_continues, continuer.calls.load(.monotonic));
     try testing.expectEqual(1, harness.log.count(.notice));
 }
 
@@ -7633,7 +7633,7 @@ test "an event during a run reaches the model in the same run, after the result 
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
-    // The event reaches the scheduler while the call runs, so it joins the
+    // The event reaches the loop while the call runs, so it joins the
     // next request, or, when it comes after that, one more.
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "raise", "{}")}, .finish = .tool_calls },
