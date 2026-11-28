@@ -19,7 +19,7 @@ const ClientSink = protocol.Sink(protocol.Message, .blocking);
 const Allocator = std.mem.Allocator;
 const assert = std.debug.assert;
 
-const Core = @import("agent.zig").Core;
+const Core = @import("core.zig").Core;
 const Outbox = @import("Outbox.zig");
 const connection = @import("connection.zig");
 const Peer = connection.Peer;

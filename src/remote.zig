@@ -308,8 +308,8 @@ fn nextLine(
 const testing = std.testing;
 const helpers = @import("testing.zig");
 const models = @import("models.zig");
-const Core = @import("agent/agent.zig").Core;
-const Connection = @import("agent/agent.zig").connection.Connection;
+const Core = @import("agent/core.zig").Core;
+const Connection = @import("agent/connection.zig").Connection;
 const actions = @import("ui/actions.zig");
 
 const Requests = helpers.EventLog(Request);

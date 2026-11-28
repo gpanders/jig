@@ -19,7 +19,7 @@ const Notice = protocol.Notice;
 
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
-const Core = @import("agent.zig").Core;
+const Core = @import("core.zig").Core;
 const Run = @import("Run.zig");
 
 const assert = std.debug.assert;

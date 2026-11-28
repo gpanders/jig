@@ -33,7 +33,7 @@ pub const ClientSink = protocol.Sink(protocol.Message, .blocking);
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
 const Loop = @import("Loop.zig");
-pub const connection = @import("connection.zig");
+const connection = @import("connection.zig");
 const Session = @import("Session.zig");
 const Run = @import("Run.zig");
 

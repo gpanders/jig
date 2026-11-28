@@ -3927,7 +3927,7 @@ fn jsonArray(state_or_null: ?State) callconv(.c) c_int {
 
 const testing = std.testing;
 const helpers = @import("testing.zig");
-const Core = @import("agent/agent.zig").Core;
+const Core = @import("agent/core.zig").Core;
 
 /// A host with a registry builder. Do not move it after `init`.
 pub const TestHost = struct {

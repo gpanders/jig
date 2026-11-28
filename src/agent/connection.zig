@@ -4,7 +4,7 @@
 const std = @import("std");
 
 const protocol = @import("../protocol.zig");
-const agent = @import("agent.zig");
+const Core = @import("core.zig").Core;
 const Outbox = @import("Outbox.zig");
 
 /// The core's handle on a connection: an outbox that never blocks, and a
@@ -45,7 +45,7 @@ pub const Hangup = struct {
 };
 
 pub const Connection = struct {
-    core: *agent.Core,
+    core: *Core,
     serial: u32,
     outbox: *Outbox,
     writer: std.Io.Future(void),
@@ -55,7 +55,7 @@ pub const Connection = struct {
     /// Starts the writer of a connection to `client`. Fails when no task is
     /// free. `close` ends it.
     pub fn open(
-        core: *agent.Core,
+        core: *Core,
         client: Outbox.ClientSink,
         hangup: ?Hangup,
     ) error{ OutOfMemory, ConcurrencyUnavailable }!*Connection {
