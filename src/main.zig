@@ -1284,7 +1284,7 @@ fn findAgents(
     set: []const agents.Named,
 ) !agents.Found {
     const found = try agents.find(arena, io, try resources.expand(arena, environ, cwd, dirs));
-    return .{ .definitions = try agents.apply(arena, found.definitions, set), .notices = found.notices };
+    return agents.resolve(arena, found, set);
 }
 
 const SandboxInputs = struct {

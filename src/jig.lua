@@ -237,17 +237,22 @@ jig.context = { "AGENTS.md" }
 ---@type string[]
 jig.skills = {}
 
----@class jig.Agent
----@field description? string When to use the agent.
+---@class jig.DefaultAgent
 ---@field tools? string[] Registered tool names. Omit to use the session tools.
 ---@field model? string Model as `provider/name`. Omit to use the session model.
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Thinking level. Omit to use the session level.
 ---@field prompt? string System prompt in place of Jig's base prompt.
 
----Agents by name. `default` is the root agent and the `agent` tool's default.
----A field here overrides that field in the agent's Markdown file or in the
----built-in agent. A name with no file adds an agent.
----@type table<string, jig.Agent>
+---@class jig.Agent: jig.DefaultAgent
+---@field description string When to use the agent. Required.
+
+---@class jig.Agents: { [string]: jig.Agent }
+---@field default? jig.DefaultAgent The root agent and the `agent` tool's default.
+
+---Agents by name. A field here overrides that field in the agent's Markdown
+---file or in the built-in agent. A name with no file adds an agent. An
+---optional field that an agent leaves unset takes the value from `default`.
+---@type jig.Agents
 jig.agents = {}
 
 ---@class jig.Limits

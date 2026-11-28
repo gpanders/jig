@@ -58,6 +58,8 @@ pub const Found = struct {
 /// Loads agent definitions from Markdown files in `dirs` (priority order)
 /// plus the built-in `default` agent. Earlier duplicates shadow later ones with
 /// a notice unless both resolve to the same file. A file can override `default`.
+/// A file without a description is left out with a notice, unless it is
+/// `default`.
 pub fn find(arena: Allocator, io: Io, dirs: []const []const u8) Allocator.Error!Found {
     var definitions: std.ArrayList(Definition) = .empty;
     var notices: std.ArrayList([]const u8) = .empty;
@@ -77,7 +79,20 @@ pub fn find(arena: Allocator, io: Io, dirs: []const []const u8) Allocator.Error!
                 error.OutOfMemory => return error.OutOfMemory,
                 else => continue,
             };
-            const definition = try parse(arena, text, file_name[0 .. file_name.len - ".md".len], path, &notices);
+            var definition = try parse(arena, text, file_name[0 .. file_name.len - ".md".len], path, &notices);
+            if (definition.description.len == 0) {
+                if (!std.mem.eql(u8, definition.name, default.name)) {
+                    try notices.append(
+                        arena,
+                        try arena.print(
+                            "the agent {s} in {s} has no description; it is left out",
+                            .{ definition.name, path },
+                        ),
+                    );
+                    continue;
+                }
+                definition.description = default.description;
+            }
             const known = for (definitions.items) |other| {
                 if (std.mem.eql(u8, other.name, definition.name)) break other;
             } else null;
@@ -115,27 +130,49 @@ pub const Settings = struct {
 
 pub const Named = struct { name: []const u8, settings: Settings };
 
-/// `found` with the fields that `set` names, sorted by name. An agent that
-/// `found` lacks is added.
-pub fn apply(arena: Allocator, found: []const Definition, set: []const Named) Allocator.Error![]const Definition {
+/// The agents of `found` with the fields that `set` names, sorted by name.
+/// A name in `set` that `found` lacks adds an agent, which needs a
+/// description. Then each optional field that an agent leaves unset takes
+/// the value of the `default` agent.
+pub fn resolve(arena: Allocator, found: Found, set: []const Named) Allocator.Error!Found {
     var definitions: std.ArrayList(Definition) = .empty;
-    try definitions.appendSlice(arena, found);
+    try definitions.appendSlice(arena, found.definitions);
+    var notices: std.ArrayList([]const u8) = .empty;
+    try notices.appendSlice(arena, found.notices);
     for (set) |named| {
-        const definition = for (definitions.items) |*definition| {
+        const settings = named.settings;
+        const known = for (definitions.items) |*definition| {
             if (std.mem.eql(u8, definition.name, named.name)) break definition;
-        } else added: {
-            try definitions.append(arena, .{ .name = named.name, .description = "" });
+        } else null;
+        const definition = known orelse added: {
+            const text = settings.description orelse {
+                try notices.append(
+                    arena,
+                    try arena.print("jig.agents.{s} has no description; it is left out", .{named.name}),
+                );
+                continue;
+            };
+            try definitions.append(arena, .{ .name = named.name, .description = text });
             break :added &definitions.items[definitions.items.len - 1];
         };
-        const settings = named.settings;
         if (settings.description) |text| definition.description = text;
         if (settings.tools) |names| definition.tools = names;
         if (settings.model) |id| definition.model = id;
         if (settings.thinking) |level| definition.thinking = level;
         if (settings.prompt) |text| definition.prompt = text;
     }
+    const base = for (definitions.items) |definition| {
+        if (std.mem.eql(u8, definition.name, default.name)) break definition;
+    } else default;
+    for (definitions.items) |*definition| {
+        if (std.mem.eql(u8, definition.name, default.name)) continue;
+        if (definition.tools == null) definition.tools = base.tools;
+        if (definition.model == null) definition.model = base.model;
+        if (definition.thinking == null) definition.thinking = base.thinking;
+        if (definition.prompt.len == 0) definition.prompt = base.prompt;
+    }
     std.sort.heap(Definition, definitions.items, {}, byName);
-    return definitions.items;
+    return .{ .definitions = definitions.items, .notices = notices.items };
 }
 
 const Front = struct {
@@ -267,6 +304,7 @@ test "higher-priority agent wins, the default agent is built in unless overridde
         .{ "project/scout.md", "---\ndescription: The project's own.\n---\nLook around.\n" },
         .{ "global/scout.md", "---\ndescription: The global one.\n---\n" },
         .{ "global/a-writer.md", "---\ndescription: Writes.\n---\n" },
+        .{ "global/bare.md", "No description.\n" },
         .{ "global/notes.txt", "not an agent" },
     };
     for (files) |file| {
@@ -288,12 +326,18 @@ test "higher-priority agent wins, the default agent is built in unless overridde
     try testing.expectEqualStrings("default", found.definitions[1].name);
     try testing.expectEqualStrings("scout", found.definitions[2].name);
     try testing.expectEqualStrings("The project's own.", found.definitions[2].description);
-    try testing.expectEqual(1, found.notices.len);
+    try testing.expectEqual(2, found.notices.len);
+    try testing.expect(std.mem.find(u8, found.notices[0], "bare") != null);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "project/default.md", .data = "---\ndescription: Mine.\n---\n" });
     const replaced = try find(arena, io, dirs);
     try testing.expectEqual(3, replaced.definitions.len);
     try testing.expectEqualStrings("Mine.", replaced.definitions[1].description);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "project/default.md", .data = "Be brief.\n" });
+    const bare_default = try find(arena, io, dirs);
+    try testing.expectEqualStrings(default.description, bare_default.definitions[1].description);
+    try testing.expectEqualStrings("Be brief.", bare_default.definitions[1].prompt);
 }
 
 test "a subagent honors its tool allowlist" {
@@ -305,26 +349,36 @@ test "a subagent honors its tool allowlist" {
     try testing.expect(mayUse(&.{ "read", "agent" }, "agent"));
 }
 
-test "an agent in jig.agents sets the fields it names over its file or the built-in agent" {
+test "an agent takes the fields that jig.agents sets, then those of the default agent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const files = [_]Definition{
         default,
         .{ .name = "reviewer", .description = "Reviews.", .model = "a/b", .prompt = "Review.", .path = "/r.md" },
+        .{ .name = "scout", .description = "Looks.", .path = "/s.md" },
     };
-    const set = try apply(arena, &files, &.{
+    const resolved = try resolve(arena, .{ .definitions = &files, .notices = &.{} }, &.{
         .{ .name = "reviewer", .settings = .{ .model = "c/d" } },
-        .{ .name = "default", .settings = .{ .tools = &.{"read"} } },
+        .{ .name = "default", .settings = .{ .tools = &.{"read"}, .thinking = .high, .prompt = "Be brief." } },
         .{ .name = "helper", .settings = .{ .description = "Helps.", .prompt = "Help." } },
+        .{ .name = "nameless", .settings = .{ .model = "e/f" } },
     });
-    try testing.expectEqual(3, set.len);
+    const set = resolved.definitions;
+    try testing.expectEqual(4, set.len);
     try testing.expectEqualStrings("default", set[0].name);
     try testing.expectEqualStrings(default.description, set[0].description);
     try testing.expectEqualStrings("read", set[0].tools.?[0]);
     try testing.expectEqualStrings("helper", set[1].name);
     try testing.expectEqualStrings("Help.", set[1].prompt);
+    try testing.expectEqualStrings("read", set[1].tools.?[0]);
     try testing.expectEqualStrings("reviewer", set[2].name);
     try testing.expectEqualStrings("c/d", set[2].model.?);
     try testing.expectEqualStrings("Review.", set[2].prompt);
+    try testing.expectEqual(models.Level.high, set[2].thinking.?);
+    try testing.expectEqualStrings("scout", set[3].name);
+    try testing.expectEqualStrings("Be brief.", set[3].prompt);
+    try testing.expectEqual(null, set[3].model);
+    try testing.expectEqual(1, resolved.notices.len);
+    try testing.expect(std.mem.find(u8, resolved.notices[0], "jig.agents.nameless") != null);
 }

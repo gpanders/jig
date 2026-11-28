@@ -332,16 +332,18 @@ Read the diff and the affected files. List bugs with file names and line numbers
 ```
 
 - `name` defaults to the filename without `.md`.
-- `description` tells the model when to use the subagent.
-- `tools` accepts a comma-separated list or YAML list of registered tool names. Omit to inherit the session tools.
-- `model` and `thinking` default to the session values. If a specified `model` is unavailable, the `agent` call fails.
-- The Markdown body replaces Jig's base prompt for that subagent. An empty body keeps the base prompt.
+- `description` tells the model when to use the subagent. It is required. Jig leaves out a file without one and reports a notice.
+- `tools` accepts a comma-separated list or YAML list of registered tool names.
+- `model` and `thinking` set the model and level. If a specified `model` is unavailable, the `agent` call fails.
+- The Markdown body replaces Jig's base prompt for that subagent.
 
-Jig provides one built-in agent named `default` with the base prompt and all session tools. The session runs it as the root agent. The `agent` tool starts it when a call names no agent. Define an agent named `default` to change it. Its `tools` and body then apply to the root agent too. The root agent uses the session's model and thinking level.
+All fields except `name` and `description` are optional. An agent that leaves one unset takes the value from the `default` agent. If `default` sets none either, the agent uses all session tools, the session's model and level, and Jig's base prompt.
+
+Jig provides one built-in agent named `default` with the base prompt and all session tools. The session runs it as the root agent. The `agent` tool starts it when a call names no agent. Define an agent named `default` to change it. Its fields then apply to the root agent and to every agent that leaves them unset. It needs no description. The root agent uses the session's model and thinking level.
 
 The `agent` tool puts a short text before each task. The text tells the subagent that another agent started it and that its last reply is the result.
 
-`jig.agents` sets agents by name in `init.lua`. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field in `jig.agents` overrides that field in the agent's file or in the built-in agent. A name with no file adds an agent.
+`jig.agents` sets agents by name in `init.lua`. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field in `jig.agents` overrides that field in the agent's file or in the built-in agent. A name with no file adds an agent, which needs a `description`.
 
 ```lua
 jig.agents.default = { tools = { "read", "bash", "agent" } }
