@@ -16,14 +16,14 @@ const wire = @import("../wire.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
 const ClientSink = protocol.Sink(protocol.Message, .blocking);
+const Allocator = std.mem.Allocator;
+const assert = std.debug.assert;
 
 const Core = @import("agent.zig").Core;
 const Outbox = @import("Outbox.zig");
-const Workers = @import("Workers.zig");
 const connection = @import("connection.zig");
 const Peer = connection.Peer;
 const Session = @import("Session.zig");
-const Agents = @import("Agents.zig");
 const Run = @import("Run.zig");
 
 const Loop = @This();
@@ -130,14 +130,14 @@ const Streaming = struct {
     /// `tool_call` messages.
     calls: std.ArrayList(protocol.Message) = .empty,
 
-    fn clear(self: *Streaming, gpa: std.mem.Allocator) void {
+    fn clear(self: *Streaming, gpa: Allocator) void {
         self.thinking.clearRetainingCapacity();
         self.text.clearRetainingCapacity();
         for (self.calls.items) |call| call.deinit(gpa);
         self.calls.clearRetainingCapacity();
     }
 
-    fn deinit(self: *Streaming, gpa: std.mem.Allocator) void {
+    fn deinit(self: *Streaming, gpa: Allocator) void {
         self.clear(gpa);
         self.thinking.deinit(gpa);
         self.text.deinit(gpa);
@@ -151,6 +151,103 @@ pub const Returned = struct { agent: *Agent, session: *Session };
 
 /// A worker's answer to one of the returned session's jobs.
 pub const Answer = struct { returned: Returned, event: Run.Event };
+
+/// The agents of a tree, the root first. The first few take no heap memory,
+/// so the list can always hold the root.
+const Agents = struct {
+    const inline_count = 8;
+
+    first: [inline_count]*Agent,
+    storage: std.heap.BufferFirstAllocator,
+    list: std.ArrayList(*Agent),
+    /// The list's memory can be in `first`, so the value must stay where `init`
+    /// put it.
+    pinned: *const Agents,
+
+    /// Starts the list with the root, `first_agent`. The list takes more memory from `fallback`
+    /// once it holds more than fit inline.
+    pub fn init(self: *Agents, fallback: Allocator, first_agent: *Agent) void {
+        self.* = .{ .first = undefined, .storage = undefined, .list = .empty, .pinned = self };
+        self.storage = .init(std.mem.sliceAsBytes(&self.first), fallback);
+        self.list.ensureTotalCapacityPrecise(self.allocator(), inline_count) catch unreachable;
+        assert(self.storage.fixed_buffer_allocator.ownsPtr(@ptrCast(self.list.items.ptr)));
+        self.list.appendAssumeCapacity(first_agent);
+    }
+
+    pub fn deinit(self: *Agents) void {
+        self.list.deinit(self.allocator());
+        self.* = undefined;
+    }
+
+    pub fn root(self: *const Agents) *Agent {
+        assert(self.pinned == self);
+        return self.list.items[0];
+    }
+
+    /// All agents, the root first.
+    pub fn all(self: *const Agents) []const *Agent {
+        assert(self.pinned == self);
+        assert(self.list.items.len > 0);
+        return self.list.items;
+    }
+
+    pub fn add(self: *Agents, agent: *Agent) Allocator.Error!void {
+        assert(std.mem.findScalar(*Agent, self.list.items, agent) == null);
+        try self.list.append(self.allocator(), agent);
+    }
+
+    /// Removes `agent`, which must not be the root. The root stays first.
+    pub fn remove(self: *Agents, agent: *Agent) void {
+        assert(self.pinned == self);
+        const index = std.mem.findScalar(*Agent, self.list.items, agent).?;
+        assert(index > 0);
+        _ = self.list.swapRemove(index);
+    }
+
+    /// The only allocator for `list`. Passing any other allocator would free
+    /// memory in `first` on the heap.
+    fn allocator(self: *Agents) Allocator {
+        assert(self.pinned == self);
+        return self.storage.allocator();
+    }
+};
+
+/// The worker tasks that the loop started. Counts those that have not told
+/// the loop that they ended.
+const Workers = struct {
+    group: std.Io.Group = .init,
+    working: u32 = 0,
+
+    /// Runs `function` on a new task. Fails when no task is free. The worker
+    /// counts as working until `ended`.
+    pub fn start(
+        self: *Workers,
+        io: std.Io,
+        function: anytype,
+        args: std.meta.ArgsTuple(@TypeOf(function)),
+    ) std.Io.ConcurrentError!void {
+        try self.group.concurrent(io, function, args);
+        self.working += 1;
+    }
+
+    /// Notes that a worker told the loop that it ended.
+    pub fn ended(self: *Workers) void {
+        assert(self.working > 0);
+        self.working -= 1;
+    }
+
+    pub fn idle(self: Workers) bool {
+        return self.working == 0;
+    }
+
+    /// Waits for the workers' tasks, once each one told that it ended.
+    pub fn await(self: *Workers, io: std.Io) void {
+        assert(self.idle());
+        self.group.await(io) catch |err| switch (err) {
+            error.Canceled => unreachable,
+        };
+    }
+};
 
 /// `dialog` is a copy for the next UI that attaches.
 const OpenDialog = struct { dialog: dialogs.Dialog, handler: Core.DialogHandler };
@@ -167,14 +264,14 @@ const RunningCall = struct {
     /// The end of the call's output, for a replay.
     output: std.ArrayList(u8) = .empty,
 
-    fn deinit(self: *RunningCall, gpa: std.mem.Allocator) void {
+    fn deinit(self: *RunningCall, gpa: Allocator) void {
         gpa.free(self.id);
         actions.freeList(gpa, self.actions);
         self.output.deinit(gpa);
         self.* = undefined;
     }
 
-    fn show(self: *RunningCall, gpa: std.mem.Allocator, text: []const u8) error{OutOfMemory}!void {
+    fn show(self: *RunningCall, gpa: Allocator, text: []const u8) error{OutOfMemory}!void {
         try self.output.appendSlice(gpa, text);
         const kept = self.output.items;
         // Cuts at twice the bound, so that each chunk does not move the rest.
@@ -200,7 +297,7 @@ pub fn main(core: *Core, root: Session) void {
     };
     self.agents.init(core.gpa, &root_agent);
     defer self.agents.deinit();
-    std.debug.assert(self.display.current() == null);
+    assert(self.display.current() == null);
     defer self.streaming.deinit(core.gpa);
     defer {
         for (self.open_dialogs.items) |open| open.dialog.deinit(core.gpa);
@@ -346,7 +443,7 @@ pub fn main(core: *Core, root: Session) void {
         }
     }
     self.workers.await(core.io);
-    std.debug.assert(self.agents.all().len == 1);
+    assert(self.agents.all().len == 1);
     self.clearCalls();
     self.calls.deinit(core.gpa);
     self.nested.deinit(core.gpa);
@@ -1258,7 +1355,7 @@ fn describeSession(self: *Loop) protocol.Session {
 }
 
 /// The models that can be selected, with their levels, in `gpa`.
-fn choices(self: *Loop) std.mem.Allocator.Error![]const protocol.Session.Choice {
+fn choices(self: *Loop) Allocator.Error![]const protocol.Session.Choice {
     const gpa = self.core.gpa;
     var list: std.ArrayList(protocol.Session.Choice) = .empty;
     errdefer {
@@ -1315,8 +1412,8 @@ fn wakeHeld(self: *Loop) void {
 /// Starts a run with `prompts`. A run that `continues` the one before
 /// skips the `run_start` hooks.
 fn startRun(self: *Loop, prompts: Core.Prompts, continues: bool) void {
-    std.debug.assert(!self.running);
-    std.debug.assert(self.agents.root().run == null);
+    assert(!self.running);
+    assert(self.agents.root().run == null);
     const core = self.core;
     const gpa = core.gpa;
     self.setActivityText(null);
@@ -1475,7 +1572,7 @@ fn handOff(agent: *Agent) *Session {
 }
 
 fn restore(self: *Loop, returned: Returned) void {
-    std.debug.assert(returned.agent.session == null);
+    assert(returned.agent.session == null);
     returned.session.out = self.ownSink();
     returned.agent.session = returned.session;
 }
@@ -1542,9 +1639,9 @@ fn interruptOne(self: *Loop, agent: *Agent) void {
 fn startCalls(self: *Loop, agent: *Agent, index: u32) ?Run.Event {
     const core = self.core;
     const session = agent.session.?;
-    std.debug.assert(session.batch == null);
-    std.debug.assert(index < session.run_context.?.stream.?.kept_calls.len);
-    std.debug.assert(!core.abort.isSet());
+    assert(session.batch == null);
+    assert(index < session.run_context.?.stream.?.kept_calls.len);
+    assert(!core.abort.isSet());
     session.batch = Session.Batch.init(session, index) catch return .out_of_memory;
     const batch = &session.batch.?;
     if (session.parent == null) {
@@ -1686,8 +1783,8 @@ fn sendOwn(ctx: *anyopaque, message: protocol.Message) bool {
 }
 
 fn startCompact(self: *Loop, args_json: []const u8) bool {
-    std.debug.assert(!self.running);
-    std.debug.assert(self.agents.root().session.?.run_context == null);
+    assert(!self.running);
+    assert(self.agents.root().session.?.run_context == null);
     const core = self.core;
     const Args = struct { instructions: []const u8 = "" };
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
@@ -1893,7 +1990,7 @@ const PreparedSession = struct {
     spill: tools.Context.Spill,
     loaded: ?journal.Loaded = null,
 
-    fn deinit(self: *PreparedSession, gpa: std.mem.Allocator, io: std.Io) void {
+    fn deinit(self: *PreparedSession, gpa: Allocator, io: std.Io) void {
         if (self.loaded) |loaded| loaded.deinit(gpa);
         gpa.free(self.spill.sub_path);
         gpa.free(self.spill.path);
@@ -2225,7 +2322,7 @@ fn finishSessionSwitch(self: *Loop, selection_changed: ?Core.Selection, unknown_
     self.publish();
 }
 
-fn spillFor(gpa: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, id: []const u8) !tools.Context.Spill {
+fn spillFor(gpa: Allocator, io: std.Io, dir: std.Io.Dir, id: []const u8) !tools.Context.Spill {
     var buffer: [std.fs.max_path_bytes]u8 = undefined;
     const sub_path = try std.Io.Dir.path.join(gpa, &.{ id, "output" });
     errdefer gpa.free(sub_path);
@@ -2292,7 +2389,7 @@ fn unsubscribe(self: *Loop, serial: u32) void {
 }
 
 fn endSubscriptions(self: *Loop) void {
-    std.debug.assert(self.subscribers.items.len == 0);
+    assert(self.subscribers.items.len == 0);
     if (self.subscribed) |id| self.core.gpa.free(id);
     self.subscribed = null;
 }
@@ -2330,4 +2427,55 @@ fn keepUnseen(self: *Loop, notice: Notice) void {
 fn sendNotice(self: *Loop, kind: Notice.Kind, text: []const u8) void {
     const copy = self.core.gpa.dupe(u8, text) catch return;
     self.send(.{ .notice = .{ .kind = kind, .text = copy } });
+}
+
+const testing = std.testing;
+
+test "the root takes no heap memory" {
+    var root_agent: Agent = .{ .session = null };
+    var agents: Agents = undefined;
+    agents.init(testing.failing_allocator, &root_agent);
+    defer agents.deinit();
+    try testing.expectEqual(&root_agent, agents.root());
+}
+
+test "the root stays first when subagents are removed" {
+    var nodes: [20]Agent = @splat(.{ .session = null });
+    var agents: Agents = undefined;
+    agents.init(testing.allocator, &nodes[0]);
+    defer agents.deinit();
+    for (nodes[1..]) |*node| try agents.add(node);
+    try testing.expectEqual(nodes.len, agents.all().len);
+
+    agents.remove(&nodes[1]);
+    agents.remove(&nodes[19]);
+    agents.remove(&nodes[7]);
+    try testing.expectEqual(nodes.len - 3, agents.all().len);
+    try testing.expectEqual(&nodes[0], agents.root());
+}
+
+test "a full inline list reports running out of memory" {
+    var nodes: [9]Agent = @splat(.{ .session = null });
+    var agents: Agents = undefined;
+    agents.init(testing.failing_allocator, &nodes[0]);
+    defer agents.deinit();
+    for (nodes[1..8]) |*node| try agents.add(node);
+    try testing.expectError(error.OutOfMemory, agents.add(&nodes[8]));
+    try testing.expectEqual(8, agents.all().len);
+}
+
+fn work(done: *std.Io.Event) void {
+    done.set(testing.io);
+}
+
+test "a worker counts as working until it tells that it ended" {
+    var workers: Workers = .{};
+    var done: std.Io.Event = .unset;
+    try workers.start(testing.io, work, .{&done});
+    try testing.expect(!workers.idle());
+    try done.wait(testing.io);
+    try testing.expect(!workers.idle());
+    workers.ended();
+    try testing.expect(workers.idle());
+    workers.await(testing.io);
 }

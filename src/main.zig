@@ -2405,10 +2405,8 @@ test {
     _ = @import("agent/agent.zig");
     _ = @import("agent/Outbox.zig");
     _ = @import("agent/Loop.zig");
-    _ = @import("agent/Workers.zig");
     _ = @import("agent/Doorbell.zig");
     _ = @import("agent/Run.zig");
-    _ = @import("agent/Agents.zig");
     _ = @import("child.zig");
     _ = @import("denials.zig");
     _ = @import("compaction.zig");
