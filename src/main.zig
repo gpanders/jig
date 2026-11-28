@@ -350,7 +350,10 @@ const SessionEnv = struct {
     prompt_source: *system_prompt.Source,
     agent_kinds: *subagents.Agents,
     skill_specs: []const []const u8,
-    agent_specs: []const []const u8,
+    /// Where agent files are, highest priority first.
+    agent_dirs: []const []const u8,
+    /// The agents that `init.lua` set.
+    agent_settings: []const subagents.Named,
     fake: *providers.fake.Fake,
     arena: std.heap.ArenaAllocator,
     agents_arena: std.heap.ArenaAllocator,
@@ -391,10 +394,13 @@ const SessionEnv = struct {
         if (cwd_changed) {
             next_agents_arena = .init(self.gpa);
             const agents_alloc = next_agents_arena.?.allocator();
-            const found = try subagents.find(
+            const found = try findAgents(
                 agents_alloc,
                 self.io,
-                try resources.expand(agents_alloc, self.environ, owned_cwd, self.agent_specs),
+                self.environ,
+                owned_cwd,
+                self.agent_dirs,
+                self.agent_settings,
             );
             next_agents_text = try subagents.section(arena, found.definitions);
             next_agent_defs = try subagentPrompts(agents_alloc, found.definitions);
@@ -938,7 +944,6 @@ pub fn main(init: std.process.Init) !void {
     const defaults: extension.Host.Settings = .{
         .context = &context.default_names,
         .skills = try skills.defaults(arena, init.environ_map, config_dir),
-        .agents = try subagents.defaults(arena, init.environ_map, config_dir),
         .providers = config.builtin_providers,
         .auth = &auth.default_sources,
         .thinking = models.default_level,
@@ -1161,11 +1166,8 @@ pub fn main(init: std.process.Init) !void {
     const found_skills = try skills.find(arena, io, &skill_cache, skill_dirs);
     for (found_skills.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
-    const found_agents = try subagents.find(
-        arena,
-        io,
-        try resources.expand(arena, init.environ_map, cwd, settings.agents),
-    );
+    const agent_dirs = try subagents.defaults(arena, init.environ_map, config_dir);
+    const found_agents = try findAgents(arena, io, init.environ_map, cwd, agent_dirs, settings.agents);
     for (found_agents.notices) |text| try notices.append(arena, .{ .kind = .err, .text = text });
 
     var context_cache: FileCache = .{ .gpa = gpa };
@@ -1196,7 +1198,8 @@ pub fn main(init: std.process.Init) !void {
         .prompt_source = &prompt_source,
         .agent_kinds = &agent_kinds,
         .skill_specs = settings.skills,
-        .agent_specs = settings.agents,
+        .agent_dirs = agent_dirs,
+        .agent_settings = settings.agents,
         .fake = &fake,
         .arena = .init(gpa),
         .agents_arena = .init(gpa),
@@ -1269,6 +1272,19 @@ fn spillFor(arena: std.mem.Allocator, io: std.Io, dir: std.Io.Dir, id: []const u
     const sub_path = try std.Io.Dir.path.join(arena, &.{ id, "output" });
     const path = try std.Io.Dir.path.join(arena, &.{ buffer[0..try dir.realPath(io, &buffer)], sub_path });
     return .{ .dir = dir, .sub_path = sub_path, .path = path };
+}
+
+/// The agents in the files of `dirs`, with the fields that `set` names.
+fn findAgents(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    environ: *const std.process.Environ.Map,
+    cwd: []const u8,
+    dirs: []const []const u8,
+    set: []const subagents.Named,
+) !subagents.Found {
+    const found = try subagents.find(arena, io, try resources.expand(arena, environ, cwd, dirs));
+    return .{ .definitions = try subagents.apply(arena, found.definitions, set), .notices = found.notices };
 }
 
 /// `definitions` with the base of the system prompt of each: the prompt of
@@ -3486,7 +3502,8 @@ test "SessionEnv keeps subagent definitions alive across a second same-cwd sessi
         .prompt_source = &prompt_source,
         .agent_kinds = &agent_kinds,
         .skill_specs = &.{},
-        .agent_specs = &.{".jig/agents"},
+        .agent_dirs = &.{".jig/agents"},
+        .agent_settings = &.{},
         .fake = &fake,
         .arena = .init(testing.allocator),
         .agents_arena = .init(testing.allocator),

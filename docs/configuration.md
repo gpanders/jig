@@ -11,7 +11,7 @@ table.insert(jig.context, "CLAUDE.md")
 jig.prompt.tests = "Run the tests before reporting a change as complete."
 ```
 
-Structured settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.compaction`, `jig.subagents`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.context`, `jig.skills`, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.compaction` or `jig.subagents` resets it to its defaults.
+Structured settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.agents`, `jig.compaction`, `jig.subagents`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.context`, `jig.skills`, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.compaction` or `jig.subagents` resets it to its defaults.
 
 Place extensions in separate `.lua` modules and load them with `require`:
 
@@ -285,20 +285,19 @@ jig.prompt.tests = "Run `zig build test` before reporting a change as complete."
 
 ## Skills and subagents
 
-Jig searches directories in `jig.skills` and `jig.agents` in order. The first match for a given name wins. Entries may be absolute paths, paths starting with `~/`, or paths relative to the working directory.
+Jig searches these directories in order. The first match for a given name wins.
 
-| Priority | Default `jig.skills` | Default `jig.agents` |
+| Priority | Default `jig.skills` | Subagent directories |
 | --- | --- | --- |
 | 1 | `.agents/skills` | `.agents/agents` |
 | 2 | `$XDG_DATA_HOME/jig/skills` | `$XDG_DATA_HOME/jig/agents` |
 | 3 | `$XDG_CONFIG_HOME/jig/skills` | `$XDG_CONFIG_HOME/jig/agents` |
 | 4 | `~/.agents/skills` | `~/.agents/agents` |
 
-Default data and configuration directories are `~/.local/share` and `~/.config`. Prepend a directory to give it higher priority:
+Default data and configuration directories are `~/.local/share` and `~/.config`. Entries in `jig.skills` may be absolute paths, paths starting with `~/`, or paths relative to the working directory. Prepend a directory to give it higher priority:
 
 ```lua
 table.insert(jig.skills, 1, "~/work/skills")
-table.insert(jig.agents, 1, "~/work/agents")
 ```
 
 ### Skills
@@ -339,6 +338,17 @@ Read the diff and the affected files. List bugs with file names and line numbers
 - The Markdown body replaces Jig's default opening prompt for that subagent. An empty body keeps the default prompt.
 
 Jig provides one built-in subagent named `general` with all session tools. Define a subagent named `general` to replace it.
+
+`jig.agents` sets subagents by name in `init.lua`. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field set in `jig.agents` replaces the same field of the file or of the built-in subagent. A name with no file adds a subagent.
+
+```lua
+jig.agents.general = { model = "local-llm/qwen" }
+jig.agents.reviewer = {
+  description = "Review a change for bugs.",
+  tools = { "read", "bash" },
+  prompt = "List bugs with file names and line numbers.",
+}
+```
 
 | Field in `jig.subagents` | Default | Description |
 | --- | --- | --- |

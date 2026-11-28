@@ -210,6 +210,41 @@ pub fn find(arena: Allocator, io: Io, dirs: []const []const u8) Allocator.Error!
     return .{ .definitions = definitions.items, .notices = notices.items };
 }
 
+/// An agent as `jig.agents` sets it. A null field keeps the value from the
+/// agent's file or from the built-in agent.
+pub const Settings = struct {
+    description: ?[]const u8 = null,
+    tools: ?[]const []const u8 = null,
+    model: ?[]const u8 = null,
+    thinking: ?models.Level = null,
+    prompt: ?[]const u8 = null,
+};
+
+pub const Named = struct { name: []const u8, settings: Settings };
+
+/// `found` with the fields that `set` names, sorted by name. An agent that
+/// `found` lacks is added.
+pub fn apply(arena: Allocator, found: []const Definition, set: []const Named) Allocator.Error![]const Definition {
+    var definitions: std.ArrayList(Definition) = .empty;
+    try definitions.appendSlice(arena, found);
+    for (set) |named| {
+        const definition = for (definitions.items) |*definition| {
+            if (std.mem.eql(u8, definition.name, named.name)) break definition;
+        } else added: {
+            try definitions.append(arena, .{ .name = named.name, .description = "" });
+            break :added &definitions.items[definitions.items.len - 1];
+        };
+        const settings = named.settings;
+        if (settings.description) |text| definition.description = text;
+        if (settings.tools) |names| definition.tools = names;
+        if (settings.model) |id| definition.model = id;
+        if (settings.thinking) |level| definition.thinking = level;
+        if (settings.prompt) |text| definition.prompt = text;
+    }
+    std.sort.heap(Definition, definitions.items, {}, byName);
+    return definitions.items;
+}
+
 const Front = struct {
     name: ?[]const u8 = null,
     description: ?[]const u8 = null,
@@ -376,4 +411,28 @@ test "a subagent honors its tool allowlist" {
     try testing.expect(!mayUse(&.{"read"}, "bash"));
     try testing.expect(!mayUse(&.{"read"}, tool_name));
     try testing.expect(mayUse(&.{ "read", tool_name }, tool_name));
+}
+
+test "an agent in jig.agents sets the fields it names over its file or the built-in agent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files = [_]Definition{
+        general,
+        .{ .name = "reviewer", .description = "Reviews.", .model = "a/b", .prompt = "Review.", .path = "/r.md" },
+    };
+    const set = try apply(arena, &files, &.{
+        .{ .name = "reviewer", .settings = .{ .model = "c/d" } },
+        .{ .name = "general", .settings = .{ .tools = &.{"read"} } },
+        .{ .name = "helper", .settings = .{ .description = "Helps.", .prompt = "Help." } },
+    });
+    try testing.expectEqual(3, set.len);
+    try testing.expectEqualStrings("general", set[0].name);
+    try testing.expectEqualStrings(general.description, set[0].description);
+    try testing.expectEqualStrings("read", set[0].tools.?[0]);
+    try testing.expectEqualStrings("helper", set[1].name);
+    try testing.expectEqualStrings("Help.", set[1].prompt);
+    try testing.expectEqualStrings("reviewer", set[2].name);
+    try testing.expectEqualStrings("c/d", set[2].model.?);
+    try testing.expectEqualStrings("Review.", set[2].prompt);
 }

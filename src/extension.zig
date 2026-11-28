@@ -535,8 +535,8 @@ pub const Host = struct {
         context: []const []const u8 = &.{},
         /// The places of skills, highest priority first.
         skills: []const []const u8 = &.{},
-        /// The places of agents, highest priority first.
-        agents: []const []const u8 = &.{},
+        /// The agents that `init.lua` set, sorted by name.
+        agents: []const subagents.Named = &.{},
         /// Null: no sandbox.
         sandbox: ?sandbox.Spec = null,
         providers: []const config.ProviderEntry = &.{},
@@ -570,7 +570,7 @@ pub const Host = struct {
             c.lua_setfield(state, -2, "context");
             pushList(state, self.settings.skills);
             c.lua_setfield(state, -2, "skills");
-            pushList(state, self.settings.agents);
+            c.lua_createtable(state, 0, 0);
             c.lua_setfield(state, -2, "agents");
             c.lua_createtable(state, 0, 0);
             c.lua_setfield(state, -2, "prompt");
@@ -803,6 +803,11 @@ pub const Host = struct {
                         readSources(state, self.arena, index),
                     []const []const u8 => field.* = readList(state, self.arena, index, kind) orelse
                         lua.raise(state, who ++ " must be a list of strings", .{}),
+                    []const subagents.Named => field.* = switch (kind) {
+                        c.LUA_TNIL => &.{},
+                        c.LUA_TTABLE => readAgents(state, self.arena, index),
+                        else => lua.raise(state, who ++ " must be a table of agents by name", .{}),
+                    },
                     []const mcp.Server => field.* = if (kind == c.LUA_TNIL)
                         &.{}
                     else
@@ -832,6 +837,25 @@ pub const Host = struct {
         }
         c.lua_settop(state, -2);
         return spec;
+    }
+
+    /// The table of agents at `index`, sorted by name.
+    fn readAgents(state: State, arena: Allocator, index: c_int) []const subagents.Named {
+        var agents: std.ArrayList(subagents.Named) = .empty;
+        c.lua_pushnil(state);
+        while (c.lua_next(state, index) != 0) : (c.lua_settop(state, -2)) {
+            const name = keyAt(state, arena, -2, "jig.agents");
+            const who = arena.print("jig.agents.{s}", .{name}) catch outOfMemory(state);
+            if (c.lua_type(state, -1) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
+            const settings = readAt(state, subagents.Settings, arena, c.lua_gettop(state), who);
+            agents.append(arena, .{ .name = name, .settings = settings }) catch outOfMemory(state);
+        }
+        std.sort.heap(subagents.Named, agents.items, {}, struct {
+            fn lessThan(_: void, a: subagents.Named, b: subagents.Named) bool {
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.lessThan);
+        return agents.items;
     }
 
     /// The table of commands at `index`, sorted by name.
@@ -5787,6 +5811,33 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         try testing.expectEqual(0, failed.mcp.len);
         try testing.expect(std.mem.find(u8, t.lastNotice(), case[1]) != null);
     }
+}
+
+test "jig.agents reads agents by name" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.host.setSettings(.{});
+    try t.loadClean(
+        \\assert(next(jig.agents) == nil)
+        \\jig.agents.reviewer = { description = "Reviews.", tools = { "read" }, thinking = "high" }
+        \\jig.agents.general = { model = "local/qwen" }
+    );
+    const read = try t.host.readSettings(t.dir.arena(), .{});
+    try testing.expectEqual(0, t.host.notices.items.len);
+    try testing.expectEqual(2, read.agents.len);
+    try testing.expectEqualStrings("general", read.agents[0].name);
+    try testing.expectEqualStrings("local/qwen", read.agents[0].settings.model.?);
+    try testing.expectEqual(null, read.agents[0].settings.tools);
+    const reviewer = read.agents[1];
+    try testing.expectEqualStrings("reviewer", reviewer.name);
+    try testing.expectEqualStrings("Reviews.", reviewer.settings.description.?);
+    try testing.expectEqualStrings("read", reviewer.settings.tools.?[0]);
+    try testing.expectEqual(models.Level.high, reviewer.settings.thinking.?);
+
+    try t.loadClean("jig.agents.bad = { color = 1 }");
+    _ = try t.host.readSettings(t.dir.arena(), .{});
+    try testing.expect(std.mem.find(u8, t.lastNotice(), "jig.agents.bad") != null);
 }
 
 test "jig.subagents reads its default and a new limit" {
