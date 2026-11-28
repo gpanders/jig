@@ -333,23 +333,6 @@ jig.providers = {}
 ---@type table<string, jig.Auth>
 jig.auth = { ["workers-ai"] = { env = "CLOUDFLARE_API_TOKEN" }, ["cloudflare-ai-gateway"] = { env = "CLOUDFLARE_API_TOKEN" } }
 
----Model selection: `"provider/name"`, or bare `"name"` when unambiguous. In
----init.lua, sets the starting model for new sessions unless
----`jig.agents.default.model` is set. When empty or
----unavailable, Jig uses the first usable model by provider and name. At
----runtime, returns the active model (or `""` when none is usable). Assigning
----selects a model and raises an error if unknown.
----@type string
-jig.model = ""
-
----Thinking level. If the active model does not support the requested level,
----Jig selects the next higher supported level, or the highest lower level if
----none is higher. `jig.agents.default.thinking` takes its place at the start
----of a new session. Reading returns the active level. Writing at runtime
----raises an error when no model is usable.
----@type "off"|"low"|"medium"|"high"|"max"
-jig.thinking = "medium"
-
 ---Values for UIs to show, by name. Assigning a name sends its value to every
 ---UI. A value is any value that `jig.json.encode` accepts. Assigning nil
 ---removes it. A change inside a table value is not sent until the name is

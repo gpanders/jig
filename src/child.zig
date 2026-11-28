@@ -1264,10 +1264,10 @@ test "built jig runs init.lua defaults, notices and hooks" {
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/words.lua", .data = "return { ended = 'the run ended' }" });
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\local words = require("words")
-        \\jig.model = "fake"
+        \\jig.agents.default = { model = "fake" }
         \\jig.providers["local"] = { url = "http://127.0.0.1:9/v1", models = { small = {} } }
         \\jig.notify("loaded")
-        \\jig.on("run_end", function() jig.notify(words.ended); jig.model = "local/small" end)
+        \\jig.on("run_end", function(ctx) jig.notify(words.ended); ctx.select({ model = "local/small" }) end)
         \\jig.on("tool_call", function(_, call) return "no " .. call.name end)
         \\error("the rest is skipped")
     });
@@ -1438,7 +1438,7 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
-        \\jig.model = "fake"
+        \\jig.agents.default = { model = "fake" }
         \\jig.on("ui_attach", function(_, ui)
         \\  ui.options.footer = { { ui.options.footer[1][1] .. " changed" } }
         \\end)
@@ -1612,7 +1612,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     const root = try arena.dupe(u8, buffer[0..try tmp.dir.realPath(io, &buffer)]);
     const work = try Io.Dir.path.join(arena, &.{ root, "work" });
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data = try arena.print(
-        \\jig.model = "fake"
+        \\jig.agents.default = {{ model = "fake" }}
         \\jig.sandbox = {{
         \\  write = {{ allow = {{ "{0s}" }}, deny = {{ "{0s}/guarded" }} }},
         \\  commands = {{
@@ -1699,7 +1699,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
-        \\jig.model = "fake"
+        \\jig.agents.default = { model = "fake" }
         \\jig.sandbox = { write = { deny = { ".", "" } } }
         \\jig.on("before_request", function(_, event)
         \\  if event.prompt.jig.sandbox[1]:find("- Writes are not allowed below: ", 1, true) then
@@ -1832,7 +1832,7 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
-        \\jig.model = "fake"
+        \\jig.agents.default = { model = "fake" }
         \\jig.prompt.project = "Rules of the project."
         \\jig.on("before_request", function(_, event)
         \\  jig.notify(event.prompt.jig.sandbox and "sandbox" or "none")
@@ -1898,7 +1898,7 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
-        \\jig.model = "fake"
+        \\jig.agents.default = { model = "fake" }
         \\jig.on("before_request", function(_, event)
         \\  local section = jig.paths.docs .. ": start with index.md"
         \\  jig.notify(event.prompt.jig.docs[1]:find(section, 1, true) and "docs" or "no docs")
@@ -1969,7 +1969,7 @@ test "built jig includes context files and skills in prompt and warns on duplica
         .{ "data/jig/skills/demo/SKILL.md", "---\nname: demo\ndescription: The data one.\n---\n" },
         .{
             "config/jig/init.lua",
-            \\jig.model = "fake"
+            \\jig.agents.default = { model = "fake" }
             \\table.insert(jig.resources.context, "NOTES.md")
             \\jig.on("before_request", function(_, event)
             \\  local text = event.prompt.jig.context[1] .. event.prompt.jig.skills[1]

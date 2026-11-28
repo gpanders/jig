@@ -5,8 +5,7 @@
 Jig loads `$XDG_CONFIG_HOME/jig/init.lua` (default: `~/.config/jig/init.lua`) on startup. Settings are fields on the global `jig` table, initialized to their defaults. Edit them with Lua and restart Jig to apply startup settings.
 
 ```lua
-jig.model = "local-llm/qwen"
-jig.thinking = "high"
+jig.agents.default = { model = "local-llm/qwen", thinking = "high" }
 table.insert(jig.resources.context, "CLAUDE.md")
 jig.prompt.tests = "Run the tests before reporting a change as complete."
 ```
@@ -40,24 +39,23 @@ To read or write files or run commands from an extension, use the [library](libr
 ## Model and thinking
 
 ```lua
-jig.model = "local-llm/qwen"
-jig.thinking = "medium"
+jig.agents.default = { model = "local-llm/qwen", thinking = "medium" }
 ```
 
-Identify a model as `provider/name`. A bare `name` works when it is unambiguous. If one configured model and one or more catalog models share a bare name, the configured model wins.
+The `model` and `thinking` of the [`default` agent](#subagents) set the model and level that a new session starts with. Identify a model as `provider/name`. A bare `name` works when it is unambiguous. If one configured model and one or more catalog models share a bare name, the configured model wins.
 
 Jig chooses the starting model in this order:
 
 1. `--model` on the command line
 2. Saved session selection (when resuming)
-3. `jig.model` in `init.lua`
+3. `model` of the `default` agent
 4. First usable model, sorted by provider and model name
 
 If a requested model cannot be used, Jig reports the reason and uses the next source. If no model is usable, Jig cannot send requests until a catalog supplies one.
 
 Thinking levels are `off`, `low`, `medium` (default), `high`, and `max`. If a model does not support the requested level, Jig selects the next higher supported level. If no higher level is supported, Jig selects the highest lower level. A model without thinking uses `off`.
 
-During a session, read `jig.model` and `jig.thinking` to get the active selection. Assign to either field to change the selection for subsequent requests. Reading `jig.model` returns `""` when no model is usable. Assigning an unknown model, or assigning `jig.thinking` when no model is usable, raises an error.
+During a session, a callback reads the selection of its agent from `ctx.model` and `ctx.thinking`. It changes the selection with `ctx.select`. See [Callback context](tools-and-hooks.md#callback-context).
 
 ## Providers
 
@@ -77,7 +75,7 @@ jig.providers["local-llm"] = {
     qwen = { id = "qwen3-coder", context_window = 131072 },
   },
 }
-jig.model = "local-llm/qwen"
+jig.agents.default = { model = "local-llm/qwen" }
 ```
 
 ### Provider fields
@@ -339,7 +337,7 @@ Read the diff and the affected files. List bugs with file names and line numbers
 
 All fields except `name` and `description` are optional. An agent that leaves one unset takes the value that its parent agent has when the agent starts. The parent's model and level are the ones it runs with at that time. The root agent has no parent. For a field that it leaves unset, it uses all session tools, the session's model and level, or Jig's base prompt.
 
-Jig provides one built-in agent named `default` with the base prompt and all session tools. The session runs it as the root agent. The `agent` tool starts it when a call names no agent. Define an agent named `default` to change it. Its fields then apply to the root agent. It needs no description. Its `model` and `thinking` set the model and level that a new session starts with, in place of `jig.model` and `jig.thinking`. A model picked while the session runs replaces them. A switch to a session in another directory uses that directory's `default` when the session has no saved model and level.
+Jig provides one built-in agent named `default` with the base prompt and all session tools. The session runs it as the root agent. The `agent` tool starts it when a call names no agent. Define an agent named `default` to change it. Its fields then apply to the root agent. It needs no description. Its `model` and `thinking` set the model and level that a new session starts with. A model picked while the session runs replaces them. A switch to a session in another directory uses that directory's `default` when the session has no saved model and level.
 
 The `agent` tool puts a short text before each task. The text tells the subagent that another agent started it and that its last reply is the result.
 

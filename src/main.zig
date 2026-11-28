@@ -256,7 +256,6 @@ fn loadMcpSettings(
     const defaults: extension.Host.Settings = .{
         .providers = config.builtin_providers,
         .auth = &auth.default_sources,
-        .thinking = models.default_level,
     };
     try lua_host.setSettings(defaults);
     try lua_host.loadSource(init_source, "@init.lua");
@@ -975,7 +974,6 @@ pub fn main(init: std.process.Init) !void {
         },
         .providers = config.builtin_providers,
         .auth = &auth.default_sources,
-        .thinking = models.default_level,
     };
     var settings = defaults;
 
@@ -1035,8 +1033,6 @@ pub fn main(init: std.process.Init) !void {
     var loaded = try config.build(arena, .{
         .providers = catalogs.merged,
         .credentials = known.credentials,
-        .model = settings.model,
-        .level = settings.thinking,
     }, init.environ_map);
     catalogs.loaded = &loaded;
     if (known.notice) |text| try problems.append(arena, .{ .source = .credentials, .text = text });
@@ -1120,11 +1116,11 @@ pub fn main(init: std.process.Init) !void {
     const found_agents = try findAgents(arena, io, init.environ_map, cwd, agent_dirs, settings.agents);
     for (found_agents.notices) |text| try problems.append(arena, .{ .source = .agents, .text = text });
 
-    // A flag wins over the session, the session over the default agent, and
-    // the default agent over jig.model.
+    // A flag wins over the session, and the session over the default agent.
     const root_agent = found_agents.root;
-    var name: []const u8 = root_agent.model orelse loaded.model;
-    var level = root_agent.thinking orelse loaded.level;
+    var name: []const u8 = root_agent.model orelse "";
+    catalogs.model = name;
+    var level = root_agent.thinking orelse models.default_level;
     if (earlier) |earlier_session| {
         if (earlier_session.selection) |selection| {
             level = selection.level;
@@ -1583,8 +1579,8 @@ const Catalogs = struct {
     /// The providers with the models of the copies, for `config.build`.
     merged: []config.ProviderEntry,
     credentials: []const config.Credential,
-    model: []const u8,
-    level: models.Level,
+    /// The model of a session whose model a new list of models drops.
+    model: []const u8 = "",
     /// For each entry of `given` with a catalog.
     states: []State,
     /// Set before the core starts.
@@ -1631,8 +1627,6 @@ const Catalogs = struct {
             .given = settings.providers,
             .merged = try arena.dupe(config.ProviderEntry, settings.providers),
             .credentials = credentials,
-            .model = settings.model,
-            .level = settings.thinking,
             .states = &.{},
             .kept = .init(gpa),
         };
@@ -1859,7 +1853,7 @@ const Catalogs = struct {
         };
         const built = try config.build(
             arena,
-            .{ .providers = entries, .credentials = self.credentials, .model = self.model, .level = self.level },
+            .{ .providers = entries, .credentials = self.credentials },
             self.env,
         );
         const list = try std.mem.concat(
@@ -2904,14 +2898,14 @@ test "fetched catalog updates running agent and caches copy for next start" {
     defer server.deinit();
     const settings: extension.Host.Settings = .{
         .providers = &.{.{ .name = "mock", .url = server.url(), .catalog = .{ .url = "models" } }},
-        .model = "mock/m1",
     };
     var notices: std.ArrayList(protocol.Notice) = .empty;
 
     var catalogs: Catalogs = undefined;
     try catalogs.init(testing.allocator, arena, testing.io, &env, null, &settings, &.{}, &notices);
     defer catalogs.deinit();
-    var loaded = try config.build(arena, .{ .providers = catalogs.merged, .model = settings.model }, &env);
+    catalogs.model = "mock/m1";
+    var loaded = try config.build(arena, .{ .providers = catalogs.merged }, &env);
     catalogs.loaded = &loaded;
     try catalogs.addPending(arena, &loaded, "mock/m1");
     try testing.expect(loaded.models[0].pending);
@@ -2982,7 +2976,6 @@ const CatalogTest = struct {
                 config.ProviderEntry,
                 &.{.{ .name = "mock", .url = self.server.url(), .catalog = .{ .url = "models" }, .models = &given }},
             ),
-            .model = "mock/s1",
         };
         self.notices = .empty;
         try self.catalogs.init(
@@ -2995,11 +2988,8 @@ const CatalogTest = struct {
             &.{},
             &self.notices,
         );
-        self.loaded = try config.build(
-            arena,
-            .{ .providers = self.catalogs.merged, .model = self.settings.model },
-            &self.env,
-        );
+        self.catalogs.model = "mock/s1";
+        self.loaded = try config.build(arena, .{ .providers = self.catalogs.merged }, &self.env);
         self.catalogs.loaded = &self.loaded;
         const name = if (copy == null) "mock/late" else "mock/s1";
         try self.catalogs.addPending(arena, &self.loaded, name);

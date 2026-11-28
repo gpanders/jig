@@ -19,4 +19,4 @@ jig.auth["local-llm"] = {
 }
 
 -- To start with this model:
--- jig.model = "local-llm/qwen"
+-- jig.agents.default = { model = "local-llm/qwen" }

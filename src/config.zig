@@ -120,10 +120,6 @@ pub const Input = struct {
     providers: []const ProviderEntry = builtin_providers,
     /// A provider without one sends no token.
     credentials: []const Credential = &.{},
-    /// The model that a new session starts with. Empty for none.
-    model: []const u8 = "",
-    /// The reasoning level that a new session starts with.
-    level: models.Level = models.default_level,
 };
 
 /// The name that jig keeps for its scripted provider.
@@ -154,8 +150,6 @@ pub const Provider = struct {
 };
 
 pub const Config = struct {
-    model: []const u8,
-    level: models.Level,
     /// The models of all providers, also of the ones that cannot be used.
     models: []const models.Entry,
     /// Only the providers that can be used.
@@ -342,8 +336,6 @@ pub fn build(
         }
     }
     return .{
-        .model = input.model,
-        .level = input.level,
         .models = entries.items,
         .providers = usable.items,
         .unavailable = unavailable.items,
@@ -687,14 +679,12 @@ const builtin_credentials = [_]Credential{
     .{ .provider = "cloudflare-ai-gateway", .token = "secret" },
 };
 
-test "built-in config provides Workers AI models with no default selection" {
+test "built-in config provides Workers AI models" {
     var fixture: Fixture = undefined;
     try fixture.init(&cloudflare);
     defer fixture.deinit();
     const built = try fixture.build(.{ .credentials = &builtin_credentials });
 
-    try testing.expectEqualStrings("", built.model);
-    try testing.expectEqual(models.Level.medium, built.level);
     try testing.expectEqual(0, built.notices.len);
 
     const deepseek = built.models[models.indexOf(built.models, "workers-ai/deepseek-v4.1-flash").?];
@@ -817,8 +807,6 @@ test "providers and models sort by name while allowing duplicate model names acr
     try fixture.init(&.{.{ "LOCAL_KEY", "k" }});
     defer fixture.deinit();
     const built = try fixture.build(.{
-        .model = "local/qwen",
-        .level = .high,
         .providers = &.{
             .{
                 .name = "local",
@@ -847,8 +835,6 @@ test "providers and models sort by name while allowing duplicate model names acr
         .credentials = &.{.{ .provider = "local", .token = "plain" }},
     });
     try testing.expectEqual(0, built.notices.len);
-    try testing.expectEqualStrings("local/qwen", built.model);
-    try testing.expectEqual(models.Level.high, built.level);
 
     try testing.expectEqual(3, built.models.len);
     try testing.expectEqualStrings("gateway", built.models[0].provider);
