@@ -692,10 +692,8 @@ const Dialogs = struct {
     }
 };
 
-pub fn main(core: *Core, root: Session) void {
-    var root_session = root;
-    defer root_session.deinit();
-    var root_agent: Agent = .{ .session = &root_session };
+pub fn main(core: *Core, root: *Session) void {
+    var root_agent: Agent = .{ .session = root };
     var buffer: [Core.max_queued][]const u8 = undefined;
     var self: Loop = .{
         .core = core,
@@ -784,9 +782,7 @@ pub fn main(core: *Core, root: Session) void {
             },
             .wake => |event| self.wake(event),
             .chosen => {
-                const selected = self.selection();
-                self.core.wanted_level = selected.wanted;
-                self.announce(selected);
+                self.announce(self.selection());
                 self.checkModelAgain();
             },
             .rebound => {
@@ -1280,7 +1276,6 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         .set_thinking => |level| {
             const current = self.selection();
             if (current.isNone()) return self.fail(reply, .no_model);
-            self.core.wanted_level = level;
             const entry = &self.core.models[current.model];
             self.select(
                 reply,
@@ -1313,7 +1308,7 @@ fn restart(self: *Loop) void {
 }
 
 fn selection(self: *Loop) Core.Selection {
-    return .unpack(self.core.selection.load(.acquire));
+    return self.core.selectionOf(&self.core.root);
 }
 
 fn selectable(self: *Loop, index: usize) bool {
@@ -1332,28 +1327,25 @@ fn replaceModels(
     const old_name, const kept, const selected = swap: {
         core.status_lock.lockUncancelable(core.io);
         defer core.status_lock.unlock(core.io);
-        const now = self.selection();
-        const old_name = if (now.isNone()) "" else core.full_names[now.model];
-        // A model whose catalog has not come yet keeps waiting.
-        const kept = for (full_names, entries, 0..) |name, *entry, at| {
-            if (std.mem.eql(u8, name, old_name)) break if (core.providerOf(entry) != null) at else null;
-        } else null;
-        const given = if (models.indexOf(
-            entries,
-            fallback,
-        )) |at| if (core.usable(&entries[at])) at else null else null;
-        const index = kept orelse given orelse for (entries, 0..) |*entry, at| {
+        const given = if (models.indexOf(entries, fallback)) |at| if (core.usable(&entries[at])) at else null else null;
+        const usable = given orelse for (entries, 0..) |*entry, at| {
             if (core.usable(entry)) break at;
-        } else break :swap .{ old_name, kept, null };
-        const selected: Core.Selection = .{
-            .model = @intCast(index),
-            .level = models.clamp(&entries[index], now.wanted),
-            .wanted = now.wanted,
-        };
+        } else null;
+        const root_name = nameOf(core, core.root.selection);
+        const kept = keptIndex(core, entries, full_names, root_name);
+        const root_index = kept orelse usable orelse break :swap .{ root_name, kept, null };
+        for (core.sessions.items) |session| {
+            const now = session.selection;
+            const at = keptIndex(core, entries, full_names, nameOf(core, now)) orelse usable orelse root_index;
+            session.selection = .{
+                .model = @intCast(at),
+                .level = models.clamp(&entries[at], now.wanted),
+                .wanted = now.wanted,
+            };
+        }
         core.models = entries;
         core.full_names = full_names;
-        core.selection.store(selected.pack(), .release);
-        break :swap .{ old_name, kept, selected };
+        break :swap .{ root_name, kept, core.root.selection };
     };
     const now = selected orelse return self.sendNotice(.err, "the new list of models has none that can be used");
     if (kept == null and old_name.len > 0) {
@@ -1373,21 +1365,48 @@ fn replaceModels(
     self.publish();
 }
 
+/// The full name of the model of `selected`, or empty for none.
+fn nameOf(core: *const Core, selected: Core.Selection) []const u8 {
+    return if (selected.isNone()) "" else core.full_names[selected.model];
+}
+
+/// The index in `entries` of the model named `name`. Null when it has none
+/// or its provider is not available. A model whose catalog has not come
+/// yet keeps waiting.
+fn keptIndex(
+    core: *const Core,
+    entries: []const models.Entry,
+    full_names: []const []const u8,
+    name: []const u8,
+) ?usize {
+    for (full_names, entries, 0..) |full_name, *entry, at| {
+        if (std.mem.eql(u8, full_name, name)) return if (core.providerOf(entry) != null) at else null;
+    }
+    return null;
+}
+
 /// Selects a model, at the level nearest to the one the user asked for.
 fn selectModel(self: *Loop, reply: Reply, method: std.meta.Tag(Request.Method), index: usize) void {
+    const wanted = self.selection().wanted;
     self.select(reply, method, .{
         .model = @intCast(index),
-        .level = models.clamp(&self.core.models[index], self.core.wanted_level),
-        .wanted = self.core.wanted_level,
+        .level = models.clamp(&self.core.models[index], wanted),
+        .wanted = wanted,
     });
 }
 
 /// Makes `selected` the selection of the next request, tells the UI and
 /// then answers the request that asked for it.
 fn select(self: *Loop, reply: Reply, method: std.meta.Tag(Request.Method), selected: Core.Selection) void {
-    self.core.selection.store(selected.pack(), .release);
+    self.setSelection(&self.core.root, selected);
     defer self.answer(reply, .done(method));
     self.announce(selected);
+}
+
+fn setSelection(self: *Loop, session: *Session, selected: Core.Selection) void {
+    self.core.status_lock.lockUncancelable(self.core.io);
+    defer self.core.status_lock.unlock(self.core.io);
+    session.selection = selected;
 }
 
 fn announce(self: *Loop, selected: Core.Selection) void {
@@ -2490,7 +2509,7 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
     else if (changed.model != null or (changed.level != null and !now.isNone()))
         .{
             .model = changed.model orelse core.full_names[now.model],
-            .level = changed.level orelse core.wanted_level,
+            .level = changed.level orelse now.wanted,
         }
     else
         null;
@@ -2503,13 +2522,12 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
         else
             null;
         if (usable_index) |index| {
-            core.wanted_level = saved.level;
             const picked: Core.Selection = .{
                 .model = @intCast(index),
                 .level = models.clamp(&core.models[index], saved.level),
                 .wanted = saved.level,
             };
-            core.selection.store(picked.pack(), .release);
+            core.root.selection = picked;
             new_selection = picked;
         } else {
             const of = if (loaded.selection != null) "the session" else "the default agent";

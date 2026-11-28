@@ -40,8 +40,9 @@ journaled: ?struct { model: []const u8, wanted: models.Level } = null,
 context_tokens: u64 = 0,
 /// The agent the session runs. Null for the core's root agent.
 agent: ?*const agents.Definition = null,
-/// The model of a subagent. Null follows the selection of the core.
-model: ?Core.Chosen = null,
+/// The model and level of the next request. Guarded by the core's
+/// `status_lock`.
+selection: Core.Selection,
 /// The call that started this session. Null for the root session.
 parent: ?[]const u8 = null,
 /// How many agents sit above the session's agent. The root session is at 0.
@@ -70,7 +71,7 @@ pub fn deinit(self: *Session) void {
 }
 
 pub fn chosen(self: *Session) Core.Chosen {
-    return self.model orelse self.core.chosen().?;
+    return self.core.chosen(self).?;
 }
 
 /// Sends `message` toward clients and takes ownership of it.
@@ -1140,6 +1141,7 @@ test "onState replaces an earlier state without leaking it" {
     var session: Session = .{
         .core = &fake_agent,
         .seen = .init(testing.allocator, ""),
+        .selection = undefined,
     };
     defer session.seen.deinit();
     var stream: Stream = .{

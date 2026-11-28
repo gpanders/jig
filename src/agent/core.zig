@@ -57,18 +57,17 @@ pub const Core = struct {
     agents: ?*const tools.agent.Agents,
     problems: []const Problem,
     startup_events: []const Notice,
-    /// The loop changes it, `full_names` and `selection` together while it
-    /// holds `status_lock`. Other tasks read the three while they hold it.
+    /// The loop changes it, `full_names` and the selections of `sessions`
+    /// together while it holds `status_lock`. Other tasks read them while
+    /// they hold it.
     models: []const models.Entry,
     /// `provider/name` of each model, which a UI and the session file get.
     full_names: []const []const u8,
     /// The names of the models that the core started with, which it frees.
     own_names: []const []const u8,
-    /// The level the user asked for. Only the loop uses it after the start.
-    wanted_level: models.Level,
-    /// The model and the level of the next request. The loop writes it and
-    /// the workers read it.
-    selection: std.atomic.Value(u32),
+    /// The sessions that run or can run, the root first. Guarded by
+    /// `status_lock`.
+    sessions: std.ArrayList(*Session) = .empty,
     cwd: []const u8,
     /// Root directory holding per-project session subdirectories. Null when unavailable.
     sessions_root: ?[]const u8,
@@ -89,9 +88,8 @@ pub const Core = struct {
     own_spill: ?tools.Context.Spill = null,
     on_session: ?SessionChange = null,
     restart: ?Restart,
-    /// The root session of the agent tree, until `start` moves it to the
-    /// loop.
-    root: ?Session,
+    /// The root session of the agent tree.
+    root: Session,
     compaction: compaction.Settings,
     limits: agents.Limits,
     /// Per-model usage for this session. Guarded by `usage_lock` along with `last`.
@@ -432,22 +430,6 @@ pub const Core = struct {
         /// The level the user asked for.
         wanted: models.Level,
 
-        pub fn pack(self: Selection) u32 {
-            return @as(u32, self.model) << 16 | @as(u32, @backingInt(self.wanted)) << 8 | @backingInt(self.level);
-        }
-
-        pub fn unpack(bits: u32) Selection {
-            return .{
-                .model = @intCast(bits >> 16),
-                .level = toLevel(@truncate(bits)),
-                .wanted = toLevel(@truncate(bits >> 8)),
-            };
-        }
-
-        fn toLevel(bits: u8) models.Level {
-            return @fromBackingInt(@intCast(bits));
-        }
-
         /// Stands for no model, which only a start without a usable one has.
         const none = std.math.maxInt(u16);
 
@@ -483,6 +465,8 @@ pub const Core = struct {
         errdefer gpa.free(sid);
         const owned_cwd = try gpa.dupe(u8, options.cwd);
         errdefer gpa.free(owned_cwd);
+        var sessions: std.ArrayList(*Session) = try .initCapacity(gpa, 1);
+        errdefer sessions.deinit(gpa);
         var random_bytes: [16]u8 = undefined;
         io.random(&random_bytes);
         self.* = .{
@@ -501,12 +485,6 @@ pub const Core = struct {
             .models = options.models,
             .full_names = full_names,
             .own_names = full_names,
-            .wanted_level = options.level,
-            .selection = .init(Selection.pack(if (options.model) |index| .{
-                .model = @intCast(index),
-                .level = models.clamp(&options.models[index], options.level),
-                .wanted = options.level,
-            } else .{ .model = Selection.none, .level = options.level, .wanted = options.level })),
             .cwd = owned_cwd,
             .sessions_root = options.sessions_root,
             .session_id = sid,
@@ -521,7 +499,13 @@ pub const Core = struct {
                 .history = .fromOwnedSlice(options.history),
                 .session_file = options.journal,
                 .seen = .init(gpa, owned_cwd),
+                .selection = if (options.model) |index| .{
+                    .model = @intCast(index),
+                    .level = models.clamp(&options.models[index], options.level),
+                    .wanted = options.level,
+                } else .{ .model = Selection.none, .level = options.level, .wanted = options.level },
             },
+            .sessions = sessions,
             .compaction = options.compaction,
             .limits = options.limits,
             .used = used,
@@ -535,12 +519,13 @@ pub const Core = struct {
             .vars = options.vars,
             .caller = options.caller,
         };
+        self.sessions.appendAssumeCapacity(&self.root);
         self.bindings.changed = .{ .ctx = self, .notify = rebound };
         if (self.vars) |vars| vars.changed = .{ .ctx = self, .notify = published };
         if (options.last_request) |last| {
             const total = last.usage.total();
             const index = models.indexOf(options.models, last.model);
-            self.root.?.context_tokens = total;
+            self.root.context_tokens = total;
             self.keepLast(last.model, last.usage, .{
                 .tokens = total,
                 .window = if (index) |at| options.models[at].context_window else 0,
@@ -553,8 +538,7 @@ pub const Core = struct {
     /// the prompts they submit. No UI is attached yet.
     pub fn start(self: *Core) !void {
         errdefer self.stop();
-        self.loop_task = try self.io.concurrent(Loop.main, .{ self, self.root.? });
-        self.root = null;
+        self.loop_task = try self.io.concurrent(Loop.main, .{ self, &self.root });
         if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
     }
 
@@ -572,11 +556,11 @@ pub const Core = struct {
         reasons: bool,
     };
 
-    /// The model and the level of the next request. From any task.
+    /// The model and the level of the root session's next request. From
+    /// any task.
     pub fn current(self: *Core) Current {
-        const now = self.chosen() orelse {
-            const selected: Selection = .unpack(self.selection.load(.acquire));
-            return .{ .model = "", .level = selected.level, .reasons = false };
+        const now = self.chosen(&self.root) orelse {
+            return .{ .model = "", .level = self.selectionOf(&self.root).level, .reasons = false };
         };
         return .{
             .model = now.name,
@@ -587,12 +571,19 @@ pub const Core = struct {
 
     pub const Chosen = struct { entry: *const models.Entry, name: []const u8, selection: Selection };
 
-    /// The selection and its model, from any task. Null when no model can
-    /// be used. A run never gets null.
-    pub fn chosen(self: *Core) ?Chosen {
+    /// The selection of `session`, from any task.
+    pub fn selectionOf(self: *Core, session: *const Session) Selection {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
-        const selected: Selection = .unpack(self.selection.load(.acquire));
+        return session.selection;
+    }
+
+    /// The selection of `session` and its model, from any task. Null when
+    /// no model can be used. A run never gets null.
+    pub fn chosen(self: *Core, session: *const Session) ?Chosen {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const selected = session.selection;
         if (selected.isNone()) return null;
         return .{
             .entry = &self.models[selected.model],
@@ -603,14 +594,14 @@ pub const Core = struct {
 
     pub const ChooseError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
 
-    /// Selects `model`, `level` or both from any task. Updates `current`
-    /// immediately and notifies the attached UIs. Clamps `level` to the
-    /// nearest level supported by the model.
+    /// Selects `model`, `level` or both for the root session from any
+    /// task. Updates `current` immediately and notifies the attached UIs.
+    /// Clamps `level` to the nearest level supported by the model.
     pub fn choose(self: *Core, model: ?[]const u8, level: ?models.Level) ChooseError!void {
         {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
-            var selected: Selection = .unpack(self.selection.load(.acquire));
+            var selected = self.root.selection;
             if (model) |name| {
                 const index = models.indexOf(self.models, name) orelse
                     return if (models.count(self.models, name) > 1) error.AmbiguousModel else error.UnknownModel;
@@ -621,7 +612,7 @@ pub const Core = struct {
             if (selected.isNone()) return error.NoModel;
             if (level) |wanted| selected.wanted = wanted;
             selected.level = models.clamp(&self.models[selected.model], selected.wanted);
-            self.selection.store(selected.pack(), .release);
+            self.root.selection = selected;
         }
         self.events.putUncancelable(self.io, .chosen) catch unreachable;
     }
@@ -739,7 +730,8 @@ pub const Core = struct {
         self.bindings.changed = null;
         if (self.vars) |vars| vars.changed = null;
         actions.freeList(self.gpa, self.available);
-        if (self.root) |*root| root.deinit();
+        self.root.deinit();
+        self.sessions.deinit(self.gpa);
         self.releaseOwnSession();
         self.gpa.free(self.session_id);
         self.gpa.free(self.cwd);
@@ -1223,7 +1215,7 @@ pub const Core = struct {
         if (parent.thinking) |text| above.thinking = std.meta.stringToEnum(models.Level, text) orelse above.thinking;
         const agent = arena.create(agents.Definition) catch return tools.plainResult(arena, out_of_memory, true);
         agent.* = agents.inherit(arena, definition.*, above) catch return tools.plainResult(arena, out_of_memory, true);
-        const model = self.modelOf(agent) orelse {
+        const selection = self.selectionFor(agent) orelse {
             const text = arena.print(
                 "not run: the model {s} of the agent {s} is not available",
                 .{ agent.model.?, agent.name },
@@ -1243,7 +1235,7 @@ pub const Core = struct {
             .core = self,
             .session_file = if (recorded) &session_file else null,
             .agent = agent,
-            .model = model,
+            .selection = selection,
             .parent = call_id,
             .depth = depth + 1,
             .quiet = hidden,
@@ -1252,6 +1244,17 @@ pub const Core = struct {
         defer session.deinit();
         const prompt = self.gpa.dupe(u8, task) catch return tools.plainResult(arena, out_of_memory, true);
         session.addPrompt(prompt) catch return tools.plainResult(arena, out_of_memory, true);
+        {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            self.sessions.append(self.gpa, &session) catch return tools.plainResult(arena, out_of_memory, true);
+        }
+        defer {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            const index = std.mem.findScalar(*Session, self.sessions.items, &session).?;
+            _ = self.sessions.orderedRemove(index);
+        }
         var spawned: Spawn = .{ .session = &session };
         self.events.putUncancelable(self.io, .{ .spawn = &spawned }) catch unreachable;
         spawned.ended.waitUncancelable(self.io);
@@ -1265,30 +1268,22 @@ pub const Core = struct {
         };
     }
 
-    /// The model and level of a subagent: those of its definition, or else
-    /// those of the session. Null when its model cannot be used.
-    fn modelOf(self: *Core, definition: *const agents.Definition) ?Chosen {
-        var now = self.chosen().?;
+    /// The selection of a subagent: the model and level of its definition,
+    /// or else those of the root session. Null when its model cannot be
+    /// used.
+    fn selectionFor(self: *Core, definition: *const agents.Definition) ?Selection {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        var selected = self.root.selection;
         if (definition.model) |name| {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
             const index = models.indexOf(self.models, name) orelse return null;
             if (!self.usable(&self.models[index])) return null;
-            now = .{
-                .entry = &self.models[index],
-                .name = self.full_names[index],
-                .selection = .{
-                    .model = @intCast(index),
-                    .level = models.clamp(&self.models[index], now.selection.wanted),
-                    .wanted = now.selection.wanted,
-                },
-            };
+            selected.model = @intCast(index);
         }
-        if (definition.thinking) |level| {
-            now.selection.wanted = level;
-            now.selection.level = models.clamp(now.entry, level);
-        }
-        return now;
+        std.debug.assert(!selected.isNone());
+        if (definition.thinking) |level| selected.wanted = level;
+        selected.level = models.clamp(&self.models[selected.model], selected.wanted);
+        return selected;
     }
 
     /// A subagent's session. The loop drives its run until it ends.
@@ -5657,6 +5652,53 @@ test "an agent with no model of its own runs on its parent's model and level" {
     try testing.expectEqualStrings("plain", harness.request(6).model);
 }
 
+test "a subagent keeps its model when the root's selection changes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Pick = struct {
+        var core: *Core = undefined;
+        fn execute(_: *const tools.Tool, _: tools.Context, _: std.mem.Allocator, _: []const u8) tools.Result {
+            core.choose("plain", null) catch unreachable;
+            return .{ .text = "picked" };
+        }
+    };
+    var kinds: tools.agent.Agents = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(
+        .{
+            .name = "pick",
+            .description = "Picks.",
+            .parameters_json = "{\"type\":\"object\"}",
+            .execute = Pick.execute,
+        },
+    );
+    try builder.register(kinds.tool());
+    const registry = builder.registry();
+    kinds.definitions = &.{agents.default};
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.models = &choices;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .finish = .tool_calls,
+        },
+        .{ .calls = &.{toolCall("sub-1", "pick", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"sub done"} },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+    Pick.core = harness.core;
+
+    try harness.run("go");
+    try testing.expectEqualStrings("wide", harness.request(1).model);
+    try testing.expectEqualStrings("wide", harness.request(2).model);
+    try testing.expectEqualStrings("plain", harness.request(3).model);
+}
+
 test "a subagent with the agent tool starts a subagent above the depth limit" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -6236,7 +6278,7 @@ test "allocation failure during a run leaks nothing" {
         core.out = log.sink();
         const prompt = gpa.dupe(u8, "go") catch continue;
         // The loop never starts, so the root session stays with the core.
-        const root = &core.root.?;
+        const root = &core.root;
         root.addPrompt(prompt) catch continue;
         driveRun(root) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
