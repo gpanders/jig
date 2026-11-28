@@ -54,7 +54,12 @@ pub const FlagError = error{
     MissingLogFile,
     UnknownArgument,
 };
-const StartError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable };
+
+const StartError = error{
+    UnknownModel,
+    AmbiguousModel,
+    ProviderUnavailable,
+};
 
 /// The model of jig's scripted provider. It is known only when a session
 /// starts with it.
@@ -66,7 +71,7 @@ fn authCommand(
     arena: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
-    cwd: []const u8,
+    settings: extension.Host.Settings,
     args: []const []const u8,
 ) !u8 {
     var out_buffer: [256]u8 = undefined;
@@ -82,7 +87,17 @@ fn authCommand(
     };
     if (args.len == 2 and std.mem.startsWith(u8, args[1], "mcp:")) {
         if (std.mem.eql(u8, args[0], "login") or std.mem.eql(u8, args[0], "logout")) {
-            return mcpAuthCommand(gpa, arena, io, env, cwd, path, args[0], args[1]["mcp:".len..], &out.interface);
+            return mcpAuthCommand(
+                gpa,
+                arena,
+                io,
+                env,
+                settings.mcp,
+                path,
+                args[0],
+                args[1]["mcp:".len..],
+                &out.interface,
+            );
         }
     }
     var in_buffer: [4096]u8 = undefined;
@@ -95,7 +110,7 @@ fn authCommand(
         arena,
         io,
         path,
-        config.builtin_providers,
+        settings.providers,
         args,
         &in.interface,
         &out.interface,
@@ -108,7 +123,7 @@ fn mcpAuthCommand(
     arena: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
-    cwd: []const u8,
+    servers: []const mcp.Server,
     auth_path: []const u8,
     action: []const u8,
     server_name: []const u8,
@@ -118,7 +133,6 @@ fn mcpAuthCommand(
         try out.writeAll(auth.usage);
         return 2;
     }
-    const servers = try loadMcpSettings(gpa, arena, io, env, cwd);
     const target = for (servers) |srv| {
         if (std.mem.eql(u8, srv.name, server_name)) break srv;
     } else {
@@ -261,44 +275,65 @@ fn mcpAuthCommand(
     return 0;
 }
 
-fn loadMcpSettings(
+fn loadSettings(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
     cwd: []const u8,
-) ![]const mcp.Server {
-    const config_dir: ?[]const u8 = config.dir(arena, env) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NoHome => null,
+    problems: *std.Io.Writer,
+) !extension.Host.Settings {
+    const defaults: extension.Host.Settings = .{
+        .providers = config.builtin_providers,
+        .auth = &auth.default_sources,
     };
-    const source: ?[]const u8 = if (config_dir) |dir| blk: {
-        const init_path = try std.Io.Dir.path.join(arena, &.{ dir, "init.lua" });
-        const limit: std.Io.Limit = .limited(16 * 1024 * 1024);
-        break :blk std.Io.Dir.cwd().readFileAlloc(io, init_path, arena, limit) catch |err| switch (err) {
+
+    const config_dir: []const u8 = config.dir(arena, env) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoHome => return defaults,
+    };
+    const source: []const u8 = source: {
+        const init_path = try std.Io.Dir.path.join(arena, &.{ config_dir, "init.lua" });
+        break :source std.Io.Dir.cwd().readFileAlloc(
+            io,
+            init_path,
+            arena,
+            .limited(16 * 1024 * 1024),
+        ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => null,
+            else => return defaults,
         };
-    } else null;
-    const init_source = source orelse return &.{};
+    };
+
     var builder: Registry.Builder = try .init(arena);
     var bindings: actions.Bindings = try .init(gpa, io);
     defer bindings.deinit();
+
     const lua_host = try extension.Host.create(gpa, io, &builder, .{});
     defer lua_host.destroy();
+
     lua_host.cwd = cwd;
     lua_host.environ = env;
     lua_host.bindings = &bindings;
+
     const modules_dir: ?[]const u8 = config.modulesDir(arena, env) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => null,
     };
-    try lua_host.setModuleDirs(if (modules_dir) |dir| &.{ dir, config_dir.? } else &.{config_dir.?});
+
+    try lua_host.setModuleDirs(
+        if (modules_dir) |dir|
+            &.{ dir, config_dir }
+        else
+            &.{config_dir},
+    );
+
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe: ?[]const u8 = if (std.process.executablePath(io, &exe_buffer)) |len|
         exe_buffer[0..len]
     else |_|
         null;
+
     const docs_dir: ?[]const u8 = if (exe) |program| try docs.dir(arena, io, program) else null;
     try lua_host.setPaths(.{
         .config = config_dir,
@@ -313,15 +348,21 @@ fn loadMcpSettings(
             error.NoHome => null,
         },
     });
-    const defaults: extension.Host.Settings = .{
-        .providers = config.builtin_providers,
-        .auth = &auth.default_sources,
-    };
+
     try lua_host.setSettings(defaults);
-    try lua_host.loadSource(init_source, "@init.lua");
+    try lua_host.loadSource(source, "@init.lua");
     lua_host.freezeRegistration();
+
     const settings = try lua_host.readSettings(arena, defaults);
-    return settings.mcp;
+
+    for (lua_host.notices.items) |notice| {
+        try problems.writeAll(notice.text);
+        try problems.writeByte('\n');
+    }
+
+    try problems.flush();
+
+    return settings;
 }
 
 fn docsCommand(arena: std.mem.Allocator, io: std.Io, args: []const []const u8) !u8 {
@@ -926,6 +967,9 @@ pub fn main(init: std.process.Init) !void {
     const gpa = init.gpa;
     const io = init.io;
 
+    var stderr_buffer: [512]u8 = undefined;
+    var stderr = std.Io.File.stderr().writerStreaming(io, &stderr_buffer);
+
     // A shim runs outside the sandbox, so it does the least it can, before
     // jig reads anything else.
     var image_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -934,10 +978,9 @@ pub fn main(init: std.process.Init) !void {
         const shim_argv = try init.minimal.args.toSlice(shim_arena);
         const shim_args = try shim_arena.alloc([]const u8, shim_argv.len -| 1);
         for (shim_args, shim_argv[1..]) |*arg, given| arg.* = given;
-        var err_buffer: [512]u8 = undefined;
-        var err = std.Io.File.stderr().writerStreaming(io, &err_buffer);
-        std.process.exit(shims.run(shim_arena, io, image, shim_args, init.environ_map, &err.interface));
+        std.process.exit(shims.run(shim_arena, io, image, shim_args, init.environ_map, &stderr.interface));
     };
+
     trace.init();
 
     var cwd_buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -949,7 +992,17 @@ pub fn main(init: std.process.Init) !void {
     const args = try arena.alloc([]const u8, argv.len);
     for (args, argv) |*arg, given| arg.* = given;
     if (args.len > 1 and std.mem.eql(u8, args[1], "auth")) {
-        std.process.exit(try authCommand(init.gpa, arena, io, init.environ_map, cwd, args[2..]));
+        const settings = try loadSettings(gpa, arena, io, init.environ_map, cwd, &stderr.interface);
+        std.process.exit(
+            try authCommand(
+                init.gpa,
+                arena,
+                io,
+                init.environ_map,
+                settings,
+                args[2..],
+            ),
+        );
     }
     if (args.len > 1 and std.mem.eql(u8, args[1], "docs")) {
         std.process.exit(try docsCommand(arena, io, args[2..]));
@@ -3532,7 +3585,7 @@ test "resolveShims collects resolved executable paths for shimmed commands and s
     try testing.expectEqual(@as(usize, 2), problems.items.len);
 }
 
-test "loadMcpSettings runs init.lua with jig.paths and jig.bind available" {
+test "loadSettings runs init.lua with jig.paths and jig.bind available" {
     var temp = try tools.TestDir.init();
     defer temp.deinit();
     const arena = temp.arena();
@@ -3541,14 +3594,53 @@ test "loadMcpSettings runs init.lua with jig.paths and jig.bind available" {
         \\assert(type(jig.paths.config) == "string")
         \\jig.bind("alt+x", "interrupt")
         \\jig.mcp["work"] = { url = "https://mcp.example.com/mcp" }
+        \\jig.providers["acme"] = { url = "https://llm.example/${TENANT}/v1/" }
     );
     var env: std.process.Environ.Map = .init(arena);
     try env.put("XDG_CONFIG_HOME", try std.Io.Dir.path.join(arena, &.{ temp.root, "cfg" }));
     try env.put("HOME", temp.root);
-    const list = try loadMcpSettings(testing.allocator, arena, io, &env, temp.root);
-    try testing.expectEqual(@as(usize, 1), list.len);
-    try testing.expectEqualStrings("work", list[0].name);
-    try testing.expectEqualStrings("https://mcp.example.com/mcp", list[0].transport.http.url);
+    var err: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    const settings = try loadSettings(testing.allocator, arena, io, &env, temp.root, &err.writer);
+    try testing.expectEqualStrings("", err.written());
+    try testing.expectEqual(@as(usize, 1), settings.mcp.len);
+    try testing.expectEqualStrings("work", settings.mcp[0].name);
+    try testing.expectEqualStrings("https://mcp.example.com/mcp", settings.mcp[0].transport.http.url);
+    const acme = for (settings.providers) |provider| {
+        if (std.mem.eql(u8, provider.name, "acme")) break provider;
+    } else return error.NoProvider;
+    try testing.expectEqualStrings("https://llm.example/${TENANT}/v1/", acme.url);
+}
+
+test "without init.lua the settings hold the built-in providers" {
+    var temp = try tools.TestDir.init();
+    defer temp.deinit();
+    const arena = temp.arena();
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("XDG_CONFIG_HOME", try std.Io.Dir.path.join(arena, &.{ temp.root, "cfg" }));
+    try env.put("HOME", temp.root);
+    var err: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    const settings = try loadSettings(testing.allocator, arena, testing.io, &env, temp.root, &err.writer);
+    try testing.expectEqual(config.builtin_providers.len, settings.providers.len);
+    try testing.expectEqual(@as(usize, 0), settings.mcp.len);
+}
+
+test "loadSettings writes init.lua errors" {
+    var temp = try tools.TestDir.init();
+    defer temp.deinit();
+    const arena = temp.arena();
+    _ = try temp.write("cfg/jig/init.lua",
+        \\local answer = 42
+        \\error("stop here")
+    );
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("XDG_CONFIG_HOME", try std.Io.Dir.path.join(arena, &.{ temp.root, "cfg" }));
+    try env.put("HOME", temp.root);
+    var err: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer err.deinit();
+    _ = try loadSettings(testing.allocator, arena, testing.io, &env, temp.root, &err.writer);
+    try testing.expectEqualStrings("init.lua:2: stop here\n", err.written());
 }
 
 test "a session change to another directory gives its problems and the default agent's model" {

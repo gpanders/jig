@@ -187,14 +187,14 @@ jig.auth["local-llm"] = { command = "pass show local-llm" }
 jig.auth["my-gateway"] = { env = "GATEWAY_KEY" }
 ```
 
-`jig auth login <provider>` prompts for the key. For a built-in provider, it then prompts once for each `${NAME}` in the provider URL and headers:
+`jig auth login <provider>` prompts for the key. It then prompts once for each `${NAME}` in the provider URL and headers:
 
 - Jig shows what you type for a value in the URL, such as an account ID. It hides what you type for the key and for values in headers.
 - An empty answer stores nothing for that value. A `${NAME:-fallback}` then uses its fallback.
 - An empty key with at least one value stores only the values. Use this when the key comes from `command` or `env`.
 - A new login replaces everything stored for the provider.
 
-`jig auth login` runs before `init.lua` loads, so it prompts only for the key of a provider defined in `init.lua`. Set the values of such a provider in environment variables.
+`jig auth login` loads `init.lua`, so it also works for providers that `init.lua` defines. It writes errors in `init.lua` to standard error.
 
 A provider with no `jig.auth` entry and no stored credential sends no credential. A provider whose required credential is missing is unavailable. Jig reports the reason if one of its models is selected.
 
