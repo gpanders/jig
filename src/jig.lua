@@ -248,7 +248,7 @@ jig.resources.skills = {}
 ---@field prompt? string System prompt in place of Jig's base prompt. Omit to use the value from `default`.
 
 ---@class jig.Agent: jig.DefaultAgent
----@field description string When to use the agent. Required.
+---@field description? string When to use the agent. An agent other than `default` needs one, here or in its file.
 
 ---@class jig.Agents: { [string]: jig.Agent }
 ---@field default? jig.DefaultAgent The root agent and the `agent` tool's default.
