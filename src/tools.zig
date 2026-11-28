@@ -14,6 +14,7 @@ pub const diff = @import("tools/diff.zig");
 pub const content = @import("ui/content.zig");
 const Registry = @import("registry.zig").Registry;
 const sandbox = @import("sandbox.zig");
+const subagents = @import("subagents.zig");
 pub const Jobs = @import("tools/bash/jobs.zig").Jobs;
 pub const Seen = @import("tools/seen.zig").Seen;
 
@@ -76,6 +77,8 @@ pub const Context = struct {
         model: ?[]const u8 = null,
         /// The thinking level of the call. Null for a model that does not reason.
         thinking: ?[]const u8 = null,
+        /// The agent that made the call. Null outside an agent's run.
+        agent: ?*const subagents.Definition = null,
     };
 
     pub const Spill = struct {

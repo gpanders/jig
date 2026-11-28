@@ -2180,7 +2180,7 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
 
 /// Pushes the common hook context to the top of the stack.
 fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: c_int) void {
-    c.lua_createtable(state, 0, 5 + more);
+    c.lua_createtable(state, 0, 6 + more);
     pushNow(state, @intCast(@divTrunc(Io.Clock.real.now(host.io).nanoseconds, std.time.ns_per_ms)));
     var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
     setString(state, "cwd", host.readCwd(&cwd_buf));
@@ -2188,6 +2188,11 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     const session = host.readSession(&session_buf);
     if (session.len > 0) {
         setString(state, "session", session);
+    }
+
+    if (run.agent) |agent| {
+        pushAgent(state, agent);
+        c.lua_setfield(state, -2, "agent");
     }
 
     if (run.model) |model| {
@@ -2204,6 +2209,19 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     if (current.reasons) {
         setString(state, "thinking", @tagName(current.level));
     }
+}
+
+/// Pushes a new table with the fields of `agent`.
+fn pushAgent(state: State, agent: *const subagents.Definition) void {
+    c.lua_createtable(state, 0, 5);
+    setString(state, "name", agent.name);
+    setString(state, "description", agent.description);
+    if (agent.tools) |names| {
+        pushList(state, names);
+        c.lua_setfield(state, -2, "tools");
+    }
+    if (agent.model) |model| setString(state, "model", model);
+    if (agent.thinking) |level| setString(state, "thinking", @tagName(level));
 }
 
 /// Sets `now` of the table on top of the stack: Unix time in seconds.
@@ -6381,6 +6399,35 @@ test "callbacks receive context with time, cwd, session and model" {
         \\  assert(seen[name] == "/work s1 true cloud/big high", name .. ": " .. tostring(seen[name]))
         \\end
     , "=test");
+}
+
+test "ctx.agent is a copy of the agent of the call" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.tool {
+        \\  name = "who",
+        \\  execute = function(ctx)
+        \\    local a = ctx.agent
+        \\    local text = table.concat({ a.name, a.description, a.tools[1], a.model, a.thinking }, " ")
+        \\    a.name = "changed"
+        \\    return text .. " " .. tostring(a.tools[2])
+        \\  end,
+        \\}
+        \\jig.tool { name = "none", execute = function(ctx) return tostring(ctx.agent) end }
+    );
+    try testing.expectEqualStrings("nil", t.call("none", "{}").text);
+    const agent: subagents.Definition = .{
+        .name = "reviewer",
+        .description = "Reviews.",
+        .tools = &.{"read"},
+        .model = "a/b",
+        .thinking = .high,
+    };
+    t.dir.metadata = .{ .agent = &agent };
+    try testing.expectEqualStrings("reviewer Reviews. read a/b high nil", t.call("who", "{}").text);
+    try testing.expectEqualStrings("reviewer Reviews. read a/b high nil", t.call("who", "{}").text);
 }
 
 const FakeActor = struct {

@@ -12,6 +12,14 @@ jig = {}
 ---@field session? string Session ID, or nil during init.lua or without a session.
 ---@field model? string Active model as `provider/name` (selected model outside a run, or nil if none is usable).
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level for `model`, or nil if the model does not support thinking.
+---@field agent? jig.AgentView The agent that made the request or call, or nil outside an agent's run. Changes to the table have no effect.
+
+---@class jig.AgentView
+---@field name string The agent's name.
+---@field description string When to use the agent.
+---@field tools? string[] The tools that its definition allows, or nil for the session tools.
+---@field model? string The model that its definition sets.
+---@field thinking? "off"|"low"|"medium"|"high"|"max" The thinking level that its definition sets.
 
 ---@class jig.RenderContext: jig.Context
 ---@field tools table<string, jig.ToolMethods> Tools callable in this scope, by name. Unavailable tools are nil. The tool's own name refers to the tool it replaced.

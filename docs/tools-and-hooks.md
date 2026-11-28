@@ -80,6 +80,7 @@ Callbacks invoked by Jig receive a context table `ctx` as their first argument (
 | `ctx.session` | All callbacks | Session ID, or `nil` during `init.lua` or with `--no-session`. |
 | `ctx.model` | All callbacks | Active model as `provider/name`. Subagents report their own model. Outside a run, reports the selected model. |
 | `ctx.thinking` | All callbacks | Active thinking level for `ctx.model`, or `nil` if the model does not support thinking. |
+| `ctx.agent` | Tool `execute`, `before_request`, `tool_call`, and `tool_result` | The agent that made the request or call: `name`, `description`, and the `tools`, `model`, and `thinking` that its definition sets. `nil` outside an agent's run. Changes to the table have no effect. |
 | `ctx.tools` | Tool `execute`, `rendercall`, `renderresult` | Table of tools callable in the current scope. |
 | `ctx.activity(text)` | Tool `execute` | Displays `text` in place of `"Working"` until the run ends (also in terminal status). Does nothing in subagents. Raises an error if called after `execute` returns. |
 

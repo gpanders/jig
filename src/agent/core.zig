@@ -1266,9 +1266,10 @@ pub const Core = struct {
     pub const Writer = struct { entry: *const models.Entry, name: []const u8, level: models.Level };
 
     /// Model and level used for compaction summaries, or null if unavailable.
-    /// Request metadata for tool calls and hooks with model `name`.
+    /// Request metadata for tool calls and hooks of `agent` with model `name`.
     pub fn metadata(
         self: *const Core,
+        agent: *const subagents.Definition,
         entry: *const models.Entry,
         name: []const u8,
         level: models.Level,
@@ -1277,6 +1278,7 @@ pub const Core = struct {
             .session = if (self.session_id.len > 0) self.session_id else null,
             .model = name,
             .thinking = if (models.reasons(entry)) @tagName(level) else null,
+            .agent = agent,
         };
     }
 
@@ -3626,13 +3628,18 @@ test "the calls of a subagent that a call shown as nothing starts show nothing e
 fn metadataTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
     const about = ctx.metadata;
     const text = arena.print(
-        "{s} {s} {s}",
-        .{ about.session orelse "none", about.model orelse "none", about.thinking orelse "none" },
+        "{s} {s} {s} {s}",
+        .{
+            about.session orelse "none",
+            about.model orelse "none",
+            about.thinking orelse "none",
+            if (about.agent) |agent| agent.name else "none",
+        },
     );
     return tools.plainResult(arena, text catch "", false);
 }
 
-test "tool call metadata includes session, model and level" {
+test "tool call metadata includes session, model, level and agent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var builder: Registry.Builder = try .init(arena_state.allocator());
@@ -3654,11 +3661,11 @@ test "tool call metadata includes session, model and level" {
 
     try harness.run("go");
     const first = harness.request(1).messages;
-    try testing.expectEqualStrings(session_id ++ " fake/wide high", first[first.len - 1].tool_result.text);
+    try testing.expectEqualStrings(session_id ++ " fake/wide high default", first[first.len - 1].tool_result.text);
     _ = try harness.roundTrip(.{ .set_model = try testing.allocator.dupe(u8, "plain") });
     try harness.run("again");
     const second = harness.request(3).messages;
-    try testing.expectEqualStrings(session_id ++ " fake/plain none", second[second.len - 1].tool_result.text);
+    try testing.expectEqualStrings(session_id ++ " fake/plain none default", second[second.len - 1].tool_result.text);
 }
 
 fn whereTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
