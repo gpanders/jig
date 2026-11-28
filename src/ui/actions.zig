@@ -235,21 +235,25 @@ pub const Bindings = struct {
     }
 
     /// Registers default bindings for `ui`'s actions under `ui:name` at lowest
-    /// priority, replacing any prior UI defaults. Skips invalid keys and keys
-    /// explicitly unbound via `unbind`. Does not fire `changed` because the
-    /// caller broadcasts the new bindings.
+    /// priority, replacing the defaults that `ui` registered before. Keeps the
+    /// defaults of other UIs. Does nothing for a UI without a name. Skips
+    /// invalid keys and keys explicitly unbound via `unbind`. Does not fire
+    /// `changed` because the caller broadcasts the new bindings.
     pub fn bindUi(self: *Bindings, ui: []const u8, list: []const UiAction) Allocator.Error!void {
+        if (ui.len == 0) return;
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
         var index: usize = 0;
         while (index < self.list.items.len) {
-            if (self.list.items[index].of_ui) {
+            const binding = self.list.items[index];
+            const own = binding.of_ui and binding.action.len > ui.len and
+                std.mem.startsWith(u8, binding.action, ui) and binding.action[ui.len] == ':';
+            if (own) {
                 self.free(self.list.orderedRemove(index));
             } else {
                 index += 1;
             }
         }
-        if (ui.len == 0) return;
         var at: usize = 0;
         for (list) |action| {
             for (action.keys) |text| {
@@ -434,6 +438,22 @@ test "unbind keeps a UI from binding the key, or the key to one action, when it 
     try testing.expectEqual(before + 4, bound.len);
     try testing.expectEqual(@as(usize, 1), try bindings.unbind(parsed("f2"), "noop"));
     try testing.expectEqual(null, try bindings.keyOf(arena, "noop"));
+}
+
+test "a UI that attaches replaces only its own default keys" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var bindings: Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+
+    try bindings.bindUi("tui", &.{.{ .name = "submit", .keys = &.{"enter"} }});
+    try bindings.bindUi("web", &.{.{ .name = "send", .keys = &.{"ctrl+enter"} }});
+    try bindings.bindUi("", &.{.{ .name = "ignored", .keys = &.{"f3"} }});
+    try bindings.bindUi("tui", &.{.{ .name = "submit", .keys = &.{"ctrl+j"} }});
+
+    try testing.expectEqualStrings("ctrl+j", (try bindings.keyOf(arena, "tui:submit")).?);
+    try testing.expectEqualStrings("ctrl+enter", (try bindings.keyOf(arena, "web:send")).?);
 }
 
 const Counter = struct {
