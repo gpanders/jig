@@ -66,7 +66,6 @@ deliveries: u32 = 0,
 calls: Calls = .{},
 /// Cached extension actions, refreshed at startup and on `.rebound`.
 custom_actions: []actions.Available = &.{},
-/// The dialogs that are open.
 open_dialogs: Dialogs = .{},
 /// The user interrupted the last run, so events wait for their next prompt.
 waiting_for_user: bool = false,
@@ -2443,9 +2442,9 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
     const now = self.selection();
     const wanted: ?struct { model: []const u8, level: models.Level } = if (loaded.selection) |saved|
         .{ .model = saved.model, .level = saved.level }
-    else if (changed.model != null or changed.level != null)
+    else if (changed.model != null or (changed.level != null and !now.isNone()))
         .{
-            .model = changed.model orelse if (now.isNone()) "" else core.full_names[now.model],
+            .model = changed.model orelse core.full_names[now.model],
             .level = changed.level orelse core.wanted_level,
         }
     else

@@ -362,7 +362,8 @@ pub const Core = struct {
         ) anyerror!Changed,
 
         pub const Changed = struct {
-            /// Problems in the new directory. Valid until the next change.
+            /// Problems with the agents and skills that the new directory
+            /// uses, global ones included. Valid until the next change.
             notices: []const []const u8 = &.{},
             /// The default agent's model and level in the new directory,
             /// for a session that has no selection.
