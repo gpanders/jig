@@ -66,8 +66,6 @@ pub const Found = struct {
 /// Loads agent definitions from Markdown files in `dirs` (priority order)
 /// plus the built-in `default` agent. Earlier duplicates shadow later ones with
 /// a notice unless both resolve to the same file. A file can override `default`.
-/// A file without a description is left out with a notice, unless it is
-/// `default`.
 pub fn find(arena: Allocator, io: Io, dirs: []const []const u8) Allocator.Error!Found {
     var definitions: std.ArrayList(Definition) = .empty;
     var notices: std.ArrayList([]const u8) = .empty;
@@ -88,17 +86,7 @@ pub fn find(arena: Allocator, io: Io, dirs: []const []const u8) Allocator.Error!
                 else => continue,
             };
             var definition = try parse(arena, text, file_name[0 .. file_name.len - ".md".len], path, &notices);
-            if (definition.description.len == 0) {
-                if (!std.mem.eql(u8, definition.name, default.name)) {
-                    try notices.append(
-                        arena,
-                        try arena.print(
-                            "the agent {s} in {s} has no description; it is left out",
-                            .{ definition.name, path },
-                        ),
-                    );
-                    continue;
-                }
+            if (definition.description.len == 0 and std.mem.eql(u8, definition.name, default.name)) {
                 definition.description = default.description;
             }
             const known = for (definitions.items) |other| {
@@ -139,9 +127,10 @@ pub const Settings = struct {
 pub const Named = struct { name: []const u8, settings: Settings };
 
 /// The agents of `found` with the fields that `set` names, sorted by name.
-/// A name in `set` that `found` lacks adds an agent, which needs a
-/// description. Then each optional field that an agent leaves unset takes
-/// the value of the `default` agent.
+/// A name in `set` that `found` lacks adds an agent. An agent other than
+/// `default` with no description is left out with a notice. Then each
+/// optional field that an agent leaves unset takes the value of the
+/// `default` agent.
 pub fn resolve(arena: Allocator, found: Found, set: []const Named) Allocator.Error!Found {
     var definitions: std.ArrayList(Definition) = .empty;
     try definitions.appendSlice(arena, found.definitions);
@@ -153,14 +142,7 @@ pub fn resolve(arena: Allocator, found: Found, set: []const Named) Allocator.Err
             if (std.mem.eql(u8, definition.name, named.name)) break definition;
         } else null;
         const definition = known orelse added: {
-            const text = settings.description orelse {
-                try notices.append(
-                    arena,
-                    try arena.print("jig.agents.{s} has no description; it is left out", .{named.name}),
-                );
-                continue;
-            };
-            try definitions.append(arena, .{ .name = named.name, .description = text });
+            try definitions.append(arena, .{ .name = named.name, .description = "" });
             break :added &definitions.items[definitions.items.len - 1];
         };
         if (settings.description) |text| definition.description = text;
@@ -169,6 +151,22 @@ pub fn resolve(arena: Allocator, found: Found, set: []const Named) Allocator.Err
         if (settings.thinking) |level| definition.thinking = level;
         if (settings.prompt) |text| definition.prompt = text;
     }
+    var kept: usize = 0;
+    for (definitions.items) |definition| {
+        if (definition.description.len == 0 and !std.mem.eql(u8, definition.name, default.name)) {
+            try notices.append(arena, if (definition.path.len > 0)
+                try arena.print(
+                    "the agent {s} in {s} has no description; it is left out",
+                    .{ definition.name, definition.path },
+                )
+            else
+                try arena.print("jig.agents.{s} has no description; it is left out", .{definition.name}));
+            continue;
+        }
+        definitions.items[kept] = definition;
+        kept += 1;
+    }
+    definitions.shrinkRetainingCapacity(kept);
     const base = for (definitions.items) |*definition| {
         if (std.mem.eql(u8, definition.name, default.name)) break definition;
     } else added: {
@@ -391,23 +389,24 @@ test "higher-priority agent wins, the default agent is built in unless overridde
         try Io.Dir.path.join(arena, &.{ root, "global", "..", "project" }),
     };
     const found = try find(arena, io, dirs);
-    try testing.expectEqual(3, found.definitions.len);
+    try testing.expectEqual(4, found.definitions.len);
     try testing.expectEqualStrings("a-writer", found.definitions[0].name);
-    try testing.expectEqualStrings("default", found.definitions[1].name);
-    try testing.expectEqualStrings("scout", found.definitions[2].name);
-    try testing.expectEqualStrings("The project's own.", found.definitions[2].description);
-    try testing.expectEqual(2, found.notices.len);
-    try testing.expect(std.mem.find(u8, found.notices[0], "bare") != null);
+    try testing.expectEqualStrings("bare", found.definitions[1].name);
+    try testing.expectEqualStrings("default", found.definitions[2].name);
+    try testing.expectEqualStrings("scout", found.definitions[3].name);
+    try testing.expectEqualStrings("The project's own.", found.definitions[3].description);
+    try testing.expectEqual(1, found.notices.len);
+    try testing.expect(std.mem.find(u8, found.notices[0], "scout") != null);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "project/default.md", .data = "---\ndescription: Mine.\n---\n" });
     const replaced = try find(arena, io, dirs);
-    try testing.expectEqual(3, replaced.definitions.len);
-    try testing.expectEqualStrings("Mine.", replaced.definitions[1].description);
+    try testing.expectEqual(4, replaced.definitions.len);
+    try testing.expectEqualStrings("Mine.", replaced.definitions[2].description);
 
     try tmp.dir.writeFile(io, .{ .sub_path = "project/default.md", .data = "Be brief.\n" });
     const bare_default = try find(arena, io, dirs);
-    try testing.expectEqualStrings(default.description, bare_default.definitions[1].description);
-    try testing.expectEqualStrings("Be brief.", bare_default.definitions[1].prompt);
+    try testing.expectEqualStrings(default.description, bare_default.definitions[2].description);
+    try testing.expectEqualStrings("Be brief.", bare_default.definitions[2].prompt);
 }
 
 test "an agent may use the tools that its list allows" {
@@ -457,15 +456,20 @@ test "an agent takes the fields that jig.agents sets, then those of the default 
         default,
         .{ .name = "reviewer", .description = "Reviews.", .model = "a/b", .prompt = "Review.", .path = "/r.md" },
         .{ .name = "scout", .description = "Looks.", .path = "/s.md" },
+        .{ .name = "bare", .description = "", .prompt = "Bare.", .path = "/b.md" },
+        .{ .name = "mute", .description = "", .path = "/m.md" },
     };
     const resolved = try resolve(arena, .{ .definitions = &files, .notices = &.{} }, &.{
+        .{ .name = "bare", .settings = .{ .description = "Has one now." } },
         .{ .name = "reviewer", .settings = .{ .model = "c/d" } },
         .{ .name = "default", .settings = .{ .tools = &.{"read"}, .thinking = .high, .prompt = "Be brief." } },
         .{ .name = "helper", .settings = .{ .description = "Helps.", .prompt = "Help." } },
         .{ .name = "nameless", .settings = .{ .model = "e/f" } },
     });
-    const set = resolved.definitions;
-    try testing.expectEqual(4, set.len);
+    const set = resolved.definitions[1..];
+    try testing.expectEqual(5, resolved.definitions.len);
+    try testing.expectEqualStrings("Has one now.", resolved.definitions[0].description);
+    try testing.expectEqualStrings("Bare.", resolved.definitions[0].prompt);
     try testing.expectEqualStrings("default", set[0].name);
     try testing.expectEqualStrings(default.description, set[0].description);
     try testing.expectEqualStrings("read", set[0].tools.?[0]);
@@ -479,6 +483,7 @@ test "an agent takes the fields that jig.agents sets, then those of the default 
     try testing.expectEqualStrings("scout", set[3].name);
     try testing.expectEqualStrings("Be brief.", set[3].prompt);
     try testing.expectEqual(null, set[3].model);
-    try testing.expectEqual(1, resolved.notices.len);
-    try testing.expect(std.mem.find(u8, resolved.notices[0], "jig.agents.nameless") != null);
+    try testing.expectEqual(2, resolved.notices.len);
+    try testing.expect(std.mem.find(u8, resolved.notices[0], "mute in /m.md") != null);
+    try testing.expect(std.mem.find(u8, resolved.notices[1], "jig.agents.nameless") != null);
 }

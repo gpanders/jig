@@ -332,7 +332,7 @@ Read the diff and the affected files. List bugs with file names and line numbers
 ```
 
 - `name` defaults to the filename without `.md`.
-- `description` tells the model when to use the subagent. It is required. Jig leaves out a file without one and reports a notice.
+- `description` tells the model when to use the subagent. It is required, either in the file or in `jig.agents`. Jig leaves out an agent without one and reports a notice.
 - `tools` accepts a comma-separated list or YAML list of registered tool names. A list of only `+name` and `-name` entries changes the tools that the agent would otherwise get: `+name` adds a tool and `-name` removes one. For example, `tools: -agent` gives the `default` agent's tools without `agent`. A list with any plain name replaces them. Its `+name` and `-name` entries then apply in order.
 - `model` and `thinking` set the model and level. If a specified `model` is unavailable, the `agent` call fails.
 - The Markdown body replaces Jig's base prompt for that subagent.
