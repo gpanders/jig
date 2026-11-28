@@ -2866,9 +2866,10 @@ const late_steps: []const Scripted.Step = &.{
     .{ .text = &.{ "do", "ne" }, .hold = true },
 };
 
-/// The transcript of `late_steps` that a UI shows when it attaches once the
-/// first UI got `count` messages of kind `tag`, or from the start for null.
-fn shownWhenAttached(at: ?struct { tag: std.meta.Tag(protocol.Message), count: usize }) !Shown {
+/// Attaches a second UI to a run of `late_steps` once the first UI got
+/// `count` messages of kind `tag`. Checks that both UIs show the same
+/// transcript when the run ends.
+fn expectSameWhenAttached(tag: std.meta.Tag(protocol.Message), count: usize) !void {
     var session_file: journal.Journal = undefined;
     try session_file.createMemory(testing.allocator, testing.io, "/work");
     defer session_file.close();
@@ -2879,40 +2880,32 @@ fn shownWhenAttached(at: ?struct { tag: std.meta.Tag(protocol.Message), count: u
     var harness: Harness = undefined;
     try harness.initOptions(late_steps, options);
     defer harness.deinit();
-    const point = at orelse {
-        harness.script.release();
-        try harness.run("go");
-        return .of(harness.log.events.items);
-    };
+
     try harness.submit("go");
-    try harness.log.waitFor(point.tag, point.count);
-    try testing.expectEqual(.ok, try harness.roundTrip(.detach));
-    try harness.sendFrom(late.sink(), .{ .attach = .{} });
+    try harness.log.waitFor(tag, count);
+    try testing.expectEqual(.ok, try harness.roundTripOn(&late, .{ .attach = .{} }));
     try harness.subscribeFrom(late.sink());
     try late.waitFor(.replay_end, 1);
     harness.script.release();
     try late.waitForRunEnds(1);
-    return .of(late.events.items);
+    try harness.log.waitForRunEnds(1);
+
+    var early = try Shown.of(harness.log.events.items);
+    defer early.deinit();
+    var shown = try Shown.of(late.events.items);
+    defer shown.deinit();
+    try testing.expectEqual(6, early.entries.items.len);
+    try Shown.expectEqual(early, shown);
 }
 
 test "a UI that attaches during a run shows what a UI attached all along shows" {
-    var expected = try shownWhenAttached(null);
-    defer expected.deinit();
-    try testing.expectEqual(6, expected.entries.items.len);
-    const points = .{
-        .{ .tag = .response, .count = 1 },
-        .{ .tag = .prompt_start, .count = 1 },
-        .{ .tag = .thinking_delta, .count = 1 },
-        .{ .tag = .text_delta, .count = 1 },
-        .{ .tag = .tool_call, .count = 1 },
-        .{ .tag = .tool_result, .count = 1 },
-        .{ .tag = .text_delta, .count = 2 },
-    };
-    inline for (points) |point| {
-        var shown = try shownWhenAttached(.{ .tag = point.tag, .count = point.count });
-        defer shown.deinit();
-        try Shown.expectEqual(expected, shown);
-    }
+    try expectSameWhenAttached(.response, 1);
+    try expectSameWhenAttached(.prompt_start, 1);
+    try expectSameWhenAttached(.thinking_delta, 1);
+    try expectSameWhenAttached(.text_delta, 1);
+    try expectSameWhenAttached(.tool_call, 1);
+    try expectSameWhenAttached(.tool_result, 1);
+    try expectSameWhenAttached(.text_delta, 2);
 }
 
 test "a new session ends the subscription to the old root agent" {
