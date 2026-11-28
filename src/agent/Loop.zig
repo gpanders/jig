@@ -63,14 +63,11 @@ functions: u32 = 0,
 /// The replies that handlers of dialogs, other than those of the core, have
 /// not handled yet.
 deliveries: u32 = 0,
-/// The calls that run now, oldest first. The newest one gets the actions.
-calls: std.ArrayList(RunningCall) = .empty,
-/// The ids of subagents' calls that have not started.
-nested: std.ArrayList([]const u8) = .empty,
+calls: Calls = .{},
 /// Cached extension actions, refreshed at startup and on `.rebound`.
 custom_actions: []actions.Available = &.{},
-/// The dialogs that are open, oldest first.
-open_dialogs: std.ArrayList(OpenDialog) = .empty,
+/// The dialogs that are open.
+open_dialogs: Dialogs = .{},
 /// The user interrupted the last run, so events wait for their next prompt.
 waiting_for_user: bool = false,
 /// Events for the model. They go into the history before the next request.
@@ -338,6 +335,108 @@ const Clients = struct {
     }
 };
 
+/// The calls that run now, oldest first. The newest one gets the actions.
+const Calls = struct {
+    running: std.ArrayList(Running) = .empty,
+    /// The ids of subagents' calls that have not started.
+    nested: std.ArrayList([]const u8) = .empty,
+
+    const Running = struct {
+        id: []const u8,
+        started_ms: i64,
+        /// Named `tool.action`.
+        actions: []const actions.Available,
+        /// A subagent's call, which a replay leaves out.
+        nested: bool,
+        /// The end of the call's output, for a replay.
+        output: std.ArrayList(u8) = .empty,
+
+        fn deinit(self: *Running, gpa: Allocator) void {
+            gpa.free(self.id);
+            actions.freeList(gpa, self.actions);
+            self.output.deinit(gpa);
+            self.* = undefined;
+        }
+
+        fn show(self: *Running, gpa: Allocator, text: []const u8) error{OutOfMemory}!void {
+            try self.output.appendSlice(gpa, text);
+            const kept = self.output.items;
+            // Cuts at twice the bound, so that each chunk does not move the rest.
+            if (kept.len <= 2 * tools.max_output_bytes) return;
+            self.output.replaceRangeAssumeCapacity(0, protocol.outputTail(kept, tools.max_output_bytes), &.{});
+        }
+
+        /// The end of the output, at most `tools.max_output_bytes`.
+        fn tail(self: *const Running) []const u8 {
+            const kept = self.output.items;
+            return kept[protocol.outputTail(kept, tools.max_output_bytes)..];
+        }
+    };
+
+    fn deinit(self: *Calls, gpa: Allocator) void {
+        self.clear(gpa);
+        self.running.deinit(gpa);
+        self.nested.deinit(gpa);
+        self.* = undefined;
+    }
+
+    fn clear(self: *Calls, gpa: Allocator) void {
+        for (self.running.items) |*call| call.deinit(gpa);
+        self.running.clearRetainingCapacity();
+        for (self.nested.items) |id| gpa.free(id);
+        self.nested.clearRetainingCapacity();
+    }
+
+    fn newest(self: *const Calls) ?Running {
+        return self.running.last();
+    }
+
+    /// Notes a subagent's call `id` before it starts.
+    fn nest(self: *Calls, gpa: Allocator, id: []const u8) void {
+        const copy = gpa.dupe(u8, id) catch return;
+        self.nested.append(gpa, copy) catch gpa.free(copy);
+    }
+
+    fn start(self: *Calls, gpa: Allocator, started: @FieldType(protocol.Message, "tool_start")) Allocator.Error!void {
+        const id = try gpa.dupe(u8, started.call_id);
+        errdefer gpa.free(id);
+        const list = try actions.copyList(gpa, started.actions);
+        errdefer actions.freeList(gpa, list);
+        const nested = for (self.nested.items, 0..) |pending, at| {
+            if (!std.mem.eql(u8, pending, id)) continue;
+            gpa.free(self.nested.swapRemove(at));
+            break true;
+        } else false;
+        try self.running.append(
+            gpa,
+            .{ .id = id, .started_ms = started.started_ms, .actions = list, .nested = nested },
+        );
+    }
+
+    fn show(self: *Calls, gpa: Allocator, id: []const u8, text: []const u8) void {
+        const at = self.index(id) orelse return;
+        const call = &self.running.items[at];
+        if (call.nested) return;
+        // ziglint-ignore: Z026
+        call.show(gpa, text) catch {};
+    }
+
+    /// Drops the call `id`. False when it does not run.
+    fn end(self: *Calls, gpa: Allocator, id: []const u8) bool {
+        const at = self.index(id) orelse return false;
+        var call = self.running.orderedRemove(at);
+        call.deinit(gpa);
+        return true;
+    }
+
+    fn index(self: *const Calls, id: []const u8) ?usize {
+        for (self.running.items, 0..) |call, at| {
+            if (std.mem.eql(u8, call.id, id)) return at;
+        }
+        return null;
+    }
+};
+
 /// A copy of an activity, with its text cut to a bounded size.
 const Reported = struct {
     buffer: [max_bytes]u8 = undefined,
@@ -499,38 +598,56 @@ const Workers = struct {
     }
 };
 
-/// `dialog` is a copy for the next UI that attaches.
-const OpenDialog = struct { dialog: dialogs.Dialog, handler: Core.DialogHandler };
+/// The dialogs that are open, oldest first.
+const Dialogs = struct {
+    open: std.ArrayList(Open) = .empty,
 
-const RunningCall = struct {
-    id: []const u8,
-    started_ms: i64,
-    /// Named `tool.action`.
-    actions: []const actions.Available,
-    /// A subagent's call, which a replay leaves out.
-    nested: bool,
-    /// The end of the call's output, for a replay.
-    output: std.ArrayList(u8) = .empty,
+    /// `dialog` is a copy for the next UI that attaches.
+    const Open = struct { dialog: dialogs.Dialog, handler: Core.DialogHandler };
 
-    fn deinit(self: *RunningCall, gpa: Allocator) void {
-        gpa.free(self.id);
-        actions.freeList(gpa, self.actions);
-        self.output.deinit(gpa);
+    fn deinit(self: *Dialogs, gpa: Allocator) void {
+        for (self.open.items) |open| open.dialog.deinit(gpa);
+        self.open.deinit(gpa);
         self.* = undefined;
     }
 
-    fn show(self: *RunningCall, gpa: Allocator, text: []const u8) error{OutOfMemory}!void {
-        try self.output.appendSlice(gpa, text);
-        const kept = self.output.items;
-        // Cuts at twice the bound, so that each chunk does not move the rest.
-        if (kept.len <= 2 * tools.max_output_bytes) return;
-        self.output.replaceRangeAssumeCapacity(0, protocol.outputTail(kept, tools.max_output_bytes), &.{});
+    /// Keeps a copy of `dialog`.
+    fn add(self: *Dialogs, gpa: Allocator, dialog: dialogs.Dialog, handler: Core.DialogHandler) !void {
+        const copy = try wire.own(dialogs.Dialog, gpa, dialog);
+        errdefer copy.deinit(gpa);
+        try self.open.append(gpa, .{ .dialog = copy, .handler = handler });
     }
 
-    /// The end of the output, at most `tools.max_output_bytes`.
-    fn tail(self: *const RunningCall) []const u8 {
-        const kept = self.output.items;
-        return kept[protocol.outputTail(kept, tools.max_output_bytes)..];
+    fn index(self: *const Dialogs, id: u32) ?usize {
+        for (self.open.items, 0..) |open, at| {
+            if (open.dialog.id == id) return at;
+        }
+        return null;
+    }
+
+    /// Closes the dialog at `at` and returns its handler.
+    fn remove(self: *Dialogs, gpa: Allocator, at: usize) Core.DialogHandler {
+        const open = self.open.orderedRemove(at);
+        open.dialog.deinit(gpa);
+        return open.handler;
+    }
+
+    /// Why the newest dialog blocks the run. Null when none is open.
+    fn blocked(self: *const Dialogs) ?protocol.Status.Reason {
+        if (self.open.items.len == 0) return null;
+        const top = self.open.items[self.open.items.len - 1];
+        return if (top.handler.deliver == Core.confirmReply) .permission else .question;
+    }
+
+    /// Copies of the open dialogs. Leaves out those that memory does not hold.
+    fn copies(self: *const Dialogs, gpa: Allocator) []const dialogs.Dialog {
+        const list = gpa.alloc(dialogs.Dialog, self.open.items.len) catch return &.{};
+        var copied: usize = 0;
+        for (self.open.items) |open| {
+            list[copied] = wire.own(dialogs.Dialog, gpa, open.dialog) catch continue;
+            copied += 1;
+        }
+        return gpa.realloc(list, copied) catch list[0..copied];
     }
 };
 
@@ -546,10 +663,7 @@ pub fn main(core: *Core, root: Session) void {
     self.agents.init(core.gpa, &root_agent);
     defer self.agents.deinit();
     defer self.streaming.deinit(core.gpa);
-    defer {
-        for (self.open_dialogs.items) |open| open.dialog.deinit(core.gpa);
-        self.open_dialogs.deinit(core.gpa);
-    }
+    defer self.open_dialogs.deinit(core.gpa);
     defer actions.freeList(core.gpa, self.custom_actions);
     self.refreshCustomActions();
     self.publish();
@@ -578,7 +692,7 @@ pub fn main(core: *Core, root: Session) void {
             },
             .done => {
                 self.workers.ended();
-                self.clearCalls();
+                self.calls.clear(self.core.gpa);
                 self.finish();
             },
             .started => {
@@ -681,19 +795,17 @@ pub fn main(core: *Core, root: Session) void {
                 }
             },
             .dialog_open => |open| self.openDialog(open.dialog, open.handler),
-            .dialog_close => |id| if (self.dialogIndex(id)) |index| {
-                const before = self.blockedReason();
-                _ = self.removeDialog(index);
+            .dialog_close => |id| if (self.open_dialogs.index(id)) |index| {
+                const before = self.open_dialogs.blocked();
+                _ = self.open_dialogs.remove(self.core.gpa, index);
                 self.send(.{ .dialog_close = id });
-                if (self.blockedReason() != before) self.sendStatus();
+                if (self.open_dialogs.blocked() != before) self.sendStatus();
             },
         }
     }
     self.workers.await(core.io);
     assert(self.agents.all().len == 1);
-    self.clearCalls();
     self.calls.deinit(core.gpa);
-    self.nested.deinit(core.gpa);
     for (self.pending_events.items) |event| event.deinit(core.gpa);
     self.pending_events.deinit(core.gpa);
     if (self.activity_text) |text| core.gpa.free(text);
@@ -764,19 +876,13 @@ fn showActivity(self: *Loop) void {
     self.sendStatus();
 }
 
-fn blockedReason(self: *const Loop) ?protocol.Status.Reason {
-    if (self.open_dialogs.items.len == 0) return null;
-    const top = self.open_dialogs.items[self.open_dialogs.items.len - 1];
-    return if (top.handler.deliver == Core.confirmReply) .permission else .question;
-}
-
 /// Tells the UI the current core status.
 fn sendStatus(self: *Loop) void {
     self.send(.{ .status = self.status() catch return });
 }
 
 fn status(self: *Loop) error{OutOfMemory}!protocol.Status {
-    var now: protocol.Status = .{ .blocked = self.blockedReason() };
+    var now: protocol.Status = .{ .blocked = self.open_dialogs.blocked() };
     if (self.run_started_ms) |ms| now.run = .{ .started_ms = ms };
     if (self.reported) |*shown| {
         now.activity = .{ .text = try self.core.gpa.dupe(u8, shown.text()), .progress = shown.progress };
@@ -792,15 +898,7 @@ fn snapshot(self: *Loop) protocol.Attached {
     attached.status = self.status() catch .{};
     attached.actions = actions.copyList(gpa, self.core.available) catch &.{};
     attached.usage = self.core.usageReport();
-    attached.dialogs = dialogs: {
-        const list = gpa.alloc(dialogs.Dialog, self.open_dialogs.items.len) catch break :dialogs &.{};
-        var copied: usize = 0;
-        for (self.open_dialogs.items) |open| {
-            list[copied] = wire.own(dialogs.Dialog, gpa, open.dialog) catch continue;
-            copied += 1;
-        }
-        break :dialogs gpa.realloc(list, copied) catch list[0..copied];
-    };
+    attached.dialogs = self.open_dialogs.copies(gpa);
     attached.queue = queue: {
         const list = gpa.alloc([]const u8, self.queued.items.len) catch break :queue &.{};
         var copied: usize = 0;
@@ -825,53 +923,22 @@ fn showRun(self: *Loop) void {
 fn observe(self: *Loop, message: protocol.Message) void {
     switch (message) {
         .tool_start => |start| {
-            const gpa = self.core.gpa;
-            const id = gpa.dupe(u8, start.call_id) catch return;
-            const copy = actions.copyList(gpa, start.actions) catch return gpa.free(id);
-            const nested = for (self.nested.items, 0..) |pending, index| {
-                if (!std.mem.eql(u8, pending, id)) continue;
-                gpa.free(self.nested.swapRemove(index));
-                break true;
-            } else false;
-            const call: RunningCall = .{ .id = id, .started_ms = start.started_ms, .actions = copy, .nested = nested };
-            self.calls.append(gpa, call) catch {
-                gpa.free(id);
-                return actions.freeList(gpa, copy);
-            };
+            self.calls.start(self.core.gpa, start) catch return;
             self.publish();
         },
-        .tool_output => |output| if (self.runningCall(output.call_id)) |index| {
-            const call = &self.calls.items[index];
-            if (call.nested) return;
-            // ziglint-ignore: Z026
-            call.show(self.core.gpa, output.text) catch {};
-        },
-        .tool_result => |result| if (self.runningCall(result.call_id)) |index| {
-            var call = self.calls.orderedRemove(index);
-            call.deinit(self.core.gpa);
-            self.publish();
-        },
+        .tool_output => |output| self.calls.show(self.core.gpa, output.call_id, output.text),
+        .tool_result => |result| if (self.calls.end(self.core.gpa, result.call_id)) self.publish(),
         // Only the root session's reply sends deltas.
         .thinking_delta => |delta| self.streaming.thinking.appendSlice(self.core.gpa, delta) catch return,
         .text_delta => |delta| self.streaming.text.appendSlice(self.core.gpa, delta) catch return,
         .tool_call => |call| {
             const gpa = self.core.gpa;
-            if (call.parent != null) {
-                const id = gpa.dupe(u8, call.id) catch return;
-                return self.nested.append(gpa, id) catch gpa.free(id);
-            }
+            if (call.parent != null) return self.calls.nest(gpa, call.id);
             const copy: protocol.Message = .{ .tool_call = wire.own(@TypeOf(call), gpa, call) catch return };
             self.streaming.calls.append(gpa, copy) catch copy.deinit(gpa);
         },
         else => {},
     }
-}
-
-fn dialogIndex(self: *Loop, id: u32) ?usize {
-    for (self.open_dialogs.items, 0..) |open, index| {
-        if (open.dialog.id == id) return index;
-    }
-    return null;
 }
 
 /// Shows the dialog, which the loop owns, and keeps it open until it
@@ -881,25 +948,15 @@ fn openDialog(self: *Loop, dialog: dialogs.Dialog, handler: Core.DialogHandler) 
     const gpa = self.core.gpa;
     show: {
         if (self.stopping) break :show;
-        const copy = wire.own(dialogs.Dialog, gpa, dialog) catch break :show;
-        const before = self.blockedReason();
-        self.open_dialogs.append(gpa, .{ .dialog = copy, .handler = handler }) catch {
-            copy.deinit(gpa);
-            break :show;
-        };
+        const before = self.open_dialogs.blocked();
+        self.open_dialogs.add(gpa, dialog, handler) catch break :show;
         self.send(.{ .dialog_open = dialog });
-        if (self.blockedReason() != before) self.sendStatus();
+        if (self.open_dialogs.blocked() != before) self.sendStatus();
         return;
     }
     const id = dialog.id;
     dialog.deinit(gpa);
     self.deliver(handler, .{ .id = id, .answer = .cancel });
-}
-
-fn removeDialog(self: *Loop, index: usize) Core.DialogHandler {
-    const open = self.open_dialogs.orderedRemove(index);
-    open.dialog.deinit(self.core.gpa);
-    return open.handler;
 }
 
 /// Gives owned `dialog_reply` to `handler`. The loop ends only after each
@@ -918,29 +975,15 @@ fn deliver(self: *Loop, handler: Core.DialogHandler, dialog_reply: dialogs.Reply
 
 /// Cancels and closes every open dialog.
 fn cancelDialogs(self: *Loop) void {
-    const before = self.blockedReason();
-    for (self.open_dialogs.items) |open| {
+    const before = self.open_dialogs.blocked();
+    for (self.open_dialogs.open.items) |open| {
         const id = open.dialog.id;
         open.dialog.deinit(self.core.gpa);
         self.deliver(open.handler, .{ .id = id, .answer = .cancel });
         self.send(.{ .dialog_close = id });
     }
-    self.open_dialogs.clearRetainingCapacity();
+    self.open_dialogs.open.clearRetainingCapacity();
     if (before != null) self.sendStatus();
-}
-
-fn runningCall(self: *const Loop, id: []const u8) ?usize {
-    for (self.calls.items, 0..) |call, index| {
-        if (std.mem.eql(u8, call.id, id)) return index;
-    }
-    return null;
-}
-
-fn clearCalls(self: *Loop) void {
-    for (self.calls.items) |*call| call.deinit(self.core.gpa);
-    self.calls.clearRetainingCapacity();
-    for (self.nested.items) |id| self.core.gpa.free(id);
-    self.nested.clearRetainingCapacity();
 }
 
 fn refreshCustomActions(self: *Loop) void {
@@ -960,7 +1003,7 @@ fn refreshCustomActions(self: *Loop) void {
 /// call, then `recall` and `interrupt` or `compact`.
 fn coreAvailable(self: *Loop, buffer: []actions.Available) []const actions.Available {
     var count: usize = 0;
-    if (self.calls.last()) |call| for (call.actions) |action| {
+    if (self.calls.newest()) |call| for (call.actions) |action| {
         if (count == buffer.len - 2) break;
         buffer[count] = action;
         count += 1;
@@ -1058,7 +1101,7 @@ fn runAction(self: *Loop, name: []const u8, args_json: []const u8) bool {
         if (self.running or self.stopping or self.selection().isNone()) return false;
         return self.startCompact(args_json);
     }
-    const call = self.calls.last() orelse return false;
+    const call = self.calls.newest() orelse return false;
     for (call.actions, 0..) |action, index| {
         if (!std.mem.eql(u8, action.name, name)) continue;
         const put = core.actions.putUncancelable(core.io, &.{@intCast(index)}, 0) catch 0;
@@ -1158,15 +1201,15 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             }
         },
         .dialog_reply => |dialog_reply| {
-            const index = self.dialogIndex(dialog_reply.id) orelse {
+            const index = self.open_dialogs.index(dialog_reply.id) orelse {
                 dialog_reply.deinit(self.core.gpa);
                 return self.fail(reply, .unknown_action);
             };
-            const before = self.blockedReason();
-            const handler = self.removeDialog(index);
+            const before = self.open_dialogs.blocked();
+            const handler = self.open_dialogs.remove(self.core.gpa, index);
             self.answer(reply, .dialog_reply);
             self.send(.{ .dialog_close = dialog_reply.id });
-            if (self.blockedReason() != before) self.sendStatus();
+            if (self.open_dialogs.blocked() != before) self.sendStatus();
             self.deliver(handler, dialog_reply);
         },
         .list_sessions => |params| self.listSessions(reply, params.all),
@@ -1341,7 +1384,7 @@ fn replay(self: *Loop) void {
         const shown = call.tool_call;
         self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
     }
-    for (self.calls.items) |call| {
+    for (self.calls.running.items) |call| {
         if (call.nested) continue;
         const start: @FieldType(protocol.Message, "tool_start") = .{
             .call_id = call.id,
