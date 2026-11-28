@@ -333,7 +333,7 @@ Read the diff and the affected files. List bugs with file names and line numbers
 
 - `name` defaults to the filename without `.md`.
 - `description` tells the model when to use the subagent. It is required. Jig leaves out a file without one and reports a notice.
-- `tools` accepts a comma-separated list or YAML list of registered tool names.
+- `tools` accepts a comma-separated list or YAML list of registered tool names. A list of only `+name` and `-name` entries changes the tools that the agent would otherwise get: `+name` adds a tool and `-name` removes one. For example, `tools: -agent` gives the `default` agent's tools without `agent`. A list with any plain name replaces them. Its `+name` and `-name` entries then apply in order.
 - `model` and `thinking` set the model and level. If a specified `model` is unavailable, the `agent` call fails.
 - The Markdown body replaces Jig's base prompt for that subagent.
 
@@ -343,7 +343,7 @@ Jig provides one built-in agent named `default` with the base prompt and all ses
 
 The `agent` tool puts a short text before each task. The text tells the subagent that another agent started it and that its last reply is the result.
 
-`jig.agents` sets agents by name in `init.lua`. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field in `jig.agents` overrides that field in the agent's file or in the built-in agent. A name with no file adds an agent, which needs a `description`.
+`jig.agents` sets agents by name in `init.lua`. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field in `jig.agents` overrides that field in the agent's file or in the built-in agent. A `tools` list of only `+name` and `-name` entries changes the file's list instead. A name with no file adds an agent, which needs a `description`.
 
 ```lua
 jig.agents.default = { tools = { "read", "bash", "agent" } }

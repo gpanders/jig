@@ -139,13 +139,14 @@ fn agentDefinition(self: *const Session) *const agents.Definition {
 
 fn mayUse(self: *const Session, name: []const u8) bool {
     if (std.mem.eql(u8, name, tools.agent.tool_name) and self.depth >= self.core.limits.depth) return false;
-    return agents.mayUse(self.agentDefinition().tools, name);
+    return self.agentDefinition().mayUse(name);
 }
 
 /// The set of tools that the run can use now, in `arena`.
 fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
     const all = try self.core.registry.definitions(arena);
-    if (self.agentDefinition().tools == null and self.mayUse(tools.agent.tool_name)) return all;
+    const agent = self.agentDefinition();
+    if (agent.tools == null and agent.without.len == 0 and self.mayUse(tools.agent.tool_name)) return all;
     var kept: tools.Set = .empty;
     try kept.ensureTotalCapacity(arena, all.count());
     for (all.keys(), all.values()) |name, definition| {

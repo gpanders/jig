@@ -20,8 +20,11 @@ pub const Limits = struct {
 pub const Definition = struct {
     name: []const u8,
     description: []const u8,
-    /// The tools it can use. Null for the tools of the session.
+    /// The tools it can use, or null for the session tools apart from
+    /// `without`. Before `resolve`, it can hold `+name` and `-name` entries.
     tools: ?[]const []const u8 = null,
+    /// The tools it cannot use when `tools` is null.
+    without: []const []const u8 = &.{},
     /// Null for the model of the session.
     model: ?[]const u8 = null,
     /// Null for the level of the session.
@@ -30,6 +33,11 @@ pub const Definition = struct {
     prompt: []const u8 = "",
     /// Its file. Empty for the built-in one.
     path: []const u8 = "",
+
+    pub fn mayUse(self: *const Definition, name: []const u8) bool {
+        if (self.tools) |names| return contains(names, name);
+        return !contains(self.without, name);
+    }
 };
 /// The built-in agent, which has the base prompt and every tool. The root
 /// session runs it.
@@ -156,17 +164,24 @@ pub fn resolve(arena: Allocator, found: Found, set: []const Named) Allocator.Err
             break :added &definitions.items[definitions.items.len - 1];
         };
         if (settings.description) |text| definition.description = text;
-        if (settings.tools) |names| definition.tools = names;
+        if (settings.tools) |names| definition.tools = try layerTools(arena, definition.tools, names);
         if (settings.model) |id| definition.model = id;
         if (settings.thinking) |level| definition.thinking = level;
         if (settings.prompt) |text| definition.prompt = text;
     }
-    const base = for (definitions.items) |definition| {
+    const base = for (definitions.items) |*definition| {
         if (std.mem.eql(u8, definition.name, default.name)) break definition;
-    } else default;
+    } else added: {
+        try definitions.append(arena, default);
+        break :added &definitions.items[definitions.items.len - 1];
+    };
+    if (base.tools) |entries| try editTools(arena, base, entries, .{ .name = "", .description = "" });
     for (definitions.items) |*definition| {
-        if (std.mem.eql(u8, definition.name, default.name)) continue;
-        if (definition.tools == null) definition.tools = base.tools;
+        if (definition == base) continue;
+        if (definition.tools) |entries| try editTools(arena, definition, entries, base.*) else {
+            definition.tools = base.tools;
+            definition.without = base.without;
+        }
         if (definition.model == null) definition.model = base.model;
         if (definition.thinking == null) definition.thinking = base.thinking;
         if (definition.prompt.len == 0) definition.prompt = base.prompt;
@@ -247,13 +262,68 @@ pub fn section(arena: Allocator, definitions: []const Definition) Allocator.Erro
     return out.items;
 }
 
-/// Whether an agent with `allowed` can use the tool `name`.
-pub fn mayUse(allowed: ?[]const []const u8, name: []const u8) bool {
-    const list = allowed orelse return true;
-    for (list) |other| {
+fn contains(names: []const []const u8, name: []const u8) bool {
+    for (names) |other| {
         if (std.mem.eql(u8, other, name)) return true;
     }
     return false;
+}
+
+fn isChange(entry: []const u8) bool {
+    return entry.len > 1 and (entry[0] == '+' or entry[0] == '-');
+}
+
+/// `over` on top of `under`: a list of only `+name` and `-name` entries
+/// goes after `under`. Any other list replaces it.
+fn layerTools(
+    arena: Allocator,
+    under: ?[]const []const u8,
+    over: []const []const u8,
+) Allocator.Error![]const []const u8 {
+    const below = under orelse return over;
+    if (over.len == 0) return over;
+    for (over) |entry| if (!isChange(entry)) return over;
+    return std.mem.concat(arena, []const u8, &.{ below, over });
+}
+
+/// Sets the tools of `definition` from `entries`. Plain names replace the
+/// tools of `base`. Then each `+name` adds a tool and each `-name` removes
+/// one, in order.
+fn editTools(
+    arena: Allocator,
+    definition: *Definition,
+    entries: []const []const u8,
+    base: Definition,
+) Allocator.Error!void {
+    const plain = entries.len == 0 or for (entries) |entry| {
+        if (!isChange(entry)) break true;
+    } else false;
+    var allowed: ?std.ArrayList([]const u8) = null;
+    var without: std.ArrayList([]const u8) = .empty;
+    if (plain) {
+        allowed = .empty;
+        for (entries) |entry| {
+            if (!isChange(entry) and !contains(allowed.?.items, entry)) try allowed.?.append(arena, entry);
+        }
+    } else if (base.tools) |names| {
+        allowed = .empty;
+        try allowed.?.appendSlice(arena, names);
+    } else try without.appendSlice(arena, base.without);
+    for (entries) |entry| {
+        if (!isChange(entry)) continue;
+        const name = entry[1..];
+        const list = if (allowed) |*names| names else &without;
+        if ((entry[0] == '+') == (allowed != null)) {
+            if (!contains(list.items, name)) try list.append(arena, name);
+        } else for (list.items, 0..) |other, index| {
+            if (std.mem.eql(u8, other, name)) {
+                _ = list.orderedRemove(index);
+                break;
+            }
+        }
+    }
+    definition.tools = if (allowed) |names| names.items else null;
+    definition.without = without.items;
 }
 const testing = std.testing;
 
@@ -340,13 +410,43 @@ test "higher-priority agent wins, the default agent is built in unless overridde
     try testing.expectEqualStrings("Be brief.", bare_default.definitions[1].prompt);
 }
 
-test "a subagent honors its tool allowlist" {
-    try testing.expect(mayUse(null, "bash"));
-    try testing.expect(mayUse(null, "agent"));
-    try testing.expect(mayUse(&.{"read"}, "read"));
-    try testing.expect(!mayUse(&.{"read"}, "bash"));
-    try testing.expect(!mayUse(&.{"read"}, "agent"));
-    try testing.expect(mayUse(&.{ "read", "agent" }, "agent"));
+test "an agent may use the tools that its list allows" {
+    const all: Definition = .{ .name = "a", .description = "" };
+    try testing.expect(all.mayUse("bash"));
+    const listed: Definition = .{ .name = "a", .description = "", .tools = &.{"read"} };
+    try testing.expect(listed.mayUse("read"));
+    try testing.expect(!listed.mayUse("bash"));
+    const without: Definition = .{ .name = "a", .description = "", .without = &.{"agent"} };
+    try testing.expect(without.mayUse("bash"));
+    try testing.expect(!without.mayUse("agent"));
+}
+
+test "a tools list of only + and - entries changes the tools of the default agent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const files = [_]Definition{
+        default,
+        .{ .name = "lister", .description = "Lists.", .tools = &.{ "read", "+edit", "-read" } },
+        .{ .name = "reviewer", .description = "Reviews.", .tools = &.{ "read", "bash" } },
+        .{ .name = "scout", .description = "Looks.", .tools = &.{"-bash"} },
+        .{ .name = "writer", .description = "Writes." },
+    };
+    const resolved = try resolve(arena, .{ .definitions = &files, .notices = &.{} }, &.{
+        .{ .name = "default", .settings = .{ .tools = &.{"-agent"} } },
+        .{ .name = "reviewer", .settings = .{ .tools = &.{"+edit"} } },
+    });
+    const set = resolved.definitions;
+    try testing.expectEqualStrings("default", set[0].name);
+    try testing.expect(set[0].mayUse("bash"));
+    try testing.expect(!set[0].mayUse("agent"));
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"edit"}), set[1].tools.?);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "read", "bash", "edit" }), set[2].tools.?);
+    try testing.expect(set[3].mayUse("read"));
+    try testing.expect(!set[3].mayUse("bash"));
+    try testing.expect(!set[3].mayUse("agent"));
+    try testing.expect(set[4].mayUse("bash"));
+    try testing.expect(!set[4].mayUse("agent"));
 }
 
 test "an agent takes the fields that jig.agents sets, then those of the default agent" {
