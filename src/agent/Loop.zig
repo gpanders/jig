@@ -150,18 +150,20 @@ const Clients = struct {
         self.uis.clearRetainingCapacity();
     }
 
+    const Focus = struct { only: ?Peer, budget: Outbox.Budget };
+
     /// Sends the messages that follow only to `peer`, outside the outbox's
     /// limit, until `unfocus`. Returns what `unfocus` takes.
-    fn focus(self: *Clients, peer: Peer) ?Peer {
-        const before = self.only;
+    fn focus(self: *Clients, peer: Peer) Focus {
+        const before: Focus = .{ .only = self.only, .budget = self.budget };
         self.only = peer;
         self.budget = .exempt;
         return before;
     }
 
-    fn unfocus(self: *Clients, before: ?Peer) void {
-        self.only = before;
-        self.budget = .limited;
+    fn unfocus(self: *Clients, before: Focus) void {
+        self.only = before.only;
+        self.budget = before.budget;
     }
 
     /// Adds `peer` to the subscribers of the agent `id`. Takes ownership of `id`.
