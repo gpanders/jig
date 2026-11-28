@@ -199,34 +199,34 @@ pub const Finish = enum {
 /// worker thread but never concurrently or after `Provider.stream` returns.
 pub const StreamSink = struct {
     ctx: *anyopaque,
-    text_delta: *const fn (ctx: *anyopaque, delta: []const u8) void,
-    thinking_delta: *const fn (ctx: *anyopaque, delta: []const u8) void,
+    text_delta: ?*const fn (ctx: *anyopaque, delta: []const u8) void,
+    thinking_delta: ?*const fn (ctx: *anyopaque, delta: []const u8) void,
     /// Called once the arguments of a call are complete.
-    tool_call: *const fn (ctx: *anyopaque, call: ToolCall) void,
+    tool_call: ?*const fn (ctx: *anyopaque, call: ToolCall) void,
     /// Invoked at most once if the provider reports usage (including on failed
     /// or aborted replies).
-    usage: *const fn (ctx: *anyopaque, usage: Usage) void,
+    usage: ?*const fn (ctx: *anyopaque, usage: Usage) void,
     /// Called at most once, before the reply ends.
-    state: *const fn (ctx: *anyopaque, state: State) void,
+    state: ?*const fn (ctx: *anyopaque, state: State) void,
 
     pub fn textDelta(self: StreamSink, delta: []const u8) void {
-        self.text_delta(self.ctx, delta);
+        if (self.text_delta) |f| f(self.ctx, delta);
     }
 
     pub fn thinkingDelta(self: StreamSink, delta: []const u8) void {
-        self.thinking_delta(self.ctx, delta);
+        if (self.thinking_delta) |f| f(self.ctx, delta);
     }
 
     pub fn toolCall(self: StreamSink, call: ToolCall) void {
-        self.tool_call(self.ctx, call);
+        if (self.tool_call) |f| f(self.ctx, call);
     }
 
     pub fn reportUsage(self: StreamSink, usage: Usage) void {
-        self.usage(self.ctx, usage);
+        if (self.usage) |f| f(self.ctx, usage);
     }
 
     pub fn keepState(self: StreamSink, state: State) void {
-        self.state(self.ctx, state);
+        if (self.state) |f| f(self.ctx, state);
     }
 };
 
