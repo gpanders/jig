@@ -1871,7 +1871,8 @@ const Harness = struct {
 
     /// Interrupts the core and waits until the abort reaches the running prompt.
     fn interrupt(self: *Harness) !void {
-        try self.send(.interrupt);
+        // A run resets the abort after the submit's response, so wait for the loop to answer first.
+        _ = try self.roundTrip(.interrupt);
         if (!self.core.abort.wait(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } })) {
             return error.Timeout;
         }
