@@ -39,7 +39,7 @@ const Session = @import("Session.zig");
 const Run = @import("Run.zig");
 
 pub const Core = struct {
-    // The scheduler holds the root session, the attached UI and the queued prompts.
+    // The scheduler holds the root session, the attached UIs and the queued prompts.
     // Only the scheduler sends to the UI. Workers do the blocking work: the
     // provider streams, the calls and the hooks. Each posts its result to the
     // scheduler. Requests and events have a queue each. The scheduler takes requests
@@ -564,7 +564,7 @@ pub const Core = struct {
     pub const ChooseError = error{ UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
 
     /// Selects `model`, `level` or both from any task. Updates `current`
-    /// immediately and notifies the attached UI. Clamps `level` to the
+    /// immediately and notifies the attached UIs. Clamps `level` to the
     /// nearest level supported by the model.
     pub fn choose(self: *Core, model: ?[]const u8, level: ?models.Level) ChooseError!void {
         {
@@ -1688,15 +1688,24 @@ const Harness = struct {
 
     /// `roundTrip` from `from`, whose responses reach the log.
     fn roundTripFrom(self: *Harness, from: UiSink, method: Request.Method) !Answered {
-        self.log.collect();
-        const answered = self.log.count(.response);
+        return self.answeredOn(&self.log, from, method);
+    }
+
+    /// `roundTrip` from the UI of `log`.
+    fn roundTripOn(self: *Harness, log: *EventLog, method: Request.Method) !Answered {
+        return self.answeredOn(log, log.sink(), method);
+    }
+
+    fn answeredOn(self: *Harness, log: *EventLog, from: UiSink, method: Request.Method) !Answered {
+        log.collect();
+        const count = log.count(.response);
         const id = self.next_id;
         try self.sendFrom(from, method);
-        try self.log.waitFor(.response, answered + 1);
-        var index = self.log.events.items.len;
+        try log.waitFor(.response, count + 1);
+        var index = log.events.items.len;
         while (index > 0) {
             index -= 1;
-            switch (self.log.events.items[index]) {
+            switch (log.events.items[index]) {
                 .response => |response| if (response.id == id) {
                     return switch (response.outcome) {
                         .result => .ok,
@@ -3805,7 +3814,7 @@ fn lastFailure(harness: *Harness) []const u8 {
     unreachable;
 }
 
-test "a second attach is answered on its own sink and leaves the first UI attached" {
+test "a second UI attaches while the first stays attached, and both get the session's messages" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var second: EventLog = .{ .skip = helpers.isState };
@@ -3814,17 +3823,14 @@ test "a second attach is answered on its own sink and leaves the first UI attach
     try harness.init(&.{.{ .text = &.{"pong"} }});
     defer harness.deinit();
 
-    try harness.sendFrom(second.sink(), .{ .attach = .{} });
-    try second.waitFor(.response, 1);
+    try testing.expectEqual(.ok, try harness.roundTripOn(&second, .{ .attach = .{} }));
     try harness.run("ping");
-
-    second.collect();
-    try testing.expectEqual(
-        protocol.Response{ .id = 1, .outcome = .{ .err = .{ .code = .already_attached } } },
-        second.events.items[0].response,
-    );
-    try testing.expectEqual(1, second.events.items.len);
+    try second.waitFor(.prompt_start, 1);
     try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
+    try testing.expectEqual(0, second.count(.text_delta));
+
+    try testing.expectEqual(.already_attached, try harness.roundTripOn(&second, .{ .attach = .{} }));
+    try testing.expectEqual(.not_primary, try harness.roundTripOn(&second, .restart));
 }
 
 test "detach is the last message on a sink while the run continues for the next UI" {

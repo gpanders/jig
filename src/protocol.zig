@@ -281,7 +281,7 @@ pub const Response = struct {
         message: []const u8 = "",
 
         pub const Code = enum {
-            /// To `attach`: another UI is attached.
+            /// To `attach`: this connection is already attached.
             already_attached,
             /// To `attach`: the UI has another protocol version than the core.
             incompatible,
@@ -290,7 +290,7 @@ pub const Response = struct {
             /// To `run_action` and `dialog_reply`: the sender is not attached.
             not_attached,
             /// To `restart` and `stop`: the sender is not the primary UI of the
-            /// session, the UI that is attached.
+            /// session, the UI that attached first of those still attached.
             not_primary,
             /// To `submit`: the core had no room for the prompt.
             refused,
