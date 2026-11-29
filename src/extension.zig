@@ -7173,34 +7173,29 @@ test "a dialog that a hook cannot wait for is closed and blocks the call" {
     try testing.expectEqual(null, t.host.awaitedBy(1));
 }
 
-test "tool_call hook catching interrupt to open a dialog closes it and blocks call" {
-    for ([_][]const u8{ "", "jig.process.run('true')" }) |waits| {
-        var t: TestHost = undefined;
-        try t.init(.{});
-        defer t.deinit();
-        var fake: FakeDialoger = .{};
-        defer fake.deinit();
-        t.host.dialoger = fake.dialoger();
-        t.host.abort = &t.dir.abort;
-        const source = try t.dir.arena().print(
-            \\ran = false
-            \\jig.tool {{ name = "act", execute = function() ran = true end }}
-            \\jig.on("tool_call", function()
-            \\  pcall(function() while true do end end)
-            \\  {s}
-            \\  return jig.ui.confirm("Act?")
-            \\end)
-        , .{waits});
-        try t.loadClean(source);
-        t.dir.abort.set(testing.io);
-        const blocked = t.call("act", "{}");
-        try testing.expectEqualStrings("not run: the hook init.lua:3 failed in tool_call", blocked.text);
-        try testing.expectEqual(1, fake.opened.items.len);
-        try testing.expectEqual(1, fake.closed.items.len);
-        try testing.expectEqual(0, t.host.waits.count());
-        t.dir.abort.reset();
-        try t.loadClean("assert(not ran)");
-    }
+test "a tool_call hook that catches the interrupt stops before its dialog" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeDialoger = .{};
+    defer fake.deinit();
+    t.host.dialoger = fake.dialoger();
+    t.host.abort = &t.dir.abort;
+    try t.loadClean(
+        \\ran = false
+        \\jig.tool { name = "act", execute = function() ran = true end }
+        \\jig.on("tool_call", function()
+        \\  pcall(function() while true do end end)
+        \\  return jig.ui.confirm("Act?")
+        \\end)
+    );
+    t.dir.abort.set(testing.io);
+    const blocked = t.call("act", "{}");
+    try testing.expectEqualStrings("not run: the hook init.lua:3 failed in tool_call", blocked.text);
+    try testing.expectEqual(0, fake.opened.items.len);
+    try testing.expectEqual(0, t.host.waits.count());
+    t.dir.abort.reset();
+    try t.loadClean("assert(not ran)");
 }
 
 test "an answer that cannot be kept blocks the call" {

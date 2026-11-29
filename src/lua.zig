@@ -156,11 +156,27 @@ pub const Vm = struct {
             \\    return chunk()
             \\  end
             \\end
+            \\do
+            \\  local checked = ...
+            \\  local raw_pcall, raw_xpcall, raw_resume = pcall, xpcall, coroutine.resume
+            \\  function pcall(...) return checked(raw_pcall(...)) end
+            \\  function xpcall(...) return checked(raw_xpcall(...)) end
+            \\  function coroutine.resume(...) return checked(raw_resume(...)) end
+            \\end
         ;
         if (c.luaL_loadbufferx(state, limits, limits.len, "=jig", null) != c.LUA_OK) {
             _ = c.lua_error(state);
         }
-        c.lua_callk(state, 0, 0, 0, null);
+        c.lua_pushcclosure(state, raiseStop, 0);
+        c.lua_callk(state, 1, 0, 0, null);
+    }
+
+    /// Returns its arguments, or raises the stop error again when Lua code
+    /// caught it. A loop around `pcall` would otherwise never stop.
+    fn raiseStop(state: ?State) callconv(.c) c_int {
+        const self = of(state.?);
+        if (self.stopNow()) |stop| self.raise(state.?, stop);
+        return c.lua_gettop(state);
     }
 
     fn alloc(ud: ?*anyopaque, ptr: ?*anyopaque, old_size: usize, new_size: usize) callconv(.c) ?*anyopaque {
@@ -197,11 +213,16 @@ pub const Vm = struct {
     fn checkAbort(state: ?State, _: [*c]c.lua_Debug) callconv(.c) void {
         const self = of(state.?);
         const stop = self.stopNow() orelse return;
-        self.stopped = stop;
-        _ = c.luaL_error(state, switch (stop) {
+        self.raise(state.?, stop);
+    }
+
+    fn raise(self: *Vm, state: State, why: Stop) void {
+        self.stopped = why;
+        _ = c.lua_pushstring(state, switch (why) {
             .interrupted => "interrupted",
             .timed_out => "timed out",
         });
+        _ = c.lua_error(state);
     }
 
     fn stopNow(self: *const Vm) ?Stop {
@@ -676,6 +697,29 @@ test "Lua code stops once its request is canceled" {
     try testing.expectError(error.Lua, vm.run("while true do end", "=test"));
     try testing.expectEqualStrings("interrupted", vm.takeMessage());
     try testing.expectEqual(Vm.Stop.interrupted, vm.stopped.?);
+}
+
+test "Lua code that catches the stop error still stops" {
+    const vm = try Vm.create(testing.allocator, testing.io, 16 * megabyte);
+    defer vm.destroy();
+    var cancel: Latch = .{};
+    cancel.set(testing.io);
+    vm.cancel = &cancel;
+
+    const loops = [_][]const u8{
+        "for _ = 1, 100 do pcall(function() while true do end end) end",
+        "for _ = 1, 100 do xpcall(function() while true do end end, tostring) end",
+        "for _ = 1, 100 do coroutine.resume(coroutine.create(function() while true do end end)) end",
+    };
+    for (loops) |source| {
+        vm.stopped = null;
+        try testing.expectError(error.Lua, vm.run(source, "=test"));
+        try testing.expectEqualStrings("interrupted", vm.takeMessage());
+        try testing.expectEqual(Vm.Stop.interrupted, vm.stopped.?);
+    }
+
+    vm.cancel = null;
+    try vm.run("assert(not pcall(error))", "=test");
 }
 
 /// The JSON text of the Lua expression `expression`.
