@@ -979,7 +979,7 @@ pub const Core = struct {
 
     /// Shows a confirmation dialog for `question` and waits for the answer.
     /// Callable from any task outside the core's own tasks. Returns false on
-    /// rejection, missing UI, interrupt or if `abandoned` is set first.
+    /// rejection, on cancel or if `abandoned` is set first.
     pub fn confirm(self: *Core, question: []const u8, abandoned: ?*const Latch) bool {
         const block = ui_content.Block.init(self.gpa, &.{.{ .text = question }}) catch return false;
         defer block.deinit(self.gpa);
@@ -996,9 +996,6 @@ pub const Core = struct {
             defer self.confirms_lock.unlock(self.io);
             _ = self.confirms.remove(id);
         }
-        var interrupted: Latch.Listener = .{ .event = &reply.done };
-        self.root.abort.listen(self.io, &interrupted);
-        defer self.root.abort.unlisten(self.io, &interrupted);
         var gone: Latch.Listener = .{ .event = &reply.done };
         if (abandoned) |flag| flag.listen(self.io, &gone);
         defer if (abandoned) |flag| flag.unlisten(self.io, &gone);
@@ -1007,8 +1004,8 @@ pub const Core = struct {
         const canceled = if (reply.done.wait(self.io)) false else |err| switch (err) {
             error.Canceled => true,
         };
-        // Interrupt or abandonment overrides a concurrent answer.
-        if (canceled or self.root.abort.isSet() or if (abandoned) |flag| flag.isSet() else false) {
+        // Abandonment overrides a concurrent answer.
+        if (canceled or if (abandoned) |flag| flag.isSet() else false) {
             if (canceled) self.io.recancel();
             self.closeDialog(id);
             return false;
@@ -5060,7 +5057,7 @@ fn lastDialog(log: *const EventLog) u32 {
     unreachable;
 }
 
-test "confirm returns false on interrupt or abandon and waits for a UI to answer" {
+test "confirm outlasts the root's stop, returns false when abandoned and waits for a UI" {
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
@@ -5069,8 +5066,11 @@ test "confirm returns false on interrupt or abandon and waits for a UI to answer
     var task = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
     try harness.log.waitFor(.dialog_open, 1);
     harness.core.root.abort.set(testing.io);
+    const first = lastDialog(&harness.log);
+    const allowed: dialogs.Reply = .{ .id = first, .answer = .{ .confirm = true } };
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = allowed }));
     task.await(testing.io);
-    try testing.expectEqual(false, answer.?);
+    try testing.expectEqual(true, answer.?);
     try harness.log.waitFor(.dialog_close, 1);
     harness.core.root.abort.reset();
 
