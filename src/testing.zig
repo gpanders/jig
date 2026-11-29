@@ -20,6 +20,8 @@ pub const Scripted = struct {
     arena_state: std.heap.ArenaAllocator,
     steps: []const Step,
     requests: std.ArrayList(Request) = .empty,
+    /// The steps that a request took.
+    taken: std.DynamicBitSetUnmanaged = .{},
     released: std.Io.Event = .unset,
     /// Requests can come from several tasks at once.
     lock: std.Io.Mutex = .init,
@@ -42,6 +44,9 @@ pub const Scripted = struct {
         /// The detail the provider reports.
         detail: []const u8 = "",
         finish: provider.Finish = .stop,
+        /// Takes only a request whose first user message ends with this
+        /// text. Null takes any request.
+        prompt: ?[]const u8 = null,
     };
 
     pub const Request = struct {
@@ -52,6 +57,8 @@ pub const Scripted = struct {
         /// The model's name in the provider's API.
         id: []const u8,
         level: models.Level,
+        /// The index of the step that answered it. Null when no step did.
+        step: ?usize,
     };
 
     pub fn init(steps: []const Step) Scripted {
@@ -74,6 +81,14 @@ pub const Scripted = struct {
         return self.requests.items.len;
     }
 
+    /// The request that step `index` answered.
+    pub fn answered(self: *Scripted, index: usize) ?Request {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        for (self.requests.items) |request| if (request.step == index) return request;
+        return null;
+    }
+
     /// Lets every step that holds continue.
     pub fn release(self: *Scripted) void {
         self.released.set(io);
@@ -88,17 +103,16 @@ pub const Scripted = struct {
     ) provider.StreamError!provider.Finish {
         const self: *Scripted = @ptrCast(@alignCast(ctx));
         self.lock.lockUncancelable(io);
-        const index = self.requests.items.len;
-        self.record(request) catch |err| {
+        const index = self.take(request) catch |err| {
+            self.lock.unlock(io);
+            return err;
+        };
+        self.record(request, index) catch |err| {
             self.lock.unlock(io);
             return err;
         };
         self.lock.unlock(io);
-        if (index >= self.steps.len) {
-            return diagnostics.fail("the script has no step for this request", .{});
-        }
-
-        const step = self.steps[index];
+        const step = self.steps[index orelse return diagnostics.fail("the script has no step for this request", .{})];
         for (step.thinking) |delta| out.thinkingDelta(delta);
         for (step.text) |delta| out.textDelta(delta);
         for (step.calls) |call| out.toolCall(call);
@@ -120,7 +134,25 @@ pub const Scripted = struct {
         return step.finish;
     }
 
-    fn record(self: *Scripted, request: provider.Request) error{OutOfMemory}!void {
+    /// Marks the first step that takes `request` as taken.
+    fn take(self: *Scripted, request: provider.Request) error{OutOfMemory}!?usize {
+        const arena = self.arena_state.allocator();
+        // A test can give more steps between runs.
+        if (self.taken.bit_length < self.steps.len) try self.taken.resize(arena, self.steps.len, false);
+        const first: []const u8 = for (request.messages) |message| switch (message) {
+            .user => |text| break text,
+            else => {},
+        } else "";
+        for (self.steps, 0..) |step, index| {
+            if (self.taken.isSet(index)) continue;
+            if (step.prompt) |prompt| if (!std.mem.endsWith(u8, first, prompt)) continue;
+            self.taken.set(index);
+            return index;
+        }
+        return null;
+    }
+
+    fn record(self: *Scripted, request: provider.Request, step: ?usize) error{OutOfMemory}!void {
         const arena = self.arena_state.allocator();
         const messages = try arena.alloc(provider.Message, request.messages.len);
         for (request.messages, messages) |message, *copy| copy.* = try copyMessage(arena, message);
@@ -133,6 +165,7 @@ pub const Scripted = struct {
             .model = try arena.dupe(u8, request.model.name),
             .id = try arena.dupe(u8, request.model.id),
             .level = request.level,
+            .step = step,
         });
     }
 
