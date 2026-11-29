@@ -35,8 +35,11 @@ const tools_wait: std.Io.Duration = .fromSeconds(30);
 
 core: *Core,
 history: std.ArrayList(Message) = .empty,
-/// Null when the session is not recorded, or after a write to it failed.
+/// The file that records the session, which the session owns. It is
+/// allocated with the core's `gpa`. Null when the session is not recorded.
 session_file: ?*journal.Journal = null,
+/// A write to `session_file` failed, so the session writes no more to it.
+unrecorded: bool = false,
 /// The selection that the journal has last.
 journaled: ?struct { model: []const u8, wanted: models.Level } = null,
 /// The context of the last request, or a guess after a compaction.
@@ -72,7 +75,36 @@ pub fn deinit(self: *Session) void {
     self.history.deinit(gpa);
     self.problem.deinit(gpa);
     self.seen.deinit();
+    self.useFile(null);
     self.* = undefined;
+}
+
+/// Records the session in `file` from here on, and takes ownership of it.
+/// Closes the file that it had before.
+pub fn useFile(self: *Session, file: ?*journal.Journal) void {
+    if (self.session_file) |old| if (old != file) {
+        old.close();
+        self.core.gpa.destroy(old);
+    };
+    self.session_file = file;
+    self.unrecorded = false;
+}
+
+/// Records a subagent's session in a new file below `dir`.
+pub fn createFile(self: *Session, dir: std.Io.Dir) void {
+    const core = self.core;
+    const failed = "cannot write the session file of a subagent; its run is not recorded";
+    const file = core.gpa.create(journal.Journal) catch return core.sendNotice(.err, failed);
+    file.createAgent(core.io, dir, core.session_id, self.parent.?, core.cwd) catch {
+        core.gpa.destroy(file);
+        return core.sendNotice(.err, failed);
+    };
+    self.useFile(file);
+}
+
+/// The file that the session writes to. Null when it writes to none.
+fn recorder(self: *const Session) ?*journal.Journal {
+    return if (self.unrecorded) null else self.session_file;
 }
 
 /// The id of the session's agent: the session's id for the root, or else
@@ -110,7 +142,7 @@ pub fn notify(self: *Session, kind: Notice.Kind, text: []const u8) void {
 /// file would have a hole, so the session stops writing to it.
 pub fn keep(self: *Session, written: journal.Journal.Error!void) void {
     written catch {
-        self.session_file = null;
+        self.unrecorded = true;
         self.sendNotice(.err, "cannot write the session file; the session is not recorded from here on");
     };
 }
@@ -121,7 +153,7 @@ pub fn addEvent(self: *Session, event: provider.Event) !void {
         event.deinit(self.core.gpa);
         return err;
     };
-    if (self.session_file) |session_file| self.keep(session_file.event(event.source, event.text));
+    if (self.recorder()) |session_file| self.keep(session_file.event(event.source, event.text));
 }
 
 /// Adds a prompt of the user and takes ownership of it.
@@ -130,7 +162,7 @@ pub fn addPrompt(self: *Session, prompt: []const u8) !void {
         self.core.gpa.free(prompt);
         return err;
     };
-    if (self.session_file) |session_file| self.keep(session_file.user(prompt));
+    if (self.recorder()) |session_file| self.keep(session_file.user(prompt));
 }
 
 /// Adds prompts of the user in order and takes ownership of them.
@@ -318,7 +350,7 @@ pub fn checkModel(self: *Session) Run.Model {
 }
 
 fn recordSelection(self: *Session, now: Core.Chosen) void {
-    const session_file = self.session_file orelse return;
+    const session_file = self.recorder() orelse return;
     if (self.journaled) |last| {
         if (std.mem.eql(u8, now.name, last.model) and now.selection.wanted == last.wanted) return;
     }
@@ -394,7 +426,7 @@ fn keepReply(self: *Session, ctx: *RunContext) !void {
     };
     stream.state = null;
     self.history.appendAssumeCapacity(.{ .assistant = answer });
-    if (self.session_file) |session_file| self.keep(session_file.assistant(ctx.now.name, answer, stream.shown.items));
+    if (self.recorder()) |session_file| self.keep(session_file.assistant(ctx.now.name, answer, stream.shown.items));
     stream.kept_calls = calls;
     stream.hidden = try hiddenCalls(stream.arena.allocator(), calls, stream.shown.items);
 }
@@ -409,7 +441,7 @@ fn keepText(self: *Session, ctx: *RunContext) !void {
     try self.history.ensureUnusedCapacity(gpa, 1);
     const answer: provider.Assistant = .{ .text = try stream.text.toOwnedSlice(gpa), .tool_calls = &.{} };
     self.history.appendAssumeCapacity(.{ .assistant = answer });
-    if (self.session_file) |session_file| self.keep(session_file.assistant(ctx.now.name, answer, &.{}));
+    if (self.recorder()) |session_file| self.keep(session_file.assistant(ctx.now.name, answer, &.{}));
 }
 
 fn waitRetry(self: *Session, ctx: *const RunContext, attempt: u8) void {
@@ -780,7 +812,7 @@ fn reportUsage(
     context_tokens: u64,
 ) void {
     const core = self.core;
-    if (self.session_file) |session_file| self.keep(session_file.usage(name, usage));
+    if (self.recorder()) |session_file| self.keep(session_file.usage(name, usage));
     const context: ?Core.ContextSize = if (self.parent == null)
         .{ .tokens = context_tokens, .window = model.context_window }
     else
@@ -916,7 +948,7 @@ fn keepSummary(self: *Session, ctx: *RunContext) void {
     assert(summarized.at >= 1);
     for (self.history.items[0..summarized.at]) |message| message.deinit(gpa);
     self.history.replaceRangeAssumeCapacity(0, summarized.at, &.{.{ .summary = text }});
-    if (self.session_file) |session_file| {
+    if (self.recorder()) |session_file| {
         self.keep(session_file.compaction(text, self.history.items.len - 1, before, after, summarized.writer.name));
     }
     self.context_tokens = after;
@@ -958,7 +990,7 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
     // A call without a result breaks every later request, so a failure here
     // only hides the result from clients.
     self.showResult(stream, call_id, text, result) catch {
-        if (self.session_file) |session_file| {
+        if (self.recorder()) |session_file| {
             self.keep(
                 session_file.toolResult(
                     call_id,
@@ -1008,7 +1040,7 @@ fn showResult(
     const summary: Block = try .init(gpa, result.summary);
     errdefer summary.deinit(gpa);
     const expanded: Block = try .init(gpa, result.expanded);
-    if (self.session_file) |session_file| self.keep(
+    if (self.recorder()) |session_file| self.keep(
         session_file.toolResult(call_id, result.is_error, text, result.images, summary, expanded),
     );
     const message: protocol.Message = .{

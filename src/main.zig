@@ -1173,7 +1173,7 @@ pub fn main(init: std.process.Init) !void {
     };
     for (loaded.notices) |text| try problems.append(arena, .{ .source = .config, .text = text });
 
-    var session_file: journal.Journal = undefined;
+    const session_file = try gpa.create(journal.Journal);
     var earlier: ?journal.Loaded = null;
     var new_id: [journal.id_len]u8 = undefined;
     var session_id: []const u8 = "";
@@ -1238,7 +1238,12 @@ pub fn main(init: std.process.Init) !void {
     if (flags.session == .none) {
         session_file.createMemory(gpa, io, cwd) catch fail("cannot start the session in memory", .{});
     }
-    defer session_file.close();
+    // The core takes ownership of the file in `runCore`.
+    var file_kept = true;
+    defer if (file_kept) {
+        session_file.close();
+        gpa.destroy(session_file);
+    };
     if (host) |lua_host| lua_host.setSession(session_id, cwd);
     const spill = if (session_dir) |dir| spillFor(arena, io, dir, session_id) catch |err|
         fail("cannot find the directory for sessions: {t}", .{err}) else null;
@@ -1394,6 +1399,7 @@ pub fn main(init: std.process.Init) !void {
         try table.append(arena, .{ .name = provider.name, .provider = client.asProvider() });
     }
 
+    file_kept = false;
     try runCore(init, .{
         .replacer = &replacer,
         .catalogs = if (catalogs.states.len > 0) &catalogs else null,
@@ -1419,7 +1425,7 @@ pub fn main(init: std.process.Init) !void {
         .sessions_root = sessions_root,
         .session_id = session_id,
         .on_session = session_env.hook(),
-        .journal = &session_file,
+        .journal = session_file,
         .history = if (earlier) |earlier_session| earlier_session.history else &.{},
         .used = if (earlier) |earlier_session| earlier_session.used else .{},
         .last_request = if (earlier) |earlier_session| earlier_session.last_request else null,
@@ -3440,19 +3446,19 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
         .cwd = dir.root,
     };
 
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, state.dir, id, dir.root);
-    options.journal = &session_file;
+    options.journal = session_file;
     const before = before: {
-        defer session_file.close();
         const core = try Core.init(testing.allocator, testing.io, options);
         defer core.deinit();
         try core.start();
         break :before try shownRows(arena, core, "tools");
     };
 
-    const loaded = try session_file.open(testing.allocator, testing.io, state.dir, id, null);
-    defer session_file.close();
+    const reopened = try testing.allocator.create(journal.Journal);
+    const loaded = try reopened.open(testing.allocator, testing.io, state.dir, id, null);
+    options.journal = reopened;
     testing.allocator.free(loaded.id);
     testing.allocator.free(loaded.selection.?.model);
     options.history = loaded.history;

@@ -75,10 +75,6 @@ pub const Core = struct {
     session_id: []const u8,
     /// Random affinity ID used for `session_header` when `session_id` is empty.
     affinity: [32]u8,
-    /// The active session file. May be closed and replaced on session switch.
-    session_file: ?*journal.Journal,
-    /// Heap-allocated journal owned by the core after an in-process session switch.
-    own_journal: ?*journal.Journal = null,
     /// Where the files of subagents go. Null when the session is not recorded.
     session_dir: ?std.Io.Dir,
     /// Directory opened by the core on session switch, closed on next switch or deinit.
@@ -282,7 +278,8 @@ pub const Core = struct {
         /// Called when the active session ID changes in-process.
         on_session: ?SessionChange = null,
         /// Gets a record of each message, of the usage of each request and
-        /// of each selection that a request used. Must outlive the core.
+        /// of each selection that a request used. It is allocated with the
+        /// core's allocator. `init` takes ownership of it.
         journal: ?*journal.Journal = null,
         /// The directory of the session files. The files of subagents go
         /// below it. Must outlive the core.
@@ -442,6 +439,10 @@ pub const Core = struct {
         errdefer {
             for (options.history) |message| message.deinit(gpa);
             gpa.free(options.history);
+            if (options.journal) |file| {
+                file.close();
+                gpa.destroy(file);
+            }
         }
         const providers = try gpa.dupe(NamedProvider, options.providers);
         errdefer gpa.free(providers);
@@ -487,7 +488,6 @@ pub const Core = struct {
             .sessions_root = options.sessions_root,
             .session_id = sid,
             .affinity = std.fmt.bytesToHex(random_bytes, .lower),
-            .session_file = options.journal,
             .session_dir = options.session_dir,
             .spill = options.spill,
             .on_session = options.on_session,
@@ -541,7 +541,7 @@ pub const Core = struct {
     }
 
     pub fn readEarlier(self: *Core, arena: std.mem.Allocator) anyerror!?journal.File {
-        const session_file = self.session_file orelse return null;
+        const session_file = self.root.session_file orelse return null;
         return try journal.read(arena, try session_file.snapshot(arena));
     }
 
@@ -768,13 +768,8 @@ pub const Core = struct {
         context_window: u32,
     };
 
-    /// Releases journal, directory, and spill paths owned by the core from a switch.
+    /// Releases the directory and spill paths owned by the core from a switch.
     pub fn releaseOwnSession(self: *Core) void {
-        if (self.own_journal) |session_file| {
-            session_file.close();
-            self.gpa.destroy(session_file);
-            self.own_journal = null;
-        }
         if (self.own_session_dir) |dir| {
             dir.close(self.io);
             self.own_session_dir = null;
@@ -1238,18 +1233,8 @@ pub const Core = struct {
             ) catch "not run: the model of the agent is not available";
             return tools.plainResult(arena, text, true);
         };
-        var session_file: journal.Journal = undefined;
-        const recorded = if (self.session_dir) |dir| recorded: {
-            session_file.createAgent(self.io, dir, self.session_id, call_id, self.cwd) catch {
-                self.sendNotice(.err, "cannot write the session file of a subagent; its run is not recorded");
-                break :recorded false;
-            };
-            break :recorded true;
-        } else false;
-        defer if (recorded) session_file.close();
         var session: Session = .{
             .core = self,
-            .session_file = if (recorded) &session_file else null,
             .agent = agent,
             .selection = selection,
             .parent = call_id,
@@ -1258,6 +1243,7 @@ pub const Core = struct {
             .seen = .init(self.gpa, self.cwd),
         };
         defer session.deinit();
+        if (self.session_dir) |dir| session.createFile(dir);
         const prompt = self.gpa.dupe(u8, task) catch return tools.plainResult(arena, out_of_memory, true);
         session.addPrompt(prompt) catch return tools.plainResult(arena, out_of_memory, true);
         {
@@ -2160,12 +2146,11 @@ fn loadSession(dir: std.Io.Dir) !journal.Loaded {
 test "the agent records the conversation, the usage and the selection in its journal" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
 
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     options.level = .high;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
@@ -2224,13 +2209,12 @@ test "a result that a hook failed to change reaches neither the model nor the jo
     const registry = builder.registry();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
 
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.journal = &session_file;
+    options.journal = session_file;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "leak", "{}")}, .finish = .tool_calls },
@@ -2530,9 +2514,8 @@ test "a UI that stops reading does not slow a run, and gets the reply in fewer d
 test "a UI whose outbox overflows gets resync and then a replay of the session" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var ended: RunEnded = .{};
@@ -2541,7 +2524,7 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.journal = &session_file;
+    options.journal = session_file;
     options.outbox_bytes = 64;
     var shut: EventLog = .{ .skip = isLayout };
     defer shut.deinit();
@@ -2617,9 +2600,8 @@ test "a UI that sends requests and never reads is hung up, and another UI can at
 test "a UI that subscribes to a long transcript and never reads is hung up" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var ended: RunEnded = .{};
@@ -2628,7 +2610,7 @@ test "a UI that subscribes to a long transcript and never reads is hung up" {
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.journal = &session_file;
+    options.journal = session_file;
     options.outbox_bytes = 64;
     const long: [20_000]u8 = @splat('a');
     var shut: EventLog = .{ .skip = helpers.isState };
@@ -2692,12 +2674,11 @@ test "a UI whose ui_attach hooks run gets the notices of meanwhile after its att
 test "an interrupted prompt is recorded with the partial text" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
 
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
     defer harness.deinit();
@@ -2903,9 +2884,8 @@ test "an attach that asks for a replay gets the conversation of the session agai
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
     var builder: Registry.Builder = try .init(arena);
     try builder.register(
         .{
@@ -2920,7 +2900,7 @@ test "an attach that asks for a replay gets the conversation of the session agai
     Counting.renders = 0;
 
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     options.registry = &registry;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
@@ -2972,11 +2952,10 @@ test "an attach that asks for a replay gets the conversation of the session agai
 }
 
 test "a UI gets the transcript of an agent only while it subscribes, after a replay" {
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.createMemory(testing.allocator, testing.io, "/work");
-    defer session_file.close();
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
@@ -3106,11 +3085,10 @@ const late_steps: []const Scripted.Step = &.{
 /// `count` messages of kind `tag`. Checks that both UIs show the same
 /// transcript when the run ends.
 fn expectSameWhenAttached(tag: std.meta.Tag(protocol.Message), count: usize) !void {
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.createMemory(testing.allocator, testing.io, "/work");
-    defer session_file.close();
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     var late: EventLog = .{ .skip = helpers.isState };
     defer late.deinit();
     var harness: Harness = undefined;
@@ -3160,11 +3138,10 @@ test "a new session ends the subscription to the old root agent" {
 }
 
 test "a session without a file replays its conversation until a new session starts" {
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.createMemory(testing.allocator, testing.io, "/work");
-    defer session_file.close();
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
@@ -3199,11 +3176,10 @@ test "an attach during a streaming reply replays the reply so far" {
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
@@ -3261,9 +3237,8 @@ test "an attach during a call gets the call, its start and its output so far, th
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
     var held: HeldTool = .{ .output = "half\n" };
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{
@@ -3275,7 +3250,7 @@ test "an attach during a call gets the call, its start and its output so far, th
     });
     const registry = builder.registry();
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     options.registry = &registry;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
@@ -3317,9 +3292,8 @@ test "a replay leaves out the running calls of subagents" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.createMemory(testing.allocator, testing.io, "/work");
-    defer session_file.close();
     var held: HeldTool = .{ .output = "half\n" };
     var kinds: tools.agent.Agents = .{};
     var builder: Registry.Builder = try .init(arena);
@@ -3330,7 +3304,7 @@ test "a replay leaves out the running calls of subagents" {
     kinds.definitions = try arena.dupe(agents.Definition, &.{agents.default});
     const registry = builder.registry();
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     options.registry = &registry;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
@@ -3368,11 +3342,10 @@ test "an attach after a failed stream does not replay partial deltas" {
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
@@ -3400,9 +3373,8 @@ test "an attach while a wake event waits in held replays the event" {
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
     var held: HeldTool = .{};
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{
@@ -3414,7 +3386,7 @@ test "an attach while a wake event waits in held replays the event" {
     });
     const registry = builder.registry();
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     options.registry = &registry;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
@@ -3451,9 +3423,8 @@ test "an attach after a steered prompt started replays the prompt once" {
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
     var held: HeldTool = .{};
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{
@@ -3465,7 +3436,7 @@ test "an attach after a steered prompt started replays the prompt once" {
     });
     const registry = builder.registry();
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     options.registry = &registry;
     var second: EventLog = .{ .skip = helpers.isActionState };
     defer second.deinit();
@@ -3501,9 +3472,8 @@ test "an attach after a steered prompt started replays the prompt once" {
 test "a call that the session file holds without how it was shown replays with its raw arguments" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
     try session_file.user("go");
     try session_file.assistant(
         "fake",
@@ -3512,7 +3482,7 @@ test "a call that the session file holds without how it was shown replays with i
     );
 
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
     var harness: Harness = undefined;
@@ -3534,9 +3504,8 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
     var builder: Registry.Builder = try .init(arena);
     try builder.register(
         .{
@@ -3550,7 +3519,7 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
     const registry = builder.registry();
 
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     options.registry = &registry;
     var second: EventLog = .{ .skip = helpers.isState };
     defer second.deinit();
@@ -3618,9 +3587,8 @@ test "streaming tool output reaches UI while session keeps only final result" {
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{ .name = "talk", .description = "", .parameters_json = "{}", .execute = talkTool });
     try builder.register(
@@ -3635,7 +3603,7 @@ test "streaming tool output reaches UI while session keeps only final result" {
     const registry = builder.registry();
 
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     options.registry = &registry;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
@@ -4699,9 +4667,8 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
 
     // Start the core on initial session in `work`.
     const initial_id = "20260102T040000-dddddddd";
-    var initial_journal: journal.Journal = undefined;
+    const initial_journal = try testing.allocator.create(journal.Journal);
     try initial_journal.create(io, work_dir, initial_id, work);
-    defer initial_journal.close();
 
     const Tracker = struct {
         const Self = @This();
@@ -4735,7 +4702,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     options.cwd = work;
     options.sessions_root = root_path;
     options.session_id = initial_id;
-    options.journal = &initial_journal;
+    options.journal = initial_journal;
     options.session_dir = work_dir;
     options.on_session = .{ .ctx = &tracker, .changed = Tracker.changed };
     options.models = &choices;
@@ -7854,14 +7821,13 @@ test "prompts submitted during a call join the next request of the same run, in 
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
     var blocker: Blocker = .{};
     const registry = try blocker.registry(arena);
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.journal = &session_file;
+    options.journal = session_file;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "block", "{}")}, .finish = .tool_calls },
@@ -8069,11 +8035,10 @@ test "an event with bytes that are not UTF-8 reaches the user, the provider and 
     const arena = arena_state.allocator();
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
-    var session_file: journal.Journal = undefined;
+    const session_file = try testing.allocator.create(journal.Journal);
     try session_file.create(testing.io, tmp.dir, session_id, "/work");
-    defer session_file.close();
     var options = testOptions(&.{});
-    options.journal = &session_file;
+    options.journal = session_file;
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"seen"} }}, options);
     defer harness.deinit();

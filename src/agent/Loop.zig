@@ -2468,7 +2468,7 @@ fn newSession(self: *Loop, reply: Reply) void {
     const core = self.core;
     if (!self.canSwitchSession()) return self.fail(reply, .busy);
 
-    const keeps_file = if (core.session_file) |session_file| session_file.memory == null else false;
+    const keeps_file = if (core.root.session_file) |session_file| session_file.memory == null else false;
     if (!keeps_file and core.session_dir == null) {
         var random_bytes: [16]u8 = undefined;
         core.io.random(&random_bytes);
@@ -2477,8 +2477,8 @@ fn newSession(self: *Loop, reply: Reply) void {
             hook.changed(hook.ctx, "", core.cwd, null) catch .{}
         else
             .{};
-        if (core.session_file) |session_file| session_file.clear();
-        self.resetSession(&.{}, core.session_file, 0, .{}, null);
+        if (core.root.session_file) |session_file| session_file.clear();
+        self.resetSession(&.{}, core.root.session_file, 0, .{}, null);
         self.finishSessionSwitch(null, null, changed);
         return self.answer(reply, .new_session);
     }
@@ -2589,10 +2589,7 @@ fn commitSession(
 ) void {
     const core = self.core;
     const gpa = core.gpa;
-    if (core.session_file) |old| old.close();
     core.releaseOwnSession();
-    core.own_journal = prepared.journal;
-    core.session_file = prepared.journal;
     core.own_session_dir = prepared.own_dir;
     core.session_dir = prepared.dir;
     core.own_spill = prepared.spill;
@@ -2622,7 +2619,7 @@ fn resetSession(
     for (root.history.items) |message| message.deinit(gpa);
     root.history.deinit(gpa);
     root.history = .fromOwnedSlice(history);
-    root.session_file = session_file;
+    root.useFile(session_file);
     root.journaled = null;
     root.context_tokens = context_tokens;
     root.seen.deinit();
