@@ -7944,7 +7944,7 @@ const RunCounts = struct {
 const AgentRuns = struct {
     again: ?[]const u8 = null,
     lock: std.Io.Mutex = .init,
-    buffer: [256]u8 = undefined,
+    buffer: [1024]u8 = undefined,
     log: std.ArrayList(u8) = .empty,
     continued: bool = false,
 
@@ -8055,7 +8055,98 @@ test "a before_run_end hook continues a subagent's run" {
     try testing.expectEqualStrings("check again", again[again.len - 1].user);
     const back = harness.script.answered(4).?.messages;
     try testing.expectEqualStrings("agent 1 ended with this reply:\n\nx is still here", back[back.len - 1].event.text);
+    try testing.expectEqual(1, runs.count("start 1;"));
     try testing.expectEqual(1, runs.count("end 1;"));
+}
+
+/// A `run_start` hook that holds each subagent's run until `open` is set.
+const ChildGate = struct {
+    entered: std.Io.Event = .unset,
+    open: std.Io.Event = .unset,
+
+    fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+        const self: *ChildGate = @ptrCast(@alignCast(ctx.?));
+        if (run.parent == null) return;
+        self.entered.set(testing.io);
+        self.open.waitUncancelable(testing.io);
+    }
+};
+
+test "a subagent interrupted during its run_start hooks ends its run" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var kinds: tools.agent.Agents = .{};
+    var gate: ChildGate = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.register(kinds.tool());
+    try builder.hook(.{ .name = "gate", .ctx = &gate, .run_start = ChildGate.start });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .hold = true, .prompt = "go" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer gate.open.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    gate.entered.waitUncancelable(testing.io);
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "1") }));
+    gate.open.set(testing.io);
+    try harness.log.waitFor(.agent_end, 1);
+    harness.script.release();
+    try harness.log.waitForRunEnds(1);
+
+    const woken = harness.script.answered(2).?.messages;
+    try testing.expectStringEndsWith(woken[woken.len - 1].event.text, "[the subagent was stopped]");
+}
+
+/// A `run_start` hook that selects a thinking level for the agent of the run.
+const StartSelect = struct {
+    core: *Core = undefined,
+
+    fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+        const self: *StartSelect = @ptrCast(@alignCast(ctx.?));
+        try self.core.choose(run.agent_id.?, null, .high);
+    }
+};
+
+test "a run_start hook can select the model of its agent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var kinds: tools.agent.Agents = .{};
+    var select: StartSelect = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.register(kinds.tool());
+    try builder.hook(.{ .name = "select", .ctx = &select, .run_start = StartSelect.start });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"x is here"}, .hold = true, .prompt = "find x" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    select.core = harness.core;
+    kinds.spawner = harness.core.spawner();
+
+    try harness.runAndWake("go");
+    try testing.expectEqual(4, harness.script.count());
 }
 
 test "prompts queued during the last reply of a run continue the run" {

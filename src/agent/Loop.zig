@@ -1825,7 +1825,6 @@ fn startRun(self: *Loop, prompts: Core.Prompts, continues: bool) void {
         break :blk gpa.dupe(u8, core.full_names[now.model]) catch null;
     };
     self.agents.root().session.?.run_context = .{ .waited = self.waited, .prompt_arena = .init(gpa) };
-    self.agents.root().run = .{ .max_retries = self.core.retry.max_retries };
     self.running = true;
     self.publish();
     self.showActivity();
@@ -1842,6 +1841,7 @@ fn startRun(self: *Loop, prompts: Core.Prompts, continues: bool) void {
 
 /// Sends the first request of the run that `startRun` set up.
 fn beginRun(self: *Loop, prompts: Core.Prompts) void {
+    self.agents.root().run = .{ .max_retries = self.core.retry.max_retries };
     self.agents.root().session.?.out = self.ownSink();
     self.addInput(prompts) catch {
         self.endRun(self.agents.root(), .out_of_memory);
@@ -1940,7 +1940,6 @@ fn agentWith(self: *Loop, id: []const u8) ?*Agent {
 fn runChild(self: *Loop, agent: *Agent, continues: bool) void {
     const core = self.core;
     const session = agent.session.?;
-    agent.run = .{ .max_retries = core.retry.max_retries };
     session.run_context = .{ .waited = null, .prompt_arena = .init(core.gpa) };
     if (continues) return self.beginChild(agent);
     agent.continues = 0;
@@ -1956,6 +1955,7 @@ fn runChild(self: *Loop, agent: *Agent, continues: bool) void {
 /// Sends the first request of the run that `runChild` set up.
 fn beginChild(self: *Loop, agent: *Agent) void {
     const session = agent.session.?;
+    agent.run = .{ .max_retries = self.core.retry.max_retries };
     session.out = self.ownSink();
     _ = self.advance(agent, if (session.abort.isSet()) .interrupt else null);
 }
@@ -2209,8 +2209,6 @@ fn interruptRun(self: *Loop) void {
 
 fn interruptOne(self: *Loop, agent: *Agent) void {
     if (agent.run == null or agent.session == null) return;
-    // The run starts once the run_start hooks finish, and sees the abort then.
-    if (agent.in_hooks) return;
     _ = self.advance(agent, .interrupt);
 }
 
