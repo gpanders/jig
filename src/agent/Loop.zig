@@ -37,8 +37,6 @@ problems: Problems,
 restarting: ?u32 = null,
 /// Every agent of the tree, the root first.
 agents: Agents = undefined,
-/// The root session's reply so far, as sent to the UI, for a replay.
-streaming: Streaming = .{},
 stopping: bool = false,
 /// The core stops. The loop ends once its work ended.
 ending: bool = false,
@@ -546,6 +544,8 @@ pub const Agent = struct {
     compacting: bool = false,
     /// The text of its run's activity, as a tool set it. Null for "Working".
     activity_text: ?[]const u8 = null,
+    /// Its reply so far, for a replay.
+    streaming: Streaming = .{},
 
     /// What UIs learn of a subagent. Borrows from it.
     fn describe(self: *const Agent) protocol.Agent {
@@ -584,6 +584,9 @@ const Streaming = struct {
 
 /// A session that a worker gives back, and the agent it belongs to.
 pub const Returned = struct { agent: *Agent, session: *Session };
+
+/// A message from the session of `agent`, which a worker holds.
+pub const AgentMessage = struct { agent: *Agent, message: protocol.Message };
 
 /// A worker's answer to one of the returned session's jobs.
 pub const Answer = struct { returned: Returned, event: Run.Event };
@@ -749,7 +752,7 @@ pub fn main(core: *Core, root: *Session) void {
     defer self.agents.deinit();
     defer self.problems.deinit();
     for (core.startup_events) |event| self.sendNotice(event.kind, event.text);
-    defer self.streaming.deinit(core.gpa);
+    defer root_agent.streaming.deinit(core.gpa);
     defer self.open_dialogs.deinit(core.gpa);
     defer actions.freeList(core.gpa, self.custom_actions);
     self.refreshCustomActions();
@@ -772,6 +775,7 @@ pub fn main(core: *Core, root: *Session) void {
                 self.observe(message);
                 self.send(message);
             },
+            .agent_message => |tagged| self.received(tagged.agent, tagged.message),
             .attached => |attached| {
                 defer attached.deinit(core.gpa);
                 self.workers.ended();
@@ -956,7 +960,14 @@ pub const Inspect = struct {
     agent: []const u8,
     running: bool = false,
     started: bool = false,
+    /// The start of its reply so far.
+    text: [16]u8 = undefined,
+    text_len: usize = 0,
     done: std.Io.Event = .unset,
+
+    pub fn streamed(self: *const Inspect) []const u8 {
+        return self.text[0..self.text_len];
+    }
 };
 
 fn inspect(self: *Loop, seen: *Inspect) void {
@@ -964,6 +975,9 @@ fn inspect(self: *Loop, seen: *Inspect) void {
     const agent = self.agentWith(seen.agent) orelse return;
     seen.running = agent.running;
     seen.started = agent.run_started_ms != null;
+    const text = agent.streaming.text.items;
+    seen.text_len = @min(text.len, seen.text.len);
+    @memcpy(seen.text[0..seen.text_len], text[0..seen.text_len]);
 }
 
 /// Whether any agent runs or compacts.
@@ -1066,17 +1080,44 @@ fn observe(self: *Loop, message: protocol.Message) void {
         },
         .tool_output => |output| self.calls.show(self.core.gpa, output.call_id, output.text),
         .tool_result => |result| if (self.calls.end(self.core.gpa, result.call_id)) self.publish(),
-        // Only the root session's reply sends deltas.
-        .thinking_delta => |delta| self.streaming.thinking.appendSlice(self.core.gpa, delta) catch return,
-        .text_delta => |delta| self.streaming.text.appendSlice(self.core.gpa, delta) catch return,
+        .tool_call => |call| if (call.parent != null) self.calls.nest(self.core.gpa, call.id),
+        else => {},
+    }
+}
+
+/// Handles `message` from the session of `agent`, which a worker holds.
+fn received(self: *Loop, agent: *Agent, message: protocol.Message) void {
+    self.keep(agent, message);
+    if (!reachesUis(agent, message)) return message.deinit(self.core.gpa);
+    self.observe(message);
+    self.send(message);
+}
+
+/// Keeps a copy of `message` when it is part of the reply of `agent`.
+fn keep(self: *Loop, agent: *Agent, message: protocol.Message) void {
+    const gpa = self.core.gpa;
+    const streaming = &agent.streaming;
+    switch (message) {
+        .thinking_delta => |delta| streaming.thinking.appendSlice(gpa, delta) catch return,
+        .text_delta => |delta| streaming.text.appendSlice(gpa, delta) catch return,
         .tool_call => |call| {
-            const gpa = self.core.gpa;
-            if (call.parent != null) return self.calls.nest(gpa, call.id);
             const copy: protocol.Message = .{ .tool_call = wire.own(@TypeOf(call), gpa, call) catch return };
-            self.streaming.calls.append(gpa, copy) catch copy.deinit(gpa);
+            streaming.calls.append(gpa, copy) catch copy.deinit(gpa);
         },
         else => {},
     }
+}
+
+/// Whether UIs get messages of the kind `kind` from `agent`.
+// TODO(jig-ui T-34): not the final design. UIs show a subagent's calls in
+// the root's transcript, but not its text or prompts, until a subscription
+// can name a subagent.
+fn reachesUis(agent: *const Agent, kind: std.meta.Tag(protocol.Message)) bool {
+    if (agent.parent == null) return true;
+    return switch (kind) {
+        .text_delta, .thinking_delta, .user_message => false,
+        else => true,
+    };
 }
 
 /// Shows the dialog, which the loop owns, and keeps it open until it
@@ -1542,7 +1583,7 @@ fn replay(self: *Loop) void {
         ) catch continue;
         self.send(.{ .event = copy });
     }
-    const streaming = &self.streaming;
+    const streaming = &self.agents.root().streaming;
     if (streaming.thinking.items.len > 0) {
         self.send(.{ .thinking_delta = gpa.dupe(u8, streaming.thinking.items) catch return });
     }
@@ -1946,6 +1987,7 @@ fn endChild(self: *Loop, agent: *Agent) void {
     self.send(agent.end.?);
     self.agents.remove(agent);
     assert(agent.activity_text == null);
+    agent.streaming.deinit(gpa);
     agent.session.?.destroy();
     gpa.destroy(agent);
     parent.children -= 1;
@@ -2070,7 +2112,7 @@ fn runCommand(self: *Loop, agent: *Agent, command: Run.Command) ?Run.Event {
 fn handOff(agent: *Agent) *Session {
     const session = agent.session.?;
     agent.session = null;
-    // The worker sends through the core's sink. The loop's sink is for the loop's task.
+    // The loop's sink is for the loop's task. The worker gives the session its own.
     session.out = null;
     return session;
 }
@@ -2081,20 +2123,43 @@ fn restore(self: *Loop, returned: Returned) void {
     returned.agent.session = returned.session;
 }
 
+/// Tags each message that a worker's session sends with its agent.
+const Post = struct {
+    core: *Core,
+    agent: *Agent,
+
+    fn sink(self: *Post) ClientSink {
+        return .{ .ctx = self, .sendFn = tagged };
+    }
+
+    fn tagged(ctx: *anyopaque, message: protocol.Message) bool {
+        const self: *Post = @ptrCast(@alignCast(ctx));
+        const event: AgentMessage = .{ .agent = self.agent, .message = message };
+        self.core.events.putUncancelable(self.core.io, .{ .agent_message = event }) catch unreachable;
+        return true;
+    }
+};
+
 fn worker(agent: *Agent, session: *Session, command: Run.Command) void {
     const core = session.core;
+    var post: Post = .{ .core = core, .agent = agent };
+    session.out = post.sink();
     const event: Run.Event = if (session.execute(command)) |answered|
         answered.?
     else |err| switch (err) {
         error.OutOfMemory => .out_of_memory,
     };
+    session.out = null;
     const answered: Answer = .{ .returned = .{ .agent = agent, .session = session }, .event = event };
     core.events.putUncancelable(core.io, .{ .run = answered }) catch unreachable;
 }
 
 fn workBatch(agent: *Agent, session: *Session) void {
     const core = session.core;
+    var post: Post = .{ .core = core, .agent = agent };
+    session.out = post.sink();
     session.runStep(&session.batch.?);
+    session.out = null;
     const returned: Returned = .{ .agent = agent, .session = session };
     core.events.putUncancelable(core.io, .{ .batch = returned }) catch unreachable;
 }
@@ -2215,7 +2280,7 @@ fn stepEnded(agent: *Agent) Run.Event {
 
 fn workerAnswered(self: *Loop, agent: *Agent, event: Run.Event) void {
     // The reply goes to the session file in this step, or is dropped.
-    if (agent == self.agents.root() and event == .streamed) self.streaming.clear(self.core.gpa);
+    if (event == .streamed) agent.streaming.clear(self.core.gpa);
     if (agent.run == null) return self.compacted(event);
     if (agent.session.?.abort.isSet() and !agent.run.?.interrupted and event != .out_of_memory) {
         if (!self.advance(agent, .interrupt)) return;
@@ -2261,7 +2326,7 @@ fn endRun(self: *Loop, agent: *Agent, outcome: Run.Outcome) void {
         // reply says why.
         if (agent.parent == null) self.sendNotice(.err, "out of memory") else agent.out_of_memory = true;
     }
-    if (showsLive(agent)) self.streaming.clear(core.gpa);
+    agent.streaming.clear(core.gpa);
     if (self.continueRun(agent)) return;
     if (self.askBeforeEnd(agent)) return;
     self.runEndHooks(agent);
@@ -2321,7 +2386,7 @@ fn continueWith(self: *Loop, agent: *Agent, prompts: Core.Prompts) void {
     }
 
     agent.continues += 1;
-    if (showsLive(agent)) for (prompts.items()) |prompt| {
+    if (reachesUis(agent, .user_message)) for (prompts.items()) |prompt| {
         const shown = gpa.dupe(u8, prompt) catch continue;
         self.send(.{ .user_message = shown });
     };

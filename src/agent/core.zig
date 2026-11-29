@@ -132,6 +132,7 @@ pub const Core = struct {
 
     const Event = union(enum) {
         message: protocol.Message,
+        agent_message: Loop.AgentMessage,
         /// The `run_end` hooks of this agent's run ran.
         done: *Loop.Agent,
         /// A worker's answer to a command.
@@ -732,6 +733,7 @@ pub const Core = struct {
         while (self.inbox.take(self.io)) |incoming| incoming.deinit(self.gpa);
         while (self.events.take(self.io)) |unread| switch (unread) {
             .message => |message| message.deinit(self.gpa),
+            .agent_message => |tagged| tagged.message.deinit(self.gpa),
             .wake => |event| event.deinit(self.gpa),
             .trigger, .activity => |text| self.gpa.free(text),
             .dialog_open => |open| open.dialog.deinit(self.gpa),
@@ -6512,12 +6514,19 @@ test "each agent holds the state of its own run" {
         try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
     } else return error.Timeout;
 
-    const child = harness.inspect("1");
+    var child = harness.inspect("1");
+    for (0..10_000) |_| {
+        if (child.streamed().len > 0) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        child = harness.inspect("1");
+    } else return error.Timeout;
     try testing.expect(child.running);
     try testing.expect(child.started);
+    try testing.expectEqualStrings("half", child.streamed());
     const root = harness.inspect(harness.core.root.agentId());
     try testing.expect(!root.running);
     try testing.expect(!root.started);
+    try testing.expectEqualStrings("", root.streamed());
     harness.script.release();
     try harness.log.waitForRunEnds(2);
 }

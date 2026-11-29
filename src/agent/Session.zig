@@ -1258,7 +1258,6 @@ pub const Stream = struct {
             trace.mark("agent.first_token");
         }
         self.text.appendSlice(gpa, delta) catch return self.failOutOfMemory();
-        if (!self.session.isRoot()) return;
         const copy = gpa.dupe(u8, delta) catch return;
         self.session.send(.{ .text_delta = copy });
     }
@@ -1270,7 +1269,6 @@ pub const Stream = struct {
             trace.mark("agent.first_token");
         }
         self.thinking.appendSlice(gpa, delta) catch return self.failOutOfMemory();
-        if (!self.session.isRoot()) return;
         const copy = gpa.dupe(u8, delta) catch return;
         self.session.send(.{ .thinking_delta = copy });
     }
