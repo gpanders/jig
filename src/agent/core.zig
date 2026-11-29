@@ -97,9 +97,6 @@ pub const Core = struct {
     /// The last request that reported usage. Null until one did.
     last: ?Last = null,
     usage_lock: std.Io.Mutex = .init,
-    /// Ends the root session's run. The loop clears it only before it starts
-    /// a run, when nothing waits on it.
-    abort: Latch = .{},
     /// Where the workers send their messages for clients.
     out: ClientSink,
     /// Rings when `inbox` or `events` gets an item.
@@ -497,7 +494,6 @@ pub const Core = struct {
             .restart = options.restart,
             .root = .{
                 .core = self,
-                .abort = &self.abort,
                 .history = .fromOwnedSlice(options.history),
                 .session_file = options.journal,
                 .seen = .init(gpa, owned_cwd),
@@ -1000,8 +996,8 @@ pub const Core = struct {
             _ = self.confirms.remove(id);
         }
         var interrupted: Latch.Listener = .{ .event = &reply.done };
-        self.abort.listen(self.io, &interrupted);
-        defer self.abort.unlisten(self.io, &interrupted);
+        self.root.abort.listen(self.io, &interrupted);
+        defer self.root.abort.unlisten(self.io, &interrupted);
         var gone: Latch.Listener = .{ .event = &reply.done };
         if (abandoned) |flag| flag.listen(self.io, &gone);
         defer if (abandoned) |flag| flag.unlisten(self.io, &gone);
@@ -1011,7 +1007,7 @@ pub const Core = struct {
             error.Canceled => true,
         };
         // Interrupt or abandonment overrides a concurrent answer.
-        if (canceled or self.abort.isSet() or if (abandoned) |flag| flag.isSet() else false) {
+        if (canceled or self.root.abort.isSet() or if (abandoned) |flag| flag.isSet() else false) {
             if (canceled) self.io.recancel();
             self.closeDialog(id);
             return false;
@@ -1251,10 +1247,8 @@ pub const Core = struct {
             break :recorded true;
         } else false;
         defer if (recorded) session_file.close();
-        var abort: Latch = .{};
         var session: Session = .{
             .core = self,
-            .abort = &abort,
             .session_file = if (recorded) &session_file else null,
             .agent = agent,
             .selection = selection,
@@ -1281,7 +1275,7 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .spawn = &spawned }) catch unreachable;
         spawned.ended.waitUncancelable(self.io);
         return switch (spawned.outcome) {
-            .done => subagentResult(arena, &session, abort.isSet()),
+            .done => subagentResult(arena, &session, session.abort.isSet()),
             .out_of_memory => tools.plainResult(arena, out_of_memory, true),
             .full => tools.plainResult(arena, arena.print(
                 "not run: jig.limits.subagents allows {d} subagent{s} at once",
@@ -1934,7 +1928,7 @@ const Harness = struct {
     fn interrupt(self: *Harness) !void {
         // A run resets the abort after the submit's response, so wait for the loop to answer first.
         _ = try self.roundTrip(.interrupt);
-        if (!self.core.abort.wait(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } })) {
+        if (!self.core.root.abort.wait(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } })) {
             return error.Timeout;
         }
     }
@@ -5067,11 +5061,11 @@ test "confirm returns false on interrupt or abandon and waits for a UI to answer
     var answer: ?bool = null;
     var task = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
     try harness.log.waitFor(.dialog_open, 1);
-    harness.core.abort.set(testing.io);
+    harness.core.root.abort.set(testing.io);
     task.await(testing.io);
     try testing.expectEqual(false, answer.?);
     try harness.log.waitFor(.dialog_close, 1);
-    harness.core.abort.reset();
+    harness.core.root.abort.reset();
 
     var gone: Latch = .{};
     var abandoned = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, &gone });
@@ -5299,7 +5293,7 @@ test "an interrupt during the tool_call hooks answers the call without running i
         .{ .calls = &.{toolCall("call-1", "echo", "{}")}, .finish = .tool_calls },
     }, options);
     defer harness.deinit();
-    held.abort = &harness.core.abort;
+    held.abort = &harness.core.root.abort;
 
     try harness.submit("go");
     try held.entered.wait(testing.io);

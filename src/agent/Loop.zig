@@ -1694,7 +1694,7 @@ fn startRun(self: *Loop, prompts: Core.Prompts, continues: bool) void {
     const core = self.core;
     const gpa = core.gpa;
     self.setActivityText(null);
-    core.abort.reset();
+    core.root.abort.reset();
     self.waited = blk: {
         const now = self.selection();
         if (now.isNone() or !core.models[now.model].pending) {
@@ -1724,7 +1724,7 @@ fn beginRun(self: *Loop, prompts: Core.Prompts) void {
         self.endRun(self.agents.root(), .out_of_memory);
         return;
     };
-    _ = self.advance(self.agents.root(), if (self.core.abort.isSet()) .interrupt else null);
+    _ = self.advance(self.agents.root(), if (self.core.root.abort.isSet()) .interrupt else null);
 }
 
 /// Takes ownership of `self.held` and `prompts`.
@@ -1750,7 +1750,7 @@ fn addEvents(self: *Loop) !void {
 
 /// Drives a subagent's run until it ends, then wakes `spawn`.
 fn startChild(self: *Loop, spawn: *Core.Spawn) void {
-    if (self.core.abort.isSet()) return endSpawn(spawn, .done);
+    if (self.core.root.abort.isSet()) return endSpawn(spawn, .done);
     if (self.agents.all().len - 1 >= self.core.limits.subagents) return endSpawn(spawn, .full);
     const gpa = self.core.gpa;
     const child = gpa.create(Agent) catch return endSpawn(spawn, .out_of_memory);
@@ -1817,7 +1817,7 @@ fn execute(self: *Loop, agent: *Agent, commands: []const Run.Command) ?Step {
         },
         .add_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
-            if (agent == self.agents.root() and !self.core.abort.isSet()) {
+            if (agent == self.agents.root() and !self.core.root.abort.isSet()) {
                 agent.session.?.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
             }
         },
@@ -2015,7 +2015,7 @@ fn compacted(self: *Loop, event: Run.Event) void {
     const root = self.agents.root();
     if (event == .out_of_memory) return self.endRun(root, .out_of_memory);
     _ = root.session.?.execute(.record_summary) catch return self.endRun(root, .out_of_memory);
-    if (self.core.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
+    if (self.core.root.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
     self.endRun(root, .done);
 }
 
@@ -2065,7 +2065,7 @@ fn runEndHooks(self: *Loop) void {
 /// after an interrupt, or once they continued the run too often in a row.
 fn askBeforeEnd(self: *Loop) bool {
     const core = self.core;
-    if (core.abort.isSet() or self.stopping or !core.registry.hasBeforeRunEnd()) return false;
+    if (core.root.abort.isSet() or self.stopping or !core.registry.hasBeforeRunEnd()) return false;
     if (self.continues >= max_continues) {
         self.sendNotice(.info, std.fmt.comptimePrint(
             "before_run_end hooks continued the run {d} times in a row, so it ends",
@@ -2081,7 +2081,7 @@ fn askBeforeEnd(self: *Loop) bool {
 /// when there are none. Takes ownership of `prompts`.
 fn continueWith(self: *Loop, prompts: Core.Prompts) void {
     const gpa = self.core.gpa;
-    if (prompts.len == 0 or self.core.abort.isSet() or self.stopping) {
+    if (prompts.len == 0 or self.core.root.abort.isSet() or self.stopping) {
         for (prompts.items()) |prompt| gpa.free(prompt);
         return self.runEndHooks();
     }
@@ -2119,7 +2119,7 @@ fn startCompact(self: *Loop, args_json: []const u8) bool {
         .{ .ignore_unknown_fields = true },
     ) catch .{};
     const instructions = core.gpa.dupe(u8, args.instructions) catch return false;
-    core.abort.reset();
+    core.root.abort.reset();
     self.agents.root().session.?.run_context = .{
         .waited = null,
         .now = self.agents.root().session.?.chosen(),
@@ -2171,7 +2171,7 @@ fn takeQueued(self: *Loop) Core.Prompts {
 /// Starts the next run at once when prompts or events wait, so the run goes
 /// on without `run_end`. False after an interrupt.
 fn continueRun(self: *Loop) bool {
-    if (self.core.abort.isSet() or self.stopping) return false;
+    if (self.core.root.abort.isSet() or self.stopping) return false;
     const prompts: Core.Prompts = if (self.queued.items.len > 0)
         self.takeQueued()
     else if (self.pending_events.items.len > 0 and !self.waiting_for_user)
@@ -2188,7 +2188,7 @@ fn finish(self: *Loop) void {
     self.setActivityText(null);
     defer self.showActivity();
     defer self.publish();
-    if (self.core.abort.isSet()) {
+    if (self.core.root.abort.isSet()) {
         self.returnQueued();
         self.waiting_for_user = true;
     }

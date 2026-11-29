@@ -46,8 +46,8 @@ agent: ?*const agents.Definition = null,
 /// The model and level of the next request. Guarded by the core's
 /// `status_lock`.
 selection: Core.Selection,
-/// Ends the session's run. The root session uses the core's latch.
-abort: *Latch,
+/// Ends the session's run.
+abort: Latch = .{},
 /// The call that started this session. Null for the root session.
 parent: ?[]const u8 = null,
 /// How many agents sit above the session's agent. The root session is at 0.
@@ -256,7 +256,7 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
         .record_summary => self.keepSummary(ctx),
         .wait_tools => {
             // Wait for still-connecting MCP servers to list their tools.
-            core.registry.settle(self.abort, tools_wait);
+            core.registry.settle(&self.abort, tools_wait);
             return .tools_ready;
         },
         .prepare => {
@@ -359,7 +359,7 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
             .session_id = core.affinityId(),
         },
         stream.sink(),
-        self.abort,
+        &self.abort,
         &stream.diagnostics,
     );
     span.end();
@@ -528,7 +528,7 @@ fn callContext(
     return .{
         .io = core.io,
         .environ = core.environ,
-        .abort = self.abort,
+        .abort = &self.abort,
         .notify = core.notifier(),
         .activity = if (self.parent == null) core.activitySetter() else null,
         .sandbox = core.sandbox,
@@ -850,7 +850,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
                 .session_id = core.affinityId(),
             },
             summary.sink(),
-            self.abort,
+            &self.abort,
             &diagnostics,
         );
         if (summary.usage) |used| {
@@ -1220,7 +1220,6 @@ test "onState replaces an earlier state without leaking it" {
     fake_agent.gpa = testing.allocator;
     var session: Session = .{
         .core = &fake_agent,
-        .abort = undefined,
         .seen = .init(testing.allocator, ""),
         .selection = undefined,
     };

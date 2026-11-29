@@ -2092,7 +2092,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     };
     if (options.host) |host| {
         host.sink = core.notifier();
-        host.abort = &core.abort;
+        host.abort = &core.root.abort;
         host.selector = .{ .ctx = core, .get = currentOf, .set = chooseFor };
         host.reporter = .{ .ctx = core, .fill = fillUsage };
         host.actor = .{ .ctx = core, .list = actionsOf, .trigger = triggerFor };
