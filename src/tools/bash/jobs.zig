@@ -4,6 +4,7 @@
 const std = @import("std");
 const content = @import("../../ui/content.zig");
 const OutputFile = @import("OutputFile.zig");
+const sandbox = @import("../../sandbox.zig");
 const max_output_lines = @import("../../tools.zig").max_output_lines;
 
 const Allocator = std.mem.Allocator;
@@ -76,8 +77,8 @@ pub const Jobs = struct {
     /// Adopts process group `pid` (running `command`) and its output pipe.
     /// `seen` is previously read output out of `total` bytes (excluding any
     /// trailing partial UTF-8 sequence, which resumes on the next read). `call`
-    /// tags sandbox denials. Takes ownership of `file` on success and closes it
-    /// on completion. Returns the assigned job id.
+    /// tags sandbox denials and ends with the job. Takes ownership of `file`
+    /// on success and closes it on completion. Returns the assigned job id.
     pub fn adopt(
         self: *Jobs,
         command: []const u8,
@@ -86,7 +87,7 @@ pub const Jobs = struct {
         seen: []const u8,
         total: u64,
         started: Io.Timestamp,
-        call: u64,
+        call: sandbox.Call,
         file: ?OutputFile,
     ) !u32 {
         const job = try self.gpa.create(Job);
@@ -178,7 +179,7 @@ pub const Jobs = struct {
             .status = job.status,
             .incomplete = job.incomplete,
             .elapsed_ms = @intCast(@divTrunc(@max(end.nanoseconds, 0), std.time.ns_per_ms)),
-            .call = job.call,
+            .call = job.call.id,
             .file = if (job.file) |*file| try file.spilled(arena, job.total) else null,
         };
     }
@@ -212,7 +213,7 @@ const Job = struct {
     pid: std.posix.pid_t,
     output: Io.File,
     started: Io.Timestamp,
-    call: u64,
+    call: sandbox.Call,
     task: Io.Future(void) = undefined,
     reader: Io.Future(bool) = undefined,
     /// Set once `adopt` commits, so `readAll` never touches `file` on a failed `adopt`.
@@ -307,6 +308,7 @@ const Job = struct {
     fn finish(self: *Job, term: std.process.Child.WaitError!std.process.Child.Term, incomplete: bool) void {
         const jobs = self.jobs;
         const io = jobs.io;
+        self.call.end(io);
         var line_buffer: [256]u8 = undefined;
         var listener: ?Jobs.Ended = null;
         const line = line: {
@@ -352,7 +354,7 @@ test "job output compacts without losing readable bytes or changing the omitted 
         .pid = 0,
         .output = undefined,
         .started = Io.Clock.awake.now(testing.io),
-        .call = 0,
+        .call = .{},
     };
     defer job.kept.deinit(testing.allocator);
     // The fixture has no child process or worker for Jobs.deinit.

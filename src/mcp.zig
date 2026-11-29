@@ -374,7 +374,7 @@ const StdioClient = struct {
             sb_policy = policy;
             env_map = .init(arena);
             for (self.env.keys(), self.env.values()) |k, v| {
-                if (policy.passes(k)) try env_map.put(k, v);
+                if (policy.passes(k) and !std.mem.eql(u8, k, sandbox.call_variable)) try env_map.put(k, v);
             }
         } else {
             env_map = try self.env.clone(arena);

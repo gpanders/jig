@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const denials = @import("denials.zig");
+const Latch = @import("Latch.zig");
 const builtin = @import("builtin");
 
 const Allocator = std.mem.Allocator;
@@ -225,12 +226,103 @@ pub const Sandbox = struct {
     /// What every command runs under, once `tagged`.
     profile: [:0]const u8 = "",
     /// Kernel denial watcher for attributing sandbox denials to tool calls.
+    /// It tells calls apart only when `calls` numbers them.
     watch: ?*denials.Watch = null,
+    /// Numbers the tool calls that run commands. Null leaves them unnumbered.
+    calls: ?*Calls = null,
     hints: ?Hints = null,
 
     /// Whether the tools may have `access` to `path`. `path` can be relative.
     pub fn permits(self: *const Sandbox, arena: Allocator, io: Io, access: Access, path: []const u8) !bool {
         return self.policy.allows(access, try resolve(arena, io, self.cwd, path));
+    }
+};
+
+/// The tool calls whose commands run, by number. A wait that follows a
+/// call ends when the call ends, or at once when the call does not run.
+pub const Calls = struct {
+    lock: Io.Mutex = .init,
+    next: u64 = 1,
+    started: [max_running]u64 = undefined,
+    count: usize = 0,
+    waiting: std.DoublyLinkedList = .{},
+
+    /// How many calls can run at once.
+    pub const max_running = 256;
+
+    /// A check that ends with its call.
+    pub const Wait = struct {
+        call: u64,
+        ended: *Latch,
+        node: std.DoublyLinkedList.Node = .{},
+        followed: bool = false,
+    };
+
+    /// Starts a call and returns its number, which is never zero.
+    pub fn start(self: *Calls, io: Io) error{TooManyCalls}!u64 {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        if (self.count == max_running) return error.TooManyCalls;
+        const call = self.next;
+        self.next += 1;
+        self.started[self.count] = call;
+        self.count += 1;
+        return call;
+    }
+
+    /// Ends `call` and the checks that wait for it.
+    pub fn end(self: *Calls, io: Io, call: u64) void {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        const started = std.mem.findScalar(u64, self.started[0..self.count], call);
+        std.debug.assert(started != null);
+        const index = started orelse return;
+        self.count -= 1;
+        self.started[index] = self.started[self.count];
+        var node = self.waiting.first;
+        while (node) |found| : (node = found.next) {
+            const wait: *Wait = @fieldParentPtr("node", found);
+            if (wait.call == call) wait.ended.set(io);
+        }
+    }
+
+    /// Sets `wait.ended` when its call ends, or now when the call does not
+    /// run. `unfollow` stops it.
+    pub fn follow(self: *Calls, io: Io, wait: *Wait) void {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        if (std.mem.findScalar(u64, self.started[0..self.count], wait.call) == null) {
+            return wait.ended.set(io);
+        }
+        self.waiting.append(&wait.node);
+        wait.followed = true;
+    }
+
+    /// How many calls run.
+    pub fn running(self: *Calls, io: Io) usize {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        return self.count;
+    }
+
+    /// Stops `wait` from following its call.
+    pub fn unfollow(self: *Calls, io: Io, wait: *Wait) void {
+        if (!wait.followed) return;
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        self.waiting.remove(&wait.node);
+        wait.followed = false;
+    }
+};
+
+/// A tool call's number in `Calls`. Zero when nothing numbers it.
+pub const Call = struct {
+    calls: ?*Calls = null,
+    id: u64 = 0,
+
+    /// Ends the call in `calls`, with the checks that wait for it.
+    pub fn end(self: Call, io: Io) void {
+        if (self.calls) |calls| calls.end(io, self.id);
     }
 };
 

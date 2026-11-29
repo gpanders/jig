@@ -34,6 +34,7 @@ const agents = @import("agents.zig");
 const system_prompt = @import("prompt.zig");
 const docs = @import("docs.zig");
 const shims = @import("shims.zig");
+const Latch = @import("Latch.zig");
 const denials = @import("denials.zig");
 const trace = @import("trace.zig");
 const tui = @import("tui/tui.zig");
@@ -615,9 +616,9 @@ fn closeDialogOf(ctx: *anyopaque, id: u32) void {
     core.closeDialog(id);
 }
 
-fn confirmFor(ctx: *anyopaque, question: []const u8, abandoned: *const shims.Abandoned) bool {
+fn confirmFor(ctx: *anyopaque, question: []const u8, ends: []const *const Latch) bool {
     const core: *Core = @ptrCast(@alignCast(ctx));
-    return core.confirm(question, abandoned);
+    return core.confirm(question, ends);
 }
 
 fn actionsOf(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const ui_status.Hint {
@@ -1519,6 +1520,8 @@ fn sandboxFor(
         return .{ .policy = policy, .cwd = inputs.cwd, .specs = base_specs, .places = places };
     }
     const staged = inputs.runtime.?;
+    const calls = try arena.create(sandbox.Calls);
+    calls.* = .{};
     if (commands.len > 0) {
         const dir = staged.root;
         const resolved = try resolveShims(
@@ -1543,6 +1546,7 @@ fn sandboxFor(
             .env = inputs.environ,
             .base_policy = base_policy,
             .judge = inputs.judge,
+            .calls = calls,
         };
         if (shims.Shims.create(gpa, io, staged, policies.bin, resolved.names, policies.decider())) |set| {
             shim_set.* = set;
@@ -1584,6 +1588,7 @@ fn sandboxFor(
         .launcher = staged.launcher,
         .profile = profile,
         .watch = watch,
+        .calls = calls,
         .hints = if (shim_set.*) |set| @as(*shims.Policies, @ptrCast(@alignCast(set.decider.ctx))).hints() else null,
     };
 }

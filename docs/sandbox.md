@@ -108,8 +108,9 @@ jig.sandbox = {
 }
 ```
 
-- `"ask"` opens a confirmation dialog each time the command starts. Confirming runs the command with the base rules, or with `rules` for `{ "ask", rules }`. Declining denies the command. While no UI is attached, the dialog waits for one. If the command exits before the user answers (for example, on timeout), the dialog closes.
-- A function receives `ctx` and `run = { command, args, cwd, call }`. `args` holds the arguments after the command name. `call` holds the tool call ID when started from `bash`, or `nil` when unset.
+- `"ask"` opens a confirmation dialog each time the command starts. Confirming runs the command with the base rules, or with `rules` for `{ "ask", rules }`. Declining denies the command. While no UI is attached, the dialog waits for one. If the command exits before the user answers (for example, on timeout), the dialog closes. If the `bash` call that ran the command ends first, the dialog closes and the command is denied. An `"ask"` command that starts after its `bash` call ended is denied without a dialog.
+- A function receives `ctx` and `run = { command, args, cwd, call }`. `args` holds the arguments after the command name. `call` holds the number that jig gives the `bash` call that started the command, or `nil` when unset.
+- A dialog that the function returns closes when the command exits. It stays open when only the `bash` call ends.
 - The function yields on waiting calls (such as `jig.process.run`) without blocking the UI or other hooks.
 - The function may return `nil` (use base rules), `"deny"`, `{ "deny", { reason? } }`, `"ask"`, `{ "ask", rules }`, a dialog handle (from `jig.ui.confirm`, `select`, or `ask`), `{ dialog, rules }`, or a rules table. It cannot return another function.
 - When returning a dialog, a `nil` callback result allows the command with base rules (or `rules` for `{ dialog, rules }`). A string result or a cancel denies the command.

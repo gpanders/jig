@@ -979,8 +979,8 @@ pub const Core = struct {
 
     /// Shows a confirmation dialog for `question` and waits for the answer.
     /// Callable from any task outside the core's own tasks. Returns false on
-    /// rejection, on cancel or if `abandoned` is set first.
-    pub fn confirm(self: *Core, question: []const u8, abandoned: ?*const Latch) bool {
+    /// rejection, on cancel or if a latch in `ends` is set first.
+    pub fn confirm(self: *Core, question: []const u8, ends: []const *const Latch) bool {
         const block = ui_content.Block.init(self.gpa, &.{.{ .text = question }}) catch return false;
         defer block.deinit(self.gpa);
         const id = self.next_dialog.fetchAdd(1, .monotonic);
@@ -996,22 +996,32 @@ pub const Core = struct {
             defer self.confirms_lock.unlock(self.io);
             _ = self.confirms.remove(id);
         }
-        var gone: Latch.Listener = .{ .event = &reply.done };
-        if (abandoned) |flag| flag.listen(self.io, &gone);
-        defer if (abandoned) |flag| flag.unlisten(self.io, &gone);
+        var listeners: [max_confirm_ends]Latch.Listener = undefined;
+        std.debug.assert(ends.len <= listeners.len);
+        for (ends, listeners[0..ends.len]) |latch, *listener| {
+            listener.* = .{ .event = &reply.done };
+            latch.listen(self.io, listener);
+        }
+        defer for (ends, listeners[0..ends.len]) |latch, *listener| latch.unlisten(self.io, listener);
         const dialog: dialogs.Dialog = .{ .id = id, .body = .{ .confirm = .{ .text = block } } };
         self.openDialogAs(id, dialog, .{ .ctx = self, .deliver = confirmReply }) catch return false;
         const canceled = if (reply.done.wait(self.io)) false else |err| switch (err) {
             error.Canceled => true,
         };
-        // Abandonment overrides a concurrent answer.
-        if (canceled or if (abandoned) |flag| flag.isSet() else false) {
+        // An end overrides a concurrent answer.
+        const ended = for (ends) |latch| {
+            if (latch.isSet()) break true;
+        } else false;
+        if (canceled or ended) {
             if (canceled) self.io.recancel();
             self.closeDialog(id);
             return false;
         }
         return reply.yes;
     }
+
+    /// How many latches can end one `confirm`.
+    const max_confirm_ends = 4;
 
     const Reply = struct {
         yes: bool = false,
@@ -5015,7 +5025,7 @@ test "a dialog stays open while no UI is attached and opens again in the next UI
 
 const ConfirmAsk = struct {
     fn run(core: *Core, answer: *?bool, abandoned: ?*const Latch) void {
-        answer.* = core.confirm("Run jj?", abandoned);
+        answer.* = core.confirm("Run jj?", if (abandoned) |latch| &.{latch} else &.{});
     }
 };
 
@@ -5115,7 +5125,7 @@ test "confirm answers while the function of an action runs" {
         const Self = @This();
 
         fn run(self: *Self, core: *Core) void {
-            self.answer = core.confirm("Run jj?", null);
+            self.answer = core.confirm("Run jj?", &.{});
             self.done.set(testing.io);
         }
     };

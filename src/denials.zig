@@ -154,7 +154,6 @@ pub const Watch = struct {
     process: std.process.Child,
     stdout: Io.File,
     reading: ?Io.Future(void) = null,
-    next_call: std.atomic.Value(u64) = .init(1),
     /// Set after the first line from `log stream`, or when the stream ends.
     ready: Io.Event = .unset,
     /// Set once the reader stops.
@@ -199,11 +198,6 @@ pub const Watch = struct {
         self.stdout.close(self.io);
         self.record.deinit();
         self.gpa.destroy(self);
-    }
-
-    /// A number for a new call, for its tag.
-    pub fn nextCall(self: *Watch) u64 {
-        return self.next_call.fetchAdd(1, .monotonic);
     }
 
     /// Waits for denials on their way, then removes the denials of `call`

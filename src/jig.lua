@@ -211,7 +211,7 @@ function jig.notify(text, level) end
 ---@field command string Command name.
 ---@field args string[] Arguments after the command name.
 ---@field cwd string Command's working directory.
----@field call? integer Tool call ID when started from `bash`, or nil when unset.
+---@field call? integer The number that jig gives the `bash` call that started the command, or nil when unset.
 
 ---@alias jig.SandboxCallbackDecision
 ---| jig.SandboxDecision

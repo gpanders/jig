@@ -597,7 +597,7 @@ pub fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []co
 const Spawned = struct {
     pid: std.posix.pid_t,
     output: std.Io.File,
-    call: u64,
+    call: sandbox.Call,
 
     fn child(self: Spawned) std.process.Child {
         return .{
@@ -617,14 +617,15 @@ fn spawn(
     command: []const u8,
     cwd: []const u8,
 ) !Spawned {
-    const watch = if (ctx.sandbox) |limits| limits.watch else null;
-    const call = if (watch) |found| found.nextCall() else 0;
+    const calls = if (ctx.sandbox) |limits| limits.calls else null;
+    const call: sandbox.Call = if (calls) |found| .{ .calls = found, .id = try found.start(ctx.io) } else .{};
+    errdefer call.end(ctx.io);
     const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     const output: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
     errdefer output.close(ctx.io);
     const write_end: std.Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
     defer write_end.close(ctx.io);
-    const pid = try spawnSession(ctx, arena, command, cwd, write_end.handle, call);
+    const pid = try spawnSession(ctx, arena, command, cwd, write_end.handle, call.id);
     return .{ .pid = pid, .output = output, .call = call };
 }
 
@@ -635,11 +636,11 @@ fn startJob(
     command: []const u8,
     cwd: []const u8,
 ) !Output {
-    const spawned = try spawn(ctx, arena, command, cwd);
     const file: ?OutputFile = if (ctx.spill) |spill|
         try .init(arena, spill, ctx.call_id)
     else
         null;
+    const spawned = try spawn(ctx, arena, command, cwd);
     const id = jobs.adopt(
         command,
         spawned.pid,
@@ -655,6 +656,7 @@ fn startJob(
         var child = spawned.child();
         child.kill(ctx.io);
         spawned.output.close(ctx.io);
+        spawned.call.end(ctx.io);
         return err;
     };
     return .{
@@ -679,6 +681,7 @@ fn runCommand(
     // Both go to the jobs when the command moves to the background.
     var handed = false;
     defer if (!handed) stdout.close(ctx.io);
+    defer if (!handed) spawned.call.end(ctx.io);
     var child = spawned.child();
     defer if (!handed and child.id != null) {
         child.kill(ctx.io);
@@ -861,7 +864,7 @@ fn runCommand(
     const shown = tail.buffer[tail.length -| tools.max_output_bytes..tail.length];
     // What a command prints when the sandbox denies it something.
     const expected = std.mem.find(u8, shown, "Operation not permitted") != null;
-    const denied = if (watch) |found| try found.take(arena, spawned.call, expected) else &.{};
+    const denied = if (watch) |found| try found.take(arena, spawned.call.id, expected) else &.{};
     const lines = try explain(ctx, arena, denied);
     var shaped = try shape(arena, shown, tail.total, lines, ended, null);
     // Lines that the text left out of a short output are all in the buffer.
@@ -1613,12 +1616,14 @@ test "bash result reports sandbox denials and which command is allowed" {
     };
     const watch = try denials.Watch.start(testing.allocator, io);
     defer watch.stop();
+    var calls: sandbox.Calls = .{};
     var limits: sandbox.Sandbox = .{
         .cwd = dir.root,
         .policy = policy,
         .launcher = exe,
         .profile = try policy.profile(arena),
         .watch = watch,
+        .calls = &calls,
     };
     limits.hints = .{ .ctx = &limits, .may = Hints.may };
     dir.sandbox = &limits;
@@ -1815,7 +1820,7 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
         .stdout = .{ .file = writer },
     });
     defer if (!handed) child.kill(testing.io);
-    const id = try jobs.adopt("echo one", child.id.?, output, "", 0, std.Io.Clock.awake.now(testing.io), 0, null);
+    const id = try jobs.adopt("echo one", child.id.?, output, "", 0, std.Io.Clock.awake.now(testing.io), .{}, null);
     handed = true;
 
     try ends.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
@@ -1847,6 +1852,34 @@ test "job stop terminates job and marks output as stopped" {
     }
     try testing.expect(std.mem.find(u8, out.text, "[job 1 was stopped after") != null);
     try testing.expectEqualStrings("job 1 is not running", dir.call("job", .{ .action = "stop", .id = 1 }).text);
+}
+
+test "a bash call runs until its command or job ends" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    dir.jobs = &jobs;
+    var problems: std.ArrayList([]const u8) = .empty;
+    const arena = dir.arena();
+    var calls: sandbox.Calls = .{};
+    const limits: sandbox.Sandbox = .{
+        .cwd = dir.root,
+        .policy = try sandbox.build(arena, testing.io, &.{}, .{ .cwd = dir.root }, &problems),
+        .calls = &calls,
+    };
+    dir.sandbox = &limits;
+
+    _ = dir.call("bash", .{ .command = "true", .cwd = dir.root });
+    try testing.expectEqual(0, calls.running(testing.io));
+    _ = dir.call("bash", .{ .command = "sleep 30", .cwd = dir.root, .background = true });
+    try testing.expectEqual(1, calls.running(testing.io));
+    _ = dir.call("job", .{ .action = "stop", .id = 1 });
+    for (0..1000) |_| {
+        if (calls.running(testing.io) == 0) break;
+        sleepMs(10);
+    }
+    try testing.expectEqual(0, calls.running(testing.io));
 }
 
 test "the background action moves a running command into a job, with the output so far" {
@@ -1966,7 +1999,8 @@ test "a job reads again the start of a character that the output before it ends 
         return err;
     };
     defer if (!handed) child.kill(testing.io);
-    const id = try jobs.adopt("true", child.id.?, output, "a\xe2\x82", 3, std.Io.Clock.awake.now(testing.io), 0, null);
+    const started = std.Io.Clock.awake.now(testing.io);
+    const id = try jobs.adopt("true", child.id.?, output, "a\xe2\x82", 3, started, .{}, null);
     handed = true;
     writer.close(testing.io);
 
