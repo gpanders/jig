@@ -345,7 +345,7 @@ test "the core's end gives each request to the core in order" {
         \\{"id":0,"method":"attach","params":{"version":1}}
         \\
         \\{"id":1,"method":"submit","params":"hi\nthere"}
-        \\{"id":2,"method":"interrupt"}
+        \\{"id":2,"method":"interrupt","params":"a"}
         \\
     );
     try fixture.end.serve(&in, requests.nonblockingSink());
@@ -368,7 +368,7 @@ test "a line that is not a request is reported and the next line still arrives" 
 
     var in: Io.Reader = .fixed(
         \\{"id":0,"method":"fly"}
-        \\{"id":1,"method":"interrupt"}
+        \\{"id":1,"method":"interrupt","params":"a"}
         \\
     );
     try fixture.end.serve(&in, requests.nonblockingSink());
@@ -408,10 +408,10 @@ test "a line longer than the limit is reported and the next line still arrives" 
     var requests: Requests = .{};
     defer requests.deinit();
 
-    fixture.end.max_line = "{\"id\":1,\"method\":\"interrupt\"}".len;
+    fixture.end.max_line = "{\"id\":1,\"method\":\"interrupt\",\"params\":\"a\"}".len;
     var in: Io.Reader = .fixed(
         \\{"id":0,"method":"submit","params":"a prompt that is too long"}
-        \\{"id":1,"method":"interrupt"}
+        \\{"id":1,"method":"interrupt","params":"a"}
         \\
     );
     try fixture.end.serve(&in, requests.nonblockingSink());
@@ -429,7 +429,10 @@ test "a last line that was cut is dropped" {
     var requests: Requests = .{};
     defer requests.deinit();
 
-    var in: Io.Reader = .fixed("{\"id\":1,\"method\":\"interrupt\"}\n{\"id\":2,\"method\":\"interrupt\"}");
+    var in: Io.Reader = .fixed(
+        \\{"id":1,"method":"interrupt","params":"a"}
+        \\{"id":2,"method":"interrupt","params":"a"}
+    );
     try fixture.end.serve(&in, requests.nonblockingSink());
 
     requests.collect();
@@ -465,7 +468,7 @@ test "a hangup ends serving a client whose input stays open" {
     defer pipe.write.close(testing.io);
     var buffer: [64]u8 = undefined;
     var in = pipe.read.readerStreaming(testing.io, &buffer);
-    try pipe.write.writeStreamingAll(testing.io, "{\"id\":1,\"method\":\"interrupt\"}\n");
+    try pipe.write.writeStreamingAll(testing.io, "{\"id\":1,\"method\":\"interrupt\",\"params\":\"a\"}\n");
 
     var core: HangingCore = .{ .hangup = fixture.end.hangup() };
     try fixture.end.serveUntilHangup(&in.interface, core.sink());
@@ -525,7 +528,7 @@ test "the client's end forwards messages and stops on unreadable line" {
     defer messages.deinit();
 
     // The client asked something, so the end can decode the answer to it.
-    try testing.expect(end.sink().send(.{ .id = 3, .method = .interrupt }));
+    try testing.expect(end.sink().send(.{ .id = 3, .method = .{ .interrupt = try testing.allocator.dupe(u8, "") } }));
     var in: Io.Reader = .fixed(
         \\{"method":"text_delta","params":"hi"}
         \\{"id":3,"result":null}
@@ -549,7 +552,7 @@ test "a restart result ends the wait for the requests that the old core did not 
     defer end.deinit();
     var messages: Messages = .{};
     defer messages.deinit();
-    try testing.expect(end.sink().send(.{ .id = 1, .method = .interrupt }));
+    try testing.expect(end.sink().send(.{ .id = 1, .method = .{ .interrupt = try testing.allocator.dupe(u8, "") } }));
     try testing.expect(end.sink().send(.{ .id = 2, .method = .restart }));
     try testing.expect(end.sink().send(.{ .id = 3, .method = .restart }));
 
@@ -581,7 +584,7 @@ test "after the client's end stops reading, it refuses requests before it writes
     var in: Io.Reader = .fixed("not a message\n");
     try testing.expectError(error.Untrusted, end.pump(&in, messages.sink()));
 
-    try testing.expect(!end.sink().send(.{ .id = 1, .method = .interrupt }));
+    try testing.expect(!end.sink().send(.{ .id = 1, .method = .{ .interrupt = "" } }));
     try testing.expectEqualStrings("", out.written());
     try testing.expectEqual(0, end.waiting.count());
 }
@@ -591,7 +594,7 @@ test "a request that cannot be written waits for no response" {
     var end: ClientEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out };
     defer end.deinit();
 
-    try testing.expect(!end.sink().send(.{ .id = 1, .method = .interrupt }));
+    try testing.expect(!end.sink().send(.{ .id = 1, .method = .{ .interrupt = "" } }));
 
     try testing.expectEqual(0, end.waiting.count());
 }
@@ -746,7 +749,7 @@ test "restart followed by trailing input answers busy and continues serving" {
 
     var in: Io.Reader = .fixed(
         \\{"id":1,"method":"restart"}
-        \\{"id":2,"method":"interrupt"}
+        \\{"id":2,"method":"interrupt","params":"a"}
         \\
     );
     try fixture.end.serve(&in, requests.nonblockingSink());
@@ -772,7 +775,7 @@ test "after a restart that the core refuses, the core's end reads on" {
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(core.send(.{ .id = 1, .method = .restart }));
     try messages.waitFor(.response, 2);
-    try testing.expect(core.send(.{ .id = 2, .method = .interrupt }));
+    try testing.expect(core.send(.{ .id = 2, .method = .{ .interrupt = try testing.allocator.dupe(u8, "") } }));
     try messages.waitFor(.response, 3);
 
     var responses: std.ArrayList(protocol.Response) = .empty;
@@ -806,7 +809,7 @@ test "after a restart, the core's end reads nothing more until it reads on" {
     try pipe.write.writeStreamingAll(io, "{\"id\":1,\"method\":\"restart\"}\n");
     try requests.waitForLen(1);
     try testing.expect(fixture.end.sink().send(.{ .response = .{ .id = 1, .outcome = .{ .result = .restart } } }));
-    try pipe.write.writeStreamingAll(io, "{\"id\":2,\"method\":\"interrupt\"}\n");
+    try pipe.write.writeStreamingAll(io, "{\"id\":2,\"method\":\"interrupt\",\"params\":\"a\"}\n");
     requests.collect();
     try testing.expectEqual(1, requests.events.items.len);
 

@@ -49,7 +49,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(selected);
         },
-        .submit, .subscribe, .unsubscribe => |text| {
+        .submit, .subscribe, .unsubscribe, .interrupt => |text| {
             try json.objectField("params");
             try json.write(text);
         },
@@ -77,7 +77,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(selected);
         },
-        .detach, .interrupt, .new_session, .restart, .stop => {},
+        .detach, .new_session, .restart, .stop => {},
     }
     try json.endObject();
     try writer.writeByte('\n');
@@ -172,7 +172,9 @@ pub fn readRequest(
                 try fromValue(protocol.SandboxRun, arena, envelope.params),
             ),
         },
-        .interrupt => .interrupt,
+        .interrupt => .{
+            .interrupt = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
+        },
         .restart => .restart,
         .stop => .stop,
     };
@@ -734,7 +736,7 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 1, .method = .detach },
         .{ .id = 2, .method = .{ .submit = tricky } },
         .{ .id = 3, .method = .{ .submit = "" } },
-        .{ .id = 4, .method = .interrupt },
+        .{ .id = 4, .method = .{ .interrupt = "call-1/b" } },
         .{ .id = 5, .method = .{ .set_model = .{ .agent = "call-1", .model = "kimi-k2.6" } } },
         .{ .id = 5, .method = .{ .subscribe = "20260102T030405-0123abcd" } },
         .{ .id = 5, .method = .{ .unsubscribe = "" } },
@@ -757,7 +759,7 @@ test "every request is one line and reads back as the same request" {
             .id = 11,
             .method = .{ .sandbox_run = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } },
         },
-        .{ .id = std.math.maxInt(protocol.RequestId), .method = .interrupt },
+        .{ .id = std.math.maxInt(protocol.RequestId), .method = .{ .interrupt = "" } },
     };
     for (requests) |request| {
         const line = try oneLine(try encodeRequest(arena, request));
@@ -776,13 +778,14 @@ test "every request is one line and reads back as the same request" {
             .set_model => |selected| try testing.expectEqualDeep(request.method.set_model, selected),
             .subscribe => |id| try testing.expectEqualStrings(request.method.subscribe, id),
             .unsubscribe => |id| try testing.expectEqualStrings(request.method.unsubscribe, id),
+            .interrupt => |id| try testing.expectEqualStrings(request.method.interrupt, id),
             .run_action => |action| try testing.expectEqualDeep(request.method.run_action, action),
             .sandbox_run => |check| try testing.expectEqualDeep(request.method.sandbox_run, check),
             .dialog_reply => |reply| try testing.expectEqualDeep(request.method.dialog_reply, reply),
             .list_sessions => |params| try testing.expectEqual(request.method.list_sessions.all, params.all),
             .switch_session => |target| try testing.expectEqualDeep(request.method.switch_session, target),
             .set_thinking => |selected| try testing.expectEqualDeep(request.method.set_thinking, selected),
-            .detach, .interrupt, .new_session, .restart, .stop => {},
+            .detach, .new_session, .restart, .stop => {},
         }
     }
 }
@@ -797,8 +800,8 @@ test "the lines have the documented form" {
         try encodeRequest(arena, .{ .id = 1, .method = .{ .submit = "hi" } }),
     );
     try testing.expectEqualStrings(
-        "{\"id\":2,\"method\":\"interrupt\"}\n",
-        try encodeRequest(arena, .{ .id = 2, .method = .interrupt }),
+        "{\"id\":2,\"method\":\"interrupt\",\"params\":\"a\"}\n",
+        try encodeRequest(arena, .{ .id = 2, .method = .{ .interrupt = "a" } }),
     );
     try testing.expectEqualStrings(
         "{\"id\":1,\"result\":null}\n",

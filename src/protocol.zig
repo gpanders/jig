@@ -578,8 +578,12 @@ pub const Request = struct {
         unsubscribe: []const u8,
         /// The user submitted a prompt.
         submit: []const u8,
-        /// The user wants the running prompt to stop and the queued prompts back.
-        interrupt,
+        /// The user wants the agent with this id to stop. A subagent stops
+        /// with the agents that it started, and its parent gets its reply
+        /// so far. For the root agent, whose id is the session's id, the
+        /// running prompt stops and the queued prompts come back. Its
+        /// subagents keep running.
+        interrupt: []const u8,
         /// Selects the model with this name for the agent with this id.
         /// The name is `provider/name`, or the name alone when one provider
         /// has it. The level is the one nearest to the level the user asked
@@ -624,6 +628,7 @@ pub const Request = struct {
             .submit,
             .subscribe,
             .unsubscribe,
+            .interrupt,
             => |text| gpa.free(text),
             .dialog_reply => |reply| reply.deinit(gpa),
             .run_action => |action| {
@@ -646,7 +651,6 @@ pub const Request = struct {
                 actions.freeUiActions(gpa, attach.actions);
             },
             .detach,
-            .interrupt,
             .restart,
             .stop,
             .list_sessions,

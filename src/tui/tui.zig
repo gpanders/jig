@@ -94,7 +94,7 @@ const TuiActionSpec = struct {
     keys: []const []const u8 = &.{},
     label: []const u8 = "",
     description: []const u8 = "",
-    when: enum { always, has_models, multi_models, has_levels, multi_levels } = .always,
+    when: enum { always, has_models, multi_models, has_levels, multi_levels, has_agents } = .always,
 };
 
 /// The actions that the TUI runs itself, with their default keys (oldest
@@ -108,6 +108,12 @@ const tui_actions = [_]TuiActionSpec{
     .{ .name = "page_down", .keys = &.{"pagedown"} },
     .{ .name = "new_session", .label = "New session", .description = "Start a fresh conversation" },
     .{ .name = "resume_session", .label = "Resume session", .description = "Switch to a saved session" },
+    .{
+        .name = "stop_agent",
+        .label = "Stop agent",
+        .description = "Stop a subagent and the agents that it started",
+        .when = .has_agents,
+    },
     .{
         .name = "pick_model",
         .keys = &.{"ctrl+l"},
@@ -396,6 +402,10 @@ pub const Tui = struct {
     palette_entries: std.ArrayList(PaletteEntry) = .empty,
     /// Sessions shown by the open session picker.
     session_choices: []const journal.Summary = &.{},
+    /// The subagents that run, each after the agent that started it.
+    agents: std.ArrayList(protocol.Agent) = .empty,
+    /// The ids of the agents that the open agent picker shows. Owned.
+    agent_choices: [][]const u8 = &.{},
     sessions_all: bool = false,
     sessions_request: ?struct { id: protocol.RequestId, all: bool } = null,
     /// Why `handle` last returned false.
@@ -494,6 +504,9 @@ pub const Tui = struct {
         self.clearPaletteEntries();
         self.palette_entries.deinit(self.gpa);
         self.clearSessionChoices();
+        self.clearAgentChoices();
+        self.clearAgents();
+        self.agents.deinit(self.gpa);
         if (self.bindings_message) |message| message.deinit(self.gpa);
         if (self.available) |message| message.deinit(self.gpa);
         actions.freeList(self.gpa, self.hints);
@@ -951,7 +964,17 @@ pub const Tui = struct {
                     .status => |status| try self.setStatus(status),
                     .dialog_open => |dialog| try self.dialogs.show(dialog, .core),
                     .dialog_close => |id| self.dialogs.close(.core, id),
-                    .agent_start, .agent_end => update.deinit(self.gpa),
+                    .agent_start => |agent| self.agents.append(self.gpa, agent) catch |err| {
+                        agent.deinit(self.gpa);
+                        return err;
+                    },
+                    .agent_end => |id| {
+                        defer self.gpa.free(id);
+                        for (self.agents.items, 0..) |agent, index| if (std.mem.eql(u8, agent.id, id)) {
+                            self.agents.orderedRemove(index).deinit(self.gpa);
+                            break;
+                        };
+                    },
                     .bindings => |list| try self.setBindings(update, list),
                     .actions => {
                         if (self.available) |old| old.deinit(self.gpa);
@@ -1034,6 +1057,7 @@ pub const Tui = struct {
                 if (self.end_reason) |old| self.gpa.free(old);
                 self.end_reason = output;
                 self.outcome = if (self.core_answered) .core_ended else .core_failed;
+                self.clearAgents();
                 try self.coreEnded(output);
                 return false;
             },
@@ -1203,6 +1227,10 @@ pub const Tui = struct {
             for (queue[index..]) |left| gpa.free(left);
             return err;
         };
+        self.clearAgents();
+        try self.agents.appendSlice(gpa, rest.agents);
+        gpa.free(rest.agents);
+        rest.agents = &.{};
         const shown = rest.dialogs;
         rest.dialogs = &.{};
         defer gpa.free(shown);
@@ -1825,6 +1853,21 @@ pub const Tui = struct {
                     try self.runCoreAction(actions.compact.name, args);
                 }
             },
+            .agent_picker => {
+                self.dialogs.pop();
+                defer self.clearAgentChoices();
+                switch (answered.reply.answer) {
+                    .select => |index| if (index < self.agent_choices.len) {
+                        const id = self.agent_choices[index];
+                        if (self.canRequest() and self.request(.{ .interrupt = id }, null)) {
+                            self.agent_choices[index] = "";
+                        } else {
+                            try self.notify(busy);
+                        }
+                    },
+                    else => {},
+                }
+            },
             .session_picker => {
                 self.dialogs.pop();
                 self.sessions_request = null;
@@ -1854,6 +1897,53 @@ pub const Tui = struct {
     fn clearPaletteEntries(self: *Tui) void {
         for (self.palette_entries.items) |entry| entry.deinit(self.gpa);
         self.palette_entries.clearRetainingCapacity();
+    }
+
+    fn clearAgents(self: *Tui) void {
+        for (self.agents.items) |agent| agent.deinit(self.gpa);
+        self.agents.clearRetainingCapacity();
+    }
+
+    fn clearAgentChoices(self: *Tui) void {
+        for (self.agent_choices) |id| self.gpa.free(id);
+        self.gpa.free(self.agent_choices);
+        self.agent_choices = &.{};
+    }
+
+    fn openAgentPicker(self: *Tui) !void {
+        const gpa = self.gpa;
+        const ids = try gpa.alloc([]const u8, self.agents.items.len);
+        var made: usize = 0;
+        errdefer {
+            for (ids[0..made]) |id| gpa.free(id);
+            gpa.free(ids);
+        }
+        const dialog: dialogs_ui.Dialog = blk: {
+            const title = try gpa.dupe(u8, "Stop an agent");
+            errdefer gpa.free(title);
+            const items = try gpa.alloc(dialogs_ui.Item, ids.len);
+            errdefer {
+                for (items[0..made]) |item| {
+                    gpa.free(item.label);
+                    gpa.free(item.detail);
+                }
+                gpa.free(items);
+            }
+            for (self.agents.items, items) |agent, *item| {
+                const label = try gpa.dupe(u8, agent.title);
+                errdefer gpa.free(label);
+                const detail = try gpa.print("{s} {s}", .{ agent.name, agent.id });
+                errdefer gpa.free(detail);
+                ids[made] = try gpa.dupe(u8, agent.id);
+                item.* = .{ .label = label, .detail = detail };
+                made += 1;
+            }
+            break :blk .{ .id = 0, .body = .{ .select = .{ .title = title, .items = items, .selected = 0 } } };
+        };
+        self.dialogs.close(.agent_picker, 0);
+        try self.dialogs.show(dialog, .agent_picker);
+        self.clearAgentChoices();
+        self.agent_choices = ids;
     }
 
     fn clearSessionChoices(self: *Tui) void {
@@ -1928,6 +2018,7 @@ pub const Tui = struct {
                     .multi_models => model_count >= 2,
                     .has_levels => level_count > 0,
                     .multi_levels => level_count >= 2,
+                    .has_agents => self.agents.items.len > 0,
                 };
                 if (!visible) continue;
                 var name_buf: [64]u8 = undefined;
@@ -2194,6 +2285,7 @@ pub const Tui = struct {
             command_palette,
             new_session,
             resume_session,
+            stop_agent,
             restart,
             @"suspend",
             copy_to_prompt,
@@ -2228,6 +2320,7 @@ pub const Tui = struct {
             .command_palette => try self.openCommandPalette(),
             .new_session => try self.tryRequest(.new_session),
             .resume_session => try self.requestSessions(false),
+            .stop_agent => if (self.agents.items.len > 0) try self.openAgentPicker() else return .passed,
             .restart => {
                 const id = self.next_id;
                 try self.tryRequest(.restart);
@@ -3151,6 +3244,52 @@ fn typeFilter(tui: *Tui, text: []const u8) !void {
 }
 
 const palette_key: Event = .{ .key_press = .{ .codepoint = 'p', .mods = .{ .ctrl = true, .shift = true } } };
+
+test "Stop agent lists the running subagents and interrupts the chosen one" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try testing.expect(try tui.handle(palette_key));
+    for (tui.dialogs.top().?.dialog.body.select.items) |item| {
+        try testing.expect(!std.mem.eql(u8, item.label, "Stop agent"));
+    }
+    try harness.key(vaxis.Key.escape);
+    try harness.apply(.{ .agent_start = .{
+        .id = try dupe("a"),
+        .name = try dupe("default"),
+        .title = try dupe("look"),
+    } });
+    try harness.apply(.{ .agent_start = .{
+        .id = try dupe("a/b"),
+        .parent = try dupe("a"),
+        .name = try dupe("reviewer"),
+        .title = try dupe("check the diff"),
+    } });
+    try harness.apply(.{ .agent_start = .{
+        .id = try dupe("c"),
+        .name = try dupe("default"),
+        .title = try dupe("gone"),
+    } });
+    try harness.apply(.{ .agent_end = try dupe("c") });
+
+    try testing.expect(try tui.handle(palette_key));
+    try typeFilter(tui, "stop agent");
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(dialog_view.Source.agent_picker, tui.dialogs.focused().?.source);
+    const items = tui.dialogs.top().?.dialog.body.select.items;
+    try testing.expectEqual(2, items.len);
+    try testing.expectEqualStrings("look", items[0].label);
+    try testing.expectEqualStrings("default a", items[0].detail);
+    try testing.expectEqualStrings("check the diff", items[1].label);
+    try testing.expectEqualStrings("reviewer a/b", items[1].detail);
+    try typeFilter(tui, "diff");
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqualStrings("a/b", lastMethod(&harness).interrupt);
+    try testing.expect(tui.dialogs.isEmpty());
+    try harness.respond(.ok);
+}
 
 test "command palette filters and runs TUI, compact, thinking and extension actions" {
     var harness: Harness = undefined;

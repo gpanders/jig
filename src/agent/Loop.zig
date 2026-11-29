@@ -12,6 +12,7 @@ const dialogs = @import("../ui/dialog.zig");
 const journal = @import("../journal.zig");
 const tools = @import("../tools.zig");
 const compaction = @import("../compaction.zig");
+const Latch = @import("../Latch.zig");
 const wire = @import("../wire.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
@@ -535,6 +536,8 @@ const Agent = struct {
     name: []const u8 = "",
     /// Its task, for the user. Empty for the root.
     title: []const u8 = "",
+    /// Ends the run of a subagent. Null for the root, whose run `esc` ends.
+    abort: ?*Latch = null,
     /// The `agent_end` message for UIs when it ends, made when it starts
     /// so that it cannot fail.
     end: ?protocol.Message = null,
@@ -1069,6 +1072,34 @@ fn openDialog(self: *Loop, dialog: dialogs.Dialog, handler: Core.DialogHandler) 
     self.deliver(handler, .{ .id = id, .answer = .cancel });
 }
 
+/// Stops the subagent `top` and the agents below it. Its parent gets its reply.
+fn stopAgent(self: *Loop, top: *Agent) void {
+    assert(top.parent != null);
+    for (self.agents.all()[1..]) |agent| {
+        if (below(agent, top)) agent.abort.?.set(self.core.io);
+    }
+    // An interrupt can end an agent and the agents above it, so each one is looked up again.
+    while (self.nextToInterrupt(top)) |agent| _ = self.advance(agent, .interrupt);
+}
+
+fn nextToInterrupt(self: *Loop, top: *Agent) ?*Agent {
+    for (self.agents.all()[1..]) |agent| {
+        if (!below(agent, top)) continue;
+        const run = agent.run orelse continue;
+        if (agent.session != null and !run.interrupted) return agent;
+    }
+    return null;
+}
+
+/// Whether `agent` is `top` or one of the agents that `top` started.
+fn below(agent: *const Agent, top: *const Agent) bool {
+    var at: ?*const Agent = agent;
+    while (at) |node| : (at = node.parent) {
+        if (node == top) return true;
+    }
+    return false;
+}
+
 /// Gives owned `dialog_reply` to `handler`. The loop ends only after each
 /// handler that is not its own handled its reply.
 fn deliver(self: *Loop, handler: Core.DialogHandler, dialog_reply: dialogs.Reply) void {
@@ -1331,9 +1362,16 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.fail(reply, .unsupported);
         },
         .submit => |prompt| self.submit(reply, prompt),
-        .interrupt => {
+        .interrupt => |id| {
+            defer self.core.gpa.free(id);
+            if (std.mem.eql(u8, id, self.core.root.agentId())) {
+                self.answer(reply, .interrupt);
+                _ = self.interrupt();
+                return;
+            }
+            const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
             self.answer(reply, .interrupt);
-            _ = self.interrupt();
+            self.stopAgent(agent);
         },
         .set_model => |selected| {
             defer self.core.gpa.free(selected.agent);
@@ -1832,6 +1870,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         .id = id,
         .name = session.agent.?.name,
         .title = session.title,
+        .abort = &session.abort,
         .parent = self.findAgent(parent_id),
     };
     const added = wire.own(protocol.Agent, core.gpa, child.describe()) catch {
@@ -1853,6 +1892,12 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     child.parent.?.children += 1;
     self.send(.{ .agent_start = added });
     answerSpawn(core, spawn, .started);
+    const parent = child.parent.?;
+    // A stop can come while the parent's call starts this agent.
+    if (parent.abort) |stopped| if (stopped.isSet()) {
+        session.abort.set(core.io);
+        return self.settle(child);
+    };
     self.runChild(child);
 }
 
@@ -1863,10 +1908,15 @@ fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) voi
 
 /// The agent with the id `id`, or the root when no other agent has it.
 fn findAgent(self: *Loop, id: []const u8) *Agent {
-    for (self.agents.all()) |agent| {
+    return self.agentWith(id) orelse self.agents.root();
+}
+
+/// The subagent with the id `id`.
+fn agentWith(self: *Loop, id: []const u8) ?*Agent {
+    for (self.agents.all()[1..]) |agent| {
         if (std.mem.eql(u8, agent.id, id)) return agent;
     }
-    return self.agents.root();
+    return null;
 }
 
 fn runChild(self: *Loop, agent: *Agent) void {

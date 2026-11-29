@@ -63,6 +63,7 @@ The TUI has these actions, with their default keys:
 - `tui:cycle_model` (`ctrl+p`), `tui:cycle_level` (`ctrl+t`), `tui:pick_model` (`ctrl+l`), `tui:pick_thinking` (unbound)
 - `tui:command_palette` (`ctrl+shift+p`)
 - `tui:new_session`, `tui:resume_session` (unbound, also in the command palette)
+- `tui:stop_agent` (unbound, also in the command palette): available while a subagent runs. Opens a list of the running subagents. The chosen subagent stops with the subagents that it started. See [Subagents](configuration.md#subagents).
 - `tui:restart` (`ctrl+shift+r`)
 - `tui:suspend` (`ctrl+z`)
 - `tui:copy_to_prompt` (`ctrl+y`): available while transcript text is selected. Quotes the selected text at the cursor on its own lines, followed by a blank line. Selected Markdown copies as source by default (`{ as = "source" }`). Use `{ as = "rendered" }` to copy text as displayed:

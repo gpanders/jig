@@ -32,6 +32,7 @@ pub const Source = enum {
     command_palette,
     session_picker,
     compact_input,
+    agent_picker,
 };
 
 const List = struct {

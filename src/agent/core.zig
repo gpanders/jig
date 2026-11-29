@@ -1886,10 +1886,15 @@ const Harness = struct {
         );
     }
 
+    /// A request to interrupt the root agent.
+    fn interruptRoot(self: *Harness) !Request.Method {
+        return .{ .interrupt = try testing.allocator.dupe(u8, self.core.root.agentId()) };
+    }
+
     /// Interrupts the core and waits until the abort reaches the running prompt.
     fn interrupt(self: *Harness) !void {
         // A run resets the abort after the submit's response, so wait for the loop to answer first.
-        _ = try self.roundTrip(.interrupt);
+        _ = try self.roundTrip(try self.interruptRoot());
         if (!self.core.root.abort.wait(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } })) {
             return error.Timeout;
         }
@@ -2051,7 +2056,7 @@ test "attach answers with the status, the actions and the queue of the session" 
         .status, .actions, .queued_prompt => return error.TestUnexpectedResult,
         else => {},
     };
-    try harness.sendFrom(second.sink(), .interrupt);
+    try harness.sendFrom(second.sink(), try harness.interruptRoot());
     try second.waitFor(.response, 2);
 }
 
@@ -2383,7 +2388,7 @@ test "detaching during attach fails attach, answers pending requests, allows nex
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     try harness.sendFrom(gone.sink(), .{ .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, "{}") } } });
     gate.entered.waitUncancelable(testing.io);
-    try harness.sendFrom(gone.sink(), .interrupt);
+    try harness.sendFrom(gone.sink(), try harness.interruptRoot());
     try harness.sendFrom(gone.sink(), .detach);
     try gone.waitFor(.response, 3);
     var detached = false;
@@ -2399,7 +2404,7 @@ test "detaching during attach fails attach, answers pending requests, allows nex
     try harness.sendFrom(next.sink(), .{ .attach = .{ .options = .{ .text = try testing.allocator.dupe(u8, "{}") } } });
     try next.waitFor(.response, 1);
     try testing.expect(next.events.items[0].response.outcome == .result);
-    try harness.sendFrom(next.sink(), .interrupt);
+    try harness.sendFrom(next.sink(), try harness.interruptRoot());
     try next.waitFor(.response, 2);
     var started: u32 = 0;
     for (next.events.items) |event| {
@@ -2661,7 +2666,7 @@ test "an interrupted prompt is recorded with the partial text" {
 
     try harness.submit("go");
     try harness.log.waitFor(.text_delta, 1);
-    try harness.send(.interrupt);
+    try harness.send(try harness.interruptRoot());
     try harness.log.waitForRunEnds(1);
     harness.core.stop();
 
@@ -3923,7 +3928,7 @@ test "idle restart runs hook with selection and reports failure" {
     try testing.expectEqual(.not_primary, try harness.roundTrip(.restart));
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
     // Its response follows what the attach sent.
-    try testing.expectEqual(.ok, try harness.roundTrip(.interrupt));
+    try testing.expectEqual(.ok, try harness.roundTrip(try harness.interruptRoot()));
     try testing.expect(hasNotice(&harness, "cannot restart: FileNotFound"));
 }
 
@@ -4101,7 +4106,7 @@ test "a request from a client that is not attached is answered on its own sink" 
     var other: EventLog = .{ .skip = helpers.isState };
     defer other.deinit();
 
-    try harness.sendFrom(other.sink(), .interrupt);
+    try harness.sendFrom(other.sink(), try harness.interruptRoot());
     try other.waitFor(.response, 1);
 
     try testing.expectEqual(
@@ -5341,7 +5346,7 @@ test "an interrupt during run_start hooks ends the run after they finish" {
 
     try harness.submit("go");
     gate.entered.waitUncancelable(testing.io);
-    try testing.expectEqual(.ok, try harness.roundTrip(.interrupt));
+    try testing.expectEqual(.ok, try harness.roundTrip(try harness.interruptRoot()));
     gate.open.set(testing.io);
     try harness.log.waitForRunEnds(1);
 
@@ -6381,6 +6386,53 @@ test "UIs learn when an agent joins and leaves the tree" {
     }, changes.items);
     try second.waitFor(.agent_end, 2);
     for (second.events.items) |event| try testing.expect(event != .agent_start);
+}
+
+test "an interrupt with a subagent's id stops it and its parent gets its reply" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"look around\",\"prompt\":\"look\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("b", "agent", "{\"description\":\"dig\",\"prompt\":\"dig\"}")},
+            .finish = .tool_calls,
+            .prompt = "look",
+        },
+        .{ .text = &.{"half"}, .wait_for_abort = true, .prompt = "look" },
+        .{ .text = &.{"deeper"}, .wait_for_abort = true, .prompt = "dig" },
+        .{ .text = &.{"ok"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+    for (0..10_000) |_| {
+        if (harness.script.count() == 5) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "a") }));
+    try harness.log.waitForRunEnds(2);
+
+    const woken = harness.script.answered(5).?.messages;
+    try testing.expectEqualStrings(
+        "agent a ended with this reply:\n\nhalf\n\n[the subagent was stopped]",
+        woken[woken.len - 1].event.text,
+    );
+    for ([_][]const u8{ "a", "a/", "a/b" }) |id| try testing.expectEqual(
+        .unknown_agent,
+        try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, id) }),
+    );
 }
 
 test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {

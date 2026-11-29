@@ -325,7 +325,7 @@ The system prompt lists each skill's name and description. The model reads `SKIL
 
 ### Subagents
 
-The model starts a subagent with the `agent` tool. The call returns at once. The subagent runs in the background. It starts with the given prompt and an empty conversation. When it ends, its last reply comes to the agent that started it as an event. The event starts a run if that agent is idle. An agent does not end while the subagents that it started still run. Several subagents run at the same time. `esc` interrupts only the root agent's run. Subagents keep running. Jig refuses a restart or a session switch while a subagent runs. An agent can start subagents when its tools include `agent` and it is above the depth limit.
+The model starts a subagent with the `agent` tool. The call returns at once. The subagent runs in the background. It starts with the given prompt and an empty conversation. When it ends, its last reply comes to the agent that started it as an event. The event starts a run if that agent is idle. An agent does not end while the subagents that it started still run. Several subagents run at the same time. `esc` interrupts only the root agent's run. Subagents keep running. The TUI's "Stop agent" command stops a chosen subagent and the subagents that it started. Its parent gets its reply so far. Jig refuses a restart or a session switch while a subagent runs. An agent can start subagents when its tools include `agent` and it is above the depth limit.
 
 Define a subagent as a Markdown file (maximum 256 KiB), such as `.agents/agents/reviewer.md`:
 
