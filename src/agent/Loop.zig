@@ -762,7 +762,7 @@ pub fn main(core: *Core, root: *Session) void {
     defer actions.freeList(core.gpa, self.custom_actions);
     self.refreshCustomActions();
     self.publish();
-    while (self.goesOn()) {
+    while (self.shouldContinue()) {
         const queues = .{ .requests = &core.inbox, .events = &core.events };
         const taken = core.doorbell.select(core.io, queues, null) catch |err| switch (err) {
             error.Canceled => unreachable,
@@ -928,7 +928,7 @@ pub fn main(core: *Core, root: *Session) void {
 
 /// Whether the loop takes more events. It ends once the work that it
 /// waits for ended.
-fn goesOn(self: *Loop) bool {
+fn shouldContinue(self: *Loop) bool {
     if (!self.ending) return true;
     if (self.running or self.functions > 0 or self.deliveries > 0 or !self.workers.idle()) return true;
     if (self.agents.all().len > 1) return true;
@@ -1304,16 +1304,27 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         const refused: protocol.Response = .{ .id = reply.id, .outcome = .{ .err = .{ .code = .busy } } };
         return reply.to.send(.{ .response = refused }, .exempt);
     };
+
     switch (request.method) {
         .run_action, .dialog_reply => if (!self.clients.isAttached(incoming.from)) {
             request.deinit(self.core.gpa);
             return self.fail(reply, .not_attached);
         },
-        .restart, .stop => if (!self.clients.isPrimary(incoming.from)) {
-            return self.fail(reply, if (self.clients.isPending(incoming.from)) .busy else .not_primary);
+        .restart, .stop => {
+            if (!self.clients.isPrimary(incoming.from)) {
+                return self.fail(
+                    reply,
+                    if (self.clients.isPending(incoming.from)) .busy else .not_primary,
+                );
+            }
+
+            if (self.restarting != null) {
+                return self.fail(reply, .busy);
+            }
         },
         else => {},
     }
+
     switch (request.method) {
         .attach => |ui| self.attach(reply, ui),
         .restart => {

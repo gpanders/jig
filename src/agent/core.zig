@@ -4042,6 +4042,30 @@ test "a restart whose answer the UI refused is cancelled when the UI's connectio
     try testing.expect(!restart.asked);
 }
 
+test "restart and stop are busy while a restart waits for its UI" {
+    var restart: FailingRestart = .{};
+    var options = testOptions(&.{});
+    options.restart = restart.hook();
+    var held: EventLog = .{ .skip = helpers.isState };
+    defer held.deinit();
+    var valve: Valve = .{ .log = &held };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    defer valve.open.set(testing.io);
+    try valve.attach(&harness);
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
+
+    try harness.sendFrom(valve.sink(), .restart);
+    try testing.expectEqual(.busy, try harness.roundTrip(.restart));
+    try testing.expectEqual(.busy, try harness.roundTrip(.stop));
+    valve.open.set(testing.io);
+
+    try restart.called.waitTimeout(testing.io, within);
+    try testing.expectEqual(.ok, try harness.roundTrip(try harness.interruptRoot()));
+    try testing.expect(hasNotice(&harness, "cannot restart: FileNotFound"));
+}
+
 test "restart from a non-primary UI is refused without running the hook" {
     var restart: FailingRestart = .{};
     var options = testOptions(&.{});
