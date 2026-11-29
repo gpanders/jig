@@ -3625,6 +3625,12 @@ const HookRun = struct {
         if (c.lua_type(state, -1) == c.LUA_TSTRING) self.reason = self.dupe(state, lua.string(state, -1).?);
     }
 
+    /// The latch that stops the hook: the calling agent's, or else the host's.
+    fn abort(self: *const HookRun) ?*const Latch {
+        if (self.call) |call| if (call.abort) |latch| return latch;
+        return self.hook.host.abort;
+    }
+
     fn run(
         self: *HookRun,
         comptime pushes: fn (self: *HookRun, state: State) u16,
@@ -3645,7 +3651,7 @@ const HookRun = struct {
             self.wait = null;
         };
         var work: Host.Job = undefined;
-        work.init(host, .hook, host.abort);
+        work.init(host, .hook, self.abort());
         defer work.deinit();
         host.runWith(&work, Steps, self) catch |err| {
             if (self.diagnostics) |d| d.set(work.message());
@@ -3810,7 +3816,7 @@ fn checkCall(
         .about = call.run,
     };
     try run.run(HookRun.checkStart, HookRun.checkFinish);
-    if (run.wait) |id| return run.hook.host.awaitDialog(arena, id, &run.answered, run.hook.host.abort);
+    if (run.wait) |id| return run.hook.host.awaitDialog(arena, id, &run.answered, run.abort());
     return run.reason;
 }
 
@@ -7047,35 +7053,43 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
     try testing.expectEqualStrings("the dialog of the hook init.lua:3 failed", t.host.notices.items[0].text);
 }
 
-test "an interrupt ends the wait of a tool_call hook for its dialog and closes it" {
+test "only a stop of the calling agent ends the wait of a tool_call hook for its dialog" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     var fake: FakeDialoger = .{};
     defer fake.deinit();
     t.host.dialoger = fake.dialoger();
-    var abort: Latch = .{};
-    t.host.abort = &abort;
+    var root: Latch = .{};
+    t.host.abort = &root;
     try t.loadClean(
         \\jig.tool { name = "act", execute = function() return "acted" end }
-        \\jig.on("tool_call", function() return jig.ui.confirm("Act?", function() end) end)
+        \\jig.on("tool_call", function() return jig.ui.confirm("Act?") end)
     );
     const Check = struct {
         fn run(host: *TestHost, out: *tools.Result) void {
             out.* = host.call("act", "{}");
         }
     };
-    var answer: tools.Result = .{ .text = "unset", .is_error = false };
-    var waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
-    for (0..2000) |_| {
-        if (fake.opened.items.len == 1) break;
-        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    for ([_]bool{ false, true }, 1..) |stops, opened| {
+        var answer: tools.Result = .{ .text = "unset", .is_error = false };
+        var waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
+        for (0..2000) |_| {
+            if (fake.opened.items.len == opened) break;
+            try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        }
+        try testing.expectEqual(opened, fake.opened.items.len);
+        root.set(testing.io);
+        if (stops) t.dir.abort.set(testing.io) else deliver(&t, .{
+            .id = @intCast(opened),
+            .answer = .{ .confirm = true },
+        });
+        waiting.await(testing.io);
+        try testing.expectEqualStrings(if (stops) "interrupted by the user" else "acted", answer.text);
+        root.reset();
     }
-    try testing.expectEqual(1, fake.opened.items.len);
-    abort.set(testing.io);
-    waiting.await(testing.io);
-    try testing.expectEqualStrings("interrupted by the user", answer.text);
-    try testing.expectEqualDeep(@as([]const u32, &.{1}), fake.closed.items);
+    try testing.expectEqualDeep(@as([]const u32, &.{2}), fake.closed.items);
+    t.dir.abort.reset();
 }
 
 test "a tool_call hook that returns a dialog that already ended blocks the call" {

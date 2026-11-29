@@ -836,7 +836,12 @@ fn checkCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call
         return .{ .done = tools.plainResult(arena, "not run: the request did not offer the tool", true) };
     }
     const ctx = try self.callContext(batch, arena, call, null);
-    const made: HookCall = .{ .name = call.name, .args_json = call.args_json, .run = ctx.metadata };
+    const made: HookCall = .{
+        .name = call.name,
+        .args_json = call.args_json,
+        .run = ctx.metadata,
+        .abort = ctx.abort,
+    };
     if (self.core.registry.checkCall(ctx.notify, arena, made)) |blocked| return .{ .done = blocked };
     return .allowed;
 }
@@ -862,7 +867,12 @@ fn changeResult(
     result: tools.Result,
 ) !Batch.State {
     const ctx = try self.callContext(batch, arena, call, null);
-    const made: HookCall = .{ .name = call.name, .args_json = call.args_json, .run = ctx.metadata };
+    const made: HookCall = .{
+        .name = call.name,
+        .args_json = call.args_json,
+        .run = ctx.metadata,
+        .abort = ctx.abort,
+    };
     return .{ .ran = self.core.registry.changeResult(ctx.notify, arena, made, result) };
 }
 

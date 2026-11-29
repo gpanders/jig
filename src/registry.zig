@@ -22,6 +22,9 @@ pub const Call = struct {
     name: []const u8,
     args_json: []const u8,
     run: tools.Context.Metadata = .{},
+    /// Stops the hooks about the call when the agent that made it stops.
+    /// Null leaves them to the host's latch.
+    abort: ?*const Latch = null,
 };
 
 /// System prompt sections and tool definitions sent on one provider request.
@@ -193,7 +196,7 @@ pub const Registry = struct {
         found: ?*const Tool,
         args_json: []const u8,
     ) tools.Result {
-        const made: Call = .{ .name = name, .args_json = args_json, .run = ctx.metadata };
+        const made: Call = .{ .name = name, .args_json = args_json, .run = ctx.metadata, .abort = ctx.abort };
         if (self.checkCall(ctx.notify, arena, made)) |blocked| return blocked;
         // The user can interrupt while a hook waits for an answer.
         if (ctx.abort.isSet()) return tools.plainResult(arena, "not run: aborted by user", true);
