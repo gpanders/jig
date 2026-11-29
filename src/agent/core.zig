@@ -1239,7 +1239,8 @@ pub const Core = struct {
             return tools.plainResult(arena, text, true);
         };
         const session = Session.create(self, .{
-            .call_id = call_id,
+            .id = call_id,
+            .caller = if (depth == 0) null else parent.agent_id.?,
             .depth = depth + 1,
             .quiet = hidden,
             .title = title,
@@ -1247,11 +1248,15 @@ pub const Core = struct {
             .selection = selection,
             .task = task,
         }) catch return tools.plainResult(arena, out_of_memory, true);
+        // The loop can free a started session as soon as it answers.
+        const id = arena.dupe(u8, session.callId()) catch {
+            session.destroy();
+            return tools.plainResult(arena, out_of_memory, true);
+        };
         var spawned: Spawn = .{ .session = session };
         self.events.putUncancelable(self.io, .{ .spawn = &spawned }) catch unreachable;
         spawned.answered.waitUncancelable(self.io);
         if (spawned.outcome != .started) session.destroy();
-        const id = if (std.mem.findScalarLast(u8, call_id, '/')) |slash| call_id[slash + 1 ..] else call_id;
         return switch (spawned.outcome) {
             .started => tools.plainResult(arena, arena.print(
                 "[started agent {s} in the background; its reply comes as an event when it ends]",
@@ -6043,6 +6048,59 @@ test "a subagent with running subagents ends after their replies" {
         Message{ .event = .{ .source = "agent", .text = "agent a ended with this reply:\n\na done" } },
         back[back.len - 1],
     );
+}
+
+test "a call id with a slash keeps the agent under the agent that made the call" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"outer\",\"prompt\":\"outer\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("p/q", "agent", "{\"description\":\"inner\",\"prompt\":\"inner\"}")},
+            .finish = .tool_calls,
+            .prompt = "outer",
+        },
+        .{ .text = &.{"a waits"}, .prompt = "outer" },
+        .{ .text = &.{"deep"}, .hold = true, .prompt = "inner" },
+        .{ .text = &.{"a done"}, .prompt = "outer" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    for (0..10_000) |_| {
+        if (harness.script.count() == 5) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    try harness.log.waitForRunEnds(1);
+    harness.script.release();
+    try harness.log.waitForRunEnds(2);
+
+    var started: std.ArrayList(protocol.Agent) = .empty;
+    for (harness.log.events.items) |event| switch (event) {
+        .agent_start => |agent| try started.append(arena, agent),
+        else => {},
+    };
+    try testing.expectEqualDeep(&[_]protocol.Agent{
+        .{ .id = "a", .name = "default", .title = "outer" },
+        .{ .id = "a/p/q", .parent = "a", .name = "default", .title = "inner" },
+    }, started.items);
+    const middle = harness.script.answered(5).?.messages;
+    try testing.expectEqualStrings("agent p/q ended with this reply:\n\ndeep", middle[middle.len - 1].event.text);
+    const back = harness.script.answered(6).?.messages;
+    try testing.expectEqualStrings("agent a ended with this reply:\n\na done", back[back.len - 1].event.text);
 }
 
 test "a subagent past jig.limits.subagents does not run" {

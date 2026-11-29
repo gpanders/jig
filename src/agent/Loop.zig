@@ -530,7 +530,7 @@ const Agent = struct {
     /// Null while a worker holds the session.
     session: ?*Session,
     run: ?Run = null,
-    /// The id of the call that started it. Empty for the root.
+    /// Its id, as `Session.id` holds it. Empty for the root.
     id: []const u8 = "",
     /// The name of its definition. Empty for the root.
     name: []const u8 = "",
@@ -1863,15 +1863,15 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     if (self.agents.all().len - 1 >= core.limits.subagents) return answerSpawn(core, spawn, .full);
     const session = spawn.session;
     const child = core.gpa.create(Agent) catch return answerSpawn(core, spawn, .out_of_memory);
-    const id = session.parent.?;
-    const parent_id = if (std.mem.findScalarLast(u8, id, '/')) |slash| id[0..slash] else "";
+    const id = session.id.?;
+    const parent = if (session.caller) |caller| self.agentWith(caller).? else self.agents.root();
     child.* = .{
         .session = session,
         .id = id,
         .name = session.agent.?.name,
         .title = session.title,
         .abort = &session.abort,
-        .parent = self.findAgent(parent_id),
+        .parent = parent,
     };
     const added = wire.own(protocol.Agent, core.gpa, child.describe()) catch {
         core.gpa.destroy(child);
@@ -1892,7 +1892,6 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     child.parent.?.children += 1;
     self.send(.{ .agent_start = added });
     answerSpawn(core, spawn, .started);
-    const parent = child.parent.?;
     // A stop can come while the parent's call starts this agent.
     if (parent.abort) |stopped| if (stopped.isSet()) {
         session.abort.set(core.io);
@@ -1904,11 +1903,6 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
 fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) void {
     spawn.outcome = outcome;
     spawn.answered.set(core.io);
-}
-
-/// The agent with the id `id`, or the root when no other agent has it.
-fn findAgent(self: *Loop, id: []const u8) *Agent {
-    return self.agentWith(id) orelse self.agents.root();
 }
 
 /// The subagent with the id `id`.
@@ -1988,8 +1982,7 @@ fn replyEvent(gpa: Allocator, agent: *const Agent) Allocator.Error!provider.Even
         "the subagent was stopped"
     else
         session.problem.items;
-    const call_id = session.parent.?;
-    const id = if (std.mem.findScalarLast(u8, call_id, '/')) |slash| call_id[slash + 1 ..] else call_id;
+    const id = session.callId();
     const said = if (reply.len > 0)
         try gpa.print("agent {s} ended with this reply:\n\n{s}", .{ id, reply })
     else
@@ -2169,7 +2162,7 @@ fn continueCalls(self: *Loop, agent: *Agent, step: Session.Batch.Step) ?Run.Even
     batch.step = step;
     if (step == .run and batch.busy()) {
         assert(!session.abort.isSet());
-        if (session.parent == null) {
+        if (session.id == null) {
             // An action that came after the last call ended is not for this one. Drop it
             // before tool_start publishes this call's actions, so no new action is dropped.
             var stale: [4]u8 = undefined;

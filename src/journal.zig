@@ -638,15 +638,15 @@ pub const Journal = struct {
     }
 
     /// Makes the file of a subagent's run in `dir`, the directory of the
-    /// session `session_id`: `<session id>/agents/<call id>.jsonl`. A byte of
-    /// the call id that is not a letter, a digit, `-` or `_` becomes `_`. Do
-    /// not move the journal after this.
+    /// session `session_id`: `<session id>/agents/<agent id>.jsonl`. A byte
+    /// of the agent id that is not a letter, a digit, `-` or `_` becomes `_`.
+    /// Do not move the journal after this.
     pub fn createAgent(
         self: *Journal,
         io: Io,
         dir: Io.Dir,
         session_id: []const u8,
-        call_id: []const u8,
+        agent_id: []const u8,
         cwd: []const u8,
     ) !void {
         var name_buffer: [id_len + extension.len]u8 = undefined;
@@ -658,7 +658,7 @@ pub const Journal = struct {
         try dir.createDirPath(io, path.items);
         path.appendAssumeCapacity('/');
         var safe_buffer: [max_safe_name]u8 = undefined;
-        path.appendSliceAssumeCapacity(safeName(&safe_buffer, call_id));
+        path.appendSliceAssumeCapacity(safeName(&safe_buffer, agent_id));
         path.appendSliceAssumeCapacity(extension);
         const file = try dir.createFile(
             io,
@@ -667,7 +667,7 @@ pub const Journal = struct {
         );
         errdefer file.close(io);
         self.start(io, file, 0, null);
-        try self.write(Header{ .type = "session", .version = version, .id = call_id, .cwd = cwd, .time = self.now() });
+        try self.write(Header{ .type = "session", .version = version, .id = agent_id, .cwd = cwd, .time = self.now() });
     }
 
     /// Resumes the session and holds its exclusive lock until `close`.
