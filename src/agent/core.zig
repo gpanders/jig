@@ -5057,6 +5057,19 @@ test "confirm maps yes, no and cancel dialog answers" {
     }
 }
 
+/// The last attach that `log` got.
+fn lastAttach(log: *const EventLog) protocol.Attached {
+    var index = log.events.items.len;
+    while (index > 0) {
+        index -= 1;
+        const event = log.events.items[index];
+        if (event == .response and event.response.outcome == .result and event.response.outcome.result == .attach) {
+            return event.response.outcome.result.attach;
+        }
+    }
+    unreachable;
+}
+
 /// The id of the last dialog that `log` got.
 fn lastDialog(log: *const EventLog) u32 {
     var index = log.events.items.len;
@@ -5101,8 +5114,11 @@ test "confirm outlasts the root's stop, returns false when abandoned and waits f
     answer = null;
     var waiting = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
-    try harness.log.waitFor(.dialog_open, 3);
-    const shown = lastDialog(&harness.log);
+    // A dialog that opens before the attach comes only in its snapshot.
+    const snapshot = lastAttach(&harness.log).dialogs;
+    try testing.expect(snapshot.len <= 1);
+    if (snapshot.len == 0) try harness.log.waitFor(.dialog_open, 3);
+    const shown = if (snapshot.len > 0) snapshot[0].id else lastDialog(&harness.log);
     const yes: dialogs.Reply = .{ .id = shown, .answer = .{ .confirm = true } };
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = yes }));
     waiting.await(testing.io);
