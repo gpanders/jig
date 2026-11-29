@@ -62,8 +62,6 @@ calls: Calls = .{},
 /// Cached extension actions, refreshed at startup and on `.rebound`.
 custom_actions: []actions.Available = &.{},
 open_dialogs: Dialogs = .{},
-/// The user interrupted the last run, so events wait for their next prompt.
-waiting_for_user: bool = false,
 /// The activity that the last status reported.
 reported: ?Reported = null,
 /// The text of the activity of the run, as a tool set it. Null for "Working".
@@ -542,6 +540,8 @@ pub const Agent = struct {
     events: std.ArrayList(provider.Event) = .empty,
     /// The prompts of a run whose `run_start` hooks run.
     starting: ?Core.Prompts = null,
+    /// The user interrupted its last run, so events wait for their next prompt.
+    waiting_for_user: bool = false,
     out_of_memory: bool = false,
     /// Whether a worker runs its run hooks.
     in_hooks: bool = false,
@@ -782,12 +782,7 @@ pub fn main(core: *Core, root: *Session) void {
             .done => |agent| {
                 self.workers.ended();
                 agent.in_hooks = false;
-                if (agent.parent != null) {
-                    self.settle(agent);
-                } else {
-                    self.calls.endRun(self.core.gpa);
-                    self.finish();
-                }
+                self.ranEndHooks(agent);
             },
             .started => |agent| {
                 self.workers.ended();
@@ -799,11 +794,7 @@ pub fn main(core: *Core, root: *Session) void {
             .ending => |ending| {
                 self.workers.ended();
                 ending.agent.in_hooks = false;
-                if (ending.agent.parent != null) {
-                    self.continueChild(ending.agent, ending.prompts);
-                } else {
-                    self.continueWith(ending.prompts);
-                }
+                self.continueWith(ending.agent, ending.prompts);
             },
             .run => |answered| {
                 self.workers.ended();
@@ -1802,7 +1793,7 @@ fn wake(self: *Loop, event: provider.Event) void {
 /// wait while the answer to a restart is on its way, so the restart finds
 /// the core idle.
 fn wakeHeld(self: *Loop) void {
-    if (self.agents.root().events.items.len == 0 or self.running or self.waiting_for_user) return;
+    if (self.agents.root().events.items.len == 0 or self.running or self.agents.root().waiting_for_user) return;
     if (self.restarting != null or self.selection().isNone()) return;
     self.showRun();
     self.startRun(self.agents.root(), .{}, false);
@@ -1816,8 +1807,7 @@ fn startRun(self: *Loop, agent: *Agent, prompts: Core.Prompts, continues: bool) 
     const session = agent.session.?;
     agent.abort.reset();
     session.run_context = .{ .waited = null, .prompt_arena = .init(core.gpa) };
-    if (agent.parent == null) {
-        assert(!self.running);
+    if (showsLive(agent)) {
         self.setActivityText(null);
         self.running = true;
         self.publish();
@@ -1926,9 +1916,9 @@ fn agentWith(self: *Loop, id: []const u8) ?*Agent {
     return null;
 }
 
-/// Whether a subagent may run again.
+/// Whether `agent` may run again.
 fn mayRunAgain(self: *const Loop, agent: *const Agent) bool {
-    return !self.stopping and !agent.out_of_memory and !agent.session.?.abort.isSet();
+    return !self.stopping and !agent.out_of_memory and !agent.abort.isSet();
 }
 
 /// Runs an agent again for the events that wait for it, or ends it once its
@@ -1939,27 +1929,6 @@ fn settle(self: *Loop, agent: *Agent) void {
     if (self.mayRunAgain(agent) and agent.events.items.len > 0) return self.startRun(agent, .{}, false);
     if (agent.children > 0) return;
     self.endChild(agent);
-}
-
-/// Continues the run of a subagent with the events that wait for it, then
-/// with the prompts of `before_run_end` hooks, or runs the `run_end` hooks.
-fn endChildRun(self: *Loop, agent: *Agent) void {
-    if (self.mayRunAgain(agent) and agent.events.items.len > 0) return self.startRun(agent, .{}, true);
-    if (self.askBeforeEnd(agent)) return;
-    self.runEndHooks(agent);
-}
-
-/// Continues the run of a subagent with `prompts`, or ends it when there are
-/// none. Takes ownership of `prompts`.
-fn continueChild(self: *Loop, agent: *Agent, prompts: Core.Prompts) void {
-    const gpa = self.core.gpa;
-    if (prompts.len == 0 or !self.mayRunAgain(agent)) {
-        for (prompts.items()) |prompt| gpa.free(prompt);
-        if (self.mayRunAgain(agent) and agent.events.items.len > 0) return self.startRun(agent, .{}, true);
-        return self.runEndHooks(agent);
-    }
-    agent.continues += 1;
-    self.startRun(agent, prompts, true);
 }
 
 fn endChild(self: *Loop, agent: *Agent) void {
@@ -2283,35 +2252,45 @@ fn endRun(self: *Loop, agent: *Agent, outcome: Run.Outcome) void {
     agent.run = null;
     agent.session.?.release();
     agent.session.?.out = null;
-    if (agent.parent != null) {
-        if (outcome == .out_of_memory) agent.out_of_memory = true;
-        return self.endChildRun(agent);
+    if (outcome == .out_of_memory) {
+        // The root goes on with the next prompt. A subagent ends, and its
+        // reply says why.
+        if (agent.parent == null) self.sendNotice(.err, "out of memory") else agent.out_of_memory = true;
     }
-    if (outcome == .out_of_memory) self.sendNotice(.err, "out of memory");
-    self.streaming.clear(core.gpa);
-    if (self.continueRun()) return;
+    if (showsLive(agent)) self.streaming.clear(core.gpa);
+    if (self.continueRun(agent)) return;
     if (self.askBeforeEnd(agent)) return;
     self.runEndHooks(agent);
+}
+
+/// Whether UIs see the transcript of `agent` as it runs. Only the root's
+/// do until a subscription can name a subagent.
+fn showsLive(agent: *const Agent) bool {
+    return agent.parent == null;
 }
 
 /// Runs the `run_end` hooks on a worker, then ends the run of `agent`.
 fn runEndHooks(self: *Loop, agent: *Agent) void {
     const core = self.core;
-    if (agent.parent != null and !core.registry.hasRunEnd()) return self.settle(agent);
+    if (!core.registry.hasRunEnd()) return self.ranEndHooks(agent);
     const run = agent.session.?.metadata();
     if (self.workers.start(core.io, workEnd, .{ core, agent, run })) {
         agent.in_hooks = true;
-    } else |_| if (agent.parent == null) self.finish() else self.settle(agent);
+    } else |_| self.ranEndHooks(agent);
+}
+
+/// Ends the run of `agent` once its `run_end` hooks ran.
+fn ranEndHooks(self: *Loop, agent: *Agent) void {
+    if (agent.parent != null) return self.settle(agent);
+    self.calls.endRun(self.core.gpa);
+    self.finish();
 }
 
 /// Runs the `before_run_end` hooks on a worker. False when they do not run:
 /// after an interrupt, or once they continued the run too often in a row.
 fn askBeforeEnd(self: *Loop, agent: *Agent) bool {
     const core = self.core;
-    if (!core.registry.hasBeforeRunEnd()) return false;
-    if (agent.parent == null) {
-        if (core.root.abort.isSet() or self.stopping) return false;
-    } else if (!self.mayRunAgain(agent)) return false;
+    if (!core.registry.hasBeforeRunEnd() or !self.mayRunAgain(agent)) return false;
     if (agent.continues >= max_continues) {
         const msg = std.fmt.comptimePrint(
             "before_run_end hooks continued a run {d} times in a row, so it ends",
@@ -2326,25 +2305,23 @@ fn askBeforeEnd(self: *Loop, agent: *Agent) bool {
     return true;
 }
 
-/// Continues the run with the prompts of `before_run_end` hooks, or with
-/// prompts and events that wait. Ends the run when there are none. Takes
+/// Continues the run of `agent` with the prompts of `before_run_end` hooks,
+/// or with the input that waits. Ends the run when there is none. Takes
 /// ownership of `prompts`.
-fn continueWith(self: *Loop, prompts: Core.Prompts) void {
+fn continueWith(self: *Loop, agent: *Agent, prompts: Core.Prompts) void {
     const gpa = self.core.gpa;
-    if (prompts.len == 0 or self.core.root.abort.isSet() or self.stopping) {
+    if (prompts.len == 0 or !self.mayRunAgain(agent)) {
         for (prompts.items()) |prompt| gpa.free(prompt);
-        if (self.continueRun()) return;
-        return self.runEndHooks(self.agents.root());
+        if (self.continueRun(agent)) return;
+        return self.runEndHooks(agent);
     }
 
-    self.agents.root().continues += 1;
-    for (prompts.items()) |prompt| {
+    agent.continues += 1;
+    if (showsLive(agent)) for (prompts.items()) |prompt| {
         const shown = gpa.dupe(u8, prompt) catch continue;
         self.send(.{ .user_message = shown });
-    }
-
-    self.running = false;
-    self.startRun(self.agents.root(), prompts, true);
+    };
+    self.startRun(agent, prompts, true);
 }
 
 fn ownSink(self: *Loop) ClientSink {
@@ -2396,7 +2373,7 @@ fn submit(self: *Loop, reply: Reply, prompt: []const u8) void {
         self.core.gpa.free(prompt);
         return self.fail(reply, .no_model);
     }
-    self.waiting_for_user = false;
+    self.agents.root().waiting_for_user = false;
     self.queued.appendBounded(prompt) catch {
         self.core.gpa.free(prompt);
         return self.fail(reply, .refused);
@@ -2423,16 +2400,15 @@ fn takeQueued(self: *Loop) Core.Prompts {
 
 /// Starts the next run at once when prompts or events wait, so the run goes
 /// on without `run_end`. False after an interrupt.
-fn continueRun(self: *Loop) bool {
-    if (self.core.root.abort.isSet() or self.stopping) return false;
-    const prompts: Core.Prompts = if (self.queued.items.len > 0)
+fn continueRun(self: *Loop, agent: *Agent) bool {
+    if (!self.mayRunAgain(agent)) return false;
+    const prompts: Core.Prompts = if (agent.parent == null and self.queued.items.len > 0)
         self.takeQueued()
-    else if (self.agents.root().events.items.len > 0 and !self.waiting_for_user)
+    else if (agent.events.items.len > 0 and !agent.waiting_for_user)
         .{}
     else
         return false;
-    self.running = false;
-    self.startRun(self.agents.root(), prompts, true);
+    self.startRun(agent, prompts, true);
     return true;
 }
 
@@ -2443,12 +2419,12 @@ fn finish(self: *Loop) void {
     defer self.publish();
     if (self.core.root.abort.isSet()) {
         self.returnQueued();
-        self.waiting_for_user = true;
+        self.agents.root().waiting_for_user = true;
     }
     if (self.queued.items.len > 0) {
         return self.startRun(self.agents.root(), self.takeQueued(), false);
     }
-    if (self.agents.root().events.items.len > 0 and !self.waiting_for_user and !self.stopping) {
+    if (self.agents.root().events.items.len > 0 and !self.agents.root().waiting_for_user and !self.stopping) {
         return self.startRun(self.agents.root(), .{}, false);
     }
     self.run_started_ms = null;
@@ -2884,7 +2860,7 @@ fn resetSession(
     const root_events = &self.agents.root().events;
     for (root_events.items) |event| event.deinit(gpa);
     root_events.clearRetainingCapacity();
-    self.waiting_for_user = false;
+    self.agents.root().waiting_for_user = false;
     self.clients.dropKept(gpa);
     self.cancelDialogs();
 }
