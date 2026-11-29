@@ -20,6 +20,8 @@ jig = {}
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" The level, or the nearest one that the model supports.
 
 ---@class jig.AgentView
+---@field id string The agent's id: the session's id for the root, a number for a subagent.
+---@field parent? string The id of the agent that started it, or nil for the root.
 ---@field name string The agent's name.
 ---@field description string When to use the agent.
 ---@field tools? string[] The tools that it may use, or nil for the session tools less those in `without`.

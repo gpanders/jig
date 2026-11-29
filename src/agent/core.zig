@@ -1317,24 +1317,6 @@ pub const Core = struct {
 
     pub const Writer = struct { entry: *const models.Entry, name: []const u8, level: models.Level };
 
-    /// Request metadata for tool calls and hooks of `agent` with model `name`.
-    pub fn metadata(
-        self: *const Core,
-        agent_id: []const u8,
-        agent: *const agents.Definition,
-        entry: *const models.Entry,
-        name: []const u8,
-        level: models.Level,
-    ) tools.Context.Metadata {
-        return .{
-            .session = if (self.session_id.len > 0) self.session_id else null,
-            .model = name,
-            .thinking = if (models.reasons(entry)) @tagName(level) else null,
-            .agent = agent,
-            .agent_id = agent_id,
-        };
-    }
-
     /// Model and level used for compaction summaries, or null if unavailable.
     pub fn summaryWriter(self: *Core, now: Chosen) ?Writer {
         const name = self.compaction.model orelse return .{
@@ -3746,12 +3728,14 @@ test "the calls of a subagent that a call shown as nothing starts show nothing e
 fn metadataTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
     const about = ctx.metadata;
     const text = arena.print(
-        "{s} {s} {s} {s}",
+        "{s} {s} {s} {s} {s} {s}",
         .{
             about.session orelse "none",
             about.model orelse "none",
             about.thinking orelse "none",
             if (about.agent) |agent| agent.name else "none",
+            about.agent_id orelse "none",
+            about.parent orelse "none",
         },
     );
     return tools.plainResult(arena, text catch "", false);
@@ -3779,11 +3763,50 @@ test "tool call metadata includes session, model, level and agent" {
 
     try harness.run("go");
     const first = harness.request(1).messages;
-    try testing.expectEqualStrings(session_id ++ " fake/wide high default", first[first.len - 1].tool_result.text);
+    try testing.expectEqualStrings(
+        session_id ++ " fake/wide high default " ++ session_id ++ " none",
+        first[first.len - 1].tool_result.text,
+    );
     _ = try harness.setModel("plain");
     try harness.run("again");
     const second = harness.request(3).messages;
-    try testing.expectEqualStrings(session_id ++ " fake/plain none default", second[second.len - 1].tool_result.text);
+    try testing.expectEqualStrings(
+        session_id ++ " fake/plain none default " ++ session_id ++ " none",
+        second[second.len - 1].tool_result.text,
+    );
+}
+
+test "a subagent's calls name its id and the agent that started it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var kinds: tools.agent.Agents = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.register(.{ .name = "about", .description = "", .parameters_json = "{}", .execute = metadataTool });
+    try builder.register(kinds.tool());
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.session_id = session_id;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .calls = &.{toolCall("sub-1", "about", "{}")}, .finish = .tool_calls, .prompt = "find x" },
+        .{ .text = &.{"found"}, .hold = true, .prompt = "find x" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.runAndWake("go");
+
+    const messages = harness.script.answered(3).?.messages;
+    const text = messages[messages.len - 1].tool_result.text;
+    try testing.expect(std.mem.endsWith(u8, text, " default 1 " ++ session_id));
 }
 
 fn whereTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {

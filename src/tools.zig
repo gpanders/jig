@@ -83,6 +83,9 @@ pub const Context = struct {
         /// The id of the agent that made the call. Null outside an agent's
         /// run.
         agent_id: ?[]const u8 = null,
+        /// The id of the agent that started the agent of the call. Null for
+        /// the root and outside an agent's run.
+        parent: ?[]const u8 = null,
     };
 
     pub const Spill = struct {

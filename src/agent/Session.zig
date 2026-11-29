@@ -214,15 +214,31 @@ pub fn agentId(self: *const Session) []const u8 {
     return self.id orelse self.core.session_id;
 }
 
+/// The id of the agent that started this one. Null for the root.
+pub fn parentId(self: *const Session) ?[]const u8 {
+    if (self.isRoot()) return null;
+    return self.caller orelse self.core.session_id;
+}
+
 /// The metadata of the session's hooks and calls, with the model it uses now.
 pub fn metadata(self: *Session) tools.Context.Metadata {
+    const now = self.core.chosen(self) orelse return self.metadataWith(null);
+    return self.metadataWith(.{ .entry = now.entry, .name = now.name, .level = now.selection.level });
+}
+
+/// The metadata of the session's hooks and calls with `model`.
+fn metadataWith(self: *const Session, model: ?Core.Writer) tools.Context.Metadata {
     const core = self.core;
-    const now = core.chosen(self) orelse return .{
+    var run: tools.Context.Metadata = .{
         .session = if (core.session_id.len > 0) core.session_id else null,
         .agent = self.agentDefinition(),
         .agent_id = self.agentId(),
+        .parent = self.parentId(),
     };
-    return core.metadata(self.agentId(), self.agentDefinition(), now.entry, now.name, now.selection.level);
+    const used = model orelse return run;
+    run.model = used.name;
+    run.thinking = if (models.reasons(used.entry)) @tagName(used.level) else null;
+    return run;
 }
 
 pub fn chosen(self: *Session) Core.Chosen {
@@ -486,13 +502,7 @@ fn prepare(self: *Session, ctx: *RunContext) !void {
     _ = ctx.prompt_arena.reset(.retain_capacity);
     const hooks = trace.begin("agent.before_request");
     defer hooks.end();
-    const run = self.core.metadata(
-        self.agentId(),
-        self.agentDefinition(),
-        now.entry,
-        now.name,
-        now.selection.level,
-    );
+    const run = self.metadataWith(.{ .entry = now.entry, .name = now.name, .level = now.selection.level });
     ctx.prompt = try self.buildPrompt(ctx.prompt_arena.allocator(), run);
 }
 
@@ -979,10 +989,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     const messages = try arena.alloc(Message, at + 1);
     @memcpy(messages[0..at], self.history.items[0..at]);
     messages[at] = .{ .user = try compaction.request(arena, core.compaction, ctx.instructions) };
-    const prompt = try self.buildPrompt(
-        arena,
-        core.metadata(self.agentId(), self.agentDefinition(), writer.entry, writer.name, writer.level),
-    );
+    const prompt = try self.buildPrompt(arena, self.metadataWith(writer));
 
     const shows = self.isRoot();
     if (shows) {

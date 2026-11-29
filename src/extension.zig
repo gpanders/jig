@@ -2213,7 +2213,7 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     c.lua_setfield(state, -2, "select");
 
     if (run.agent) |agent| {
-        pushAgent(state, agent);
+        pushAgent(state, agent, run);
         c.lua_setfield(state, -2, "agent");
     }
 
@@ -2270,8 +2270,10 @@ fn ctxSelect(state_or_null: ?State) callconv(.c) c_int {
 }
 
 /// Pushes a new table with the fields of `agent`.
-fn pushAgent(state: State, agent: *const agents.Definition) void {
-    c.lua_createtable(state, 0, 6);
+fn pushAgent(state: State, agent: *const agents.Definition, run: tools.Context.Metadata) void {
+    c.lua_createtable(state, 0, 8);
+    if (run.agent_id) |id| setString(state, "id", id);
+    if (run.parent) |parent| setString(state, "parent", parent);
     setString(state, "name", agent.name);
     setString(state, "description", agent.description);
     if (agent.tools) |names| {
@@ -6425,6 +6427,10 @@ test "ctx.agent is a copy of the agent of the call" {
         \\}
         \\jig.tool { name = "none", execute = function(ctx) return tostring(ctx.agent) end }
         \\jig.tool {
+        \\  name = "ids",
+        \\  execute = function(ctx) return ctx.agent.id .. " " .. tostring(ctx.agent.parent) end,
+        \\}
+        \\jig.tool {
         \\  name = "removed",
         \\  execute = function(ctx) return tostring(ctx.agent.tools) .. " " .. table.concat(ctx.agent.without, ",") end,
         \\}
@@ -6440,6 +6446,11 @@ test "ctx.agent is a copy of the agent of the call" {
     t.dir.metadata = .{ .agent = &agent };
     try testing.expectEqualStrings("reviewer Reviews. read a/b high nil", t.call("who", "{}").text);
     try testing.expectEqualStrings("reviewer Reviews. read a/b high nil", t.call("who", "{}").text);
+
+    t.dir.metadata = .{ .agent = &agent, .agent_id = "2", .parent = "1" };
+    try testing.expectEqualStrings("2 1", t.call("ids", "{}").text);
+    t.dir.metadata = .{ .agent = &agent, .agent_id = "s1" };
+    try testing.expectEqualStrings("s1 nil", t.call("ids", "{}").text);
 
     const scout: agents.Definition = .{ .name = "scout", .description = "Looks.", .without = &.{ "bash", "agent" } };
     t.dir.metadata = .{ .agent = &scout };
