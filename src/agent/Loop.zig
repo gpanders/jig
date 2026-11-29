@@ -356,16 +356,18 @@ const Problems = struct {
 /// The calls that run now, oldest first. The newest one gets the actions.
 const Calls = struct {
     running: std.ArrayList(Running) = .empty,
-    /// The ids of subagents' calls that have not started.
-    nested: std.ArrayList([]const u8) = .empty,
+    /// The calls that have not started, and their agents.
+    pending: std.ArrayList(Pending) = .empty,
+
+    const Pending = struct { id: []const u8, agent: *const Agent };
 
     const Running = struct {
         id: []const u8,
         started_ms: i64,
         /// Named `tool.action`.
         actions: []const actions.Available,
-        /// A subagent's call, which a replay leaves out.
-        nested: bool,
+        /// The agent that makes the call.
+        agent: *const Agent,
         /// The end of the call's output, for a replay.
         output: std.ArrayList(u8) = .empty,
 
@@ -394,66 +396,80 @@ const Calls = struct {
     fn deinit(self: *Calls, gpa: Allocator) void {
         self.clear(gpa);
         self.running.deinit(gpa);
-        self.nested.deinit(gpa);
+        self.pending.deinit(gpa);
         self.* = undefined;
     }
 
     fn clear(self: *Calls, gpa: Allocator) void {
         for (self.running.items) |*call| call.deinit(gpa);
         self.running.clearRetainingCapacity();
-        for (self.nested.items) |id| gpa.free(id);
-        self.nested.clearRetainingCapacity();
+        for (self.pending.items) |pending| gpa.free(pending.id);
+        self.pending.clearRetainingCapacity();
     }
 
-    /// Drops the root session's calls. Subagents' calls go on after its run ends.
-    fn endRun(self: *Calls, gpa: Allocator) void {
+    /// Drops the calls of `agent`, once its run ended.
+    fn endRun(self: *Calls, gpa: Allocator, agent: *const Agent) void {
         var at: usize = 0;
         while (at < self.running.items.len) {
-            if (self.running.items[at].nested) {
+            if (self.running.items[at].agent != agent) {
                 at += 1;
                 continue;
             }
             var call = self.running.orderedRemove(at);
             call.deinit(gpa);
         }
+        at = 0;
+        while (at < self.pending.items.len) {
+            if (self.pending.items[at].agent != agent) {
+                at += 1;
+                continue;
+            }
+            gpa.free(self.pending.swapRemove(at).id);
+        }
     }
 
-    /// The root session's newest call.
-    fn newest(self: *const Calls) ?Running {
+    /// The newest call of `agent`.
+    fn newest(self: *const Calls, agent: *const Agent) ?Running {
         var at = self.running.items.len;
         while (at > 0) {
             at -= 1;
-            if (!self.running.items[at].nested) return self.running.items[at];
+            if (self.running.items[at].agent == agent) return self.running.items[at];
         }
         return null;
     }
 
-    /// Notes a subagent's call `id` before it starts.
-    fn nest(self: *Calls, gpa: Allocator, id: []const u8) void {
+    /// Adds the call `id` of `agent` to the calls that have not started.
+    fn addPending(self: *Calls, gpa: Allocator, id: []const u8, agent: *const Agent) void {
         const copy = gpa.dupe(u8, id) catch return;
-        self.nested.append(gpa, copy) catch gpa.free(copy);
+        self.pending.append(gpa, .{ .id = copy, .agent = agent }) catch gpa.free(copy);
     }
 
-    fn start(self: *Calls, gpa: Allocator, started: @FieldType(protocol.Message, "tool_start")) Allocator.Error!void {
+    /// Records the start of a call. A call that is not pending is the call of `fallback`.
+    fn start(
+        self: *Calls,
+        gpa: Allocator,
+        started: @FieldType(protocol.Message, "tool_start"),
+        fallback: *const Agent,
+    ) Allocator.Error!void {
         const id = try gpa.dupe(u8, started.call_id);
         errdefer gpa.free(id);
         const list = try actions.copyList(gpa, started.actions);
         errdefer actions.freeList(gpa, list);
-        const nested = for (self.nested.items, 0..) |pending, at| {
-            if (!std.mem.eql(u8, pending, id)) continue;
-            gpa.free(self.nested.swapRemove(at));
-            break true;
-        } else false;
+        const agent = for (self.pending.items, 0..) |pending, at| {
+            if (!std.mem.eql(u8, pending.id, id)) continue;
+            const found = self.pending.swapRemove(at);
+            gpa.free(found.id);
+            break found.agent;
+        } else fallback;
         try self.running.append(
             gpa,
-            .{ .id = id, .started_ms = started.started_ms, .actions = list, .nested = nested },
+            .{ .id = id, .started_ms = started.started_ms, .actions = list, .agent = agent },
         );
     }
 
     fn show(self: *Calls, gpa: Allocator, id: []const u8, text: []const u8) void {
         const at = self.index(id) orelse return;
         const call = &self.running.items[at];
-        if (call.nested) return;
         // ziglint-ignore: Z026
         call.show(gpa, text) catch {};
     }
@@ -1075,12 +1091,11 @@ fn showRun(self: *Loop, agent: *Agent) void {
 fn observe(self: *Loop, message: protocol.Message) void {
     switch (message) {
         .tool_start => |start| {
-            self.calls.start(self.core.gpa, start) catch return;
+            self.calls.start(self.core.gpa, start, self.agents.root()) catch return;
             self.publish();
         },
         .tool_output => |output| self.calls.show(self.core.gpa, output.call_id, output.text),
         .tool_result => |result| if (self.calls.end(self.core.gpa, result.call_id)) self.publish(),
-        .tool_call => |call| if (call.parent != null) self.calls.nest(self.core.gpa, call.id),
         else => {},
     }
 }
@@ -1088,6 +1103,7 @@ fn observe(self: *Loop, message: protocol.Message) void {
 /// Handles `message` from the session of `agent`, which a worker holds.
 fn received(self: *Loop, agent: *Agent, message: protocol.Message) void {
     self.keep(agent, message);
+    if (message == .tool_call) self.calls.addPending(self.core.gpa, message.tool_call.id, agent);
     if (!reachesUis(agent, message)) return message.deinit(self.core.gpa);
     self.observe(message);
     self.send(message);
@@ -1182,7 +1198,7 @@ fn refreshCustomActions(self: *Loop) void {
 /// call, then `recall` and `interrupt` or `compact`.
 fn coreAvailable(self: *Loop, buffer: []actions.Available) []const actions.Available {
     var count: usize = 0;
-    if (self.calls.newest()) |call| for (call.actions) |action| {
+    if (self.calls.newest(self.agents.root())) |call| for (call.actions) |action| {
         if (count == buffer.len - 2) break;
         buffer[count] = action;
         count += 1;
@@ -1283,7 +1299,7 @@ fn runAction(self: *Loop, name: []const u8, args_json: []const u8) bool {
         if (self.agents.root().running or self.stopping or self.selection().isNone()) return false;
         return self.startCompact(args_json);
     }
-    const call = self.calls.newest() orelse return false;
+    const call = self.calls.newest(self.agents.root()) orelse return false;
     for (call.actions, 0..) |action, index| {
         if (!std.mem.eql(u8, action.name, name)) continue;
         const put = core.actions.putUncancelable(core.io, &.{@intCast(index)}, 0) catch 0;
@@ -1595,7 +1611,7 @@ fn replay(self: *Loop) void {
         self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
     }
     for (self.calls.running.items) |call| {
-        if (call.nested) continue;
+        if (call.agent != self.agents.root()) continue;
         const start: @FieldType(protocol.Message, "tool_start") = .{
             .call_id = call.id,
             .started_ms = call.started_ms,
@@ -2332,13 +2348,6 @@ fn endRun(self: *Loop, agent: *Agent, outcome: Run.Outcome) void {
     self.runEndHooks(agent);
 }
 
-/// Whether UIs see the transcript of `agent` as it runs.
-// TODO(jig-ui T-34): not the final design. Only the root's transcript and
-// status show live until a subscription can name a subagent.
-fn showsLive(agent: *const Agent) bool {
-    return agent.parent == null;
-}
-
 /// Runs the `run_end` hooks on a worker, then ends the run of `agent`.
 fn runEndHooks(self: *Loop, agent: *Agent) void {
     const core = self.core;
@@ -2351,7 +2360,7 @@ fn runEndHooks(self: *Loop, agent: *Agent) void {
 
 /// Ends the run of `agent` once its `run_end` hooks ran.
 fn ranEndHooks(self: *Loop, agent: *Agent) void {
-    if (showsLive(agent)) self.calls.endRun(self.core.gpa);
+    self.calls.endRun(self.core.gpa, agent);
     self.settle(agent);
 }
 
