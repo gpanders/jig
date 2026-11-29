@@ -89,7 +89,7 @@ const guidelines: []const []const u8 = &.{
         "same time.",
     "Say in the prompt all that the subagent needs: the goal, the files and what to return.",
     "Do other work while subagents run, or end your reply to wait. Each reply comes as an event that names the " ++
-        "call that started the subagent. Do not do the work of a subagent that still runs.",
+        "subagent by the id that its agent call returned. Do not do the work of a subagent that still runs.",
     "The section Agents lists the agents you can start.",
 };
 

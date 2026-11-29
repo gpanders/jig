@@ -532,6 +532,8 @@ const Agent = struct {
     run: ?Run = null,
     /// Its id, as `Session.id` holds it. Empty for the root.
     id: []const u8 = "",
+    /// The wire id of the call that started it. Empty for the root.
+    call: []const u8 = "",
     /// The name of its definition. Empty for the root.
     name: []const u8 = "",
     /// Its task, for the user. Empty for the root.
@@ -556,6 +558,7 @@ const Agent = struct {
         return .{
             .id = self.id,
             .parent = if (parent.parent == null) null else parent.id,
+            .call = self.call,
             .name = self.name,
             .title = self.title,
         };
@@ -1867,6 +1870,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     child.* = .{
         .session = session,
         .id = id,
+        .call = session.call_id,
         .name = session.agent.?.name,
         .title = session.title,
         .abort = &session.abort,
@@ -1981,7 +1985,7 @@ fn replyEvent(gpa: Allocator, agent: *const Agent) Allocator.Error!provider.Even
         "the subagent was stopped"
     else
         session.problem.items;
-    const id = session.callId();
+    const id = session.id.?;
     const said = if (reply.len > 0)
         try gpa.print("agent {s} ended with this reply:\n\n{s}", .{ id, reply })
     else
@@ -2818,6 +2822,7 @@ fn commitSession(
     }
     gpa.free(core.cwd);
     core.cwd = prepared.cwd;
+    core.next_agent.store(1, .monotonic);
     self.resetSession(history, prepared.journal, context_tokens, used, last_request);
 }
 

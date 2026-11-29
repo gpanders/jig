@@ -638,27 +638,29 @@ pub const Journal = struct {
     }
 
     /// Makes the file of a subagent's run in `dir`, the directory of the
-    /// session `session_id`: `<session id>/agents/<agent id>.jsonl`. A byte
-    /// of the agent id that is not a letter, a digit, `-` or `_` becomes `_`.
-    /// Do not move the journal after this.
+    /// session `session_id`: `<session id>/agents/<agent id>.jsonl`. Fails
+    /// with `error.PathAlreadyExists` when the file exists. Do not move the
+    /// journal after this.
     pub fn createAgent(
         self: *Journal,
         io: Io,
         dir: Io.Dir,
         session_id: []const u8,
-        agent_id: []const u8,
+        agent_id: u32,
         cwd: []const u8,
     ) !void {
         var name_buffer: [id_len + extension.len]u8 = undefined;
         const session = (try fileName(&name_buffer, session_id))[0..id_len];
-        var path_buffer: [id_len + "/agents/".len + max_safe_name + extension.len]u8 = undefined;
+        const max_agent_id = comptime std.fmt.count("{d}", .{std.math.maxInt(u32)});
+        var path_buffer: [id_len + "/agents/".len + max_agent_id + extension.len]u8 = undefined;
         var path: std.ArrayList(u8) = .initBuffer(&path_buffer);
         path.appendSliceAssumeCapacity(session);
         path.appendSliceAssumeCapacity("/agents");
         try dir.createDirPath(io, path.items);
         path.appendAssumeCapacity('/');
-        var safe_buffer: [max_safe_name]u8 = undefined;
-        path.appendSliceAssumeCapacity(safeName(&safe_buffer, agent_id));
+        const id_start = path.items.len;
+        path.printAssumeCapacity("{d}", .{agent_id});
+        const id = path.items[id_start..];
         path.appendSliceAssumeCapacity(extension);
         const file = try dir.createFile(
             io,
@@ -667,7 +669,7 @@ pub const Journal = struct {
         );
         errdefer file.close(io);
         self.start(io, file, 0, null);
-        try self.write(Header{ .type = "session", .version = version, .id = agent_id, .cwd = cwd, .time = self.now() });
+        try self.write(Header{ .type = "session", .version = version, .id = id, .cwd = cwd, .time = self.now() });
     }
 
     /// Resumes the session and holds its exclusive lock until `close`.
@@ -1417,26 +1419,26 @@ test "a new session is private and allows only one writer" {
     try expectHistory(&.{.{ .user = "one" }}, loaded.history);
 }
 
-test "the file of a subagent goes below its session, named after its call" {
-    var empty_buffer: [max_safe_name]u8 = undefined;
-    try testing.expectEqualStrings("call", safeName(&empty_buffer, ""));
+test "a call id becomes a file name of letters, digits, dashes and underscores" {
+    var buffer: [max_safe_name]u8 = undefined;
+    try testing.expectEqualStrings("toolu_01_a", safeName(&buffer, "toolu/01:a"));
+    try testing.expectEqualStrings("call", safeName(&buffer, ""));
+}
+
+test "the file of a subagent goes below its session, named after its id" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var journal: Journal = undefined;
-    try journal.createAgent(io, tmp.dir, test_id, "toolu/01:a", "/work");
+    try journal.createAgent(io, tmp.dir, test_id, 12, "/work");
     try journal.user("find x");
     journal.close();
 
-    const text = try tmp.dir.readFileAlloc(
-        io,
-        test_id ++ "/agents/toolu_01_a.jsonl",
-        testing.allocator,
-        .limited(4096),
-    );
+    const text = try tmp.dir.readFileAlloc(io, test_id ++ "/agents/12.jsonl", testing.allocator, .limited(4096));
     defer testing.allocator.free(text);
-    try testing.expect(std.mem.find(u8, text, "\"id\":\"toolu/01:a\"") != null);
+    try testing.expect(std.mem.find(u8, text, "\"id\":\"12\"") != null);
     try testing.expect(std.mem.find(u8, text, "find x") != null);
+    try testing.expectError(error.PathAlreadyExists, journal.createAgent(io, tmp.dir, test_id, 12, "/work"));
 }
 
 test "truncated trailing line is ignored on load and next record starts cleanly" {

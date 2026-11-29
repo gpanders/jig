@@ -51,13 +51,14 @@ agent: ?*const agents.Definition = null,
 selection: Core.Selection,
 /// Ends the session's run.
 abort: Latch = .{},
-/// The agent's id, unique in the tree: the id of the call that started
-/// it, under the id of the agent that made the call. Null for the root,
-/// whose id is the session's id.
+/// The agent's id, unique in the tree. Null for the root, whose id is the
+/// session's id.
 id: ?[]const u8 = null,
 /// The id of the agent whose call started this one. Null for the root and
 /// for an agent that the root started.
 caller: ?[]const u8 = null,
+/// The wire id of the call that started the agent. Empty for the root.
+call_id: []const u8 = "",
 /// How many agents sit above the session's agent. The root session is at 0.
 depth: u32 = 0,
 /// A subagent session's last problem, for its result.
@@ -79,11 +80,11 @@ batch: ?Batch = null,
 memory: std.heap.ArenaAllocator,
 
 pub const Options = struct {
-    /// The agent's id.
-    id: []const u8,
     /// The id of the agent whose call starts the session. Null when the
     /// root makes the call.
     caller: ?[]const u8,
+    /// The wire id of that call.
+    call_id: []const u8,
     /// How many agents sit above the session's agent.
     depth: u32,
     quiet: bool,
@@ -94,7 +95,7 @@ pub const Options = struct {
     task: []const u8,
 };
 
-/// Starts the session of the agent `options.id` and adds it to the core's
+/// Starts the session of a new subagent and adds it to the core's
 /// sessions. `destroy` frees it.
 pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
     const gpa = core.gpa;
@@ -110,14 +111,13 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
     };
     errdefer self.deinit();
     const memory = self.memory.allocator();
-    if (options.caller) |caller| assert(std.mem.startsWith(u8, options.id, caller));
-    self.id = try memory.dupe(u8, options.id);
-    if (options.caller) |caller| self.caller = self.id.?[0..caller.len];
+    if (options.caller) |caller| self.caller = try memory.dupe(u8, caller);
+    self.call_id = try memory.dupe(u8, options.call_id);
     self.title = try memory.dupe(u8, options.title);
     const agent = try memory.create(agents.Definition);
     agent.* = try options.agent.dupe(memory);
     self.agent = agent;
-    if (core.session_dir) |dir| self.createFile(dir);
+    try self.assignId();
     try self.addPrompt(try gpa.dupe(u8, options.task));
     core.status_lock.lockUncancelable(core.io);
     defer core.status_lock.unlock(core.io);
@@ -161,34 +161,50 @@ pub fn useFile(self: *Session, file: ?*journal.Journal) void {
     self.unrecorded = false;
 }
 
-/// Records a subagent's session in a new file below `dir`.
-pub fn createFile(self: *Session, dir: std.Io.Dir) void {
-    const core = self.core;
-    const failed = "cannot write the session file of a subagent; its run is not recorded";
-    const file = core.gpa.create(journal.Journal) catch return core.sendNotice(.err, failed);
-    file.createAgent(core.io, dir, core.session_id, self.id.?, core.cwd) catch {
-        core.gpa.destroy(file);
-        return core.sendNotice(.err, failed);
-    };
-    self.useFile(file);
+/// Gives the subagent the next free id and records its session in a new
+/// file under that id. It skips ids whose files exist, such as those of a
+/// resumed session's subagents.
+fn assignId(self: *Session) error{OutOfMemory}!void {
+    const id = self.record();
+    self.id = try self.memory.allocator().print("{d}", .{id});
 }
+
+/// Takes the next id and records the session in a file under it when the
+/// session is recorded. Returns the id.
+fn record(self: *Session) u32 {
+    const core = self.core;
+    var id = core.next_agent.fetchAdd(1, .monotonic);
+    const dir = core.session_dir orelse return id;
+    const failed = "cannot write the session file of a subagent; its run is not recorded";
+    const file = core.gpa.create(journal.Journal) catch {
+        core.sendNotice(.err, failed);
+        return id;
+    };
+    for (0..max_taken_ids) |_| {
+        file.createAgent(core.io, dir, core.session_id, id, core.cwd) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                id = core.next_agent.fetchAdd(1, .monotonic);
+                continue;
+            },
+            else => break,
+        };
+        self.useFile(file);
+        return id;
+    }
+    core.gpa.destroy(file);
+    core.sendNotice(.err, failed);
+    return id;
+}
+
+/// How many ids `assignId` skips at most before it gives up the file.
+const max_taken_ids = 1000;
 
 /// The file that the session writes to. Null when it writes to none.
 fn recorder(self: *const Session) ?*journal.Journal {
     return if (self.unrecorded) null else self.session_file;
 }
 
-/// The id of the call that started the session's agent, as the model
-/// made it.
-pub fn callId(self: *const Session) []const u8 {
-    const id = self.id.?;
-    const caller = self.caller orelse return id;
-    assert(id[caller.len] == '/');
-    return id[caller.len + 1 ..];
-}
-
-/// The id of the session's agent: the session's id for the root, or else
-/// the path of the calls that started it.
+/// The id of the session's agent. The root's id is the session's id.
 pub fn agentId(self: *const Session) []const u8 {
     return self.id orelse self.core.session_id;
 }
@@ -855,8 +871,8 @@ fn noteChanges(self: *Session, arena: std.mem.Allocator, result: tools.Result) !
     return noted;
 }
 
-/// The id of a call in the messages to clients. The calls of a subagent are under
-/// its own call, so that two sessions cannot produce the same id.
+/// The id of a call in the messages to clients. A subagent's call ids have
+/// the agent's id as prefix, so that two sessions cannot produce the same id.
 pub fn wireId(self: *const Session, call_id: []const u8) ![]u8 {
     const gpa = self.core.gpa;
     const id = self.id orelse return gpa.dupe(u8, call_id);
@@ -1253,7 +1269,7 @@ pub const Stream = struct {
         const gpa = self.session.core.gpa;
         const id = try self.session.wireId(call.id);
         errdefer gpa.free(id);
-        const parent: ?[]const u8 = if (self.session.id) |agent_id| try gpa.dupe(u8, agent_id) else null;
+        const parent: ?[]const u8 = if (self.session.id != null) try gpa.dupe(u8, self.session.call_id) else null;
         errdefer if (parent) |owned| gpa.free(owned);
         const name = try gpa.dupe(u8, shown.name orelse call.name);
         errdefer gpa.free(name);

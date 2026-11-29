@@ -3258,17 +3258,20 @@ test "Stop agent lists the running subagents and interrupts the chosen one" {
     try harness.key(vaxis.Key.escape);
     try harness.apply(.{ .agent_start = .{
         .id = try dupe("a"),
+        .call = try dupe("x"),
         .name = try dupe("default"),
         .title = try dupe("look"),
     } });
     try harness.apply(.{ .agent_start = .{
         .id = try dupe("a/b"),
+        .call = try dupe("a/y"),
         .parent = try dupe("a"),
         .name = try dupe("reviewer"),
         .title = try dupe("check the diff"),
     } });
     try harness.apply(.{ .agent_start = .{
         .id = try dupe("c"),
+        .call = try dupe("z"),
         .name = try dupe("default"),
         .title = try dupe("gone"),
     } });

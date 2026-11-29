@@ -77,6 +77,8 @@ pub const Core = struct {
     affinity: [32]u8,
     /// Where the files of subagents go. Null when the session is not recorded.
     session_dir: ?std.Io.Dir,
+    /// The id that the next subagent gets, unless a file holds it.
+    next_agent: std.atomic.Value(u32) = .init(1),
     /// Directory opened by the core on session switch, closed on next switch or deinit.
     own_session_dir: ?std.Io.Dir = null,
     spill: ?tools.Context.Spill,
@@ -1239,8 +1241,8 @@ pub const Core = struct {
             return tools.plainResult(arena, text, true);
         };
         const session = Session.create(self, .{
-            .id = call_id,
             .caller = if (depth == 0) null else parent.agent_id.?,
+            .call_id = call_id,
             .depth = depth + 1,
             .quiet = hidden,
             .title = title,
@@ -1249,7 +1251,7 @@ pub const Core = struct {
             .task = task,
         }) catch return tools.plainResult(arena, out_of_memory, true);
         // The loop can free a started session as soon as it answers.
-        const id = arena.dupe(u8, session.callId()) catch {
+        const id = arena.dupe(u8, session.id.?) catch {
             session.destroy();
             return tools.plainResult(arena, out_of_memory, true);
         };
@@ -3705,7 +3707,7 @@ test "the calls of a subagent that a call shown as nothing starts show nothing e
 
     try testing.expectEqualStrings("echo got {}", harness.script.answered(3).?.messages[2].tool_result.text);
     const back = harness.script.answered(4).?.messages;
-    try testing.expectEqualStrings("agent call-1 ended with this reply:\n\nx is here", back[back.len - 1].event.text);
+    try testing.expectEqualStrings("agent 1 ended with this reply:\n\nx is here", back[back.len - 1].event.text);
     try testing.expectEqualSlices(
         Tag,
         &.{
@@ -3819,7 +3821,7 @@ test "the calls of the session and of its subagents keep long output in the dire
         for (harness.log.events.items) |event| if (event == .tool_output) {
             try output_ids.append(arena, event.tool_output.call_id);
         };
-        try testing.expectEqualDeep(@as([]const []const u8, &.{ "call-1", "call-2/sub-1" }), output_ids.items);
+        try testing.expectEqualDeep(@as([]const []const u8, &.{ "call-1", "1/sub-1" }), output_ids.items);
     }
 }
 
@@ -5556,7 +5558,7 @@ test "the reply of a subagent tells the parent which files that it read the suba
     const back = harness.script.answered(4).?.messages;
     try testing.expectEqualStrings(
         try arena.print(
-            "agent a ended with this reply:\n\nedited\n\n" ++
+            "agent 1 ended with this reply:\n\nedited\n\n" ++
                 "[1 file you read changed since you read it: {s}. Read it again before you edit it.]",
             .{path},
         ),
@@ -5648,7 +5650,7 @@ test "a subagent at the depth limit runs in a fresh context without the agent to
         .{ .tool_result = .{ .call_id = "sub-2", .text = "not run: this agent cannot use the tool" } },
     }, harness.script.answered(3).?.messages);
     const back = harness.script.answered(4).?.messages;
-    try testing.expectEqualStrings("agent call-1 ended with this reply:\n\nx is here", back[back.len - 1].event.text);
+    try testing.expectEqualStrings("agent 1 ended with this reply:\n\nx is here", back[back.len - 1].event.text);
 
     // Only the root session's replies stream to clients. The subagent's calls show under its own call.
     harness.log.collect();
@@ -5664,7 +5666,7 @@ test "a subagent at the depth limit runs in a fresh context without the agent to
     };
     try testing.expectEqualStrings("waitingdone", replies.items);
     std.mem.sort([]const u8, shown.items, {}, lessThanText);
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "call-1", "call-1/sub-1", "call-1/sub-2" }), shown.items);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "1/sub-1", "1/sub-2", "call-1" }), shown.items);
 }
 
 fn lessThanText(_: void, a: []const u8, b: []const u8) bool {
@@ -5759,7 +5761,7 @@ test "a choice for a subagent changes only that subagent's model" {
     const Pick = struct {
         var core: *Core = undefined;
         fn execute(_: *const tools.Tool, _: tools.Context, _: std.mem.Allocator, _: []const u8) tools.Result {
-            core.choose("call-1", "plain", null) catch unreachable;
+            core.choose("1", "plain", null) catch unreachable;
             return .{ .text = "picked" };
         }
     };
@@ -5851,9 +5853,9 @@ test "a subagent with the agent tool starts a subagent above the depth limit" {
     try testing.expect(!hasTool(inner.tools, "agent"));
     try testing.expect(std.mem.find(u8, inner.system, "# agents") == null);
     const middle = harness.script.answered(5).?.messages;
-    try testing.expectEqualStrings("agent sub-1 ended with this reply:\n\ndeep", middle[middle.len - 1].event.text);
+    try testing.expectEqualStrings("agent 2 ended with this reply:\n\ndeep", middle[middle.len - 1].event.text);
     const back = harness.script.answered(6).?.messages;
-    try testing.expectEqualStrings("agent call-1 ended with this reply:\n\nmiddle", back[back.len - 1].event.text);
+    try testing.expectEqualStrings("agent 1 ended with this reply:\n\nmiddle", back[back.len - 1].event.text);
 }
 
 test "jig.limits.depth 0 leaves out the agent tool" {
@@ -5942,17 +5944,56 @@ test "an agent call returns at once and the subagent's reply wakes its parent" {
 
     const started = harness.script.answered(1).?.messages;
     try testing.expectEqualStrings(
-        "[started agent a in the background; its reply comes as an event when it ends]",
+        "[started agent 1 in the background; its reply comes as an event when it ends]",
         started[started.len - 1].tool_result.text,
     );
     const woken = harness.script.answered(3).?.messages;
     try testing.expectEqualDeep(
-        Message{ .event = .{ .source = "agent", .text = "agent a ended with this reply:\n\nfound" } },
+        Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\nfound" } },
         woken[woken.len - 1],
     );
 }
 
-test "parallel subagent calls run concurrently and each reply names its call" {
+test "a new subagent skips ids whose files exist" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, session_id ++ "/agents");
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = session_id ++ "/agents/1.jsonl", .data = "" });
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.session_id = session_id;
+    options.session_dir = tmp.dir;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"found"}, .hold = true, .prompt = "look" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.runAndWake("go");
+
+    const started = harness.script.answered(1).?.messages;
+    try testing.expectEqualStrings(
+        "[started agent 2 in the background; its reply comes as an event when it ends]",
+        started[started.len - 1].tool_result.text,
+    );
+    const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ "/agents/2.jsonl", arena, .limited(1 << 16));
+    try testing.expect(std.mem.find(u8, text, "look") != null);
+}
+
+test "parallel subagent calls run concurrently and each reply names its agent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5995,9 +6036,14 @@ test "parallel subagent calls run concurrently and each reply names its call" {
         texts[found] = event.event.text;
         found += 1;
     };
-    if (std.mem.startsWith(u8, texts[0], "agent b")) std.mem.swap([]const u8, &texts[0], &texts[1]);
-    try testing.expectEqualStrings("agent a ended with this reply:\n\nfirst", texts[0]);
-    try testing.expectEqualStrings("agent b ended with this reply:\n\nsecond", texts[1]);
+    if (std.mem.endsWith(u8, texts[0], "second")) std.mem.swap([]const u8, &texts[0], &texts[1]);
+    // The two calls start their agents in either order.
+    const first_id = texts[0]["agent ".len..][0..1];
+    try testing.expect(std.mem.eql(u8, first_id, "1") or std.mem.eql(u8, first_id, "2"));
+    const second_id: []const u8 = if (first_id[0] == '1') "2" else "1";
+    const reply = "agent {s} ended with this reply:\n\n{s}";
+    try testing.expectEqualStrings(try arena.print(reply, .{ first_id, "first" }), texts[0]);
+    try testing.expectEqualStrings(try arena.print(reply, .{ second_id, "second" }), texts[1]);
 }
 
 test "a subagent with running subagents ends after their replies" {
@@ -6040,17 +6086,17 @@ test "a subagent with running subagents ends after their replies" {
 
     const middle = harness.script.answered(5).?.messages;
     try testing.expectEqualDeep(
-        Message{ .event = .{ .source = "agent", .text = "agent b ended with this reply:\n\ndeep" } },
+        Message{ .event = .{ .source = "agent", .text = "agent 2 ended with this reply:\n\ndeep" } },
         middle[middle.len - 1],
     );
     const back = harness.script.answered(6).?.messages;
     try testing.expectEqualDeep(
-        Message{ .event = .{ .source = "agent", .text = "agent a ended with this reply:\n\na done" } },
+        Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\na done" } },
         back[back.len - 1],
     );
 }
 
-test "a call id with a slash keeps the agent under the agent that made the call" {
+test "a nested subagent's reply goes to the agent that started it, whatever its call id" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6094,13 +6140,13 @@ test "a call id with a slash keeps the agent under the agent that made the call"
         else => {},
     };
     try testing.expectEqualDeep(&[_]protocol.Agent{
-        .{ .id = "a", .name = "default", .title = "outer" },
-        .{ .id = "a/p/q", .parent = "a", .name = "default", .title = "inner" },
+        .{ .id = "1", .call = "a", .name = "default", .title = "outer" },
+        .{ .id = "2", .parent = "1", .call = "1/p/q", .name = "default", .title = "inner" },
     }, started.items);
     const middle = harness.script.answered(5).?.messages;
-    try testing.expectEqualStrings("agent p/q ended with this reply:\n\ndeep", middle[middle.len - 1].event.text);
+    try testing.expectEqualStrings("agent 2 ended with this reply:\n\ndeep", middle[middle.len - 1].event.text);
     const back = harness.script.answered(6).?.messages;
-    try testing.expectEqualStrings("agent a ended with this reply:\n\na done", back[back.len - 1].event.text);
+    try testing.expectEqualStrings("agent 1 ended with this reply:\n\na done", back[back.len - 1].event.text);
 }
 
 test "a subagent past jig.limits.subagents does not run" {
@@ -6380,7 +6426,7 @@ test "an interrupt ends the root run and leaves its subagents running" {
     try harness.run("next");
     const sent = harness.script.answered(3).?.messages;
     try testing.expectEqualDeep(
-        Message{ .event = .{ .source = "agent", .text = "agent a ended with this reply:\n\nfound" } },
+        Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\nfound" } },
         sent[sent.len - 2],
     );
 }
@@ -6425,8 +6471,8 @@ test "UIs learn when an agent joins and leaves the tree" {
     try second.waitFor(.response, 1);
     const listed = second.events.items[0].response.outcome.result.attach.agents;
     try testing.expectEqualDeep(&[_]protocol.Agent{
-        .{ .id = "a", .name = "default", .title = "look around" },
-        .{ .id = "a/b", .parent = "a", .name = "default", .title = "dig" },
+        .{ .id = "1", .call = "a", .name = "default", .title = "look around" },
+        .{ .id = "2", .parent = "1", .call = "1/b", .name = "default", .title = "dig" },
     }, listed);
     harness.script.release();
     try harness.log.waitForRunEnds(2);
@@ -6437,10 +6483,10 @@ test "UIs learn when an agent joins and leaves the tree" {
         else => {},
     };
     try testing.expectEqualDeep(&[_]protocol.Message{
-        .{ .agent_start = .{ .id = "a", .name = "default", .title = "look around" } },
-        .{ .agent_start = .{ .id = "a/b", .parent = "a", .name = "default", .title = "dig" } },
-        .{ .agent_end = "a/b" },
-        .{ .agent_end = "a" },
+        .{ .agent_start = .{ .id = "1", .call = "a", .name = "default", .title = "look around" } },
+        .{ .agent_start = .{ .id = "2", .parent = "1", .call = "1/b", .name = "default", .title = "dig" } },
+        .{ .agent_end = "2" },
+        .{ .agent_end = "1" },
     }, changes.items);
     try second.waitFor(.agent_end, 2);
     for (second.events.items) |event| try testing.expect(event != .agent_start);
@@ -6479,15 +6525,15 @@ test "an interrupt with a subagent's id stops it and its parent gets its reply" 
         if (harness.script.count() == 5) break;
         try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
     } else return error.Timeout;
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "a") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "1") }));
     try harness.log.waitForRunEnds(2);
 
     const woken = harness.script.answered(5).?.messages;
     try testing.expectEqualStrings(
-        "agent a ended with this reply:\n\nhalf\n\n[the subagent was stopped]",
+        "agent 1 ended with this reply:\n\nhalf\n\n[the subagent was stopped]",
         woken[woken.len - 1].event.text,
     );
-    for ([_][]const u8{ "a", "a/", "a/b" }) |id| try testing.expectEqual(
+    for ([_][]const u8{ "1", "2", "a" }) |id| try testing.expectEqual(
         .unknown_agent,
         try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, id) }),
     );

@@ -209,6 +209,8 @@ pub const Agent = struct {
     id: []const u8,
     /// The agent that started it. Null when the root started it.
     parent: ?[]const u8 = null,
+    /// The call that started it. A call's `parent` names it.
+    call: []const u8,
     /// The name of its definition.
     name: []const u8,
     /// Its task, for the user.
@@ -217,6 +219,7 @@ pub const Agent = struct {
     pub fn deinit(self: Agent, gpa: std.mem.Allocator) void {
         gpa.free(self.id);
         if (self.parent) |parent| gpa.free(parent);
+        gpa.free(self.call);
         gpa.free(self.name);
         gpa.free(self.title);
     }
@@ -388,8 +391,8 @@ pub const Message = union(enum) {
     /// Tool call initiated by the model, with rendered display arguments.
     tool_call: struct {
         id: []const u8,
-        /// The call of a subagent whose run made this call. Null for a
-        /// call of the root session.
+        /// The call that started the subagent that made this call. Null
+        /// for a call of the root session.
         parent: ?[]const u8 = null,
         name: []const u8,
         /// One short line after the name of the tool.
