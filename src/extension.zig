@@ -6302,9 +6302,14 @@ test "example extensions load and run their tools and hooks" {
     try testing.expect(std.mem.find(u8, leaked.text, "sk-abc") == null);
     try testing.expect(std.mem.find(u8, leaked.text, "[redacted]") != null);
 
-    // A hook that tells the user how long a run took.
-    made.runStart(.{}, t.host.sink);
-    made.runEnd(.{}, t.host.sink);
+    // A hook that tells the user how long a run of the root took.
+    const sub: tools.Context.Metadata = .{ .agent = &agents.default, .agent_id = "1", .parent = "s" };
+    made.runStart(sub, t.host.sink);
+    made.runEnd(sub, t.host.sink);
+    try testing.expectStringStartsWith(t.lastNotice(), "hid 1 secret");
+    const root: tools.Context.Metadata = .{ .agent = &agents.default, .agent_id = "s" };
+    made.runStart(root, t.host.sink);
+    made.runEnd(root, t.host.sink);
     try testing.expectStringStartsWith(t.lastNotice(), "the run took ");
 }
 

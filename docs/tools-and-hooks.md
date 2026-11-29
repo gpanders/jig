@@ -264,10 +264,10 @@ end)
 
 ### `run_start`, `before_run_end` and `run_end`
 
-A run starts when Jig sends a prompt or an event to the model while idle, or when a manual compaction starts. It ends when Jig is idle again. A prompt or event that waits when the model replies continues the run. None of these hooks run for subagents. `event` is empty.
+These hooks run for the runs of every agent, subagents too. `ctx.agent` names the agent of the run. A run starts when Jig sends a prompt or an event to an idle agent's model, or when a manual compaction starts. It ends when the agent is idle again. A prompt or event that waits when the model replies continues the run. `event` is empty.
 
 - `run_start` runs before the first request of a run.
-- `before_run_end` runs when the model replies and nothing waits. A hook that returns a string continues the run with that string as a new prompt. The prompt shows in the transcript like a prompt from the user. After an interrupt, `before_run_end` does not run. After 8 continuations in a row, the run ends with a notice. A prompt from the user resets the count.
+- `before_run_end` runs when the model replies and nothing waits. A hook that returns a string continues the run with that string as a new prompt. The prompt shows in the transcript like a prompt from the user. After an interrupt, `before_run_end` does not run. After 8 continuations in a row, the run ends with a notice. A prompt from the user, or a new run of a subagent, resets the count.
 - `run_end` runs when the run ends.
 
 ```lua
@@ -275,8 +275,8 @@ jig.on("before_run_end", function()
   if not tests_pass() then return "The tests fail. Fix them." end
 end)
 
-jig.on("run_end", function()
-  jig.notify("done")
+jig.on("run_end", function(ctx)
+  if not ctx.agent.parent then jig.notify("done") end
 end)
 ```
 

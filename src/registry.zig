@@ -347,6 +347,11 @@ pub const Registry = struct {
         }
     }
 
+    pub fn hasRunEnd(self: *const Registry) bool {
+        for (self.hooks) |hook| if (hook.run_end != null) return true;
+        return false;
+    }
+
     pub fn runEnd(self: *const Registry, about: tools.Context.Metadata, notify: ?tools.Notify) void {
         for (self.hooks) |hook| {
             const on_end = hook.run_end orelse continue;

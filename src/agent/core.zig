@@ -132,8 +132,8 @@ pub const Core = struct {
 
     const Event = union(enum) {
         message: protocol.Message,
-        /// The `run_end` hooks ran.
-        done,
+        /// The `run_end` hooks of this agent's run ran.
+        done: *Loop.Agent,
         /// A worker's answer to a command.
         run: Loop.Answer,
         /// A worker ran the current step of a session's batch of calls.
@@ -149,11 +149,11 @@ pub const Core = struct {
         rebound,
         /// Extensions published values.
         published,
-        /// The `run_start` hooks ran.
-        started,
-        /// The `before_run_end` hooks ran and gave these prompts. The
-        /// loop owns them.
-        ending: Prompts,
+        /// The `run_start` hooks of this agent's run ran.
+        started: *Loop.Agent,
+        /// The `before_run_end` hooks of the agent's run ran and gave these
+        /// prompts. The loop owns them.
+        ending: struct { agent: *Loop.Agent, prompts: Prompts },
         /// A tool set the text of the activity of the run. The loop owns it.
         activity: []const u8,
         /// A worker started or ended a compaction.
@@ -734,7 +734,7 @@ pub const Core = struct {
             .trigger, .activity => |text| self.gpa.free(text),
             .dialog_open => |open| open.dialog.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
-            .ending => |prompts| for (prompts.items()) |prompt| self.gpa.free(prompt),
+            .ending => |ending| for (ending.prompts.items()) |prompt| self.gpa.free(prompt),
             .chosen => |agent| self.gpa.free(agent),
             .done, .run, .batch, .end, .rebound, .published, .started => {},
             .spawn => |spawned| {
@@ -7938,6 +7938,125 @@ const RunCounts = struct {
         _ = self.ends.fetchAdd(1, .monotonic);
     }
 };
+
+/// Hooks that log the agent of each `run_start` and `run_end`, and continue
+/// the run of the agent `again` once.
+const AgentRuns = struct {
+    again: ?[]const u8 = null,
+    lock: std.Io.Mutex = .init,
+    buffer: [256]u8 = undefined,
+    log: std.ArrayList(u8) = .empty,
+    continued: bool = false,
+
+    fn hook(self: *AgentRuns) Hook {
+        self.log = .initBuffer(&self.buffer);
+        return .{ .name = "agents", .ctx = self, .run_start = start, .before_run_end = beforeEnd, .run_end = end };
+    }
+
+    fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+        const self: *AgentRuns = @ptrCast(@alignCast(ctx.?));
+        self.note("start", run);
+    }
+
+    fn beforeEnd(ctx: ?*anyopaque, _: std.mem.Allocator, run: tools.Context.Metadata, _: *Diagnostics) !?[]const u8 {
+        const self: *AgentRuns = @ptrCast(@alignCast(ctx.?));
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
+        const again = self.again orelse return null;
+        if (self.continued or !std.mem.eql(u8, run.agent_id.?, again)) return null;
+        self.continued = true;
+        return "check again";
+    }
+
+    fn end(ctx: ?*anyopaque, run: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+        const self: *AgentRuns = @ptrCast(@alignCast(ctx.?));
+        self.note("end", run);
+    }
+
+    fn note(self: *AgentRuns, what: []const u8, run: tools.Context.Metadata) void {
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
+        self.log.printAssumeCapacity("{s} {s};", .{ what, run.agent_id.? });
+    }
+
+    fn count(self: *AgentRuns, entry: []const u8) usize {
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
+        return std.mem.count(u8, self.log.items, entry);
+    }
+};
+
+fn agentRunsRegistry(arena: std.mem.Allocator, kinds: *tools.agent.Agents, runs: *AgentRuns) !Registry {
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(kinds.tool());
+    try builder.hook(runs.hook());
+    return builder.registry();
+}
+
+test "the run hooks fire for each agent's run and name its agent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    var runs: AgentRuns = .{};
+    const registry = try agentRunsRegistry(arena, &kinds, &runs);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"x is here"}, .hold = true, .prompt = "find x" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.runAndWake("go");
+
+    try testing.expectEqual(1, runs.count("start 1;"));
+    try testing.expectEqual(1, runs.count("end 1;"));
+    const root = harness.core.session_id;
+    try testing.expectEqual(2, runs.count(try arena.print("start {s};", .{root})));
+    try testing.expectEqual(2, runs.count(try arena.print("end {s};", .{root})));
+}
+
+test "a before_run_end hook continues a subagent's run" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    var runs: AgentRuns = .{ .again = "1" };
+    const registry = try agentRunsRegistry(arena, &kinds, &runs);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"x is here"}, .prompt = "find x" },
+        .{ .text = &.{"x is still here"}, .hold = true, .prompt = "find x" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.runAndWake("go");
+
+    const again = harness.script.answered(3).?.messages;
+    try testing.expectEqualStrings("check again", again[again.len - 1].user);
+    const back = harness.script.answered(4).?.messages;
+    try testing.expectEqualStrings("agent 1 ended with this reply:\n\nx is still here", back[back.len - 1].event.text);
+    try testing.expectEqual(1, runs.count("end 1;"));
+}
 
 test "prompts queued during the last reply of a run continue the run" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
