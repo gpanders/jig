@@ -8343,6 +8343,62 @@ test "before_run_end hooks continue any agent's run a limited number of times in
     }
 }
 
+test "a new run of any agent resets how often before_run_end hooks continued it" {
+    const twice = 2 * (Loop.max_continues + 1);
+    const goes: [twice]Scripted.Step = @splat(.{ .text = &.{"more"}, .prompt = "go" });
+    const looks: [twice]Scripted.Step = @splat(.{ .text = &.{"more"}, .prompt = "find x" });
+    const tree: [4]Scripted.Step = .{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{
+            .calls = &.{toolCall("call-2", "agent", "{\"description\":\"dig\",\"prompt\":\"dig\"}")},
+            .finish = .tool_calls,
+            .prompt = "find x",
+        },
+        .{ .text = &.{"deep"}, .hold = true, .prompt = "dig" },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+    };
+    const done: Scripted.Step = .{ .text = &.{"done"}, .prompt = "go" };
+    const Case = struct { agent: ?[]const u8, steps: []const Scripted.Step };
+    const cases = [_]Case{
+        // A background job ending wakes the root.
+        .{ .agent = null, .steps = &goes },
+        // Agent 2's reply wakes agent 1.
+        .{ .agent = "1", .steps = &(tree ++ looks ++ .{done}) },
+    };
+    for (cases) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var kinds: tools.agent.Agents = .{};
+        var continuer: Continuer = .{ .left = .init(1000) };
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try builder.register(kinds.tool());
+        try builder.hook(continuer.hook());
+        const registry = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(case.steps, options);
+        defer harness.deinit();
+        kinds.spawner = harness.core.spawner();
+        continuer.agent = case.agent orelse harness.core.root.agentId();
+
+        try harness.submit("go");
+        try harness.log.waitFor(.notice, 1);
+        if (case.agent == null) {
+            try harness.log.waitForRunEnds(1);
+            harness.core.raise("bash", "job 1 ended");
+        } else harness.script.release();
+        try harness.log.waitFor(.notice, 2);
+        try harness.log.waitForRunEnds(2);
+
+        try testing.expectEqual(2 * Loop.max_continues, continuer.calls.load(.monotonic));
+    }
+}
+
 fn firstNotice(log: *EventLog) ?[]const u8 {
     for (log.events.items) |event| switch (event) {
         .notice => |notice| return notice.text,
