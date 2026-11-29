@@ -531,6 +531,13 @@ const Agent = struct {
     run: ?Run = null,
     /// The id of the call that started it. Empty for the root.
     id: []const u8 = "",
+    /// The name of its definition. Empty for the root.
+    name: []const u8 = "",
+    /// Its task, for the user. Empty for the root.
+    title: []const u8 = "",
+    /// The `agent_end` message for UIs when it ends, made when it starts
+    /// so that it cannot fail.
+    end: ?protocol.Message = null,
     /// The agent that started it. Null for the root.
     parent: ?*Agent = null,
     /// How many of the subagents that it started have not ended.
@@ -539,6 +546,17 @@ const Agent = struct {
     /// `Loop.pending_events`.
     events: std.ArrayList(provider.Event) = .empty,
     out_of_memory: bool = false,
+
+    /// What UIs learn of a subagent. Borrows from it.
+    fn describe(self: *const Agent) protocol.Agent {
+        const parent = self.parent.?;
+        return .{
+            .id = self.id,
+            .parent = if (parent.parent == null) null else parent.id,
+            .name = self.name,
+            .title = self.title,
+        };
+    }
 };
 
 const Streaming = struct {
@@ -601,7 +619,7 @@ const Agents = struct {
         return self.list.items[0];
     }
 
-    /// All agents, the root first.
+    /// All agents in the order that they started, the root first.
     fn all(self: *const Agents) []const *Agent {
         assert(self.pinned == self);
         assert(self.list.items.len > 0);
@@ -618,7 +636,7 @@ const Agents = struct {
         assert(self.pinned == self);
         const index = std.mem.findScalar(*Agent, self.list.items, agent).?;
         assert(index > 0);
-        _ = self.list.swapRemove(index);
+        _ = self.list.orderedRemove(index);
     }
 
     /// The only allocator for `list`. Passing any other allocator would free
@@ -973,6 +991,7 @@ fn snapshot(self: *Loop) protocol.Attached {
     attached.actions = actions.copyList(gpa, self.core.available) catch &.{};
     attached.usage = self.core.usageReport();
     attached.dialogs = self.open_dialogs.copies(gpa);
+    attached.agents = self.describeAgents() catch &.{};
     attached.queue = queue: {
         const list = gpa.alloc([]const u8, self.queued.items.len) catch break :queue &.{};
         var copied: usize = 0;
@@ -983,6 +1002,23 @@ fn snapshot(self: *Loop) protocol.Attached {
         break :queue gpa.realloc(list, copied) catch list[0..copied];
     };
     return attached;
+}
+
+/// Copies of what UIs learn of each subagent, in the order that they started.
+fn describeAgents(self: *Loop) Allocator.Error![]const protocol.Agent {
+    const gpa = self.core.gpa;
+    const subagents = self.agents.all()[1..];
+    const list = try gpa.alloc(protocol.Agent, subagents.len);
+    var made: usize = 0;
+    errdefer {
+        for (list[0..made]) |agent| agent.deinit(gpa);
+        gpa.free(list);
+    }
+    for (subagents) |agent| {
+        list[made] = try wire.own(protocol.Agent, gpa, agent.describe());
+        made += 1;
+    }
+    return list;
 }
 
 /// Tells the UI that a run started now.
@@ -1791,12 +1827,31 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     const child = core.gpa.create(Agent) catch return answerSpawn(core, spawn, .out_of_memory);
     const id = session.parent.?;
     const parent_id = if (std.mem.findScalarLast(u8, id, '/')) |slash| id[0..slash] else "";
-    child.* = .{ .session = session, .id = id, .parent = self.findAgent(parent_id) };
+    child.* = .{
+        .session = session,
+        .id = id,
+        .name = session.agent.?.name,
+        .title = session.title,
+        .parent = self.findAgent(parent_id),
+    };
+    const added = wire.own(protocol.Agent, core.gpa, child.describe()) catch {
+        core.gpa.destroy(child);
+        return answerSpawn(core, spawn, .out_of_memory);
+    };
+    const end_id = core.gpa.dupe(u8, id) catch {
+        added.deinit(core.gpa);
+        core.gpa.destroy(child);
+        return answerSpawn(core, spawn, .out_of_memory);
+    };
+    child.end = .{ .agent_end = end_id };
     self.agents.add(child) catch {
+        added.deinit(core.gpa);
+        core.gpa.free(end_id);
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
     };
     child.parent.?.children += 1;
+    self.send(.{ .agent_start = added });
     answerSpawn(core, spawn, .started);
     self.runChild(child);
 }
@@ -1843,6 +1898,7 @@ fn endChild(self: *Loop, agent: *Agent) void {
     };
     for (agent.events.items) |event| event.deinit(gpa);
     agent.events.deinit(gpa);
+    self.send(agent.end.?);
     self.agents.remove(agent);
     agent.session.?.destroy();
     gpa.destroy(agent);

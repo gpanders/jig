@@ -165,6 +165,8 @@ pub const Transcript = struct {
             .actions,
             .dialog_open,
             .dialog_close,
+            .agent_start,
+            .agent_end,
             .replay_start,
             .replay_end,
             .resync,

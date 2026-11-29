@@ -309,11 +309,18 @@ fn textOf(message: *Message) ?*[]const u8 {
     };
 }
 
-/// Responses, returned prompts and dialog messages cannot be reconstructed
+/// Responses, returned prompts, dialog and agent messages cannot be reconstructed
 /// during resync.
 fn canDrop(message: Message) bool {
     return switch (message) {
-        .response, .prompts_returned, .dialog_open, .dialog_close, .subscription_end => false,
+        .response,
+        .prompts_returned,
+        .dialog_open,
+        .dialog_close,
+        .subscription_end,
+        .agent_start,
+        .agent_end,
+        => false,
         else => true,
     };
 }

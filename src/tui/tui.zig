@@ -951,6 +951,7 @@ pub const Tui = struct {
                     .status => |status| try self.setStatus(status),
                     .dialog_open => |dialog| try self.dialogs.show(dialog, .core),
                     .dialog_close => |id| self.dialogs.close(.core, id),
+                    .agent_start, .agent_end => update.deinit(self.gpa),
                     .bindings => |list| try self.setBindings(update, list),
                     .actions => {
                         if (self.available) |old| old.deinit(self.gpa);

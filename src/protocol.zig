@@ -203,6 +203,25 @@ pub const Session = struct {
     }
 };
 
+/// An agent that another agent in the tree started.
+pub const Agent = struct {
+    /// Unique among the agents of the tree.
+    id: []const u8,
+    /// The agent that started it. Null when the root started it.
+    parent: ?[]const u8 = null,
+    /// The name of its definition.
+    name: []const u8,
+    /// Its task, for the user.
+    title: []const u8,
+
+    pub fn deinit(self: Agent, gpa: std.mem.Allocator) void {
+        gpa.free(self.id);
+        if (self.parent) |parent| gpa.free(parent);
+        gpa.free(self.name);
+        gpa.free(self.title);
+    }
+};
+
 /// The response to `attach`: the state of the session when the UI
 /// attached. The messages after it change that state.
 pub const Attached = struct {
@@ -213,6 +232,9 @@ pub const Attached = struct {
     status: Status = .{},
     /// The open dialogs, oldest first.
     dialogs: []const Dialog = &.{},
+    /// The agents in the tree other than the root, each after the agent
+    /// that started it.
+    agents: []const Agent = &.{},
     actions: []const Available = &.{},
     /// Null before the first request of the session.
     usage: ?UsageReport = null,
@@ -225,6 +247,8 @@ pub const Attached = struct {
         self.status.deinit(gpa);
         for (self.dialogs) |dialog| dialog.deinit(gpa);
         gpa.free(self.dialogs);
+        for (self.agents) |agent| agent.deinit(gpa);
+        gpa.free(self.agents);
         actions.freeList(gpa, self.actions);
         if (self.usage) |usage| (Message{ .usage = usage }).deinit(gpa);
         for (self.queue) |prompt| gpa.free(prompt);
@@ -417,6 +441,11 @@ pub const Message = union(enum) {
     /// A dialog ended: it was answered, cancelled or closed. Sent to every
     /// UI. A UI ignores an id that is not open.
     dialog_close: u32,
+    /// An agent joined the tree. Sent to every UI.
+    agent_start: Agent,
+    /// The agent with this id left the tree. Sent to every UI. A UI
+    /// ignores an id that it does not know.
+    agent_end: []const u8,
     /// Values that extensions published, by name, which take the place of
     /// the ones before. A null value removes one. Values not named stay.
     vars: Json,
@@ -433,7 +462,8 @@ pub const Message = union(enum) {
     pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
         switch (self) {
             .response => |response| response.deinit(gpa),
-            .user_message, .queued_prompt, .prompt_start, .subscription_end => |text| gpa.free(text),
+            .user_message, .queued_prompt, .prompt_start, .subscription_end, .agent_end => |text| gpa.free(text),
+            .agent_start => |agent| agent.deinit(gpa),
             .session => |info| {
                 gpa.free(info.id);
                 gpa.free(info.cwd);

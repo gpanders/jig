@@ -360,6 +360,7 @@ function handle(message) {
     case "status": renderStatus(params); break;
     case "dialog_open": openDialog(params); break;
     case "dialog_close": closeDialog(params); break;
+    case "agent_start": case "agent_end": break;
     default: console.warn("unknown message", message);
   }
 }

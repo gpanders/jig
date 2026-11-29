@@ -59,6 +59,8 @@ depth: u32 = 0,
 problem: std.ArrayList(u8) = .empty,
 /// Whether the UI shows nothing of the session.
 quiet: bool = false,
+/// The title of the session's task, for the user. Empty for the root.
+title: []const u8 = "",
 /// The files whose contents went to the session's model. Only the session's
 /// calls change it, one at a time.
 seen: tools.Seen,
@@ -77,6 +79,7 @@ pub const Options = struct {
     /// How many agents sit above the session's agent.
     depth: u32,
     quiet: bool,
+    title: []const u8,
     agent: agents.Definition,
     selection: Core.Selection,
     /// The first prompt.
@@ -100,6 +103,7 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
     errdefer self.deinit();
     const memory = self.memory.allocator();
     self.parent = try memory.dupe(u8, options.call_id);
+    self.title = try memory.dupe(u8, options.title);
     const agent = try memory.create(agents.Definition);
     agent.* = try options.agent.dupe(memory);
     self.agent = agent;

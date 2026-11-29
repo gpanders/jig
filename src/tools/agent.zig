@@ -21,9 +21,10 @@ pub const preamble =
 ;
 
 /// Starts a subagent in the background. A UI shows nothing of its run when it
-/// shows nothing of the call `call_id`, which `hidden` tells. `depth` is the
-/// depth of the agent that made the call, and `parent` tells its agent, model
-/// and level. The result points into `arena`.
+/// shows nothing of the call `call_id`, which `hidden` tells. `title` names the
+/// task for the user. `depth` is the depth of the agent that made the call,
+/// and `parent` tells its agent, model and level. The result points into
+/// `arena`.
 pub const Spawner = struct {
     ctx: *anyopaque,
     run: *const fn (
@@ -31,6 +32,7 @@ pub const Spawner = struct {
         arena: Allocator,
         call_id: []const u8,
         hidden: bool,
+        title: []const u8,
         depth: u32,
         parent: tools.Context.Metadata,
         definition: *const Definition,
@@ -109,7 +111,17 @@ fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, a
     const spawner = self.spawner orelse return tools.plainResult(arena, "subagents cannot run here", true);
     const task = arena.print("{s}\n\n{s}", .{ preamble, args.prompt.value }) catch
         return tools.plainResult(arena, "the subagent ran out of memory", true);
-    return spawner.run(spawner.ctx, arena, ctx.call_id, ctx.hidden, ctx.depth, ctx.metadata, definition, task);
+    return spawner.run(
+        spawner.ctx,
+        arena,
+        ctx.call_id,
+        ctx.hidden,
+        args.description.value,
+        ctx.depth,
+        ctx.metadata,
+        definition,
+        task,
+    );
 }
 
 fn render(
@@ -138,6 +150,7 @@ const Started = struct {
         _: Allocator,
         _: []const u8,
         _: bool,
+        _: []const u8,
         _: u32,
         _: tools.Context.Metadata,
         definition: *const Definition,

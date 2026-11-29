@@ -1218,6 +1218,7 @@ pub const Core = struct {
         arena: std.mem.Allocator,
         call_id: []const u8,
         hidden: bool,
+        title: []const u8,
         depth: u32,
         parent: tools.Context.Metadata,
         definition: *const agents.Definition,
@@ -1241,6 +1242,7 @@ pub const Core = struct {
             .call_id = call_id,
             .depth = depth + 1,
             .quiet = hidden,
+            .title = title,
             .agent = inherited,
             .selection = selection,
             .task = task,
@@ -3696,7 +3698,19 @@ test "the calls of a subagent that a call shown as nothing starts show nothing e
     try testing.expectEqualStrings("agent call-1 ended with this reply:\n\nx is here", back[back.len - 1].event.text);
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .text_delta, .status, .event, .status, .text_delta, .status },
+        &.{
+            .response,
+            .status,
+            .prompt_start,
+            .agent_start,
+            .text_delta,
+            .status,
+            .agent_end,
+            .event,
+            .status,
+            .text_delta,
+            .status,
+        },
         try harness.log.tags(arena),
     );
 }
@@ -6306,6 +6320,67 @@ test "an interrupt ends the root run and leaves its subagents running" {
         Message{ .event = .{ .source = "agent", .text = "agent a ended with this reply:\n\nfound" } },
         sent[sent.len - 2],
     );
+}
+
+test "UIs learn when an agent joins and leaves the tree" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var second: EventLog = .{};
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"look around\",\"prompt\":\"look\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("b", "agent", "{\"description\":\"dig\",\"prompt\":\"dig\"}")},
+            .finish = .tool_calls,
+            .prompt = "look",
+        },
+        .{ .text = &.{"a waits"}, .prompt = "look" },
+        .{ .text = &.{"deep"}, .hold = true, .prompt = "dig" },
+        .{ .text = &.{"a done"}, .prompt = "look" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    for (0..5000) |_| {
+        if (harness.script.count() == 5) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try second.waitFor(.response, 1);
+    const listed = second.events.items[0].response.outcome.result.attach.agents;
+    try testing.expectEqualDeep(&[_]protocol.Agent{
+        .{ .id = "a", .name = "default", .title = "look around" },
+        .{ .id = "a/b", .parent = "a", .name = "default", .title = "dig" },
+    }, listed);
+    harness.script.release();
+    try harness.log.waitForRunEnds(2);
+
+    var changes: std.ArrayList(protocol.Message) = .empty;
+    for (harness.log.events.items) |event| switch (event) {
+        .agent_start, .agent_end => try changes.append(arena, event),
+        else => {},
+    };
+    try testing.expectEqualDeep(&[_]protocol.Message{
+        .{ .agent_start = .{ .id = "a", .name = "default", .title = "look around" } },
+        .{ .agent_start = .{ .id = "a/b", .parent = "a", .name = "default", .title = "dig" } },
+        .{ .agent_end = "a/b" },
+        .{ .agent_end = "a" },
+    }, changes.items);
+    try second.waitFor(.agent_end, 2);
+    for (second.events.items) |event| try testing.expect(event != .agent_start);
 }
 
 test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
