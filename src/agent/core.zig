@@ -1526,12 +1526,11 @@ test "published values reach the UI as they change and in the attach snapshot" {
     defer harness.deinit();
 
     try vars.set("branch", "\"main\"");
-    try vars.set("count", "1");
     try harness.log.waitFor(.vars, 1);
-    harness.log.collect();
-    for (harness.log.events.items) |event| if (event == .vars) {
-        try testing.expectEqualStrings("{\"branch\":\"main\",\"count\":1}", event.vars.text);
-    };
+    try testing.expectEqualStrings("{\"branch\":\"main\"}", lastVars(&harness.log));
+    try vars.set("count", "1");
+    try harness.log.waitFor(.vars, 2);
+    try testing.expectEqualStrings("{\"count\":1}", lastVars(&harness.log));
 
     var next: EventLog = .{ .skip = helpers.isActionState };
     defer next.deinit();
@@ -1539,6 +1538,16 @@ test "published values reach the UI as they change and in the attach snapshot" {
     try testing.expectEqualStrings("{\"branch\":\"main\",\"count\":1}", response.result.attach.session.vars.text);
     try harness.sendFrom(next.sink(), .detach);
     try next.waitFor(.response, 2);
+}
+
+/// The text of the last vars message that `log` got.
+fn lastVars(log: *const EventLog) []const u8 {
+    var index = log.events.items.len;
+    while (index > 0) {
+        index -= 1;
+        if (log.events.items[index] == .vars) return log.events.items[index].vars.text;
+    }
+    unreachable;
 }
 
 /// Waits until the last status that `log` got shows the activity `text`, or
