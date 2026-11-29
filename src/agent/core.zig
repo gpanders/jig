@@ -7775,15 +7775,19 @@ test "a subagent's usage keeps the root session's context size" {
             .prompt = "go",
         },
         .{ .text = &.{"waiting"}, .hold = true, .prompt = "go" },
-        .{ .text = &.{"found"}, .usage = .{ .input = 7 }, .prompt = "find x" },
+        .{ .text = &.{"found"}, .usage = .{ .input = 7 }, .hold = true, .prompt = "find x" },
         .{ .text = &.{"done"}, .usage = .{ .input = 320 }, .prompt = "go" },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    // The root's reply holds until the subagent's usage came.
+    // The subagent's reply comes after the root's second request started, so
+    // it starts a third.
     try harness.submit("go");
-    try harness.log.waitFor(.usage, 2);
+    for (0..5000) |_| {
+        if (harness.script.count() == 3) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
     harness.script.release();
     try harness.log.waitFor(.usage, 3);
 
