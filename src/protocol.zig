@@ -581,11 +581,9 @@ pub const Request = struct {
         unsubscribe: []const u8,
         /// The user submitted a prompt.
         submit: []const u8,
-        /// The user wants the agent with this id to stop. A subagent stops
-        /// with the agents that it started, and its parent gets its reply
-        /// so far. For the root agent, whose id is the session's id, the
-        /// running prompt stops and the queued prompts come back. Its
-        /// subagents keep running.
+        /// Ends the run of the agent with this id. The root agent's id is
+        /// the session's id. The agents that it started keep running. Its
+        /// queued prompts come back.
         interrupt: []const u8,
         /// Selects the model with this name for the agent with this id.
         /// The name is `provider/name`, or the name alone when one provider

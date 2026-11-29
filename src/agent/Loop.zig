@@ -1072,34 +1072,6 @@ fn openDialog(self: *Loop, dialog: dialogs.Dialog, handler: Core.DialogHandler) 
     self.deliver(handler, .{ .id = id, .answer = .cancel });
 }
 
-/// Stops the subagent `top` and the agents below it. Its parent gets its reply.
-fn stopAgent(self: *Loop, top: *Agent) void {
-    assert(top.parent != null);
-    for (self.agents.all()[1..]) |agent| {
-        if (below(agent, top)) agent.abort.set(self.core.io);
-    }
-    // An interrupt can end an agent and the agents above it, so each one is looked up again.
-    while (self.nextToInterrupt(top)) |agent| _ = self.advance(agent, .interrupt);
-}
-
-fn nextToInterrupt(self: *Loop, top: *Agent) ?*Agent {
-    for (self.agents.all()[1..]) |agent| {
-        if (!below(agent, top)) continue;
-        const run = agent.run orelse continue;
-        if (agent.session != null and !run.interrupted) return agent;
-    }
-    return null;
-}
-
-/// Whether `agent` is `top` or one of the agents that `top` started.
-fn below(agent: *const Agent, top: *const Agent) bool {
-    var at: ?*const Agent = agent;
-    while (at) |node| : (at = node.parent) {
-        if (node == top) return true;
-    }
-    return false;
-}
-
 /// Gives owned `dialog_reply` to `handler`. The loop ends only after each
 /// handler that is not its own handled its reply.
 fn deliver(self: *Loop, handler: Core.DialogHandler, dialog_reply: dialogs.Reply) void {
@@ -1230,7 +1202,11 @@ fn bindingsMessage(self: *Loop) ?protocol.Message {
 /// which may be empty. Returns false when it cannot run now.
 fn runAction(self: *Loop, name: []const u8, args_json: []const u8) bool {
     const core = self.core;
-    if (std.mem.eql(u8, name, actions.interrupt.name)) return self.interrupt();
+    if (std.mem.eql(u8, name, actions.interrupt.name)) {
+        const stopped = self.functions > 0;
+        if (stopped) if (core.caller) |caller| caller.stop(caller.ctx);
+        return self.interrupt(self.agents.root()) or stopped;
+    }
     if (std.mem.eql(u8, name, actions.recall.name)) {
         if (self.agents.root().queued.items.len == 0) return false;
         self.returnQueued(self.agents.root());
@@ -1250,15 +1226,17 @@ fn runAction(self: *Loop, name: []const u8, args_json: []const u8) bool {
     return false;
 }
 
-/// Ends the run and stops the functions of actions. False when neither runs.
-fn interrupt(self: *Loop) bool {
-    const core = self.core;
-    if (!self.running and self.functions == 0) return false;
-    if (self.functions > 0) if (core.caller) |caller| caller.stop(caller.ctx);
-    if (self.running) {
-        core.root.abort.set(core.io);
-        self.interruptOne(self.agents.root());
-    }
+/// Whether `agent` runs, runs hooks or compacts.
+fn isBusy(agent: *const Agent) bool {
+    return agent.run != null or agent.in_hooks or agent.session == null;
+}
+
+/// Ends the run of `agent`. The agents below it keep running. False when
+/// it does not run.
+fn interrupt(self: *Loop, agent: *Agent) bool {
+    if (!isBusy(agent)) return false;
+    agent.abort.set(self.core.io);
+    self.interruptOne(agent);
     return true;
 }
 
@@ -1374,14 +1352,9 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         .submit => |prompt| self.submit(reply, prompt),
         .interrupt => |id| {
             defer self.core.gpa.free(id);
-            if (std.mem.eql(u8, id, self.core.root.agentId())) {
-                self.answer(reply, .interrupt);
-                _ = self.interrupt();
-                return;
-            }
             const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
             self.answer(reply, .interrupt);
-            self.stopAgent(agent);
+            _ = self.interrupt(agent);
         },
         .set_model => |selected| {
             defer self.core.gpa.free(selected.agent);
@@ -1894,11 +1867,6 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     child.parent.?.children += 1;
     self.send(.{ .agent_start = added });
     answerSpawn(core, spawn, .started);
-    // A stop can come while the parent's call starts this agent.
-    if (parent.parent != null and parent.abort.isSet()) {
-        session.abort.set(core.io);
-        return self.settle(child);
-    }
     self.startRun(child, .{}, false);
 }
 
@@ -1907,8 +1875,9 @@ fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) voi
     spawn.answered.set(core.io);
 }
 
-/// The subagent with the id `id`.
+/// The agent with the id `id`.
 fn agentWith(self: *Loop, id: []const u8) ?*Agent {
+    if (std.mem.eql(u8, id, self.core.root.agentId())) return self.agents.root();
     for (self.agents.all()[1..]) |agent| {
         if (std.mem.eql(u8, agent.id, id)) return agent;
     }

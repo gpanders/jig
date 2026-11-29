@@ -6473,44 +6473,52 @@ test "read-only tool with interactive actions runs serially with action queue" {
     try testing.expectEqual(@as(u32, 2), state.saw_queue.load(.acquire));
 }
 
-test "an interrupt ends the root run and leaves its subagents running" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
-    var options = testOptions(&.{});
-    options.registry = &registry;
-    var harness: Harness = undefined;
-    try harness.initOptions(&.{
-        .{
-            .calls = &.{toolCall("a", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
-            .finish = .tool_calls,
-            .prompt = "go",
-        },
-        .{ .text = &.{"waiting"}, .wait_for_abort = true, .prompt = "go" },
-        .{ .text = &.{"found"}, .hold = true, .prompt = "find x" },
-        .{ .text = &.{"ok"}, .prompt = "go" },
-    }, options);
-    defer harness.deinit();
-    kinds.spawner = harness.core.spawner();
+test "an interrupt ends the run of any agent and leaves the agents below it running" {
+    for ([_]?[]const u8{ null, "1" }) |target| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var kinds: tools.agent.Agents = .{};
+        var runs: AgentRuns = .{};
+        const registry = try agentRunsRegistry(arena_state.allocator(), &kinds, &runs);
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(&.{
+            .{
+                .calls = &.{toolCall("a", "agent", "{\"description\":\"look\",\"prompt\":\"look\"}")},
+                .finish = .tool_calls,
+                .prompt = "go",
+            },
+            .{ .text = &.{"waiting"}, .wait_for_abort = true, .prompt = "go" },
+            .{
+                .calls = &.{toolCall("b", "agent", "{\"description\":\"dig\",\"prompt\":\"dig\"}")},
+                .finish = .tool_calls,
+                .prompt = "look",
+            },
+            .{ .text = &.{"half"}, .wait_for_abort = true, .prompt = "look" },
+            .{ .calls = &.{toolCall("c", "nope", "{}")}, .finish = .tool_calls, .hold = true, .prompt = "dig" },
+            .{ .text = &.{"deep"}, .prompt = "dig" },
+        }, options);
+        defer harness.deinit();
+        kinds.spawner = harness.core.spawner();
+        const id = target orelse harness.core.root.agentId();
 
-    try harness.submit("go");
-    for (0..5000) |_| {
-        if (harness.script.count() == 3) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-    } else return error.Timeout;
-    try harness.interrupt();
-    try harness.log.waitForRunEnds(1);
-    harness.script.release();
-    try harness.log.waitFor(.event, 1);
+        try harness.submit("go");
+        for (0..10_000) |_| {
+            if (harness.script.count() == 5) break;
+            try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        } else return error.Timeout;
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, id) }));
+        const ended = try arena_state.allocator().print("end {s};", .{id});
+        for (0..10_000) |_| {
+            if (runs.count(ended) == 1) break;
+            try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        } else return error.Timeout;
+        harness.script.release();
+        try harness.log.waitFor(.agent_end, 1);
 
-    try harness.run("next");
-    const sent = harness.script.answered(3).?.messages;
-    try testing.expectEqualDeep(
-        Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\nfound" } },
-        sent[sent.len - 2],
-    );
+        try testing.expectEqual(6, harness.script.count());
+    }
 }
 
 test "UIs learn when an agent joins and leaves the tree" {
@@ -6572,53 +6580,6 @@ test "UIs learn when an agent joins and leaves the tree" {
     }, changes.items);
     try second.waitFor(.agent_end, 2);
     for (second.events.items) |event| try testing.expect(event != .agent_start);
-}
-
-test "an interrupt with a subagent's id stops it and its parent gets its reply" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
-    var options = testOptions(&.{});
-    options.registry = &registry;
-    var harness: Harness = undefined;
-    try harness.initOptions(&.{
-        .{
-            .calls = &.{toolCall("a", "agent", "{\"description\":\"look around\",\"prompt\":\"look\"}")},
-            .finish = .tool_calls,
-            .prompt = "go",
-        },
-        .{ .text = &.{"waiting"}, .prompt = "go" },
-        .{
-            .calls = &.{toolCall("b", "agent", "{\"description\":\"dig\",\"prompt\":\"dig\"}")},
-            .finish = .tool_calls,
-            .prompt = "look",
-        },
-        .{ .text = &.{"half"}, .wait_for_abort = true, .prompt = "look" },
-        .{ .text = &.{"deeper"}, .wait_for_abort = true, .prompt = "dig" },
-        .{ .text = &.{"ok"}, .prompt = "go" },
-    }, options);
-    defer harness.deinit();
-    kinds.spawner = harness.core.spawner();
-
-    try harness.run("go");
-    for (0..10_000) |_| {
-        if (harness.script.count() == 5) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-    } else return error.Timeout;
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "1") }));
-    try harness.log.waitForRunEnds(2);
-
-    const woken = harness.script.answered(5).?.messages;
-    try testing.expectEqualStrings(
-        "agent 1 ended with this reply:\n\nhalf\n\n[the subagent was stopped]",
-        woken[woken.len - 1].event.text,
-    );
-    for ([_][]const u8{ "1", "2", "a" }) |id| try testing.expectEqual(
-        .unknown_agent,
-        try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, id) }),
-    );
 }
 
 test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
