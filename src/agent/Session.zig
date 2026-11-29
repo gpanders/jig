@@ -21,6 +21,7 @@ const Message = provider.Message;
 const ToolCall = provider.ToolCall;
 const Core = @import("core.zig").Core;
 const Run = @import("Run.zig");
+const Latch = @import("../Latch.zig");
 const Registry = @import("../registry.zig").Registry;
 const HookCall = @import("../registry.zig").Call;
 
@@ -45,6 +46,8 @@ agent: ?*const agents.Definition = null,
 /// The model and level of the next request. Guarded by the core's
 /// `status_lock`.
 selection: Core.Selection,
+/// Ends the session's run. The root session uses the core's latch.
+abort: *Latch,
 /// The call that started this session. Null for the root session.
 parent: ?[]const u8 = null,
 /// How many agents sit above the session's agent. The root session is at 0.
@@ -253,7 +256,7 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
         .record_summary => self.keepSummary(ctx),
         .wait_tools => {
             // Wait for still-connecting MCP servers to list their tools.
-            core.registry.settle(&core.abort, tools_wait);
+            core.registry.settle(self.abort, tools_wait);
             return .tools_ready;
         },
         .prepare => {
@@ -356,11 +359,11 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
             .session_id = core.affinityId(),
         },
         stream.sink(),
-        &core.abort,
+        self.abort,
         &stream.diagnostics,
     );
     span.end();
-    const interrupted = core.abort.isSet();
+    const interrupted = self.abort.isSet();
     const finish = reply catch |err| {
         if (err == error.OutOfMemory and !interrupted) return .out_of_memory;
         const too_long = if (stream.diagnostics.retry_after_ms) |ms| ms > core.retry.max_retry_after_ms else false;
@@ -434,7 +437,7 @@ fn waitRetry(self: *Session, ctx: *const RunContext, attempt: u8) void {
         activity.set(activity.ctx, "");
     };
     if (delay_ms > 0) {
-        _ = core.abort.wait(
+        _ = self.abort.wait(
             core.io,
             .{ .duration = .{ .raw = .fromMilliseconds(@intCast(delay_ms)), .clock = .awake } },
         );
@@ -525,7 +528,7 @@ fn callContext(
     return .{
         .io = core.io,
         .environ = core.environ,
-        .abort = &core.abort,
+        .abort = self.abort,
         .notify = core.notifier(),
         .activity = if (self.parent == null) core.activitySetter() else null,
         .sandbox = core.sandbox,
@@ -847,14 +850,14 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
                 .session_id = core.affinityId(),
             },
             summary.sink(),
-            &core.abort,
+            self.abort,
             &diagnostics,
         );
         if (summary.usage) |used| {
             if (total_usage) |*acc| acc.add(used) else total_usage = used;
         }
         if (reply) |_| break else |err| {
-            if (core.abort.isSet() or err == error.OutOfMemory or !diagnostics.retryable) break;
+            if (self.abort.isSet() or err == error.OutOfMemory or !diagnostics.retryable) break;
             if (attempt >= core.retry.max_retries) break;
             const delay_ms = core.retry.delayMs(
                 @intCast(attempt + 1),
@@ -863,7 +866,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
             ) orelse break;
             const bounded_ms = @min(delay_ms, std.math.maxInt(i64));
             if (bounded_ms > 0) {
-                if (core.abort.wait(
+                if (self.abort.wait(
                     core.io,
                     .{ .duration = .{ .raw = .fromMilliseconds(@intCast(bounded_ms)), .clock = .awake } },
                 )) break;
@@ -872,13 +875,13 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     }
 
     const text = std.mem.trim(u8, summary.text.items, &std.ascii.whitespace);
-    const ok = if (reply) |_| !summary.out_of_memory and text.len > 0 and !core.abort.isSet() else |_| false;
+    const ok = if (reply) |_| !summary.out_of_memory and text.len > 0 and !self.abort.isSet() else |_| false;
     ctx.summary = .{ .writer = writer, .usage = total_usage, .at = @intCast(at) };
     if (ok) {
         ctx.summary.?.text = try gpa.dupe(u8, text);
         return true;
     }
-    if (core.abort.isSet()) return false;
+    if (self.abort.isSet()) return false;
     if (reply) |_| {} else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
     if (summary.out_of_memory) return error.OutOfMemory;
     const detail = diagnostics.message();
@@ -1217,6 +1220,7 @@ test "onState replaces an earlier state without leaking it" {
     fake_agent.gpa = testing.allocator;
     var session: Session = .{
         .core = &fake_agent,
+        .abort = undefined,
         .seen = .init(testing.allocator, ""),
         .selection = undefined,
     };

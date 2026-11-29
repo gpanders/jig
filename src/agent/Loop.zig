@@ -1162,7 +1162,7 @@ fn interrupt(self: *Loop) bool {
     if (!self.running and self.functions == 0) return false;
     if (self.functions > 0) if (core.caller) |caller| caller.stop(caller.ctx);
     if (self.running) {
-        core.abort.set(core.io);
+        self.abortAll();
         self.interruptRun();
     }
     return true;
@@ -1905,6 +1905,13 @@ fn workEnd(core: *Core) void {
     core.events.putUncancelable(core.io, .done) catch unreachable;
 }
 
+fn abortAll(self: *Loop) void {
+    const core = self.core;
+    core.status_lock.lockUncancelable(core.io);
+    defer core.status_lock.unlock(core.io);
+    for (core.sessions.items) |session| session.abort.set(core.io);
+}
+
 /// Gives each run an interrupt. While a worker holds a session, its run gets
 /// the interrupt with the worker's answer. The abort makes the worker end early.
 fn interruptRun(self: *Loop) void {
@@ -1937,7 +1944,7 @@ fn continueCalls(self: *Loop, agent: *Agent, step: Session.Batch.Step) ?Run.Even
     const batch = &session.batch.?;
     batch.step = step;
     if (step == .run and batch.busy()) {
-        assert(!core.abort.isSet());
+        assert(!session.abort.isSet());
         if (session.parent == null) {
             // An action that came after the last call ended is not for this one. Drop it
             // before tool_start publishes this call's actions, so no new action is dropped.
@@ -1993,7 +2000,7 @@ fn workerAnswered(self: *Loop, agent: *Agent, event: Run.Event) void {
     // The reply goes to the session file in this step, or is dropped.
     if (agent == self.agents.root() and event == .streamed) self.streaming.clear(self.core.gpa);
     if (agent.run == null) return self.compacted(event);
-    if (self.core.abort.isSet() and !agent.run.?.interrupted and event != .out_of_memory) {
+    if (agent.session.?.abort.isSet() and !agent.run.?.interrupted and event != .out_of_memory) {
         if (!self.advance(agent, .interrupt)) return;
     }
     var next = event;
@@ -2203,7 +2210,7 @@ fn stop(self: *Loop) void {
     for (self.queued.items) |prompt| core.gpa.free(prompt);
     self.queued.clearRetainingCapacity();
     self.cancelDialogs();
-    core.abort.set(core.io);
+    self.abortAll();
     if (core.caller) |caller| caller.stop(caller.ctx);
     self.interruptRun();
 }

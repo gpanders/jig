@@ -97,8 +97,8 @@ pub const Core = struct {
     /// The last request that reported usage. Null until one did.
     last: ?Last = null,
     usage_lock: std.Io.Mutex = .init,
-    /// Ends the running prompt. The loop clears it only before it starts a
-    /// run, when nothing waits on it.
+    /// Ends the root session's run. The loop clears it only before it starts
+    /// a run, when nothing waits on it.
     abort: Latch = .{},
     /// Where the workers send their messages for clients.
     out: ClientSink,
@@ -497,6 +497,7 @@ pub const Core = struct {
             .restart = options.restart,
             .root = .{
                 .core = self,
+                .abort = &self.abort,
                 .history = .fromOwnedSlice(options.history),
                 .session_file = options.journal,
                 .seen = .init(gpa, owned_cwd),
@@ -1250,8 +1251,10 @@ pub const Core = struct {
             break :recorded true;
         } else false;
         defer if (recorded) session_file.close();
+        var abort: Latch = .{};
         var session: Session = .{
             .core = self,
+            .abort = &abort,
             .session_file = if (recorded) &session_file else null,
             .agent = agent,
             .selection = selection,
@@ -1278,7 +1281,7 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .spawn = &spawned }) catch unreachable;
         spawned.ended.waitUncancelable(self.io);
         return switch (spawned.outcome) {
-            .done => subagentResult(arena, &session, self.abort.isSet()),
+            .done => subagentResult(arena, &session, abort.isSet()),
             .out_of_memory => tools.plainResult(arena, out_of_memory, true),
             .full => tools.plainResult(arena, arena.print(
                 "not run: jig.limits.subagents allows {d} subagent{s} at once",
