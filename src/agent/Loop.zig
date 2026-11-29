@@ -35,8 +35,6 @@ problems: Problems,
 /// The connection that gets the response to a restart. The restart runs
 /// once that response went to its UI.
 restarting: ?u32 = null,
-/// Prompts queued for the next request.
-queued: std.ArrayList([]const u8),
 /// Active prompt run or compaction.
 running: bool = false,
 /// When the run that the UI shows started, in Unix milliseconds. Null
@@ -542,6 +540,8 @@ pub const Agent = struct {
     starting: ?Core.Prompts = null,
     /// The user interrupted its last run, so events wait for their next prompt.
     waiting_for_user: bool = false,
+    /// Prompts for its next request. Only the root's take prompts, from UIs.
+    queued: std.ArrayList([]const u8) = .empty,
     out_of_memory: bool = false,
     /// Whether a worker runs its run hooks.
     in_hooks: bool = false,
@@ -740,11 +740,10 @@ const Dialogs = struct {
 };
 
 pub fn main(core: *Core, root: *Session) void {
-    var root_agent: Agent = .{ .session = root, .abort = &root.abort };
     var buffer: [Core.max_queued][]const u8 = undefined;
+    var root_agent: Agent = .{ .session = root, .abort = &root.abort, .queued = .initBuffer(&buffer) };
     var self: Loop = .{
         .core = core,
-        .queued = .initBuffer(&buffer),
         .problems = .{ .items = core.problems },
     };
     self.agents.init(core.gpa, &root_agent);
@@ -997,9 +996,9 @@ fn snapshot(self: *Loop) protocol.Attached {
     attached.dialogs = self.open_dialogs.copies(gpa);
     attached.agents = self.describeAgents() catch &.{};
     attached.queue = queue: {
-        const list = gpa.alloc([]const u8, self.queued.items.len) catch break :queue &.{};
+        const list = gpa.alloc([]const u8, self.agents.root().queued.items.len) catch break :queue &.{};
         var copied: usize = 0;
-        for (self.queued.items) |prompt| {
+        for (self.agents.root().queued.items) |prompt| {
             list[copied] = gpa.dupe(u8, prompt) catch continue;
             copied += 1;
         }
@@ -1157,7 +1156,7 @@ fn coreAvailable(self: *Loop, buffer: []actions.Available) []const actions.Avail
         }
         return buffer[0..count];
     }
-    if (self.queued.items.len > 0) {
+    if (self.agents.root().queued.items.len > 0) {
         buffer[count] = actions.recall;
         count += 1;
     }
@@ -1233,8 +1232,8 @@ fn runAction(self: *Loop, name: []const u8, args_json: []const u8) bool {
     const core = self.core;
     if (std.mem.eql(u8, name, actions.interrupt.name)) return self.interrupt();
     if (std.mem.eql(u8, name, actions.recall.name)) {
-        if (self.queued.items.len == 0) return false;
-        self.returnQueued();
+        if (self.agents.root().queued.items.len == 0) return false;
+        self.returnQueued(self.agents.root());
         self.publish();
         return true;
     }
@@ -1400,7 +1399,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
 /// cannot go on with them.
 fn busy(self: *Loop) bool {
     const jobs_run = if (self.core.jobs) |jobs| jobs.running() > 0 else false;
-    return self.running or self.queued.items.len > 0 or jobs_run or self.agents.all().len > 1;
+    return self.running or self.agents.root().queued.items.len > 0 or jobs_run or self.agents.all().len > 1;
 }
 
 /// Replaces the core, or tells why it cannot.
@@ -1677,7 +1676,7 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
 fn greet(self: *Loop, ui: Peer) void {
     self.sendStatus();
     const gpa = self.core.gpa;
-    for (self.queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
+    for (self.agents.root().queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
     if (self.clients.isSubscriber(ui)) self.replayTo(ui);
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     self.sendEvents();
@@ -1921,14 +1920,28 @@ fn mayRunAgain(self: *const Loop, agent: *const Agent) bool {
     return !self.stopping and !agent.out_of_memory and !agent.abort.isSet();
 }
 
-/// Runs an agent again for the events that wait for it, or ends it once its
-/// run and the agents that it started ended. Not for the root.
+/// Runs `agent` again for the input that waits, or leaves it idle.
 fn settle(self: *Loop, agent: *Agent) void {
-    assert(agent.parent != null);
     if (agent.run != null or agent.in_hooks) return;
-    if (self.mayRunAgain(agent) and agent.events.items.len > 0) return self.startRun(agent, .{}, false);
-    if (agent.children > 0) return;
-    self.endChild(agent);
+    if (agent.abort.isSet()) {
+        self.returnQueued(agent);
+        agent.waiting_for_user = true;
+    }
+    if (showsLive(agent)) {
+        self.running = false;
+        self.setActivityText(null);
+    }
+    if (self.nextInput(agent)) |prompts| return self.startRun(agent, prompts, false);
+    if (showsLive(agent)) {
+        self.run_started_ms = null;
+        self.sendStatus();
+        self.showActivity();
+        self.publish();
+    }
+    // TODO(jig-core-loop T-21): not the final design. A parent is to reap
+    // its children, so that it can send them follow-up prompts. Until then
+    // a subagent ends once it is idle and the agents that it started ended.
+    if (agent.parent != null and agent.children == 0) self.endChild(agent);
 }
 
 fn endChild(self: *Loop, agent: *Agent) void {
@@ -2034,8 +2047,8 @@ fn execute(self: *Loop, agent: *Agent, commands: []const Run.Command) ?Step {
         },
         .add_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
-            if (agent == self.agents.root() and !self.core.root.abort.isSet()) {
-                agent.session.?.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
+            if (!agent.abort.isSet()) {
+                agent.session.?.addPrompts(self.takeQueued(agent).items()) catch return .{ .next = .out_of_memory };
             }
         },
         .add_events => self.addEvents(agent) catch return .{ .next = .out_of_memory },
@@ -2263,8 +2276,9 @@ fn endRun(self: *Loop, agent: *Agent, outcome: Run.Outcome) void {
     self.runEndHooks(agent);
 }
 
-/// Whether UIs see the transcript of `agent` as it runs. Only the root's
-/// do until a subscription can name a subagent.
+/// Whether UIs see the transcript of `agent` as it runs.
+// TODO(jig-ui T-34): not the final design. Only the root's transcript and
+// status show live until a subscription can name a subagent.
 fn showsLive(agent: *const Agent) bool {
     return agent.parent == null;
 }
@@ -2281,9 +2295,8 @@ fn runEndHooks(self: *Loop, agent: *Agent) void {
 
 /// Ends the run of `agent` once its `run_end` hooks ran.
 fn ranEndHooks(self: *Loop, agent: *Agent) void {
-    if (agent.parent != null) return self.settle(agent);
-    self.calls.endRun(self.core.gpa);
-    self.finish();
+    if (showsLive(agent)) self.calls.endRun(self.core.gpa);
+    self.settle(agent);
 }
 
 /// Runs the `before_run_end` hooks on a worker. False when they do not run:
@@ -2374,7 +2387,7 @@ fn submit(self: *Loop, reply: Reply, prompt: []const u8) void {
         return self.fail(reply, .no_model);
     }
     self.agents.root().waiting_for_user = false;
-    self.queued.appendBounded(prompt) catch {
+    self.agents.root().queued.appendBounded(prompt) catch {
         self.core.gpa.free(prompt);
         return self.fail(reply, .refused);
     };
@@ -2383,16 +2396,17 @@ fn submit(self: *Loop, reply: Reply, prompt: []const u8) void {
     self.answer(reply, .submit);
     if (!self.running) {
         self.showRun();
-        self.startRun(self.agents.root(), self.takeQueued(), false);
+        self.startRun(self.agents.root(), self.takeQueued(self.agents.root()), false);
     }
 }
 
 /// Drains all queued prompts and sends `prompt_start` for each.
-fn takeQueued(self: *Loop) Core.Prompts {
-    var taken: Core.Prompts = .{ .len = self.queued.items.len };
-    @memcpy(taken.buffer[0..taken.len], self.queued.items);
-    self.queued.clearRetainingCapacity();
-    if (taken.len > 0) self.agents.root().continues = 0;
+fn takeQueued(self: *Loop, agent: *Agent) Core.Prompts {
+    if (agent.queued.items.len == 0) return .{};
+    var taken: Core.Prompts = .{ .len = agent.queued.items.len };
+    @memcpy(taken.buffer[0..taken.len], agent.queued.items);
+    agent.queued.clearRetainingCapacity();
+    agent.continues = 0;
     for (taken.items()) |prompt| self.send(.{ .prompt_start = self.core.gpa.dupe(u8, prompt) catch "" });
     self.publish();
     return taken;
@@ -2401,34 +2415,18 @@ fn takeQueued(self: *Loop) Core.Prompts {
 /// Starts the next run at once when prompts or events wait, so the run goes
 /// on without `run_end`. False after an interrupt.
 fn continueRun(self: *Loop, agent: *Agent) bool {
-    if (!self.mayRunAgain(agent)) return false;
-    const prompts: Core.Prompts = if (agent.parent == null and self.queued.items.len > 0)
-        self.takeQueued()
-    else if (agent.events.items.len > 0 and !agent.waiting_for_user)
-        .{}
-    else
-        return false;
+    const prompts = self.nextInput(agent) orelse return false;
     self.startRun(agent, prompts, true);
     return true;
 }
 
-fn finish(self: *Loop) void {
-    self.running = false;
-    self.setActivityText(null);
-    defer self.showActivity();
-    defer self.publish();
-    if (self.core.root.abort.isSet()) {
-        self.returnQueued();
-        self.agents.root().waiting_for_user = true;
-    }
-    if (self.queued.items.len > 0) {
-        return self.startRun(self.agents.root(), self.takeQueued(), false);
-    }
-    if (self.agents.root().events.items.len > 0 and !self.agents.root().waiting_for_user and !self.stopping) {
-        return self.startRun(self.agents.root(), .{}, false);
-    }
-    self.run_started_ms = null;
-    self.sendStatus();
+/// The input of the next run of `agent`: its queued prompts, else the events
+/// that wait. Null when it may not run again or nothing waits.
+fn nextInput(self: *Loop, agent: *Agent) ?Core.Prompts {
+    if (!self.mayRunAgain(agent)) return null;
+    if (agent.queued.items.len > 0) return self.takeQueued(agent);
+    if (agent.events.items.len > 0 and !agent.waiting_for_user) return .{};
+    return null;
 }
 
 /// Ends the run and stops running action functions. The loop keeps running
@@ -2436,8 +2434,8 @@ fn finish(self: *Loop) void {
 fn stop(self: *Loop) void {
     const core = self.core;
     self.stopping = true;
-    for (self.queued.items) |prompt| core.gpa.free(prompt);
-    self.queued.clearRetainingCapacity();
+    for (self.agents.root().queued.items) |prompt| core.gpa.free(prompt);
+    self.agents.root().queued.clearRetainingCapacity();
     self.cancelDialogs();
     self.abortAll();
     if (core.caller) |caller| caller.stop(caller.ctx);
@@ -2445,15 +2443,15 @@ fn stop(self: *Loop) void {
 }
 
 /// Sends the text of every queued prompt back and takes them off the queue.
-fn returnQueued(self: *Loop) void {
+fn returnQueued(self: *Loop, agent: *Agent) void {
     const gpa = self.core.gpa;
-    const taken = self.queued.items;
+    const taken = agent.queued.items;
     if (taken.len == 0) {
         return;
     }
     defer {
         for (taken) |prompt| gpa.free(prompt);
-        self.queued.clearRetainingCapacity();
+        agent.queued.clearRetainingCapacity();
     }
     var parts: [Core.max_queued][]const u8 = undefined;
     var kept: usize = 0;
