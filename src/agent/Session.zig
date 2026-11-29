@@ -204,6 +204,11 @@ fn recorder(self: *const Session) ?*journal.Journal {
     return if (self.unrecorded) null else self.session_file;
 }
 
+/// Whether the session's agent is the root of its tree.
+pub fn isRoot(self: *const Session) bool {
+    return self.id == null;
+}
+
 /// The id of the session's agent. The root's id is the session's id.
 pub fn agentId(self: *const Session) []const u8 {
     return self.id orelse self.core.session_id;
@@ -227,7 +232,7 @@ fn sendNotice(self: *const Session, kind: Notice.Kind, text: []const u8) void {
 
 /// Tells the user, or keeps the problem of a subagent for its result.
 pub fn notify(self: *Session, kind: Notice.Kind, text: []const u8) void {
-    if (self.id == null) return self.sendNotice(kind, text);
+    if (self.isRoot()) return self.sendNotice(kind, text);
     if (kind != .err) return;
     self.problem.clearRetainingCapacity();
     // ziglint-ignore: Z026
@@ -406,7 +411,7 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
             self.recordUsage(ctx.now.entry, ctx.now.name, usage);
         },
         .drop_shown => if (ctx.stream) |*stream| self.dropShown(stream),
-        .discard_stream => if (self.id == null) if (ctx.stream) |*stream| {
+        .discard_stream => if (self.isRoot()) if (ctx.stream) |*stream| {
             if (stream.text.items.len > 0 or stream.thinking.items.len > 0) {
                 self.send(.{ .stream_discard = .{
                     .text = stream.text.items.len,
@@ -555,7 +560,7 @@ fn waitRetry(self: *Session, ctx: *const RunContext, attempt: u8) void {
     const diag = if (ctx.stream) |*stream| &stream.diagnostics else null;
     const retry_after_ms = if (diag) |d| d.retry_after_ms else null;
     const delay_ms = @min(core.retry.delayMs(attempt, retry_after_ms, core.io) orelse 0, std.math.maxInt(i64) - 500);
-    const shows = self.id == null;
+    const shows = self.isRoot();
     if (shows) {
         var buffer: [160]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
@@ -668,7 +673,7 @@ fn callContext(
         .environ = core.environ,
         .abort = &self.abort,
         .notify = core.notifier(),
-        .activity = if (self.id == null) core.activitySetter() else null,
+        .activity = if (self.isRoot()) core.activitySetter() else null,
         .sandbox = core.sandbox,
         .actions = queue,
         .jobs = core.jobs,
@@ -841,7 +846,7 @@ fn runCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call: 
     defer span.end();
     const core = self.core;
     // Only the root session forwards running-call actions.
-    const queue: ?*tools.Actions = if (batch.calls.len == 1 and self.id == null) &core.actions else null;
+    const queue: ?*tools.Actions = if (batch.calls.len == 1 and self.isRoot()) &core.actions else null;
     const ctx = try self.callContext(batch, arena, call, queue);
     // The user can interrupt after the checks.
     if (ctx.abort.isSet()) return .allowed;
@@ -884,9 +889,8 @@ pub fn sendStart(self: *Session, stream: *const Stream, call: ToolCall) !void {
     if (self.hides(stream, call.id)) return;
     const core = self.core;
     const gpa = core.gpa;
-    const declared: []const tools.Action = if (self.id != null)
-        &.{}
-    else if (core.registry.find(call.name)) |tool| tool.actions else &.{};
+    const tool = if (self.isRoot()) core.registry.find(call.name) else null;
+    const declared: []const tools.Action = if (tool) |found| found.actions else &.{};
     const offered = try gpa.alloc(tools.Action, declared.len);
     var done: usize = 0;
     errdefer actions.freeList(gpa, offered[0..done]);
@@ -919,7 +923,7 @@ fn reportUsage(
 ) void {
     const core = self.core;
     if (self.recorder()) |session_file| self.keep(session_file.usage(name, usage));
-    const context: ?Core.ContextSize = if (self.id == null)
+    const context: ?Core.ContextSize = if (self.isRoot())
         .{ .tokens = context_tokens, .window = model.context_window }
     else
         null;
@@ -960,7 +964,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
         core.metadata(self.agentId(), self.agentDefinition(), writer.entry, writer.name, writer.level),
     );
 
-    const shows = self.id == null;
+    const shows = self.isRoot();
     if (shows) {
         core.events.putUncancelable(core.io, .{ .compacting = true }) catch unreachable;
     }
@@ -1227,7 +1231,7 @@ pub const Stream = struct {
             trace.mark("agent.first_token");
         }
         self.text.appendSlice(gpa, delta) catch return self.failOutOfMemory();
-        if (self.session.id != null) return;
+        if (!self.session.isRoot()) return;
         const copy = gpa.dupe(u8, delta) catch return;
         self.session.send(.{ .text_delta = copy });
     }
@@ -1239,7 +1243,7 @@ pub const Stream = struct {
             trace.mark("agent.first_token");
         }
         self.thinking.appendSlice(gpa, delta) catch return self.failOutOfMemory();
-        if (self.session.id != null) return;
+        if (!self.session.isRoot()) return;
         const copy = gpa.dupe(u8, delta) catch return;
         self.session.send(.{ .thinking_delta = copy });
     }
@@ -1269,7 +1273,7 @@ pub const Stream = struct {
         const gpa = self.session.core.gpa;
         const id = try self.session.wireId(call.id);
         errdefer gpa.free(id);
-        const parent: ?[]const u8 = if (self.session.id != null) try gpa.dupe(u8, self.session.call_id) else null;
+        const parent: ?[]const u8 = if (self.session.isRoot()) null else try gpa.dupe(u8, self.session.call_id);
         errdefer if (parent) |owned| gpa.free(owned);
         const name = try gpa.dupe(u8, shown.name orelse call.name);
         errdefer gpa.free(name);

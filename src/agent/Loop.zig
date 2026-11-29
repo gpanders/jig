@@ -2165,7 +2165,7 @@ fn continueCalls(self: *Loop, agent: *Agent, step: Session.Batch.Step) ?Run.Even
     batch.step = step;
     if (step == .run and batch.busy()) {
         assert(!session.abort.isSet());
-        if (session.id == null) {
+        if (session.isRoot()) {
             // An action that came after the last call ended is not for this one. Drop it
             // before tool_start publishes this call's actions, so no new action is dropped.
             var stale: [4]u8 = undefined;
