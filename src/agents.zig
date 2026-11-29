@@ -36,6 +36,26 @@ pub const Definition = struct {
     /// Its file. Empty for the built-in one.
     path: []const u8 = "",
 
+    /// A copy whose memory is all in `arena`.
+    pub fn dupe(self: Definition, arena: Allocator) Allocator.Error!Definition {
+        return .{
+            .name = try arena.dupe(u8, self.name),
+            .description = try arena.dupe(u8, self.description),
+            .tools = if (self.tools) |names| try dupeAll(arena, names) else null,
+            .without = try dupeAll(arena, self.without),
+            .model = if (self.model) |name| try arena.dupe(u8, name) else null,
+            .thinking = self.thinking,
+            .prompt = try arena.dupe(u8, self.prompt),
+            .path = try arena.dupe(u8, self.path),
+        };
+    }
+
+    fn dupeAll(arena: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
+        const copy = try arena.alloc([]const u8, names.len);
+        for (names, copy) |name, *slot| slot.* = try arena.dupe(u8, name);
+        return copy;
+    }
+
     pub fn mayUse(self: *const Definition, name: []const u8) bool {
         if (self.tools) |names| return contains(names, name);
         return !contains(self.without, name);

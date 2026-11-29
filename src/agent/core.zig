@@ -136,7 +136,7 @@ pub const Core = struct {
         run: Loop.Answer,
         /// A worker ran the current step of a session's batch of calls.
         batch: Loop.Returned,
-        /// A subagent waits for the loop to drive its run.
+        /// A subagent waits for the loop to take it.
         spawn: *Spawn,
         /// An event for the model. The loop owns it.
         wake: provider.Event,
@@ -497,6 +497,7 @@ pub const Core = struct {
                 .history = .fromOwnedSlice(options.history),
                 .session_file = options.journal,
                 .seen = .init(gpa, owned_cwd),
+                .memory = .init(gpa),
                 .selection = if (options.model) |index| .{
                     .model = @intCast(index),
                     .level = models.clamp(&options.models[index], options.level),
@@ -734,7 +735,10 @@ pub const Core = struct {
             .ending => |prompts| for (prompts.items()) |prompt| self.gpa.free(prompt),
             .chosen => |agent| self.gpa.free(agent),
             .done, .run, .batch, .end, .rebound, .published, .started => {},
-            .spawn => |spawned| spawned.ended.set(self.io),
+            .spawn => |spawned| {
+                spawned.outcome = .stopping;
+                spawned.answered.set(self.io);
+            },
             .sessions_listed => |listed| switch (listed.result) {
                 .ok => |list| journal.freeSummaries(self.gpa, list),
                 .err => |msg| self.gpa.free(msg),
@@ -1224,45 +1228,35 @@ pub const Core = struct {
         var above = (parent.agent orelse if (self.agents) |set| set.root() else &agents.default).*;
         if (parent.model) |name| above.model = name;
         if (parent.thinking) |text| above.thinking = std.meta.stringToEnum(models.Level, text) orelse above.thinking;
-        const agent = arena.create(agents.Definition) catch return tools.plainResult(arena, out_of_memory, true);
-        agent.* = agents.inherit(arena, definition.*, above) catch return tools.plainResult(arena, out_of_memory, true);
-        const selection = self.selectionFor(agent) orelse {
+        const inherited = agents.inherit(arena, definition.*, above) catch
+            return tools.plainResult(arena, out_of_memory, true);
+        const selection = self.selectionFor(&inherited) orelse {
             const text = arena.print(
                 "not run: the model {s} of the agent {s} is not available",
-                .{ agent.model.?, agent.name },
+                .{ inherited.model.?, inherited.name },
             ) catch "not run: the model of the agent is not available";
             return tools.plainResult(arena, text, true);
         };
-        var session: Session = .{
-            .core = self,
-            .agent = agent,
-            .selection = selection,
-            .parent = call_id,
+        const session = Session.create(self, .{
+            .call_id = call_id,
             .depth = depth + 1,
             .quiet = hidden,
-            .seen = .init(self.gpa, self.cwd),
-        };
-        defer session.deinit();
-        if (self.session_dir) |dir| session.createFile(dir);
-        const prompt = self.gpa.dupe(u8, task) catch return tools.plainResult(arena, out_of_memory, true);
-        session.addPrompt(prompt) catch return tools.plainResult(arena, out_of_memory, true);
-        {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            self.sessions.append(self.gpa, &session) catch return tools.plainResult(arena, out_of_memory, true);
-        }
-        defer {
-            self.status_lock.lockUncancelable(self.io);
-            defer self.status_lock.unlock(self.io);
-            const index = std.mem.findScalar(*Session, self.sessions.items, &session).?;
-            _ = self.sessions.orderedRemove(index);
-        }
-        var spawned: Spawn = .{ .session = &session };
+            .agent = inherited,
+            .selection = selection,
+            .task = task,
+        }) catch return tools.plainResult(arena, out_of_memory, true);
+        var spawned: Spawn = .{ .session = session };
         self.events.putUncancelable(self.io, .{ .spawn = &spawned }) catch unreachable;
-        spawned.ended.waitUncancelable(self.io);
+        spawned.answered.waitUncancelable(self.io);
+        if (spawned.outcome != .started) session.destroy();
+        const id = if (std.mem.findScalarLast(u8, call_id, '/')) |slash| call_id[slash + 1 ..] else call_id;
         return switch (spawned.outcome) {
-            .done => subagentResult(arena, &session, session.abort.isSet()),
+            .started => tools.plainResult(arena, arena.print(
+                "[started agent {s} in the background; its reply comes as an event when it ends]",
+                .{id},
+            ) catch "[started the agent in the background]", false),
             .out_of_memory => tools.plainResult(arena, out_of_memory, true),
+            .stopping => tools.plainResult(arena, "not run: jig is stopping", true),
             .full => tools.plainResult(arena, arena.print(
                 "not run: jig.limits.subagents allows {d} subagent{s} at once",
                 .{ self.limits.subagents, if (self.limits.subagents == 1) "" else "s" },
@@ -1288,17 +1282,20 @@ pub const Core = struct {
         return selected;
     }
 
-    /// A subagent's session. The loop drives its run until it ends.
+    /// A subagent's session that waits for the loop to take it. The loop
+    /// answers at once and does not touch the value after it answers.
     pub const Spawn = struct {
         session: *Session,
         outcome: Outcome = .out_of_memory,
-        ended: std.Io.Event = .unset,
+        answered: std.Io.Event = .unset,
 
         pub const Outcome = enum {
-            done,
+            /// The loop owns the session and drives its run.
+            started,
             out_of_memory,
             /// As many subagents run as `jig.limits.subagents` allows.
             full,
+            stopping,
         };
     };
 
@@ -1369,39 +1366,6 @@ const Notes = struct {
 
 /// Formats a subagent's final reply, appending a status line if interrupted
 /// or failed.
-fn subagentResult(arena: std.mem.Allocator, session: *const Session, interrupted: bool) tools.Result {
-    var reply: []const u8 = "";
-    var index = session.history.items.len;
-    while (index > 0) {
-        index -= 1;
-        switch (session.history.items[index]) {
-            .assistant => |said| if (std.mem.trim(u8, said.text, &std.ascii.whitespace).len > 0) {
-                reply = std.mem.trim(u8, said.text, &std.ascii.whitespace);
-                break;
-            },
-            else => {},
-        }
-    }
-    // The session frees its history and its problem when it ends.
-    reply = arena.dupe(u8, reply) catch "";
-    const ending: []const u8 = if (interrupted)
-        "the user interrupted the subagent"
-    else if (session.problem.items.len > 0)
-        arena.dupe(u8, session.problem.items) catch "the subagent failed"
-    else
-        "";
-    if (ending.len == 0) return tools.plainResult(
-        arena,
-        if (reply.len > 0) reply else "(the subagent gave no reply)",
-        false,
-    );
-    const text = if (reply.len > 0)
-        arena.print("{s}\n\n[{s}]", .{ reply, ending }) catch reply
-    else
-        arena.print("[{s}]", .{ending}) catch ending;
-    return tools.plainResult(arena, text, reply.len == 0);
-}
-
 fn freeNames(gpa: std.mem.Allocator, names: []const []const u8) void {
     for (names) |name| gpa.free(name);
     gpa.free(names);
@@ -1803,6 +1767,16 @@ const Harness = struct {
         const ends = self.log.runEnds();
         try self.submit(prompt);
         try self.log.waitForRunEnds(ends + 1);
+    }
+
+    /// Runs `prompt`, then the run that a subagent's reply starts. The
+    /// subagent's last step holds, so that its reply comes after the first
+    /// run ends. Steps hold again after it returns.
+    fn runAndWake(self: *Harness, prompt: []const u8) !void {
+        try self.run(prompt);
+        self.script.release();
+        try self.log.waitForRunEnds(self.log.runEnds() + 1);
+        self.script.released.reset();
     }
 
     /// Submits a prompt and waits until the core answers.
@@ -3264,6 +3238,7 @@ test "an attach during a call gets the call, its start and its output so far, th
 
     try harness.submit("go");
     held.entered.waitUncancelable(testing.io);
+    try harness.log.waitFor(.tool_output, 1);
     try harness.send(.detach);
     try harness.sendFrom(second.sink(), .{ .attach = .{} });
     try harness.subscribeFrom(second.sink());
@@ -3313,10 +3288,12 @@ test "a replay leaves out the running calls of subagents" {
         .{
             .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
+            .prompt = "go",
         },
-        .{ .calls = &.{toolCall("sub-1", "held", "{}")}, .finish = .tool_calls },
-        .{ .text = &.{"sub done"} },
-        .{ .text = &.{"done"} },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .calls = &.{toolCall("sub-1", "held", "{}")}, .finish = .tool_calls, .prompt = "p" },
+        .{ .text = &.{"sub done"}, .prompt = "p" },
+        .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
     defer held.open.set(testing.io);
@@ -3329,9 +3306,10 @@ test "a replay leaves out the running calls of subagents" {
     try harness.subscribeFrom(second.sink());
     try second.waitFor(.replay_end, 1);
 
-    try testing.expectEqual(0, second.count(.tool_output));
     for (second.events.items) |event| switch (event) {
-        .tool_start => |start| try testing.expectEqualStrings("call-1", start.call_id),
+        .replay_end => break,
+        .tool_output => return error.TestUnexpectedResult,
+        .tool_start => |start| try testing.expect(!std.mem.startsWith(u8, start.call_id, "call-1/")),
         else => {},
     };
 }
@@ -3700,23 +3678,25 @@ test "the calls of a subagent that a call shown as nothing starts show nothing e
         .{
             .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
+            .prompt = "go",
         },
-        .{ .calls = &.{toolCall("sub-1", "echo", "{}")}, .finish = .tool_calls },
-        .{ .text = &.{"x is here"} },
-        .{ .text = &.{"done"} },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .calls = &.{toolCall("sub-1", "echo", "{}")}, .finish = .tool_calls, .prompt = "find x" },
+        .{ .text = &.{"x is here"}, .hold = true, .prompt = "find x" },
+        .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    try harness.run("go");
+    try harness.runAndWake("go");
     harness.log.collect();
 
-    try testing.expectEqualStrings("echo got {}", harness.request(2).messages[2].tool_result.text);
-    const back = harness.request(3).messages;
-    try testing.expectEqualStrings("x is here", back[back.len - 1].tool_result.text);
+    try testing.expectEqualStrings("echo got {}", harness.script.answered(3).?.messages[2].tool_result.text);
+    const back = harness.script.answered(4).?.messages;
+    try testing.expectEqualStrings("agent call-1 ended with this reply:\n\nx is here", back[back.len - 1].event.text);
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .text_delta, .status },
+        &.{ .response, .status, .prompt_start, .text_delta, .status, .event, .status, .text_delta, .status },
         try harness.log.tags(arena),
     );
 }
@@ -3795,18 +3775,20 @@ test "the calls of the session and of its subagents keep long output in the dire
                     toolCall("call-2", "agent", "{\"description\":\"look\",\"prompt\":\"where\"}"),
                 },
                 .finish = .tool_calls,
+                .prompt = "go",
             },
-            .{ .calls = &.{toolCall("sub-1", "where", "{}")}, .finish = .tool_calls },
-            .{ .text = &.{"found"} },
-            .{ .text = &.{"done"} },
+            .{ .text = &.{"waiting"}, .prompt = "go" },
+            .{ .calls = &.{toolCall("sub-1", "where", "{}")}, .finish = .tool_calls, .prompt = "where" },
+            .{ .text = &.{"found"}, .hold = true, .prompt = "where" },
+            .{ .text = &.{"done"}, .prompt = "go" },
         }, options);
         defer harness.deinit();
         kinds.spawner = harness.core.spawner();
-        try harness.run("go");
+        try harness.runAndWake("go");
 
         const expected = if (spill) |given| given.path else "none";
-        try testing.expectEqualStrings(expected, harness.request(2).messages[2].tool_result.text);
-        try testing.expectEqualStrings(expected, harness.request(3).messages[2].tool_result.text);
+        try testing.expectEqualStrings(expected, harness.script.answered(1).?.messages[2].tool_result.text);
+        try testing.expectEqualStrings(expected, harness.script.answered(3).?.messages[2].tool_result.text);
 
         harness.log.collect();
         var output_ids: std.ArrayList([]const u8) = .empty;
@@ -3867,6 +3849,38 @@ test "restart while busy returns busy without interrupting the prompt" {
 
     try testing.expect(!restart.asked);
     try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
+}
+
+test "restart while a subagent runs returns busy" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var restart: FailingRestart = .{};
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.restart = restart.hook();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"found"}, .hold = true, .prompt = "look" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+    try testing.expectEqual(.busy, try harness.roundTrip(.restart));
+    harness.script.release();
+    try harness.log.waitForRunEnds(2);
+
+    try testing.expect(!restart.asked);
 }
 
 test "idle restart runs hook with selection and reports failure" {
@@ -5476,7 +5490,7 @@ test "a result tells the model which files that it read changed or are gone sinc
     }
 }
 
-test "the result of a subagent tells the parent which files that it read the subagent changed" {
+test "the reply of a subagent tells the parent which files that it read the subagent changed" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5501,23 +5515,28 @@ test "the result of a subagent tells the parent which files that it read the sub
                 toolCall("a", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}"),
             },
             .finish = .tool_calls,
+            .prompt = "go",
         },
-        .{ .calls = &.{toolCall("e", "edit", edit)}, .finish = .tool_calls },
-        .{ .text = &.{"edited"} },
-        .{ .text = &.{"done"} },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .calls = &.{toolCall("e", "edit", edit)}, .finish = .tool_calls, .prompt = "p" },
+        .{ .text = &.{"edited"}, .hold = true, .prompt = "p" },
+        .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    try harness.run("go");
+    try harness.runAndWake("go");
 
-    try testing.expect(std.mem.find(u8, resultText(harness.request(2).messages, "e"), "changed since") == null);
+    const edited = resultText(harness.script.answered(3).?.messages, "e");
+    try testing.expect(std.mem.find(u8, edited, "changed since") == null);
+    const back = harness.script.answered(4).?.messages;
     try testing.expectEqualStrings(
         try arena.print(
-            "edited\n\n[1 file you read changed since you read it: {s}. Read it again before you edit it.]",
+            "agent a ended with this reply:\n\nedited\n\n" ++
+                "[1 file you read changed since you read it: {s}. Read it again before you edit it.]",
             .{path},
         ),
-        resultText(harness.request(3).messages, "a"),
+        back[back.len - 1].event.text,
     );
 }
 
@@ -5565,7 +5584,9 @@ test "a subagent at the depth limit runs in a fresh context without the agent to
         .{
             .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
+            .prompt = "go",
         },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
         .{
             .text = &.{"let me see"},
             .calls = &.{
@@ -5573,17 +5594,18 @@ test "a subagent at the depth limit runs in a fresh context without the agent to
                 toolCall("sub-2", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}"),
             },
             .finish = .tool_calls,
+            .prompt = "find x",
         },
-        .{ .text = &.{"x is here"} },
-        .{ .text = &.{"done"} },
+        .{ .text = &.{"x is here"}, .hold = true, .prompt = "find x" },
+        .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    try harness.run("go");
+    try harness.runAndWake("go");
 
     const task = tools.agent.preamble ++ "\n\nfind x";
-    const sub = harness.request(1);
+    const sub = harness.script.answered(2).?;
     try testing.expectStringStartsWith(sub.system, "<section name=\"jig\">\nsub system\n");
     try expectMessages(&.{.{ .user = task }}, sub.messages);
     for (sub.tools) |name| try testing.expect(!std.mem.eql(u8, name, "agent"));
@@ -5600,35 +5622,29 @@ test "a subagent at the depth limit runs in a fresh context without the agent to
         },
         .{ .tool_result = .{ .call_id = "sub-1", .text = "echo yes, agent no" } },
         .{ .tool_result = .{ .call_id = "sub-2", .text = "not run: this agent cannot use the tool" } },
-    }, harness.request(2).messages);
-    const back = harness.request(3).messages;
-    try testing.expectEqualStrings("x is here", back[back.len - 1].tool_result.text);
+    }, harness.script.answered(3).?.messages);
+    const back = harness.script.answered(4).?.messages;
+    try testing.expectEqualStrings("agent call-1 ended with this reply:\n\nx is here", back[back.len - 1].event.text);
 
-    // Only the root session's reply streams to clients.
-    try testing.expectEqualSlices(
-        Tag,
-        &.{
-            .response,
-            .status,
-            .prompt_start,
-            .tool_call,
-            .tool_start,
-            .tool_call,
-            .tool_call,
-            .tool_start,
-            .tool_result,
-            .tool_result,
-            .tool_result,
-            .text_delta,
-            .status,
+    // Only the root session's replies stream to clients. The subagent's calls show under its own call.
+    harness.log.collect();
+    var replies: std.ArrayList(u8) = .empty;
+    var shown: std.ArrayList([]const u8) = .empty;
+    for (harness.log.events.items) |event| switch (event) {
+        .text_delta => |delta| try replies.appendSlice(arena, delta),
+        .tool_call => |call| {
+            if (call.parent) |parent| try testing.expectEqualStrings("call-1", parent);
+            try shown.append(arena, call.id);
         },
-        try harness.log.tags(arena),
-    );
-    const shown = harness.log.events.items[5].tool_call;
-    try testing.expectEqualStrings("call-1/sub-1", shown.id);
-    try testing.expectEqualStrings("call-1", shown.parent.?);
-    try testing.expectEqualStrings("call-1/sub-1", harness.log.events.items[8].tool_result.call_id);
-    try testing.expectEqualStrings("call-1", harness.log.events.items[10].tool_result.call_id);
+        else => {},
+    };
+    try testing.expectEqualStrings("waitingdone", replies.items);
+    std.mem.sort([]const u8, shown.items, {}, lessThanText);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "call-1", "call-1/sub-1", "call-1/sub-2" }), shown.items);
+}
+
+fn lessThanText(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.lessThan(u8, a, b);
 }
 
 test "the root agent has the prompt and tools of the default agent" {
@@ -5673,35 +5689,43 @@ test "an agent with no model of its own runs on its parent's model and level" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\",\"agent\":\"scout\"}")},
+            .calls = &.{
+                toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"scout\",\"agent\":\"scout\"}"),
+            },
             .finish = .tool_calls,
+            .prompt = "go",
         },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
         .{
-            .calls = &.{toolCall("sub-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .calls = &.{toolCall("sub-1", "agent", "{\"description\":\"d\",\"prompt\":\"deep\"}")},
             .finish = .tool_calls,
+            .prompt = "scout",
         },
-        .{ .text = &.{"deep"} },
-        .{ .text = &.{"middle"} },
-        .{ .text = &.{"done"} },
+        .{ .text = &.{"waiting"}, .prompt = "scout" },
+        .{ .text = &.{"deep"}, .hold = true, .prompt = "deep" },
+        .{ .text = &.{"middle"}, .prompt = "scout" },
+        .{ .text = &.{"done"}, .prompt = "go" },
         .{
-            .calls = &.{toolCall("call-2", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .calls = &.{toolCall("call-2", "agent", "{\"description\":\"d\",\"prompt\":\"plain\"}")},
             .finish = .tool_calls,
+            .prompt = "go",
         },
-        .{ .text = &.{"plain"} },
-        .{ .text = &.{"done"} },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"plain"}, .hold = true, .prompt = "plain" },
+        .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    try harness.run("go");
-    try testing.expectEqualStrings("narrow", harness.request(1).model);
-    try testing.expectEqualStrings("narrow", harness.request(2).model);
-    try testing.expectEqual(models.Level.low, harness.request(2).level);
+    try harness.runAndWake("go");
+    try testing.expectEqualStrings("narrow", harness.script.answered(2).?.model);
+    try testing.expectEqualStrings("narrow", harness.script.answered(4).?.model);
+    try testing.expectEqual(models.Level.low, harness.script.answered(4).?.level);
 
     _ = try harness.setModel("plain");
-    try harness.run("again");
-    try testing.expectEqualStrings("plain", harness.request(5).model);
-    try testing.expectEqualStrings("plain", harness.request(6).model);
+    try harness.runAndWake("again");
+    try testing.expectEqualStrings("plain", harness.script.answered(7).?.model);
+    try testing.expectEqualStrings("plain", harness.script.answered(9).?.model);
 }
 
 test "a choice for a subagent changes only that subagent's model" {
@@ -5736,19 +5760,21 @@ test "a choice for a subagent changes only that subagent's model" {
         .{
             .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
             .finish = .tool_calls,
+            .prompt = "go",
         },
-        .{ .calls = &.{toolCall("sub-1", "pick", "{}")}, .finish = .tool_calls },
-        .{ .text = &.{"sub done"} },
-        .{ .text = &.{"done"} },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .calls = &.{toolCall("sub-1", "pick", "{}")}, .finish = .tool_calls, .prompt = "p" },
+        .{ .text = &.{"sub done"}, .hold = true, .prompt = "p" },
+        .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
     Pick.core = harness.core;
 
-    try harness.run("go");
-    try testing.expectEqualStrings("wide", harness.request(1).model);
-    try testing.expectEqualStrings("plain", harness.request(2).model);
-    try testing.expectEqualStrings("wide", harness.request(3).model);
+    try harness.runAndWake("go");
+    try testing.expectEqualStrings("wide", harness.script.answered(2).?.model);
+    try testing.expectEqualStrings("plain", harness.script.answered(3).?.model);
+    try testing.expectEqualStrings("wide", harness.script.answered(4).?.model);
 }
 
 test "a subagent with the agent tool starts a subagent above the depth limit" {
@@ -5775,29 +5801,35 @@ test "a subagent with the agent tool starts a subagent above the depth limit" {
         .{
             .calls = &.{toolCall("call-1", "agent", "{\"description\":\"outer\",\"prompt\":\"outer\"}")},
             .finish = .tool_calls,
+            .prompt = "go",
         },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
         .{
             .calls = &.{toolCall("sub-1", "agent", "{\"description\":\"inner\",\"prompt\":\"inner\"}")},
             .finish = .tool_calls,
+            .prompt = "outer",
         },
-        .{ .text = &.{"deep"} },
-        .{ .text = &.{"middle"} },
-        .{ .text = &.{"done"} },
+        .{ .text = &.{"waiting"}, .prompt = "outer" },
+        .{ .text = &.{"deep"}, .hold = true, .prompt = "inner" },
+        .{ .text = &.{"middle"}, .prompt = "outer" },
+        .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    try harness.run("go");
-    try testing.expectEqual(5, harness.script.count());
-    try testing.expect(hasTool(harness.request(1).tools, "agent"));
-    try testing.expect(std.mem.find(u8, harness.request(1).system, "# agents") != null);
-    try expectMessages(&.{.{ .user = tools.agent.preamble ++ "\n\ninner" }}, harness.request(2).messages);
-    try testing.expect(!hasTool(harness.request(2).tools, "agent"));
-    try testing.expect(std.mem.find(u8, harness.request(2).system, "# agents") == null);
-    const middle = harness.request(3).messages;
-    try testing.expectEqualStrings("deep", middle[middle.len - 1].tool_result.text);
-    const back = harness.request(4).messages;
-    try testing.expectEqualStrings("middle", back[back.len - 1].tool_result.text);
+    try harness.runAndWake("go");
+    try testing.expectEqual(7, harness.script.count());
+    const outer = harness.script.answered(2).?;
+    try testing.expect(hasTool(outer.tools, "agent"));
+    try testing.expect(std.mem.find(u8, outer.system, "# agents") != null);
+    const inner = harness.script.answered(4).?;
+    try expectMessages(&.{.{ .user = tools.agent.preamble ++ "\n\ninner" }}, inner.messages);
+    try testing.expect(!hasTool(inner.tools, "agent"));
+    try testing.expect(std.mem.find(u8, inner.system, "# agents") == null);
+    const middle = harness.script.answered(5).?.messages;
+    try testing.expectEqualStrings("agent sub-1 ended with this reply:\n\ndeep", middle[middle.len - 1].event.text);
+    const back = harness.script.answered(6).?.messages;
+    try testing.expectEqualStrings("agent call-1 ended with this reply:\n\nmiddle", back[back.len - 1].event.text);
 }
 
 test "jig.limits.depth 0 leaves out the agent tool" {
@@ -5838,25 +5870,65 @@ test "parallel disallowed tool calls do not run in a subagent" {
     const calls = [_]ToolCall{ toolCall("sub-1", "agent", nested), toolCall("sub-2", "agent", nested) };
     var harness: Harness = undefined;
     try harness.initOptions(&.{
-        .{ .calls = &.{toolCall("call-1", "agent", task)}, .finish = .tool_calls },
-        .{ .calls = &calls, .finish = .tool_calls },
-        .{ .text = &.{"x is here"} },
-        .{ .text = &.{"done"} },
+        .{ .calls = &.{toolCall("call-1", "agent", task)}, .finish = .tool_calls, .prompt = "go" },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .calls = &calls, .finish = .tool_calls, .prompt = "find x" },
+        .{ .text = &.{"x is here"}, .hold = true, .prompt = "find x" },
+        .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    try harness.run("go");
+    try harness.runAndWake("go");
 
     try expectMessages(&.{
         .{ .user = tools.agent.preamble ++ "\n\nfind x" },
         .{ .assistant = .{ .text = "", .tool_calls = &calls } },
         .{ .tool_result = .{ .call_id = "sub-1", .text = "not run: this agent cannot use the tool" } },
         .{ .tool_result = .{ .call_id = "sub-2", .text = "not run: this agent cannot use the tool" } },
-    }, harness.request(2).messages);
+    }, harness.script.answered(3).?.messages);
 }
 
-test "parallel subagent calls run concurrently and match each result to its call" {
+test "an agent call returns at once and the subagent's reply wakes its parent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"found"}, .hold = true, .prompt = "look" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitForRunEnds(1);
+    harness.script.release();
+    try harness.log.waitForRunEnds(2);
+
+    const started = harness.script.answered(1).?.messages;
+    try testing.expectEqualStrings(
+        "[started agent a in the background; its reply comes as an event when it ends]",
+        started[started.len - 1].tool_result.text,
+    );
+    const woken = harness.script.answered(3).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent", .text = "agent a ended with this reply:\n\nfound" } },
+        woken[woken.len - 1],
+    );
+}
+
+test "parallel subagent calls run concurrently and each reply names its call" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5867,13 +5939,15 @@ test "parallel subagent calls run concurrently and match each result to its call
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .calls = &.{
-            toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"same\"}"),
-            toolCall("b", "agent", "{\"description\":\"two\",\"prompt\":\"same\"}"),
+            toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"one\"}"),
+            toolCall("b", "agent", "{\"description\":\"two\",\"prompt\":\"two\"}"),
             toolCall("c", "echo", "{}"),
-        }, .finish = .tool_calls },
-        .{ .text = &.{"answer"}, .hold = true },
-        .{ .text = &.{"answer"}, .hold = true },
-        .{ .text = &.{"done"} },
+        }, .finish = .tool_calls, .prompt = "go" },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"first"}, .hold = true, .prompt = "one" },
+        .{ .text = &.{"second"}, .hold = true, .prompt = "two" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
@@ -5881,23 +5955,75 @@ test "parallel subagent calls run concurrently and match each result to its call
     try harness.submit("go");
     // Both subagents asked before either one answered.
     for (0..5000) |_| {
-        if (harness.script.count() == 3) break;
+        if (harness.script.count() == 4) break;
         try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
     } else return error.Timeout;
-    harness.script.release();
     try harness.log.waitForRunEnds(1);
+    harness.script.release();
+    try harness.log.waitFor(.event, 2);
 
-    try expectMessages(&.{
-        .{ .user = "go" },
-        .{ .assistant = .{ .text = "", .tool_calls = &.{
-            toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"same\"}"),
-            toolCall("b", "agent", "{\"description\":\"two\",\"prompt\":\"same\"}"),
-            toolCall("c", "echo", "{}"),
-        } } },
-        .{ .tool_result = .{ .call_id = "a", .text = "answer" } },
-        .{ .tool_result = .{ .call_id = "b", .text = "answer" } },
-        .{ .tool_result = .{ .call_id = "c", .text = "echo got {}" } },
-    }, harness.request(3).messages);
+    const started = harness.script.answered(1).?.messages;
+    try testing.expectEqualStrings("echo got {}", started[started.len - 1].tool_result.text);
+    var texts: [2][]const u8 = undefined;
+    var found: usize = 0;
+    for (harness.log.events.items) |event| if (event == .event) {
+        try testing.expectEqualStrings("agent", event.event.source);
+        texts[found] = event.event.text;
+        found += 1;
+    };
+    if (std.mem.startsWith(u8, texts[0], "agent b")) std.mem.swap([]const u8, &texts[0], &texts[1]);
+    try testing.expectEqualStrings("agent a ended with this reply:\n\nfirst", texts[0]);
+    try testing.expectEqualStrings("agent b ended with this reply:\n\nsecond", texts[1]);
+}
+
+test "a subagent with running subagents ends after their replies" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"outer\",\"prompt\":\"outer\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("b", "agent", "{\"description\":\"inner\",\"prompt\":\"inner\"}")},
+            .finish = .tool_calls,
+            .prompt = "outer",
+        },
+        .{ .text = &.{"a waits"}, .prompt = "outer" },
+        .{ .text = &.{"deep"}, .hold = true, .prompt = "inner" },
+        .{ .text = &.{"a done"}, .prompt = "outer" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    for (0..5000) |_| {
+        if (harness.script.count() == 5) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    try harness.log.waitForRunEnds(1);
+    harness.script.release();
+    try harness.log.waitForRunEnds(2);
+
+    const middle = harness.script.answered(5).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent", .text = "agent b ended with this reply:\n\ndeep" } },
+        middle[middle.len - 1],
+    );
+    const back = harness.script.answered(6).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent", .text = "agent a ended with this reply:\n\na done" } },
+        back[back.len - 1],
+    );
 }
 
 test "a subagent past jig.limits.subagents does not run" {
@@ -6142,7 +6268,7 @@ test "read-only tool with interactive actions runs serially with action queue" {
     try testing.expectEqual(@as(u32, 2), state.saw_queue.load(.acquire));
 }
 
-test "interrupted subagent returns partial reply with notice and ends run" {
+test "an interrupt ends the root run and leaves its subagents running" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6153,30 +6279,32 @@ test "interrupted subagent returns partial reply with notice and ends run" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
-            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
             .finish = .tool_calls,
+            .prompt = "go",
         },
-        .{ .text = &.{"half"}, .wait_for_abort = true },
-        .{ .text = &.{"ok"} },
+        .{ .text = &.{"waiting"}, .wait_for_abort = true, .prompt = "go" },
+        .{ .text = &.{"found"}, .hold = true, .prompt = "find x" },
+        .{ .text = &.{"ok"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
     for (0..5000) |_| {
-        if (harness.script.count() == 2) break;
+        if (harness.script.count() == 3) break;
         try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
     } else return error.Timeout;
     try harness.interrupt();
     try harness.log.waitForRunEnds(1);
-
-    try testing.expectEqual(1, harness.log.count(.notice));
+    harness.script.release();
+    try harness.log.waitFor(.event, 1);
 
     try harness.run("next");
-    const sent = harness.request(2).messages;
-    try testing.expectEqualStrings(
-        "half\n\n[the user interrupted the subagent]",
-        sent[sent.len - 2].tool_result.text,
+    const sent = harness.script.answered(3).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent", .text = "agent a ended with this reply:\n\nfound" } },
+        sent[sent.len - 2],
     );
 }
 
@@ -7387,14 +7515,20 @@ test "a subagent's usage keeps the root session's context size" {
             .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
             .usage = .{ .input = 300 },
             .finish = .tool_calls,
+            .prompt = "go",
         },
-        .{ .text = &.{"found"}, .usage = .{ .input = 7 } },
-        .{ .text = &.{"done"}, .usage = .{ .input = 320 } },
+        .{ .text = &.{"waiting"}, .hold = true, .prompt = "go" },
+        .{ .text = &.{"found"}, .usage = .{ .input = 7 }, .prompt = "find x" },
+        .{ .text = &.{"done"}, .usage = .{ .input = 320 }, .prompt = "go" },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    try harness.run("go");
+    // The root's reply holds until the subagent's usage came.
+    try harness.submit("go");
+    try harness.log.waitFor(.usage, 2);
+    harness.script.release();
+    try harness.log.waitFor(.usage, 3);
 
     const reports = try harness.usage(arena);
     try testing.expectEqual(@as(usize, 3), reports.len);

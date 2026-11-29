@@ -428,8 +428,27 @@ const Calls = struct {
         self.nested.clearRetainingCapacity();
     }
 
+    /// Drops the root session's calls. Subagents' calls go on after its run ends.
+    fn endRun(self: *Calls, gpa: Allocator) void {
+        var at: usize = 0;
+        while (at < self.running.items.len) {
+            if (self.running.items[at].nested) {
+                at += 1;
+                continue;
+            }
+            var call = self.running.orderedRemove(at);
+            call.deinit(gpa);
+        }
+    }
+
+    /// The root session's newest call.
     fn newest(self: *const Calls) ?Running {
-        return self.running.last();
+        var at = self.running.items.len;
+        while (at > 0) {
+            at -= 1;
+            if (!self.running.items[at].nested) return self.running.items[at];
+        }
+        return null;
     }
 
     /// Notes a subagent's call `id` before it starts.
@@ -510,8 +529,16 @@ const Agent = struct {
     /// Null while a worker holds the session.
     session: ?*Session,
     run: ?Run = null,
-    /// Waits until a subagent's run ends. Null for the root session.
-    spawn: ?*Core.Spawn = null,
+    /// The id of the call that started it. Empty for the root.
+    id: []const u8 = "",
+    /// The agent that started it. Null for the root.
+    parent: ?*Agent = null,
+    /// How many of the subagents that it started have not ended.
+    children: u32 = 0,
+    /// Events for the model of an agent with a parent. The root's wait in
+    /// `Loop.pending_events`.
+    events: std.ArrayList(provider.Event) = .empty,
+    out_of_memory: bool = false,
 };
 
 const Streaming = struct {
@@ -734,7 +761,7 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .done => {
                 self.workers.ended();
-                self.calls.clear(self.core.gpa);
+                self.calls.endRun(self.core.gpa);
                 self.finish();
             },
             .started => {
@@ -863,6 +890,7 @@ pub fn main(core: *Core, root: *Session) void {
 fn goesOn(self: *Loop) bool {
     if (!self.ending) return true;
     if (self.running or self.functions > 0 or self.deliveries > 0 or !self.workers.idle()) return true;
+    if (self.agents.all().len > 1) return true;
     self.clients.close();
     return false;
 }
@@ -1162,8 +1190,8 @@ fn interrupt(self: *Loop) bool {
     if (!self.running and self.functions == 0) return false;
     if (self.functions > 0) if (core.caller) |caller| caller.stop(caller.ctx);
     if (self.running) {
-        self.abortAll();
-        self.interruptRun();
+        core.root.abort.set(core.io);
+        self.interruptOne(self.agents.root());
     }
     return true;
 }
@@ -1283,11 +1311,11 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
     }
 }
 
-/// Whether a prompt runs or waits, or a job runs. A new core cannot go on
-/// with them.
+/// Whether a prompt runs or waits, or a job or a subagent runs. A new core
+/// cannot go on with them.
 fn busy(self: *Loop) bool {
     const jobs_run = if (self.core.jobs) |jobs| jobs.running() > 0 else false;
-    return self.running or self.queued.items.len > 0 or jobs_run;
+    return self.running or self.queued.items.len > 0 or jobs_run or self.agents.all().len > 1;
 }
 
 /// Replaces the core, or tells why it cannot.
@@ -1729,49 +1757,141 @@ fn beginRun(self: *Loop, prompts: Core.Prompts) void {
 
 /// Takes ownership of `self.held` and `prompts`.
 fn addInput(self: *Loop, prompts: Core.Prompts) !void {
-    self.addEvents() catch |err| {
+    self.addEvents(self.agents.root()) catch |err| {
         for (prompts.items()) |prompt| self.core.gpa.free(prompt);
         return err;
     };
     try self.agents.root().session.?.addPrompts(prompts.items());
 }
 
-/// Adds events to the root session's history.
-fn addEvents(self: *Loop) !void {
+/// Adds the events that wait for `agent` to its session's history.
+fn addEvents(self: *Loop, agent: *Agent) !void {
     const gpa = self.core.gpa;
-    defer self.pending_events.clearRetainingCapacity();
-    for (self.pending_events.items, 0..) |event, index| {
-        self.agents.root().session.?.addEvent(event) catch |err| {
-            for (self.pending_events.items[index + 1 ..]) |rest| rest.deinit(gpa);
+    const waiting = self.eventsFor(agent);
+    defer waiting.clearRetainingCapacity();
+    for (waiting.items, 0..) |event, index| {
+        agent.session.?.addEvent(event) catch |err| {
+            for (waiting.items[index + 1 ..]) |rest| rest.deinit(gpa);
             return err;
         };
     }
 }
 
-/// Drives a subagent's run until it ends, then wakes `spawn`.
-fn startChild(self: *Loop, spawn: *Core.Spawn) void {
-    if (self.core.root.abort.isSet()) return endSpawn(spawn, .done);
-    if (self.agents.all().len - 1 >= self.core.limits.subagents) return endSpawn(spawn, .full);
-    const gpa = self.core.gpa;
-    const child = gpa.create(Agent) catch return endSpawn(spawn, .out_of_memory);
-    child.* = .{
-        .session = spawn.session,
-        .run = .{ .max_retries = self.core.retry.max_retries },
-        .spawn = spawn,
-    };
-    self.agents.add(child) catch {
-        gpa.destroy(child);
-        return endSpawn(spawn, .out_of_memory);
-    };
-    child.session.?.run_context = .{ .waited = null, .prompt_arena = .init(gpa) };
-    child.session.?.out = self.ownSink();
-    _ = self.advance(child, null);
+fn eventsFor(self: *Loop, agent: *Agent) *std.ArrayList(provider.Event) {
+    return if (agent.parent == null) &self.pending_events else &agent.events;
 }
 
-fn endSpawn(spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) void {
-    const io = spawn.session.core.io;
+/// Takes the session of `spawn` and starts its run. Its reply wakes the
+/// agent that started it.
+fn startChild(self: *Loop, spawn: *Core.Spawn) void {
+    const core = self.core;
+    if (self.stopping) return answerSpawn(core, spawn, .stopping);
+    if (self.agents.all().len - 1 >= core.limits.subagents) return answerSpawn(core, spawn, .full);
+    const session = spawn.session;
+    const child = core.gpa.create(Agent) catch return answerSpawn(core, spawn, .out_of_memory);
+    const id = session.parent.?;
+    const parent_id = if (std.mem.findScalarLast(u8, id, '/')) |slash| id[0..slash] else "";
+    child.* = .{ .session = session, .id = id, .parent = self.findAgent(parent_id) };
+    self.agents.add(child) catch {
+        core.gpa.destroy(child);
+        return answerSpawn(core, spawn, .out_of_memory);
+    };
+    child.parent.?.children += 1;
+    answerSpawn(core, spawn, .started);
+    self.runChild(child);
+}
+
+fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) void {
     spawn.outcome = outcome;
-    spawn.ended.set(io);
+    spawn.answered.set(core.io);
+}
+
+/// The agent with the id `id`, or the root when no other agent has it.
+fn findAgent(self: *Loop, id: []const u8) *Agent {
+    for (self.agents.all()) |agent| {
+        if (std.mem.eql(u8, agent.id, id)) return agent;
+    }
+    return self.agents.root();
+}
+
+fn runChild(self: *Loop, agent: *Agent) void {
+    const gpa = self.core.gpa;
+    const session = agent.session.?;
+    agent.run = .{ .max_retries = self.core.retry.max_retries };
+    session.run_context = .{ .waited = null, .prompt_arena = .init(gpa) };
+    session.out = self.ownSink();
+    _ = self.advance(agent, null);
+}
+
+/// Runs an agent again for the events that wait for it, or ends it once its
+/// run and the agents that it started ended. Not for the root.
+fn settle(self: *Loop, agent: *Agent) void {
+    assert(agent.parent != null);
+    if (agent.run != null) return;
+    const goes_on = !self.stopping and !agent.out_of_memory and !agent.session.?.abort.isSet();
+    if (goes_on and agent.events.items.len > 0) return self.runChild(agent);
+    if (agent.children > 0) return;
+    self.endChild(agent);
+}
+
+fn endChild(self: *Loop, agent: *Agent) void {
+    const gpa = self.core.gpa;
+    const parent = agent.parent.?;
+    const reply: ?provider.Event = if (self.stopping) null else replyEvent(gpa, agent) catch reply: {
+        self.sendNotice(.err, "out of memory; the reply of a subagent was lost");
+        break :reply null;
+    };
+    for (agent.events.items) |event| event.deinit(gpa);
+    agent.events.deinit(gpa);
+    self.agents.remove(agent);
+    agent.session.?.destroy();
+    gpa.destroy(agent);
+    parent.children -= 1;
+    if (reply) |event| return self.wakeAgent(parent, event);
+    if (parent.parent != null) self.settle(parent);
+}
+
+/// Gives `event` to the model of `agent`. Takes ownership of it.
+fn wakeAgent(self: *Loop, agent: *Agent, event: provider.Event) void {
+    if (agent.parent == null) return self.wake(event);
+    agent.events.append(self.core.gpa, event) catch {
+        event.deinit(self.core.gpa);
+        self.sendNotice(.err, "out of memory; the reply of a subagent was lost");
+    };
+    self.settle(agent);
+}
+
+/// The event that tells the parent of `agent` that it ended, with its last reply.
+fn replyEvent(gpa: Allocator, agent: *const Agent) Allocator.Error!provider.Event {
+    const session = agent.session.?;
+    var reply: []const u8 = "";
+    var index = session.history.items.len;
+    while (index > 0) {
+        index -= 1;
+        switch (session.history.items[index]) {
+            .assistant => |said| if (std.mem.trim(u8, said.text, &std.ascii.whitespace).len > 0) {
+                reply = std.mem.trim(u8, said.text, &std.ascii.whitespace);
+                break;
+            },
+            else => {},
+        }
+    }
+    const ending: []const u8 = if (agent.out_of_memory)
+        "the subagent ran out of memory"
+    else if (session.abort.isSet())
+        "the subagent was stopped"
+    else
+        session.problem.items;
+    const call_id = session.parent.?;
+    const id = if (std.mem.findScalarLast(u8, call_id, '/')) |slash| call_id[slash + 1 ..] else call_id;
+    const said = if (reply.len > 0)
+        try gpa.print("agent {s} ended with this reply:\n\n{s}", .{ id, reply })
+    else
+        try gpa.print("agent {s} ended with no reply", .{id});
+    defer gpa.free(said);
+    const text = if (ending.len > 0) try gpa.print("{s}\n\n[{s}]", .{ said, ending }) else try gpa.dupe(u8, said);
+    errdefer gpa.free(text);
+    return .{ .source = try gpa.dupe(u8, "agent"), .text = text };
 }
 
 const Step = union(enum) {
@@ -1821,9 +1941,7 @@ fn execute(self: *Loop, agent: *Agent, commands: []const Run.Command) ?Step {
                 agent.session.?.addPrompts(self.takeQueued().items()) catch return .{ .next = .out_of_memory };
             }
         },
-        .add_events => if (agent == self.agents.root()) {
-            self.addEvents() catch return .{ .next = .out_of_memory };
-        },
+        .add_events => self.addEvents(agent) catch return .{ .next = .out_of_memory },
         .end => |outcome| {
             self.endRun(agent, outcome);
             return .ended;
@@ -2004,8 +2122,8 @@ fn workerAnswered(self: *Loop, agent: *Agent, event: Run.Event) void {
         if (!self.advance(agent, .interrupt)) return;
     }
     var next = event;
-    if (agent == self.agents.root() and next == .streamed and next.streamed == .finished) {
-        next.streamed.finished.events_pending = self.pending_events.items.len > 0;
+    if (next == .streamed and next.streamed == .finished) {
+        next.streamed.finished.events_pending = self.eventsFor(agent).items.len > 0;
     }
     _ = self.advance(agent, next);
 }
@@ -2039,13 +2157,9 @@ fn endRun(self: *Loop, agent: *Agent, outcome: Run.Outcome) void {
     agent.run = null;
     agent.session.?.release();
     agent.session.?.out = null;
-    if (agent.spawn) |spawn| {
-        self.agents.remove(agent);
-        core.gpa.destroy(agent);
-        return endSpawn(spawn, switch (outcome) {
-            .done => .done,
-            .out_of_memory => .out_of_memory,
-        });
+    if (agent.parent != null) {
+        if (outcome == .out_of_memory) agent.out_of_memory = true;
+        return self.settle(agent);
     }
     if (outcome == .out_of_memory) self.sendNotice(.err, "out of memory");
     self.streaming.clear(core.gpa);

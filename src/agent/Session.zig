@@ -68,6 +68,62 @@ out: ?ClientSink = null,
 run_context: ?RunContext = null,
 /// The calls that run now.
 batch: ?Batch = null,
+/// Memory that lasts as long as the session, such as its agent and `parent`.
+memory: std.heap.ArenaAllocator,
+
+pub const Options = struct {
+    /// The call that starts the session.
+    call_id: []const u8,
+    /// How many agents sit above the session's agent.
+    depth: u32,
+    quiet: bool,
+    agent: agents.Definition,
+    selection: Core.Selection,
+    /// The first prompt.
+    task: []const u8,
+};
+
+/// Starts the session of an agent that the call `options.call_id` started,
+/// and adds it to the core's sessions. `destroy` frees it.
+pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
+    const gpa = core.gpa;
+    const self = try gpa.create(Session);
+    errdefer gpa.destroy(self);
+    self.* = .{
+        .core = core,
+        .selection = options.selection,
+        .depth = options.depth,
+        .quiet = options.quiet,
+        .seen = .init(gpa, core.cwd),
+        .memory = .init(gpa),
+    };
+    errdefer self.deinit();
+    const memory = self.memory.allocator();
+    self.parent = try memory.dupe(u8, options.call_id);
+    const agent = try memory.create(agents.Definition);
+    agent.* = try options.agent.dupe(memory);
+    self.agent = agent;
+    if (core.session_dir) |dir| self.createFile(dir);
+    try self.addPrompt(try gpa.dupe(u8, options.task));
+    core.status_lock.lockUncancelable(core.io);
+    defer core.status_lock.unlock(core.io);
+    try core.sessions.append(gpa, self);
+    return self;
+}
+
+/// Takes a session that `create` started out of the core's sessions and
+/// frees it.
+pub fn destroy(self: *Session) void {
+    const core = self.core;
+    {
+        core.status_lock.lockUncancelable(core.io);
+        defer core.status_lock.unlock(core.io);
+        const index = std.mem.findScalar(*Session, core.sessions.items, self).?;
+        _ = core.sessions.orderedRemove(index);
+    }
+    self.deinit();
+    core.gpa.destroy(self);
+}
 
 pub fn deinit(self: *Session) void {
     const gpa = self.core.gpa;
@@ -76,6 +132,7 @@ pub fn deinit(self: *Session) void {
     self.problem.deinit(gpa);
     self.seen.deinit();
     self.useFile(null);
+    self.memory.deinit();
     self.* = undefined;
 }
 
@@ -147,10 +204,20 @@ pub fn keep(self: *Session, written: journal.Journal.Error!void) void {
     };
 }
 
-/// Adds an event to the history. Frees it when it cannot.
-pub fn addEvent(self: *Session, event: provider.Event) !void {
-    self.history.append(self.core.gpa, .{ .event = event }) catch |err| {
-        event.deinit(self.core.gpa);
+/// Adds an event to the history. Frees it when it cannot. A note at the end
+/// of its text tells the model which files that it read changed.
+pub fn addEvent(self: *Session, given: provider.Event) !void {
+    const gpa = self.core.gpa;
+    var event = given;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const note = self.seen.check(arena_state.allocator(), self.core.io) catch null;
+    if (note) |text| if (gpa.print("{s}\n\n{s}", .{ event.text, text })) |noted| {
+        gpa.free(event.text);
+        event.text = noted;
+    } else |_| {};
+    self.history.append(gpa, .{ .event = event }) catch |err| {
+        event.deinit(gpa);
         return err;
     };
     if (self.recorder()) |session_file| self.keep(session_file.event(event.source, event.text));
@@ -1254,6 +1321,7 @@ test "onState replaces an earlier state without leaking it" {
         .core = &fake_agent,
         .seen = .init(testing.allocator, ""),
         .selection = undefined,
+        .memory = undefined,
     };
     defer session.seen.deinit();
     var stream: Stream = .{

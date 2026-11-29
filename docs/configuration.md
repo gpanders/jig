@@ -325,7 +325,7 @@ The system prompt lists each skill's name and description. The model reads `SKIL
 
 ### Subagents
 
-The model starts a subagent with the `agent` tool. A subagent starts with the given prompt and an empty conversation, runs until it replies, and returns its last reply as the tool result. Consecutive `agent` calls in one reply run in parallel. `esc` interrupts active subagents. An agent can start subagents when its tools include `agent` and it is above the depth limit.
+The model starts a subagent with the `agent` tool. The call returns at once. The subagent runs in the background. It starts with the given prompt and an empty conversation. When it ends, its last reply comes to the agent that started it as an event. The event starts a run if that agent is idle. An agent does not end while the subagents that it started still run. Several subagents run at the same time. `esc` interrupts only the root agent's run. Subagents keep running. Jig refuses a restart or a session switch while a subagent runs. An agent can start subagents when its tools include `agent` and it is above the depth limit.
 
 Define a subagent as a Markdown file (maximum 256 KiB), such as `.agents/agents/reviewer.md`:
 
@@ -350,7 +350,7 @@ All fields except `name` and `description` are optional. An agent that leaves on
 
 Jig provides one built-in agent named `default` with the base prompt and all session tools. The session runs it as the root agent. The `agent` tool starts it when a call names no agent. Define an agent named `default` to change it. Its fields then apply to the root agent. It needs no description. Its `model` and `thinking` set the model and level that a new session starts with. A model picked while the session runs replaces them. A switch to a session in another directory uses that directory's `default` when the session has no saved model and level.
 
-The `agent` tool puts a short text before each task. The text tells the subagent that another agent started it and that its last reply is the result.
+The `agent` tool puts a short text before each task. The text tells the subagent that another agent started it and that the other agent sees only its last reply.
 
 `jig.agents` sets agents by name in `init.lua`. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field in `jig.agents` overrides that field in the agent's file or in the built-in agent. A `tools` list of only `+name` and `-name` entries changes the file's list instead. A name with no file adds an agent, which needs a `description`.
 

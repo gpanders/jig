@@ -1,5 +1,5 @@
-//! The `agent` tool: it starts an agent that does one task with a fresh
-//! context and answers with its last reply.
+//! The `agent` tool: it starts an agent in the background that does one task
+//! with a fresh context. Its last reply comes back as an event.
 
 const std = @import("std");
 const tools = @import("../tools.zig");
@@ -20,7 +20,7 @@ pub const preamble =
     \\with what it needs: the answer, what you changed, and what is still open.
 ;
 
-/// Runs a subagent until it answers. A UI shows nothing of its run when it
+/// Starts a subagent in the background. A UI shows nothing of its run when it
 /// shows nothing of the call `call_id`, which `hidden` tells. `depth` is the
 /// depth of the agent that made the call, and `parent` tells its agent, model
 /// and level. The result points into `arena`.
@@ -75,9 +75,10 @@ pub const Agents = struct {
     }
 };
 const description =
-    \\Start a subagent that does one task with a fresh context and returns its
-    \\last reply. It sees none of this conversation, only the prompt. Several
-    \\calls of agent in one reply run at the same time.
+    \\Start a subagent in the background that does one task with a fresh
+    \\context. It sees none of this conversation, only the prompt. The call
+    \\returns at once. The subagent's last reply comes as an event when it
+    \\ends. Subagents run at the same time.
 ;
 
 const guidelines: []const []const u8 = &.{
@@ -85,6 +86,8 @@ const guidelines: []const []const u8 = &.{
         "parts of the work do not depend on each other. Call agent several times in one reply to run them at the " ++
         "same time.",
     "Say in the prompt all that the subagent needs: the goal, the files and what to return.",
+    "Do other work while subagents run, or end your reply to wait. Each reply comes as an event that names the " ++
+        "call that started the subagent. Do not do the work of a subagent that still runs.",
     "The section Agents lists the agents you can start.",
 };
 
