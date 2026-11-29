@@ -2353,10 +2353,11 @@ fn askBeforeEnd(self: *Loop, agent: *Agent) bool {
         if (core.root.abort.isSet() or self.stopping) return false;
     } else if (!self.mayRunAgain(agent)) return false;
     if (agent.continues >= max_continues) {
-        var text: [128]u8 = undefined;
-        const fmt = "before_run_end hooks continued the run{s}{s} {d} times in a row, so it ends";
-        const of = if (agent.parent == null) "" else " of agent ";
-        self.sendNotice(.info, std.mem.print(&text, fmt, .{ of, agent.id, max_continues }) catch unreachable);
+        const msg = std.fmt.comptimePrint(
+            "before_run_end hooks continued a run {d} times in a row, so it ends",
+            .{max_continues},
+        );
+        self.sendNotice(.info, msg);
         return false;
     }
     const run = agent.session.?.metadata();

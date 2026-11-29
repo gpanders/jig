@@ -8208,6 +8208,9 @@ test "prompts queued during the last reply of a run continue the run" {
 const Continuer = struct {
     left: std.atomic.Value(u32),
     calls: std.atomic.Value(u32) = .init(0),
+    /// The id of the only agent whose runs it continues. Null continues
+    /// the runs of every agent.
+    agent: ?[]const u8 = null,
 
     fn hook(self: *Continuer) Hook {
         return .{ .name = "continuer", .ctx = self, .before_run_end = beforeEnd };
@@ -8216,10 +8219,11 @@ const Continuer = struct {
     fn beforeEnd(
         ctx: ?*anyopaque,
         _: std.mem.Allocator,
-        _: tools.Context.Metadata,
+        run: tools.Context.Metadata,
         _: *Diagnostics,
     ) anyerror!?[]const u8 {
         const self: *Continuer = @ptrCast(@alignCast(ctx.?));
+        if (self.agent) |only| if (!std.mem.eql(u8, only, run.agent_id.?)) return null;
         _ = self.calls.fetchAdd(1, .monotonic);
         if (self.left.load(.monotonic) == 0) return null;
         _ = self.left.fetchSub(1, .monotonic);
@@ -8266,25 +8270,61 @@ test "a before_run_end hook continues the run with its prompt" {
     try testing.expect(shown);
 }
 
-test "before_run_end hooks continue a run a limited number of times in a row" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var counts: RunCounts = .{};
-    var continuer: Continuer = .{ .left = .init(1000) };
-    const registry = try continuingRegistry(arena, &counts, &continuer);
-    var options = testOptions(&.{});
-    options.registry = &registry;
-    const replies: [Loop.max_continues + 1]Scripted.Step = @splat(.{ .text = &.{"more"} });
-    var harness: Harness = undefined;
-    try harness.initOptions(&replies, options);
-    defer harness.deinit();
+test "before_run_end hooks continue any agent's run a limited number of times in a row" {
+    const call: Scripted.Step = .{
+        .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+        .finish = .tool_calls,
+        .prompt = "go",
+    };
+    const looks: [Loop.max_continues + 1]Scripted.Step = @splat(.{ .text = &.{"more"}, .prompt = "find x" });
+    const goes: [Loop.max_continues + 1]Scripted.Step = @splat(.{ .text = &.{"more"}, .prompt = "go" });
+    const waits: [2]Scripted.Step = .{
+        .{ .text = &.{"waiting"}, .hold = true, .prompt = "go" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    };
+    const Case = struct { agent: ?[]const u8, steps: []const Scripted.Step };
+    const cases = [_]Case{
+        .{ .agent = null, .steps = &goes },
+        .{ .agent = "1", .steps = &(.{call} ++ looks ++ waits) },
+    };
+    for (cases) |case| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        var kinds: tools.agent.Agents = .{};
+        var continuer: Continuer = .{ .left = .init(1000) };
+        var builder: Registry.Builder = try .init(arena_state.allocator());
+        try builder.register(kinds.tool());
+        try builder.hook(continuer.hook());
+        const registry = builder.registry();
+        var options = testOptions(&.{});
+        options.registry = &registry;
+        var harness: Harness = undefined;
+        try harness.initOptions(case.steps, options);
+        defer harness.deinit();
+        kinds.spawner = harness.core.spawner();
+        continuer.agent = case.agent orelse harness.core.root.agentId();
 
-    try harness.run("go");
-    try testing.expectEqual(replies.len, harness.script.requests.items.len);
-    try testing.expectEqual(1, counts.ends.load(.monotonic));
-    try testing.expectEqual(Loop.max_continues, continuer.calls.load(.monotonic));
-    try testing.expectEqual(1, harness.log.count(.notice));
+        try harness.submit("go");
+        if (case.agent != null) try harness.log.waitFor(.agent_end, 1);
+        harness.script.release();
+        try harness.log.waitForRunEnds(1);
+
+        try testing.expectEqual(case.steps.len, harness.script.count());
+        try testing.expectEqual(Loop.max_continues, continuer.calls.load(.monotonic));
+        try testing.expectEqual(1, harness.log.count(.notice));
+        try testing.expectEqualStrings(
+            "before_run_end hooks continued a run 8 times in a row, so it ends",
+            firstNotice(&harness.log).?,
+        );
+    }
+}
+
+fn firstNotice(log: *EventLog) ?[]const u8 {
+    for (log.events.items) |event| switch (event) {
+        .notice => |notice| return notice.text,
+        else => {},
+    };
+    return null;
 }
 
 test "an interrupted run ends without the before_run_end hooks" {
