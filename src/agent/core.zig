@@ -182,6 +182,8 @@ pub const Core = struct {
         action_ended,
         /// A handler of a dialog handled its reply.
         delivered,
+        /// Tests read the run state of an agent.
+        inspect: *Loop.Inspect,
         /// The connection `serial` closed. The loop sets `forgotten` once
         /// it holds no reference to it.
         disconnected: struct { serial: u32, forgotten: *std.Io.Event },
@@ -748,6 +750,7 @@ pub const Core = struct {
             .dialog_close, .catalog, .models, .compacting => {},
             .action_ended, .delivered, .stale, .marked => {},
             .disconnected => |closed| closed.forgotten.set(self.io),
+            .inspect => |seen| seen.done.set(self.io),
         };
         self.bindings.changed = null;
         if (self.vars) |vars| vars.changed = null;
@@ -1787,6 +1790,14 @@ const Harness = struct {
     }
 
     /// Submits a prompt and waits until the core answers.
+    /// The run state of the agent `id`, as the loop holds it now.
+    fn inspect(self: *Harness, id: []const u8) Loop.Inspect {
+        var seen: Loop.Inspect = .{ .agent = id };
+        self.core.events.putUncancelable(testing.io, .{ .inspect = &seen }) catch unreachable;
+        seen.done.waitUncancelable(testing.io);
+        return seen;
+    }
+
     fn submit(self: *Harness, prompt: []const u8) !void {
         self.log.collect();
         const answered = self.log.count(.response);
@@ -6471,6 +6482,44 @@ test "read-only tool with interactive actions runs serially with action queue" {
 
     try testing.expect(!state.overlapped.load(.acquire));
     try testing.expectEqual(@as(u32, 2), state.saw_queue.load(.acquire));
+}
+
+test "each agent holds the state of its own run" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena_state.allocator(), &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"look\",\"prompt\":\"look\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"half"}, .hold = true, .prompt = "look" },
+        .{ .text = &.{"ok"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitForRunEnds(1);
+    for (0..10_000) |_| {
+        if (harness.script.count() == 3) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+
+    const child = harness.inspect("1");
+    try testing.expect(child.running);
+    try testing.expect(child.started);
+    const root = harness.inspect(harness.core.root.agentId());
+    try testing.expect(!root.running);
+    try testing.expect(!root.started);
+    harness.script.release();
+    try harness.log.waitForRunEnds(2);
 }
 
 test "an interrupt ends the run of any agent and leaves the agents below it running" {

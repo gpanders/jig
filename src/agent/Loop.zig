@@ -35,17 +35,10 @@ problems: Problems,
 /// The connection that gets the response to a restart. The restart runs
 /// once that response went to its UI.
 restarting: ?u32 = null,
-/// Active prompt run or compaction.
-running: bool = false,
-/// When the run that the UI shows started, in Unix milliseconds. Null
-/// while idle.
-run_started_ms: ?i64 = null,
 /// Every agent of the tree, the root first.
 agents: Agents = undefined,
 /// The root session's reply so far, as sent to the UI, for a replay.
 streaming: Streaming = .{},
-/// A worker writes a summary.
-compacting: bool = false,
 stopping: bool = false,
 /// The core stops. The loop ends once its work ended.
 ending: bool = false,
@@ -62,8 +55,6 @@ custom_actions: []actions.Available = &.{},
 open_dialogs: Dialogs = .{},
 /// The activity that the last status reported.
 reported: ?Reported = null,
-/// The text of the activity of the run, as a tool set it. Null for "Working".
-activity_text: ?[]const u8 = null,
 catalog: Core.CatalogState = .idle,
 
 /// How many times in a row `before_run_end` hooks can continue a run.
@@ -547,6 +538,14 @@ pub const Agent = struct {
     in_hooks: bool = false,
     /// How many times in a row `before_run_end` hooks continued its run.
     continues: u8 = 0,
+    /// It runs or compacts.
+    running: bool = false,
+    /// When its run started, in Unix milliseconds. Null while idle.
+    run_started_ms: ?i64 = null,
+    /// A worker writes its summary.
+    compacting: bool = false,
+    /// The text of its run's activity, as a tool set it. Null for "Working".
+    activity_text: ?[]const u8 = null,
 
     /// What UIs learn of a subagent. Borrows from it.
     fn describe(self: *const Agent) protocol.Agent {
@@ -848,15 +847,16 @@ pub fn main(core: *Core, root: *Session) void {
                 if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
             },
             .activity => |text| {
-                if (!self.running or text.len == 0) {
-                    self.setActivityText(null);
+                const shown = self.agents.root();
+                if (!shown.running or text.len == 0) {
+                    self.setActivityText(shown, null);
                     core.gpa.free(text);
                 } else {
-                    self.setActivityText(text);
+                    self.setActivityText(shown, text);
                 }
             },
             .compacting => |now| {
-                self.compacting = now;
+                self.agents.root().compacting = now;
                 self.showActivity();
             },
             .models => |list| {
@@ -867,6 +867,7 @@ pub fn main(core: *Core, root: *Session) void {
                 self.catalog = state;
                 self.showActivity();
             },
+            .inspect => |seen| self.inspect(seen),
             .trigger => |name| {
                 defer core.gpa.free(name);
                 _ = self.runNamedAction(name, "");
@@ -902,7 +903,7 @@ pub fn main(core: *Core, root: *Session) void {
     self.calls.deinit(core.gpa);
     for (root_agent.events.items) |event| event.deinit(core.gpa);
     root_agent.events.deinit(core.gpa);
-    if (self.activity_text) |text| core.gpa.free(text);
+    if (root_agent.activity_text) |text| core.gpa.free(text);
     self.clients.deinit(core.gpa);
 }
 
@@ -910,7 +911,7 @@ pub fn main(core: *Core, root: *Session) void {
 /// waits for ended.
 fn shouldContinue(self: *Loop) bool {
     if (!self.ending) return true;
-    if (self.running or self.functions > 0 or self.deliveries > 0 or !self.workers.idle()) return true;
+    if (self.anyRuns() or self.functions > 0 or self.deliveries > 0 or !self.workers.idle()) return true;
     if (self.agents.all().len > 1) return true;
     self.clients.close();
     return false;
@@ -950,20 +951,44 @@ fn resyncSubscriber(self: *Loop, serial: u32) void {
     self.replayTo(peer);
 }
 
+/// A copy of the run state of the agent `agent`, for tests.
+pub const Inspect = struct {
+    agent: []const u8,
+    running: bool = false,
+    started: bool = false,
+    done: std.Io.Event = .unset,
+};
+
+fn inspect(self: *Loop, seen: *Inspect) void {
+    defer seen.done.set(self.core.io);
+    const agent = self.agentWith(seen.agent) orelse return;
+    seen.running = agent.running;
+    seen.started = agent.run_started_ms != null;
+}
+
+/// Whether any agent runs or compacts.
+fn anyRuns(self: *const Loop) bool {
+    for (self.agents.all()) |agent| {
+        if (agent.running) return true;
+    }
+    return false;
+}
+
 /// Takes ownership of `text` and displays it instead of "Working".
-fn setActivityText(self: *Loop, text: ?[]const u8) void {
-    if (self.activity_text) |old| self.core.gpa.free(old);
-    self.activity_text = text;
+fn setActivityText(self: *Loop, agent: *Agent, text: ?[]const u8) void {
+    if (agent.activity_text) |old| self.core.gpa.free(old);
+    agent.activity_text = text;
     self.showActivity();
 }
 
 /// Sends the status when the activity changed.
 fn showActivity(self: *Loop) void {
+    const root = self.agents.root();
     const wanted: ?protocol.Activity = switch (self.catalog) {
         .loading => |progress| .{ .text = "Downloading model catalog", .progress = progress },
-        .idle => if (self.compacting) .{
+        .idle => if (root.compacting) .{
             .text = "Compacting",
-        } else if (self.running) .{ .text = self.activity_text orelse "Working" } else null,
+        } else if (root.running) .{ .text = root.activity_text orelse "Working" } else null,
     };
     const next: ?Reported = if (wanted) |activity| .from(activity) else null;
     if (Reported.same(self.reported, next)) return;
@@ -978,7 +1003,7 @@ fn sendStatus(self: *Loop) void {
 
 fn status(self: *Loop) error{OutOfMemory}!protocol.Status {
     var now: protocol.Status = .{ .blocked = self.open_dialogs.blocked() };
-    if (self.run_started_ms) |ms| now.run = .{ .started_ms = ms };
+    if (self.agents.root().run_started_ms) |ms| now.run = .{ .started_ms = ms };
     if (self.reported) |*shown| {
         now.activity = .{ .text = try self.core.gpa.dupe(u8, shown.text()), .progress = shown.progress };
     }
@@ -1024,10 +1049,10 @@ fn describeAgents(self: *Loop) Allocator.Error![]const protocol.Agent {
     return list;
 }
 
-/// Tells the UI that a run started now.
-fn showRun(self: *Loop) void {
+/// Tells the UI that a run of `agent` started now.
+fn showRun(self: *Loop, agent: *Agent) void {
     const now = std.Io.Clock.real.now(self.core.io).toMilliseconds();
-    self.run_started_ms = now;
+    agent.run_started_ms = now;
     self.sendStatus();
 }
 
@@ -1132,7 +1157,7 @@ fn coreAvailable(self: *Loop, buffer: []actions.Available) []const actions.Avail
         buffer[count] = actions.recall;
         count += 1;
     }
-    buffer[count] = if (self.running or self.functions > 0) actions.interrupt else actions.compact;
+    buffer[count] = if (self.agents.root().running or self.functions > 0) actions.interrupt else actions.compact;
     count += 1;
     return buffer[0..count];
 }
@@ -1214,7 +1239,7 @@ fn runAction(self: *Loop, name: []const u8, args_json: []const u8) bool {
         return true;
     }
     if (std.mem.eql(u8, name, actions.compact.name)) {
-        if (self.running or self.stopping or self.selection().isNone()) return false;
+        if (self.agents.root().running or self.stopping or self.selection().isNone()) return false;
         return self.startCompact(args_json);
     }
     const call = self.calls.newest() orelse return false;
@@ -1372,7 +1397,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
 /// cannot go on with them.
 fn busy(self: *Loop) bool {
     const jobs_run = if (self.core.jobs) |jobs| jobs.running() > 0 else false;
-    return self.running or self.agents.root().queued.items.len > 0 or jobs_run or self.agents.all().len > 1;
+    return self.anyRuns() or self.agents.root().queued.items.len > 0 or jobs_run or self.agents.all().len > 1;
 }
 
 /// Replaces the core, or tells why it cannot.
@@ -1765,9 +1790,10 @@ fn wake(self: *Loop, event: provider.Event) void {
 /// wait while the answer to a restart is on its way, so the restart finds
 /// the core idle.
 fn wakeHeld(self: *Loop) void {
-    if (self.agents.root().events.items.len == 0 or self.running or self.agents.root().waiting_for_user) return;
+    const root = self.agents.root();
+    if (root.events.items.len == 0 or root.running or root.waiting_for_user) return;
     if (self.restarting != null or self.selection().isNone()) return;
-    self.showRun();
+    self.showRun(root);
     self.startRun(self.agents.root(), .{}, false);
 }
 
@@ -1779,12 +1805,11 @@ fn startRun(self: *Loop, agent: *Agent, prompts: Core.Prompts, continues: bool) 
     const session = agent.session.?;
     agent.abort.reset();
     session.run_context = .{ .waited = null, .prompt_arena = .init(core.gpa) };
-    if (showsLive(agent)) {
-        self.setActivityText(null);
-        self.running = true;
-        self.publish();
-        self.showActivity();
-    }
+    if (agent.run_started_ms == null) self.showRun(agent);
+    self.setActivityText(agent, null);
+    agent.running = true;
+    self.publish();
+    self.showActivity();
     if (!continues) agent.continues = 0;
     if (!continues and core.registry.hasRunStart()) {
         if (self.workers.start(core.io, workStart, .{ core, agent, session.metadata() })) {
@@ -1896,17 +1921,13 @@ fn settle(self: *Loop, agent: *Agent) void {
         self.returnQueued(agent);
         agent.waiting_for_user = true;
     }
-    if (showsLive(agent)) {
-        self.running = false;
-        self.setActivityText(null);
-    }
+    agent.running = false;
+    self.setActivityText(agent, null);
     if (self.nextInput(agent)) |prompts| return self.startRun(agent, prompts, false);
-    if (showsLive(agent)) {
-        self.run_started_ms = null;
-        self.sendStatus();
-        self.showActivity();
-        self.publish();
-    }
+    agent.run_started_ms = null;
+    self.sendStatus();
+    self.showActivity();
+    self.publish();
     // TODO(jig-core-loop T-21): not the final design. A parent is to reap
     // its children, so that it can send them follow-up prompts. Until then
     // a subagent ends once it is idle and the agents that it started ended.
@@ -1924,6 +1945,7 @@ fn endChild(self: *Loop, agent: *Agent) void {
     agent.events.deinit(gpa);
     self.send(agent.end.?);
     self.agents.remove(agent);
+    assert(agent.activity_text == null);
     agent.session.?.destroy();
     gpa.destroy(agent);
     parent.children -= 1;
@@ -2318,8 +2340,9 @@ fn sendOwn(ctx: *anyopaque, message: protocol.Message) bool {
 }
 
 fn startCompact(self: *Loop, args_json: []const u8) bool {
-    assert(!self.running);
-    assert(self.agents.root().session.?.run_context == null);
+    const root = self.agents.root();
+    assert(!root.running);
+    assert(root.session.?.run_context == null);
     const core = self.core;
     const Args = struct { instructions: []const u8 = "" };
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
@@ -2338,11 +2361,11 @@ fn startCompact(self: *Loop, args_json: []const u8) bool {
         .prompt_arena = .init(core.gpa),
         .instructions = instructions,
     };
-    self.showRun();
-    self.running = true;
+    self.showRun(root);
+    root.running = true;
     self.publish();
     self.showActivity();
-    if (self.runCommand(self.agents.root(), .{ .compact = .manual })) |event| self.compacted(event);
+    if (self.runCommand(root, .{ .compact = .manual })) |event| self.compacted(event);
     return true;
 }
 
@@ -2361,11 +2384,12 @@ fn submit(self: *Loop, reply: Reply, prompt: []const u8) void {
         return self.fail(reply, .refused);
     };
     if (self.core.gpa.dupe(u8, prompt)) |copy| self.send(.{ .queued_prompt = copy }) else |_| {}
-    if (self.running) self.publish();
+    const root = self.agents.root();
+    if (root.running) self.publish();
     self.answer(reply, .submit);
-    if (!self.running) {
-        self.showRun();
-        self.startRun(self.agents.root(), self.takeQueued(self.agents.root()), false);
+    if (!root.running) {
+        self.showRun(root);
+        self.startRun(root, self.takeQueued(root), false);
     }
 }
 
