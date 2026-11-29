@@ -42,8 +42,6 @@ running: bool = false,
 /// When the run that the UI shows started, in Unix milliseconds. Null
 /// while idle.
 run_started_ms: ?i64 = null,
-/// The prompts of a run of the root whose `run_start` hooks run.
-starting: ?Core.Prompts = null,
 /// Every agent of the tree, the root first.
 agents: Agents = undefined,
 /// The root session's reply so far, as sent to the UI, for a replay.
@@ -69,8 +67,6 @@ custom_actions: []actions.Available = &.{},
 open_dialogs: Dialogs = .{},
 /// The user interrupted the last run, so events wait for their next prompt.
 waiting_for_user: bool = false,
-/// Events for the model. They go into the history before the next request.
-pending_events: std.ArrayList(provider.Event) = .empty,
 /// The activity that the last status reported.
 reported: ?Reported = null,
 /// The text of the activity of the run, as a tool set it. Null for "Working".
@@ -536,8 +532,8 @@ pub const Agent = struct {
     name: []const u8 = "",
     /// Its task, for the user. Empty for the root.
     title: []const u8 = "",
-    /// Ends the run of a subagent. Null for the root, whose run `esc` ends.
-    abort: ?*Latch = null,
+    /// Ends its run.
+    abort: *Latch,
     /// The `agent_end` message for UIs when it ends, made when it starts
     /// so that it cannot fail.
     end: ?protocol.Message = null,
@@ -545,9 +541,10 @@ pub const Agent = struct {
     parent: ?*Agent = null,
     /// How many of the subagents that it started have not ended.
     children: u32 = 0,
-    /// Events for the model of an agent with a parent. The root's wait in
-    /// `Loop.pending_events`.
+    /// Events for its model. They go into the history before its next request.
     events: std.ArrayList(provider.Event) = .empty,
+    /// The prompts of a run whose `run_start` hooks run.
+    starting: ?Core.Prompts = null,
     out_of_memory: bool = false,
     /// Whether a worker runs its run hooks.
     in_hooks: bool = false,
@@ -746,7 +743,7 @@ const Dialogs = struct {
 };
 
 pub fn main(core: *Core, root: *Session) void {
-    var root_agent: Agent = .{ .session = root };
+    var root_agent: Agent = .{ .session = root, .abort = &root.abort };
     var buffer: [Core.max_queued][]const u8 = undefined;
     var self: Loop = .{
         .core = core,
@@ -801,8 +798,8 @@ pub fn main(core: *Core, root: *Session) void {
                 if (agent.parent != null) {
                     self.beginChild(agent);
                 } else {
-                    const prompts = self.starting.?;
-                    self.starting = null;
+                    const prompts = agent.starting.?;
+                    agent.starting = null;
                     self.beginRun(prompts);
                 }
             },
@@ -920,8 +917,8 @@ pub fn main(core: *Core, root: *Session) void {
     self.workers.await(core.io);
     assert(self.agents.all().len == 1);
     self.calls.deinit(core.gpa);
-    for (self.pending_events.items) |event| event.deinit(core.gpa);
-    self.pending_events.deinit(core.gpa);
+    for (root_agent.events.items) |event| event.deinit(core.gpa);
+    root_agent.events.deinit(core.gpa);
     if (self.activity_text) |text| core.gpa.free(text);
     self.clients.deinit(core.gpa);
 }
@@ -1096,7 +1093,7 @@ fn openDialog(self: *Loop, dialog: dialogs.Dialog, handler: Core.DialogHandler) 
 fn stopAgent(self: *Loop, top: *Agent) void {
     assert(top.parent != null);
     for (self.agents.all()[1..]) |agent| {
-        if (below(agent, top)) agent.abort.?.set(self.core.io);
+        if (below(agent, top)) agent.abort.set(self.core.io);
     }
     // An interrupt can end an agent and the agents above it, so each one is looked up again.
     while (self.nextToInterrupt(top)) |agent| _ = self.advance(agent, .interrupt);
@@ -1556,7 +1553,7 @@ fn replay(self: *Loop) void {
         );
     };
     const gpa = self.core.gpa;
-    for (self.pending_events.items) |event| {
+    for (self.agents.root().events.items) |event| {
         const copy = wire.own(
             @FieldType(protocol.Message, "event"),
             gpa,
@@ -1804,7 +1801,7 @@ fn wake(self: *Loop, event: provider.Event) void {
         self.send(.{ .event = .{ .source = shown.source, .text = shown.text } });
     } else |_| {}
     if (self.stopping) return event.deinit(gpa);
-    self.pending_events.append(gpa, event) catch return event.deinit(gpa);
+    self.agents.root().events.append(gpa, event) catch return event.deinit(gpa);
     self.wakeHeld();
 }
 
@@ -1812,7 +1809,7 @@ fn wake(self: *Loop, event: provider.Event) void {
 /// wait while the answer to a restart is on its way, so the restart finds
 /// the core idle.
 fn wakeHeld(self: *Loop) void {
-    if (self.pending_events.items.len == 0 or self.running or self.waiting_for_user) return;
+    if (self.agents.root().events.items.len == 0 or self.running or self.waiting_for_user) return;
     if (self.restarting != null or self.selection().isNone()) return;
     self.showRun();
     self.startRun(.{}, false);
@@ -1842,7 +1839,7 @@ fn startRun(self: *Loop, prompts: Core.Prompts, continues: bool) void {
     const root = self.agents.root();
     if (!continues and core.registry.hasRunStart()) {
         if (self.workers.start(core.io, workStart, .{ core, root, root.session.?.metadata() })) {
-            self.starting = prompts;
+            root.starting = prompts;
             root.in_hooks = true;
             return;
         } else |_| {}
@@ -1873,7 +1870,7 @@ fn addInput(self: *Loop, prompts: Core.Prompts) !void {
 /// Adds the events that wait for `agent` to its session's history.
 fn addEvents(self: *Loop, agent: *Agent) !void {
     const gpa = self.core.gpa;
-    const waiting = self.eventsFor(agent);
+    const waiting = &agent.events;
     defer waiting.clearRetainingCapacity();
     for (waiting.items, 0..) |event, index| {
         agent.session.?.addEvent(event) catch |err| {
@@ -1881,10 +1878,6 @@ fn addEvents(self: *Loop, agent: *Agent) !void {
             return err;
         };
     }
-}
-
-fn eventsFor(self: *Loop, agent: *Agent) *std.ArrayList(provider.Event) {
-    return if (agent.parent == null) &self.pending_events else &agent.events;
 }
 
 /// Takes the session of `spawn` and starts its run. Its reply wakes the
@@ -1926,10 +1919,10 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     self.send(.{ .agent_start = added });
     answerSpawn(core, spawn, .started);
     // A stop can come while the parent's call starts this agent.
-    if (parent.abort) |stopped| if (stopped.isSet()) {
+    if (parent.parent != null and parent.abort.isSet()) {
         session.abort.set(core.io);
         return self.settle(child);
-    };
+    }
     self.runChild(child, false);
 }
 
@@ -2298,7 +2291,7 @@ fn workerAnswered(self: *Loop, agent: *Agent, event: Run.Event) void {
     }
     var next = event;
     if (next == .streamed and next.streamed == .finished) {
-        next.streamed.finished.events_pending = self.eventsFor(agent).items.len > 0;
+        next.streamed.finished.events_pending = agent.events.items.len > 0;
     }
     _ = self.advance(agent, next);
 }
@@ -2478,7 +2471,7 @@ fn continueRun(self: *Loop) bool {
     if (self.core.root.abort.isSet() or self.stopping) return false;
     const prompts: Core.Prompts = if (self.queued.items.len > 0)
         self.takeQueued()
-    else if (self.pending_events.items.len > 0 and !self.waiting_for_user)
+    else if (self.agents.root().events.items.len > 0 and !self.waiting_for_user)
         .{}
     else
         return false;
@@ -2499,7 +2492,7 @@ fn finish(self: *Loop) void {
     if (self.queued.items.len > 0) {
         return self.startRun(self.takeQueued(), false);
     }
-    if (self.pending_events.items.len > 0 and !self.waiting_for_user and !self.stopping) {
+    if (self.agents.root().events.items.len > 0 and !self.waiting_for_user and !self.stopping) {
         return self.startRun(.{}, false);
     }
     self.run_started_ms = null;
@@ -2932,8 +2925,9 @@ fn resetSession(
     root.problem.clearRetainingCapacity();
     core.resetUsage(used, last_request);
 
-    for (self.pending_events.items) |event| event.deinit(gpa);
-    self.pending_events.clearRetainingCapacity();
+    const root_events = &self.agents.root().events;
+    for (root_events.items) |event| event.deinit(gpa);
+    root_events.clearRetainingCapacity();
     self.waiting_for_user = false;
     self.clients.dropKept(gpa);
     self.cancelDialogs();
@@ -2987,8 +2981,10 @@ fn sendNotice(self: *Loop, kind: Notice.Kind, text: []const u8) void {
 
 const testing = std.testing;
 
+var test_abort: Latch = .{};
+
 test "the root takes no heap memory" {
-    var root_agent: Agent = .{ .session = null };
+    var root_agent: Agent = .{ .session = null, .abort = &test_abort };
     var agents: Agents = undefined;
     agents.init(testing.failing_allocator, &root_agent);
     defer agents.deinit();
@@ -2996,7 +2992,7 @@ test "the root takes no heap memory" {
 }
 
 test "the root stays first when subagents are removed" {
-    var nodes: [20]Agent = @splat(.{ .session = null });
+    var nodes: [20]Agent = @splat(.{ .session = null, .abort = &test_abort });
     var agents: Agents = undefined;
     agents.init(testing.allocator, &nodes[0]);
     defer agents.deinit();
@@ -3011,7 +3007,7 @@ test "the root stays first when subagents are removed" {
 }
 
 test "a full inline list reports running out of memory" {
-    var nodes: [9]Agent = @splat(.{ .session = null });
+    var nodes: [9]Agent = @splat(.{ .session = null, .abort = &test_abort });
     var agents: Agents = undefined;
     agents.init(testing.failing_allocator, &nodes[0]);
     defer agents.deinit();
