@@ -1813,7 +1813,7 @@ fn startRun(self: *Loop, prompts: Core.Prompts, continues: bool) void {
     self.publish();
     self.showActivity();
     if (!continues and core.registry.hasRunStart()) {
-        if (self.workers.start(core.io, workStart, .{core})) {
+        if (self.workers.start(core.io, workStart, .{ core, self.agents.root().session.?.metadata() })) {
             self.starting = prompts;
             return;
         } else |_| {}
@@ -2100,17 +2100,17 @@ fn workBatch(agent: *Agent, session: *Session) void {
     core.events.putUncancelable(core.io, .{ .batch = returned }) catch unreachable;
 }
 
-fn workStart(core: *Core) void {
-    core.registry.runStart(core.notifier());
+fn workStart(core: *Core, run: tools.Context.Metadata) void {
+    core.registry.runStart(run, core.notifier());
     core.events.putUncancelable(core.io, .started) catch unreachable;
 }
 
-fn workBeforeEnd(core: *Core) void {
+fn workBeforeEnd(core: *Core, run: tools.Context.Metadata) void {
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
     defer arena_state.deinit();
     var returned: std.ArrayList([]const u8) = .empty;
     const arena = arena_state.allocator();
-    core.registry.beforeRunEnd(arena, core.notifier(), &returned) catch returned.clearRetainingCapacity();
+    core.registry.beforeRunEnd(arena, run, core.notifier(), &returned) catch returned.clearRetainingCapacity();
     var prompts: Core.Prompts = .{};
     for (returned.items) |prompt| {
         if (prompts.len == prompts.buffer.len) break;
@@ -2120,8 +2120,8 @@ fn workBeforeEnd(core: *Core) void {
     core.events.putUncancelable(core.io, .{ .ending = prompts }) catch unreachable;
 }
 
-fn workEnd(core: *Core) void {
-    core.registry.runEnd(core.notifier());
+fn workEnd(core: *Core, run: tools.Context.Metadata) void {
+    core.registry.runEnd(run, core.notifier());
     core.events.putUncancelable(core.io, .done) catch unreachable;
 }
 
@@ -2274,7 +2274,8 @@ fn endRun(self: *Loop, agent: *Agent, outcome: Run.Outcome) void {
 
 fn runEndHooks(self: *Loop) void {
     const core = self.core;
-    self.workers.start(core.io, workEnd, .{core}) catch return self.finish();
+    const run = self.agents.root().session.?.metadata();
+    self.workers.start(core.io, workEnd, .{ core, run }) catch return self.finish();
 }
 
 /// Runs the `before_run_end` hooks on a worker. False when they do not run:
@@ -2289,7 +2290,8 @@ fn askBeforeEnd(self: *Loop) bool {
         ));
         return false;
     }
-    self.workers.start(core.io, workBeforeEnd, .{core}) catch return false;
+    const run = self.agents.root().session.?.metadata();
+    self.workers.start(core.io, workBeforeEnd, .{ core, run }) catch return false;
     return true;
 }
 

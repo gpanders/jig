@@ -1317,7 +1317,6 @@ pub const Core = struct {
 
     pub const Writer = struct { entry: *const models.Entry, name: []const u8, level: models.Level };
 
-    /// Model and level used for compaction summaries, or null if unavailable.
     /// Request metadata for tool calls and hooks of `agent` with model `name`.
     pub fn metadata(
         self: *const Core,
@@ -1336,6 +1335,7 @@ pub const Core = struct {
         };
     }
 
+    /// Model and level used for compaction summaries, or null if unavailable.
     pub fn summaryWriter(self: *Core, now: Chosen) ?Writer {
         const name = self.compaction.model orelse return .{
             .entry = now.entry,
@@ -2472,7 +2472,7 @@ const RunEnded = struct {
         return .{ .name = "ended", .ctx = self, .run_end = end };
     }
 
-    fn end(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *RunEnded = @ptrCast(@alignCast(ctx.?));
         self.ended.set(testing.io);
     }
@@ -5236,7 +5236,7 @@ const RunHook = struct {
         return if (std.mem.eql(u8, call.name, "bash")) "no bash today" else null;
     }
 
-    fn end(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *RunHook = @ptrCast(@alignCast(ctx.?));
         self.ended += 1;
         return error.Tired;
@@ -5358,14 +5358,14 @@ const StartGate = struct {
     ended_early: std.atomic.Value(bool) = .init(false),
     ended: std.atomic.Value(u32) = .init(0),
 
-    fn start(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
+    fn start(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *StartGate = @ptrCast(@alignCast(ctx.?));
         self.entered.set(testing.io);
         self.open.waitUncancelable(testing.io);
         self.started.store(true, .seq_cst);
     }
 
-    fn end(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *StartGate = @ptrCast(@alignCast(ctx.?));
         if (!self.started.load(.seq_cst)) self.ended_early.store(true, .seq_cst);
         _ = self.ended.fetchAdd(1, .seq_cst);
@@ -7905,12 +7905,12 @@ const RunCounts = struct {
         return .{ .name = "counts", .ctx = self, .run_start = start, .run_end = end };
     }
 
-    fn start(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
+    fn start(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *RunCounts = @ptrCast(@alignCast(ctx.?));
         _ = self.starts.fetchAdd(1, .monotonic);
     }
 
-    fn end(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *RunCounts = @ptrCast(@alignCast(ctx.?));
         _ = self.ends.fetchAdd(1, .monotonic);
     }
@@ -7980,7 +7980,12 @@ const Continuer = struct {
         return .{ .name = "continuer", .ctx = self, .before_run_end = beforeEnd };
     }
 
-    fn beforeEnd(ctx: ?*anyopaque, _: std.mem.Allocator, _: *Diagnostics) anyerror!?[]const u8 {
+    fn beforeEnd(
+        ctx: ?*anyopaque,
+        _: std.mem.Allocator,
+        _: tools.Context.Metadata,
+        _: *Diagnostics,
+    ) anyerror!?[]const u8 {
         const self: *Continuer = @ptrCast(@alignCast(ctx.?));
         _ = self.calls.fetchAdd(1, .monotonic);
         if (self.left.load(.monotonic) == 0) return null;
@@ -8081,7 +8086,12 @@ const HeldEnd = struct {
         return .{ .name = "held", .ctx = self, .before_run_end = beforeEnd };
     }
 
-    fn beforeEnd(ctx: ?*anyopaque, _: std.mem.Allocator, _: *Diagnostics) anyerror!?[]const u8 {
+    fn beforeEnd(
+        ctx: ?*anyopaque,
+        _: std.mem.Allocator,
+        _: tools.Context.Metadata,
+        _: *Diagnostics,
+    ) anyerror!?[]const u8 {
         const self: *HeldEnd = @ptrCast(@alignCast(ctx.?));
         if (self.calls.fetchAdd(1, .monotonic) == 0) {
             self.entered.set(testing.io);
@@ -8568,7 +8578,7 @@ const Raiser = struct {
         return .{ .name = "raiser", .ctx = self, .run_end = end };
     }
 
-    fn end(ctx: ?*anyopaque, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *Raiser = @ptrCast(@alignCast(ctx.?));
         if (!self.at_end) return;
         self.at_end = false;

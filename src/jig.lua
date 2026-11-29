@@ -12,7 +12,7 @@ jig = {}
 ---@field session? string Session ID, or nil during init.lua or without a session.
 ---@field model? string Active model as `provider/name` (selected model outside a run, or nil if none is usable).
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level for `model`, or nil if the model does not support thinking.
----@field agent? jig.AgentView The agent that made the request or call, or nil outside an agent's run. Changes to the table have no effect.
+---@field agent? jig.AgentView The agent of the request, call or run, or nil outside an agent's run. Changes to the table have no effect.
 ---@field select fun(selection: jig.Selection) Selects for the next requests of the agent of this context, or of the root agent outside an agent's run. Does not change `model` or `thinking`.
 
 ---@class jig.Selection

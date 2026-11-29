@@ -3846,19 +3846,29 @@ fn attachUi(
     try run.run(HookRun.attachStart, HookRun.attachFinish);
 }
 
-fn runStart(ctx: ?*anyopaque, diagnostics: *registry.Diagnostics) anyerror!void {
-    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .diagnostics = diagnostics };
+fn runStart(ctx: ?*anyopaque, about: tools.Context.Metadata, diagnostics: *registry.Diagnostics) anyerror!void {
+    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .diagnostics = diagnostics, .about = about };
     try run.run(HookRun.emptyStart, HookRun.emptyFinish);
 }
 
-fn beforeRunEnd(ctx: ?*anyopaque, arena: Allocator, diagnostics: *registry.Diagnostics) anyerror!?[]const u8 {
-    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .arena = arena, .diagnostics = diagnostics };
+fn beforeRunEnd(
+    ctx: ?*anyopaque,
+    arena: Allocator,
+    about: tools.Context.Metadata,
+    diagnostics: *registry.Diagnostics,
+) anyerror!?[]const u8 {
+    var run: HookRun = .{
+        .hook = @ptrCast(@alignCast(ctx.?)),
+        .arena = arena,
+        .diagnostics = diagnostics,
+        .about = about,
+    };
     try run.run(HookRun.emptyStart, HookRun.promptFinish);
     return run.reason;
 }
 
-fn runEnd(ctx: ?*anyopaque, diagnostics: *registry.Diagnostics) anyerror!void {
-    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .diagnostics = diagnostics };
+fn runEnd(ctx: ?*anyopaque, about: tools.Context.Metadata, diagnostics: *registry.Diagnostics) anyerror!void {
+    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .diagnostics = diagnostics, .about = about };
     try run.run(HookRun.emptyStart, HookRun.emptyFinish);
 }
 
@@ -5016,11 +5026,11 @@ test "Lua hooks handle request, tool_call, tool_result, run_start, before_run_en
     try testing.expectEqualStrings("handled", handled.text);
 
     var prompts: std.ArrayList([]const u8) = .empty;
-    made.runStart(null);
-    try made.beforeRunEnd(arena, null, &prompts);
-    made.runEnd(null);
-    try made.beforeRunEnd(arena, null, &prompts);
-    made.runEnd(null);
+    made.runStart(.{}, null);
+    try made.beforeRunEnd(arena, .{}, null, &prompts);
+    made.runEnd(.{}, null);
+    try made.beforeRunEnd(arena, .{}, null, &prompts);
+    made.runEnd(.{}, null);
     try testing.expectEqualStrings("1 2", t.call("ended", "{}").text);
     try testing.expectEqual(1, prompts.items.len);
     try testing.expectEqualStrings("Check the tests.", prompts.items[0]);
@@ -5662,7 +5672,7 @@ test "ctx.select selects for the agent of the ctx" {
     try testing.expect(failed.is_error);
     try testing.expect(std.mem.find(u8, failed.text, "ctx.select: unknown model nope") != null);
 
-    t.made.runEnd(null);
+    t.made.runEnd(.{}, null);
     try testing.expectEqualStrings("s1", chooser.agent.items);
     try testing.expectEqualStrings("", chooser.model.items);
     try testing.expectEqual(.max, chooser.level);
@@ -6291,8 +6301,8 @@ test "example extensions load and run their tools and hooks" {
     try testing.expect(std.mem.find(u8, leaked.text, "[redacted]") != null);
 
     // A hook that tells the user how long a run took.
-    made.runStart(t.host.sink);
-    made.runEnd(t.host.sink);
+    made.runStart(.{}, t.host.sink);
+    made.runEnd(.{}, t.host.sink);
     try testing.expectStringStartsWith(t.lastNotice(), "the run took ");
 }
 
@@ -6370,6 +6380,8 @@ test "callbacks receive context with time, cwd, session and model" {
         \\jig.on("before_request", function(ctx) see("before_request", ctx) end)
         \\jig.on("tool_call", function(ctx) see("tool_call", ctx) end)
         \\jig.on("tool_result", function(ctx) see("tool_result", ctx) end)
+        \\jig.on("run_start", function(ctx) see("run_start", ctx) end)
+        \\jig.on("before_run_end", function(ctx) see("before_run_end", ctx) end)
         \\jig.on("run_end", function(ctx) see("run_end", ctx) end)
         \\jig.tool {
         \\  name = "clock",
@@ -6381,14 +6393,19 @@ test "callbacks receive context with time, cwd, session and model" {
     t.dir.metadata = .{ .session = "s1", .model = "local/small" };
     try testing.expectEqualStrings("ok", t.call("clock", "{}").text);
     _ = t.made.beforeRequest(t.dir.arena(), .{ .sections = &.{}, .run = .{ .model = "local/small" } }, null);
-    t.made.runEnd(null);
+    const run: tools.Context.Metadata = .{ .model = "local/small" };
+    t.made.runStart(run, null);
+    var returned: std.ArrayList([]const u8) = .empty;
+    try t.made.beforeRunEnd(t.dir.arena(), run, null, &returned);
+    t.made.runEnd(run, null);
     try t.host.vm.run(
         \\for _, name in ipairs({ "before_request", "tool_call", "tool_result", "execute" }) do
         \\  assert(seen[name] == "/work s1 true local/small nil", name .. ": " .. tostring(seen[name]))
         \\end
-        \\for _, name in ipairs({ "run_end", "renderresult" }) do
-        \\  assert(seen[name] == "/work s1 true cloud/big high", name .. ": " .. tostring(seen[name]))
+        \\for _, name in ipairs({ "run_start", "before_run_end", "run_end" }) do
+        \\  assert(seen[name] == "/work s1 true local/small nil", name .. ": " .. tostring(seen[name]))
         \\end
+        \\assert(seen.renderresult == "/work s1 true cloud/big high", tostring(seen.renderresult))
     , "=test");
 }
 

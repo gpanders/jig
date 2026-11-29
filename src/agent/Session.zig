@@ -214,6 +214,17 @@ pub fn agentId(self: *const Session) []const u8 {
     return self.id orelse self.core.session_id;
 }
 
+/// The metadata of the session's hooks and calls, with the model it uses now.
+pub fn metadata(self: *Session) tools.Context.Metadata {
+    const core = self.core;
+    const now = core.chosen(self) orelse return .{
+        .session = if (core.session_id.len > 0) core.session_id else null,
+        .agent = self.agentDefinition(),
+        .agent_id = self.agentId(),
+    };
+    return core.metadata(self.agentId(), self.agentDefinition(), now.entry, now.name, now.selection.level);
+}
+
 pub fn chosen(self: *Session) Core.Chosen {
     return self.core.chosen(self).?;
 }
@@ -310,9 +321,9 @@ fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
     return kept;
 }
 
-/// The prompt of a request with `metadata`, after the `before_request` hooks
+/// The prompt of a request about `run`, after the `before_request` hooks
 /// changed it. In `arena`.
-fn buildPrompt(self: *const Session, arena: std.mem.Allocator, metadata: tools.Context.Metadata) !Prompt {
+fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Context.Metadata) !Prompt {
     const core = self.core;
     const own = self.agentDefinition().prompt;
     const base = if (own.len > 0) own else core.base_prompt;
@@ -325,7 +336,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, metadata: tools.C
         );
     const shown = core.registry.beforeRequest(
         arena,
-        .{ .sections = sections, .tools = try self.toolSet(arena), .run = metadata },
+        .{ .sections = sections, .tools = try self.toolSet(arena), .run = run },
         core.notifier(),
     );
     const system = try system_prompt.render(arena, try system_prompt.withTools(arena, shown.sections, shown.tools));
@@ -475,14 +486,14 @@ fn prepare(self: *Session, ctx: *RunContext) !void {
     _ = ctx.prompt_arena.reset(.retain_capacity);
     const hooks = trace.begin("agent.before_request");
     defer hooks.end();
-    const metadata = self.core.metadata(
+    const run = self.core.metadata(
         self.agentId(),
         self.agentDefinition(),
         now.entry,
         now.name,
         now.selection.level,
     );
-    ctx.prompt = try self.buildPrompt(ctx.prompt_arena.allocator(), metadata);
+    ctx.prompt = try self.buildPrompt(ctx.prompt_arena.allocator(), run);
 }
 
 fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
@@ -664,8 +675,7 @@ fn callContext(
     queue: ?*tools.Actions,
 ) !tools.Context {
     const core = self.core;
-    const now = self.chosen();
-    const metadata = core.metadata(self.agentId(), self.agentDefinition(), now.entry, now.name, now.selection.level);
+    const run = self.metadata();
     const hidden = self.hides(batch.stream, call.id);
     const scoped_id = if (self.id) |id| try arena.print("{s}/{s}", .{ id, call.id }) else call.id;
     return .{
@@ -684,7 +694,7 @@ fn callContext(
         .seen = &self.seen,
         .output = if (hidden) null else core.outputSender(),
         .spill = core.spill,
-        .metadata = metadata,
+        .metadata = run,
     };
 }
 
