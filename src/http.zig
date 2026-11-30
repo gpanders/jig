@@ -12,7 +12,10 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const logging = @import("log.zig");
 const tls = @import("tls.zig");
+
+const log = logging.Scoped(.http);
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -168,6 +171,7 @@ pub const Client = struct {
         if (try self.findPooled(host_name, port, protocol)) |conn| return conn;
 
         const trust: ?*const tls.TrustStore = if (protocol == .tls) try self.ensureTrustStore() else null;
+        log.debug("connect host={s} port={d} tls={}", .{ host_name.bytes, port, protocol == .tls });
         var stream = try host_name.connect(self.io, port, .{ .mode = .stream });
         errdefer stream.close(self.io);
         configureTcpSocket(stream.socket.handle);
@@ -198,7 +202,9 @@ pub const Client = struct {
 
             self.free.remove(&conn.pool_node);
             self.free_len -= 1;
-            if (probeConnection(conn) != .alive) {
+            const probe = probeConnection(conn);
+            if (probe != .alive) {
+                log.debug("pool_evict host={s} port={d} reason={t}", .{ conn.host().bytes, conn.port, probe });
                 conn.destroy(self.io);
                 continue;
             }
@@ -216,6 +222,7 @@ pub const Client = struct {
             if (conn.idle_since.durationTo(now).nanoseconds < self.max_idle_age.nanoseconds) break;
             self.free.remove(&conn.pool_node);
             self.free_len -= 1;
+            log.debug("pool_evict host={s} port={d} reason=expired", .{ conn.host().bytes, conn.port });
             conn.destroy(self.io);
         }
     }

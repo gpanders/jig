@@ -2240,3 +2240,109 @@ test "built jig includes context files and skills in prompt and warns on duplica
     };
     try testing.expect(duplicate);
 }
+
+test "built jig with --log-file writes structured HTTP and retry logs" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(l: *Io.net.Server, io_arg: Io) !void {
+            const sse_body =
+                "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n" ++
+                "data: [DONE]\n\n";
+            for (0..2) |attempt| {
+                var conn = try l.accept(io_arg);
+                defer conn.close(io_arg);
+                var r_buf: [2048]u8 = undefined;
+                var sr = conn.reader(io_arg, &r_buf);
+                var content_len: usize = 0;
+                while (true) {
+                    const line = try sr.interface.takeDelimiterInclusive('\n');
+                    const trimmed = std.mem.trimEnd(u8, line, "\r\n");
+                    if (trimmed.len == 0) break;
+                    if (std.ascii.startsWithIgnoreCase(trimmed, "content-length:")) {
+                        const raw = std.mem.trim(u8, trimmed["content-length:".len..], " \t");
+                        content_len = std.fmt.parseInt(usize, raw, 10) catch 0;
+                    }
+                }
+                try sr.interface.discardAll(content_len);
+                var w_buf: [1024]u8 = undefined;
+                var sw = conn.writer(io_arg, &w_buf);
+                if (attempt == 0) {
+                    try sw.interface.writeAll(
+                        "HTTP/1.1 503 Service Unavailable\r\n" ++
+                            "Retry-After: 0\r\n" ++
+                            "Connection: close\r\n" ++
+                            "Content-Length: 4\r\n\r\nbusy",
+                    );
+                } else {
+                    try sw.interface.print(
+                        "HTTP/1.1 200 OK\r\n" ++
+                            "Content-Type: text/event-stream\r\n" ++
+                            "Connection: close\r\n" ++
+                            "Content-Length: {d}\r\n\r\n{s}",
+                        .{ sse_body.len, sse_body },
+                    );
+                }
+                try sw.interface.flush();
+            }
+        }
+    };
+
+    var task = try io.concurrent(Server.run, .{ &listener, io });
+    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "jig");
+    const init_lua = try arena.print(
+        \\jig.providers["demo"] = {{
+        \\  url = "http://127.0.0.1:{d}/v1/chat/completions",
+        \\  shape = "chat_completions",
+        \\  models = {{ fast = {{}} }},
+        \\}}
+        \\jig.agents.default = {{ model = "demo/fast" }}
+    , .{port});
+    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data = init_lua });
+    const environ = try tmp.env(arena);
+
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(
+        testing.allocator,
+        io,
+        &.{ exe, "serve", "--stdio", "--no-session", "--log-file", "core.log" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
+    defer child.stop();
+
+    const core = child.sink();
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try subscribeRoot(core, &messages);
+    try testing.expect(
+        core.send(.{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } }),
+    );
+    try messages.waitForRunEnds(1);
+    try testing.expectEqualStrings("ok", try messages.text(arena));
+    try task.await(io);
+
+    const logged = try tmp.dir.readFileAlloc(io, "core.log", arena, .limited(16 * 1024));
+    try testing.expect(std.mem.find(u8, logged, "Z warn http: request_http_error model=fast status=503") != null);
+    try testing.expect(std.mem.find(u8, logged, "Z warn session: retry model=demo/fast attempt=1/") != null);
+    try testing.expect(std.mem.find(u8, logged, "Z info http: request_done model=fast status=200") != null);
+}

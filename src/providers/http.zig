@@ -3,6 +3,7 @@
 const std = @import("std");
 const auth = @import("../auth.zig");
 const http_client = @import("../http.zig");
+const logging = @import("../log.zig");
 const models = @import("../models.zig");
 const provider = @import("../provider.zig");
 const Latch = @import("../Latch.zig");
@@ -16,6 +17,7 @@ const trace = @import("../trace.zig");
 
 const Allocator = std.mem.Allocator;
 const Diagnostics = provider.Diagnostics;
+const log = logging.Scoped(.http);
 
 /// How much of an error body is kept.
 const max_error_bytes = 16 * 1024;
@@ -111,6 +113,10 @@ pub const Http = struct {
                 select.cancelDiscard();
                 diagnostics.retryable = true;
                 diagnostics.print("the server sent nothing for {f}", .{self.options.idle_timeout});
+                log.warn("idle_timeout model={s} timeout_ms={d}", .{
+                    request.model.name,
+                    @divTrunc(self.options.idle_timeout.nanoseconds, std.time.ns_per_ms),
+                });
                 return error.Http;
             },
         };
@@ -214,21 +220,25 @@ pub const Http = struct {
 
         var req: http_client.Request = undefined;
         var response: http_client.Response = undefined;
+        const started = std.Io.Clock.awake.now(self.io);
         {
             const span = trace.begin("http.wait");
             defer span.end();
             if (abort.isSet()) return error.Aborted;
             progress.mark(self.io);
+            log.debug("request_start model={s} body_bytes={d}", .{ request.model.name, body.written().len });
             self.send(
                 &req,
                 &response,
                 uri,
                 body.written(),
                 headers.items,
-            ) catch |err| return diagnostics.httpError(err);
+            ) catch |err| return logSendError(request.model.name, err, diagnostics, self.io, started);
             progress.mark(self.io);
         }
         defer req.deinit();
+        const ttfb_ms = started.untilNow(self.io, .awake).toMilliseconds();
+        const reused = req.reused;
         const retry_after = retryAfter(response.head);
         const status = response.head.status;
         var transfer_buffer: [16 * 1024]u8 = undefined;
@@ -241,7 +251,7 @@ pub const Http = struct {
             var error_buffer: [max_error_bytes]u8 = undefined;
             const raw = error_buffer[0 .. reader.readSliceShort(
                 &error_buffer,
-            ) catch return diagnostics.httpError(bodyError(&req, &response))];
+            ) catch return logSendError(request.model.name, bodyError(&req, &response), diagnostics, self.io, started)];
             const value = std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch null;
             if (comptime chains(api)) if (value) |parsed| {
                 chain.rejected = chain.previous.len > 0 and api.rejectsPrevious(status, parsed);
@@ -252,6 +262,19 @@ pub const Http = struct {
             ) else try cleanErrorBody(arena, status, raw);
             const overflow = contextOverflow(status, raw);
             diagnostics.retryable = !overflow and isRetryableStatus(status);
+            log.warn(
+                "request_http_error model={s} status={d} retryable={} overflow={} retry_after_s={?d}" ++
+                    " ttfb_ms={d} reused={}",
+                .{
+                    request.model.name,
+                    @backingInt(status),
+                    diagnostics.retryable,
+                    overflow,
+                    retry_after,
+                    ttfb_ms,
+                    reused,
+                },
+            );
             if (retry_after) |seconds| {
                 diagnostics.retry_after_ms = seconds *| std.time.ms_per_s;
                 return diagnostics.fail("HTTP {d} (retry after {d}s): {s}", .{ @backingInt(status), seconds, message });
@@ -273,12 +296,30 @@ pub const Http = struct {
             const text = (events.readLine(
                 self.gpa,
                 reader,
-            ) catch |err| return eventError(err, &req, &response, diagnostics)) orelse break;
+            ) catch |err| return logStreamError(
+                request.model.name,
+                err,
+                &req,
+                &response,
+                diagnostics,
+                self.io,
+                started,
+                reused,
+            )) orelse break;
             progress.mark(self.io);
             const data = (events.apply(
                 self.gpa,
                 text,
-            ) catch |err| return eventError(err, &req, &response, diagnostics)) orelse continue;
+            ) catch |err| return logStreamError(
+                request.model.name,
+                err,
+                &req,
+                &response,
+                diagnostics,
+                self.io,
+                started,
+                reused,
+            )) orelse continue;
             // Some servers send an empty event to keep the stream alive.
             if (data.len == 0) continue;
             if (abort.isSet()) return error.Aborted;
@@ -288,7 +329,20 @@ pub const Http = struct {
             }
         }
         if (abort.isSet()) return error.Aborted;
-        return parser.end(out);
+        const finish = try parser.end(out);
+        log.info(
+            "request_done model={s} status={d} finish={t} ttfb_ms={d} total_ms={d} body_bytes={d} reused={}",
+            .{
+                request.model.name,
+                @backingInt(status),
+                finish,
+                ttfb_ms,
+                started.untilNow(self.io, .awake).toMilliseconds(),
+                body.written().len,
+                reused,
+            },
+        );
+        return finish;
     }
 
     /// Whether the provider sets a header with this name, which replaces the one of the shape.
@@ -323,6 +377,48 @@ pub const Http = struct {
         return cause;
     }
 };
+
+fn logSendError(
+    model: []const u8,
+    err: anyerror,
+    diagnostics: *Diagnostics,
+    io: std.Io,
+    started: std.Io.Timestamp,
+) provider.StreamError {
+    const stream_err = diagnostics.httpError(err);
+    if (stream_err != error.Aborted) {
+        log.warn("request_error model={s} phase=send err={s} retryable={} elapsed_ms={d}", .{
+            model,
+            @errorName(err),
+            diagnostics.retryable,
+            started.untilNow(io, .awake).toMilliseconds(),
+        });
+    }
+    return stream_err;
+}
+
+fn logStreamError(
+    model: []const u8,
+    err: sse.Error,
+    req: *http_client.Request,
+    response: *http_client.Response,
+    diagnostics: *Diagnostics,
+    io: std.Io,
+    started: std.Io.Timestamp,
+    reused: bool,
+) provider.StreamError {
+    const stream_err = eventError(err, req, response, diagnostics);
+    if (stream_err != error.Aborted) {
+        log.warn("request_error model={s} phase=stream err={s} retryable={} elapsed_ms={d} reused={}", .{
+            model,
+            diagnostics.message(),
+            diagnostics.retryable,
+            started.untilNow(io, .awake).toMilliseconds(),
+            reused,
+        });
+    }
+    return stream_err;
+}
 
 fn eventError(
     err: sse.Error,

@@ -40,7 +40,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 | `jig --no-init` | Start without loading `init.lua`. |
 | `jig serve [options]` | Run only the core. UIs attach through its socket. The core runs until a UI sends `stop`. |
 | `jig serve --stdio [options]` | Run only the core, with a client on standard input and output. The core ends once that client and every UI on its socket disconnected. |
-| `jig --log-file <path>` | Write the core's standard error (including panics) to `<path>`. |
+| `jig --log-file <path>` | Write the core's standard error (including structured logs and panics) to `<path>`. Set `JIG_LOG` to `off`, `err`, `warn`, `info`, or `debug` to override the log level (defaults to `info` with a log file, `off` without). |
 | `jig attach fd://<n>[?pid=<p>] [options]` | Attach the TUI to a core on socket file descriptor `<n>` (`>= 3`). With `?pid=<p>`, the TUI collects the exit status of core process `<p>`, a child of the TUI's process. Additional options apply if the TUI starts a replacement core. |
 | `jig attach unix://<path> [options]` | Attach the TUI to the core that listens on the socket at the absolute path `<path>`. |
 | `jig auth login <provider\|mcp:server>` | Store a provider API key and the values its URL and headers use, or run OAuth 2.1 login for an MCP server. |

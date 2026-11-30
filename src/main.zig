@@ -38,8 +38,19 @@ const docs = @import("docs.zig");
 const shims = @import("shims.zig");
 const Latch = @import("Latch.zig");
 const denials = @import("denials.zig");
+const logging = @import("log.zig");
 const trace = @import("trace.zig");
 const tui = @import("tui/tui.zig");
+
+pub const std_options: std.Options = .{
+    .log_level = .debug,
+    .log_scope_levels = &.{
+        .{ .scope = .vaxis, .level = .err },
+        .{ .scope = .vaxis_parser, .level = .err },
+        .{ .scope = .vaxis_terminal, .level = .err },
+    },
+    .logFn = logging.write,
+};
 
 /// Restores the terminal before the default panic output when the program panics.
 pub const panic = std.debug.FullPanic(panicHandler);
@@ -1122,6 +1133,7 @@ pub fn main(init: std.process.Init) !void {
     }
     noSigpipe(std.posix.STDOUT_FILENO);
     if (flags.log_file) |path| logTo(io, path) catch |err| fail("cannot write to {s}: {t}", .{ path, err });
+    logging.configureCore(init.environ_map, flags.log_file != null);
 
     const config_dir: ?[]const u8 = config.dir(arena, init.environ_map) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -2884,6 +2896,7 @@ test "sessionId returns empty until the session file exists on disk" {
 
 test {
     _ = @import("Latch.zig");
+    _ = @import("log.zig");
     _ = @import("library.zig");
     _ = @import("tui/spinner.zig");
     _ = @import("ui/status.zig");

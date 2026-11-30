@@ -3,6 +3,9 @@
 //! of notices.
 
 const std = @import("std");
+const logging = @import("../log.zig");
+
+const log = logging.Scoped(.session);
 
 const provider = @import("../provider.zig");
 const trace = @import("../trace.zig");
@@ -610,9 +613,19 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
     const finish = reply catch |err| {
         if (err == error.OutOfMemory and !interrupted) return .out_of_memory;
         const too_long = if (stream.diagnostics.retry_after_ms) |ms| ms > core.retry.max_retry_after_ms else false;
+        const retryable = stream.diagnostics.retryable and !too_long;
+        if (!interrupted) {
+            log.warn("stream_error model={s} err={s} overflow={} retryable={} reason={s}", .{
+                now.name,
+                @errorName(err),
+                err == error.ContextOverflow,
+                retryable,
+                firstLine(stream.diagnostics.message(), 120),
+            });
+        }
         return .{ .failed = .{
             .overflow = err == error.ContextOverflow,
-            .retryable = stream.diagnostics.retryable and !too_long,
+            .retryable = retryable,
         } };
     };
     if (stream.out_of_memory and !interrupted) return .out_of_memory;
@@ -664,13 +677,19 @@ fn waitRetry(self: *Session, ctx: *const RunContext, attempt: u8) void {
     const diag = if (ctx.stream) |*stream| &stream.diagnostics else null;
     const retry_after_ms = if (diag) |d| d.retry_after_ms else null;
     const delay_ms = @min(core.retry.delayMs(attempt, retry_after_ms, core.io) orelse 0, std.math.maxInt(i64) - 500);
+    const raw = if (diag) |d| d.message() else "";
+    const reason = firstLine(raw, 80);
+    log.warn("retry model={s} attempt={d}/{d} delay_ms={d} reason={s}", .{
+        ctx.now.name,
+        attempt,
+        core.retry.max_retries,
+        delay_ms,
+        reason,
+    });
     const shows = self.isRoot();
     if (shows) {
         var buffer: [160]u8 = undefined;
         var writer: std.Io.Writer = .fixed(&buffer);
-        const raw = if (diag) |d| d.message() else "";
-        const line = std.mem.trimEnd(u8, std.mem.sliceTo(raw, '\n'), "\r");
-        const reason = line[0..tools.content.cut(line, 80)];
         const secs = (delay_ms + 500) / std.time.ms_per_s;
         writer.print("Retrying ({d}/{d})", .{ attempt, core.retry.max_retries }) catch {}; // ziglint-ignore: Z026
         if (secs > 0) writer.print(" in {d}s", .{secs}) catch {}; // ziglint-ignore: Z026
@@ -689,6 +708,11 @@ fn waitRetry(self: *Session, ctx: *const RunContext, attempt: u8) void {
             .{ .duration = .{ .raw = .fromMilliseconds(@intCast(delay_ms)), .clock = .awake } },
         );
     }
+}
+
+fn firstLine(raw: []const u8, max_bytes: usize) []const u8 {
+    const line = std.mem.trimEnd(u8, std.mem.sliceTo(raw, '\n'), "\r");
+    return line[0..tools.content.cut(line, max_bytes)];
 }
 
 fn showProblem(self: *Session, ctx: *const RunContext, problem: Run.Problem) void {
