@@ -229,7 +229,7 @@ jig.mcp["work"] = {
 - `oauth` is optional: `{ client_id?, client_secret?, scopes? }`. Without it, Jig uses Dynamic Client Registration and server-advertised scopes. `client_secret` supports `${NAME}` expansion.
 - `tools` is an optional list of raw server tool names to expose. Omit it to expose all tools, or set `tools = jig.json.array()` to expose none.
 - `visibility` sets where the server's tools are offered: `"codemode"` (default), `"both"`, `"direct"`, or `"deferred"`.
-- `description` is an optional short summary of what the server provides. When omitted, Jig falls back to the server's `initialize` `instructions`.
+- `description` is an optional summary of what the server provides. When omitted, Jig falls back to the server's `initialize` `instructions`. When the server's tools are offered, Jig includes this text (capped at 4 KiB) under `# tools` in the system prompt.
 
 Run `jig auth login mcp:<server>` to authenticate a server configured in `init.lua` from the command line, or start Jig directly. If an HTTP server returns HTTP 401 without a static `Authorization` header, Jig starts a localhost callback listener and emits a notice with the login URL. Jig does not open a browser automatically. Prompts do not wait while login is pending, and tool calls against the server return `disconnected (authentication required)` until login finishes. The login listener times out after 300 seconds. If a server returns HTTP 403 with `insufficient_scope`, Jig emits a notice prompting you to run `jig auth login mcp:<server>`. After you complete login, Jig stores credentials in `auth.json` under the server's canonical resource URL, connects the server, and refreshes tokens automatically. Remove stored credentials with `jig auth logout mcp:<server>`.
 

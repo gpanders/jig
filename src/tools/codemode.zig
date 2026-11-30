@@ -130,7 +130,6 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
         name: []const u8,
         /// Non-zero for a `<namespace>__<tool>` group; 0 for a standalone tool.
         count: usize,
-        summary: ?[]const u8,
     };
     var namespaces: std.array_hash_map.String(usize) = .empty;
     var unlisted: std.ArrayList(UnlistedEntry) = .empty;
@@ -146,21 +145,15 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
                 const ns = name[0..sep];
                 const gop = try namespaces.getOrPut(arena, ns);
                 if (gop.found_existing) {
-                    const entry = &unlisted.items[gop.value_ptr.*];
-                    entry.count += 1;
-                    if (entry.summary == null) entry.summary = def.namespace_description;
+                    unlisted.items[gop.value_ptr.*].count += 1;
                 } else {
                     gop.value_ptr.* = unlisted.items.len;
-                    try unlisted.append(arena, .{ .name = ns, .count = 1, .summary = def.namespace_description });
+                    try unlisted.append(arena, .{ .name = ns, .count = 1 });
                 }
                 continue;
             }
         }
-        try unlisted.append(arena, .{
-            .name = name,
-            .count = 0,
-            .summary = def.description,
-        });
+        try unlisted.append(arena, .{ .name = name, .count = 0 });
     }
     try out.appendSlice(arena, "```");
 
@@ -175,20 +168,13 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "\n\nAdditional tools available via `jig.tools` (use `jig.catalog.search` or `jig.catalog.list` " ++
                 "before calling):\n",
         );
-        var buf: [max_doc_summary_bytes + 3]u8 = undefined;
         for (unlisted.items) |entry| {
             if (entry.count > 0) {
                 const noun = if (entry.count == 1) "tool" else "tools";
-                try out.print(arena, "- {s} ({d} {s})", .{ entry.name, entry.count, noun });
+                try out.print(arena, "- {s} ({d} {s})\n", .{ entry.name, entry.count, noun });
             } else {
-                try out.print(arena, "- {s}", .{entry.name});
+                try out.print(arena, "- {s}\n", .{entry.name});
             }
-            if (entry.summary) |raw| {
-                if (summaryParagraph(raw, &buf)) |clipped| {
-                    try out.print(arena, ": {s}", .{clipped});
-                }
-            }
-            try out.append(arena, '\n');
         }
     }
     return out.items;
@@ -2676,15 +2662,15 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         std.mem.find(u8, desc, "jig.tools[\"dash-tool\"] = function(args) end") != null,
     );
     try testing.expect(std.mem.find(u8, desc, "---Search items.") == null);
-    // Code-mode-only tools are summarized instead of inlined as LuaLS stubs.
+    // Code-mode-only tools are listed by name/count only (never inlined or described).
     try testing.expect(std.mem.find(u8, desc, "function jig.tools.cm_only") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.docs__search") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.tickets__get") == null);
-    try testing.expect(std.mem.find(u8, desc, "- cm_only: Code mode only. Second line.") != null);
-    try testing.expect(std.mem.find(u8, desc, "Second paragraph.") == null);
-    try testing.expect(std.mem.find(u8, desc, "- docs (2 tools): Product documentation for all teams.") != null);
-    try testing.expect(std.mem.find(u8, desc, "Extra paragraph.") == null);
-    try testing.expect(std.mem.find(u8, desc, "- tickets (1 tool)") != null);
+    try testing.expect(std.mem.find(u8, desc, "- cm_only\n") != null);
+    try testing.expect(std.mem.find(u8, desc, "Code mode only.") == null);
+    try testing.expect(std.mem.find(u8, desc, "- docs (2 tools)\n") != null);
+    try testing.expect(std.mem.find(u8, desc, "Product documentation") == null);
+    try testing.expect(std.mem.find(u8, desc, "- tickets (1 tool)\n") != null);
     try testing.expect(std.mem.find(u8, desc, "```ts") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.later") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.codemode") == null);

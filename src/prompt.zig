@@ -72,17 +72,41 @@ pub const Source = struct {
     }
 };
 
+/// Maximum bytes included in the system prompt for one tool namespace's instructions.
+pub const max_namespace_bytes: usize = 4096;
+
 /// Returns `sections` with `jig`'s `tools` subsection replaced by bulleted
-/// guidelines from `offered`.
+/// guidelines and capped namespace instructions from `offered`.
 pub fn withTools(arena: Allocator, sections: []const Section, offered: tools.Set) Allocator.Error![]const Section {
     var guides: std.ArrayList(Section) = .empty;
+    var guide_names: std.array_hash_map.String(void) = .empty;
+    var namespaces: std.array_hash_map.String([]const u8) = .empty;
     for (offered.keys(), offered.values()) |name, tool| {
         var lines: std.ArrayList([]const u8) = .empty;
         for (tool.prompt) |line| {
             const item = std.mem.trim(u8, line, " \n");
             if (item.len > 0) try lines.append(arena, try arena.print("- {s}", .{item}));
         }
-        if (lines.items.len > 0) try guides.append(arena, .{ .name = name, .lines = lines.items });
+        if (lines.items.len > 0) {
+            try guides.append(arena, .{ .name = name, .lines = lines.items });
+            try guide_names.put(arena, name, {});
+        }
+        if (tool.namespace_description) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len > 0) {
+                if (std.mem.find(u8, name, "__")) |sep| {
+                    if (sep > 0) {
+                        const ns = name[0..sep];
+                        if (!namespaces.contains(ns)) try namespaces.put(arena, ns, trimmed);
+                    }
+                }
+            }
+        }
+    }
+    for (namespaces.keys(), namespaces.values()) |ns, text| {
+        if (guide_names.contains(ns)) continue;
+        const body = try truncateNamespaceText(arena, text);
+        try guides.append(arena, .{ .name = ns, .lines = try arena.dupe([]const u8, &.{body}) });
     }
     const section: Section = .{ .name = "tools", .sections = guides.items };
     var out: std.ArrayList(Section) = try .initCapacity(arena, sections.len + 1);
@@ -102,6 +126,18 @@ pub fn withTools(arena: Allocator, sections: []const Section, offered: tools.Set
     }
     if (!found) out.appendAssumeCapacity(.{ .name = "jig", .sections = try arena.dupe(Section, &.{section}) });
     return out.items;
+}
+
+fn truncateNamespaceText(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    if (text.len <= max_namespace_bytes) return text;
+    var cut: usize = max_namespace_bytes;
+    while (cut > 0 and (text[cut] & 0xC0) == 0x80) cut -= 1;
+    const min_line_cut = cut -| 256;
+    if (std.mem.findScalarLast(u8, text[min_line_cut..cut], '\n')) |rel| {
+        if (min_line_cut + rel > 0) cut = min_line_cut + rel;
+    }
+    const kept = std.mem.trimEnd(u8, text[0..cut], " \t\r\n");
+    return arena.print("{s}\n...[truncated]", .{kept});
 }
 
 /// Renders `sections` into a system prompt: `jig` first, then the rest sorted
@@ -256,6 +292,49 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
         \\- Use it first.
         \\</section>
     , try render(arena, try withTools(arena, &.{}, only_first)));
+
+    // Namespace instructions appear once per namespace under # tools and cap at max_namespace_bytes.
+    var namespaced: tools.Set = .empty;
+    try namespaced.put(arena, "docs__search", .{
+        .description = "Search docs.",
+        .parameters_json = "{}",
+        .visibility = .codemode,
+        .namespace_description = "First paragraph.\n\nSecond paragraph with rules.",
+    });
+    try namespaced.put(arena, "docs__get", .{
+        .description = "Get doc.",
+        .parameters_json = "{}",
+        .visibility = .codemode,
+        .namespace_description = "First paragraph.\n\nSecond paragraph with rules.",
+    });
+    try namespaced.put(arena, "quiet__ping", .{
+        .description = "Ping.",
+        .parameters_json = "{}",
+        .visibility = .codemode,
+    });
+    const big = try arena.alloc(u8, max_namespace_bytes + 500);
+    @memset(big, 'x');
+    try namespaced.put(arena, "huge__op", .{
+        .description = "Big op.",
+        .parameters_json = "{}",
+        .visibility = .codemode,
+        .namespace_description = big,
+    });
+    const rendered = try render(arena, try withTools(arena, &.{}, namespaced));
+    try testing.expect(std.mem.find(
+        u8,
+        rendered,
+        "## docs\n\nFirst paragraph.\n\nSecond paragraph with rules.",
+    ) != null);
+    // Emitted once even though two docs__* tools were offered.
+    try testing.expectEqual(
+        std.mem.find(u8, rendered, "## docs").?,
+        std.mem.findLast(u8, rendered, "## docs").?,
+    );
+    try testing.expect(std.mem.find(u8, rendered, "## quiet") == null);
+    try testing.expect(std.mem.find(u8, rendered, "## huge\n\n") != null);
+    try testing.expect(std.mem.find(u8, rendered, "...[truncated]") != null);
+    try testing.expect(rendered.len < max_namespace_bytes + 512);
 }
 
 test "jig section assembles base, optional agents, context, skills, docs, sandbox and cwd" {

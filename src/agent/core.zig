@@ -3128,7 +3128,7 @@ test "tool visibility filters direct tools and before_request hides removed tool
     }
     try testing.expect(cm_desc != null);
     try testing.expect(std.mem.find(u8, cm_desc.?, "jig.tools.cm_tool") == null);
-    try testing.expect(std.mem.find(u8, cm_desc.?, "- cm_tool: Only inside lua.") != null);
+    try testing.expect(std.mem.find(u8, cm_desc.?, "- cm_tool\n") != null);
     try testing.expect(std.mem.find(u8, cm_desc.?, "jig.tools.deferred_tool") == null);
     try testing.expect(std.mem.find(u8, cm_desc.?, "jig.tools.bash") == null);
     try testing.expect(std.mem.find(u8, cm_desc.?, "jig.tools.cd") == null);
