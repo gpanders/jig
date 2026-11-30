@@ -32,6 +32,8 @@ pub const Scripted = struct {
         calls: []const provider.ToolCall = &.{},
         usage: ?provider.Usage = null,
         state: ?provider.State = null,
+        /// Before sending deltas, wait for this event.
+        gate: ?*std.Io.Event = null,
         /// After the deltas, wait for `release`.
         hold: bool = false,
         /// After the deltas, wait for the abort signal and fail with `error.Aborted`.
@@ -123,6 +125,7 @@ pub const Scripted = struct {
         };
         self.lock.unlock(io);
         const step = self.steps[index orelse return diagnostics.fail("the script has no step for this request", .{})];
+        if (step.gate) |event| event.waitUncancelable(io);
         for (step.thinking) |delta| out.thinkingDelta(delta);
         for (step.text) |delta| out.textDelta(delta);
         for (step.calls) |call| out.toolCall(call);

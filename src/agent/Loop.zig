@@ -609,6 +609,8 @@ pub const Agent = struct {
     compacting: bool = false,
     /// The text of its run's activity, as a tool set it. Null for "Working".
     activity_text: ?[]const u8 = null,
+    /// Transient retry activity shown ahead of `activity_text` while retrying.
+    retry_text: ?[]const u8 = null,
     /// Its reply so far, for a replay.
     streaming: Streaming = .{},
     /// Its history, for a replay. Null for the root, whose journal
@@ -930,6 +932,15 @@ pub fn main(core: *Core, root: *Session) void {
                     self.setActivityText(shown, text);
                 }
             },
+            .retry_status => |maybe| {
+                const shown = self.rootAgent();
+                if (!shown.running) {
+                    self.setRetryText(shown, null);
+                    if (maybe) |text| core.gpa.free(text);
+                } else {
+                    self.setRetryText(shown, maybe);
+                }
+            },
             .compacting => |now| {
                 self.rootAgent().compacting = now;
                 self.showActivity();
@@ -979,6 +990,7 @@ pub fn main(core: *Core, root: *Session) void {
     for (root_agent.events.items) |event| event.deinit(core.gpa);
     root_agent.events.deinit(core.gpa);
     if (root_agent.activity_text) |text| core.gpa.free(text);
+    if (root_agent.retry_text) |text| core.gpa.free(text);
     self.clients.deinit(core.gpa);
 }
 
@@ -1069,6 +1081,13 @@ fn setActivityText(self: *Loop, agent: *Agent, text: ?[]const u8) void {
     self.showActivity();
 }
 
+/// Takes ownership of `text` and displays it ahead of `activity_text`.
+fn setRetryText(self: *Loop, agent: *Agent, text: ?[]const u8) void {
+    if (agent.retry_text) |old| self.core.gpa.free(old);
+    agent.retry_text = text;
+    self.showActivity();
+}
+
 /// Sends the status when the activity changed.
 fn showActivity(self: *Loop) void {
     const root = self.rootAgent();
@@ -1076,7 +1095,9 @@ fn showActivity(self: *Loop) void {
         .loading => |progress| .{ .text = "Downloading model catalog", .progress = progress },
         .idle => if (root.compacting) .{
             .text = "Compacting",
-        } else if (root.running) .{ .text = root.activity_text orelse "Working" } else null,
+        } else if (root.running) .{
+            .text = root.retry_text orelse root.activity_text orelse "Working",
+        } else null,
     };
     const next: ?Reported = if (wanted) |activity| .from(activity) else null;
     if (Reported.same(self.reported, next)) return;
@@ -1986,6 +2007,7 @@ fn startRun(self: *Loop, agent: *Agent, prompts: Core.Prompts, continues: bool) 
     session.run_context = .{ .waited = null, .prompt_arena = .init(core.gpa) };
     if (agent.run_started_ms == null) self.showRun(agent);
     self.setActivityText(agent, null);
+    self.setRetryText(agent, null);
     agent.running = true;
     self.publish();
     self.showActivity();
@@ -2103,6 +2125,7 @@ fn settle(self: *Loop, agent: *Agent) void {
     }
     agent.running = false;
     self.setActivityText(agent, null);
+    self.setRetryText(agent, null);
     if (self.nextInput(agent)) |prompts| return self.startRun(agent, prompts, false);
     agent.run_started_ms = null;
     self.sendStatus();
@@ -2127,6 +2150,7 @@ fn endChild(self: *Loop, agent: *Agent) void {
     self.clients.endSubscriptions(agent.id);
     self.agents.remove(agent);
     assert(agent.activity_text == null);
+    assert(agent.retry_text == null);
     agent.streaming.deinit(gpa);
     agent.session.?.destroy();
     gpa.destroy(agent);

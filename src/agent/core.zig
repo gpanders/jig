@@ -153,6 +153,8 @@ pub const Core = struct {
         ending: struct { agent: *Loop.Agent, prompts: Prompts },
         /// A tool set the text of the activity of the run. The loop owns it.
         activity: []const u8,
+        /// Transient retry text shown ahead of tool activity. Null clears it. The loop owns it.
+        retry_status: ?[]const u8,
         /// A worker started or ended a compaction.
         compacting: bool,
         /// A new list of models.
@@ -835,6 +837,7 @@ pub const Core = struct {
             .agent_message => |tagged| tagged.message.deinit(self.gpa),
             .wake => |event| event.deinit(self.gpa),
             .trigger, .activity => |text| self.gpa.free(text),
+            .retry_status => |maybe| if (maybe) |text| self.gpa.free(text),
             .dialog_open => |open| open.dialog.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
             .ending => |ending| for (ending.prompts.items()) |prompt| self.gpa.free(prompt),
@@ -1174,6 +1177,12 @@ pub const Core = struct {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const copy = self.gpa.dupe(u8, text) catch return;
         self.events.put(self.io, .{ .activity = copy }) catch self.gpa.free(copy);
+    }
+
+    /// Sets or clears transient retry activity shown ahead of tool activity.
+    pub fn setRetryStatus(self: *Core, text: ?[]const u8) void {
+        const copy: ?[]const u8 = if (text) |value| self.gpa.dupe(u8, value) catch return else null;
+        self.events.put(self.io, .{ .retry_status = copy }) catch if (copy) |owned| self.gpa.free(owned);
     }
 
     /// Takes a line for the user from a hook, a tool or an extension, on any task.
@@ -10451,23 +10460,65 @@ test "interrupt during retry wait cancels immediately" {
         .{ .text = &.{"unreachable"} },
     }, options);
     defer harness.deinit();
+    harness.log.skip = null;
 
     try harness.submit("go");
     try harness.log.waitFor(.prompt_start, 1);
-    // Wait until the first request has been made and the core is sleeping in wait_retry.
-    var waited: usize = 0;
-    while (harness.script.count() < 1 and waited < 500) : (waited += 1) {
-        try testing.io.sleep(.fromMilliseconds(10), .awake);
-    }
+    try expectActivity(&harness.log, "Retrying (1/2) in 10s: HttpChunkTruncated");
     try testing.expectEqual(@as(usize, 1), harness.script.count());
     try harness.interrupt();
     try harness.log.waitForRunEnds(1);
+    try expectActivity(&harness.log, null);
     try testing.expectEqual(@as(usize, 1), harness.script.count());
     var saw_interrupted = false;
     for (harness.log.events.items) |ev| {
         if (ev == .notice and ev.notice.kind == .interrupted) saw_interrupted = true;
     }
     try testing.expect(saw_interrupted);
+}
+
+test "retry status stays visible while retry is in flight and restores tool activity on reply" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var stating: Stating = .{};
+    stating.go.set(testing.io);
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.register(.{
+        .name = "status",
+        .description = "",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &stating,
+        .execute = Stating.execute,
+    });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.retry = .{ .max_retries = 2, .base_delay_ms = 0, .jitter = false };
+
+    var allow_reply: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "status", "{}")}, .finish = .tool_calls },
+        .{ .fail = error.Http, .retryable = true, .detail = "SocketUnconnected" },
+        .{ .gate = &allow_reply, .text = &.{"recovered"}, .hold = true },
+    }, options);
+    defer {
+        allow_reply.set(testing.io);
+        harness.script.release();
+        harness.deinit();
+    }
+    harness.log.skip = null;
+
+    try harness.submit("go");
+    try harness.script.waitForCount(3);
+    try expectActivity(&harness.log, "Retrying (1/2): SocketUnconnected");
+
+    allow_reply.set(testing.io);
+    try expectActivity(&harness.log, "Reading tests");
+
+    harness.script.release();
+    try expectActivity(&harness.log, null);
+    try testing.expectEqual(@as(usize, 0), harness.log.count(.notice));
 }
 
 test "compaction retries transient provider failures" {
