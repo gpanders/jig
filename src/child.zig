@@ -1274,8 +1274,9 @@ test "a new core goes on with the session file of an earlier core" {
     const loaded = try Journal.parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(4, loaded.history.len);
-    try testing.expectEqualStrings("ping", loaded.history[2].user);
-    try testing.expectEqualStrings("pong", loaded.history[3].assistant.text);
+    const messages = loaded.history.items(.message);
+    try testing.expectEqualStrings("ping", messages[2].user);
+    try testing.expectEqualStrings("pong", messages[3].assistant.text);
 }
 
 test "the built jig restarts into a new core that goes on with the session and shows it again" {

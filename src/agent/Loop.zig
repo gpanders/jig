@@ -2173,10 +2173,11 @@ fn wakeAgent(self: *Loop, agent: *Agent, event: provider.Event) void {
 fn replyEvent(gpa: Allocator, agent: *const Agent) Allocator.Error!provider.Event {
     const session = agent.session.?;
     var reply: []const u8 = "";
-    var index = session.history.items.len;
+    const messages = session.history.items(.message);
+    var index = messages.len;
     while (index > 0) {
         index -= 1;
-        switch (session.history.items[index]) {
+        switch (messages[index]) {
             .assistant => |said| if (std.mem.trim(u8, said.text, &std.ascii.whitespace).len > 0) {
                 reply = std.mem.trim(u8, said.text, &std.ascii.whitespace);
                 break;
@@ -2954,7 +2955,7 @@ fn newSession(self: *Loop, reply: Reply) void {
         else
             .{};
         if (core.tree.root.journal) |journal| journal.clear();
-        self.resetSession(place, &.{}, core.tree.root.journal, 0, .{}, null);
+        self.resetSession(place, .empty, core.tree.root.journal, 0, .{}, null);
         self.finishSessionSwitch(null, null, changed, place);
         return self.answer(reply, .new_session);
     }
@@ -2980,7 +2981,7 @@ fn newSession(self: *Loop, reply: Reply) void {
         prepared.deinit(core.gpa, core.io);
         return self.failMessage(reply, .session_failed, @errorName(err));
     };
-    self.commitSession(prepared, place, &.{}, 0, .{}, null);
+    self.commitSession(prepared, place, .empty, 0, .{}, null);
     self.finishSessionSwitch(null, null, changed, place);
     self.answer(reply, .new_session);
 }
@@ -3118,7 +3119,7 @@ fn commitSession(
     self: *Loop,
     prepared: PreparedSession,
     place: *Place,
-    history: []provider.Message,
+    history: Journal.History.Slice,
     context_tokens: u64,
     used: models.Used,
     last_request: ?Journal.Request,
@@ -3151,7 +3152,7 @@ fn useSessionId(self: *Loop, id: []const u8) void {
 fn resetSession(
     self: *Loop,
     place: *Place,
-    history: []provider.Message,
+    history: Journal.History.Slice,
     journal: ?*Journal,
     context_tokens: u64,
     used: models.Used,
@@ -3171,7 +3172,8 @@ fn resetSession(
         root.* = .{
             .core = core,
             .id = core.tree.id,
-            .history = .fromOwnedSlice(history),
+            .history = history.toMultiArrayList(),
+            .next_id = Session.nextId(history, journal),
             .context_tokens = context_tokens,
             .selection = kept,
             .seen = .init(gpa, place.cwd),

@@ -1519,7 +1519,7 @@ pub fn main(init: std.process.Init) !void {
         .on_session = session_env.hook(),
         .places = session_env.builder(),
         .journal = journal,
-        .history = if (earlier) |earlier_session| earlier_session.history else &.{},
+        .history = if (earlier) |earlier_session| earlier_session.history else .empty,
         .used = if (earlier) |earlier_session| earlier_session.used else .{},
         .last_request = if (earlier) |earlier_session| earlier_session.last_request else null,
         .root_cwd = root_cwd,
@@ -2158,7 +2158,7 @@ const CoreSetup = struct {
     on_session: ?Core.SessionChange = null,
     places: ?Place.Builder = null,
     journal: ?*Journal,
-    history: []Message,
+    history: Journal.History.Slice,
     used: models.Used,
     last_request: ?Journal.Request,
     /// The root agent's last directory in the session that it resumes.
@@ -2889,7 +2889,7 @@ test "sessionId returns empty until the session file exists on disk" {
     defer journal.close();
 
     try testing.expectEqualStrings("", try sessionId(arena, io, &env, session, true));
-    try journal.user("hello", 0);
+    _ = try journal.user("hello", 0);
     try testing.expectEqualStrings(id, try sessionId(arena, io, &env, session, true));
     try testing.expectEqualStrings("", try sessionId(arena, io, &env, session, false));
 }

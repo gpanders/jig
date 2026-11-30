@@ -308,7 +308,7 @@ pub const Core = struct {
         spill: ?tools.Context.Spill = null,
         /// An earlier conversation to go on with. `init` takes ownership of
         /// the slice and its messages; the core's allocator must own them.
-        history: []Message = &.{},
+        history: Journal.History.Slice = .empty,
         /// Per-model usage carried over from an earlier conversation. Copied by `init`.
         used: models.Used = .{},
         /// The last request of the earlier conversation. The core keeps a
@@ -453,8 +453,7 @@ pub const Core = struct {
     /// `options` must outlive the core.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Core {
         errdefer {
-            for (options.history) |message| message.deinit(gpa);
-            gpa.free(options.history);
+            Journal.deinitHistorySlice(gpa, options.history);
             if (options.journal) |file| {
                 file.close();
                 gpa.destroy(file);
@@ -537,7 +536,8 @@ pub const Core = struct {
                 .tree = tree,
                 .id = sid,
                 .place = &self.first_place,
-                .history = .fromOwnedSlice(options.history),
+                .history = options.history.toMultiArrayList(),
+                .next_id = Session.nextId(options.history, options.journal),
                 .journal = options.journal,
                 .seen = .init(gpa, place_cwd),
                 .memory = .init(gpa),
@@ -2166,9 +2166,10 @@ test "the agent records the conversation, the usage and the selection in its jou
     const loaded = try loadSession(tmp.dir);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(4, loaded.history.len);
-    try testing.expectEqualStrings("done", loaded.history[3].assistant.text);
-    try testing.expectEqualStrings("hm", loaded.history[1].assistant.thinking);
-    try testing.expectEqualStrings("[1]", loaded.history[1].assistant.state.?.json);
+    const messages = loaded.history.items(.message);
+    try testing.expectEqualStrings("done", messages[3].assistant.text);
+    try testing.expectEqualStrings("hm", messages[1].assistant.thinking);
+    try testing.expectEqualStrings("[1]", messages[1].assistant.state.?.json);
     try testing.expectEqual(0, loaded.added);
     try testing.expectEqualStrings("fake/model", loaded.selection.?.model);
     try testing.expectEqual(models.Level.high, loaded.selection.?.level);
@@ -2688,7 +2689,7 @@ test "an interrupted prompt is recorded with the partial text" {
     defer loaded.deinit(testing.allocator);
     try testing.expectEqualDeep(
         @as([]const Message, &.{ .{ .user = "go" }, .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } } }),
-        loaded.history,
+        loaded.history.items(.message),
     );
 }
 
@@ -2697,17 +2698,21 @@ test "agent resumes earlier history and usage on next request" {
     defer arena_state.deinit();
     const gpa = testing.allocator;
 
-    const history = try gpa.alloc(Message, 2);
-    history[0] = .{ .user = try gpa.dupe(u8, "one") };
-    history[1] = .{
-        .assistant = .{
-            .text = try gpa.dupe(u8, "first"),
-            .thinking = try gpa.dupe(u8, ""),
-            .tool_calls = try gpa.alloc(ToolCall, 0),
+    var history: Journal.History = .empty;
+    errdefer Journal.deinitHistory(gpa, &history);
+    try history.append(gpa, .{ .id = 0, .message = .{ .user = try gpa.dupe(u8, "one") } });
+    try history.append(gpa, .{
+        .id = 1,
+        .message = .{
+            .assistant = .{
+                .text = try gpa.dupe(u8, "first"),
+                .thinking = try gpa.dupe(u8, ""),
+                .tool_calls = try gpa.alloc(ToolCall, 0),
+            },
         },
-    };
+    });
     var options = testOptions(&.{});
-    options.history = history;
+    options.history = history.toOwnedSlice();
     var earlier: models.Used = .{};
     try earlier.map.put(arena_state.allocator(), "fake/model", .{ .input = 100, .output = 5 });
     try earlier.map.put(arena_state.allocator(), "fake/gone", .{ .output = 1 });
@@ -3770,8 +3775,8 @@ test "a call that the session file holds without how it was shown replays with i
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
     try journal.create(testing.io, tmp.dir, session_id, "/work");
-    try journal.user("go", 0);
-    try journal.assistant(
+    _ = try journal.user("go", 0);
+    _ = try journal.assistant(
         "fake",
         .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{\"a\":1}")} },
         &.{},
@@ -3800,10 +3805,10 @@ test "a replay gives each prompt, reply and result the time in its record" {
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
     try journal.create(testing.io, tmp.dir, session_id, "/work");
-    try journal.user("go", 10);
-    try journal.assistant("fake", .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{}")} }, &.{}, 20);
-    try journal.toolResult("call-1", false, "ok", &.{}, .{}, .{}, 30);
-    try journal.assistant("fake", .{ .text = "done", .tool_calls = &.{} }, &.{}, 40);
+    _ = try journal.user("go", 10);
+    _ = try journal.assistant("fake", .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{}")} }, &.{}, 20);
+    _ = try journal.toolResult("call-1", false, "ok", &.{}, .{}, .{}, 30);
+    _ = try journal.assistant("fake", .{ .text = "done", .tool_calls = &.{} }, &.{}, 40);
 
     var options = testOptions(&.{});
     options.journal = journal;
@@ -5007,6 +5012,101 @@ test "compact action summarizes with its instructions for subsequent prompts" {
     );
 }
 
+test "history entries keep journal record ids across compaction and resume" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+
+    var options = compactingOptions();
+    options.journal = journal;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"answer"}, .usage = .{ .input = 10, .output = 2 } },
+        .{ .text = &.{"short"}, .usage = .{ .input = 5, .output = 1 } },
+        .{ .text = &.{"done"} },
+    }, options);
+
+    try harness.run("first");
+    const root = &harness.core.tree.root;
+    const first_user_id = root.history.items(.id)[0];
+    const first_assistant_id = root.history.items(.id)[1];
+    try testing.expect(first_assistant_id > first_user_id);
+
+    const ends = harness.log.runEnds();
+    try testing.expectEqual(.ok, try harness.roundTrip(try runAction("compact", "{}")));
+    try harness.log.waitForRunEnds(ends + 1);
+    try harness.run("next");
+
+    const compacted_ids = try testing.allocator.dupe(u32, root.history.items(.id));
+    defer testing.allocator.free(compacted_ids);
+    try testing.expectEqual(4, compacted_ids.len);
+    // Kept assistant reply preserves its pre-compaction record id.
+    try testing.expectEqual(first_assistant_id, compacted_ids[1]);
+    try testing.expect(compacted_ids[0] > first_assistant_id);
+    try testing.expect(compacted_ids[2] > compacted_ids[0]);
+    try testing.expect(compacted_ids[3] > compacted_ids[2]);
+
+    {
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const full = try root.readHistory(arena, null, false);
+        try testing.expectEqual(5, full.len);
+        try testing.expectEqual(first_user_id, full[0].id);
+        try testing.expectEqualStrings("first", full[0].message.user);
+        try testing.expectEqual(first_assistant_id, full[1].id);
+        try testing.expectEqual(compacted_ids[0], full[2].id);
+        try testing.expectEqualStrings("short", full[2].message.summary);
+        try testing.expectEqual(compacted_ids[2], full[3].id);
+        try testing.expectEqual(compacted_ids[3], full[4].id);
+
+        const view = try root.readHistory(arena, null, true);
+        try testing.expectEqual(4, view.len);
+        try testing.expectEqual(compacted_ids[0], view[0].id);
+        try testing.expectEqual(first_assistant_id, view[1].id);
+
+        const at_first = try root.readHistory(arena, first_user_id, false);
+        try testing.expectEqual(1, at_first.len);
+        try testing.expectEqual(first_user_id, at_first[0].id);
+    }
+
+    harness.deinit();
+
+    // Reopen the session and verify the ids survive resume and pre-compaction history stays readable.
+    const reopened = try testing.allocator.create(Journal);
+    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, session_id, null);
+    try testing.expectEqualSlices(u32, compacted_ids, loaded.history.items(.id));
+
+    testing.allocator.free(loaded.id);
+    if (loaded.selection) |sel| testing.allocator.free(sel.model);
+    if (loaded.cwd) |cwd| testing.allocator.free(cwd);
+    if (loaded.last_request) |last| testing.allocator.free(last.model);
+    var used = loaded.used;
+    defer models.freeUsed(testing.allocator, &used);
+
+    var resumed_options = compactingOptions();
+    resumed_options.journal = reopened;
+    resumed_options.history = loaded.history;
+    var resumed: Harness = undefined;
+    try resumed.initOptions(&.{.{ .text = &.{"after"} }}, resumed_options);
+    defer resumed.deinit();
+
+    try resumed.run("again");
+    const resumed_root = &resumed.core.tree.root;
+    try testing.expectEqualSlices(u32, compacted_ids, resumed_root.history.items(.id)[0..compacted_ids.len]);
+    try testing.expect(resumed_root.history.items(.id)[compacted_ids.len] > compacted_ids[compacted_ids.len - 1]);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const full = try resumed_root.readHistory(arena_state.allocator(), null, false);
+    try testing.expectEqual(7, full.len);
+    try testing.expectEqual(first_user_id, full[0].id);
+    try testing.expectEqualStrings("first", full[0].message.user);
+    try testing.expectEqualStrings("after", full[6].message.assistant.text);
+}
+
 test "an interrupted compact action keeps the history" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
@@ -5235,16 +5335,16 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     {
         var j: Journal = undefined;
         try j.create(io, work_dir, saved_work_id, work);
-        try j.user("saved work question", 0);
-        try j.assistant("fake", .{ .text = "saved work answer", .tool_calls = &.{} }, &.{}, 0);
+        _ = try j.user("saved work question", 0);
+        _ = try j.assistant("fake", .{ .text = "saved work answer", .tool_calls = &.{} }, &.{}, 0);
         j.close();
     }
     const saved_other_id = "20260102T020000-bbbbbbbb";
     {
         var j: Journal = undefined;
         try j.create(io, other_dir, saved_other_id, other);
-        try j.user("other dir question", 0);
-        try j.assistant("fake", .{ .text = "other dir answer", .tool_calls = &.{} }, &.{}, 0);
+        _ = try j.user("other dir question", 0);
+        _ = try j.assistant("fake", .{ .text = "other dir answer", .tool_calls = &.{} }, &.{}, 0);
         j.close();
     }
     // Locked session held by another writer.
@@ -5252,7 +5352,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     var locked_journal: Journal = undefined;
     try locked_journal.create(io, work_dir, locked_id, work);
     defer locked_journal.close();
-    try locked_journal.user("locked prompt", 0);
+    _ = try locked_journal.user("locked prompt", 0);
 
     // Start the core on initial session in `work`.
     const initial_id = "20260102T040000-dddddddd";
@@ -5813,7 +5913,7 @@ test "a resumed session puts the root back in the directory of its last cd" {
     {
         var j: Journal = undefined;
         try j.create(io, work_dir, gone_id, work);
-        try j.user("x", 0);
+        _ = try j.user("x", 0);
         try j.changeDir(gone);
         j.close();
     }
@@ -8014,7 +8114,7 @@ test "allocation failure during a run leaks nothing" {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
         };
-        const history = root.history.items;
+        const history = root.history.items(.message);
         try testing.expectEqual(4, history.len);
         try expectMessages(
             &.{.{ .assistant = .{ .text = "ab", .tool_calls = &.{toolCall("call-1", "nope", "{}")} } }},

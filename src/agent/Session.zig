@@ -41,7 +41,9 @@ const ClientSink = protocol.Sink(protocol.Message, .blocking);
 const tools_wait: std.Io.Duration = .fromSeconds(30);
 
 core: *Core,
-history: std.ArrayList(Message) = .empty,
+history: Journal.History = .empty,
+/// Next entry id when no journal records the session (or after a write error).
+next_id: u32 = 0,
 /// The file that records the session, which the session owns. It is
 /// allocated with the core's `gpa`. Null when the session is not recorded.
 journal: ?*Journal = null,
@@ -167,8 +169,7 @@ pub fn destroy(self: *Session) void {
 
 pub fn deinit(self: *Session) void {
     const gpa = self.core.gpa;
-    for (self.history.items) |message| message.deinit(gpa);
-    self.history.deinit(gpa);
+    Journal.deinitHistory(gpa, &self.history);
     self.problem.deinit(gpa);
     self.seen.deinit();
     self.useFile(null);
@@ -179,6 +180,13 @@ pub fn deinit(self: *Session) void {
     self.* = undefined;
 }
 
+/// First unused entry id for a session initialized with `history` and `journal`.
+pub fn nextId(history: Journal.History.Slice, journal: ?*const Journal) u32 {
+    var next: u32 = if (journal) |file| file.next_id else 0;
+    for (history.items(.id)) |id| next = @max(next, id + 1);
+    return next;
+}
+
 /// Records the session in `file` from here on, and takes ownership of it.
 /// Closes the file that it had before.
 pub fn useFile(self: *Session, file: ?*Journal) void {
@@ -187,6 +195,7 @@ pub fn useFile(self: *Session, file: ?*Journal) void {
         self.core.gpa.destroy(old);
     };
     self.journal = file;
+    if (file) |opened| self.next_id = @max(self.next_id, opened.next_id);
     self.unrecorded = false;
 }
 
@@ -318,6 +327,89 @@ pub fn keep(self: *Session, written: Journal.Error!void) void {
     };
 }
 
+/// Returns the journal record id when `written` succeeded, or assigns the next
+/// monotonic fallback id when the session is unrecorded or the write failed.
+fn recordEntry(self: *Session, written: ?Journal.Error!u32) u32 {
+    if (written) |result| {
+        if (result) |id| {
+            self.next_id = @max(self.next_id, id + 1);
+            return id;
+        } else |_| {
+            if (self.journal) |journal| self.next_id = @max(self.next_id, journal.next_id);
+            self.unrecorded = true;
+            self.sendNotice(.err, "cannot write the session file; the session is not recorded from here on");
+        }
+    }
+    const id = self.next_id;
+    self.next_id += 1;
+    return id;
+}
+
+fn hasCompacted(self: *const Session) bool {
+    return self.history.len > 0 and self.history.items(.message)[0] == .summary;
+}
+
+/// Conversation entries on the branch ending at `at` (or the current position
+/// when null). With `context`, applies compaction records so the result matches
+/// what the model sees; otherwise preserves entries before compaction. `arena`
+/// owns the returned slice and any journal data read from disk.
+pub fn readHistory(
+    self: *const Session,
+    arena: std.mem.Allocator,
+    at: ?u32,
+    context: bool,
+) ![]const Journal.Entry {
+    if ((context and at == null) or !self.hasCompacted()) {
+        return self.memoryHistory(arena, at);
+    }
+    const journal = self.journal orelse return self.memoryHistory(arena, at);
+    if (!self.unrecorded) {
+        const text = try journal.snapshot(arena);
+        return Journal.branchEntries(arena, text, at, context);
+    }
+    return self.readUnrecorded(arena, journal, at, context);
+}
+
+fn memoryHistory(self: *const Session, arena: std.mem.Allocator, at: ?u32) ![]const Journal.Entry {
+    const ids = self.history.items(.id);
+    const messages = self.history.items(.message);
+    const count = if (at) |target| blk: {
+        const found = std.mem.findScalar(u32, ids, target) orelse return &.{};
+        break :blk found + 1;
+    } else self.history.len;
+    const out = try arena.alloc(Journal.Entry, count);
+    for (out, ids[0..count], messages[0..count]) |*entry, id, message| {
+        entry.* = .{ .id = id, .message = message };
+    }
+    return out;
+}
+
+fn readUnrecorded(
+    self: *const Session,
+    arena: std.mem.Allocator,
+    journal: *Journal,
+    at: ?u32,
+    context: bool,
+) ![]const Journal.Entry {
+    const text = try journal.snapshot(arena);
+    const file = try Journal.read(arena, text);
+    if (at) |target| if (file.leaf) |leaf| if (target <= leaf) {
+        return Journal.branchEntries(arena, text, target, context);
+    };
+    const base = try Journal.branchEntries(arena, text, null, context);
+    const cutoff: i64 = if (file.leaf) |leaf| leaf else -1;
+    var out: std.ArrayList(Journal.Entry) = .empty;
+    try out.appendSlice(arena, base);
+    const ids = self.history.items(.id);
+    const messages = self.history.items(.message);
+    for (ids, messages) |id, message| {
+        if (@as(i64, id) <= cutoff) continue;
+        try out.append(arena, .{ .id = id, .message = message });
+        if (at) |target| if (id == target) return out.items;
+    }
+    return if (at != null) &.{} else out.items;
+}
+
 /// Adds an event to the history. Frees it when it cannot. A note at the end
 /// of its text tells the model which files that it read changed.
 pub fn addEvent(self: *Session, given: provider.Event) !void {
@@ -330,21 +422,23 @@ pub fn addEvent(self: *Session, given: provider.Event) !void {
         gpa.free(event.text);
         event.text = noted;
     } else |_| {};
-    self.history.append(gpa, .{ .event = event }) catch |err| {
+    self.history.ensureUnusedCapacity(gpa, 1) catch |err| {
         event.deinit(gpa);
         return err;
     };
-    if (self.recorder()) |journal| self.keep(journal.event(event.source, event.text));
+    const id = self.recordEntry(if (self.recorder()) |journal| journal.event(event.source, event.text) else null);
+    self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .event = event } });
 }
 
 /// Adds a prompt of the user and takes ownership of it. `time` is in Unix
 /// milliseconds.
 pub fn addPrompt(self: *Session, prompt: []const u8, time: i64) !void {
-    self.history.append(self.core.gpa, .{ .user = prompt }) catch |err| {
+    self.history.ensureUnusedCapacity(self.core.gpa, 1) catch |err| {
         self.core.gpa.free(prompt);
         return err;
     };
-    if (self.recorder()) |journal| self.keep(journal.user(prompt, time));
+    const id = self.recordEntry(if (self.recorder()) |journal| journal.user(prompt, time) else null);
+    self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .user = prompt } });
 }
 
 /// Adds prompts of the user in order and takes ownership of them.
@@ -605,7 +699,7 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
     const reply = core.providerOf(now.entry).?.stream(
         .{
             .system = ctx.prompt.system,
-            .messages = self.history.items,
+            .messages = self.history.items(.message),
             .tools = ctx.prompt.tools,
             .model = now.entry,
             .level = now.selection.level,
@@ -661,10 +755,11 @@ fn keepReply(self: *Session, ctx: *RunContext) !void {
         .state = stream.state,
     };
     stream.state = null;
-    self.history.appendAssumeCapacity(.{ .assistant = answer });
-    if (self.recorder()) |journal| self.keep(
-        journal.assistant(ctx.now.name, answer, stream.shown.items, stream.time orelse self.clock()),
-    );
+    const id = self.recordEntry(if (self.recorder()) |journal|
+        journal.assistant(ctx.now.name, answer, stream.shown.items, stream.time orelse self.clock())
+    else
+        null);
+    self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
     stream.kept_calls = calls;
     stream.hidden = try hiddenCalls(stream.arena.allocator(), calls, stream.shown.items);
 }
@@ -678,10 +773,11 @@ fn keepText(self: *Session, ctx: *RunContext) !void {
     if (std.mem.trim(u8, stream.text.items, &std.ascii.whitespace).len == 0) return;
     try self.history.ensureUnusedCapacity(gpa, 1);
     const answer: provider.Assistant = .{ .text = try stream.text.toOwnedSlice(gpa), .tool_calls = &.{} };
-    self.history.appendAssumeCapacity(.{ .assistant = answer });
-    if (self.recorder()) |journal| self.keep(
-        journal.assistant(ctx.now.name, answer, &.{}, stream.time orelse self.clock()),
-    );
+    const id = self.recordEntry(if (self.recorder()) |journal|
+        journal.assistant(ctx.now.name, answer, &.{}, stream.time orelse self.clock())
+    else
+        null);
+    self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
 }
 
 fn clearRetryStatus(self: *Session, ctx: *RunContext) void {
@@ -1317,7 +1413,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     assert(ctx.summary == null);
     const now = ctx.now;
     const limits = compaction.limits(core.compaction, now.entry);
-    const at = compaction.cut(self.history.items, limits.keep_recent) orelse {
+    const at = compaction.cut(self.history.items(.message), limits.keep_recent) orelse {
         self.notify(
             if (why == .manual) .info else .err,
             "nothing to compact: the conversation is not longer than what compaction keeps",
@@ -1336,7 +1432,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const messages = try arena.alloc(Message, at + 1);
-    @memcpy(messages[0..at], self.history.items[0..at]);
+    @memcpy(messages[0..at], self.history.items(.message)[0..at]);
     messages[at] = .{ .user = try compaction.request(arena, core.compaction, ctx.instructions) };
     const prompt = try self.buildPrompt(arena, self.metadataWith(writer));
 
@@ -1423,9 +1519,10 @@ fn keepSummary(self: *Session, ctx: *RunContext) void {
     const gpa = self.core.gpa;
     const summarized = ctx.summary orelse return;
     ctx.summary = null;
-    const before = if (self.context_tokens > 0) self.context_tokens else compaction.estimateAll(self.history.items);
+    const messages = self.history.items(.message);
+    const before = if (self.context_tokens > 0) self.context_tokens else compaction.estimateAll(messages);
     const after = if (summarized.text) |text|
-        before -| compaction.estimateAll(self.history.items[0..summarized.at]) +
+        before -| compaction.estimateAll(messages[0..summarized.at]) +
             compaction.estimate(.{ .summary = text }) + compaction.summary_intro.len / 4
     else
         before;
@@ -1435,18 +1532,13 @@ fn keepSummary(self: *Session, ctx: *RunContext) void {
     }
     const text = summarized.text orelse return;
     assert(summarized.at >= 1);
-    for (self.history.items[0..summarized.at]) |message| message.deinit(gpa);
-    self.history.replaceRangeAssumeCapacity(0, summarized.at, &.{.{ .summary = text }});
-    if (self.recorder()) |journal| {
-        self.keep(journal.compaction(
-            text,
-            self.history.items.len - 1,
-            before,
-            after,
-            summarized.writer.name,
-            summarized.elapsed_ms,
-        ));
-    }
+    const kept = self.history.len - summarized.at;
+    const id = self.recordEntry(if (self.recorder()) |journal|
+        journal.compaction(text, kept, before, after, summarized.writer.name, summarized.elapsed_ms)
+    else
+        null);
+    Journal.compactHistory(gpa, &self.history, summarized.at, .{ .id = id, .message = .{ .summary = text } }) catch
+        unreachable;
     self.context_tokens = after;
     if (self.isRoot()) {
         self.send(.{ .compaction = .{
@@ -1481,30 +1573,34 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
         try gpa.print("{f}", .{std.unicode.fmtUtf8(result.text)});
     errdefer gpa.free(text);
     const images = try provider.dupeImages(gpa, result.images);
+    const entry_index = self.history.len;
     self.history.appendAssumeCapacity(.{
-        .tool_result = .{
-            .call_id = id,
-            .text = text,
-            .images = images,
+        .id = 0,
+        .message = .{
+            .tool_result = .{
+                .call_id = id,
+                .text = text,
+                .images = images,
+            },
         },
     });
     // A call without a result breaks every later request, so a failure here
     // only hides the result from clients.
-    self.showResult(stream, call_id, text, result) catch {
-        if (self.recorder()) |journal| {
-            self.keep(
-                journal.toolResult(
-                    call_id,
-                    result.is_error,
-                    text,
-                    images,
-                    .{},
-                    .{ .text = text },
-                    self.clock(),
-                ),
-            );
-        }
-    };
+    const entry_id = self.showResult(stream, call_id, text, result) catch self.recordEntry(
+        if (self.recorder()) |journal|
+            journal.toolResult(
+                call_id,
+                result.is_error,
+                text,
+                images,
+                .{},
+                .{ .text = text },
+                self.clock(),
+            )
+        else
+            null,
+    );
+    self.history.items(.id)[entry_index] = entry_id;
 }
 
 /// Tells clients that the calls that a dropped reply showed do not run.
@@ -1545,7 +1641,7 @@ fn showResult(
     call_id: []const u8,
     text: []const u8,
     result: tools.Result,
-) !void {
+) !u32 {
     const gpa = self.core.gpa;
     const id = try self.wireId(call_id);
     errdefer gpa.free(id);
@@ -1554,7 +1650,7 @@ fn showResult(
     const expanded: Block = try .init(gpa, result.expanded);
     errdefer expanded.deinit(gpa);
     const time = self.clock();
-    if (self.recorder()) |journal| {
+    const entry_id = self.recordEntry(if (self.recorder()) |journal| blk: {
         for (result.nested) |nested| {
             const call_summary: Block = try .init(gpa, nested.call_summary);
             defer call_summary.deinit(gpa);
@@ -1583,10 +1679,11 @@ fn showResult(
                 nested.time,
             ));
         }
-        self.keep(
-            journal.toolResult(call_id, result.is_error, text, result.images, summary, expanded, time),
-        );
-    }
+        break :blk if (self.recorder()) |still|
+            still.toolResult(call_id, result.is_error, text, result.images, summary, expanded, time)
+        else
+            null;
+    } else null);
     const message: protocol.Message = .{
         .tool_result = .{
             .call_id = id,
@@ -1596,8 +1693,12 @@ fn showResult(
             .time = time,
         },
     };
-    if (self.hides(stream, call_id)) return message.deinit(gpa);
+    if (self.hides(stream, call_id)) {
+        message.deinit(gpa);
+        return entry_id;
+    }
     self.send(message);
+    return entry_id;
 }
 
 /// One request's reply. Collects the streamed answer and forwards every

@@ -195,11 +195,58 @@ pub const Damage = struct {
     line: usize = 0,
 };
 
+/// One conversation message paired with its journal record id.
+pub const Entry = struct {
+    id: u32,
+    message: Message,
+};
+
+/// Conversation entries stored as parallel `id` and `message` arrays so
+/// `items(.message)` passes directly to providers without copying.
+pub const History = std.MultiArrayList(Entry);
+
+pub fn deinitHistory(gpa: Allocator, history: *History) void {
+    for (history.items(.message)) |message| message.deinit(gpa);
+    history.deinit(gpa);
+}
+
+pub fn deinitHistorySlice(gpa: Allocator, slice: History.Slice) void {
+    var owned = slice;
+    for (owned.items(.message)) |message| message.deinit(gpa);
+    owned.deinit(gpa);
+}
+
+/// Replaces the oldest `dropped` entries of `history` with `summary`,
+/// preserving the ids of the kept tail entries.
+pub fn compactHistory(
+    gpa: Allocator,
+    history: *History,
+    dropped: usize,
+    summary: Entry,
+) Allocator.Error!void {
+    std.debug.assert(dropped <= history.len);
+    if (dropped == 0) {
+        try history.insert(gpa, 0, summary);
+        return;
+    }
+    const messages = history.items(.message);
+    const ids = history.items(.id);
+    for (messages[0..dropped]) |message| message.deinit(gpa);
+    const kept = history.len - dropped;
+    if (kept > 0 and dropped > 1) {
+        @memmove(messages[1 .. 1 + kept], messages[dropped .. dropped + kept]);
+        @memmove(ids[1 .. 1 + kept], ids[dropped .. dropped + kept]);
+    }
+    messages[0] = summary.message;
+    ids[0] = summary.id;
+    history.len = 1 + kept;
+}
+
 /// Parsed contents of a session file.
 pub const Loaded = struct {
     id: []const u8,
-    /// The conversation, oldest message first.
-    history: []Message,
+    /// The conversation, oldest message first, with each entry's journal id.
+    history: History.Slice,
     /// How many messages at the end of `history` are results that the file
     /// does not hold: one for each call that had no result.
     added: usize,
@@ -220,8 +267,7 @@ pub const Loaded = struct {
     pub fn deinit(self: Loaded, gpa: Allocator) void {
         gpa.free(self.id);
         if (self.last_request) |last| gpa.free(last.model);
-        for (self.history) |message| message.deinit(gpa);
-        gpa.free(self.history);
+        deinitHistorySlice(gpa, self.history);
         if (self.selection) |chosen| gpa.free(chosen.model);
         if (self.cwd) |cwd| gpa.free(cwd);
         var used = self.used;
@@ -306,10 +352,59 @@ const Node = struct { parent: ?u32, record: Record };
 /// Reads the text of a session file. `arena` owns the result. Drops a last
 /// line that has no line break, because it was cut.
 pub fn read(arena: Allocator, text: []const u8) ParseError!File {
-    return readLines(arena, text, null);
+    return readLines(arena, text, null, null);
 }
 
-fn readLines(arena: Allocator, text: []const u8, damage: ?*Damage) ParseError!File {
+/// Reads the conversation entries on the branch ending at `at` (or the latest
+/// record when null). With `context`, applies compaction records so the result
+/// matches what the model sees; otherwise preserves pre-compaction entries and
+/// includes each compaction as a `.summary` entry in place.
+pub fn branchEntries(arena: Allocator, text: []const u8, at: ?u32, context: bool) ParseError![]const Entry {
+    const file = try readLines(arena, text, null, at);
+    var entries: std.ArrayList(Entry) = .empty;
+    for (file.path) |record| switch (record) {
+        .user => |r| try entries.append(arena, .{ .id = r.id, .message = .{ .user = r.text } }),
+        .assistant => |r| {
+            const calls = try arena.alloc(provider.ToolCall, r.calls.len);
+            for (calls, r.calls) |*call, stored| call.* = .{
+                .id = stored.id,
+                .name = stored.name,
+                .args_json = stored.args,
+            };
+            try entries.append(arena, .{
+                .id = r.id,
+                .message = .{ .assistant = .{
+                    .text = r.text,
+                    .thinking = r.thinking,
+                    .tool_calls = calls,
+                    .state = r.state,
+                } },
+            });
+        },
+        .tool_result => |r| try entries.append(arena, .{
+            .id = r.id,
+            .message = .{ .tool_result = .{ .call_id = r.call_id, .text = r.text, .images = r.images } },
+        }),
+        .event => |r| try entries.append(arena, .{
+            .id = r.id,
+            .message = .{ .event = .{ .source = r.source, .text = r.text } },
+        }),
+        .compaction => |r| {
+            const summary: Entry = .{ .id = r.id, .message = .{ .summary = r.summary } };
+            if (!context) {
+                try entries.append(arena, summary);
+                continue;
+            }
+            if (r.kept > entries.items.len) return error.Invalid;
+            const dropped = entries.items.len - r.kept;
+            try entries.replaceRange(arena, 0, dropped, &.{summary});
+        },
+        .selection, .cwd, .usage, .nested_call => {},
+    };
+    return entries.items;
+}
+
+fn readLines(arena: Allocator, text: []const u8, damage: ?*Damage, at: ?u32) ParseError!File {
     var line_number: usize = 0;
     errdefer if (damage) |found| {
         found.line = line_number;
@@ -356,7 +451,12 @@ fn readLines(arena: Allocator, text: []const u8, damage: ?*Damage) ParseError!Fi
     };
 
     var path: std.ArrayList(Record) = .empty;
-    var next: ?u32 = if (nodes.items.len == 0) null else @intCast(nodes.items.len - 1);
+    var next: ?u32 = if (at) |target|
+        (if (target < nodes.items.len) target else null)
+    else if (nodes.items.len == 0)
+        null
+    else
+        @intCast(nodes.items.len - 1);
     while (next) |index| : (next = nodes.items[index].parent) {
         try path.append(arena, nodes.items[index].record);
     }
@@ -430,18 +530,15 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file = try readLines(arena, text, damage);
+    const file = try readLines(arena, text, damage, null);
     try checkLastResults(file.path, damage);
 
-    var history: std.ArrayList(Message) = .empty;
-    errdefer {
-        for (history.items) |message| message.deinit(gpa);
-        history.deinit(gpa);
-    }
+    var history: History = .empty;
+    errdefer deinitHistory(gpa, &history);
     var chosen: ?Selection = null;
     var moved: ?Cwd = null;
     for (file.path) |entry| switch (entry) {
-        .user => |record| try appendOwned(gpa, &history, .{ .user = record.text }),
+        .user => |record| try appendOwned(gpa, &history, record.id, .{ .user = record.text }),
         .assistant => |record| {
             const calls = try arena.alloc(provider.ToolCall, record.calls.len);
             for (calls, record.calls) |*call, stored| call.* = .{
@@ -452,6 +549,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
             try appendOwned(
                 gpa,
                 &history,
+                record.id,
                 .{
                     .assistant = .{
                         .text = record.text,
@@ -465,11 +563,13 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
         .tool_result => |record| try appendOwned(
             gpa,
             &history,
+            record.id,
             .{ .tool_result = .{ .call_id = record.call_id, .text = record.text, .images = record.images } },
         ),
         .event => |record| try appendOwned(
             gpa,
             &history,
+            record.id,
             .{ .event = .{ .source = record.source, .text = record.text } },
         ),
         .compaction => |record| try compact(gpa, &history, record),
@@ -478,8 +578,9 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
         .usage, .nested_call => {},
     };
 
-    const complete = history.items.len;
-    try addMissingResults(gpa, &history);
+    const complete = history.len;
+    const next_id: u32 = if (file.leaf) |leaf| leaf + 1 else 0;
+    try addMissingResults(gpa, &history, next_id);
 
     const id = try gpa.dupe(u8, file.id);
     errdefer gpa.free(id);
@@ -487,7 +588,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
     errdefer if (model) |name| gpa.free(name);
     const cwd = if (moved) |record| try gpa.dupe(u8, record.cwd) else null;
     errdefer if (cwd) |path| gpa.free(path);
-    const added = history.items.len - complete;
+    const added = history.len - complete;
     var used = try models.cloneUsed(gpa, file.used);
     errdefer models.freeUsed(gpa, &used);
     const last_request: ?Request = if (file.last_request) |last|
@@ -497,7 +598,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
     return .{
         .last_request = last_request,
         .id = id,
-        .history = try history.toOwnedSlice(gpa),
+        .history = history.toOwnedSlice(),
         .added = added,
         .selection = if (chosen) |selected| .{ .model = model.?, .level = selected.level } else null,
         .cwd = cwd,
@@ -526,10 +627,10 @@ pub fn parseLine(comptime T: type, arena: Allocator, line: []const u8) ParseErro
     };
 }
 
-/// Appends a copy of `message` that `gpa` owns.
-fn appendOwned(gpa: Allocator, history: *std.ArrayList(Message), message: Message) Allocator.Error!void {
+/// Appends a copy of `message` with `id` that `gpa` owns.
+fn appendOwned(gpa: Allocator, history: *History, id: u32, message: Message) Allocator.Error!void {
     try history.ensureUnusedCapacity(gpa, 1);
-    history.appendAssumeCapacity(switch (message) {
+    const owned: Message = switch (message) {
         .user => |text| .{ .user = try gpa.dupe(u8, text) },
         .assistant => |reply| copy: {
             const text = try gpa.dupe(u8, reply.text);
@@ -537,7 +638,7 @@ fn appendOwned(gpa: Allocator, history: *std.ArrayList(Message), message: Messag
             const thinking = try gpa.dupe(u8, reply.thinking);
             errdefer gpa.free(thinking);
             const state: ?provider.State = if (reply.state) |state| try state.dupe(gpa) else null;
-            errdefer if (state) |owned| owned.deinit(gpa);
+            errdefer if (state) |owned_state| owned_state.deinit(gpa);
             const calls = try gpa.alloc(provider.ToolCall, reply.tool_calls.len);
             var done: usize = 0;
             errdefer {
@@ -564,34 +665,39 @@ fn appendOwned(gpa: Allocator, history: *std.ArrayList(Message), message: Messag
         },
         .event => |raised| .{ .event = try raised.dupe(gpa) },
         .summary => |text| .{ .summary = try gpa.dupe(u8, text) },
-    });
+    };
+    history.appendAssumeCapacity(.{ .id = id, .message = owned });
 }
 
 /// Puts the summary of `record` in the place of all but the last messages of `history`.
-fn compact(gpa: Allocator, history: *std.ArrayList(Message), record: Compaction) ParseError!void {
-    if (record.kept > history.items.len) return error.Invalid;
-    try history.ensureUnusedCapacity(gpa, 1);
+fn compact(gpa: Allocator, history: *History, record: Compaction) ParseError!void {
+    if (record.kept > history.len) return error.Invalid;
     const summary = try gpa.dupe(u8, record.summary);
-    const dropped = history.items.len - record.kept;
-    for (history.items[0..dropped]) |message| message.deinit(gpa);
-    history.replaceRangeAssumeCapacity(0, dropped, &.{.{ .summary = summary }});
+    errdefer gpa.free(summary);
+    try compactHistory(gpa, history, history.len - record.kept, .{
+        .id = record.id,
+        .message = .{ .summary = summary },
+    });
 }
 
 /// A request with a call that has no result fails. When the conversation ends
 /// with calls and not all of their results, adds a result for the other calls.
-fn addMissingResults(gpa: Allocator, history: *std.ArrayList(Message)) Allocator.Error!void {
-    var last = history.items.len;
-    while (last > 0 and history.items[last - 1] == .tool_result) last -= 1;
-    if (last == 0 or history.items[last - 1] != .assistant) {
+fn addMissingResults(gpa: Allocator, history: *History, start_id: u32) Allocator.Error!void {
+    const messages = history.items(.message);
+    var last = messages.len;
+    while (last > 0 and messages[last - 1] == .tool_result) last -= 1;
+    if (last == 0 or messages[last - 1] != .assistant) {
         return;
     }
-    const calls = history.items[last - 1].assistant.tool_calls;
-    const results = history.items.len - last;
+    const calls = messages[last - 1].assistant.tool_calls;
+    const results = messages.len - last;
     if (results >= calls.len) {
         return;
     }
+    var next_id = start_id;
     for (calls[results..]) |call| {
-        try appendOwned(gpa, history, .{ .tool_result = .{ .call_id = call.id, .text = result_unknown } });
+        try appendOwned(gpa, history, next_id, .{ .tool_result = .{ .call_id = call.id, .text = result_unknown } });
+        next_id += 1;
     }
 }
 
@@ -773,8 +879,11 @@ pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8,
         try file.setLength(io, loaded.valid_len);
     }
     self.begin(io, file, loaded.valid_len, loaded.leaf);
-    for (loaded.history[loaded.history.len - loaded.added ..]) |message| {
-        try self.toolResult(
+    const added_start = loaded.history.len - loaded.added;
+    const added_messages = loaded.history.items(.message)[added_start..];
+    const added_ids = loaded.history.items(.id)[added_start..];
+    for (added_messages, added_ids) |message, expected_id| {
+        const written_id = try self.toolResult(
             message.tool_result.call_id,
             true,
             result_unknown,
@@ -783,6 +892,7 @@ pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8,
             .{ .text = result_unknown },
             self.now(),
         );
+        std.debug.assert(written_id == expected_id);
     }
     return loaded;
 }
@@ -849,14 +959,14 @@ pub fn close(self: *Journal) void {
     self.file.close(self.io);
 }
 
-pub fn event(self: *Journal, source: []const u8, text: []const u8) Error!void {
+pub fn event(self: *Journal, source: []const u8, text: []const u8) Error!u32 {
     return self.appendRecord(
         Event{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .source = source, .text = text },
     );
 }
 
 /// `time` is in Unix milliseconds.
-pub fn user(self: *Journal, text: []const u8, time: i64) Error!void {
+pub fn user(self: *Journal, text: []const u8, time: i64) Error!u32 {
     return self.appendRecord(User{ .id = self.next_id, .parent = self.leaf, .time = time, .text = text });
 }
 
@@ -869,7 +979,7 @@ pub fn assistant(
     reply: provider.Assistant,
     shown: []const ?Assistant.Shown,
     time: i64,
-) Error!void {
+) Error!u32 {
     return self.appendRecord(.{
         .type = "assistant",
         .id = self.next_id,
@@ -893,7 +1003,7 @@ pub fn toolResult(
     summary: content.Block,
     expanded: content.Block,
     time: i64,
-) Error!void {
+) Error!u32 {
     return self.appendRecord(ToolResult{
         .id = self.next_id,
         .parent = self.leaf,
@@ -918,7 +1028,7 @@ pub fn nestedCall(
     expanded: content.Block,
     time: i64,
 ) Error!void {
-    return self.appendRecord(NestedCall{
+    _ = try self.appendRecord(NestedCall{
         .id = self.next_id,
         .parent = self.leaf,
         .time = time,
@@ -934,7 +1044,7 @@ pub fn nestedCall(
 
 /// `level` is the level the user asked for.
 pub fn selection(self: *Journal, model: []const u8, level: models.Level) Error!void {
-    return self.appendRecord(
+    _ = try self.appendRecord(
         Selection{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .model = model, .level = level },
     );
 }
@@ -951,7 +1061,7 @@ pub fn changeDir(self: *Journal, cwd: []const u8) Error!void {
         pending.cwd = owned;
         return;
     }
-    return self.appendRecord(Cwd{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .cwd = cwd });
+    _ = try self.appendRecord(Cwd{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .cwd = cwd });
 }
 
 pub fn compaction(
@@ -962,7 +1072,7 @@ pub fn compaction(
     tokens_after: u64,
     model: []const u8,
     elapsed_ms: ?u64,
-) Error!void {
+) Error!u32 {
     return self.appendRecord(Compaction{
         .id = self.next_id,
         .parent = self.leaf,
@@ -977,7 +1087,7 @@ pub fn compaction(
 }
 
 pub fn usage(self: *Journal, model: []const u8, used: provider.Usage) Error!void {
-    return self.appendRecord(Usage{
+    _ = try self.appendRecord(Usage{
         .id = self.next_id,
         .parent = self.leaf,
         .time = self.now(),
@@ -989,11 +1099,13 @@ pub fn usage(self: *Journal, model: []const u8, used: provider.Usage) Error!void
     });
 }
 
-fn appendRecord(self: *Journal, value: anytype) Error!void {
+fn appendRecord(self: *Journal, value: anytype) Error!u32 {
     if (self.pending != null) try self.materialize();
     try self.write(value);
-    self.leaf = self.next_id;
+    const id = self.next_id;
+    self.leaf = id;
     self.next_id += 1;
+    return id;
 }
 
 fn materialize(self: *Journal) Error!void {
@@ -1128,9 +1240,9 @@ test "a session that was written loads with the same history, selection and tota
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
     try journal.selection("kimi-k2.6", .high);
-    try journal.user("read \"a\"\nplease", 0);
+    _ = try journal.user("read \"a\"\nplease", 0);
     try journal.usage("kimi-k2.6", .{ .input = 1_000_000, .output = 10, .cache_read = 5 });
-    try journal.assistant(
+    _ = try journal.assistant(
         "kimi-k2.6",
         .{
             .text = "ok",
@@ -1141,7 +1253,7 @@ test "a session that was written loads with the same history, selection and tota
         &.{},
         0,
     );
-    try journal.toolResult(
+    _ = try journal.toolResult(
         "call-1",
         false,
         "content",
@@ -1155,8 +1267,8 @@ test "a session that was written loads with the same history, selection and tota
     try journal.changeDir("/other");
     try journal.usage("gpt-oss-120b", .{ .input = 2_000_000 });
     try journal.usage("gone", .{ .input = 3 });
-    try journal.assistant("gpt-oss-120b", .{ .text = "done", .tool_calls = &.{} }, &.{}, 0);
-    try journal.event("bash", "job 1 ended");
+    _ = try journal.assistant("gpt-oss-120b", .{ .text = "done", .tool_calls = &.{} }, &.{}, 0);
+    _ = try journal.event("bash", "job 1 ended");
     journal.close();
 
     var reopened: Journal = undefined;
@@ -1165,6 +1277,7 @@ test "a session that was written loads with the same history, selection and tota
     defer reopened.close();
 
     try testing.expectEqualStrings(test_id, loaded.id);
+    try testing.expectEqualSlices(u32, &.{ 1, 3, 4, 10, 11 }, loaded.history.items(.id));
     try expectHistory(&.{
         .{ .user = "read \"a\"\nplease" },
         .{
@@ -1184,7 +1297,7 @@ test "a session that was written loads with the same history, selection and tota
         },
         .{ .assistant = .{ .text = "done", .tool_calls = &.{} } },
         .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
-    }, loaded.history);
+    }, loaded.history.items(.message));
     try testing.expectEqual(0, loaded.added);
     try testing.expectEqualStrings("gpt-oss-120b", loaded.selection.?.model);
     try testing.expectEqual(models.Level.low, loaded.selection.?.level);
@@ -1210,8 +1323,8 @@ test "reopened session continues appending to one parent chain" {
 
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
-    try journal.user("one", 0);
-    try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} }, &.{}, 0);
+    _ = try journal.user("one", 0);
+    _ = try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} }, &.{}, 0);
     journal.close();
 
     {
@@ -1219,7 +1332,7 @@ test "reopened session continues appending to one parent chain" {
         const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, null);
         defer loaded.deinit(testing.allocator);
         defer again.close();
-        try again.user("two", 0);
+        _ = try again.user("two", 0);
     }
 
     const text = try readSession(tmp.dir, testing.allocator);
@@ -1230,7 +1343,7 @@ test "reopened session continues appending to one parent chain" {
         .{ .user = "one" },
         .{ .assistant = .{ .text = "first", .tool_calls = &.{} } },
         .{ .user = "two" },
-    }, loaded.history);
+    }, loaded.history.items(.message));
     try testing.expectEqual(2, loaded.leaf.?);
     try testing.expect(std.mem.find(u8, text, "\"id\":2,\"parent\":1,") != null);
     try testing.expectEqual(null, loaded.selection);
@@ -1243,30 +1356,55 @@ test "compaction replaces earlier messages with summary and subsequent ones repl
 
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
-    try journal.user("one", 0);
-    try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} }, &.{}, 0);
-    try journal.user("two", 0);
-    try journal.compaction("about one", 1, 900, 30, "p/m", 12_000);
-    try journal.assistant("fake", .{ .text = "second", .tool_calls = &.{} }, &.{}, 0);
+    _ = try journal.user("one", 0);
+    _ = try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} }, &.{}, 0);
+    _ = try journal.user("two", 0);
+    _ = try journal.compaction("about one", 1, 900, 30, "p/m", 12_000);
+    _ = try journal.assistant("fake", .{ .text = "second", .tool_calls = &.{} }, &.{}, 0);
     {
         const text = try readSession(tmp.dir, testing.allocator);
         defer testing.allocator.free(text);
         const loaded = try parse(testing.allocator, text);
         defer loaded.deinit(testing.allocator);
+        try testing.expectEqualSlices(u32, &.{ 3, 2, 4 }, loaded.history.items(.id));
         try expectHistory(&.{
             .{ .summary = "about one" },
             .{ .user = "two" },
             .{ .assistant = .{ .text = "second", .tool_calls = &.{} } },
-        }, loaded.history);
+        }, loaded.history.items(.message));
+
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const full = try branchEntries(arena, text, null, false);
+        try testing.expectEqual(5, full.len);
+        try testing.expectEqual(@as(u32, 0), full[0].id);
+        try testing.expectEqualStrings("one", full[0].message.user);
+        try testing.expectEqual(@as(u32, 3), full[3].id);
+        try testing.expectEqualStrings("about one", full[3].message.summary);
+        try testing.expectEqual(@as(u32, 4), full[4].id);
+
+        const view = try branchEntries(arena, text, null, true);
+        try testing.expectEqual(3, view.len);
+        try testing.expectEqual(@as(u32, 3), view[0].id);
+        try testing.expectEqual(@as(u32, 2), view[1].id);
+        try testing.expectEqual(@as(u32, 4), view[2].id);
+
+        const earlier = try branchEntries(arena, text, 2, true);
+        try testing.expectEqual(3, earlier.len);
+        try testing.expectEqual(@as(u32, 0), earlier[0].id);
+        try testing.expectEqual(@as(u32, 1), earlier[1].id);
+        try testing.expectEqual(@as(u32, 2), earlier[2].id);
     }
-    try journal.compaction("about all", 0, 400, 10, "p/m", null);
+    _ = try journal.compaction("about all", 0, 400, 10, "p/m", null);
     journal.close();
 
     const text = try readSession(tmp.dir, testing.allocator);
     defer testing.allocator.free(text);
     const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
-    try expectHistory(&.{.{ .summary = "about all" }}, loaded.history);
+    try testing.expectEqualSlices(u32, &.{5}, loaded.history.items(.id));
+    try expectHistory(&.{.{ .summary = "about all" }}, loaded.history.items(.message));
 }
 
 test "a compaction that keeps more messages than the conversation has is not valid" {
@@ -1295,7 +1433,7 @@ test "a new session is private and allows only one writer" {
     {
         try first.create(io, dir, test_id, cwd);
         defer first.close();
-        try first.user("one", 0);
+        _ = try first.user("one", 0);
         if (second.open(testing.allocator, io, dir, test_id, null)) |loaded| {
             defer loaded.deinit(testing.allocator);
             defer second.close();
@@ -1309,7 +1447,7 @@ test "a new session is private and allows only one writer" {
     const loaded = try second.open(testing.allocator, io, dir, test_id, null);
     defer loaded.deinit(testing.allocator);
     defer second.close();
-    try expectHistory(&.{.{ .user = "one" }}, loaded.history);
+    try expectHistory(&.{.{ .user = "one" }}, loaded.history.items(.message));
 }
 
 test "a call id becomes a file name of letters, digits, dashes and underscores" {
@@ -1324,7 +1462,7 @@ test "the file of a subagent goes below its session, named after its id" {
     defer tmp.cleanup();
     var journal: Journal = undefined;
     try journal.createAgent(io, tmp.dir, test_id, 12, "/work");
-    try journal.user("find x", 0);
+    _ = try journal.user("find x", 0);
     journal.close();
 
     const text = try tmp.dir.readFileAlloc(io, test_id ++ "/agents/12.jsonl", testing.allocator, .limited(4096));
@@ -1340,7 +1478,7 @@ test "truncated trailing line is ignored on load and next record starts cleanly"
 
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
-    try journal.user("one", 0);
+    _ = try journal.user("one", 0);
     try journal.writer.interface.writeAll("{\"type\":\"user\",\"id\":1,\"parent\":0,\"time\":5,\"text\":\"cu");
     try journal.writer.interface.flush();
     journal.close();
@@ -1350,15 +1488,15 @@ test "truncated trailing line is ignored on load and next record starts cleanly"
         const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, null);
         defer loaded.deinit(testing.allocator);
         defer again.close();
-        try expectHistory(&.{.{ .user = "one" }}, loaded.history);
-        try again.user("two", 0);
+        try expectHistory(&.{.{ .user = "one" }}, loaded.history.items(.message));
+        _ = try again.user("two", 0);
     }
 
     const text = try readSession(tmp.dir, testing.allocator);
     defer testing.allocator.free(text);
     const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
-    try expectHistory(&.{ .{ .user = "one" }, .{ .user = "two" } }, loaded.history);
+    try expectHistory(&.{ .{ .user = "one" }, .{ .user = "two" } }, loaded.history.items(.message));
     try testing.expectEqual(text.len, loaded.valid_len);
 }
 
@@ -1380,9 +1518,9 @@ test "dangling tool calls get synthetic error results persisted on reopen" {
 
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
-    try journal.user("go", 0);
-    try journal.assistant("fake", .{ .text = "", .tool_calls = &calls }, &.{}, 0);
-    try journal.toolResult("call-1", false, "content", &.{}, .{}, .{}, 0);
+    _ = try journal.user("go", 0);
+    _ = try journal.assistant("fake", .{ .text = "", .tool_calls = &calls }, &.{}, 0);
+    _ = try journal.toolResult("call-1", false, "content", &.{}, .{}, .{}, 0);
     journal.close();
 
     {
@@ -1390,7 +1528,8 @@ test "dangling tool calls get synthetic error results persisted on reopen" {
         const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, null);
         defer loaded.deinit(testing.allocator);
         defer again.close();
-        try expectHistory(&expected, loaded.history);
+        try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4 }, loaded.history.items(.id));
+        try expectHistory(&expected, loaded.history.items(.message));
         try testing.expectEqual(2, loaded.added);
     }
 
@@ -1398,7 +1537,8 @@ test "dangling tool calls get synthetic error results persisted on reopen" {
     defer testing.allocator.free(text);
     const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
-    try expectHistory(&expected, loaded.history);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 2, 3, 4 }, loaded.history.items(.id));
+    try expectHistory(&expected, loaded.history.items(.message));
     try testing.expectEqual(0, loaded.added);
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1467,11 +1607,19 @@ test "conversation follows active branch while usage aggregates all branches" {
     const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
 
+    try testing.expectEqualSlices(u32, &.{ 0, 4, 6 }, loaded.history.items(.id));
     try expectHistory(&.{
         .{ .user = "root" },
         .{ .user = "branch" },
         .{ .assistant = .{ .text = "right", .tool_calls = &.{} } },
-    }, loaded.history);
+    }, loaded.history.items(.message));
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const left = try branchEntries(arena_state.allocator(), text, 3, false);
+    try testing.expectEqual(2, left.len);
+    try testing.expectEqual(@as(u32, 0), left[0].id);
+    try testing.expectEqual(@as(u32, 3), left[1].id);
+    try testing.expectEqualStrings("left", left[1].message.assistant.text);
     try testing.expectEqual(null, loaded.selection);
     try testing.expectEqual(provider.Usage{ .input = 12, .output = 3 }, models.totalOf(loaded.used));
     try testing.expectEqualStrings("fake", loaded.last_request.?.model);
@@ -1525,7 +1673,7 @@ test "a state written without its model loads with no model, so no model reads i
     ;
     const loaded = try parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
-    const state = loaded.history[1].assistant.state.?;
+    const state = loaded.history.items(.message)[1].assistant.state.?;
     try testing.expectEqualStrings("", state.model);
     try testing.expectEqualStrings("[1]", state.json);
     for (test_entries) |entry| try testing.expect(!entry.isNamed(state.model));
@@ -1559,12 +1707,12 @@ test "opening a session holds at most 4 times the file" {
     for (0..50) |turn| {
         var id_buffer: [16]u8 = undefined;
         const call_id = try std.mem.print(&id_buffer, "call-{d}", .{turn});
-        try journal.user("a question about the code", 0);
-        try journal.assistant("fake", .{
+        _ = try journal.user("a question about the code", 0);
+        _ = try journal.assistant("fake", .{
             .text = "an answer",
             .tool_calls = &.{.{ .id = call_id, .name = "read", .args_json = "{}" }},
         }, &.{}, 0);
-        try journal.toolResult(call_id, false, result, &.{}, .{ .text = "a result" }, .{ .text = result }, 0);
+        _ = try journal.toolResult(call_id, false, result, &.{}, .{ .text = "a result" }, .{ .text = result }, 0);
     }
     const written = try journal.snapshot(testing.allocator);
     defer testing.allocator.free(written);
@@ -1630,7 +1778,7 @@ test "deferred journal creates no file until a record is appended" {
         var active: Journal = undefined;
         try active.createDeferred(testing.allocator, testing.io, tmp.dir, test_id, "/work");
         defer active.close();
-        try active.user("hello", 42);
+        _ = try active.user("hello", 42);
         _ = try tmp.dir.statFile(testing.io, test_id ++ extension, .{});
         const snap = try active.snapshot(arena);
         const parsed = try read(arena, snap);
@@ -1642,7 +1790,7 @@ test "deferred journal creates no file until a record is appended" {
     const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, test_id, null);
     defer loaded.deinit(testing.allocator);
     defer reopened.close();
-    try expectHistory(&.{.{ .user = "hello" }}, loaded.history);
+    try expectHistory(&.{.{ .user = "hello" }}, loaded.history.items(.message));
 }
 
 test "journal snapshot captures written records including UI display metadata" {
@@ -1655,9 +1803,9 @@ test "journal snapshot captures written records including UI display metadata" {
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
     defer journal.close();
-    try journal.user("go", 0);
+    _ = try journal.user("go", 0);
     try journal.usage("fake", .{ .input = 3 });
-    try journal.assistant("fake", .{
+    _ = try journal.assistant("fake", .{
         .text = "",
         .tool_calls = &.{
             helpers.toolCall("call-1", "read", "{}"),
@@ -1668,7 +1816,7 @@ test "journal snapshot captures written records including UI display metadata" {
         .{ .view = .{ .name = "Read", .summary = .{ .text = "a file" }, .expanded = .{ .text = "all of it" } } },
         .nothing,
     }, 0);
-    try journal.toolResult("call-1", true, "no", &.{}, .{ .text = "short" }, .{ .text = "long" }, 0);
+    _ = try journal.toolResult("call-1", true, "no", &.{}, .{ .text = "short" }, .{ .text = "long" }, 0);
     try journal.usage("fake", .{ .input = 9, .output = 1 });
 
     const file = try read(arena, try journal.snapshot(arena));
@@ -1687,7 +1835,7 @@ test "journal snapshot captures written records including UI display metadata" {
     try testing.expectEqual(provider.Usage{ .input = 9, .output = 1 }, tokens(file.last_request.?));
 
     // The journal still writes at its end after a snapshot.
-    try journal.user("more", 0);
+    _ = try journal.user("more", 0);
     const again = try read(arena, try journal.snapshot(arena));
     try testing.expectEqual(6, again.path.len);
 }
@@ -1696,7 +1844,7 @@ test "a journal in memory holds its records until it is cleared" {
     var journal: Journal = undefined;
     try journal.createMemory(testing.allocator, testing.io, "/work");
     defer journal.close();
-    try journal.user("hi", 0);
+    _ = try journal.user("hi", 0);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1716,8 +1864,8 @@ test "nested_call records round-trip and do not affect model history or result o
     try journal.create(testing.io, tmp.dir, &sid, "/work");
     defer journal.close();
 
-    try journal.user("go", 1);
-    try journal.assistant("fake/m", .{
+    _ = try journal.user("go", 1);
+    _ = try journal.assistant("fake/m", .{
         .text = "",
         .thinking = "",
         .tool_calls = &.{helpers.toolCall("call-cm", "codemode", "{\"script\":\"return 1\"}")},
@@ -1734,7 +1882,7 @@ test "nested_call records round-trip and do not affect model history or result o
         .{ .text = "1│ hi" },
         3,
     );
-    try journal.toolResult("call-cm", false, "hi", &.{}, .{}, .{ .text = "hi" }, 4);
+    _ = try journal.toolResult("call-cm", false, "hi", &.{}, .{}, .{ .text = "hi" }, 4);
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1753,5 +1901,6 @@ test "nested_call records round-trip and do not affect model history or result o
     var loaded = try parse(testing.allocator, bytes);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(3, loaded.history.len);
-    try testing.expectEqualStrings("call-cm", loaded.history[2].tool_result.call_id);
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 3 }, loaded.history.items(.id));
+    try testing.expectEqualStrings("call-cm", loaded.history.items(.message)[2].tool_result.call_id);
 }
