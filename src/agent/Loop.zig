@@ -902,9 +902,9 @@ pub fn main(core: *Core, root: *Session) void {
                 self.workers.ended();
                 switch (listed.result) {
                     .ok => |list| {
-                        if (core.recorded()) {
+                        if (core.tree.recorded()) {
                             for (list) |*entry| {
-                                if (std.mem.eql(u8, entry.id, core.session_id)) entry.locked = false;
+                                if (std.mem.eql(u8, entry.id, core.tree.id)) entry.locked = false;
                             }
                         }
                         self.answer(listed.reply, .{ .list_sessions = list });
@@ -964,7 +964,7 @@ fn resync(self: *Loop, serial: u32) void {
     self.sendBindings();
     self.sendSession();
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
-    self.announce(self.core.session_id, self.selection());
+    self.announce(self.core.tree.id, self.selection());
     if (self.core.vars) |vars| if (vars.snapshot(self.core.gpa)) |all| {
         if (all.len > 0) self.send(.{ .vars = .{ .text = all } }) else self.core.gpa.free(all);
     } else |_| {};
@@ -1055,7 +1055,7 @@ fn snapshot(self: *Loop) protocol.Attached {
     var attached: protocol.Attached = .{ .session = self.describeSession() };
     attached.status = self.status() catch .{};
     attached.actions = actions.copyList(gpa, self.core.available) catch &.{};
-    attached.usage = self.core.usageReport();
+    attached.usage = self.core.tree.usageReport();
     attached.dialogs = self.open_dialogs.copies(gpa);
     attached.agents = self.describeAgents() catch &.{};
     attached.queue = queue: {
@@ -1477,13 +1477,13 @@ fn restart(self: *Loop) void {
     }
     const current = self.selection();
     const model = if (current.isNone()) null else self.core.full_names[current.model];
-    const kept = if (self.core.recorded()) self.core.session_id else "";
+    const kept = if (self.core.tree.recorded()) self.core.tree.id else "";
     const err = replace.run(replace.ctx, kept, model, current.wanted);
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
 }
 
 fn selection(self: *Loop) Core.Selection {
-    return self.core.selectionOf(&self.core.root);
+    return self.core.selectionOf(&self.core.tree.root);
 }
 
 fn selectable(self: *Loop, index: usize) bool {
@@ -1506,7 +1506,7 @@ fn replaceModels(
         const usable = given orelse for (entries, 0..) |*entry, at| {
             if (core.usable(entry)) break at;
         } else null;
-        const root_name = nameOf(core, core.root.selection);
+        const root_name = nameOf(core, core.tree.root.selection);
         const kept = keptIndex(core, entries, full_names, root_name);
         const root_index = kept orelse usable orelse break :swap .{ root_name, kept, null };
         for (core.sessions.items) |session| {
@@ -1520,7 +1520,7 @@ fn replaceModels(
         }
         core.models = entries;
         core.full_names = full_names;
-        break :swap .{ root_name, kept, core.root.selection };
+        break :swap .{ root_name, kept, core.tree.root.selection };
     };
     const now = selected orelse return self.sendNotice(.err, "the new list of models has none that can be used");
     if (kept == null and old_name.len > 0) {
@@ -1535,8 +1535,8 @@ fn replaceModels(
         );
     }
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
-    if (self.core.usageReport()) |report| self.send(.{ .usage = report });
-    self.announce(core.session_id, now);
+    if (self.core.tree.usageReport()) |report| self.send(.{ .usage = report });
+    self.announce(core.tree.id, now);
     self.publish();
 }
 
@@ -1744,7 +1744,7 @@ fn greet(self: *Loop, ui: Peer) void {
     const gpa = self.core.gpa;
     for (self.agents.root().queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
     if (self.clients.isSubscriber(ui)) self.replayTo(ui);
-    if (self.core.usageReport()) |report| self.send(.{ .usage = report });
+    if (self.core.tree.usageReport()) |report| self.send(.{ .usage = report });
     self.sendEvents();
     self.sendActions();
 }
@@ -1794,11 +1794,11 @@ fn describeSession(self: *Loop) protocol.Session {
     const entry: ?*const models.Entry = if (selected.isNone()) null else &self.core.models[selected.model];
     const name = if (selected.isNone()) "" else self.core.full_names[selected.model];
     const model = gpa.dupe(u8, name) catch return .{ .model = "", .cwd = "" };
-    const cwd = gpa.dupe(u8, self.core.cwd) catch {
+    const cwd = gpa.dupe(u8, self.core.tree.root.place.cwd) catch {
         gpa.free(model);
         return .{ .model = "", .cwd = "" };
     };
-    const id = gpa.dupe(u8, self.core.session_id) catch "";
+    const id = gpa.dupe(u8, self.core.tree.id) catch "";
     return .{
         .id = id,
         .model = model,
@@ -2335,7 +2335,7 @@ fn compacted(self: *Loop, event: Run.Event) void {
     const root = self.agents.root();
     if (event == .out_of_memory) return self.endRun(root, .out_of_memory);
     _ = root.session.?.execute(.record_summary) catch return self.endRun(root, .out_of_memory);
-    if (self.core.root.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
+    if (self.core.tree.root.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
     self.endRun(root, .done);
 }
 
@@ -2450,7 +2450,7 @@ fn startCompact(self: *Loop, args_json: []const u8) bool {
         .{ .ignore_unknown_fields = true },
     ) catch .{};
     const instructions = core.gpa.dupe(u8, args.instructions) catch return false;
-    core.root.abort.reset();
+    core.tree.root.abort.reset();
     self.agents.root().session.?.run_context = .{
         .waited = null,
         .now = self.agents.root().session.?.chosen(),
@@ -2574,8 +2574,8 @@ fn failMessage(self: *Loop, reply: Reply, code: protocol.Response.Error.Code, me
 
 fn sendSession(self: *Loop) void {
     const gpa = self.core.gpa;
-    const id = gpa.dupe(u8, self.core.session_id) catch return;
-    const cwd = gpa.dupe(u8, self.core.cwd) catch {
+    const id = gpa.dupe(u8, self.core.tree.id) catch return;
+    const cwd = gpa.dupe(u8, self.core.tree.root.place.cwd) catch {
         gpa.free(id);
         return;
     };
@@ -2587,7 +2587,7 @@ fn listSessions(self: *Loop, reply: Reply, all: bool) void {
     const core = self.core;
     const root = core.sessions_root orelse return self.answer(reply, .{ .list_sessions = &.{} });
     const root_copy = core.gpa.dupe(u8, root) catch return self.fail(reply, .busy);
-    const cwd_copy: ?[]u8 = if (all) null else core.gpa.dupe(u8, core.cwd) catch {
+    const cwd_copy: ?[]u8 = if (all) null else core.gpa.dupe(u8, core.tree.root.place.cwd) catch {
         core.gpa.free(root_copy);
         return self.fail(reply, .busy);
     };
@@ -2648,7 +2648,7 @@ fn prepareNewSession(self: *Loop, err_buf: *[192]u8, err_msg: *[]const u8) !Prep
     var own_dir: ?std.Io.Dir = null;
     errdefer if (own_dir) |dir| dir.close(core.io);
     const dir: std.Io.Dir = if (core.sessions_root) |root| blk: {
-        const opened = journal.openDir(core.io, root, core.cwd) catch |err| {
+        const opened = journal.openDir(core.io, root, core.tree.root.place.cwd) catch |err| {
             err_msg.* = std.mem.print(
                 err_buf,
                 "cannot open sessions directory: {t}",
@@ -2658,12 +2658,12 @@ fn prepareNewSession(self: *Loop, err_buf: *[192]u8, err_msg: *[]const u8) !Prep
         };
         own_dir = opened;
         break :blk opened;
-    } else core.session_dir.?;
+    } else core.tree.session_dir.?;
 
     const id_buf = journal.newId(core.io);
     const new_id = try gpa.dupe(u8, &id_buf);
     errdefer gpa.free(new_id);
-    const new_cwd = try gpa.dupe(u8, core.cwd);
+    const new_cwd = try gpa.dupe(u8, core.tree.root.place.cwd);
     errdefer gpa.free(new_cwd);
 
     const new_journal = try gpa.create(journal.Journal);
@@ -2699,7 +2699,11 @@ fn prepareSwitchSession(
     const core = self.core;
     const gpa = core.gpa;
 
-    const new_cwd: []const u8 = if (target_cwd.len > 0 and !std.mem.eql(u8, target_cwd, core.cwd)) blk: {
+    const new_cwd: []const u8 = if (target_cwd.len > 0 and !std.mem.eql(
+        u8,
+        target_cwd,
+        core.tree.root.place.cwd,
+    )) blk: {
         const opened = std.Io.Dir.cwd().openDir(core.io, target_cwd, .{}) catch |err| {
             err_msg.* = std.mem.print(
                 err_buf,
@@ -2719,7 +2723,7 @@ fn prepareSwitchSession(
             return err;
         }];
         break :blk try gpa.dupe(u8, real);
-    } else try gpa.dupe(u8, core.cwd);
+    } else try gpa.dupe(u8, core.tree.root.place.cwd);
     errdefer gpa.free(new_cwd);
 
     var own_dir: ?std.Io.Dir = null;
@@ -2738,8 +2742,8 @@ fn prepareSwitchSession(
         };
         own_dir = opened;
         break :blk opened;
-    } else if (target_cwd.len == 0 and core.session_dir != null)
-        core.session_dir.?
+    } else if (target_cwd.len == 0 and core.tree.session_dir != null)
+        core.tree.session_dir.?
     else {
         err_msg.* = "sessions are not available";
         return error.FileNotFound;
@@ -2784,23 +2788,23 @@ fn newSession(self: *Loop, reply: Reply) void {
     const core = self.core;
     if (!self.canSwitchSession()) return self.fail(reply, .busy);
 
-    const keeps_file = if (core.root.session_file) |session_file| session_file.memory == null else false;
-    if (!keeps_file and core.session_dir == null) {
+    const keeps_file = if (core.tree.root.session_file) |session_file| session_file.memory == null else false;
+    if (!keeps_file and core.tree.session_dir == null) {
         const id_buf = journal.newId(core.io);
         const new_id = core.gpa.dupe(u8, &id_buf) catch {
             return self.failMessage(reply, .session_failed, "out of memory");
         };
-        const place = core.placeFor(core.cwd) catch |err| {
+        const place = core.placeFor(core.tree.root.place.cwd) catch |err| {
             core.gpa.free(new_id);
             return self.failMessage(reply, .session_failed, @errorName(err));
         };
         self.useSessionId(new_id);
         const changed: Core.SessionChange.Changed = if (core.on_session) |hook|
-            hook.changed(hook.ctx, "", core.cwd, null) catch .{}
+            hook.changed(hook.ctx, "", core.tree.root.place.cwd, null) catch .{}
         else
             .{};
-        if (core.root.session_file) |session_file| session_file.clear();
-        self.resetSession(place, &.{}, core.root.session_file, 0, .{}, null);
+        if (core.tree.root.session_file) |session_file| session_file.clear();
+        self.resetSession(place, &.{}, core.tree.root.session_file, 0, .{}, null);
         self.finishSessionSwitch(null, null, changed, place);
         return self.answer(reply, .new_session);
     }
@@ -2837,7 +2841,7 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
     defer gpa.free(id);
     defer gpa.free(target_cwd);
     if (!self.canSwitchSession()) return self.fail(reply, .busy);
-    if (id.len > 0 and std.mem.eql(u8, id, core.session_id)) {
+    if (id.len > 0 and std.mem.eql(u8, id, core.tree.id)) {
         return self.answer(reply, .switch_session);
     }
 
@@ -2902,7 +2906,7 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
                 .level = models.clamp(&core.models[index], saved.level),
                 .wanted = saved.level,
             };
-            core.root.selection = picked;
+            core.tree.root.selection = picked;
             new_selection = picked;
         } else {
             const of = if (loaded.selection != null) "the session" else "the default agent";
@@ -2925,15 +2929,14 @@ fn commitSession(
 ) void {
     const core = self.core;
     const gpa = core.gpa;
-    core.releaseOwnSession();
-    core.own_session_dir = prepared.own_dir;
-    core.session_dir = prepared.dir;
-    core.own_spill = prepared.spill;
-    core.spill = prepared.spill;
+    core.tree.releaseOwnSession();
+    core.tree.own_session_dir = prepared.own_dir;
+    core.tree.session_dir = prepared.dir;
+    core.tree.own_spill = prepared.spill;
+    core.tree.spill = prepared.spill;
     self.useSessionId(prepared.id);
-    gpa.free(core.cwd);
-    core.cwd = prepared.cwd;
-    core.next_agent.store(1, .monotonic);
+    gpa.free(prepared.cwd);
+    core.tree.next_agent.store(1, .monotonic);
     self.resetSession(place, history, prepared.journal, context_tokens, used, last_request);
 }
 
@@ -2942,8 +2945,8 @@ fn useSessionId(self: *Loop, id: []const u8) void {
     const core = self.core;
     core.status_lock.lockUncancelable(core.io);
     defer core.status_lock.unlock(core.io);
-    core.gpa.free(core.session_id);
-    core.session_id = id;
+    core.gpa.free(core.tree.id);
+    core.tree.id = id;
 }
 
 /// Puts a new root with the core's session id in the place of the idle
@@ -2970,18 +2973,19 @@ fn resetSession(
         root.deinit();
         root.* = .{
             .core = core,
-            .id = core.session_id,
+            .id = core.tree.id,
             .history = .fromOwnedSlice(history),
             .context_tokens = context_tokens,
             .selection = kept,
             .seen = .init(gpa, place.cwd),
             .memory = .init(gpa),
             .place = place,
+            .tree = core.tree,
         };
         root.useFile(session_file);
         root_agent.id = root.id;
     }
-    core.resetUsage(used, last_request);
+    core.tree.resetUsage(used, last_request);
 
     const root_events = &self.agents.root().events;
     for (root_events.items) |event| event.deinit(gpa);
@@ -3006,9 +3010,9 @@ fn finishSessionSwitch(
         for (changed.problems) |problem| self.sendNotice(problem.kind, problem.text);
         for (place.problems) |problem| self.sendNotice(problem.kind, problem.text);
     }
-    if (selection_changed) |picked| self.announce(self.core.session_id, picked);
+    if (selection_changed) |picked| self.announce(self.core.tree.id, picked);
     self.clients.endAllSubscriptions(self.core.gpa);
-    if (self.core.usageReport()) |report| self.send(.{ .usage = report });
+    if (self.core.tree.usageReport()) |report| self.send(.{ .usage = report });
     if (unknown) |text| self.sendNotice(.err, text);
     self.publish();
 }

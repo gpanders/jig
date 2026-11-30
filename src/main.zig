@@ -659,7 +659,7 @@ fn triggerFor(ctx: *anyopaque, name: []const u8) bool {
 
 fn fillUsage(ctx: *anyopaque, arena: std.mem.Allocator, status: *ui_status.Status) std.mem.Allocator.Error!void {
     const core: *Core = @ptrCast(@alignCast(ctx));
-    return core.fillUsage(arena, status);
+    return core.tree.fillUsage(arena, status);
 }
 
 fn chooseFor(
@@ -2129,7 +2129,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     };
     if (options.host) |host| {
         host.sink = core.notifier();
-        host.abort = &core.root.abort;
+        host.abort = &core.tree.root.abort;
         host.selector = .{ .ctx = core, .get = currentOf, .set = chooseFor };
         host.reporter = .{ .ctx = core, .fill = fillUsage };
         host.actor = .{ .ctx = core, .list = actionsOf, .trigger = triggerFor };

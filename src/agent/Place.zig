@@ -22,7 +22,8 @@ level: ?models.Level = null,
 /// How many sessions use the place. Guarded by `Core.places_lock`.
 users: u32 = 0,
 
-/// Makes and frees the places of directories.
+/// Makes and frees the places of directories. A place keeps its own copy
+/// of the `cwd` that `build` gets.
 pub const Builder = struct {
     ctx: *anyopaque,
     build: *const fn (ctx: *anyopaque, cwd: []const u8) anyerror!*Place,
