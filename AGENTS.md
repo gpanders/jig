@@ -18,11 +18,11 @@ Always keep the following design goals and principles in mind when evaluating tr
 
 4. UI agnostic core
 
-   The core assumes an abstract UI. It never assumes a terminal, a layout, a footer or a gutter. Only `src/tui/` knows how the TUI looks and behaves. The core sends content and settings that each UI shows in its own way or ignores.
+   The core assumes an abstract UI. The core must not overfit to the bundled TUI. The only thing the core "knows" about is the protocol. The protocol must work for any UI (this repo includes two reference UIs, a TUI and a web UI, to help keep us honest).
 
 ## Behavior
 
-Write tests that test behavior and interfaces. Write tests first based on the requirements or specification, then prove that the test fails before writing the implementation.
+Write tests that test behavior and interfaces. Write tests first based on the requirements or specification, then prove that the test fails before writing the implementation. Test descriptions should use technical, direct, and plain English.
 
 Avoid comments unless it unambiguously improves clarity or reduces confusion. Most code does not need a comment. Comments should never describe or narrate what code is doing, they should exist only to explain "why" when non-obvious. When you DO write comments, keep them BRIEF, FOCUSED, and free of jargon.
 
@@ -34,14 +34,12 @@ Use `mise`. For example:
 
 ```
 mise run build
-mise run test
-mise run test-unit
-mise run lint
+mise run check
 ```
 
 ## Testing
 
-- Iterate with `zig build test-unit -Dtest-filter="<text>"`. It compiles only matching tests and skips building and signing `jig`. Run `zig build test` before finishing to include tests that spawn the installed binary.
+- Iterate with `mise run test-unit`. Optionally specify a test filter with `-Dtest-filter="<text>"`.
 - Use `testing.builtJig` in any test that spawns the installed `jig` executable so `test-unit` skips it cleanly and `build.zig` does not block test compilation on installing `jig`.
 - On Linux, `zig build test -Dsingle-cpu` runs the tests on one CPU. One CPU changes the order in which tasks run and exposes races that more CPUs hide.
 - Avoid fixed sleeps in tests. Wait on an `std.Io.Event` or poll the completion condition with a short interval and generous deadline. Make debounce and hold timers injectable so plumbing tests do not wait real wall time, while keeping a short timed test for the timer path.
@@ -57,7 +55,7 @@ mise run lint
 
 ## Docs
 
-Ensure docs (`docs/*.md`), Lua type definitions (`src/jig.lua`), and examples are kept up to date with source changes. Reviews should include documentation reviews that check for stale or out of date content, as well as style reviewers that check for verbosity, opportunities for simplification, and correctness of examples.
+Ensure docs (`docs/*.md`), Lua type definitions (`src/jig.lua`), and examples are kept up to date with source changes. Reviews should include documentation reviews that check for stale or out of date content as well as violations of writing style rules.
 
 ## Zig
 
@@ -74,11 +72,10 @@ Ensure docs (`docs/*.md`), Lua type definitions (`src/jig.lua`), and examples ar
 - Name the functions of jig's Lua API in lowercase without underscores, as Lua's own libraries do: `jig.crypto.randomuuid`, `jig.fs.path.isabsolute`.
 - Name events and hooks in snake_case, since they are not specific to Lua: `tool_call`, `before_request`.
 - Fields that hold data from the protocol or JSON keep their snake_case: `is_error`, `cache_read`.
-- Tool names are the user's choice.
 
 ## Profiling
 
-On macOS, the Time Profiler of Instruments samples a running jig with no change to the build:
+On macOS, use the Time Profiler of Instruments to collect samples of a running jig process:
 
 ```sh
 xcrun xctrace record --template 'Time Profiler' --attach "$(pgrep -n jig)" --output jig.trace --time-limit 30s
