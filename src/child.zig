@@ -1207,11 +1207,13 @@ test "a core that restarts before the first prompt keeps the model that it start
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const environ = try testEnviron(arena, tmp.dir);
+    const state = environ.get("XDG_STATE_HOME").?;
+    const sessions_root = try Io.Dir.path.join(arena, &.{ state, "jig", "sessions" });
 
     for ([_][]const []const u8{
         &.{ exe, "--stdio", "--no-init", "--model", "fake", "--thinking", "low" },
         &.{ exe, "--stdio", "--no-init", "--model", "fake", "--no-session" },
-    }) |argv| {
+    }, 0..) |argv, case| {
         var messages: Messages = .{ .skip = helpers.isState };
         defer messages.deinit();
         var ending: Ending = .{};
@@ -1247,12 +1249,22 @@ test "a core that restarts before the first prompt keeps the model that it start
             "fake/fake",
             messages.events.items[before].response.outcome.result.attach.session.model,
         );
+        if (case == 0) {
+            const empty_list = try session_dirs.list(testing.allocator, io, sessions_root, state);
+            defer session_dirs.freeSummaries(testing.allocator, empty_list);
+            try testing.expectEqual(0, empty_list.len);
+        }
         try testing.expect(
             core.send(
                 .{ .id = 3, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
             ),
         );
         try messages.waitForRunEnds(1);
+        if (case == 0) {
+            const saved_list = try session_dirs.list(testing.allocator, io, sessions_root, state);
+            defer session_dirs.freeSummaries(testing.allocator, saved_list);
+            try testing.expectEqual(1, saved_list.len);
+        }
     }
 }
 

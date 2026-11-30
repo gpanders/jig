@@ -1268,7 +1268,10 @@ pub fn main(init: std.process.Init) !void {
             session_id = try arena.dupe(u8, id);
         } else {
             new_id = Journal.newId(io);
-            journal.create(io, dir, &new_id, cwd) catch |err| fail("cannot start a session file: {t}", .{err});
+            journal.createDeferred(gpa, io, dir, &new_id, cwd) catch |err| fail(
+                "cannot start a session file: {t}",
+                .{err},
+            );
             session_id = &new_id;
         }
     }
@@ -2274,7 +2277,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
         connection = null;
         const outcome = ui.run(child.sink()) catch |err| switch (err) {
             error.IncompatibleCore => return .{
-                .session_id = try sessionId(arena, ui.session, saved),
+                .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
                 .session_cwd = try sessionCwd(arena, ui.session),
                 .failure = try stopReason(
                     arena,
@@ -2289,7 +2292,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
         const output = ui.end_reason orelse "";
         switch (outcome) {
             .quit => return .{
-                .session_id = try sessionId(arena, ui.session, saved),
+                .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
                 .session_cwd = try sessionCwd(arena, ui.session),
             },
             .restart => {
@@ -2306,7 +2309,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                 const err = replaceUi(io, argv, child.connection);
                 const what = try arena.print("cannot restart the TUI: {t}", .{err});
                 return .{
-                    .session_id = try sessionId(arena, ui.session, saved),
+                    .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
                     .session_cwd = next_cwd,
                     .failure = try stopReason(arena, what, "", ui.editor.slice()),
                 };
@@ -2325,7 +2328,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                 const soon = started.untilNow(io, .awake).nanoseconds < 2 * std.time.ns_per_s;
                 if (soon and rapid) {
                     return .{
-                        .session_id = try arena.dupe(u8, session.id),
+                        .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
                         .session_cwd = try arena.dupe(u8, session.cwd),
                         .failure = try stopReason(
                             arena,
@@ -2339,13 +2342,17 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                 // The new core goes on with the session, directory and selection
                 // of the one that ended.
                 core_cwd = if (session.cwd.len > 0) .{ .path = try arena.dupe(u8, session.cwd) } else .inherit;
-                core_args = try coreArgs(arena, exe, args, session.id, .{
+                const resume_id = if (sessionSaved(arena, io, init.environ_map, session.cwd, session.id))
+                    session.id
+                else
+                    "";
+                core_args = try coreArgs(arena, exe, args, resume_id, .{
                     .model = try arena.dupe(u8, session.model),
                     .level = session.level,
                 });
             },
             .core_failed => return .{
-                .session_id = try sessionId(arena, ui.session, saved),
+                .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
                 .session_cwd = try sessionCwd(arena, ui.session),
                 .failure = try stopReason(arena, "the core did not start", output, ui.editor.slice()),
             },
@@ -2423,10 +2430,34 @@ const Ending = struct {
 };
 
 /// The id of the session to continue. Empty when it was not saved.
-fn sessionId(arena: std.mem.Allocator, session: ?protocol.Session, saved: bool) std.mem.Allocator.Error![]const u8 {
+fn sessionId(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    session: ?protocol.Session,
+    saved: bool,
+) std.mem.Allocator.Error![]const u8 {
     if (!saved) return "";
     const active = session orelse return "";
+    if (!sessionSaved(arena, io, env, active.cwd, active.id)) return "";
     return arena.dupe(u8, active.id);
+}
+
+fn sessionSaved(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    cwd: []const u8,
+    id: []const u8,
+) bool {
+    if (cwd.len == 0 or id.len != Journal.id_len) return false;
+    const root = session_dirs.root(arena, env) catch return false;
+    const dir = session_dirs.openDirExisting(io, root, cwd) catch return false;
+    defer dir.close(io);
+    var name_buf: [Journal.id_len + Journal.extension.len]u8 = undefined;
+    const name = std.mem.print(&name_buf, "{s}" ++ Journal.extension, .{id}) catch return false;
+    _ = dir.statFile(io, name, .{}) catch return false;
+    return true;
 }
 
 fn sessionCwd(arena: std.mem.Allocator, session: ?protocol.Session) std.mem.Allocator.Error![]const u8 {
@@ -2662,6 +2693,42 @@ test "writeResumeHint prints the resume command only when a session id is presen
         "Resume this session with:\ncd '/other/my app' && jig --session 20261124T140607-e3b1d764\n",
         moved.written(),
     );
+}
+
+test "sessionId returns empty until the session file exists on disk" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.createDirPath(io, "work");
+    const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
+    const state = try std.Io.Dir.path.join(arena, &.{ base, "state" });
+
+    var env: std.process.Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("XDG_STATE_HOME", state);
+
+    const id = "20261124T140607-e3b1d764";
+    const session: protocol.Session = .{ .id = id, .model = "", .cwd = work };
+    try testing.expectEqualStrings("", try sessionId(arena, io, &env, session, true));
+    try testing.expectEqualStrings("", try sessionId(arena, io, &env, session, false));
+
+    const root = try session_dirs.root(arena, &env);
+    const dir = try session_dirs.openDir(io, root, work);
+    defer dir.close(io);
+    var journal: Journal = undefined;
+    try journal.createDeferred(testing.allocator, io, dir, id, work);
+    defer journal.close();
+
+    try testing.expectEqualStrings("", try sessionId(arena, io, &env, session, true));
+    try journal.user("hello", 0);
+    try testing.expectEqualStrings(id, try sessionId(arena, io, &env, session, true));
+    try testing.expectEqualStrings("", try sessionId(arena, io, &env, session, false));
 }
 
 test {

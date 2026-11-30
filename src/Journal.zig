@@ -34,8 +34,18 @@ is_open: bool = false,
 memory: ?Io.Writer.Allocating = null,
 /// The length of the header in `memory`.
 header_len: usize = 0,
-/// Guards `memory`, which `snapshot` reads from another task.
+/// Deferred file details before the first record is written.
+pending: ?Pending = null,
+/// Guards `memory`, `pending`, and the transition to `file`, which `snapshot` reads from another task.
 lock: Io.Mutex = .init,
+
+const Pending = struct {
+    gpa: Allocator,
+    dir: Io.Dir,
+    id: [id_len]u8,
+    cwd: []u8,
+    time: i64,
+};
 
 pub const version = 1;
 
@@ -638,6 +648,34 @@ pub fn create(self: *Journal, io: Io, dir: Io.Dir, id: []const u8, cwd: []const 
     try self.write(Header{ .type = "session", .version = version, .id = id, .cwd = cwd, .time = self.now() });
 }
 
+/// Starts a new session with this id in `dir` without creating its file yet.
+/// The file is created on disk when the first record is appended. `dir` must
+/// remain open until the journal is closed or materialized. Do not move the
+/// journal after this.
+pub fn createDeferred(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8, cwd: []const u8) !void {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    _ = try fileName(&name_buffer, id);
+    const owned_cwd = try gpa.dupe(u8, cwd);
+    var id_copy: [id_len]u8 = undefined;
+    @memcpy(&id_copy, id);
+    self.* = .{
+        .io = io,
+        .file = undefined,
+        .writer = undefined,
+        .buffer = undefined,
+        .next_id = 0,
+        .leaf = null,
+        .is_open = true,
+        .pending = .{
+            .gpa = gpa,
+            .dir = dir,
+            .id = id_copy,
+            .cwd = owned_cwd,
+            .time = Io.Timestamp.now(io, .real).toMilliseconds(),
+        },
+    };
+}
+
 /// Makes the file of a subagent's run in `dir`, the directory of the
 /// session `session_id`: `<session id>/agents/<agent id>.jsonl`. Fails
 /// with `error.PathAlreadyExists` when the file exists. Do not move the
@@ -734,15 +772,42 @@ pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
         defer self.lock.unlock(self.io);
         return gpa.dupe(u8, memory.written());
     }
+    const file: Io.File = blk: {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        if (self.pending) |pending| {
+            var out: Io.Writer.Allocating = .init(gpa);
+            errdefer out.deinit();
+            try writeLine(&out.writer, Header{
+                .type = "session",
+                .version = version,
+                .id = &pending.id,
+                .cwd = pending.cwd,
+                .time = pending.time,
+            });
+            return out.toOwnedSlice();
+        }
+        break :blk self.file;
+    };
     var buffer: [4096]u8 = undefined;
-    var reader = self.file.reader(self.io, &buffer);
+    var reader = file.reader(self.io, &buffer);
     return reader.interface.allocRemaining(gpa, .limited(1 << 30));
+}
+
+/// Whether a session file has been created on disk for this journal.
+pub fn hasFile(self: *const Journal) bool {
+    return self.is_open and self.memory == null and self.pending == null;
 }
 
 pub fn close(self: *Journal) void {
     if (!self.is_open) return;
     self.is_open = false;
     if (self.memory) |*memory| return memory.deinit();
+    if (self.pending) |pending| {
+        pending.gpa.free(pending.cwd);
+        self.pending = null;
+        return;
+    }
     self.file.close(self.io);
 }
 
@@ -845,9 +910,42 @@ pub fn usage(self: *Journal, model: []const u8, used: provider.Usage) Error!void
 }
 
 fn appendRecord(self: *Journal, value: anytype) Error!void {
+    if (self.pending != null) try self.materialize();
     try self.write(value);
     self.leaf = self.next_id;
     self.next_id += 1;
+}
+
+fn materialize(self: *Journal) Error!void {
+    const pending = self.pending orelse return;
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const name = fileName(&name_buffer, &pending.id) catch return error.WriteFailed;
+    const file = pending.dir.createFile(
+        self.io,
+        name,
+        .{
+            .exclusive = true,
+            .read = true,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+            .permissions = private_file,
+        },
+    ) catch return error.WriteFailed;
+    errdefer file.close(self.io);
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    self.file = file;
+    self.writer = file.writer(self.io, &self.buffer);
+    self.writer.pos = 0;
+    try writeLine(&self.writer.interface, Header{
+        .type = "session",
+        .version = version,
+        .id = &pending.id,
+        .cwd = pending.cwd,
+        .time = pending.time,
+    });
+    pending.gpa.free(pending.cwd);
+    self.pending = null;
 }
 
 fn write(self: *Journal, value: anytype) Error!void {
@@ -1418,6 +1516,47 @@ test "a session id that could name another file is refused" {
         journal.create(testing.io, tmp.dir, "../../../../etc/passwd-0123", "/work"),
     );
     try testing.expectError(error.InvalidSessionId, journal.create(testing.io, tmp.dir, "short", "/work"));
+    try testing.expectError(
+        error.InvalidSessionId,
+        journal.createDeferred(testing.allocator, testing.io, tmp.dir, "short", "/work"),
+    );
+}
+
+test "deferred journal creates no file until a record is appended" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var unused: Journal = undefined;
+        try unused.createDeferred(testing.allocator, testing.io, tmp.dir, test_id, "/work");
+        const snap = try unused.snapshot(arena);
+        const parsed = try read(arena, snap);
+        try testing.expectEqual(0, parsed.path.len);
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, test_id ++ extension, .{}));
+        unused.close();
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, test_id ++ extension, .{}));
+    }
+
+    {
+        var active: Journal = undefined;
+        try active.createDeferred(testing.allocator, testing.io, tmp.dir, test_id, "/work");
+        defer active.close();
+        try active.user("hello", 42);
+        _ = try tmp.dir.statFile(testing.io, test_id ++ extension, .{});
+        const snap = try active.snapshot(arena);
+        const parsed = try read(arena, snap);
+        try testing.expectEqual(1, parsed.path.len);
+        try testing.expectEqualStrings("hello", parsed.path[0].user.text);
+    }
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    defer reopened.close();
+    try expectHistory(&.{.{ .user = "hello" }}, loaded.history);
 }
 
 test "journal snapshot captures written records including UI display metadata" {

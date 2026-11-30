@@ -4991,6 +4991,9 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     }
 
     // new_session starts a brand-new empty session under `work` and clears history.
+    // Its journal file is not created on disk until the first prompt is sent.
+    var fresh_name_buf: [Journal.id_len + Journal.extension.len]u8 = undefined;
+    var fresh_name: []const u8 = "";
     {
         const resp = try harness.call(.new_session);
         try testing.expectEqual(
@@ -5000,11 +5003,15 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
         try testing.expect(!std.mem.eql(u8, saved_other_id, harness.core.tree.id));
         try testing.expectEqual(@as(usize, Journal.id_len), harness.core.tree.id.len);
         try testing.expectEqualStrings(harness.core.tree.id, tracker.last[0..tracker.len]);
+        fresh_name = try std.mem.print(&fresh_name_buf, "{s}" ++ Journal.extension, .{harness.core.tree.id});
+        try testing.expectError(error.FileNotFound, other_dir.statFile(io, fresh_name, .{}));
     }
 
-    // A prompt on the new session has empty prior history (only the new prompt).
+    // A prompt on the new session has empty prior history (only the new prompt)
+    // and materializes the journal file on disk.
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "fresh prompt") }));
     try harness.log.waitForRunEnds(2);
+    _ = try other_dir.statFile(io, fresh_name, .{});
     const last_req = harness.request(harness.script.requests.items.len - 1);
     try testing.expectEqual(@as(usize, 1), last_req.messages.len);
     try testing.expectEqualStrings("fresh prompt", last_req.messages[0].user);

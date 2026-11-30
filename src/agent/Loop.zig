@@ -1489,7 +1489,8 @@ fn restart(self: *Loop) void {
     }
     const current = self.selection();
     const model = if (current.isNone()) null else self.core.full_names[current.model];
-    const kept = if (self.core.tree.recorded()) self.core.tree.id else "";
+    const has_file = if (self.core.tree.root.journal) |journal| journal.hasFile() else false;
+    const kept = if (self.core.tree.recorded() and has_file) self.core.tree.id else "";
     const err = replace.run(replace.ctx, kept, model, current.wanted);
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
 }
@@ -2696,7 +2697,7 @@ fn prepareNewSession(self: *Loop, err_buf: *[192]u8, err_msg: *[]const u8) !Prep
 
     const new_journal = try gpa.create(Journal);
     errdefer gpa.destroy(new_journal);
-    new_journal.create(core.io, dir, new_id, new_cwd) catch |err| {
+    new_journal.createDeferred(gpa, core.io, dir, new_id, new_cwd) catch |err| {
         err_msg.* = std.mem.print(
             err_buf,
             "cannot start a session file: {t}",
