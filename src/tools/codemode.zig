@@ -17,7 +17,7 @@ const max_table_depth: usize = 4;
 const max_nesting: u8 = 4;
 const max_concurrent_calls: usize = 16;
 
-/// Resource limits for one `lua` script execution.
+/// Resource limits for one `codemode` script execution.
 pub const Limits = struct {
     /// Wall-clock limit per script, in seconds.
     timeout: f64 = 120,
@@ -81,8 +81,8 @@ pub fn renderResult(arena: Allocator, text: []const u8, _: Data) Allocator.Error
     };
 }
 
-/// Builds the `lua` tool description with LuaLS signatures for every tool in
-/// `offered` whose visibility includes code mode.
+/// Builds the `codemode` tool description with LuaLS signatures for `.both`
+/// tools and a namespace summary for `.codemode`-only tools.
 pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     const timeout_s = limits.timeout;
@@ -103,23 +103,94 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
         "Run a Lua 5.5 script in a fresh sandboxed VM. Only `print` and `io.write` output plus non-nil return " ++
             "values are returned.\n" ++
             "Available: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, `io.write`, text-only `load`, " ++
-            "`tools`, `parallel`. No `os`, file `io`, `require`, or `debug`.\n" ++
+            "`tools`, `parallel`, `catalog`. No `os`, file `io`, `require`, or `debug`.\n" ++
             "Call tools with `local text, err, details = tools.<name>(args)`. Run calls concurrently with " ++
             "`local results, errors = parallel(f1, f2, ...)` (read-only and concurrent tools run together up to " ++
             "16 at once, mutating tools run serially).\n" ++
+            "Discover unlisted tools with `catalog.search`, `catalog.describe`, and `catalog.list`.\n" ++
             "Limits: {s} wall time, {s} memory, {d} tool calls, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++
             "---@param ... fun(): any\n" ++
             "---@return table results, table errors\n" ++
-            "function parallel(...) end\n",
+            "function parallel(...) end\n" ++
+            "---@param query string\n" ++
+            "---@param opts? {{ limit?: integer, prefix?: string }}\n" ++
+            "---@return {{ name: string, description: string, signature: string }}[]\n" ++
+            "function catalog.search(query, opts) end\n" ++
+            "---@param name string\n" ++
+            "---@return {{ name: string, description: string, signature: string, parameters: table, " ++
+            "read_only: boolean }}?\n" ++
+            "function catalog.describe(name) end\n" ++
+            "---@param prefix? string\n" ++
+            "---@return {{ name: string, description: string }}[]\n" ++
+            "function catalog.list(prefix) end\n",
         .{ timeout_text, mem_text, limits.calls, out_text, limits.output_lines },
     );
 
+    const UnlistedEntry = struct {
+        name: []const u8,
+        /// Non-zero for a `<namespace>__<tool>` group; 0 for a standalone tool.
+        count: usize,
+        summary: ?[]const u8,
+    };
+    var namespaces: std.array_hash_map.String(usize) = .empty;
+    var unlisted: std.ArrayList(UnlistedEntry) = .empty;
+
     for (offered.keys(), offered.values()) |name, def| {
         if (!def.visibility.inCodeMode()) continue;
-        try appendToolSignature(arena, name, def, &out);
+        if (def.visibility.inDirect()) {
+            try appendToolSignature(arena, name, def, &out);
+            continue;
+        }
+        if (std.mem.find(u8, name, "__")) |sep| {
+            if (sep > 0) {
+                const ns = name[0..sep];
+                const ns_summary = if (def.namespace_description) |text| summaryLine(text) else null;
+                const gop = try namespaces.getOrPut(arena, ns);
+                if (gop.found_existing) {
+                    const entry = &unlisted.items[gop.value_ptr.*];
+                    entry.count += 1;
+                    if (entry.summary == null) entry.summary = ns_summary;
+                } else {
+                    gop.value_ptr.* = unlisted.items.len;
+                    try unlisted.append(arena, .{ .name = ns, .count = 1, .summary = ns_summary });
+                }
+                continue;
+            }
+        }
+        try unlisted.append(arena, .{
+            .name = name,
+            .count = 0,
+            .summary = summaryLine(def.description),
+        });
     }
     try out.appendSlice(arena, "```");
+
+    if (unlisted.items.len > 0) {
+        std.sort.heap(UnlistedEntry, unlisted.items, {}, struct {
+            fn lessThan(_: void, a: UnlistedEntry, b: UnlistedEntry) bool {
+                return std.mem.order(u8, a.name, b.name) == .lt;
+            }
+        }.lessThan);
+        try out.appendSlice(
+            arena,
+            "\n\nAdditional tools available via `tools` (use `catalog.search` or `catalog.list` before calling):\n",
+        );
+        var buf: [max_doc_summary_bytes + 3]u8 = undefined;
+        for (unlisted.items) |entry| {
+            if (entry.count > 0) {
+                const noun = if (entry.count == 1) "tool" else "tools";
+                try out.print(arena, "- {s} ({d} {s})", .{ entry.name, entry.count, noun });
+            } else {
+                try out.print(arena, "- {s}", .{entry.name});
+            }
+            if (entry.summary) |summary| {
+                const clipped = truncateSummary(summary, &buf);
+                try out.print(arena, ": {s}", .{clipped});
+            }
+            try out.append(arena, '\n');
+        }
+    }
     return out.items;
 }
 
@@ -131,20 +202,6 @@ fn appendToolSignature(
     def: tools.Definition,
     out: *std.ArrayList(u8),
 ) Allocator.Error!void {
-    if (!def.visibility.inDirect()) {
-        if (summaryLine(def.description)) |summary| {
-            try out.appendSlice(arena, "---");
-            if (summary.len <= max_doc_summary_bytes) {
-                try out.appendSlice(arena, summary);
-            } else {
-                var cut: usize = max_doc_summary_bytes;
-                while (cut > 0 and (summary[cut] & 0xC0) == 0x80) cut -= 1;
-                try out.appendSlice(arena, summary[0..cut]);
-                try out.appendSlice(arena, "...");
-            }
-            try out.append(arena, '\n');
-        }
-    }
     const param_info = rootParamType(arena, def.parameters_json) catch ParamInfo{
         .type_text = "table",
         .optional = true,
@@ -173,6 +230,15 @@ fn summaryLine(description: []const u8) ?[]const u8 {
         return trimmed;
     }
     return null;
+}
+
+fn truncateSummary(summary: []const u8, buf: *[max_doc_summary_bytes + 3]u8) []const u8 {
+    if (summary.len <= max_doc_summary_bytes) return summary;
+    var cut: usize = max_doc_summary_bytes;
+    while (cut > 0 and (summary[cut] & 0xC0) == 0x80) cut -= 1;
+    @memcpy(buf[0..cut], summary[0..cut]);
+    @memcpy(buf[cut .. cut + 3], "...");
+    return buf[0 .. cut + 3];
 }
 
 const ParamInfo = struct {
@@ -327,7 +393,7 @@ const Runner = struct {
     line_capped: bool = false,
     format_truncated: bool = false,
     nested: std.ArrayList(tools.NestedCall) = .empty,
-    tool_names: []const []const u8 = &.{},
+    offered_tools: []const *const tools.Tool = &.{},
     call_seq: u32 = 0,
     calls_made: u32 = 0,
 
@@ -347,15 +413,27 @@ const Runner = struct {
         lua.c.lua_setfield(state, -2, "write");
         lua.c.lua_setglobal(state, "io");
 
-        lua.c.lua_createtable(state, 0, @intCast(self.tool_names.len));
-        for (self.tool_names) |name| {
-            lua.pushString(state, name);
+        lua.c.lua_createtable(state, 0, @intCast(self.offered_tools.len));
+        for (self.offered_tools) |tool| {
+            lua.pushString(state, tool.name);
             lua.c.lua_pushlightuserdata(state, self);
-            lua.pushString(state, name);
+            lua.pushString(state, tool.name);
             lua.c.lua_pushcclosure(state, luaToolCall, 2);
             lua.c.lua_rawset(state, -3);
         }
         lua.c.lua_setglobal(state, "tools");
+
+        lua.c.lua_createtable(state, 0, 3);
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaCatalogSearch, 1);
+        lua.c.lua_setfield(state, -2, "search");
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaCatalogDescribe, 1);
+        lua.c.lua_setfield(state, -2, "describe");
+        lua.c.lua_pushlightuserdata(state, self);
+        lua.c.lua_pushcclosure(state, luaCatalogList, 1);
+        lua.c.lua_setfield(state, -2, "list");
+        lua.c.lua_setglobal(state, "catalog");
 
         const parallel_src =
             \\local tool_tag, batch_tag, run_batch = ...
@@ -577,6 +655,176 @@ const Runner = struct {
             self.append(state, ptr[0..len]);
         }
         lua.c.lua_pushboolean(state, 1);
+        return 1;
+    }
+
+    fn findOffered(self: *const Runner, name: []const u8) ?*const tools.Tool {
+        var lo: usize = 0;
+        var hi: usize = self.offered_tools.len;
+        while (lo < hi) {
+            const mid = lo + (hi - lo) / 2;
+            switch (std.mem.order(u8, self.offered_tools[mid].name, name)) {
+                .eq => return self.offered_tools[mid],
+                .lt => lo = mid + 1,
+                .gt => hi = mid,
+            }
+        }
+        return null;
+    }
+
+    fn luaCatalogList(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        if (lua.c.lua_checkstack(state, 6) == 0) return lua.raise(state, "not enough stack space", .{});
+        const has_prefix = lua.c.lua_gettop(state) >= 1 and lua.c.lua_type(state, 1) != lua.c.LUA_TNIL;
+        const prefix: []const u8 = if (has_prefix) blk: {
+            if (lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) {
+                return lua.raise(state, "catalog.list expects an optional string prefix", .{});
+            }
+            break :blk lua.string(state, 1).?;
+        } else "";
+
+        lua.c.lua_createtable(state, 0, 0);
+        lua.markArray(state, -1);
+        var out_idx: lua.c.lua_Integer = 0;
+        var summary_buf: [max_doc_summary_bytes + 3]u8 = undefined;
+        for (self.offered_tools) |tool| {
+            if (prefix.len > 0 and !std.mem.startsWith(u8, tool.name, prefix)) continue;
+            out_idx += 1;
+            lua.c.lua_createtable(state, 0, 2);
+            lua.pushString(state, tool.name);
+            lua.c.lua_setfield(state, -2, "name");
+            const summary = if (summaryLine(tool.description)) |line| truncateSummary(line, &summary_buf) else "";
+            lua.pushString(state, summary);
+            lua.c.lua_setfield(state, -2, "description");
+            lua.c.lua_rawseti(state, -2, out_idx);
+        }
+        return 1;
+    }
+
+    fn luaCatalogDescribe(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        if (lua.c.lua_checkstack(state, 8) == 0) return lua.raise(state, "not enough stack space", .{});
+        if (lua.c.lua_gettop(state) < 1 or lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) {
+            return lua.raise(state, "catalog.describe expects a tool name string", .{});
+        }
+        const name = lua.string(state, 1).?;
+        const tool = self.findOffered(name) orelse {
+            lua.c.lua_pushnil(state);
+            return 1;
+        };
+
+        var sig_buf: std.ArrayList(u8) = .empty;
+        appendToolSignature(self.arena, tool.name, tool.definition(), &sig_buf) catch {
+            return lua.raise(state, "out of memory", .{});
+        };
+        const sig = std.mem.trimEnd(u8, sig_buf.items, "\n");
+        const params: std.json.Value = if (tool.parameters_json.len == 0)
+            .{ .object = .empty }
+        else
+            std.json.parseFromSliceLeaky(std.json.Value, self.arena, tool.parameters_json, .{}) catch .{
+                .object = .empty,
+            };
+
+        lua.c.lua_createtable(state, 0, 5);
+        lua.pushString(state, tool.name);
+        lua.c.lua_setfield(state, -2, "name");
+        lua.pushString(state, tool.description);
+        lua.c.lua_setfield(state, -2, "description");
+        lua.pushString(state, sig);
+        lua.c.lua_setfield(state, -2, "signature");
+        lua.pushJson(state, params);
+        lua.c.lua_setfield(state, -2, "parameters");
+        lua.c.lua_pushboolean(state, @intFromBool(tool.isReadOnly()));
+        lua.c.lua_setfield(state, -2, "read_only");
+        return 1;
+    }
+
+    fn luaCatalogSearch(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        const self = fromUpvalue(state);
+        if (lua.c.lua_checkstack(state, 8) == 0) return lua.raise(state, "not enough stack space", .{});
+        if (lua.c.lua_gettop(state) < 1 or lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) {
+            return lua.raise(state, "catalog.search expects a query string", .{});
+        }
+        const query = lua.string(state, 1).?;
+
+        var limit: usize = default_search_limit;
+        var prefix: []const u8 = "";
+        if (lua.c.lua_gettop(state) >= 2 and lua.c.lua_type(state, 2) != lua.c.LUA_TNIL) {
+            if (lua.c.lua_type(state, 2) != lua.c.LUA_TTABLE) {
+                return lua.raise(state, "catalog.search options must be a table", .{});
+            }
+            const limit_kind = lua.c.lua_getfield(state, 2, "limit");
+            if (limit_kind != lua.c.LUA_TNIL) {
+                var is_int: c_int = 0;
+                const val = lua.c.lua_tointegerx(state, -1, &is_int);
+                if (is_int == 0 or val < 1) {
+                    return lua.raise(state, "catalog.search limit must be a positive integer", .{});
+                }
+                limit = @min(@as(usize, @intCast(val)), max_search_limit);
+            }
+            lua.c.lua_settop(state, -2);
+
+            const prefix_kind = lua.c.lua_getfield(state, 2, "prefix");
+            if (prefix_kind != lua.c.LUA_TNIL) {
+                if (prefix_kind != lua.c.LUA_TSTRING) {
+                    return lua.raise(state, "catalog.search prefix must be a string", .{});
+                }
+                prefix = lua.string(state, -1).?;
+            }
+            lua.c.lua_settop(state, -2);
+        }
+
+        const trimmed = std.mem.trim(u8, query, " \t\r\n");
+        var tokens_buf: [max_search_tokens][]const u8 = undefined;
+        const tokens = tokenizeQuery(trimmed, &tokens_buf);
+
+        lua.c.lua_createtable(state, 0, 0);
+        lua.markArray(state, -1);
+        if (tokens.len == 0) return 1;
+
+        const Hit = struct { tool: *const tools.Tool, score: u32 };
+        var hits: [max_search_limit]Hit = undefined;
+        var hit_len: usize = 0;
+        for (self.offered_tools) |tool| {
+            if (prefix.len > 0 and !std.mem.startsWith(u8, tool.name, prefix)) continue;
+            const score = scoreTool(tool, trimmed, tokens);
+            if (score == 0) continue;
+            var pos: usize = hit_len;
+            while (pos > 0) : (pos -= 1) {
+                const prev = hits[pos - 1];
+                const better = score > prev.score or
+                    (score == prev.score and std.mem.order(u8, tool.name, prev.tool.name) == .lt);
+                if (!better) break;
+                if (pos < limit) hits[pos] = prev;
+            }
+            if (pos < limit) {
+                hits[pos] = .{ .tool = tool, .score = score };
+                if (hit_len < limit) hit_len += 1;
+            }
+        }
+
+        var summary_buf: [max_doc_summary_bytes + 3]u8 = undefined;
+        for (hits[0..hit_len], 1..) |hit, idx| {
+            lua.c.lua_createtable(state, 0, 3);
+            lua.pushString(state, hit.tool.name);
+            lua.c.lua_setfield(state, -2, "name");
+            const summary = if (summaryLine(hit.tool.description)) |line|
+                truncateSummary(line, &summary_buf)
+            else
+                "";
+            lua.pushString(state, summary);
+            lua.c.lua_setfield(state, -2, "description");
+            const param_info = rootParamType(self.arena, hit.tool.parameters_json) catch ParamInfo{
+                .type_text = "table",
+                .optional = true,
+            };
+            lua.pushString(state, param_info.type_text);
+            lua.c.lua_setfield(state, -2, "signature");
+            lua.c.lua_rawseti(state, -2, @intCast(idx));
+        }
         return 1;
     }
 
@@ -865,16 +1113,97 @@ fn readBatchProtected(vm: *lua.Vm, payload: *ReadBatch) void {
     payload.calls = list;
 }
 
-fn collectToolNames(arena: Allocator, ctx: tools.Context) Allocator.Error![]const []const u8 {
+const default_search_limit: usize = 10;
+const max_search_limit: usize = 50;
+const max_search_tokens: usize = 16;
+
+fn isQuerySeparator(byte: u8) bool {
+    return switch (byte) {
+        ' ', '\t', '\r', '\n', '_', '-', '/', '.', ':' => true,
+        else => false,
+    };
+}
+
+fn tokenizeQuery(query: []const u8, buf: *[max_search_tokens][]const u8) []const []const u8 {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < query.len and count < buf.len) {
+        while (i < query.len and isQuerySeparator(query[i])) : (i += 1) {}
+        const start = i;
+        while (i < query.len and !isQuerySeparator(query[i])) : (i += 1) {}
+        if (i > start) {
+            buf[count] = query[start..i];
+            count += 1;
+        }
+    }
+    return buf[0..count];
+}
+
+fn findIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
+    if (needle.len == 0) return 0;
+    if (needle.len > haystack.len) return null;
+    const last = haystack.len - needle.len;
+    var i: usize = 0;
+    while (i <= last) : (i += 1) {
+        var j: usize = 0;
+        while (j < needle.len) : (j += 1) {
+            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(needle[j])) break;
+        }
+        if (j == needle.len) return i;
+    }
+    return null;
+}
+
+fn tokenNameScore(name: []const u8, token: []const u8) u32 {
+    if (token.len == 0 or token.len > name.len) return 0;
+    var best: u32 = 0;
+    var pos: usize = 0;
+    while (pos + token.len <= name.len) {
+        const rel = findIgnoreCase(name[pos..], token) orelse break;
+        const idx = pos + rel;
+        const left_ok = idx == 0 or isQuerySeparator(name[idx - 1]);
+        const end = idx + token.len;
+        const right_ok = end == name.len or isQuerySeparator(name[end]);
+        if (left_ok and right_ok) return 30;
+        best = 20;
+        pos = idx + 1;
+    }
+    return best;
+}
+
+fn scoreTool(tool: *const tools.Tool, trimmed_query: []const u8, tokens: []const []const u8) u32 {
+    var score: u32 = 0;
+    if (findIgnoreCase(tool.name, trimmed_query) != null) score += 100;
+    if (findIgnoreCase(tool.description, trimmed_query) != null) score += 40;
+    var all_matched = true;
+    for (tokens) |token| {
+        const name_pts = tokenNameScore(tool.name, token);
+        const desc_pts: u32 = if (findIgnoreCase(tool.description, token) != null) 8 else 0;
+        if (name_pts == 0 and desc_pts == 0) {
+            all_matched = false;
+        } else {
+            score += name_pts + desc_pts;
+        }
+    }
+    if (all_matched and score > 0) score += 50;
+    return score;
+}
+
+fn collectOfferedTools(arena: Allocator, ctx: tools.Context) Allocator.Error![]const *const tools.Tool {
     const available = ctx.tools orelse return &.{};
     const defs = try available.registry.definitions(arena);
-    var names: std.ArrayList([]const u8) = .empty;
+    var list: std.ArrayList(*const tools.Tool) = .empty;
     for (defs.keys()) |name| {
         const tool = available.find(name) orelse continue;
         if (!tool.visibility.inCodeMode()) continue;
-        try names.append(arena, name);
+        try list.append(arena, tool);
     }
-    return names.items;
+    std.sort.heap(*const tools.Tool, list.items, {}, struct {
+        fn lessThan(_: void, a: *const tools.Tool, b: *const tools.Tool) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lessThan);
+    return list.items;
 }
 
 const PushResult = struct {
@@ -974,7 +1303,7 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
         .ctx = run_ctx,
         .arena = arena,
         .limits = limits,
-        .tool_names = try collectToolNames(arena, run_ctx),
+        .offered_tools = try collectOfferedTools(arena, run_ctx),
     };
     runner.install(vm) catch {
         const msg = try arena.dupe(u8, lua.string(vm.main, -1) orelse "failed to initialize lua VM");
@@ -2316,6 +2645,23 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
         .visibility = .codemode,
     });
+    try offered.put(arena, "docs__search", .{
+        .description = "Search docs.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}",
+        .visibility = .codemode,
+        .namespace_description = "Product documentation.\nExtra detail.",
+    });
+    try offered.put(arena, "docs__get", .{
+        .description = "Fetch one doc.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        .visibility = .codemode,
+        .namespace_description = "Product documentation.\nExtra detail.",
+    });
+    try offered.put(arena, "tickets__get", .{
+        .description = "Fetch a ticket.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}",
+        .visibility = .codemode,
+    });
     try offered.put(arena, "later", .{
         .description = "Deferred tool.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
@@ -2329,6 +2675,9 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
 
     const desc = try describe(arena, offered, .{});
     try testing.expect(std.mem.find(u8, desc, "parallel") != null);
+    try testing.expect(std.mem.find(u8, desc, "catalog.search") != null);
+    try testing.expect(std.mem.find(u8, desc, "catalog.describe") != null);
+    try testing.expect(std.mem.find(u8, desc, "catalog.list") != null);
     try testing.expect(std.mem.find(u8, desc, "120s") != null);
     try testing.expect(
         std.mem.find(
@@ -2352,19 +2701,31 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         std.mem.find(u8, desc, "tools[\"dash-tool\"] = function(args) end") != null,
     );
     try testing.expect(std.mem.find(u8, desc, "---Search items.") == null);
-    try testing.expect(
-        std.mem.find(
-            u8,
-            desc,
-            "---Code mode only.\n" ++
-                "---@param args? table\n" ++
-                "---@return string? text, string? err, table? details\n" ++
-                "function tools.cm_only(args) end",
-        ) != null,
-    );
+    // Code-mode-only tools are summarized instead of inlined as LuaLS stubs.
+    try testing.expect(std.mem.find(u8, desc, "function tools.cm_only") == null);
+    try testing.expect(std.mem.find(u8, desc, "tools.docs__search") == null);
+    try testing.expect(std.mem.find(u8, desc, "tools.tickets__get") == null);
+    try testing.expect(std.mem.find(u8, desc, "- cm_only: Code mode only.") != null);
+    try testing.expect(std.mem.find(u8, desc, "- docs (2 tools): Product documentation.") != null);
+    try testing.expect(std.mem.find(u8, desc, "- tickets (1 tool)") != null);
     try testing.expect(std.mem.find(u8, desc, "```ts") == null);
     try testing.expect(std.mem.find(u8, desc, "tools.later") == null);
     try testing.expect(std.mem.find(u8, desc, "tools.codemode") == null);
+
+    // Many codemode tools under one namespace stay compact.
+    var many: tools.Set = .empty;
+    for (0..60) |i| {
+        const tool_name = try arena.print("portal__tool_{d}", .{i});
+        try many.put(arena, tool_name, .{
+            .description = "Long description that should not appear inline.",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}",
+            .visibility = .codemode,
+        });
+    }
+    const many_desc = try describe(arena, many, .{});
+    try testing.expect(std.mem.find(u8, many_desc, "- portal (60 tools)") != null);
+    try testing.expect(std.mem.find(u8, many_desc, "portal__tool_0") == null);
+    try testing.expect(many_desc.len < 1600);
 
     // Huge finite timeout values do not overflow integer formatting.
     const huge = try describe(arena, offered, .{ .timeout = 1e20 });
@@ -2383,6 +2744,140 @@ test "lua tool description lists code-mode-eligible built-in tools and stays com
     }
     try testing.expect(std.mem.find(u8, desc, "tools.codemode") == null);
     try testing.expect(std.mem.find(u8, desc, "tools.cd") == null);
-    // Keep prompt cost small (< 400 tokens ~= 1600 bytes for the default tool set).
-    try testing.expect(desc.len < 1600);
+    try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
+    // Keep prompt cost small (< 550 tokens ~= 2200 bytes for the default tool set).
+    try testing.expect(desc.len < 2200);
+}
+
+test "catalog discovers, describes, lists, and filters code-mode tools" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const arena = dir.arena();
+
+    const Handlers = struct {
+        fn echo(_: *const tools.Tool, _: tools.Context, a: Allocator, args_json: []const u8) tools.Result {
+            return tools.plainResult(a, args_json, false);
+        }
+        fn allow(_: ?*const anyopaque, name: []const u8) bool {
+            return !std.mem.eql(u8, name, "blocked_tool");
+        }
+    };
+
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "tracker__get_ticket",
+        .description = "Fetch one issue ticket by ID.\nReturns full metadata.",
+        .parameters_json =
+        \\{"type":"object","properties":{
+        \\  "id":{"type":"string"},
+        \\  "fields":{"type":"array","items":{"type":"string"}}
+        \\},"required":["id"]}
+        ,
+        .annotations = .{ .read_only = true },
+        .visibility = .codemode,
+        .execute = Handlers.echo,
+    });
+    try builder.register(.{
+        .name = "tracker__update_ticket",
+        .description = "Update an existing issue ticket.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
+        .annotations = .{ .read_only = false },
+        .visibility = .codemode,
+        .execute = Handlers.echo,
+    });
+    try builder.register(.{
+        .name = "docs__search",
+        .description = "Search handbook pages by keyword.",
+        .parameters_json =
+        \\{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}
+        ,
+        .annotations = .{ .read_only = true },
+        .visibility = .codemode,
+        .execute = Handlers.echo,
+    });
+    try builder.register(.{
+        .name = "deferred_only",
+        .description = "Deferred tool should stay hidden.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .visibility = .deferred,
+        .execute = Handlers.echo,
+    });
+    try builder.register(.{
+        .name = "blocked_tool",
+        .description = "Blocked by before_request.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .visibility = .codemode,
+        .execute = Handlers.echo,
+    });
+    const registry = builder.registry();
+
+    var ctx = dir.context();
+    ctx.tools = .{ .registry = &registry, .allows = Handlers.allow };
+
+    const script =
+        \\-- catalog.list returns sorted callable tools and excludes direct, deferred, and disallowed tools.
+        \\local all = catalog.list()
+        \\local seen = {}
+        \\for i, item in ipairs(all) do
+        \\  if i > 1 then assert(all[i - 1].name < item.name) end
+        \\  seen[item.name] = item.description
+        \\end
+        \\assert(seen["tracker__get_ticket"] == "Fetch one issue ticket by ID.")
+        \\assert(seen["docs__search"] == "Search handbook pages by keyword.")
+        \\assert(seen["read"] ~= nil)
+        \\assert(seen["cd"] == nil)
+        \\assert(seen["codemode"] == nil)
+        \\assert(seen["deferred_only"] == nil)
+        \\assert(seen["blocked_tool"] == nil)
+        \\
+        \\-- catalog.list(prefix) filters by prefix.
+        \\local tracker_only = catalog.list("tracker")
+        \\assert(#tracker_only == 2)
+        \\assert(tracker_only[1].name == "tracker__get_ticket")
+        \\assert(tracker_only[2].name == "tracker__update_ticket")
+        \\local exact_prefix = catalog.list("docs__")
+        \\assert(#exact_prefix == 1 and exact_prefix[1].name == "docs__search")
+        \\
+        \\-- catalog.search ranks matching tools and supports prefix and limit.
+        \\local hits = catalog.search("get ticket")
+        \\assert(#hits >= 2)
+        \\assert(hits[1].name == "tracker__get_ticket")
+        \\assert(hits[1].description == "Fetch one issue ticket by ID.")
+        \\assert(hits[1].signature:find("id: string") ~= nil)
+        \\local limited = catalog.search("ticket", { limit = 1, prefix = "tracker__" })
+        \\assert(#limited == 1 and limited[1].name == "tracker__get_ticket")
+        \\assert(#catalog.search("   ") == 0)
+        \\assert(#catalog.search("deferred") == 0)
+        \\assert(#catalog.search("blocked") == 0)
+        \\
+        \\-- catalog.describe returns full metadata, LuaLS signature, and decoded JSON Schema.
+        \\local info = catalog.describe("tracker__get_ticket")
+        \\assert(info ~= nil)
+        \\assert(info.name == "tracker__get_ticket")
+        \\assert(info.description == "Fetch one issue ticket by ID.\nReturns full metadata.")
+        \\assert(info.read_only == true)
+        \\assert(info.signature:find("function tools.tracker__get_ticket") ~= nil)
+        \\assert(info.parameters.properties.id.type == "string")
+        \\assert(info.parameters.required[1] == "id")
+        \\assert(catalog.describe("tracker__update_ticket").read_only == false)
+        \\assert(catalog.describe("cd") == nil)
+        \\assert(catalog.describe("deferred_only") == nil)
+        \\assert(catalog.describe("blocked_tool") == nil)
+        \\assert(catalog.describe("missing") == nil)
+        \\
+        \\-- Invalid arguments fail cleanly under pcall.
+        \\assert(not pcall(catalog.search, 123))
+        \\assert(not pcall(catalog.search, "x", "bad"))
+        \\assert(not pcall(catalog.describe, nil))
+        \\assert(not pcall(catalog.list, 42))
+        \\
+        \\-- Discovered tool can be called directly in the same script.
+        \\local text, err = tools[hits[1].name]({ id = "T-42" })
+        \\assert(err == nil)
+        \\return text
+    ;
+    const args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+    const res = registry.call(ctx, arena, "codemode", args);
+    try testing.expect(!res.is_error);
+    try testing.expectEqualStrings("{\"id\":\"T-42\"}", res.text);
 }

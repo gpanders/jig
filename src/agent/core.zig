@@ -3070,6 +3070,9 @@ test "tool visibility filters direct tools and before_request hides removed tool
         \\assert(tools.bash == nil)
         \\assert(tools.cd == nil)
         \\assert(tools.deferred_tool == nil)
+        \\assert(catalog.describe("bash") == nil)
+        \\assert(catalog.describe("deferred_tool") == nil)
+        \\assert(catalog.describe("cm_tool").description == "Only inside lua.")
         \\local text, err = tools.cm_tool{}
         \\assert(err == nil, tostring(err))
         \\return text
@@ -3098,7 +3101,8 @@ test "tool visibility filters direct tools and before_request hides removed tool
         if (std.mem.eql(u8, name, "codemode")) cm_desc = desc;
     }
     try testing.expect(cm_desc != null);
-    try testing.expect(std.mem.find(u8, cm_desc.?, "tools.cm_tool") != null);
+    try testing.expect(std.mem.find(u8, cm_desc.?, "tools.cm_tool") == null);
+    try testing.expect(std.mem.find(u8, cm_desc.?, "- cm_tool: Only inside lua.") != null);
     try testing.expect(std.mem.find(u8, cm_desc.?, "tools.deferred_tool") == null);
     try testing.expect(std.mem.find(u8, cm_desc.?, "tools.bash") == null);
     try testing.expect(std.mem.find(u8, cm_desc.?, "tools.cd") == null);
