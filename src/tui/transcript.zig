@@ -411,6 +411,55 @@ pub const Transcript = struct {
         }
     }
 
+    /// Delay before a closed tool group shows its running call's line.
+    pub const running_delay_ms: i64 = 200;
+
+    /// The earliest Unix millisecond at which a running call in a closed group
+    /// reaches `running_delay_ms` of runtime. Null when none waits for the delay.
+    pub fn nextGroupRevealAt(self: *const Transcript, now_ms: i64) ?i64 {
+        if (self.tools != .coalesced) return null;
+        const items = self.items.items;
+        var earliest: ?i64 = null;
+        var index: usize = 0;
+        while (index < items.len) : (index += 1) {
+            const head = switch (items[index]) {
+                .tool => |*tool| if (tool.parent == null) tool else continue,
+                else => continue,
+            };
+            var last = index;
+            var next = index + 1;
+            while (next < items.len) : (next += 1) switch (items[next]) {
+                .tool => |tool| if (tool.parent == null) {
+                    last = next;
+                },
+                .notice, .event => {},
+                .thinking => if (self.thinking != .hidden) break,
+                .user, .assistant => break,
+            };
+            if (last > index and !head.group_open) {
+                var shown = false;
+                var waiting: ?i64 = null;
+                for (items[index .. last + 1]) |entry| switch (entry) {
+                    .tool => |tool| if (tool.parent == null and tool.state == .running) {
+                        const started = tool.started_ms orelse continue;
+                        const reveal = started + running_delay_ms;
+                        if (now_ms >= reveal) {
+                            shown = true;
+                            break;
+                        }
+                        waiting = @min(waiting orelse reveal, reveal);
+                    },
+                    else => {},
+                };
+                if (!shown) if (waiting) |at| {
+                    earliest = @min(earliest orelse at, at);
+                };
+            }
+            index = last;
+        }
+        return earliest;
+    }
+
     /// Opens or closes the group of calls that the call at `index` heads.
     pub fn toggleGroup(self: *Transcript, index: usize) void {
         if (index >= self.items.items.len) return;

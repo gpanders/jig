@@ -105,6 +105,7 @@ function add(item, parent) {
 }
 
 function clearTranscript() {
+  for (const item of items) if (item.timer) clearTimeout(item.timer);
   $("transcript").replaceChildren();
   items = [];
   tools = new Map();
@@ -234,6 +235,8 @@ function toolCall(call) {
   renderGroup(run.group);
 }
 
+const RUNNING_DELAY_MS = 200;
+
 // The root's calls between two replies show as one row.
 function group(first) {
   const node = el("details", "group");
@@ -247,20 +250,34 @@ function group(first) {
   node.append(summary, list);
   first.node.before(node);
   list.append(first.node);
-  const known = { kind: "group", node, summary, mark, counts, current, list, calls: [first] };
+  const known = { kind: "group", node, summary, mark, counts, current, list, calls: [first], timer: null };
   first.group = known;
   items.push(known);
   return known;
 }
 
 function renderGroup(known) {
+  if (known.timer) {
+    clearTimeout(known.timer);
+    known.timer = null;
+  }
   const counts = new Map();
   let failed = 0;
   let running = null;
+  let shown = null;
+  let nextWait = Infinity;
+  const now = Date.now();
   for (const tool of known.calls) {
     counts.set(tool.call.name, (counts.get(tool.call.name) ?? 0) + 1);
     if (tool.state === "failed") failed++;
-    if (tool.state === "running") running ??= tool;
+    if (tool.state === "running") {
+      running ??= tool;
+      if (tool.time > 0) {
+        const left = tool.time + RUNNING_DELAY_MS - now;
+        if (left <= 0) shown ??= tool;
+        else if (left < nextWait) nextWait = left;
+      }
+    }
   }
   known.counts.replaceChildren();
   [...counts].forEach(([name, calls], index) => {
@@ -273,7 +290,13 @@ function renderGroup(known) {
   known.mark.className = `mark ${running ? "running" : failed ? "failed" : "done"}`;
   stamp(known.summary, known.calls[0].time, known.current);
   known.current.replaceChildren();
-  if (running) known.current.append(el("span", "name", running.call.name), " ", renderBlock(running.call.summary));
+  if (shown) known.current.append(el("span", "name", shown.call.name), " ", renderBlock(shown.call.summary));
+  else if (nextWait < Infinity) {
+    known.timer = setTimeout(() => {
+      known.timer = null;
+      renderGroup(known);
+    }, nextWait);
+  }
 }
 
 const nextTools = { coalesced: "collapsed", collapsed: "expanded", expanded: "coalesced" };

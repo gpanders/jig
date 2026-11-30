@@ -1045,7 +1045,7 @@ pub const Tui = struct {
                     },
                 }
                 switch (tag) {
-                    .tool_call, .tool_result, .status, .replay_end => try self.animate(),
+                    .tool_call, .tool_start, .tool_result, .status, .replay_end => try self.animate(),
                     else => {},
                 }
                 switch (tag) {
@@ -1533,6 +1533,25 @@ pub const Tui = struct {
     /// Redraws as often as the fastest spinner that shows needs, or stops.
     fn animate(self: *Tui) !void {
         if (self.view.animate(self.spinInterval())) |tick| try self.timers.arm(tick);
+        try self.armGroupReveal();
+    }
+
+    fn armGroupReveal(self: *Tui) !void {
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        const at = self.transcript.nextGroupRevealAt(now_ms) orelse return;
+        const wait: u32 = @intCast(std.math.clamp(at - now_ms, 0, std.math.maxInt(u32)));
+        try self.timers.arm(vxfw.Tick.in(self.io, wait, self.groupWidget()).tick);
+    }
+
+    fn groupWidget(self: *Tui) vxfw.Widget {
+        return .{ .userdata = self, .eventHandler = groupTick, .drawFn = drawNothing };
+    }
+
+    fn groupTick(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *Tui = @ptrCast(@alignCast(ptr));
+        if (event != .tick) return;
+        ctx.redraw = true;
+        try self.armGroupReveal();
     }
 
     /// How often the fastest spinner turns: one in a widget, or the mark of a
@@ -3657,6 +3676,55 @@ test "spinners redraw at the fastest active interval and stop when none show" {
         },
     );
     try testing.expectEqual(@as(?u16, null), animation.interval_ms);
+}
+
+test "a running call in a closed group schedules a redraw at the 200 ms reveal delay" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    try harness.tui.timers.start(&harness.tui.loop.queue);
+    const gpa = testing.allocator;
+
+    // Static running mark disables the spinner timer so only the group reveal timer can fire.
+    try harness.setOptions("{\"marks\":{\"running\":\"*\"}}");
+    try harness.startRun();
+    try harness.apply(.{
+        .tool_call = .{
+            .id = try dupe("c1"),
+            .name = try dupe("read"),
+            .summary = try .init(gpa, &.{.{ .text = "a.zig" }}),
+        },
+    });
+    try harness.apply(.{
+        .tool_result = .{
+            .call_id = try dupe("c1"),
+            .is_error = false,
+            .summary = try .init(gpa, &.{}),
+            .expanded = try .init(gpa, &.{}),
+            .time = 0,
+        },
+    });
+    try harness.apply(.{
+        .tool_call = .{
+            .id = try dupe("c2"),
+            .name = try dupe("bash"),
+            .summary = try .init(gpa, &.{.{ .text = "sleep 1" }}),
+        },
+    });
+    const now = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    try harness.apply(.{
+        .tool_start = .{
+            .call_id = try dupe("c2"),
+            .started_ms = now - 160,
+            .actions = &.{},
+        },
+    });
+    try testing.expectEqual(@as(?u16, 1000), harness.tui.view.animation.interval_ms);
+    harness.tui.ctx.redraw = false;
+    try harness.applyUntilTick();
+    try testing.expect(harness.tui.ctx.redraw);
+    const after = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    try testing.expectEqual(@as(?i64, null), harness.tui.transcript.nextGroupRevealAt(after));
 }
 
 test "ctrl+t and ctrl+p cycle reasoning level and model with wraparound" {

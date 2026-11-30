@@ -405,11 +405,15 @@ const Item = struct {
         };
     }
 
-    /// The index of the group's running call, if one runs.
+    /// The index of the group's running call once it has run for `running_delay_ms`,
+    /// or null when none qualifies.
     fn runningIn(self: *const Item, group: transcripts.Group) ?usize {
         const items = self.transcript.items.items;
         for (items[self.index .. group.last + 1], self.index..) |entry, index| switch (entry) {
-            .tool => |tool| if (tool.parent == null and tool.state == .running) return index,
+            .tool => |tool| if (tool.parent == null and tool.state == .running) {
+                const started = tool.started_ms orelse continue;
+                if (self.now_ms - started >= transcripts.Transcript.running_delay_ms) return index;
+            },
             else => {},
         };
         return null;
@@ -456,7 +460,10 @@ const Item = struct {
             });
         }
         const mark: gutters.Mark = if (running)
-            .{ .glyph = " ", .style = self.look.running.style }
+            .{
+                .glyph = ui_spinner.frameAt(self.look.running.text, self.look.running.interval_ms, self.now_ms),
+                .style = self.look.running.style,
+            }
         else if (failed > 0) self.look.failed else self.look.done;
         return gutters.gutter(arena, mark, try view_text.text(arena, segments.items, .{}, false));
     }
@@ -881,7 +888,16 @@ fn heightsOf(arena: std.mem.Allocator, transcript: *transcripts.Transcript) ![]c
 }
 
 fn surfaceOf(arena: std.mem.Allocator, transcript: *transcripts.Transcript, index: usize) !vxfw.Surface {
-    const builder: Builder = .{ .transcript = transcript, .arena = arena, .places = try transcript.places(arena) };
+    return surfaceOfAt(arena, transcript, index, 0);
+}
+
+fn surfaceOfAt(arena: std.mem.Allocator, transcript: *transcripts.Transcript, index: usize, now_ms: i64) !vxfw.Surface {
+    const builder: Builder = .{
+        .transcript = transcript,
+        .arena = arena,
+        .places = try transcript.places(arena),
+        .now_ms = now_ms,
+    };
     const source = builder.source();
     return source.builder.buildFn(source.builder.userdata, index, 0).?.draw(context(arena, 40));
 }
@@ -912,7 +928,7 @@ test "a closed group is one row that counts each tool in call order and the fail
     try testing.expectEqual(theme.role(.err).fg, cellAt(row, @intCast(failed), 0).?.style.fg);
 }
 
-test "a running call shows its line below the closed group until it finishes" {
+test "a running call shows below a closed group only after 200 ms, while an open group shows it at once" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -924,12 +940,32 @@ test "a running call shows its line below the closed group until it finishes" {
     try namedCall(gpa, &transcript, "1", "read", .ok);
     try namedCall(gpa, &transcript, "2", "bash", .running);
 
-    const running = try surfaceOf(arena, &transcript, 0);
+    // Without started_ms, a closed group hides the running call's line but still shows the running mark.
+    const no_start = try surfaceOfAt(arena, &transcript, 0, 5_000);
+    try testing.expectEqual(1, no_start.size.height);
+    const spin_frame = ui_spinner.frameAt(Look.default.running.text, Look.default.running.interval_ms, 5_000);
+    try testing.expectEqualStrings(spin_frame, cellAt(no_start, 0, 0).?.char.grapheme);
+
+    // At 100 ms, the closed group still hides the running call's line.
+    transcript.items.items[1].tool.started_ms = 5_000;
+    const early = try surfaceOfAt(arena, &transcript, 0, 5_100);
+    try testing.expectEqual(1, early.size.height);
+    const early_frame = ui_spinner.frameAt(Look.default.running.text, Look.default.running.interval_ms, 5_100);
+    try testing.expectEqualStrings(early_frame, cellAt(early, 0, 0).?.char.grapheme);
+
+    // An open group shows the running call immediately, before 200 ms.
+    transcript.toggleGroup(0);
+    try testing.expectEqualSlices(u16, &.{ 2, 1 }, try heightsOf(arena, &transcript));
+    transcript.toggleGroup(0);
+
+    // At 200 ms, the closed group shows the running call's line below its summary row.
+    const running = try surfaceOfAt(arena, &transcript, 0, 5_200);
     try testing.expectEqual(2, running.size.height);
     try testing.expect(std.mem.find(u8, try rowOf(arena, running, 1), "bash  2") != null);
 
+    // Once the call ends, the line disappears.
     transcript.items.items[1].tool.state = .ok;
-    try testing.expectEqual(1, (try surfaceOf(arena, &transcript, 0)).size.height);
+    try testing.expectEqual(1, (try surfaceOfAt(arena, &transcript, 0, 5_300)).size.height);
 }
 
 test "an open group shows each call's row, and an open call shows its body" {
