@@ -4,6 +4,7 @@ const provider = @import("../provider.zig");
 const models = @import("../models.zig");
 const tools = @import("../tools.zig");
 const Registry = @import("../registry.zig").Registry;
+const DirectoryChange = @import("../registry.zig").DirectoryChange;
 const Hook = @import("../registry.zig").Hook;
 const Diagnostics = @import("../registry.zig").Diagnostics;
 const HookCall = @import("../registry.zig").Call;
@@ -171,6 +172,8 @@ pub const Core = struct {
         action_ended,
         /// The root agent changed its working directory.
         root_moved,
+        /// A worker with nothing to hand back ended.
+        worked,
         /// A handler of a dialog handled its reply.
         delivered,
         /// Tests read the run state of an agent.
@@ -823,7 +826,7 @@ pub const Core = struct {
                 .err => |msg| self.gpa.free(msg),
             },
             .dialog_close, .catalog, .models, .compacting => {},
-            .action_ended, .delivered, .stale, .marked, .root_moved => {},
+            .action_ended, .delivered, .stale, .marked, .root_moved, .worked => {},
             .disconnected => |closed| closed.forgotten.set(self.io),
             .inspect => |seen| seen.done.set(self.io),
         };
@@ -5523,6 +5526,110 @@ test "a UI cd moves the root agent and changes the header of a session with no f
     const header = text[0..std.mem.findScalar(u8, text, '\n').?];
     try testing.expect(std.mem.find(u8, header, other) != null);
     try testing.expect(std.mem.find(u8, text, "\"type\":\"cwd\"") == null);
+}
+
+test "a cd runs the change_directory hooks with the old and new directory and the agent that moved" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "other");
+    const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
+    const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
+
+    const Places = struct {
+        fn build(ctx: *anyopaque, cwd: []const u8) anyerror!*Place {
+            const a: *const std.mem.Allocator = @ptrCast(@alignCast(ctx));
+            const place = try a.create(Place);
+            place.* = .{ .cwd = try testing.allocator.dupe(u8, cwd) };
+            return place;
+        }
+
+        fn free(_: *anyopaque, place: *Place) void {
+            testing.allocator.free(place.cwd);
+        }
+    };
+    const Moves = struct {
+        const Self = @This();
+        lock: std.Io.Mutex = .init,
+        seen: [4][]const u8 = undefined,
+        count: u32 = 0,
+
+        fn moved(
+            ctx: ?*anyopaque,
+            run: tools.Context.Metadata,
+            change: DirectoryChange,
+            _: ?*const Latch,
+            _: *Diagnostics,
+        ) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            const who = if (run.parent == null) "root" else "sub";
+            const line = try testing.allocator.print(
+                "{s} {s} {s} {s}",
+                .{ who, run.cwd.?, change.old, change.new },
+            );
+            self.lock.lockUncancelable(testing.io);
+            defer self.lock.unlock(testing.io);
+            self.seen[self.count] = line;
+            self.count += 1;
+        }
+
+        fn wait(self: *Self, count: u32) !void {
+            for (0..10_000) |_| {
+                {
+                    self.lock.lockUncancelable(testing.io);
+                    defer self.lock.unlock(testing.io);
+                    if (self.count >= count) return;
+                }
+                try testing.io.sleep(.fromMilliseconds(1), .awake);
+            }
+            return error.Timeout;
+        }
+    };
+    var moves: Moves = .{};
+    defer for (moves.seen[0..moves.count]) |line| testing.allocator.free(line);
+
+    var kinds: tools.agent.Agents = .{};
+    var registry = try subagentRegistry(arena, &kinds);
+    registry.hooks = &.{.{ .name = "test", .ctx = &moves, .change_directory = Moves.moved }};
+    var options = testOptions(&.{});
+    options.cwd = work;
+    options.registry = &registry;
+    options.places = .{ .ctx = @constCast(&arena), .build = Places.build, .free = Places.free };
+    const cd = "{\"path\":\"../other\"}";
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"look\",\"prompt\":\"find x\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .calls = &.{toolCall("sub-1", "cd", cd)}, .finish = .tool_calls, .prompt = "find x" },
+        .{ .text = &.{"x is here"}, .hold = true, .prompt = "find x" },
+        .{ .calls = &.{toolCall("call-2", "cd", cd)}, .finish = .tool_calls, .prompt = "go" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.runAndWake("go");
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, work) }));
+    try moves.wait(3);
+
+    const expected = [_][]const u8{
+        try arena.print("sub {s} {s} {s}", .{ other, work, other }),
+        try arena.print("root {s} {s} {s}", .{ other, work, other }),
+        try arena.print("root {s} {s} {s}", .{ work, other, work }),
+    };
+    try testing.expectEqual(expected.len, moves.count);
+    for (expected, moves.seen[0..moves.count]) |want, got| try testing.expectEqualStrings(want, got);
 }
 
 test "the tools of an agent use the limits of its place" {

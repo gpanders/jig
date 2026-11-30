@@ -27,6 +27,7 @@ const Latch = @import("../Latch.zig");
 const dialogs = @import("../ui/dialog.zig");
 const Registry = @import("../registry.zig").Registry;
 const HookCall = @import("../registry.zig").Call;
+const DirectoryChange = @import("../registry.zig").DirectoryChange;
 
 const assert = std.debug.assert;
 
@@ -772,8 +773,12 @@ fn callContext(
 fn changeDir(ctx: *anyopaque, cwd: []const u8) anyerror!void {
     const self: *Session = @ptrCast(@alignCast(ctx));
     if (!try self.mayEnter(cwd)) return error.NotAllowed;
+    const old = self.place.cwd;
     try self.moveTo(cwd);
     if (self.isRoot()) self.core.events.putUncancelable(self.core.io, .root_moved) catch unreachable;
+    const core = self.core;
+    const change: DirectoryChange = .{ .old = old, .new = self.place.cwd };
+    core.registry.changeDirectory(self.metadata(), change, &self.abort, core.notifier());
 }
 
 /// Puts the session in `cwd`, its last directory in the journal that it

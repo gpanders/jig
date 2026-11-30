@@ -14,6 +14,7 @@ const session_dirs = @import("../session_dirs.zig");
 const tools = @import("../tools.zig");
 const compaction = @import("../compaction.zig");
 const Latch = @import("../Latch.zig");
+const DirectoryChange = @import("../registry.zig").DirectoryChange;
 const wire = @import("../wire.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
@@ -838,6 +839,7 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .delivered => self.deliveries -= 1,
             .root_moved => self.sendSession(),
+            .worked => self.workers.ended(),
             .stale => |serial| self.resync(serial),
             .marked => |serial| if (self.restarting == serial) {
                 self.restarting = null;
@@ -2647,7 +2649,7 @@ fn listSessionsWorker(core: *Core, reply: Reply, root: []u8, cwd: ?[]u8) void {
 }
 
 fn canSwitchSession(self: *Loop) bool {
-    return !self.busy() and self.functions == 0 and self.deliveries == 0 and
+    return !self.busy() and self.functions == 0 and self.deliveries == 0 and self.workers.idle() and
         self.clients.pending.items.len == 0 and self.restarting == null;
 }
 
@@ -2882,12 +2884,25 @@ fn changeDir(self: *Loop, reply: Reply, path: []const u8) void {
         return self.failMessage(reply, .invalid, message);
     };
     dir.close(core.io);
+    const old = root.place.cwd;
     root.enter(cwd) catch |err| {
         const message = std.mem.print(&buffer, "{s}: {t}", .{ path, err }) catch "cannot change directory";
         return self.failMessage(reply, .invalid, message);
     };
     self.sendSession();
     self.answer(reply, .change_dir);
+    if (!core.registry.hasChangeDirectory()) return;
+    const change: DirectoryChange = .{ .old = old, .new = root.place.cwd };
+    self.workers.start(core.io, workChangeDirectory, .{ core, root, change }) catch {
+        self.sendNotice(.err, "cannot run the change_directory hooks");
+    };
+}
+
+/// Runs the `change_directory` hooks for the root agent's move. A session cannot
+/// switch until they end, so `change` stays valid.
+fn workChangeDirectory(core: *Core, root: *Session, change: DirectoryChange) void {
+    core.registry.changeDirectory(root.metadata(), change, &root.abort, core.notifier());
+    core.events.putUncancelable(core.io, .worked) catch unreachable;
 }
 
 fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const u8) void {

@@ -192,6 +192,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `before_run_end` | Empty | Return a prompt to continue the run. |
 | `run_end` | Empty | None. |
 | `ui_attach` | `name`, `options` | Change `options`. |
+| `change_directory` | `old`, `new` | None. |
 
 ### `before_request`
 
@@ -287,6 +288,16 @@ end)
 
 Runs when a UI attaches with options. `event.name` holds the UI's name. Change `event.options` in place. See [UI options](ui.md#options).
 
+### `change_directory`
+
+Runs after an agent moves to another directory. The `cd` tool moves an agent. A UI can move the root agent between runs. `event.old` and `event.new` hold the absolute paths of the two directories. `ctx.agent` names the agent that moved. `ctx.cwd` and `ctx.fs` already use the new directory. The hook does not run when Jig starts, when a session resumes, or when a subagent starts in its parent's directory.
+
+```lua
+jig.on("change_directory", function(ctx, event)
+  jig.notify(ctx.agent.id .. " works in " .. event.new)
+end)
+```
+
 ### Hook errors and interrupts
 
 A hook that raises an error emits a notice:
@@ -297,7 +308,7 @@ A hook that raises an error emits a notice:
 - If the user interrupts a run while `tool_result` hooks run, short hooks finish. Long hooks stop and withhold the result.
 - An interrupt stops only the hooks about that agent's calls and runs. An interrupt of the root does not stop a subagent's hooks.
 - `pcall`, `xpcall` and `coroutine.resume` do not catch an interrupt.
-- Errors in `before_request`, `run_start`, `before_run_end`, `run_end`, and `ui_attach` make no change.
+- Errors in `before_request`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, and `change_directory` make no change.
 
 ## Notices
 

@@ -92,6 +92,10 @@ function jig.tool(tool) end
 ---@field name string UI name.
 ---@field options table UI-specific options table. The values are data: a function fails the hook.
 
+---@class jig.event.ChangeDirectory An agent's move to another working directory.
+---@field old string The directory it left, an absolute path.
+---@field new string The directory it moved to, an absolute path.
+
 ---Adds a hook during init. Hooks run in registration order. Mutate `event` to
 ---change the outcome; each hook gets the changes from earlier hooks.
 ---
@@ -112,6 +116,8 @@ function jig.tool(tool) end
 ---return a prompt to continue the run. It does not run after an interrupt or
 ---after 8 continuations in a row.
 ---`ui_attach` runs when a UI attaches and can change `event.options`.
+---`change_directory` runs after an agent moves to another directory with the
+---cd tool, or after a UI moves the root agent.
 ---@overload fun(event: "before_request", hook: fun(ctx: jig.Context, event: jig.event.BeforeRequest))
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Dialog)?)
 ---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, event: jig.event.ToolResult))
@@ -119,7 +125,8 @@ function jig.tool(tool) end
 ---@overload fun(event: "before_run_end", hook: fun(ctx: jig.Context, event: jig.event.BeforeRunEnd): string?)
 ---@overload fun(event: "run_end", hook: fun(ctx: jig.Context, event: jig.event.RunEnd))
 ---@overload fun(event: "ui_attach", hook: fun(ctx: jig.Context, event: jig.event.UiAttach))
----@param event "before_request"|"tool_call"|"tool_result"|"run_start"|"before_run_end"|"run_end"|"ui_attach"
+---@overload fun(event: "change_directory", hook: fun(ctx: jig.Context, event: jig.event.ChangeDirectory))
+---@param event "before_request"|"tool_call"|"tool_result"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"
 ---@param hook function
 function jig.on(event, hook) end
 

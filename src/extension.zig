@@ -3363,6 +3363,7 @@ const events = [_][:0]const u8{
     "before_run_end",
     "run_end",
     "ui_attach",
+    "change_directory",
 };
 
 const LuaHook = struct {
@@ -3380,7 +3381,7 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         state,
         1,
         null,
-        &[_:null][*c]const u8{ events[0], events[1], events[2], events[3], events[4], events[5], events[6] },
+        &[_:null][*c]const u8{ events[0], events[1], events[2], events[3], events[4], events[5], events[6], events[7] },
     );
     c.luaL_checktype(state, 2, c.LUA_TFUNCTION);
 
@@ -3400,7 +3401,8 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         3 => hook.run_start = runStart,
         4 => hook.before_run_end = beforeRunEnd,
         5 => hook.run_end = runEnd,
-        else => hook.ui_attach = attachUi,
+        6 => hook.ui_attach = attachUi,
+        else => hook.change_directory = changedDirectory,
     }
     builder.hook(hook) catch outOfMemory(state);
     return 0;
@@ -3796,6 +3798,7 @@ const HookRun = struct {
     run_abort: ?*const Latch = null,
     result: ?*tools.Result = null,
     ui: ?*registry.Ui = null,
+    change_directory: ?registry.DirectoryChange = null,
     reason: ?[]const u8 = null,
     wait: ?u32 = null,
     answered: Io.Event = .unset,
@@ -4033,6 +4036,15 @@ const HookRun = struct {
     }
 
     fn emptyFinish(_: *HookRun, _: State, _: c_int) void {}
+
+    fn changeDirectoryStart(self: *HookRun, state: State) u16 {
+        const change = self.change_directory.?;
+        self.function(state);
+        c.lua_createtable(state, 0, 2);
+        setString(state, "old", change.old);
+        setString(state, "new", change.new);
+        return 2;
+    }
 
     /// Keeps a returned string as the prompt that continues the run.
     fn promptFinish(self: *HookRun, state: State, results: c_int) void {
@@ -4308,6 +4320,23 @@ fn runEnd(
         .run_abort = abort,
     };
     try run.run(HookRun.emptyStart, HookRun.emptyFinish);
+}
+
+fn changedDirectory(
+    ctx: ?*anyopaque,
+    about: tools.Context.Metadata,
+    change: registry.DirectoryChange,
+    abort: ?*const Latch,
+    diagnostics: *registry.Diagnostics,
+) anyerror!void {
+    var run: HookRun = .{
+        .hook = @ptrCast(@alignCast(ctx.?)),
+        .diagnostics = diagnostics,
+        .about = about,
+        .run_abort = abort,
+        .change_directory = change,
+    };
+    try run.run(HookRun.changeDirectoryStart, HookRun.emptyFinish);
 }
 
 fn notify(state_or_null: ?State) callconv(.c) c_int {
@@ -7087,6 +7116,27 @@ test "ctx.agent is a copy of the agent of the call" {
     const scout: agents.Definition = .{ .name = "scout", .description = "Looks.", .without = &.{ "bash", "agent" } };
     t.dir.metadata = .{ .agent = &scout };
     try testing.expectEqualStrings("nil bash,agent", t.call("removed", "{}").text);
+}
+
+test "a change_directory hook gets the old and new directory and the ctx of the agent that moved" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\moves = {}
+        \\jig.on("change_directory", function(ctx, event)
+        \\  moves[#moves + 1] = table.concat({ ctx.agent.id, ctx.cwd, event.old, event.new }, " ")
+        \\end)
+        \\jig.on("change_directory", function() error("broken", 0) end)
+    );
+    t.made = t.builder.registry();
+    const agent: agents.Definition = .{ .name = "scout", .description = "Looks." };
+    const run: tools.Context.Metadata = .{ .agent = &agent, .agent_id = "2", .parent = "1", .cwd = "/new" };
+    t.made.changeDirectory(run, .{ .old = "/old", .new = "/new" }, null, null);
+    try t.host.vm.run(
+        \\assert(#moves == 1, #moves)
+        \\assert(moves[1] == "2 /new /old /new", moves[1])
+    , "=test");
 }
 
 const FakeActor = struct {

@@ -37,6 +37,12 @@ pub const Prompt = struct {
     run: tools.Context.Metadata = .{},
 };
 
+/// An agent's move from one working directory to another.
+pub const DirectoryChange = struct {
+    old: []const u8,
+    new: []const u8,
+};
+
 pub const Ui = struct {
     name: []const u8,
     options_json: []const u8,
@@ -89,6 +95,15 @@ pub const Hook = struct {
     run_end: ?*const fn (
         ctx: ?*anyopaque,
         run: tools.Context.Metadata,
+        abort: ?*const Latch,
+        diagnostics: *Diagnostics,
+    ) anyerror!void = null,
+    /// Runs after an agent changed its working directory. `run.cwd` is the
+    /// new directory.
+    change_directory: ?*const fn (
+        ctx: ?*anyopaque,
+        run: tools.Context.Metadata,
+        change: DirectoryChange,
         abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
@@ -382,6 +397,27 @@ pub const Registry = struct {
             const on_end = hook.run_end orelse continue;
             var diagnostics: Diagnostics = .{};
             on_end(hook.ctx, about, abort, &diagnostics) catch |err| failed(notify, hook, "run_end", err, &diagnostics);
+        }
+    }
+
+    pub fn hasChangeDirectory(self: *const Registry) bool {
+        for (self.hooks) |hook| if (hook.change_directory != null) return true;
+        return false;
+    }
+
+    pub fn changeDirectory(
+        self: *const Registry,
+        about: tools.Context.Metadata,
+        change: DirectoryChange,
+        abort: ?*const Latch,
+        notify: ?tools.Notify,
+    ) void {
+        for (self.hooks) |hook| {
+            const moved = hook.change_directory orelse continue;
+            var diagnostics: Diagnostics = .{};
+            moved(hook.ctx, about, change, abort, &diagnostics) catch |err| {
+                failed(notify, hook, "change_directory", err, &diagnostics);
+            };
         }
     }
 
