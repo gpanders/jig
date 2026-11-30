@@ -30,10 +30,6 @@ pub const fs_functions = .{
     .{ "tempdir", fsTempdir },
 };
 
-pub const process_functions = .{
-    .{ "run", processRun },
-};
-
 pub const crypto_functions = .{
     .{ "randomuuid", cryptoRandomUuid },
     .{ "randombytes", cryptoRandomBytes },
@@ -48,8 +44,11 @@ pub const global_functions = .{
 /// The most bytes returned by `jig.crypto.randombytes`.
 const max_random = 1024 * 1024;
 
-/// Seconds that `jig.process.run` waits for a command when it is given no timeout.
+/// Seconds that `jig.exec` waits for a command when it is given no timeout.
 const default_timeout: f64 = 30;
+/// Seconds between the SIGTERM and the SIGKILL of a command that timed out.
+const grace_seconds = 2;
+const exec_options = [_][]const u8{ "cwd", "env", "clear_env", "stdin", "timeout", "stdout", "stderr" };
 const max_timeout: f64 = 1e9;
 
 pub const path_functions = .{
@@ -559,44 +558,63 @@ fn fsTempdir(state_or_null: ?State) callconv(.c) c_int {
     return failWith(state, base, "could not create a unique directory name");
 }
 
-/// Parsed command argv for `run` and the command label used in error prefixes.
-fn commandOf(state: State, arena: std.mem.Allocator) struct { []const []const u8, []const u8 } {
-    if (c.lua_type(state, 1) == c.LUA_TSTRING) {
-        const script = arena.dupe(u8, checkString(state, 1)) catch outOfMemory(state);
-        const shell: []const []const u8 = if (builtin.os.tag == .windows)
-            &.{ "cmd.exe", "/c", script }
-        else
-            &.{ "/bin/sh", "-c", script };
-        const argv = arena.dupe([]const u8, shell) catch outOfMemory(state);
-        return .{ argv, script };
-    }
+fn argvOf(state: State, arena: std.mem.Allocator) []const []const u8 {
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
     const count: usize = @intCast(c.lua_rawlen(state, 1));
-    if (count == 0) _ = c.luaL_argerror(state, 1, "command table must not be empty");
+    if (count == 0) _ = c.luaL_argerror(state, 1, "argv must not be empty");
     const argv = arena.alloc([]const u8, count) catch outOfMemory(state);
     for (argv, 1..) |*arg, index| {
         _ = c.lua_rawgeti(state, 1, @intCast(index));
         if (c.lua_type(state, -1) != c.LUA_TSTRING) {
-            _ = c.luaL_argerror(state, 1, "command arguments must be strings");
+            _ = c.luaL_argerror(state, 1, "argv must hold strings");
             unreachable;
         }
         arg.* = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
         c.lua_settop(state, -2);
     }
-    return .{ argv, argv[0] };
+    return argv;
 }
 
-/// The environment of the core with the changes of the table `env` at `index`,
-/// where `false` removes a variable.
+fn warnUnknownOptions(state: State, index: c_int) void {
+    if (c.lua_type(state, index) != c.LUA_TTABLE) return;
+    const host = Host.of(state);
+    c.lua_pushnil(state);
+    while (c.lua_next(state, index) != 0) {
+        c.lua_settop(state, -2);
+        if (c.lua_type(state, -1) != c.LUA_TSTRING) continue;
+        const key = lua.string(state, -1).?;
+        for (exec_options) |known| {
+            if (std.mem.eql(u8, key, known)) break;
+        } else {
+            const text = host.jobArena().print("jig.exec: unknown option {s}", .{key}) catch outOfMemory(state);
+            host.showLine(.err, text);
+        }
+    }
+}
+
+fn discarded(state: State, index: c_int, name: [:0]const u8) bool {
+    const at = option(state, index, name);
+    defer c.lua_settop(state, at - 1);
+    return c.lua_type(state, at) == c.LUA_TBOOLEAN and c.lua_toboolean(state, at) == 0;
+}
+
+/// The environment of the core, or none with `clear_env`, with the changes of
+/// the table `env` at `index`, where `false` removes a variable.
 fn environOf(state: State, index: c_int) ?*std.process.Environ.Map {
     const host = Host.of(state);
+    const clear = flag(state, index, "clear_env");
     const at = option(state, index, "env");
     defer c.lua_settop(state, at - 1);
-    if (c.lua_type(state, at) <= c.LUA_TNIL) return null;
-    c.luaL_checktype(state, at, c.LUA_TTABLE);
+    const changes = c.lua_type(state, at) > c.LUA_TNIL;
+    if (!changes and !clear) return null;
     const arena = host.jobArena();
     const map = arena.create(std.process.Environ.Map) catch outOfMemory(state);
-    map.* = if (host.environ) |given| given.clone(arena) catch outOfMemory(state) else .init(arena);
+    map.* = if (host.environ != null and !clear)
+        host.environ.?.clone(arena) catch outOfMemory(state)
+    else
+        .init(arena);
+    if (!changes) return map;
+    c.luaL_checktype(state, at, c.LUA_TTABLE);
     c.lua_pushnil(state);
     while (c.lua_next(state, at) != 0) : (c.lua_settop(state, -2)) {
         if (c.lua_type(state, -2) != c.LUA_TSTRING) continue;
@@ -612,12 +630,16 @@ fn environOf(state: State, index: c_int) ?*std.process.Environ.Map {
 }
 
 fn killGroup(pid: std.process.Child.Id) void {
+    signalGroup(pid, .KILL);
+}
+
+fn signalGroup(pid: std.process.Child.Id, signal: std.posix.SIG) void {
     if (builtin.os.tag == .windows) {
         std.os.windows.TerminateProcess(pid, 1) catch |err| switch (err) {
             else => {},
         };
     } else {
-        std.posix.kill(-pid, .KILL) catch |err| switch (err) {
+        std.posix.kill(-pid, signal) catch |err| switch (err) {
             error.ProcessNotFound, error.PermissionDenied, error.Unexpected => {},
         };
     }
@@ -655,18 +677,25 @@ fn waitForStop(io: std.Io, abort: ?*const Latch, timeout: std.Io.Timeout) Stop {
     return if (@constCast(given).wait(io, timeout)) .aborted else .timed_out;
 }
 
-fn processRun(state_or_null: ?State) callconv(.c) c_int {
+fn graceful(io: std.Io) void {
+    io.sleep(.fromSeconds(grace_seconds), .awake) catch |err| switch (err) {
+        error.Canceled => {},
+    };
+}
+
+pub fn exec(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     const arena = host.jobArena();
-    const argv, const subject = commandOf(state, arena);
+    const argv = argvOf(state, arena);
+    warnUnknownOptions(state, 2);
     const cwd_at = option(state, 2, "cwd");
     const cwd = if (c.lua_type(state, cwd_at) <= c.LUA_TNIL)
         host.cwd
     else
         arena.dupe(u8, fromCwd(state, checkString(state, cwd_at))) catch outOfMemory(state);
     c.lua_settop(state, cwd_at - 1);
-    const input_at = option(state, 2, "input");
+    const input_at = option(state, 2, "stdin");
     const input: []const u8 = if (c.lua_type(state, input_at) <= c.LUA_TNIL)
         ""
     else
@@ -687,7 +716,7 @@ fn processRun(state_or_null: ?State) callconv(.c) c_int {
         .gpa = host.gpa,
         .arena = arena,
         .argv = argv,
-        .subject = subject,
+        .keep = .{ !discarded(state, 2, "stdout"), !discarded(state, 2, "stderr") },
         .cwd = cwd,
         .environ = environ,
         .input = input,
@@ -713,7 +742,7 @@ const CommandRun = struct {
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
     argv: []const []const u8,
-    subject: []const u8,
+    keep: [2]bool,
     cwd: []const u8,
     environ: ?*const std.process.Environ.Map,
     input: []const u8,
@@ -725,8 +754,8 @@ const CommandRun = struct {
     wait: LuaActor.Wait,
 
     const Outcome = union(enum) {
-        ok: struct { term: std.process.Child.Term, stdout: []const u8, stderr: []const u8 },
-        stopped: Stop,
+        ok: struct { term: std.process.Child.Term, timed_out: bool, stdout: []const u8, stderr: []const u8 },
+        aborted,
         too_long,
         oom,
         err: anyerror,
@@ -743,31 +772,34 @@ const CommandRun = struct {
             .cwd = if (self.cwd.len > 0) .{ .path = self.cwd } else .inherit,
             .environ_map = self.environ,
             .stdin = .pipe,
-            .stdout = .pipe,
-            .stderr = .pipe,
+            .stdout = if (self.keep[0]) .pipe else .ignore,
+            .stderr = if (self.keep[1]) .pipe else .ignore,
             .pgid = if (builtin.os.tag == .windows) null else 0,
         }) catch |err| return .{ .err = err };
         const stdin = child.stdin.?;
-        const stdout = child.stdout.?;
-        const stderr = child.stderr.?;
+        const outputs: [2]?std.Io.File = .{ child.stdout, child.stderr };
         child.stdin = null;
         child.stdout = null;
         child.stderr = null;
-        defer stdout.close(io);
-        defer stderr.close(io);
+        defer for (outputs) |output| if (output) |file| file.close(io);
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
         var err_out: std.ArrayList(u8) = .empty;
         defer err_out.deinit(self.gpa);
         var collected: Collected = .{};
-        self.collect(io, &child, stdin, .{ stdout, stderr }, .{ &out, &err_out }, &collected);
-        if (collected.stopped) |why| return .{ .stopped = why };
+        self.collect(io, &child, stdin, outputs, .{ &out, &err_out }, &collected);
+        if (collected.stopped == .aborted) return .aborted;
         if (collected.too_long) return .too_long;
         if (collected.read_err) |err| return if (err == error.OutOfMemory) .oom else .{ .err = err };
         const term = collected.exited.? catch |err| return .{ .err = err };
         const stdout_text = self.arena.dupe(u8, out.items) catch return .oom;
         const stderr_text = self.arena.dupe(u8, err_out.items) catch return .oom;
-        return .{ .ok = .{ .term = term, .stdout = stdout_text, .stderr = stderr_text } };
+        return .{ .ok = .{
+            .term = term,
+            .timed_out = collected.stopped == .timed_out,
+            .stdout = stdout_text,
+            .stderr = stderr_text,
+        } };
     }
 
     const Collected = struct {
@@ -788,21 +820,23 @@ const CommandRun = struct {
         stderr: anyerror!void,
         exited: std.process.Child.WaitError!std.process.Child.Term,
         stop: Stop,
+        grace: void,
     };
 
     /// After a stop or a failed read, it stops reading, since the command's
-    /// child processes can keep the output open.
+    /// child processes can keep the output open. A timeout sends SIGTERM to the
+    /// command's process group and SIGKILL after a grace period.
     fn collect(
         self: *const CommandRun,
         io: std.Io,
         child: *std.process.Child,
         stdin: std.Io.File,
-        outputs: [2]std.Io.File,
+        outputs: [2]?std.Io.File,
         into: [2]*std.ArrayList(u8),
         collected: *Collected,
     ) void {
         const pid = child.id.?;
-        var done_buffer: [6]Done = undefined;
+        var done_buffer: [7]Done = undefined;
         var select: std.Io.Select(Done) = .init(io, &done_buffer);
         defer select.cancelDiscard();
         const timeout: std.Io.Timeout = .{ .duration = .{
@@ -815,8 +849,12 @@ const CommandRun = struct {
             select.concurrent(.input, writeInput, .{ io, stdin, self.input }) catch break :start false;
             stdin_taken = true;
             const limit = self.read_limit;
-            select.concurrent(.stdout, readAll, .{ self.gpa, io, outputs[0], into[0], limit }) catch break :start false;
-            select.concurrent(.stderr, readAll, .{ self.gpa, io, outputs[1], into[1], limit }) catch break :start false;
+            if (outputs[0]) |file| {
+                select.concurrent(.stdout, readAll, .{ self.gpa, io, file, into[0], limit }) catch break :start false;
+            }
+            if (outputs[1]) |file| {
+                select.concurrent(.stderr, readAll, .{ self.gpa, io, file, into[1], limit }) catch break :start false;
+            }
             select.concurrent(.exited, std.process.Child.wait, .{ child, io }) catch break :start false;
             waiting = true;
             select.concurrent(.stop, waitForStop, .{ io, self.abort, timeout }) catch break :start false;
@@ -834,7 +872,8 @@ const CommandRun = struct {
                 return;
             }
         }
-        var reads: u2 = 0;
+        var reads: u2 = @as(u2, @intFromBool(outputs[0] == null)) + @intFromBool(outputs[1] == null);
+        var killed = false;
         var canceled = false;
         while (collected.exited == null or (reads < 2 and !collected.failed())) {
             const next = select.await() catch |err| switch (err) {
@@ -842,7 +881,8 @@ const CommandRun = struct {
                 error.Canceled => {
                     canceled = true;
                     if (collected.stopped == null) collected.stopped = .aborted;
-                    if (collected.exited == null) killGroup(pid);
+                    if (collected.exited == null and !killed) killGroup(pid);
+                    killed = true;
                     continue;
                 },
             };
@@ -862,24 +902,38 @@ const CommandRun = struct {
                 .exited => |result| collected.exited = result,
                 .stop => |why| if (collected.stopped == null) {
                     collected.stopped = why;
-                    if (collected.exited == null) killGroup(pid);
+                    if (collected.exited != null) continue;
+                    switch (why) {
+                        .aborted => {
+                            killGroup(pid);
+                            killed = true;
+                        },
+                        .timed_out => {
+                            signalGroup(pid, .TERM);
+                            select.concurrent(.grace, graceful, .{io}) catch {
+                                killGroup(pid);
+                                killed = true;
+                            };
+                        },
+                    }
+                },
+                .grace => if (collected.exited == null and !killed) {
+                    killGroup(pid);
+                    killed = true;
                 },
             }
         }
+        // The command's children may outlive it after a timeout.
+        if (collected.stopped == .timed_out and !killed) killGroup(pid);
+        // The output is read after the reads end.
+        select.cancelDiscard();
         if (canceled) io.recancel();
     }
 
     fn push(self: *const CommandRun, state: State) c_int {
-        const subject = self.subject;
+        const subject = self.argv[0];
         switch (self.outcome) {
-            .stopped => |why| return switch (why) {
-                .aborted => failWith(state, subject, "aborted"),
-                .timed_out => failWith(
-                    state,
-                    subject,
-                    self.arena.print("timed out after {d} s", .{self.seconds}) catch outOfMemory(state),
-                ),
-            },
+            .aborted => return failWith(state, subject, "aborted"),
             .too_long => {
                 const limit = tools.sizeText(self.arena, self.read_limit) catch outOfMemory(state);
                 return failWith(
@@ -891,18 +945,26 @@ const CommandRun = struct {
             .oom => outOfMemory(state),
             .err => |err| return fail(state, subject, err),
             .ok => |ok| {
-                c.lua_createtable(state, 0, 4);
-                switch (ok.term) {
-                    .exited => |code| c.lua_pushinteger(state, code),
-                    .signal => |signal| {
-                        const number: c.lua_Integer = @intCast(@backingInt(signal));
-                        c.lua_pushinteger(state, number);
+                c.lua_createtable(state, 0, 6);
+                const code: c.lua_Integer = switch (ok.term) {
+                    .exited => |code| code,
+                    .signal => |signal| code: {
+                        const name = if (std.enums.tagName(std.posix.SIG, signal)) |name|
+                            self.arena.print("SIG{s}", .{name})
+                        else
+                            self.arena.print("SIG{d}", .{@backingInt(signal)});
+                        lua.pushString(state, name catch outOfMemory(state));
                         c.lua_setfield(state, -2, "signal");
-                        c.lua_pushinteger(state, 128 + number);
+                        break :code -1;
                     },
-                    else => c.lua_pushinteger(state, 1),
-                }
+                    else => -1,
+                };
+                c.lua_pushinteger(state, code);
                 c.lua_setfield(state, -2, "code");
+                c.lua_pushboolean(state, @intFromBool(ok.timed_out));
+                c.lua_setfield(state, -2, "timed_out");
+                c.lua_pushboolean(state, @intFromBool(code == 0 and !ok.timed_out));
+                c.lua_setfield(state, -2, "ok");
                 lua.pushString(state, ok.stdout);
                 c.lua_setfield(state, -2, "stdout");
                 lua.pushString(state, ok.stderr);
@@ -1242,7 +1304,7 @@ test "lines gives the lines of a file and closes it when the loop ends" {
     );
 }
 
-test "run passes stdin, cwd and env and kills its process group on timeout" {
+test "exec passes stdin, cwd and env and ends its process group on timeout" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -1253,40 +1315,54 @@ test "run passes stdin, cwd and env and kills its process group on timeout" {
     t.host.cwd = t.dir.root;
     t.host.environ = &environ;
     try t.loadClean(
-        \\local run = jig.process.run
-        \\local r = run({ "printf", "a" })
-        \\assert(r.code == 0 and r.stdout == "a" and r.stderr == "" and r.signal == nil)
-        \\r = run("printf a; printf b >&2; exit 3")
-        \\assert(r.code == 3 and r.stdout == "a" and r.stderr == "b")
-        \\assert(run("cat", { input = "in" }).stdout == "in")
+        \\local exec = jig.exec
+        \\local r = exec({ "printf", "a" })
+        \\assert(r.ok and r.code == 0 and r.stdout == "a" and r.stderr == "")
+        \\assert(r.signal == nil and r.timed_out == false)
+        \\r = exec({ "/bin/sh", "-c", "printf a; printf b >&2; exit 3" })
+        \\assert(not r.ok and r.code == 3 and r.stdout == "a" and r.stderr == "b")
+        \\assert(exec({ "cat" }, { stdin = "in" }).stdout == "in")
         \\assert(jig.fs.mkdir("sub"))
-        \\assert(run("pwd", { cwd = "sub" }).stdout:match("/sub\n$"))
-        \\r = run('printf "$A-${HOME-unset}"', { env = { "ignored", A = "1", HOME = false } })
+        \\assert(exec({ "pwd" }, { cwd = "sub" }).stdout:match("/sub\n$"))
+        \\local show = { "/bin/sh", "-c", 'printf "${A-unset}-${HOME-unset}"' }
+        \\r = exec(show, { env = { "ignored", A = "1", HOME = false } })
         \\assert(r.stdout == "1-unset", r.stdout)
-        \\r = run("kill -9 $$")
-        \\assert(r.code == 137 and r.signal == 9)
-        \\local ok, err = run({ "no-such-program-of-jig" })
+        \\r = exec(show, { clear_env = true, env = { A = "1" } })
+        \\assert(r.stdout == "1-unset", r.stdout)
+        \\assert(exec(show, { clear_env = true }).stdout == "unset-unset")
+        \\r = exec({ "/bin/sh", "-c", "printf a; printf b >&2" }, { stdout = false, stderr = false })
+        \\assert(r.ok and r.stdout == "" and r.stderr == "")
+        \\r = exec({ "/bin/sh", "-c", "kill -9 $$" })
+        \\assert(not r.ok and r.code == -1 and r.signal == "SIGKILL", r.signal)
+        \\local ok, err = exec({ "no-such-program-of-jig" })
         \\assert(ok == nil and err == "no-such-program-of-jig: file not found", err)
-        \\assert(not pcall(run, "true", { timeout = math.huge }))
-        \\assert(not pcall(run, "true", { timeout = -1 }))
-        \\assert(not pcall(run, "true", { timeout = 1e30 }))
+        \\assert(not pcall(exec, "true"))
+        \\assert(not pcall(exec, {}))
+        \\assert(not pcall(exec, { "true" }, { timeout = math.huge }))
+        \\assert(not pcall(exec, { "true" }, { timeout = -1 }))
+        \\assert(not pcall(exec, { "true" }, { timeout = 1e30 }))
     );
+    try t.load("assert(jig.exec({ 'true' }, { input = 'x' }).ok)");
+    try testing.expectEqualStrings("jig.exec: unknown option input", t.lastNotice());
+
     const start = std.Io.Clock.awake.now(testing.io);
     try t.loadClean(
-        \\local ok, err = jig.process.run("sleep 30 & echo $! > pid; wait", { timeout = 0.1 })
-        \\assert(ok == nil and err:match(": timed out after 0%.1 s$"), err)
+        \\local r = jig.exec({ "/bin/sh", "-c", "sleep 30 & echo $! > pid; wait" }, { timeout = 0.1 })
+        \\assert(r.timed_out and not r.ok and r.code == -1 and r.signal == "SIGTERM", r.signal)
         \\local gone =
         \\  "for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $(cat pid) 2>/dev/null || exit 0; sleep 0.05; done; exit 1"
-        \\assert(jig.process.run(gone).code == 0)
-        \\ok, err = jig.process.run("set -m; sleep 30 & echo $! > pid", { timeout = 0.1 })
-        \\jig.process.run("kill $(cat pid)")
-        \\assert(ok == nil and err:match(": timed out after 0%.1 s$"), err)
+        \\assert(jig.exec({ "/bin/sh", "-c", gone }).ok)
+        \\r = jig.exec({ "/bin/sh", "-c", "set -m; sleep 30 & echo $! > pid" }, { timeout = 0.1 })
+        \\jig.exec({ "/bin/sh", "-c", "kill $(cat pid)" })
+        \\assert(r.timed_out and not r.ok)
+        \\r = jig.exec({ "/bin/sh", "-c", "trap '' TERM; printf a; sleep 30" }, { timeout = 0.1 })
+        \\assert(r.timed_out and r.signal == "SIGKILL" and r.stdout == "a", r.signal)
     );
-    try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 5 * std.time.ns_per_s);
+    try testing.expect(start.untilNow(testing.io, .awake).nanoseconds < 8 * std.time.ns_per_s);
 
     t.host.read_limit = 64;
     try t.loadClean(
-        \\local ok, err = jig.process.run("printf '%100s' x")
+        \\local ok, err = jig.exec({ "printf", "%100s", "x" })
         \\assert(ok == nil and err:match(": the output is larger than 64 bytes$"), err)
     );
     t.host.read_limit = max_read;
@@ -1301,12 +1377,12 @@ test "run passes stdin, cwd and env and kills its process group on timeout" {
     var setter = try testing.io.concurrent(Setter.run, .{&abort});
     defer setter.cancel(testing.io);
     try t.loadWith(
-        \\local ok, err = jig.process.run("sleep 30", { timeout = 10 })
+        \\local ok, err = jig.exec({ "sleep", "30" }, { timeout = 10 })
         \\assert(ok == nil and err:match(": aborted$"), err)
     , &abort);
 }
 
-test "run waits without holding up other Lua code" {
+test "exec waits without holding up other Lua code" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -1315,7 +1391,7 @@ test "run waits without holding up other Lua code" {
     defer gate.deinit();
     try t.loadClean(
         \\jig.tool { name = "wait", execute = function()
-        \\  return "code " .. jig.process.run(gate).code
+        \\  return "code " .. jig.exec(gate).code
         \\end }
     );
     var waiting = try testing.io.concurrent(TestHost.call, .{ &t, "wait", "{}" });

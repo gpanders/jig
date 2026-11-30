@@ -107,7 +107,7 @@ jig.action {
   label = "Git status",
   description = "Show working tree changes",
   execute = function(_, args)
-    local result, err = jig.process.run({ "git", "status", "-s" })
+    local result, err = jig.exec({ "git", "status", "-s" })
     jig.notify(result and result.stdout or err)
   end,
 }

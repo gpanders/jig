@@ -61,20 +61,25 @@ path.temp()                           -- TMPDIR or "/tmp"
 ## Commands
 
 ```lua
-local result, err = jig.process.run("git rev-parse HEAD")
-if result and result.code == 0 then print(result.stdout) end
-jig.process.run({ "git", "status", "--short" }, { cwd = "sub" })
-jig.process.run("wc -l", { input = "a\nb\n" })
-jig.process.run("make", { env = { CC = "clang", CFLAGS = false }, timeout = 120 })
+local result, err = jig.exec({ "git", "rev-parse", "HEAD" })
+if result and result.ok then print(result.stdout) end
+jig.exec({ "git", "status", "--short" }, { cwd = "sub" })
+jig.exec({ "wc", "-l" }, { stdin = "a\nb\n" })
+jig.exec({ "make" }, { env = { CC = "clang", CFLAGS = false }, timeout = 120, stdout = false })
+jig.exec({ "/bin/sh", "-c", "ls | wc -l" })
 ```
 
-- A string runs with `/bin/sh -c`. An array is the program and its arguments.
-- The result is `{ code, signal, stdout, stderr }`. A command killed by a signal sets `signal` and sets `code` to 128 plus the signal number, as in bash.
-- `env` overrides Jig's environment for the command. Set a key to `false` to unset it.
-- `input` is written to standard input. Standard input is empty when omitted.
-- The command runs in its own process group. On timeout (default 30 seconds), Jig kills the process group and `run` returns `nil, err`.
-- `run` also fails if the command cannot start, is interrupted, or writes more than 64 MiB to `stdout` or `stderr`.
-- When called from a tool, hook, sandbox command callback, action, dialog callback, or `init.lua`, `run` yields so other Lua code keeps running. When called from a Lua coroutine, all Lua execution blocks until the command exits. Keep those commands short.
+- `argv` is the program and its arguments. Jig does not use a shell. To run a shell command, run the shell.
+- The result is `{ ok, code, signal, timed_out, stdout, stderr }`. `ok` is true when the command exits with code 0 and does not time out.
+- A command ended by a signal sets `signal` to the signal's name, such as `"SIGKILL"`, and sets `code` to -1.
+- `cwd` is relative to Jig's working directory. The command runs there when `cwd` is omitted.
+- `env` changes Jig's environment for the command. Set a key to `false` to unset it. `clear_env = true` starts from an empty environment.
+- `stdin` is written to standard input. Standard input is empty when omitted.
+- `stdout = false` or `stderr = false` discards that output.
+- An unknown option shows a warning.
+- The command runs in its own process group. On timeout (default 30 seconds), Jig sends SIGTERM to the process group, then SIGKILL 2 seconds later. The result has `timed_out = true` and the output read so far.
+- `exec` returns `nil, err` if the command cannot start, is interrupted, or writes more than 64 MiB to `stdout` or `stderr`.
+- When called from a tool, hook, sandbox command callback, action, dialog callback, or `init.lua`, `exec` yields so other Lua code keeps running. When called from a Lua coroutine, all Lua execution blocks until the command exits. Keep those commands short.
 
 ## Hashes and random values
 

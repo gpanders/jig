@@ -609,24 +609,32 @@ function jig.crypto.randombytes(count) end
 ---@return string
 function jig.crypto.sha256(text) end
 
----Commands.
-jig.process = {}
-
----@class jig.RunResult
----@field code integer The exit code, or 128 plus the signal that ended the command.
----@field signal? integer The signal that ended the command.
+---@class jig.ExecResult
+---@field ok boolean True when the command exited with code 0 and did not time out.
+---@field code integer The exit code, or -1 when a signal ended the command.
+---@field signal? string The signal that ended the command, such as "SIGTERM".
+---@field timed_out boolean
 ---@field stdout string
 ---@field stderr string
 
----Runs a command and waits for it to exit. A string runs via `/bin/sh -c`; an
----array specifies the executable and arguments. Runs in its own process group,
----which is killed on timeout. Yields so other Lua code keeps running except in
----functions in UI options and Lua coroutines. Fails if the command cannot start, times
----out, is interrupted, or exceeds 64 MiB on stdout or stderr.
----@param command string|string[]
----@param options? { cwd?: string, env?: table<string, string|false>, input?: string, timeout?: number }
----@return jig.RunResult?, string?
-function jig.process.run(command, options) end
+---@class jig.ExecOptions
+---@field cwd? string
+---@field env? table<string, string|false>
+---@field clear_env? boolean
+---@field stdin? string
+---@field timeout? number
+---@field stdout? false
+---@field stderr? false
+
+---Runs the program `argv[1]` with the arguments in `argv` and waits for it to
+---exit. Runs in its own process group. On timeout, the group gets SIGTERM, then
+---SIGKILL 2 seconds later. Yields so other Lua code keeps running except in
+---functions in UI options and Lua coroutines. Returns nil and an error if the
+---command cannot start, is interrupted, or exceeds 64 MiB on stdout or stderr.
+---@param argv string[]
+---@param options? jig.ExecOptions
+---@return jig.ExecResult?, string?
+function jig.exec(argv, options) end
 
 ---Paths as text. These functions do not touch the file system.
 jig.fs.path = {}

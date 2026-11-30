@@ -127,7 +127,7 @@ pub const Vm = struct {
 
     fn setUp(self: *Vm, _: *Vm) void {
         const state = self.state;
-        // Omit Lua's io library; extensions use jig.fs and jig.process for direct access,
+        // Omit Lua's io library; extensions use jig.fs and jig.exec for direct access,
         // or ctx.tools for sandboxed access.
         c.luaL_openselectedlibs(state, ~@as(c_int, c.LUA_IOLIBK), 0);
         _ = c.luaL_newmetatable(state, array_key);

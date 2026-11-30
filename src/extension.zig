@@ -398,13 +398,9 @@ pub const Host = struct {
         }
         c.lua_setfield(state, -2, "path");
         c.lua_setfield(state, -2, "fs");
-        c.lua_createtable(state, 0, library.process_functions.len);
-        inline for (library.process_functions) |entry| {
-            c.lua_pushlightuserdata(state, self);
-            c.lua_pushcclosure(state, entry[1], 1);
-            c.lua_setfield(state, -2, entry[0]);
-        }
-        c.lua_setfield(state, -2, "process");
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, library.exec, 1);
+        c.lua_setfield(state, -2, "exec");
         c.lua_createtable(state, 0, library.crypto_functions.len);
         inline for (library.crypto_functions) |entry| {
             c.lua_pushlightuserdata(state, self);
@@ -1686,7 +1682,7 @@ pub const Host = struct {
     }
 
     /// Shows one line to the user: at once when the core runs.
-    fn showLine(self: *Host, level: tools.Notify.Level, text: []const u8) void {
+    pub fn showLine(self: *Host, level: tools.Notify.Level, text: []const u8) void {
         if (self.sink) |sink| {
             sink.send(sink.ctx, level, text);
         } else {
@@ -4070,13 +4066,13 @@ pub const TestHost = struct {
         return (try std.json.parseFromSliceLeaky(std.json.Value, arena, ui.options_json, .{})).object;
     }
 
-    fn lastNotice(self: *TestHost) []const u8 {
+    pub fn lastNotice(self: *TestHost) []const u8 {
         const items = self.host.notices.items;
         return if (items.len == 0) "" else items[items.len - 1].text;
     }
 };
 
-/// A shell command in the Lua global `gate`, which runs until other Lua code
+/// A command in the Lua global `gate`, which runs until other Lua code
 /// opens the gate, or fails after 5 s. Do not move it after `init`.
 pub const CommandGate = struct {
     environ: std.process.Environ.Map,
@@ -4088,7 +4084,10 @@ pub const CommandGate = struct {
         t.host.cwd = t.dir.root;
         t.host.environ = &self.environ;
         try t.loadClean(
-            \\gate = "touch started; for i in $(seq 500); do [ -e gate ] && exit 0; sleep 0.01; done; exit 1"
+            \\gate = {
+            \\  "/bin/sh", "-c",
+            \\  "touch started; for i in $(seq 500); do [ -e gate ] && exit 0; sleep 0.01; done; exit 1",
+            \\}
         );
     }
 
@@ -5098,7 +5097,7 @@ test "a hook waits for a command while other Lua code runs" {
     try gate.init(&t);
     defer gate.deinit();
     try t.loadClean(
-        \\jig.on("tool_call", function() code = jig.process.run(gate).code end)
+        \\jig.on("tool_call", function() code = jig.exec(gate).code end)
         \\jig.tool { name = "say", execute = function() return "code " .. code end }
     );
     var calling = try testing.io.concurrent(TestHost.call, .{ &t, "say", "{}" });
@@ -6646,7 +6645,7 @@ test "an action waits for a command while other Lua code runs" {
     try gate.init(&t);
     defer gate.deinit();
     try t.loadClean(
-        \\jig.action { name = 'wait', label = 'Wait', execute = function() code = jig.process.run(gate).code end }
+        \\jig.action { name = 'wait', label = 'Wait', execute = function() code = jig.exec(gate).code end }
     );
     const caller = t.host.caller();
     var calling = try testing.io.concurrent(callAction, .{ &t, caller.lookup.?(caller.ctx, "wait").?, "" });
@@ -6817,7 +6816,7 @@ test "a dialog function waits for a command while other Lua code runs" {
     try gate.init(&t);
     defer gate.deinit();
     try t.loadClean(
-        \\jig.ui.confirm("Sure?", function(_, yes) answer = yes and jig.process.run(gate).code end)
+        \\jig.ui.confirm("Sure?", function(_, yes) answer = yes and jig.exec(gate).code end)
     );
     const yes: dialogs.Reply = .{ .id = 1, .answer = .{ .confirm = true } };
     var answering = try testing.io.concurrent(deliver, .{ &t, yes });
@@ -7354,15 +7353,12 @@ test "the type definitions have an entry for every function of jig" {
     inline for (library.path_functions) |entry| {
         try testing.expect(std.mem.find(u8, types, "\nfunction jig.fs.path." ++ entry[0] ++ "(") != null);
     }
-    inline for (library.process_functions) |entry| {
-        try testing.expect(std.mem.find(u8, types, "\nfunction jig.process." ++ entry[0] ++ "(") != null);
-    }
+    try testing.expect(std.mem.find(u8, types, "\nfunction jig.exec(") != null);
     inline for (library.crypto_functions) |entry| {
         try testing.expect(std.mem.find(u8, types, "\nfunction jig.crypto." ++ entry[0] ++ "(") != null);
     }
     try testing.expect(std.mem.find(u8, types, "\njig.fs = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.fs.path = ") != null);
-    try testing.expect(std.mem.find(u8, types, "\njig.process = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.crypto = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.json.null") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.paths = ") != null);
@@ -7372,7 +7368,7 @@ test "the type definitions have an entry for every function of jig" {
         try testing.expect(std.mem.find(u8, types, "\njig." ++ name ++ " = ") != null);
     }
 
-    // And the table has nothing else: the functions, `json`, `ui`, `fs`, `process`,
+    // And the table has nothing else: the functions, `json`, `ui`, `fs`, `exec`,
     // `crypto`, `paths`, `tools`, `prompt`, `var` and the settings. `sandbox` is nil.
     var t: TestHost = undefined;
     try t.init(.{});
@@ -7394,9 +7390,6 @@ test "the type definitions have an entry for every function of jig" {
         \\for _ in pairs(jig.fs.path) do count = count + 1 end
         \\assert(count == {d}, count)
         \\count = 0
-        \\for _ in pairs(jig.process) do count = count + 1 end
-        \\assert(count == {d}, count)
-        \\count = 0
         \\for _ in pairs(jig.crypto) do count = count + 1 end
         \\assert(count == {d}, count)
     , .{
@@ -7405,7 +7398,6 @@ test "the type definitions have an entry for every function of jig" {
         ui_functions.len,
         library.fs_functions.len + 1,
         library.path_functions.len,
-        library.process_functions.len,
         library.crypto_functions.len,
     }));
 }
@@ -7522,7 +7514,7 @@ test "sandbox command function receives command and call, yields on wait, and st
         \\      if run.args[1] == "wait" then
         \\        local cmd = 'printf x > "$1"; i=0; '
         \\          .. 'while [ ! -f "$2" ] && [ "$i" -lt 200 ]; do sleep 0.01; i=$((i+1)); done; printf ok'
-        \\        local res, err = jig.process.run(
+        \\        local res, err = jig.exec(
         \\          {{ "/bin/sh", "-c", cmd, "_", {f}, {f} }},
         \\          {{ timeout = 5 }}
         \\        )
@@ -7530,7 +7522,7 @@ test "sandbox command function receives command and call, yields on wait, and st
         \\        return {{ "deny", {{ reason = res.stdout .. ":" .. tostring(run.call) }} }}
         \\      end
         \\      if run.args[1] == "sleep" then
-        \\        local _, err = jig.process.run(
+        \\        local _, err = jig.exec(
         \\          {{ "/bin/sh", "-c", 'printf x > "$1"; exec /bin/sleep 30', "_", {f} }},
         \\          {{ timeout = 30 }}
         \\        )
