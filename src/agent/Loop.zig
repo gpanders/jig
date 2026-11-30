@@ -65,12 +65,10 @@ pub const Reply = struct { id: protocol.RequestId, to: Peer };
 
 /// The connections and the UIs and subscribers among them.
 const Clients = struct {
-    /// The attached UIs, in the order they attached. The first one is the
-    /// primary UI.
+    /// The attached UIs, in the order they attached.
     uis: std.ArrayList(Peer) = .empty,
-    /// The agent whose transcript `subscribers` get.
-    subscribed: ?[]const u8 = null,
-    subscribers: std.ArrayList(Peer) = .empty,
+    /// At most one for each client.
+    subscriptions: std.ArrayList(Subscription) = .empty,
     /// The only connection that gets messages while one client resyncs,
     /// attaches or gets a replay.
     only: ?Peer = null,
@@ -89,6 +87,23 @@ const Clients = struct {
 
     const max_unseen = 16;
 
+    /// A client that gets an agent's transcript.
+    const Subscription = struct {
+        peer: Peer,
+        /// Owned.
+        agent: []const u8,
+    };
+
+    /// The clients that a message goes to.
+    const Audience = union(enum) {
+        /// The subscribers of an agent, and the root's subscribers too when
+        /// `root` is set.
+        transcript: struct { agent: []const u8, root: ?[]const u8 = null },
+        /// The UIs and the subscribers.
+        tree,
+        uis,
+    };
+
     /// An attach that waits on `ui_attach` hooks. Its UI gets nothing else
     /// from the session until the response.
     const PendingAttach = struct {
@@ -101,9 +116,8 @@ const Clients = struct {
         for (self.unseen.items) |notice| gpa.free(notice.text);
         self.unseen.deinit(gpa);
         if (self.returned) |text| gpa.free(text);
-        self.subscribers.clearRetainingCapacity();
-        self.endSubscriptions(gpa);
-        self.subscribers.deinit(gpa);
+        for (self.subscriptions.items) |subscription| gpa.free(subscription.agent);
+        self.subscriptions.deinit(gpa);
         self.uis.deinit(gpa);
         self.pending.deinit(gpa);
         self.connections.deinit(gpa);
@@ -146,20 +160,27 @@ const Clients = struct {
         self.budget = before.budget;
     }
 
-    /// Adds `peer` to the subscribers of the agent `id`. Takes ownership of `id`.
+    /// Makes `peer` a subscriber of the agent `id` in place of its
+    /// earlier subscription. Takes ownership of `id`.
     fn subscribe(self: *Clients, gpa: Allocator, peer: Peer, id: []const u8) Allocator.Error!void {
         errdefer gpa.free(id);
-        try self.subscribers.append(gpa, peer);
-        if (self.subscribed == null) self.subscribed = id else gpa.free(id);
+        self.unsubscribe(gpa, peer.serial);
+        try self.subscriptions.append(gpa, .{ .peer = peer, .agent = id });
     }
 
-    /// Tells each subscriber that its subscription ended, then drops them all.
-    fn endAllSubscriptions(self: *Clients, gpa: Allocator) void {
-        if (self.subscribed) |id| for (self.subscribers.items) |peer| {
-            peer.send(.{ .subscription_end = gpa.dupe(u8, id) catch continue }, .limited);
-        };
-        self.subscribers.clearRetainingCapacity();
-        self.endSubscriptions(gpa);
+    /// Tells each subscriber of the agent `id`, or of any agent when `id`
+    /// is null, that its subscription ended, then drops those subscriptions.
+    fn endSubscriptions(self: *Clients, id: ?[]const u8) void {
+        var index: usize = 0;
+        while (index < self.subscriptions.items.len) {
+            const subscription = self.subscriptions.items[index];
+            if (id) |agent| if (!std.mem.eql(u8, agent, subscription.agent)) {
+                index += 1;
+                continue;
+            };
+            _ = self.subscriptions.orderedRemove(index);
+            subscription.peer.send(.{ .subscription_end = subscription.agent }, .limited);
+        }
     }
 
     /// Adds an attach that waits on its hooks. Returns its sequence number.
@@ -205,16 +226,6 @@ const Clients = struct {
         return self.pendingIndex(ui.serial) != null;
     }
 
-    /// Whether `ui` is the primary UI of the session: the UI that attached
-    /// first of those still attached.
-    fn isPrimary(self: *const Clients, ui: Peer) bool {
-        return self.uis.items.len > 0 and self.uis.items[0].eql(ui);
-    }
-
-    fn isSubscriber(self: *const Clients, ui: Peer) bool {
-        return self.subscriberIndex(ui.serial) != null;
-    }
-
     fn uiIndex(self: *const Clients, serial: u32) ?usize {
         for (self.uis.items, 0..) |peer, index| if (peer.serial == serial) return index;
         return null;
@@ -226,7 +237,9 @@ const Clients = struct {
     }
 
     fn subscriberIndex(self: *const Clients, serial: u32) ?usize {
-        for (self.subscribers.items, 0..) |peer, index| if (peer.serial == serial) return index;
+        for (self.subscriptions.items, 0..) |subscription, index| {
+            if (subscription.peer.serial == serial) return index;
+        }
         return null;
     }
 
@@ -236,14 +249,7 @@ const Clients = struct {
 
     fn unsubscribe(self: *Clients, gpa: Allocator, serial: u32) void {
         const index = self.subscriberIndex(serial) orelse return;
-        _ = self.subscribers.swapRemove(index);
-        if (self.subscribers.items.len == 0) self.endSubscriptions(gpa);
-    }
-
-    fn endSubscriptions(self: *Clients, gpa: Allocator) void {
-        assert(self.subscribers.items.len == 0);
-        if (self.subscribed) |id| gpa.free(id);
-        self.subscribed = null;
+        gpa.free(self.subscriptions.orderedRemove(index).agent);
     }
 
     /// Sends a response to the client that asked, unless its connection closed.
@@ -255,13 +261,16 @@ const Clients = struct {
         reply.to.send(message, self.budget);
     }
 
-    /// Sends transcript messages to the subscribers and other messages to the
-    /// attached UIs. Without a UI, keeps recent notices and returned prompts
-    /// for the next UI and drops other messages.
-    fn send(self: *Clients, gpa: Allocator, message: protocol.Message) void {
+    /// Sends a message of the agent `agent`. Its transcript goes to its
+    /// subscribers, the tree's state to the UIs and the subscribers, and
+    /// other messages to the UIs. Without a UI, keeps recent notices and
+    /// returned prompts for the next UI and drops other messages.
+    fn send(self: *Clients, gpa: Allocator, agent: []const u8, root: ?[]const u8, message: protocol.Message) void {
         if (self.only) |peer| return peer.send(message, self.budget);
-        if (forAgent(message)) return self.sendAll(gpa, self.subscribers.items, message);
-        if (self.uis.items.len > 0) return self.sendAll(gpa, self.uis.items, message);
+        const audience: Audience = if (forAgent(message))
+            .{ .transcript = .{ .agent = agent, .root = root } }
+        else if (forTree(message)) .tree else .uis;
+        if (self.sendAll(gpa, audience, message)) return;
         switch (message) {
             .notice => |notice| self.keepUnseen(gpa, notice),
             .prompts_returned => |returned| self.keepReturned(gpa, returned.text),
@@ -269,12 +278,48 @@ const Clients = struct {
         }
     }
 
-    fn sendAll(self: *Clients, gpa: Allocator, peers: []const Peer, message: protocol.Message) void {
-        if (peers.len == 0) return message.deinit(gpa);
-        for (peers[1..]) |peer| {
-            peer.send(wire.own(protocol.Message, gpa, message) catch continue, self.budget);
-        }
-        peers[0].send(message, self.budget);
+    /// Sends `message` to each client of `audience` once. Returns false,
+    /// and keeps `message`, when there is none.
+    fn sendAll(self: *Clients, gpa: Allocator, audience: Audience, message: protocol.Message) bool {
+        var last: ?Peer = null;
+        if (audience != .transcript) for (self.uis.items) |peer| {
+            self.sendBefore(gpa, &last, peer, message);
+        };
+        if (audience != .uis) for (self.subscriptions.items) |subscription| {
+            const wanted = switch (audience) {
+                .transcript => |route| std.mem.eql(u8, subscription.agent, route.agent) or
+                    if (route.root) |root| std.mem.eql(u8, subscription.agent, root) else false,
+                .tree => self.uiIndex(subscription.peer.serial) == null,
+                .uis => unreachable,
+            };
+            if (wanted) self.sendBefore(gpa, &last, subscription.peer, message);
+        };
+        const peer = last orelse return false;
+        peer.send(message, self.budget);
+        return true;
+    }
+
+    /// Sends a copy of `message` to `last.*` and makes `peer` the last client.
+    fn sendBefore(self: *Clients, gpa: Allocator, last: *?Peer, peer: Peer, message: protocol.Message) void {
+        if (last.*) |before| before.send(wire.own(protocol.Message, gpa, message) catch return, self.budget);
+        last.* = peer;
+    }
+
+    /// Whether `message` is part of the tree's state, which the UIs and
+    /// the subscribers get.
+    fn forTree(message: protocol.Message) bool {
+        return switch (message) {
+            .status,
+            .usage,
+            .queued_prompt,
+            .prompt_start,
+            .selection,
+            .agent_start,
+            .agent_end,
+            .session,
+            => true,
+            else => false,
+        };
     }
 
     /// Whether `message` belongs to an agent's transcript, which only its
@@ -284,6 +329,7 @@ const Clients = struct {
             .replay_start,
             .replay_end,
             .user_message,
+            .reply_start,
             .text_delta,
             .thinking_delta,
             .stream_discard,
@@ -565,6 +611,9 @@ pub const Agent = struct {
     activity_text: ?[]const u8 = null,
     /// Its reply so far, for a replay.
     streaming: Streaming = .{},
+    /// Its history, for a replay. Null for the root, whose journal
+    /// changes with the session.
+    journal: ?*Journal = null,
 
     /// What UIs learn of a subagent. Borrows from it.
     fn describe(self: *const Agent) protocol.Agent {
@@ -972,9 +1021,9 @@ fn resync(self: *Loop, serial: u32) void {
 
 fn resyncSubscriber(self: *Loop, serial: u32) void {
     const index = self.clients.subscriberIndex(serial) orelse return;
-    const peer = self.clients.subscribers.items[index];
-    peer.send(.resync, .exempt);
-    self.replayTo(peer);
+    const subscription = self.clients.subscriptions.items[index];
+    subscription.peer.send(.resync, .exempt);
+    self.catchUp(subscription.peer, self.agentWith(subscription.agent).?);
 }
 
 /// A copy of the run state of the agent `agent`, for tests.
@@ -1113,9 +1162,10 @@ fn observe(self: *Loop, message: protocol.Message) void {
 fn received(self: *Loop, agent: *Agent, message: protocol.Message) void {
     self.keep(agent, message);
     if (message == .tool_call) self.calls.addPending(self.core.gpa, message.tool_call.id, agent);
-    if (!reachesUis(agent, message)) return message.deinit(self.core.gpa);
-    self.observe(message);
-    self.send(message);
+    const shown = reachesUis(agent, message);
+    if (shown) self.observe(message);
+    const root = self.rootAgent();
+    self.clients.send(self.core.gpa, agent.id, if (shown and agent != root) root.id else null, message);
 }
 
 /// Keeps a copy of `message` when it is part of the reply of `agent`.
@@ -1134,10 +1184,11 @@ fn keep(self: *Loop, agent: *Agent, message: protocol.Message) void {
     }
 }
 
-/// Whether UIs get messages of the kind `kind` from `agent`.
+/// Whether the root's subscribers and the UIs get messages of the kind
+/// `kind` from `agent`.
 // TODO(jig-ui T-34): not the final design. UIs show a subagent's calls in
-// the root's transcript, but not its text or prompts, until a subscription
-// can name a subagent.
+// the root's transcript, but not its text or prompts, until they
+// subscribe to subagents.
 fn reachesUis(agent: *const Agent, kind: std.meta.Tag(protocol.Message)) bool {
     if (agent.parent == null) return true;
     return switch (kind) {
@@ -1374,16 +1425,24 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             return self.fail(reply, .not_attached);
         },
         .restart, .stop => {
-            if (!self.clients.isPrimary(incoming.from)) {
-                return self.fail(
-                    reply,
-                    if (self.clients.isPending(incoming.from)) .busy else .not_primary,
-                );
-            }
+            if (self.clients.isPending(incoming.from)) return self.fail(reply, .busy);
+            if (self.clients.uiIndex(incoming.from.serial) == null) return self.fail(reply, .not_attached);
 
             if (self.restarting != null) {
                 return self.fail(reply, .busy);
             }
+        },
+        else => {},
+    }
+
+    switch (request.method) {
+        .submit => |prompt| if (self.agentWith(prompt.agent) != self.rootAgent()) {
+            request.deinit(self.core.gpa);
+            return self.fail(reply, .unknown_agent);
+        },
+        .run_action => |action| if (self.agentWith(action.agent) != self.rootAgent()) {
+            request.deinit(self.core.gpa);
+            return self.fail(reply, .unknown_agent);
         },
         else => {},
     }
@@ -1404,20 +1463,12 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         },
         .detach => self.detach(reply),
         .subscribe => |id| {
-            const gpa = self.core.gpa;
-            const root = self.rootAgent();
-            const found = self.agentWith(id);
-            gpa.free(id);
-            if (found != root) return self.fail(reply, .unknown_agent);
-            const kept = gpa.dupe(u8, root.id) catch return self.fail(reply, .busy);
-            self.clients.unsubscribe(gpa, reply.to.serial);
-            self.clients.subscribe(gpa, reply.to, kept) catch return self.fail(reply, .busy);
-            self.answer(reply, .subscribe);
-            self.replayTo(reply.to);
+            defer self.core.gpa.free(id);
+            self.subscribe(reply, id);
         },
         .unsubscribe => |id| {
             defer self.core.gpa.free(id);
-            if (self.agentWith(id) != self.rootAgent()) return self.fail(reply, .unknown_agent);
+            if (self.agentWith(id) == null) return self.fail(reply, .unknown_agent);
             self.clients.unsubscribe(self.core.gpa, reply.to.serial);
             self.answer(reply, .unsubscribe);
         },
@@ -1428,6 +1479,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.stop();
         },
         .run_action => |action| {
+            defer self.core.gpa.free(action.agent);
             defer self.core.gpa.free(action.name);
             defer self.core.gpa.free(action.args.text);
             switch (self.runNamedAction(action.name, action.args.text)) {
@@ -1457,7 +1509,10 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             request.deinit(self.core.gpa);
             self.fail(reply, .unsupported);
         },
-        .submit => |prompt| self.submit(reply, prompt),
+        .submit => |prompt| {
+            self.core.gpa.free(prompt.agent);
+            self.submit(reply, prompt.text);
+        },
         .interrupt => |id| {
             defer self.core.gpa.free(id);
             const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
@@ -1607,19 +1662,13 @@ fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
     self.send(.{ .selection = .{ .agent = id, .model = model, .level = level } });
 }
 
-/// Replays session history, queued prompts, and active run state to the UI.
-fn replay(self: *Loop) void {
+/// Replays the history and the run state of `agent`.
+fn replay(self: *Loop, agent: *Agent) void {
     self.send(.replay_start);
     defer self.send(.replay_end);
-    self.replayFile() catch |err| {
-        var text: [128]u8 = undefined;
-        self.sendNotice(
-            .err,
-            std.mem.print(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable,
-        );
-    };
+    self.replayFile(agent) catch |err| self.cannotReplay(err);
     const gpa = self.core.gpa;
-    for (self.rootAgent().events.items) |event| {
+    for (agent.events.items) |event| {
         const copy = wire.own(
             @FieldType(protocol.Message, "event"),
             gpa,
@@ -1627,7 +1676,7 @@ fn replay(self: *Loop) void {
         ) catch continue;
         self.send(.{ .event = copy });
     }
-    const streaming = &self.rootAgent().streaming;
+    const streaming = &agent.streaming;
     if (streaming.time) |time| self.send(.{ .reply_start = .{ .time = time } });
     if (streaming.thinking.items.len > 0) {
         self.send(.{ .thinking_delta = gpa.dupe(u8, streaming.thinking.items) catch return });
@@ -1640,7 +1689,7 @@ fn replay(self: *Loop) void {
         self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
     }
     for (self.calls.running.items) |call| {
-        if (call.agent != self.rootAgent()) continue;
+        if (call.agent != agent) continue;
         const start: @FieldType(protocol.Message, "tool_start") = .{
             .call_id = call.id,
             .started_ms = call.started_ms,
@@ -1653,15 +1702,24 @@ fn replay(self: *Loop) void {
     }
 }
 
-fn replayFile(self: *Loop) !void {
+fn cannotReplay(self: *Loop, err: anyerror) void {
+    var text: [128]u8 = undefined;
+    self.sendNotice(.err, std.mem.print(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
+}
+
+fn replayFile(self: *Loop, agent: *const Agent) !void {
     const span = trace.begin("session.replay");
     defer span.end();
-    const core = self.core;
-    const gpa = core.gpa;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file = (try core.readEarlier(arena)) orelse return;
+    const journal = if (agent.parent == null) self.core.tree.root.journal else agent.journal;
+    const file = try Journal.read(arena, try (journal orelse return).snapshot(arena));
+    try self.replayRecords(arena, file);
+}
+
+fn replayRecords(self: *Loop, arena: Allocator, file: Journal.File) !void {
+    const gpa = self.core.gpa;
     var hidden: std.ArrayList([]const u8) = .empty;
     for (file.path) |record| switch (record) {
         .user => |user| self.send(.{ .user_message = .{ .text = try gpa.dupe(u8, user.text), .time = user.time } }),
@@ -1763,7 +1821,9 @@ fn greet(self: *Loop, ui: Peer) void {
     self.sendStatus();
     const gpa = self.core.gpa;
     for (self.rootAgent().queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
-    if (self.clients.isSubscriber(ui)) self.replayTo(ui);
+    if (self.clients.subscriberIndex(ui.serial)) |index| {
+        self.replayTo(ui, self.agentWith(self.clients.subscriptions.items[index].agent).?);
+    }
     if (self.core.tree.usageReport()) |report| self.send(.{ .usage = report });
     self.sendEvents();
     self.sendActions();
@@ -1960,6 +2020,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         .title = session.title,
         .abort = &session.abort,
         .parent = parent,
+        .journal = session.journal,
     };
     const added = wire.own(protocol.Agent, core.gpa, child.describe()) catch {
         core.gpa.destroy(child);
@@ -2032,6 +2093,7 @@ fn endChild(self: *Loop, agent: *Agent) void {
     for (agent.events.items) |event| event.deinit(gpa);
     agent.events.deinit(gpa);
     self.send(agent.end.?);
+    self.clients.endSubscriptions(agent.id);
     self.agents.remove(agent);
     assert(agent.activity_text == null);
     agent.streaming.deinit(gpa);
@@ -3091,7 +3153,7 @@ fn finishSessionSwitch(
         for (place.problems) |problem| self.sendNotice(problem.kind, problem.text);
     }
     if (selection_changed) |picked| self.announce(self.core.tree.id, picked);
-    self.clients.endAllSubscriptions(self.core.gpa);
+    self.clients.endSubscriptions(null);
     if (self.core.tree.usageReport()) |report| self.send(.{ .usage = report });
     if (unknown) |text| self.sendNotice(.err, text);
     self.publish();
@@ -3106,18 +3168,80 @@ fn spillFor(gpa: Allocator, io: std.Io, dir: std.Io.Dir, id: []const u8) !tools.
 }
 
 fn send(self: *Loop, message: protocol.Message) void {
-    self.clients.send(self.core.gpa, message);
+    self.clients.send(self.core.gpa, self.rootAgent().id, null, message);
 }
 
 fn respond(self: *Loop, reply: Reply, outcome: protocol.Response.Outcome) void {
     self.clients.respond(self.core.gpa, reply, outcome);
 }
 
-/// Replays the transcript to `peer` only.
-fn replayTo(self: *Loop, peer: Peer) void {
+/// Replays the transcript of `agent` to `peer` only.
+fn replayTo(self: *Loop, peer: Peer, agent: *Agent) void {
     const before = self.clients.focus(peer);
     defer self.clients.unfocus(before);
-    self.replay();
+    self.replay(agent);
+}
+
+/// Subscribes the client to the agent `id`. An agent of this tree that
+/// ended gets a replay of its file and no subscription.
+fn subscribe(self: *Loop, reply: Reply, id: []const u8) void {
+    const gpa = self.core.gpa;
+    const agent = self.agentWith(id) orelse return self.replayEnded(reply, id);
+    const kept = gpa.dupe(u8, agent.id) catch return self.fail(reply, .busy);
+    self.clients.subscribe(gpa, reply.to, kept) catch return self.fail(reply, .busy);
+    self.answer(reply, .subscribe);
+    self.catchUp(reply.to, agent);
+}
+
+/// Sends the transcript of `agent` to `peer` only, after the tree's state
+/// when `peer` is not a UI, which has the state from its attach.
+fn catchUp(self: *Loop, peer: Peer, agent: *Agent) void {
+    const gpa = self.core.gpa;
+    const before = self.clients.focus(peer);
+    defer self.clients.unfocus(before);
+    if (self.clients.uiIndex(peer.serial) != null) return self.replay(agent);
+    self.sendStatus();
+    for (self.rootAgent().queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
+    if (self.core.tree.usageReport()) |report| self.send(.{ .usage = report });
+    self.announce(self.core.tree.id, self.selection());
+    for (self.agents.all()) |each| {
+        if (each.parent == null) continue;
+        self.send(.{ .agent_start = wire.own(protocol.Agent, gpa, each.describe()) catch continue });
+    }
+    self.replay(agent);
+}
+
+/// Replays the file of the agent `id` of this tree, which ended, then
+/// ends the subscription.
+fn replayEnded(self: *Loop, reply: Reply, id: []const u8) void {
+    const gpa = self.core.gpa;
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const text = self.endedAgentText(arena, id) orelse return self.fail(reply, .unknown_agent);
+    self.answer(reply, .subscribe);
+    const before = self.clients.focus(reply.to);
+    defer self.clients.unfocus(before);
+    self.send(.replay_start);
+    if (Journal.read(arena, text)) |file| {
+        self.replayRecords(arena, file) catch |err| self.cannotReplay(err);
+    } else |err| self.cannotReplay(err);
+    self.send(.replay_end);
+    self.send(.{ .subscription_end = gpa.dupe(u8, id) catch return });
+}
+
+/// The file of the agent `id` of this tree. Null when the tree has no
+/// such file.
+fn endedAgentText(self: *Loop, arena: Allocator, id: []const u8) ?[]const u8 {
+    const tree = self.core.tree;
+    const dir = tree.session_dir orelse return null;
+    if (!std.mem.startsWith(u8, id, tree.id)) return null;
+    const rest = id[tree.id.len..];
+    if (rest.len < 2 or rest[0] != '/') return null;
+    const number = std.fmt.parseInt(u32, rest[1..], 10) catch return null;
+    if (number == 0) return null;
+    const path = arena.print("{s}/agents/{d}.jsonl", .{ tree.id, number }) catch return null;
+    return dir.readFileAlloc(self.core.io, path, arena, .unlimited) catch null;
 }
 
 fn sendNotice(self: *Loop, kind: Notice.Kind, text: []const u8) void {

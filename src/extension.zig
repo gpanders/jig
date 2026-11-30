@@ -8266,7 +8266,10 @@ test "Lua tool and hook participate in an agent run" {
     );
     try testing.expect(
         link.requests().send(
-            .{ .id = 2, .method = .{ .submit = try testing.allocator.dupe(u8, "go") } },
+            .{ .id = 2, .method = .{ .submit = .{
+                .agent = try testing.allocator.dupe(u8, "s"),
+                .text = try testing.allocator.dupe(u8, "go"),
+            } } },
         ),
     );
     try log.waitForRunEnds(1);

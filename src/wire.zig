@@ -1,6 +1,6 @@
 //! JSON-lines wire encoding for core-client IPC (one JSON object per line).
 //!
-//! Request: `{"id":1,"method":"submit","params":"text"}`.
+//! Request: `{"id":1,"method":"submit","params":{"agent":"id","text":"text"}}`.
 //! Response: method result (`{"id":1,"result":null}` for void methods) or error
 //! (`{"id":1,"error":{"code":"refused","message":""}}`).
 //! Notification: `{"method":"text_delta","params":"text"}`.
@@ -49,7 +49,11 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(selected);
         },
-        .submit, .subscribe, .unsubscribe, .interrupt, .change_dir => |text| {
+        .submit => |prompt| {
+            try json.objectField("params");
+            try json.write(prompt);
+        },
+        .subscribe, .unsubscribe, .interrupt, .change_dir => |text| {
             try json.objectField("params");
             try json.write(text);
         },
@@ -122,7 +126,11 @@ pub fn readRequest(
         },
         .detach => .detach,
         .submit => .{
-            .submit = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
+            .submit = try own(
+                @FieldType(Request.Method, "submit"),
+                gpa,
+                try fromValue(@FieldType(Request.Method, "submit"), arena, envelope.params),
+            ),
         },
         .change_dir => .{
             .change_dir = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
@@ -699,7 +707,7 @@ test "options and action arguments are JSON values on the wire" {
     } } }));
     try testing.expect(std.mem.find(u8, attach, "\"options\":{\"a\":[1]}") != null);
     const action = try oneLine(try encodeRequest(arena, .{ .id = 2, .method = .{
-        .run_action = .{ .name = "compact", .args = .{ .text = "{\"instructions\":\"short\"}" } },
+        .run_action = .{ .agent = "s", .name = "compact", .args = .{ .text = "{\"instructions\":\"short\"}" } },
     } }));
     try testing.expect(std.mem.find(u8, action, "\"args\":{\"instructions\":\"short\"}") != null);
     const attached = try oneLine(try encodeMessage(arena, .{ .response = .{
@@ -739,8 +747,8 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 9, .method = .restart },
         .{ .id = 16, .method = .stop },
         .{ .id = 1, .method = .detach },
-        .{ .id = 2, .method = .{ .submit = tricky } },
-        .{ .id = 3, .method = .{ .submit = "" } },
+        .{ .id = 2, .method = .{ .submit = .{ .agent = "20260102T030405-0123abcd", .text = tricky } } },
+        .{ .id = 3, .method = .{ .submit = .{ .agent = "", .text = "" } } },
         .{ .id = 4, .method = .{ .interrupt = "call-1/b" } },
         .{ .id = 5, .method = .{ .set_model = .{ .agent = "call-1", .model = "kimi-k2.6" } } },
         .{ .id = 5, .method = .{ .subscribe = "20260102T030405-0123abcd" } },
@@ -748,7 +756,11 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 15, .method = .{ .set_thinking = .{ .agent = "", .level = .high } } },
         .{
             .id = 20,
-            .method = .{ .run_action = .{ .name = "compact", .args = .{ .text = "{\"instructions\":\"short\"}" } } },
+            .method = .{ .run_action = .{
+                .agent = "20260102T030405-0123abcd/0",
+                .name = "compact",
+                .args = .{ .text = "{\"instructions\":\"short\"}" },
+            } },
         },
         .{ .id = 8, .method = .{ .dialog_reply = .{ .id = 4, .answer = .{ .confirm = true } } } },
         .{ .id = 10, .method = .{ .dialog_reply = .{ .id = 5, .answer = .{ .select = 1 } } } },
@@ -780,17 +792,17 @@ test "every request is one line and reads back as the same request" {
                 try testing.expectEqualStrings(tricky_json, attach.options.text);
                 try testing.expectEqualDeep(request.method.attach.actions, attach.actions);
             },
-            .submit => |text| try testing.expectEqualStrings(request.method.submit, text),
+            .submit => |prompt| try testing.expectEqualDeep(request.method.submit, prompt),
             .set_model => |selected| try testing.expectEqualDeep(request.method.set_model, selected),
             .subscribe => |id| try testing.expectEqualStrings(request.method.subscribe, id),
             .unsubscribe => |id| try testing.expectEqualStrings(request.method.unsubscribe, id),
             .interrupt => |id| try testing.expectEqualStrings(request.method.interrupt, id),
             .change_dir => |path| try testing.expectEqualStrings(request.method.change_dir, path),
             .run_action => |action| try testing.expectEqualDeep(request.method.run_action, action),
+            .switch_session => |target| try testing.expectEqualDeep(request.method.switch_session, target),
             .sandbox_run => |check| try testing.expectEqualDeep(request.method.sandbox_run, check),
             .dialog_reply => |reply| try testing.expectEqualDeep(request.method.dialog_reply, reply),
             .list_sessions => |params| try testing.expectEqual(request.method.list_sessions.all, params.all),
-            .switch_session => |target| try testing.expectEqualDeep(request.method.switch_session, target),
             .set_thinking => |selected| try testing.expectEqualDeep(request.method.set_thinking, selected),
             .detach, .new_session, .restart, .stop => {},
         }
@@ -803,8 +815,8 @@ test "the lines have the documented form" {
     const arena = arena_state.allocator();
 
     try testing.expectEqualStrings(
-        "{\"id\":1,\"method\":\"submit\",\"params\":\"hi\"}\n",
-        try encodeRequest(arena, .{ .id = 1, .method = .{ .submit = "hi" } }),
+        "{\"id\":1,\"method\":\"submit\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}\n",
+        try encodeRequest(arena, .{ .id = 1, .method = .{ .submit = .{ .agent = "s", .text = "hi" } } }),
     );
     try testing.expectEqualStrings(
         "{\"id\":2,\"method\":\"interrupt\",\"params\":\"a\"}\n",

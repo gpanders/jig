@@ -319,11 +319,9 @@ pub const Response = struct {
             incompatible,
             /// To `attach`: the client detached before the attach was done.
             detached,
-            /// To `run_action` and `dialog_reply`: the sender is not attached.
+            /// To `run_action`, `dialog_reply`, `restart` and `stop`: the
+            /// sender is not attached.
             not_attached,
-            /// To `restart` and `stop`: the sender is not the primary UI of the
-            /// session, the UI that attached first of those still attached.
-            not_primary,
             /// To `submit`: the core had no room for the prompt.
             refused,
             /// To `set_model`: no model with this name can be selected.
@@ -341,8 +339,9 @@ pub const Response = struct {
             /// To `run_action`: no action has this name, or it cannot run
             /// now. To `dialog_reply`: the dialog is not open.
             unknown_action,
-            /// To `subscribe`, `set_model` and `set_thinking`: no agent that
-            /// runs or can run has this id.
+            /// To `subscribe`, `submit`, `run_action`, `set_model` and
+            /// `set_thinking`: no agent of the session has this id. To
+            /// `submit` and `run_action`: the agent is not the root agent.
             unknown_agent,
             /// The method is not offered here.
             unsupported,
@@ -383,7 +382,7 @@ pub const Message = union(enum) {
     replay_start,
     replay_end,
     /// The core stopped sending the transcript of the agent with this id,
-    /// because the session changed.
+    /// because the agent ended or the session changed.
     subscription_end: []const u8,
     /// Sent when the client fell behind and messages were dropped. Followed by
     /// full core state and a replay of the subscribed transcript. A client clears
@@ -579,7 +578,9 @@ pub const Request = struct {
     method: Method,
 
     pub const Method = union(enum) {
-        /// The core sends its session messages to the sender from now on.
+        /// Tells the core that a UI is present. An attached UI gets the
+        /// dialogs, the option updates and the bindings. It gets an agent's
+        /// transcript only while it subscribes to that agent.
         /// `version` is the sender's protocol version. `name` names the UI.
         /// `options` holds the UI's default options, modified by
         /// `ui_attach` hooks. `actions` lists UI-handled actions and their
@@ -594,15 +595,21 @@ pub const Request = struct {
         /// When the sender is attached, the response is the last message
         /// the core sends to it.
         detach,
-        /// The core sends the transcript of the agent with this id to the
-        /// sender: a replay after the response, then its live messages. The
-        /// sender does not have to attach. The root agent's id is the
-        /// session's id.
+        /// The core sends the agent with this id to the sender: the
+        /// session's status, usage, queue, selection and agents, a replay
+        /// of the agent's transcript, then its live messages. An attached
+        /// UI has the session's state already and gets the replay first.
+        /// An agent that ended gets its replay, then `subscription_end`.
+        /// Each sender follows one agent, so a new subscription ends the
+        /// one before. The sender does not have to attach. An agent's id is
+        /// `<session id>/<n>`. The root agent's is `<session id>/0`, or the
+        /// session id alone.
         subscribe: []const u8,
         /// The core stops sending the transcript of the agent with this id.
         unsubscribe: []const u8,
-        /// The user submitted a prompt.
-        submit: []const u8,
+        /// The user submitted a prompt to the agent with this id. Only the
+        /// root agent takes prompts.
+        submit: struct { agent: []const u8, text: []const u8 },
         /// Ends the run of the agent with this id. The root agent's id is
         /// the session's id. The agents that it started keep running. Its
         /// queued prompts come back.
@@ -616,8 +623,10 @@ pub const Request = struct {
         /// the nearest supported level and remembered across model
         /// switches.
         set_thinking: struct { agent: []const u8, level: Level },
-        /// Runs a named core, tool, or extension action with optional arguments.
-        run_action: struct { name: []const u8, args: Json = .{} },
+        /// Runs a named core, tool, or extension action with optional
+        /// arguments for the agent with this id. Only the root agent runs
+        /// actions.
+        run_action: struct { agent: []const u8, name: []const u8, args: Json = .{} },
         /// The user answered or cancelled an open dialog.
         dialog_reply: dialogs.Reply,
         /// Lists saved sessions for the current directory or all directories.
@@ -633,14 +642,14 @@ pub const Request = struct {
         /// waiting for user confirmation.
         sandbox_run: SandboxRun,
         /// Replaces the core process with the binary on disk while keeping
-        /// the session. Allowed only from the primary UI. The UI sends no
+        /// the session. Any attached UI may send it. The UI sends no
         /// further requests until the response, detaches on success, then
         /// re-attaches on the same connection. The next attach response
         /// comes from the new core (or the old core with a notice on
         /// failure).
         restart,
-        /// Ends the session of the sender. Only the primary UI of the
-        /// session may send it. The core ends with its one session.
+        /// Interrupts the session and ends the core for every client. Any
+        /// attached UI may send it.
         stop,
     };
 
@@ -651,7 +660,10 @@ pub const Request = struct {
                 gpa.free(selected.model);
             },
             .set_thinking => |selected| gpa.free(selected.agent),
-            .submit,
+            .submit => |prompt| {
+                gpa.free(prompt.agent);
+                gpa.free(prompt.text);
+            },
             .subscribe,
             .unsubscribe,
             .interrupt,
@@ -659,6 +671,7 @@ pub const Request = struct {
             => |text| gpa.free(text),
             .dialog_reply => |reply| reply.deinit(gpa),
             .run_action => |action| {
+                gpa.free(action.agent);
                 gpa.free(action.name);
                 gpa.free(action.args.text);
             },

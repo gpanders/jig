@@ -1594,7 +1594,6 @@ const Answered = enum {
     ok,
     already_attached,
     not_attached,
-    not_primary,
     incompatible,
     refused,
     unknown_model,
@@ -1754,8 +1753,15 @@ const Harness = struct {
     fn submit(self: *Harness, prompt: []const u8) !void {
         self.log.collect();
         const answered = self.log.count(.response);
-        try self.send(.{ .submit = try testing.allocator.dupe(u8, prompt) });
+        try self.send(try self.rootPrompt(prompt));
         try self.log.waitFor(.response, answered + 1);
+    }
+
+    /// A prompt for the root agent.
+    fn rootPrompt(self: *Harness, text: []const u8) !Request.Method {
+        const agent = try testing.allocator.dupe(u8, self.core.tree.id);
+        errdefer testing.allocator.free(agent);
+        return .{ .submit = .{ .agent = agent, .text = try testing.allocator.dupe(u8, text) } };
     }
 
     /// Sends a request and returns its response (owned by `self.log`).
@@ -2455,7 +2461,7 @@ test "a UI that stops reading does not slow a run, and gets the reply in fewer d
     defer valve.open.set(testing.io);
     try valve.attach(&harness);
 
-    try harness.sendFrom(valve.sink(), .{ .submit = try testing.allocator.dupe(u8, "go") });
+    try harness.sendFrom(valve.sink(), try harness.rootPrompt("go"));
     try ended.wait();
     valve.open.set(testing.io);
     try shut.waitForRunEnds(1);
@@ -2492,7 +2498,7 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
     defer valve.open.set(testing.io);
     try valve.attach(&harness);
 
-    try harness.sendFrom(valve.sink(), .{ .submit = try testing.allocator.dupe(u8, "go") });
+    try harness.sendFrom(valve.sink(), try harness.rootPrompt("go"));
     try ended.wait();
     valve.open.set(testing.io);
     try shut.waitFor(.replay_end, 2);
@@ -2579,7 +2585,7 @@ test "a UI that subscribes to a long transcript and never reads is hung up" {
     defer harness.deinit();
     defer valve.open.set(testing.io);
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
-    try harness.send(.{ .submit = try testing.allocator.dupe(u8, "go") });
+    try harness.send(try harness.rootPrompt("go"));
     try ended.wait();
     _ = try harness.linkWith(valve.sink(), hung.hangup());
     valve.open.set(testing.io);
@@ -2921,7 +2927,7 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
 
     try harness.sendFrom(second.sink(), .{ .attach = .{} });
-    try harness.sendFrom(second.sink(), .{ .submit = try testing.allocator.dupe(u8, "first") });
+    try harness.sendFrom(second.sink(), try harness.rootPrompt("first"));
     try second.waitForRunEnds(1);
     try testing.expectEqual(0, second.count(.text_delta));
     try testing.expectEqual(1, second.count(.prompt_start));
@@ -2934,7 +2940,7 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
     try testing.expectEqual(1, second.count(.user_message));
     try testing.expectEqual(1, second.count(.text_delta));
 
-    try harness.sendFrom(second.sink(), .{ .submit = try testing.allocator.dupe(u8, "second") });
+    try harness.sendFrom(second.sink(), try harness.rootPrompt("second"));
     try second.waitForRunEnds(2);
     try testing.expectEqual(2, second.count(.text_delta));
     try harness.sendFrom(second.sink(), .{ .unsubscribe = try testing.allocator.dupe(u8, harness.core.tree.id) });
@@ -2956,7 +2962,110 @@ test "each subscriber gets the transcript, also one that is not attached" {
     try harness.run("go");
     try watcher.waitFor(.text_delta, 1);
     try testing.expectEqual(1, harness.log.count(.text_delta));
-    try testing.expectEqual(0, watcher.count(.prompt_start));
+    try testing.expectEqual(1, watcher.count(.prompt_start));
+}
+
+test "a client that only subscribes gets the transcript and the status but no dialogs" {
+    var received: DialogReplies = .{};
+    defer received.deinit();
+    var watcher: EventLog = .{};
+    defer watcher.deinit();
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"hello"} }});
+    defer harness.deinit();
+    try harness.subscribeFrom(watcher.sink());
+    try watcher.waitFor(.replay_end, 1);
+    try testing.expect(watcher.count(.status) > 0);
+
+    const open = try harness.core.openDialog(picked_dialog, received.handler());
+    try harness.log.waitFor(.dialog_open, 1);
+    try harness.run("go");
+    try watcher.waitForRunEnds(1);
+    try testing.expectEqual(1, watcher.count(.text_delta));
+    try testing.expectEqual(0, watcher.count(.dialog_open));
+    try testing.expectEqual(1, harness.log.count(.text_delta));
+
+    const answer: dialogs.Reply = .{ .id = open, .answer = .{ .select = 0 } };
+    try harness.sendFrom(watcher.sink(), .{ .dialog_reply = answer });
+    try watcher.waitFor(.response, 2);
+    try testing.expectEqual(.not_attached, watcher.events.last().?.response.outcome.err.code);
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = answer }));
+}
+
+test "clients that subscribe to different agents each get their own transcript" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.session_id = session_id;
+    options.session_dir = tmp.dir;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"found"}, .hold = true, .prompt = "look" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    var sub: EventLog = .{};
+    defer sub.deinit();
+    var late: EventLog = .{};
+    defer late.deinit();
+    try harness.run("go");
+    try harness.log.waitFor(.agent_start, 1);
+    try harness.sendFrom(sub.sink(), .{ .subscribe = try testing.allocator.dupe(u8, session_id ++ "/1") });
+    try sub.waitFor(.replay_end, 1);
+    try testing.expect(sub.count(.status) > 0);
+    try testing.expectEqual(1, sub.count(.user_message));
+
+    harness.script.release();
+    try sub.waitFor(.subscription_end, 1);
+    try harness.log.waitForRunEnds(2);
+    try testing.expectEqualStrings("found", sub.text(arena) catch "");
+    for (harness.log.events.items) |event| switch (event) {
+        .text_delta => |text| try testing.expect(!std.mem.eql(u8, text, "found")),
+        else => {},
+    };
+    for (sub.events.items) |event| switch (event) {
+        .text_delta => |text| try testing.expect(!std.mem.eql(u8, text, "thanks")),
+        else => {},
+    };
+
+    // An agent that ended replays its journal and gets no live messages.
+    try harness.sendFrom(late.sink(), .{ .subscribe = try testing.allocator.dupe(u8, session_id ++ "/1") });
+    try late.waitFor(.replay_end, 1);
+    try testing.expectEqual(1, late.count(.user_message));
+    try testing.expectEqual(1, late.count(.text_delta));
+
+    try harness.sendFrom(late.sink(), .{ .subscribe = try testing.allocator.dupe(u8, session_id ++ "/7") });
+    try harness.sendFrom(late.sink(), .{ .subscribe = try testing.allocator.dupe(u8, "20990101T000000-00000000/1") });
+    try late.waitFor(.response, 3);
+    var codes: [2]protocol.Response.Error.Code = undefined;
+    var found: usize = 0;
+    for (late.events.items) |event| switch (event) {
+        .response => |response| switch (response.outcome) {
+            .err => |err| {
+                codes[found] = err.code;
+                found += 1;
+            },
+            .result => {},
+        },
+        else => {},
+    };
+    try testing.expectEqual(2, found);
+    try testing.expectEqual(.unknown_agent, codes[0]);
+    try testing.expectEqual(.unknown_agent, codes[1]);
 }
 
 test "a new session ends the subscription of each subscriber" {
@@ -4029,7 +4138,7 @@ test "idle restart runs hook with selection and reports failure" {
     try testing.expectEqualStrings("fake/plain", restart.model.?);
     try testing.expectEqual(models.default_level, restart.level.?);
     // After a restart result no UI is attached.
-    try testing.expectEqual(.not_primary, try harness.roundTrip(.restart));
+    try testing.expectEqual(.not_attached, try harness.roundTrip(.restart));
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
     // Its response follows what the attach sent.
     try testing.expectEqual(.ok, try harness.roundTrip(try harness.interruptRoot()));
@@ -4124,7 +4233,7 @@ test "restart and stop are busy while a restart waits for its UI" {
     try testing.expect(hasNotice(&harness, "cannot restart: FileNotFound"));
 }
 
-test "restart from a non-primary UI is refused without running the hook" {
+test "restart from a client that is not attached is refused without running the hook" {
     var restart: FailingRestart = .{};
     var options = testOptions(&.{});
     options.restart = restart.hook();
@@ -4137,24 +4246,43 @@ test "restart from a non-primary UI is refused without running the hook" {
     try harness.sendFrom(other.sink(), .restart);
     try other.waitFor(.response, 1);
 
-    try testing.expectEqual(.not_primary, other.events.items[0].response.outcome.err.code);
+    try testing.expectEqual(.not_attached, other.events.items[0].response.outcome.err.code);
     try testing.expect(!restart.asked);
 }
 
-test "stop succeeds from primary UI and is refused from another UI" {
+test "any attached UI may stop the core, and a client that is not attached may not" {
     var other: EventLog = .{ .skip = helpers.isState };
     defer other.deinit();
+    var watcher: EventLog = .{ .skip = helpers.isState };
+    defer watcher.deinit();
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
 
-    try harness.sendFrom(other.sink(), .stop);
+    try harness.sendFrom(watcher.sink(), .stop);
+    try watcher.waitFor(.response, 1);
+    try testing.expectEqual(.not_attached, watcher.events.items[0].response.outcome.err.code);
+    try harness.sendFrom(other.sink(), .{ .attach = .{} });
     try other.waitFor(.response, 1);
-    try testing.expectEqual(.not_primary, other.events.items[0].response.outcome.err.code);
-    try testing.expectEqual(.ok, try harness.roundTrip(.stop));
-    try harness.sendFrom(other.sink(), .{ .submit = try testing.allocator.dupe(u8, "late") });
+    try harness.sendFrom(other.sink(), .stop);
     try other.waitFor(.response, 2);
-    try testing.expectEqual(.refused, other.events.items[1].response.outcome.err.code);
+    try testing.expectEqual(protocol.Response.Result.stop, other.events.items[1].response.outcome.result);
+    try testing.expectEqual(.refused, try harness.roundTrip(try harness.rootPrompt("late")));
+}
+
+test "a prompt or an action for an agent other than the root is refused" {
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+    const nobody: Request.Method = .{ .submit = .{
+        .agent = try testing.allocator.dupe(u8, "nobody"),
+        .text = try testing.allocator.dupe(u8, "go"),
+    } };
+    try testing.expectEqual(.unknown_agent, try harness.roundTrip(nobody));
+    try testing.expectEqual(.unknown_agent, try harness.roundTrip(.{ .run_action = .{
+        .agent = try testing.allocator.dupe(u8, "nobody"),
+        .name = try testing.allocator.dupe(u8, actions.recall.name),
+    } }));
 }
 
 test "restart of a core that cannot restart fails" {
@@ -4193,7 +4321,6 @@ test "a second UI attaches while the first stays attached, and both get the sess
     try testing.expectEqual(0, second.count(.text_delta));
 
     try testing.expectEqual(.already_attached, try harness.roundTripOn(&second, .{ .attach = .{} }));
-    try testing.expectEqual(.not_primary, try harness.roundTripOn(&second, .restart));
 }
 
 test "detach is the last message on a sink while the run continues for the next UI" {
@@ -4461,6 +4588,7 @@ fn expectActions(harness: *Harness, names: []const []const u8) !void {
 /// A request to run the action `name` with the arguments `args_json`.
 fn runAction(name: []const u8, args_json: []const u8) !Request.Method {
     return .{ .run_action = .{
+        .agent = try testing.allocator.dupe(u8, "s"),
         .name = try testing.allocator.dupe(u8, name),
         .args = .{ .text = try testing.allocator.dupe(u8, args_json) },
     } };
@@ -4909,7 +5037,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     // Run one turn on initial session.
     try testing.expectEqual(
         .ok,
-        try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "initial prompt") }),
+        try harness.roundTrip(try harness.rootPrompt("initial prompt")),
     );
     try harness.log.waitForRunEnds(1);
 
@@ -5031,7 +5159,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
 
     // A prompt on the new session has empty prior history (only the new prompt)
     // and materializes the journal file on disk.
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "fresh prompt") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(try harness.rootPrompt("fresh prompt")));
     try harness.log.waitForRunEnds(2);
     _ = try other_dir.statFile(io, fresh_name, .{});
     const last_req = harness.request(harness.script.requests.items.len - 1);
@@ -5758,7 +5886,7 @@ test "an unrecorded root has a session id, and new_session makes a root with ano
     defer testing.allocator.free(first);
     try testing.expectEqual(Journal.id_len, first.len);
 
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "hello") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(try harness.rootPrompt("hello")));
     try harness.log.waitForRunEnds(1);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
@@ -5766,7 +5894,7 @@ test "an unrecorded root has a session id, and new_session makes a root with ano
     try testing.expect(!std.mem.eql(u8, first, harness.core.tree.id));
     try testing.expectEqualStrings(harness.core.tree.id, harness.core.tree.root.id);
 
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "again") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(try harness.rootPrompt("again")));
     try harness.log.waitForRunEnds(2);
     try testing.expectEqual(1, harness.request(1).messages.len);
 }
@@ -5822,6 +5950,7 @@ test "run_action invokes core and custom extension actions by name" {
 
     // run_action invokes it with args_json.
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
+        .agent = try testing.allocator.dupe(u8, harness.core.tree.id),
         .name = try testing.allocator.dupe(u8, "custom.greet"),
         .args = .{ .text = try testing.allocator.dupe(u8, "{\"who\":\"world\"}") },
     } }));
@@ -5829,6 +5958,7 @@ test "run_action invokes core and custom extension actions by name" {
 
     // Unknown action fails with unknown_action.
     try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .run_action = .{
+        .agent = try testing.allocator.dupe(u8, harness.core.tree.id),
         .name = try testing.allocator.dupe(u8, "nope"),
     } }));
 
@@ -8096,7 +8226,7 @@ test "core without a model refuses work until models arrive" {
     defer harness.deinit();
 
     try testing.expectEqualStrings("", harness.core.current().model);
-    try testing.expectEqual(.no_model, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "go") }));
+    try testing.expectEqual(.no_model, try harness.roundTrip(try harness.rootPrompt("go")));
     try testing.expectEqual(.no_model, try harness.setThinking(.high));
     try testing.expectError(error.NoModel, harness.core.choose(harness.core.tree.id, null, .high));
     try testing.expect(!harness.core.trigger(actions.compact.name));
@@ -10090,6 +10220,7 @@ test "compaction retries transient provider failures" {
     try harness.run("first prompt with enough content to exceed keep_recent");
     try harness.run("second prompt");
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
+        .agent = try testing.allocator.dupe(u8, harness.core.tree.id),
         .name = try testing.allocator.dupe(u8, actions.compact.name),
         .args = .{ .text = try testing.allocator.dupe(u8, "") },
     } }));

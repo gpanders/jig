@@ -392,17 +392,33 @@ const testing = std.testing;
 const helpers = @import("testing.zig");
 const Messages = helpers.EventLog(Message);
 
-/// Waits for the attach response, then subscribes to the session's root
-/// agent with an id outside the sequence of the other requests.
-fn subscribeRoot(core: protocol.Sink(Request, .blocking), messages: *Messages) !void {
+/// The root agent's id, from the last attach response in `messages`.
+fn rootId(messages: *Messages) ![]const u8 {
     try messages.waitFor(.response, 1);
-    const id = for (messages.events.items) |event| switch (event) {
+    var id: ?[]const u8 = null;
+    for (messages.events.items) |event| switch (event) {
         .response => |response| switch (response.outcome) {
-            .result => |result| if (result == .attach) break result.attach.session.id,
+            .result => |result| if (result == .attach) {
+                id = result.attach.session.id;
+            },
             .err => {},
         },
         else => {},
-    } else return error.TestUnexpectedResult;
+    };
+    return id orelse error.TestUnexpectedResult;
+}
+
+/// A prompt for the root agent.
+fn promptFor(messages: *Messages, text: []const u8) !@FieldType(Request.Method, "submit") {
+    const agent = try testing.allocator.dupe(u8, try rootId(messages));
+    errdefer testing.allocator.free(agent);
+    return .{ .agent = agent, .text = try testing.allocator.dupe(u8, text) };
+}
+
+/// Waits for the attach response, then subscribes to the session's root
+/// agent with an id outside the sequence of the other requests.
+fn subscribeRoot(core: protocol.Sink(Request, .blocking), messages: *Messages) !void {
+    const id = try rootId(messages);
     const ends = messages.count(.replay_end);
     const method: Request.Method = .{ .subscribe = try testing.allocator.dupe(u8, id) };
     try testing.expect(
@@ -681,7 +697,7 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
-            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -928,7 +944,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
     );
     try testing.expect(
         core.send(
-            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
         ),
     );
     try messages.waitFor(.response, 2);
@@ -1064,7 +1080,7 @@ test "a new core goes on with the session file of an earlier core" {
 
         try testing.expect(
             core.send(
-                .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+                .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
             ),
         );
         try messages.waitForRunEnds(1);
@@ -1112,7 +1128,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
         core.send(
-            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1142,7 +1158,7 @@ test "the built jig restarts into a new core that goes on with the session and s
 
     try testing.expect(
         core.send(
-            .{ .id = 4, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 4, .method = .{ .submit = try promptFor(&messages, "ping") } },
         ),
     );
     try messages.waitForRunEnds(2);
@@ -1189,7 +1205,7 @@ test "built jig reports unusable provider while working with another" {
     try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
-            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1256,7 +1272,7 @@ test "a core that restarts before the first prompt keeps the model that it start
         }
         try testing.expect(
             core.send(
-                .{ .id = 3, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+                .{ .id = 3, .method = .{ .submit = try promptFor(&messages, "ping") } },
             ),
         );
         try messages.waitForRunEnds(1);
@@ -1318,7 +1334,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
     try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
-            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } },
+            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "tools") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1379,7 +1395,7 @@ test "built jig --no-init skips init.lua" {
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
         child.sink().send(
-            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1429,7 +1445,7 @@ test "the built jig freezes Lua tool and hook registration after init" {
     try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
-            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "$ ignored") } },
+            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "$ ignored") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1674,7 +1690,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
-            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, script) } },
+            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, script) } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1746,7 +1762,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
-            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "tools") } },
+            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "tools") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1878,7 +1894,7 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
         child.sink().send(
-            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -1937,7 +1953,7 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
         child.sink().send(
-            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
         ),
     );
     try messages.waitForRunEnds(1);
@@ -2021,7 +2037,7 @@ test "built jig includes context files and skills in prompt and warns on duplica
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
         child.sink().send(
-            .{ .id = 1, .method = .{ .submit = try testing.allocator.dupe(u8, "ping") } },
+            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
         ),
     );
     try messages.waitForRunEnds(1);

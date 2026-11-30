@@ -116,8 +116,9 @@ class ServeTest(unittest.TestCase):
     def test_a_prompt_streams_its_reply(self):
         client = self.proxy.connect()
         self.addCleanup(client.close)
-        self.assertIn("result", client.attach())
-        self.assertIsNone(client.call("submit", "ping")["result"])
+        attached = client.attach()
+        root = attached["result"]["session"].get("id", "")
+        self.assertIsNone(client.call("submit", {"agent": root, "text": "ping"})["result"])
         reply = client.until(lambda message: message.get("method") == "text_delta")
         self.assertEqual("pong", reply["params"])
 
@@ -143,7 +144,7 @@ class ServeTest(unittest.TestCase):
         second = self.proxy.connect()
         self.addCleanup(second.close)
         with self.assertRaises(urllib.error.HTTPError) as caught:
-            first.send("submit", "ping")
+            first.send("submit", {"agent": "", "text": "ping"})
         self.assertEqual(409, caught.exception.code)
 
     def test_the_proxy_ends_with_the_core(self):

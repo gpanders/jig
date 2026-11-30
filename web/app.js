@@ -330,7 +330,7 @@ function toolStart(start) {
     button.title = action.description || action.name;
     button.onclick = (event) => {
       event.preventDefault();
-      request("run_action", { name: action.name });
+      request("run_action", { agent: session?.id ?? "", name: action.name });
     };
     tool.actions.append(button);
   }
@@ -418,7 +418,7 @@ function renderActions(list) {
   $("actions").replaceChildren(...list.map((action) => {
     const button = el("button", "", action.label);
     button.title = action.description || action.name;
-    button.onclick = () => request("run_action", { name: action.name });
+    button.onclick = () => request("run_action", { agent: session?.id ?? "", name: action.name });
     return button;
   }));
 }
@@ -603,7 +603,7 @@ $("prompt").addEventListener("keydown", (event) => {
   event.preventDefault();
   const text = $("prompt").value;
   if (!text.trim()) return;
-  request("submit", text);
+  request("submit", { agent: session?.id ?? "", text });
   $("prompt").value = "";
 });
 $("model").onchange = (event) => request("set_model", { agent: session.id ?? "", model: event.target.value });

@@ -1118,7 +1118,6 @@ pub const Tui = struct {
                     ),
                     .unreadable => try self.notify("the core sent an answer that this UI cannot read"),
                     .invalid => try self.notify("the core cannot read a request from this UI"),
-                    .not_primary => try self.notify("only the primary UI of the session can do that"),
                     // The action, the dialog or the agent ended before the request reached the core.
                     .unknown_action, .unknown_model, .unknown_agent, .unsupported, .detached, .not_attached => {},
                 }
@@ -1368,6 +1367,13 @@ pub const Tui = struct {
         return self.restart_id == null and self.pending.items.len < protocol.inbox_capacity - 1;
     }
 
+    /// The id of the session's root agent, or an empty id before the core
+    /// answers the attach.
+    fn rootId(self: *const Tui) []const u8 {
+        const session = self.session orelse return "";
+        return session.id;
+    }
+
     /// Sends a request and keeps it, with the text of a submit, until the
     /// response. Returns false when the core refused it.
     fn request(self: *Tui, method: protocol.Request.Method, prompt: ?[]const u8) bool {
@@ -1405,15 +1411,16 @@ pub const Tui = struct {
             return self.notify(busy);
         }
         const prompt = try self.editor.expand();
-        const copy = self.gpa.dupe(u8, prompt) catch |err| {
-            self.gpa.free(prompt);
-            return err;
-        };
-        if (self.request(.{ .submit = copy }, prompt)) {
+        errdefer self.gpa.free(prompt);
+        const agent = try self.gpa.dupe(u8, self.rootId());
+        errdefer self.gpa.free(agent);
+        const copy = try self.gpa.dupe(u8, prompt);
+        if (self.request(.{ .submit = .{ .agent = agent, .text = copy } }, prompt)) {
             self.editor.clear();
             return;
         }
         self.gpa.free(copy);
+        self.gpa.free(agent);
         self.gpa.free(prompt);
         try self.notify(busy);
     }
@@ -2006,13 +2013,16 @@ pub const Tui = struct {
     }
 
     fn runCoreAction(self: *Tui, name: []const u8, args_json: []const u8) !void {
+        const agent = try self.gpa.dupe(u8, self.rootId());
+        errdefer self.gpa.free(agent);
         const owned_name = try self.gpa.dupe(u8, name);
         errdefer self.gpa.free(owned_name);
         const owned_args = try self.gpa.dupe(u8, args_json);
         if (!self.canRequest() or !self.request(
-            .{ .run_action = .{ .name = owned_name, .args = .{ .text = owned_args } } },
+            .{ .run_action = .{ .agent = agent, .name = owned_name, .args = .{ .text = owned_args } } },
             null,
         )) {
+            self.gpa.free(agent);
             self.gpa.free(owned_name);
             self.gpa.free(owned_args);
             try self.notify(busy);
@@ -2961,8 +2971,8 @@ const Harness = struct {
         try testing.expectEqual(prompts.len, self.sent.count(.submit));
         var index: usize = 0;
         for (self.sent.requests.items) |request| switch (request.method) {
-            .submit => |text| {
-                try testing.expectEqualStrings(prompts[index], text);
+            .submit => |submit| {
+                try testing.expectEqualStrings(prompts[index], submit.text);
                 index += 1;
             },
             else => {},
@@ -4407,12 +4417,6 @@ test "refused restart reports reason without exiting TUI" {
     try testing.expectEqualStrings("the agent is busy; try again", items.items[items.items.len - 1].notice.text);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     try testing.expectEqual(1, harness.sent.count(.submit));
-    try testing.expect(try tui.handle(restart_key));
-    try harness.respond(.{ .err = .not_primary });
-    try testing.expectEqualStrings(
-        "only the primary UI of the session can do that",
-        items.items[items.items.len - 1].notice.text,
-    );
     try testing.expect(tui.outcome != .restart);
 }
 

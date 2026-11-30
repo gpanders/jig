@@ -344,7 +344,7 @@ test "the core's end gives each request to the core in order" {
     var in: Io.Reader = .fixed(
         \\{"id":0,"method":"attach","params":{"version":1}}
         \\
-        \\{"id":1,"method":"submit","params":"hi\nthere"}
+        \\{"id":1,"method":"submit","params":{"agent":"s","text":"hi\nthere"}}
         \\{"id":2,"method":"interrupt","params":"a"}
         \\
     );
@@ -354,7 +354,7 @@ test "the core's end gives each request to the core in order" {
     const got = requests.events.items;
     try testing.expectEqual(3, got.len);
     try testing.expectEqual(1, got[1].id);
-    try testing.expectEqualStrings("hi\nthere", got[1].method.submit);
+    try testing.expectEqualStrings("hi\nthere", got[1].method.submit.text);
     try testing.expectEqual(.interrupt, std.meta.activeTag(got[2].method));
     try testing.expectEqualStrings("", fixture.log.written());
 }
@@ -479,11 +479,11 @@ test "refused request frees resources, reports error and closes connection" {
     fixture.init();
     defer fixture.deinit();
 
-    var in: Io.Reader = .fixed("{\"id\":1,\"method\":\"submit\",\"params\":\"hi\"}\n");
+    var in: Io.Reader = .fixed("{\"id\":1,\"method\":\"interrupt\",\"params\":\"s\"}\n");
     try testing.expectError(error.Refused, fixture.end.serve(&in, .{ .ctx = undefined, .sendFn = refuseRequest }));
 
     try testing.expectEqualStrings(
-        "jig: the core refused the request: {\"id\":1,\"method\":\"submit\",\"params\":\"hi\"}\n",
+        "jig: the core refused the request: {\"id\":1,\"method\":\"interrupt\",\"params\":\"s\"}\n",
         fixture.log.written(),
     );
 }
@@ -512,11 +512,17 @@ test "the client's end writes each request as one line and frees it" {
     try testing.expect(
         end.sink().send(.{
             .id = 4,
-            .method = .{ .submit = try testing.allocator.dupe(u8, "hi") },
+            .method = .{ .submit = .{
+                .agent = try testing.allocator.dupe(u8, "s"),
+                .text = try testing.allocator.dupe(u8, "hi"),
+            } },
         }),
     );
 
-    try testing.expectEqualStrings("{\"id\":4,\"method\":\"submit\",\"params\":\"hi\"}\n", out.written());
+    try testing.expectEqualStrings(
+        "{\"id\":4,\"method\":\"submit\",\"params\":{\"agent\":\"s\",\"text\":\"hi\"}}\n",
+        out.written(),
+    );
 }
 
 test "the client's end forwards messages and stops on unreadable line" {
@@ -859,7 +865,7 @@ test "accepted stop closes core remote while refused stop keeps it open" {
     link.serving = null;
     try serving.await(io);
 
-    try testing.expectEqual(.not_primary, messages.events.items[0].response.outcome.err.code);
+    try testing.expectEqual(.not_attached, messages.events.items[0].response.outcome.err.code);
 }
 
 test "a core behind pipes answers an attach, runs a prompt and stops when its input ends" {
@@ -887,7 +893,8 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     // Longer than every buffer on the way.
     const prompt = try testing.allocator.alloc(u8, 100_000);
     @memset(prompt, 'x');
-    try testing.expect(core.send(.{ .id = 2, .method = .{ .submit = prompt } }));
+    const agent = try testing.allocator.dupe(u8, session.id);
+    try testing.expect(core.send(.{ .id = 2, .method = .{ .submit = .{ .agent = agent, .text = prompt } } }));
     try messages.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
     try testing.expectEqual(100_000, link.script.requests.items[0].messages[0].user.len);
