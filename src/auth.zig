@@ -254,6 +254,158 @@ pub const Options = struct {
     timeout: Io.Duration = .fromSeconds(30),
     /// For the expiry of OAuth tokens, in milliseconds since the epoch.
     now_ms: i64,
+    /// When true, command-backed sources return `pending = true` instead of running synchronously.
+    defer_commands: bool = false,
+};
+
+/// A provider token resolving asynchronously from an auth command.
+pub const Pending = struct {
+    provider: []const u8,
+    line: []const u8,
+    arena: std.heap.ArenaAllocator,
+    done: Io.Event = .unset,
+    result: Result = .{ .problem = "its auth command was stopped" },
+
+    pub const Result = union(enum) {
+        token: []const u8,
+        problem: []const u8,
+    };
+
+    /// Waits until the command finishes and returns its token or failure reason.
+    pub fn wait(self: *Pending, io: Io) Io.Cancelable!Result {
+        try self.done.wait(io);
+        return self.result;
+    }
+
+    /// Sets the result and wakes waiters.
+    pub fn resolveNow(self: *Pending, io: Io, result: Result) void {
+        self.result = result;
+        self.done.set(io);
+    }
+};
+
+/// Runs provider auth commands concurrently in the background.
+pub const Commands = struct {
+    gpa: Allocator,
+    io: Io,
+    env: *const Environ.Map,
+    timeout: Io.Duration,
+    entries: []Pending,
+    group: Io.Group = .init,
+    on_failure: ?Failure = null,
+
+    pub const Failure = struct {
+        ctx: *anyopaque,
+        report: *const fn (ctx: *anyopaque, provider: []const u8, reason: []const u8) void,
+    };
+
+    /// Creates pending entries for command sources. When `providers` is non-null,
+    /// only sources whose provider is in `providers` are included.
+    pub fn init(
+        gpa: Allocator,
+        io: Io,
+        env: *const Environ.Map,
+        sources: []const Source,
+        providers: ?[]const config.Provider,
+        timeout: Io.Duration,
+    ) Allocator.Error!Commands {
+        var count: usize = 0;
+        for (sources) |source| if (source.command != null and wantsProvider(providers, source.provider)) {
+            count += 1;
+        };
+        const entries = try gpa.alloc(Pending, count);
+        var index: usize = 0;
+        for (sources) |source| if (source.command) |line| {
+            if (!wantsProvider(providers, source.provider)) continue;
+            entries[index] = .{
+                .provider = source.provider,
+                .line = line,
+                .arena = .init(gpa),
+            };
+            index += 1;
+        };
+        return .{
+            .gpa = gpa,
+            .io = io,
+            .env = env,
+            .timeout = timeout,
+            .entries = entries,
+        };
+    }
+
+    fn wantsProvider(providers: ?[]const config.Provider, name: []const u8) bool {
+        const list = providers orelse return true;
+        for (list) |provider| {
+            if (std.mem.eql(u8, provider.name, name)) return true;
+        }
+        return false;
+    }
+
+    pub fn deinit(self: *Commands) void {
+        for (self.entries) |*entry| entry.arena.deinit();
+        self.gpa.free(self.entries);
+        self.* = undefined;
+    }
+
+    pub fn find(self: *Commands, provider: []const u8) ?*Pending {
+        for (self.entries) |*entry| {
+            if (std.mem.eql(u8, entry.provider, provider)) return entry;
+        }
+        return null;
+    }
+
+    /// Starts running each command in the background. `on_failure` receives
+    /// non-cancellation errors.
+    pub fn start(self: *Commands, on_failure: ?Failure) void {
+        self.on_failure = on_failure;
+        for (self.entries) |*entry| {
+            self.group.concurrent(self.io, runOne, .{ self, entry }) catch {
+                const reason = "its auth command cannot run";
+                entry.result = .{ .problem = reason };
+                entry.done.set(self.io);
+                if (on_failure) |f| f.report(f.ctx, entry.provider, reason);
+            };
+        }
+    }
+
+    /// Cancels and joins all running auth commands.
+    pub fn stop(self: *Commands) void {
+        self.group.cancel(self.io);
+        self.on_failure = null;
+    }
+
+    fn runOne(self: *Commands, entry: *Pending) void {
+        defer entry.done.set(self.io);
+        const arena = entry.arena.allocator();
+        const outcome = runCommand(
+            arena,
+            self.io,
+            .{ .env = self.env, .timeout = self.timeout, .now_ms = 0 },
+            entry.provider,
+            .empty,
+            entry.line,
+        ) catch |err| switch (err) {
+            error.Canceled => return,
+            error.OutOfMemory => {
+                entry.result = .{ .problem = "out of memory" };
+                if (self.on_failure) |f| f.report(f.ctx, entry.provider, "out of memory");
+                return;
+            },
+        };
+        if (outcome.problem) |reason| {
+            entry.result = .{ .problem = reason };
+            if (self.on_failure) |f| f.report(f.ctx, entry.provider, reason);
+            return;
+        }
+        const tok = outcome.token.?;
+        if (!config.isValue(tok)) {
+            const reason = "its credential is not a valid header value";
+            entry.result = .{ .problem = reason };
+            if (self.on_failure) |f| f.report(f.ctx, entry.provider, reason);
+            return;
+        }
+        entry.result = .{ .token = tok };
+    }
 };
 
 /// The credential of each provider that has a source or an entry in the
@@ -300,6 +452,13 @@ fn resolveOne(
         .empty;
 
     if (source.command) |cmd| {
+        if (options.defer_commands) {
+            return .{
+                .provider = provider,
+                .pending = true,
+                .vars = vars,
+            };
+        }
         return run(
             arena,
             io,
@@ -392,6 +551,20 @@ fn run(
     vars: std.array_hash_map.String([]const u8),
     line: []const u8,
 ) Allocator.Error!config.Credential {
+    return runCommand(arena, io, options, provider, vars, line) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.Canceled => return problem(arena, provider, "its auth command was stopped", .{}),
+    };
+}
+
+fn runCommand(
+    arena: Allocator,
+    io: Io,
+    options: Options,
+    provider: []const u8,
+    vars: std.array_hash_map.String([]const u8),
+    line: []const u8,
+) error{ OutOfMemory, Canceled }!config.Credential {
     const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{
         "cmd.exe",
         "/c",
@@ -433,9 +606,7 @@ fn run(
         return problem(arena, provider, "its auth command cannot run", .{});
     };
 
-    const done = select.await() catch {
-        return problem(arena, provider, "its auth command was stopped", .{});
-    };
+    const done = try select.await();
 
     const result = switch (done) {
         .late => return problem(
@@ -446,6 +617,7 @@ fn run(
         ),
         .ran => |ran| ran catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return error.Canceled,
             else => return problem(
                 arena,
                 provider,
@@ -818,6 +990,100 @@ test "a command that fails, prints nothing or takes too long gives a problem and
         .now_ms = 0,
     });
     try expectProblem(timed_out, "slow", "its auth command did not end within 0.1 seconds", false);
+}
+
+test "deferred credential resolution skips commands while keeping stored vars and non-command sources" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var env: Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("CLOUD_TOKEN", "from-env");
+
+    var vars: std.json.ArrayHashMap([]const u8) = .{};
+    try vars.map.put(arena, "ACCOUNT", "acct");
+    var store: Store = .{};
+    try store.map.put(arena, "commanded", .{ .kind = .{ .key = "from-file" }, .vars = vars });
+
+    const credentials = try resolve(arena, testing.io, .{
+        .sources = &.{
+            .{ .provider = "commanded", .command = "exit 9" },
+            .{ .provider = "env", .env = "CLOUD_TOKEN" },
+        },
+        .store = store,
+        .env = &env,
+        .now_ms = 0,
+        .defer_commands = true,
+    });
+    try testing.expectEqual(2, credentials.len);
+    try testing.expectEqualStrings("commanded", credentials[0].provider);
+    try testing.expect(credentials[0].pending);
+    try testing.expectEqual(null, credentials[0].token);
+    try testing.expectEqual(null, credentials[0].problem);
+    try testing.expectEqualStrings("acct", credentials[0].vars.get("ACCOUNT").?);
+    try expectToken(credentials, "env", "from-env");
+}
+
+test "async auth commands resolve tokens, validate header values, report failures, and stop cleanly" {
+    var env: Environ.Map = .init(testing.allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+
+    const Recorder = struct {
+        const Self = @This();
+        lock: Io.Mutex = .init,
+        io: Io,
+        gpa: Allocator,
+        items: std.ArrayList([]u8) = .empty,
+
+        fn deinit(self: *Self) void {
+            for (self.items.items) |item| self.gpa.free(item);
+            self.items.deinit(self.gpa);
+            self.* = undefined;
+        }
+
+        fn report(ctx: *anyopaque, provider: []const u8, reason: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.lock.lockUncancelable(self.io);
+            defer self.lock.unlock(self.io);
+            const text = self.gpa.print("{s}:{s}", .{ provider, reason }) catch return;
+            self.items.append(self.gpa, text) catch self.gpa.free(text);
+        }
+    };
+
+    var rec: Recorder = .{ .io = testing.io, .gpa = testing.allocator };
+    defer rec.deinit();
+
+    var commands = try Commands.init(testing.allocator, testing.io, &env, &.{
+        .{ .provider = "ok", .command = "printf 'from-cmd\\n'" },
+        .{ .provider = "bad_val", .command = "printf 'a\\nb'" },
+        .{ .provider = "fail", .command = "echo 'boom' >&2; exit 2" },
+    }, null, .fromSeconds(5));
+    defer commands.deinit();
+    commands.start(.{ .ctx = &rec, .report = Recorder.report });
+    defer commands.stop();
+
+    const ok = try commands.find("ok").?.wait(testing.io);
+    try testing.expectEqualStrings("from-cmd", ok.token);
+    const bad = try commands.find("bad_val").?.wait(testing.io);
+    try testing.expectEqualStrings("its credential is not a valid header value", bad.problem);
+    const fail = try commands.find("fail").?.wait(testing.io);
+    try testing.expectEqualStrings("its auth command failed: boom", fail.problem);
+
+    commands.stop();
+    try testing.expectEqual(2, rec.items.items.len);
+
+    var stop_rec: Recorder = .{ .io = testing.io, .gpa = testing.allocator };
+    defer stop_rec.deinit();
+    var slow = try Commands.init(testing.allocator, testing.io, &env, &.{
+        .{ .provider = "slow", .command = "sleep 5; echo late" },
+    }, null, .fromSeconds(5));
+    defer slow.deinit();
+    slow.start(.{ .ctx = &stop_rec, .report = Recorder.report });
+    slow.stop();
+    const stopped = try slow.find("slow").?.wait(testing.io);
+    try testing.expectEqualStrings("its auth command was stopped", stopped.problem);
+    try testing.expectEqual(0, stop_rec.items.items.len);
 }
 
 test "credential file entries are flat objects with a type field" {

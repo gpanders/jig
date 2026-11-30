@@ -108,6 +108,8 @@ pub const builtin_providers: []const ProviderEntry = blk: {
 pub const Credential = struct {
     provider: []const u8,
     token: ?[]const u8 = null,
+    /// True while the token is resolving asynchronously from an auth command.
+    pending: bool = false,
     vars: std.array_hash_map.String([]const u8) = .empty,
     /// Why there is no token. The provider cannot be used.
     problem: ?[]const u8 = null,
@@ -145,6 +147,8 @@ pub const Provider = struct {
         url: []const u8,
         /// The header that carries the credential. Null sends none.
         credential: ?Header,
+        /// Header placement to populate when a pending credential resolves.
+        credential_header: ?CredentialHeader = null,
         headers: []const Header,
         parse: ?i32,
     };
@@ -407,7 +411,7 @@ fn resolve(
     }
     if (token) |value| if (!isValue(value)) return error.BadToken;
     // A url from a catalog could take the credential and the headers to another server.
-    const sends_credentials = token != null or headers.len > 0 or entry.session_header != null;
+    const sends_credentials = token != null or credential.pending or headers.len > 0 or entry.session_header != null;
     const urls = try arena.alloc(?[]const u8, given.len);
     for (given, urls, 0..) |model, *slot, at| {
         slot.* = null;
@@ -461,18 +465,24 @@ fn resolve(
         try sent.appendSlice(arena, own);
         const placement = entry.credential_header orelse models.defaultCredentialHeader(entry.shape);
         var with: ?Header = null;
-        if ((trusted or source.credential) and !hasHeader(sent.items, placement.name)) if (token) |value| {
-            with = .{
-                .name = placement.name,
-                .value = if (placement.scheme) |scheme|
-                    try arena.print("{s} {s}", .{ scheme, value })
-                else
-                    value,
-            };
-        };
+        var pending_header: ?CredentialHeader = null;
+        if ((trusted or source.credential) and !hasHeader(sent.items, placement.name)) {
+            if (token) |value| {
+                with = .{
+                    .name = placement.name,
+                    .value = if (placement.scheme) |scheme|
+                        try arena.print("{s} {s}", .{ scheme, value })
+                    else
+                        value,
+                };
+            } else if (credential.pending) {
+                pending_header = placement;
+            }
+        }
         catalog = .{
             .url = catalog_url,
             .credential = with,
+            .credential_header = pending_header,
             .headers = sent.items,
             .parse = source.parse,
         };
@@ -1424,6 +1434,76 @@ test "catalog url resolves against provider and sends credentials only to same o
     try testing.expectEqualStrings("secret", anthropic.credential.?.value);
 
     try testing.expectEqual(null, built.provider("plain").?.catalog);
+}
+
+test "pending credential keeps provider usable, guards catalog URLs, and records catalog credential header" {
+    var fixture: Fixture = undefined;
+    try fixture.init(&.{});
+    defer fixture.deinit();
+    const list = [_]Header{.{ .name = "x-list", .value = "all" }};
+    const explicit_auth = [_]Header{.{ .name = "Authorization", .value = "Basic abc" }};
+    const remote_models = [_]Model{
+        .{ .name = "ok", .id = "ok", .url = "https://gw.example/v1/chat", .remote = true },
+        .{ .name = "far", .id = "far", .url = "https://other.example/v1/chat", .remote = true },
+    };
+    const built = try fixture.build(.{
+        .providers = &.{
+            .{
+                .name = "same",
+                .url = "https://gw.example/v1/chat",
+                .models = &remote_models,
+                .catalog = .{ .url = "models", .headers = &list },
+            },
+            .{
+                .name = "other",
+                .url = "https://gw.example/v1/chat",
+                .catalog = .{ .url = "https://list.example/models" },
+            },
+            .{
+                .name = "trusted",
+                .url = "https://gw.example/v1/chat",
+                .credential_header = .{ .name = "x-key" },
+                .catalog = .{ .url = "https://list.example/models", .credential = true },
+            },
+            .{
+                .name = "explicit",
+                .url = "https://gw.example/v1/chat",
+                .catalog = .{ .url = "models", .headers = &explicit_auth },
+            },
+        },
+        .credentials = &.{
+            .{ .provider = "same", .pending = true },
+            .{ .provider = "other", .pending = true },
+            .{ .provider = "trusted", .pending = true },
+            .{ .provider = "explicit", .pending = true },
+        },
+    });
+
+    const same = built.provider("same").?;
+    try testing.expectEqual(null, same.token);
+    try testing.expectEqual(null, same.catalog.?.credential);
+    try testing.expectEqualStrings("authorization", same.catalog.?.credential_header.?.name);
+    try testing.expectEqualStrings("Bearer", same.catalog.?.credential_header.?.scheme.?);
+    try testing.expectEqual(1, built.models.len);
+    try testing.expectEqualStrings("ok", built.models[0].name);
+    try testing.expectEqual(1, built.notices.len);
+    try testing.expectEqualStrings(
+        "the model far of the catalog of same is left out: it is at another origin than its provider",
+        built.notices[0],
+    );
+
+    const other = built.provider("other").?.catalog.?;
+    try testing.expectEqual(null, other.credential);
+    try testing.expectEqual(null, other.credential_header);
+
+    const trusted = built.provider("trusted").?.catalog.?;
+    try testing.expectEqual(null, trusted.credential);
+    try testing.expectEqualStrings("x-key", trusted.credential_header.?.name);
+    try testing.expectEqual(null, trusted.credential_header.?.scheme);
+
+    const explicit = built.provider("explicit").?.catalog.?;
+    try testing.expectEqual(null, explicit.credential);
+    try testing.expectEqual(null, explicit.credential_header);
 }
 
 test "the config is in the XDG config directory, or below the home directory" {

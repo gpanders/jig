@@ -450,7 +450,7 @@ fn credentialsFor(
     const credentials = try auth.resolve(
         arena,
         io,
-        .{ .sources = sources, .store = store, .env = env, .now_ms = now_ms },
+        .{ .sources = sources, .store = store, .env = env, .now_ms = now_ms, .defer_commands = true },
     );
     return .{ .credentials = credentials, .notice = notice };
 }
@@ -1412,6 +1412,17 @@ pub fn main(init: std.process.Init) !void {
     if (entries.len > loaded.models.len) {
         try table.append(arena, .{ .name = config.fake_provider, .provider = fake.asProvider() });
     }
+    var auth_commands = try auth.Commands.init(
+        gpa,
+        io,
+        init.environ_map,
+        settings.auth,
+        loaded.providers,
+        .fromSeconds(30),
+    );
+    defer auth_commands.deinit();
+    catalogs.auth_commands = &auth_commands;
+
     const clients = try arena.alloc(providers.http.Http, loaded.providers.len);
     var opened: usize = 0;
     defer for (clients[0..opened]) |*client| client.deinit();
@@ -1423,6 +1434,7 @@ pub fn main(init: std.process.Init) !void {
         client.* = try .init(gpa, io, .{
             .url = provider.url,
             .token = provider.token,
+            .pending_token = auth_commands.find(provider.name),
             .credential_header = provider.credential_header,
             .headers = headers.items,
             .session_header = provider.session_header,
@@ -1435,6 +1447,7 @@ pub fn main(init: std.process.Init) !void {
     file_kept = false;
     try runCore(init, .{
         .replacer = &replacer,
+        .auth_commands = if (auth_commands.entries.len > 0) &auth_commands else null,
         .catalogs = if (catalogs.states.len > 0) &catalogs else null,
         .models = entries,
         .model = started.model,
@@ -1760,6 +1773,8 @@ const Catalogs = struct {
     states: []State,
     /// Set before the core starts.
     loaded: *const config.Config = undefined,
+    /// Background auth commands to wait on before fetching a provider's catalog.
+    auth_commands: ?*auth.Commands = null,
     /// The models that stand for those that have not come yet.
     pending: std.ArrayList(models.Entry) = .empty,
     /// The fake model comes after the others.
@@ -1947,7 +1962,7 @@ const Catalogs = struct {
         state: *State,
     ) error{ OutOfMemory, Canceled }!void {
         const name = self.given[state.index].name;
-        const request = (self.loaded.provider(name) orelse return).catalog.?;
+        var request = (self.loaded.provider(name) orelse return).catalog.?;
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const scratch = scratch_state.allocator();
@@ -1956,6 +1971,21 @@ const Catalogs = struct {
         const after = if (first) "it has no models yet" else "using the copy";
         if (first) core.catalogProgress(.{ .loading = null });
         defer if (first) core.catalogProgress(.idle);
+
+        if (self.auth_commands) |commands| if (commands.find(name)) |pending| {
+            switch (try pending.wait(self.io)) {
+                .token => |tok| if (request.credential_header) |placement| {
+                    request.credential = .{
+                        .name = placement.name,
+                        .value = if (placement.scheme) |scheme|
+                            try scratch.print("{s} {s}", .{ scheme, tok })
+                        else
+                            tok,
+                    };
+                },
+                .problem => return if (first) self.publish(core, name) else {},
+            }
+        };
 
         var reason: []const u8 = "";
         const fetched = catalog.fetch(
@@ -2043,6 +2073,8 @@ const Catalogs = struct {
 /// Startup inputs for a core instance.
 const CoreSetup = struct {
     replacer: *Replacer,
+    /// Resolves command-backed provider credentials once the core starts.
+    auth_commands: ?*auth.Commands = null,
     /// Refreshes the models while the core runs.
     catalogs: ?*Catalogs = null,
     models: []const models.Entry,
@@ -2163,6 +2195,8 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     if (options.servers) |servers| servers.start(core.notifier());
     // Before the core stops, so that no server sends to a core that is gone.
     defer if (options.servers) |servers| servers.stop();
+    if (options.auth_commands) |commands| commands.start(authFailure(core));
+    defer if (options.auth_commands) |commands| commands.stop();
     var refresh: ?std.Io.Future(
         void,
     ) = if (options.catalogs) |catalogs| io.concurrent(Catalogs.run, .{ catalogs, core }) catch |err| no: {
@@ -2176,6 +2210,21 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     const link = try core.connect(end.sink(), end.hangup());
     defer link.close();
     try end.serveUntilHangup(&in.interface, link.requests());
+}
+
+fn authFailure(core: *Core) auth.Commands.Failure {
+    return .{ .ctx = core, .report = reportAuthFailure };
+}
+
+fn reportAuthFailure(ctx: *anyopaque, provider: []const u8, reason: []const u8) void {
+    const core: *Core = @ptrCast(@alignCast(ctx));
+    var buffer: [512]u8 = undefined;
+    const text = std.mem.print(
+        &buffer,
+        "the provider {s} is not available: {s}",
+        .{ provider, reason },
+    ) catch "a provider is not available";
+    core.sendNotice(.err, text);
 }
 
 /// Runs the TUI with the core on `adopted`, or with this executable as its
@@ -3287,6 +3336,166 @@ test "a catalog whose copy is current changes nothing" {
     try testing.expect(std.mem.find(u8, try t.server.received(), "\r\nif-none-match: \"v1\"\r\n") != null);
     try testing.expectEqual(0, t.log.count(.models));
     try t.core.choose("", "mock/m1", null);
+}
+
+test "catalog refresh waits for async auth command and clears pending wait on auth failure" {
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("XDG_CACHE_HOME", try tmp.dir.realPathFileAlloc(testing.io, ".", arena));
+        try env.put("PATH", "/usr/bin:/bin");
+
+        var server: catalog.TestServer = undefined;
+        const body = "{\"data\":[{\"id\":\"m1\"}]}";
+        const reply = try arena.print(
+            "HTTP/1.1 200 OK\r\ncontent-length: {d}\r\nconnection: close\r\n\r\n{s}",
+            .{ body.len, body },
+        );
+        try server.start(reply);
+        defer server.deinit();
+
+        const auth_sources = [_]auth.Source{.{ .provider = "mock", .command = "printf 'cmd-secret\\n'" }};
+        const credentials = try auth.resolve(arena, testing.io, .{
+            .sources = &auth_sources,
+            .env = &env,
+            .now_ms = 0,
+            .defer_commands = true,
+        });
+        const settings: extension.Host.Settings = .{
+            .providers = &.{.{ .name = "mock", .url = server.url(), .catalog = .{ .url = "models" } }},
+            .auth = &auth_sources,
+        };
+        var notices: std.ArrayList(protocol.Notice) = .empty;
+        var catalogs: Catalogs = undefined;
+        try catalogs.init(testing.allocator, arena, testing.io, &env, null, &settings, credentials, &notices);
+        defer catalogs.deinit();
+        catalogs.model = "mock/m1";
+        var loaded = try config.build(arena, .{ .providers = catalogs.merged, .credentials = credentials }, &env);
+        catalogs.loaded = &loaded;
+        try catalogs.addPending(arena, &loaded, "mock/m1");
+
+        var commands = try auth.Commands.init(
+            testing.allocator,
+            testing.io,
+            &env,
+            &auth_sources,
+            loaded.providers,
+            .fromSeconds(5),
+        );
+        defer commands.deinit();
+        catalogs.auth_commands = &commands;
+
+        var script: helpers.Scripted = .init(&.{});
+        defer script.deinit();
+        var bindings = try actions.Bindings.init(testing.allocator, testing.io);
+        defer bindings.deinit();
+        const core = try Core.init(testing.allocator, testing.io, .{
+            .environ = .empty,
+            .providers = &.{.{ .name = "mock", .provider = script.asProvider() }},
+            .bindings = &bindings,
+            .registry = &.empty,
+            .base_prompt = "",
+            .models = loaded.models,
+            .model = 0,
+            .cwd = "/work",
+        });
+        defer core.deinit();
+        try core.start();
+        defer core.stop();
+        commands.start(authFailure(core));
+        defer commands.stop();
+
+        catalogs.run(core);
+        const received = try server.received();
+        try testing.expect(std.mem.find(u8, received, "\r\nauthorization: Bearer cmd-secret\r\n") != null);
+        try core.choose("", "mock/m1", null);
+    }
+
+    {
+        var tmp = testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var env: std.process.Environ.Map = .init(testing.allocator);
+        defer env.deinit();
+        try env.put("XDG_CACHE_HOME", try tmp.dir.realPathFileAlloc(testing.io, ".", arena));
+        try env.put("PATH", "/usr/bin:/bin");
+
+        const auth_sources = [_]auth.Source{.{ .provider = "mock", .command = "echo 'bad key' >&2; exit 2" }};
+        const credentials = try auth.resolve(arena, testing.io, .{
+            .sources = &auth_sources,
+            .env = &env,
+            .now_ms = 0,
+            .defer_commands = true,
+        });
+        const given = [_]config.Model{.{ .name = "s1", .id = "s1" }};
+        const settings: extension.Host.Settings = .{
+            .providers = &.{.{
+                .name = "mock",
+                .url = "http://127.0.0.1:1/",
+                .catalog = .{ .url = "models" },
+                .models = &given,
+            }},
+            .auth = &auth_sources,
+        };
+        var notices: std.ArrayList(protocol.Notice) = .empty;
+        var catalogs: Catalogs = undefined;
+        try catalogs.init(testing.allocator, arena, testing.io, &env, null, &settings, credentials, &notices);
+        defer catalogs.deinit();
+        catalogs.model = "mock/s1";
+        var loaded = try config.build(arena, .{ .providers = catalogs.merged, .credentials = credentials }, &env);
+        catalogs.loaded = &loaded;
+        try catalogs.addPending(arena, &loaded, "mock/m1");
+
+        var commands = try auth.Commands.init(
+            testing.allocator,
+            testing.io,
+            &env,
+            &auth_sources,
+            loaded.providers,
+            .fromSeconds(5),
+        );
+        defer commands.deinit();
+        catalogs.auth_commands = &commands;
+
+        var script: helpers.Scripted = .init(&.{});
+        defer script.deinit();
+        var bindings = try actions.Bindings.init(testing.allocator, testing.io);
+        defer bindings.deinit();
+        const core = try Core.init(testing.allocator, testing.io, .{
+            .environ = .empty,
+            .providers = &.{.{ .name = "mock", .provider = script.asProvider() }},
+            .bindings = &bindings,
+            .registry = &.empty,
+            .base_prompt = "",
+            .models = loaded.models,
+            .model = 1,
+            .cwd = "/work",
+        });
+        defer core.deinit();
+        var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
+        defer log.deinit();
+        try core.start();
+        defer core.stop();
+        const link = try core.connect(log.sink(), null);
+        defer link.close();
+        _ = link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } });
+        try log.waitFor(.response, 1);
+
+        commands.start(authFailure(core));
+        defer commands.stop();
+        catalogs.run(core);
+        try log.waitFor(.models, 1);
+        try testing.expectEqualStrings("mock/s1", core.current().model);
+        try testing.expectEqual(0, catalogs.pending.items.len);
+        try log.waitFor(.notice, 1);
+    }
 }
 
 test "a catalog keeps at most its first models, with a notice" {

@@ -178,7 +178,7 @@ Catalog rules:
 
 `jig.auth` configures where each provider gets its credential. Providers hold no secrets directly. Jig checks sources in this order:
 
-1. `command`: a shell command run once per core outside the sandbox (30-second timeout). Its trimmed standard output is the credential. If the command fails or returns empty output, Jig reports a notice and does not check later sources.
+1. `command`: a shell command run once per core outside the sandbox (30-second timeout). Commands run in the background on startup. Requests and catalog fetches for that provider wait until its command finishes. Its trimmed standard output is the credential. If the command fails or returns empty output, Jig reports a notice and does not check later sources.
 2. Stored credential: saved by `jig auth login <provider>` in `$XDG_STATE_HOME/jig/auth.json` (default: `~/.local/state/jig/auth.json`). Remove it with `jig auth logout <provider>`. If a stored OAuth token is expired, Jig reports a notice and does not check later sources.
 3. `env`: a non-empty environment variable name.
 

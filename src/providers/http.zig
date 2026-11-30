@@ -1,6 +1,7 @@
 //! Streams replies over HTTP and server-sent events, in the API shape of each model.
 
 const std = @import("std");
+const auth = @import("../auth.zig");
 const http_client = @import("../http.zig");
 const models = @import("../models.zig");
 const provider = @import("../provider.zig");
@@ -24,6 +25,8 @@ pub const Options = struct {
     url: []const u8,
     /// Null for a server that takes none.
     token: ?[]const u8,
+    /// Deferred credential resolved on first use when `token` is null.
+    pending_token: ?*auth.Pending = null,
     /// Where the token goes. Null for the default of each shape.
     credential_header: ?models.CredentialHeader = null,
     /// Sent with every request, after the headers the client sets itself.
@@ -165,7 +168,20 @@ pub const Http = struct {
         for (api.headers) |header| {
             if (!self.given(header.name)) try headers.append(self.gpa, header);
         }
-        if (self.options.token) |token| if (token.len > 0) {
+        const resolved_token: ?[]const u8 = if (self.options.pending_token) |pending| blk: {
+            const outcome = pending.wait(self.io) catch return error.Aborted;
+            switch (outcome) {
+                .token => |tok| break :blk tok,
+                .problem => |reason| {
+                    diagnostics.retryable = false;
+                    return diagnostics.fail(
+                        "the provider {s} is not available: {s}",
+                        .{ pending.provider, reason },
+                    );
+                },
+            }
+        } else self.options.token;
+        if (resolved_token) |token| if (token.len > 0) {
             const placement = self.options.credential_header orelse api.credential_header;
             if (!self.given(placement.name)) {
                 credential = if (placement.scheme) |scheme| try self.gpa.print(
@@ -1120,6 +1136,128 @@ test "credential header uses provider override, shape default or winning extra h
         try testing.expect(std.mem.find(u8, request, case.sent) != null);
         for (case.unsent) |text| try testing.expectEqual(null, std.ascii.findIgnoreCase(request, text));
         try testing.expectEqual(1, std.mem.count(u8, request, case.sent));
+    }
+}
+
+test "pending token waits for resolution, fails on error, and aborts on cancel" {
+    const custom: models.CredentialHeader = .{ .name = "x-gateway-key" };
+    {
+        var server: TestServer = undefined;
+        try server.start(stream_head ++ "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n", false);
+        defer server.deinit();
+        var pending: auth.Pending = .{
+            .provider = "mock",
+            .line = "",
+            .arena = .init(testing.allocator),
+        };
+        defer pending.arena.deinit();
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        var abort: Latch = .{};
+        var diagnostics: Diagnostics = .{};
+        var client = try Http.init(testing.allocator, testing.io, .{
+            .url = server.url(),
+            .token = null,
+            .pending_token = &pending,
+            .credential_header = custom,
+        });
+        defer client.deinit();
+        const messages = [_]provider.Message{.{ .user = "hi" }};
+        const Runner = struct {
+            fn go(
+                p: provider.Provider,
+                req: provider.Request,
+                out: provider.StreamSink,
+                a: *Latch,
+                d: *Diagnostics,
+            ) provider.StreamError!provider.Finish {
+                return p.stream(req, out, a, d);
+            }
+        };
+        var task = try testing.io.concurrent(Runner.go, .{
+            client.asProvider(),
+            provider.Request{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model },
+            recorder.sink(),
+            &abort,
+            &diagnostics,
+        });
+        pending.resolveNow(testing.io, .{ .token = "late-secret" });
+        try testing.expectEqual(provider.Finish.stop, try task.await(testing.io));
+        const received = try server.received();
+        try testing.expect(std.mem.find(u8, received, "\r\nx-gateway-key: late-secret\r\n") != null);
+    }
+    {
+        var pending: auth.Pending = .{
+            .provider = "mock",
+            .line = "",
+            .arena = .init(testing.allocator),
+        };
+        defer pending.arena.deinit();
+        pending.resolveNow(testing.io, .{ .problem = "its auth command failed" });
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        var abort: Latch = .{};
+        var diagnostics: Diagnostics = .{};
+        var client = try Http.init(testing.allocator, testing.io, .{
+            .url = "http://127.0.0.1:1/unused",
+            .token = null,
+            .pending_token = &pending,
+        });
+        defer client.deinit();
+        const messages = [_]provider.Message{.{ .user = "hi" }};
+        try testing.expectError(
+            error.Provider,
+            client.asProvider().stream(
+                .{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model },
+                recorder.sink(),
+                &abort,
+                &diagnostics,
+            ),
+        );
+        try testing.expect(!diagnostics.retryable);
+        try testing.expectEqualStrings(
+            "the provider mock is not available: its auth command failed",
+            diagnostics.message(),
+        );
+    }
+    {
+        var pending: auth.Pending = .{
+            .provider = "mock",
+            .line = "",
+            .arena = .init(testing.allocator),
+        };
+        defer pending.arena.deinit();
+        var recorder: Recorder = .{ .gpa = testing.allocator };
+        defer recorder.deinit();
+        var abort: Latch = .{};
+        var diagnostics: Diagnostics = .{};
+        var client = try Http.init(testing.allocator, testing.io, .{
+            .url = "http://127.0.0.1:1/unused",
+            .token = null,
+            .pending_token = &pending,
+        });
+        defer client.deinit();
+        const messages = [_]provider.Message{.{ .user = "hi" }};
+        const Runner = struct {
+            fn go(
+                p: provider.Provider,
+                req: provider.Request,
+                out: provider.StreamSink,
+                a: *Latch,
+                d: *Diagnostics,
+            ) provider.StreamError!provider.Finish {
+                return p.stream(req, out, a, d);
+            }
+        };
+        var task = try testing.io.concurrent(Runner.go, .{
+            client.asProvider(),
+            provider.Request{ .system = "", .messages = &messages, .tools = .empty, .model = &test_model },
+            recorder.sink(),
+            &abort,
+            &diagnostics,
+        });
+        abort.set(testing.io);
+        try testing.expectError(error.Aborted, task.await(testing.io));
     }
 }
 
