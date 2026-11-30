@@ -2475,7 +2475,7 @@ const RunEnded = struct {
         return .{ .name = "ended", .ctx = self, .run_end = end };
     }
 
-    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *RunEnded = @ptrCast(@alignCast(ctx.?));
         self.ended.set(testing.io);
     }
@@ -5315,7 +5315,7 @@ const RunHook = struct {
         return if (std.mem.eql(u8, call.name, "bash")) "no bash today" else null;
     }
 
-    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *RunHook = @ptrCast(@alignCast(ctx.?));
         self.ended += 1;
         return error.Tired;
@@ -5437,14 +5437,14 @@ const StartGate = struct {
     ended_early: std.atomic.Value(bool) = .init(false),
     ended: std.atomic.Value(u32) = .init(0),
 
-    fn start(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+    fn start(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *StartGate = @ptrCast(@alignCast(ctx.?));
         self.entered.set(testing.io);
         self.open.waitUncancelable(testing.io);
         self.started.store(true, .seq_cst);
     }
 
-    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *StartGate = @ptrCast(@alignCast(ctx.?));
         if (!self.started.load(.seq_cst)) self.ended_early.store(true, .seq_cst);
         _ = self.ended.fetchAdd(1, .seq_cst);
@@ -7415,7 +7415,7 @@ const RunGate = struct {
     entered: std.Io.Event = .unset,
     open: std.Io.Event = .unset,
 
-    fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+    fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *RunGate = @ptrCast(@alignCast(ctx.?));
         if (!std.mem.eql(u8, run.agent_id.?, self.id)) return;
         self.entered.set(testing.io);
@@ -8062,12 +8062,12 @@ const RunCounts = struct {
         return .{ .name = "counts", .ctx = self, .run_start = start, .run_end = end };
     }
 
-    fn start(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+    fn start(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *RunCounts = @ptrCast(@alignCast(ctx.?));
         _ = self.starts.fetchAdd(1, .monotonic);
     }
 
-    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *RunCounts = @ptrCast(@alignCast(ctx.?));
         _ = self.ends.fetchAdd(1, .monotonic);
     }
@@ -8087,12 +8087,18 @@ const AgentRuns = struct {
         return .{ .name = "agents", .ctx = self, .run_start = start, .before_run_end = beforeEnd, .run_end = end };
     }
 
-    fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+    fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *AgentRuns = @ptrCast(@alignCast(ctx.?));
         self.note("start", run);
     }
 
-    fn beforeEnd(ctx: ?*anyopaque, _: std.mem.Allocator, run: tools.Context.Metadata, _: *Diagnostics) !?[]const u8 {
+    fn beforeEnd(
+        ctx: ?*anyopaque,
+        _: std.mem.Allocator,
+        run: tools.Context.Metadata,
+        _: ?*const Latch,
+        _: *Diagnostics,
+    ) !?[]const u8 {
         const self: *AgentRuns = @ptrCast(@alignCast(ctx.?));
         self.lock.lockUncancelable(testing.io);
         defer self.lock.unlock(testing.io);
@@ -8102,7 +8108,7 @@ const AgentRuns = struct {
         return "check again";
     }
 
-    fn end(ctx: ?*anyopaque, run: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, run: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *AgentRuns = @ptrCast(@alignCast(ctx.?));
         self.note("end", run);
     }
@@ -8198,7 +8204,7 @@ const ChildGate = struct {
     entered: std.Io.Event = .unset,
     open: std.Io.Event = .unset,
 
-    fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+    fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *ChildGate = @ptrCast(@alignCast(ctx.?));
         if (run.parent == null) return;
         self.entered.set(testing.io);
@@ -8249,7 +8255,7 @@ test "a subagent interrupted during its run_start hooks ends its run" {
 const StartSelect = struct {
     core: *Core = undefined,
 
-    fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+    fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *StartSelect = @ptrCast(@alignCast(ctx.?));
         try self.core.choose(run.agent_id.?, null, .high);
     }
@@ -8356,6 +8362,7 @@ const Continuer = struct {
         ctx: ?*anyopaque,
         _: std.mem.Allocator,
         run: tools.Context.Metadata,
+        _: ?*const Latch,
         _: *Diagnostics,
     ) anyerror!?[]const u8 {
         const self: *Continuer = @ptrCast(@alignCast(ctx.?));
@@ -8555,6 +8562,7 @@ const HeldEnd = struct {
         ctx: ?*anyopaque,
         _: std.mem.Allocator,
         _: tools.Context.Metadata,
+        _: ?*const Latch,
         _: *Diagnostics,
     ) anyerror!?[]const u8 {
         const self: *HeldEnd = @ptrCast(@alignCast(ctx.?));
@@ -9043,7 +9051,7 @@ const Raiser = struct {
         return .{ .name = "raiser", .ctx = self, .run_end = end };
     }
 
-    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *Raiser = @ptrCast(@alignCast(ctx.?));
         if (!self.at_end) return;
         self.at_end = false;

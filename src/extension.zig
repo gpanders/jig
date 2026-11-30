@@ -3420,6 +3420,8 @@ const HookRun = struct {
     about: tools.Context.Metadata = .{},
     prompt: ?*registry.Prompt = null,
     call: ?registry.Call = null,
+    /// Stops a run hook when the agent of the run stops.
+    run_abort: ?*const Latch = null,
     result: ?*tools.Result = null,
     ui: ?*registry.Ui = null,
     reason: ?[]const u8 = null,
@@ -3627,10 +3629,10 @@ const HookRun = struct {
         if (c.lua_type(state, -1) == c.LUA_TSTRING) self.reason = self.dupe(state, lua.string(state, -1).?);
     }
 
-    /// The latch that stops the hook: the calling agent's, or else the host's.
+    /// The latch that stops the hook: the agent's, or else the host's.
     fn abort(self: *const HookRun) ?*const Latch {
         if (self.call) |call| if (call.abort) |latch| return latch;
-        return self.hook.host.abort;
+        return self.run_abort orelse self.hook.host.abort;
     }
 
     fn run(
@@ -3848,8 +3850,18 @@ fn attachUi(
     try run.run(HookRun.attachStart, HookRun.attachFinish);
 }
 
-fn runStart(ctx: ?*anyopaque, about: tools.Context.Metadata, diagnostics: *registry.Diagnostics) anyerror!void {
-    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .diagnostics = diagnostics, .about = about };
+fn runStart(
+    ctx: ?*anyopaque,
+    about: tools.Context.Metadata,
+    abort: ?*const Latch,
+    diagnostics: *registry.Diagnostics,
+) anyerror!void {
+    var run: HookRun = .{
+        .hook = @ptrCast(@alignCast(ctx.?)),
+        .diagnostics = diagnostics,
+        .about = about,
+        .run_abort = abort,
+    };
     try run.run(HookRun.emptyStart, HookRun.emptyFinish);
 }
 
@@ -3857,6 +3869,7 @@ fn beforeRunEnd(
     ctx: ?*anyopaque,
     arena: Allocator,
     about: tools.Context.Metadata,
+    abort: ?*const Latch,
     diagnostics: *registry.Diagnostics,
 ) anyerror!?[]const u8 {
     var run: HookRun = .{
@@ -3864,13 +3877,24 @@ fn beforeRunEnd(
         .arena = arena,
         .diagnostics = diagnostics,
         .about = about,
+        .run_abort = abort,
     };
     try run.run(HookRun.emptyStart, HookRun.promptFinish);
     return run.reason;
 }
 
-fn runEnd(ctx: ?*anyopaque, about: tools.Context.Metadata, diagnostics: *registry.Diagnostics) anyerror!void {
-    var run: HookRun = .{ .hook = @ptrCast(@alignCast(ctx.?)), .diagnostics = diagnostics, .about = about };
+fn runEnd(
+    ctx: ?*anyopaque,
+    about: tools.Context.Metadata,
+    abort: ?*const Latch,
+    diagnostics: *registry.Diagnostics,
+) anyerror!void {
+    var run: HookRun = .{
+        .hook = @ptrCast(@alignCast(ctx.?)),
+        .diagnostics = diagnostics,
+        .about = about,
+        .run_abort = abort,
+    };
     try run.run(HookRun.emptyStart, HookRun.emptyFinish);
 }
 
@@ -5028,11 +5052,11 @@ test "Lua hooks handle request, tool_call, tool_result, run_start, before_run_en
     try testing.expectEqualStrings("handled", handled.text);
 
     var prompts: std.ArrayList([]const u8) = .empty;
-    made.runStart(.{}, null);
-    try made.beforeRunEnd(arena, .{}, null, &prompts);
-    made.runEnd(.{}, null);
-    try made.beforeRunEnd(arena, .{}, null, &prompts);
-    made.runEnd(.{}, null);
+    made.runStart(.{}, null, null);
+    try made.beforeRunEnd(arena, .{}, null, null, &prompts);
+    made.runEnd(.{}, null, null);
+    try made.beforeRunEnd(arena, .{}, null, null, &prompts);
+    made.runEnd(.{}, null, null);
     try testing.expectEqualStrings("1 2", t.call("ended", "{}").text);
     try testing.expectEqual(1, prompts.items.len);
     try testing.expectEqualStrings("Check the tests.", prompts.items[0]);
@@ -5674,7 +5698,7 @@ test "ctx.select selects for the agent of the ctx" {
     try testing.expect(failed.is_error);
     try testing.expect(std.mem.find(u8, failed.text, "ctx.select: unknown model nope") != null);
 
-    t.made.runEnd(.{}, null);
+    t.made.runEnd(.{}, null, null);
     try testing.expectEqualStrings("s1", chooser.agent.items);
     try testing.expectEqualStrings("", chooser.model.items);
     try testing.expectEqual(.max, chooser.level);
@@ -6304,12 +6328,12 @@ test "example extensions load and run their tools and hooks" {
 
     // A hook that tells the user how long a run of the root took.
     const sub: tools.Context.Metadata = .{ .agent = &agents.default, .agent_id = "1", .parent = "s" };
-    made.runStart(sub, t.host.sink);
-    made.runEnd(sub, t.host.sink);
+    made.runStart(sub, null, t.host.sink);
+    made.runEnd(sub, null, t.host.sink);
     try testing.expectStringStartsWith(t.lastNotice(), "hid 1 secret");
     const root: tools.Context.Metadata = .{ .agent = &agents.default, .agent_id = "s" };
-    made.runStart(root, t.host.sink);
-    made.runEnd(root, t.host.sink);
+    made.runStart(root, null, t.host.sink);
+    made.runEnd(root, null, t.host.sink);
     try testing.expectStringStartsWith(t.lastNotice(), "the run took ");
 }
 
@@ -6401,10 +6425,10 @@ test "callbacks receive context with time, cwd, session and model" {
     try testing.expectEqualStrings("ok", t.call("clock", "{}").text);
     _ = t.made.beforeRequest(t.dir.arena(), .{ .sections = &.{}, .run = .{ .model = "local/small" } }, null);
     const run: tools.Context.Metadata = .{ .model = "local/small" };
-    t.made.runStart(run, null);
+    t.made.runStart(run, null, null);
     var returned: std.ArrayList([]const u8) = .empty;
-    try t.made.beforeRunEnd(t.dir.arena(), run, null, &returned);
-    t.made.runEnd(run, null);
+    try t.made.beforeRunEnd(t.dir.arena(), run, null, null, &returned);
+    t.made.runEnd(run, null, null);
     try t.host.vm.run(
         \\for _, name in ipairs({ "before_request", "tool_call", "tool_result", "execute" }) do
         \\  assert(seen[name] == "/work s1 true local/small nil", name .. ": " .. tostring(seen[name]))
@@ -7171,6 +7195,48 @@ test "a dialog that a hook cannot wait for is closed and blocks the call" {
     deliver(&t, .{ .id = 1, .answer = .{ .confirm = true } });
     try t.loadClean("assert(not ran)");
     try testing.expectEqual(null, t.host.awaitedBy(1));
+}
+
+test "a run hook stops when the agent of its run stops" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    t.host.cwd = t.dir.root;
+    var root: Latch = .{};
+    t.host.abort = &root;
+    try t.loadClean(
+        \\jig.on("run_start", function()
+        \\  assert(jig.fs.write('started', '')); while true do end
+        \\end)
+    );
+    const made = t.builder.registry();
+    var agent: Latch = .{};
+    const Start = struct {
+        buffer: [256]u8 = undefined,
+        len: usize = 0,
+
+        const Self = @This();
+
+        fn send(ctx: *anyopaque, _: tools.Notify.Level, text: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.len = @min(text.len, self.buffer.len);
+            @memcpy(self.buffer[0..self.len], text[0..self.len]);
+        }
+
+        fn run(self: *Self, hooks: *const registry.Registry, abort: *const Latch) void {
+            hooks.runStart(.{}, abort, .{ .ctx = self, .send = send });
+        }
+    };
+    var failure: Start = .{};
+    var running = try testing.io.concurrent(Start.run, .{ &failure, &made, &agent });
+    errdefer {
+        agent.set(testing.io);
+        running.await(testing.io);
+    }
+    try waitForFile(&t, "started");
+    agent.set(testing.io);
+    running.await(testing.io);
+    try testing.expectStringEndsWith(failure.buffer[0..failure.len], "interrupted");
 }
 
 test "a tool_call hook that catches the interrupt stops before its dialog" {

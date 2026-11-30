@@ -292,6 +292,7 @@ A hook that raises an error emits a notice:
 - A failing `tool_result` hook withholds the result.
 - Both omit the Lua error message from the notice.
 - If the user interrupts a run while `tool_result` hooks run, short hooks finish. Long hooks stop and withhold the result.
+- An interrupt stops only the hooks about that agent's calls and runs. An interrupt of the root does not stop a subagent's hooks.
 - `pcall`, `xpcall` and `coroutine.resume` do not catch an interrupt.
 - Errors in `before_request`, `run_start`, `before_run_end`, `run_end`, and `ui_attach` make no change.
 

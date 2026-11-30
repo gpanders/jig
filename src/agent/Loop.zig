@@ -2191,7 +2191,7 @@ fn workBatch(agent: *Agent, session: *Session) void {
 }
 
 fn workStart(core: *Core, agent: *Agent, run: tools.Context.Metadata) void {
-    core.registry.runStart(run, core.notifier());
+    core.registry.runStart(run, agent.abort, core.notifier());
     core.events.putUncancelable(core.io, .{ .started = agent }) catch unreachable;
 }
 
@@ -2200,7 +2200,13 @@ fn workBeforeEnd(core: *Core, agent: *Agent, run: tools.Context.Metadata) void {
     defer arena_state.deinit();
     var returned: std.ArrayList([]const u8) = .empty;
     const arena = arena_state.allocator();
-    core.registry.beforeRunEnd(arena, run, core.notifier(), &returned) catch returned.clearRetainingCapacity();
+    core.registry.beforeRunEnd(
+        arena,
+        run,
+        agent.abort,
+        core.notifier(),
+        &returned,
+    ) catch returned.clearRetainingCapacity();
     var prompts: Core.Prompts = .{};
     for (returned.items) |prompt| {
         if (prompts.len == prompts.buffer.len) break;
@@ -2211,7 +2217,7 @@ fn workBeforeEnd(core: *Core, agent: *Agent, run: tools.Context.Metadata) void {
 }
 
 fn workEnd(core: *Core, agent: *Agent, run: tools.Context.Metadata) void {
-    core.registry.runEnd(run, core.notifier());
+    core.registry.runEnd(run, agent.abort, core.notifier());
     core.events.putUncancelable(core.io, .{ .done = agent }) catch unreachable;
 }
 

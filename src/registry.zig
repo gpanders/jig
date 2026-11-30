@@ -69,9 +69,12 @@ pub const Hook = struct {
         call: Call,
         result: *tools.Result,
     ) anyerror!void = null,
+    /// `abort` stops the hook when the agent of the run stops. Null leaves
+    /// it to the host's latch. The same holds for the other run hooks.
     run_start: ?*const fn (
         ctx: ?*anyopaque,
         run: tools.Context.Metadata,
+        abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
     /// Returns a prompt that continues the run, or null to let it end. The
@@ -80,9 +83,15 @@ pub const Hook = struct {
         ctx: ?*anyopaque,
         arena: Allocator,
         run: tools.Context.Metadata,
+        abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!?[]const u8 = null,
-    run_end: ?*const fn (ctx: ?*anyopaque, run: tools.Context.Metadata, diagnostics: *Diagnostics) anyerror!void = null,
+    run_end: ?*const fn (
+        ctx: ?*anyopaque,
+        run: tools.Context.Metadata,
+        abort: ?*const Latch,
+        diagnostics: *Diagnostics,
+    ) anyerror!void = null,
     /// Mutates attaching UI options. Added slices must live at least as long
     /// as `arena`.
     ui_attach: ?*const fn (
@@ -314,11 +323,21 @@ pub const Registry = struct {
         return false;
     }
 
-    pub fn runStart(self: *const Registry, about: tools.Context.Metadata, notify: ?tools.Notify) void {
+    pub fn runStart(
+        self: *const Registry,
+        about: tools.Context.Metadata,
+        abort: ?*const Latch,
+        notify: ?tools.Notify,
+    ) void {
         for (self.hooks) |hook| {
             const on_start = hook.run_start orelse continue;
             var diagnostics: Diagnostics = .{};
-            on_start(hook.ctx, about, &diagnostics) catch |err| failed(notify, hook, "run_start", err, &diagnostics);
+            on_start(
+                hook.ctx,
+                about,
+                abort,
+                &diagnostics,
+            ) catch |err| failed(notify, hook, "run_start", err, &diagnostics);
         }
     }
 
@@ -333,13 +352,14 @@ pub const Registry = struct {
         self: *const Registry,
         arena: Allocator,
         about: tools.Context.Metadata,
+        abort: ?*const Latch,
         notify: ?tools.Notify,
         prompts: *std.ArrayList([]const u8),
     ) Allocator.Error!void {
         for (self.hooks) |hook| {
             const before_end = hook.before_run_end orelse continue;
             var diagnostics: Diagnostics = .{};
-            const prompt = before_end(hook.ctx, arena, about, &diagnostics) catch |err| {
+            const prompt = before_end(hook.ctx, arena, about, abort, &diagnostics) catch |err| {
                 failed(notify, hook, "before_run_end", err, &diagnostics);
                 continue;
             } orelse continue;
@@ -352,11 +372,16 @@ pub const Registry = struct {
         return false;
     }
 
-    pub fn runEnd(self: *const Registry, about: tools.Context.Metadata, notify: ?tools.Notify) void {
+    pub fn runEnd(
+        self: *const Registry,
+        about: tools.Context.Metadata,
+        abort: ?*const Latch,
+        notify: ?tools.Notify,
+    ) void {
         for (self.hooks) |hook| {
             const on_end = hook.run_end orelse continue;
             var diagnostics: Diagnostics = .{};
-            on_end(hook.ctx, about, &diagnostics) catch |err| failed(notify, hook, "run_end", err, &diagnostics);
+            on_end(hook.ctx, about, abort, &diagnostics) catch |err| failed(notify, hook, "run_end", err, &diagnostics);
         }
     }
 
@@ -560,7 +585,7 @@ const TestHook = struct {
         result.text = try arena.print("{s} said: {s}", .{ call.name, result.text });
     }
 
-    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
         const self: *TestHook = @ptrCast(@alignCast(ctx.?));
         self.ended += 1;
     }
@@ -593,7 +618,7 @@ const BrokenHook = struct {
         return error.Broken;
     }
 
-    fn end(_: ?*anyopaque, _: tools.Context.Metadata, diagnostics: *Diagnostics) anyerror!void {
+    fn end(_: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, diagnostics: *Diagnostics) anyerror!void {
         diagnostics.set("the run is gone");
         return error.Broken;
     }
@@ -657,7 +682,7 @@ test "a hook changes the prompt of a request, blocks a call, changes a result an
         registry.call(dir.context(), dir.arena(), "shout", "{}").text,
     );
 
-    registry.runEnd(.{}, null);
+    registry.runEnd(.{}, null, null);
     try testing.expectEqual(1, state.ended);
 }
 
@@ -694,7 +719,7 @@ test "hooks run in registration order while failing request/end hooks emit notic
     try testing.expectEqual(1, first.blocked);
     try testing.expectEqual(0, last.blocked);
 
-    registry.runEnd(.{}, notices.notify());
+    registry.runEnd(.{}, null, notices.notify());
     try testing.expectEqual(1, first.ended);
     try testing.expectEqual(1, last.ended);
 
