@@ -6,6 +6,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 const Allocator = std.mem.Allocator;
 
+const CountingAllocator = @import("../../CountingAllocator.zig");
 const markdown = @import("../markdown.zig");
 const source = @import("../source.zig");
 const Block = markdown.Block;
@@ -765,6 +766,32 @@ test "a growing reply parses its finished blocks once and its last block each ti
     const other = try parse.blocks(arena, "plain");
     try testing.expectEqual(1, other.len);
     try testing.expectEqualStrings("plain", other[0].paragraph[0].text.text);
+}
+
+test "parsing a reply of 2000 lines holds at most 3 MB" {
+    var counting = CountingAllocator.init(testing.allocator);
+
+    var reply: std.ArrayList(u8) = .empty;
+    defer reply.deinit(testing.allocator);
+    for (0..250) |_| try reply.appendSlice(testing.allocator,
+        \\# A heading
+        \\
+        \\A paragraph with `code` and a [link](https://example.com).
+        \\
+        \\- a list item
+        \\- another item
+        \\
+        \\```zig
+        \\const value = 1;
+        \\```
+        \\
+    );
+
+    var arena_state: std.heap.ArenaAllocator = .init(counting.allocator());
+    defer arena_state.deinit();
+    const document = try markdown.parse(arena_state.allocator(), reply.items, .{});
+    try testing.expect(document.blocks.len >= 1000);
+    try testing.expect(counting.counts().peak <= 3 << 20);
 }
 
 test "a streamed reply parses to the same blocks as all of it" {

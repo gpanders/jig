@@ -8,6 +8,7 @@
 const std = @import("std");
 
 const content = @import("ui/content.zig");
+const CountingAllocator = @import("CountingAllocator.zig");
 const models = @import("models.zig");
 const provider = @import("provider.zig");
 const trace = @import("trace.zig");
@@ -1651,6 +1652,43 @@ test "a failed allocation while a session loads leaks nothing" {
         \\
     ;
     try testing.checkAllAllocationFailures(testing.allocator, parseAndFree, .{text});
+}
+
+test "opening a session holds at most 4 times the file" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const result = try testing.allocator.alloc(u8, 1024);
+    defer testing.allocator.free(result);
+    @memset(result, 'x');
+
+    var journal: Journal = undefined;
+    try journal.create(testing.io, tmp.dir, test_id, "/work");
+    for (0..50) |turn| {
+        var id_buffer: [16]u8 = undefined;
+        const call_id = try std.mem.print(&id_buffer, "call-{d}", .{turn});
+        try journal.user("a question about the code");
+        try journal.assistant("fake", .{
+            .text = "an answer",
+            .tool_calls = &.{.{ .id = call_id, .name = "read", .args_json = "{}" }},
+        }, &.{});
+        try journal.toolResult(call_id, false, result, &.{}, .{ .text = "a result" }, .{ .text = result });
+    }
+    const written = try journal.snapshot(testing.allocator);
+    defer testing.allocator.free(written);
+    journal.close();
+
+    var counting = CountingAllocator.init(testing.allocator);
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(counting.allocator(), testing.io, tmp.dir, test_id, null);
+    const counts = counting.counts();
+    loaded.deinit(counting.allocator());
+    reopened.close();
+
+    try testing.expectEqual(150, loaded.history.len);
+    try testing.expectEqual(counts.allocations, counting.counts().frees);
+    try testing.expect(counts.bytes <= written.len * 5);
+    try testing.expect(counts.peak <= written.len * 4);
 }
 
 test "a session id holds its time and ids sort by time" {
