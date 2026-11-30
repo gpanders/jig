@@ -24,6 +24,7 @@ jig.tool {
 | `parameters` | No | JSON Schema object for tool arguments. Default: empty object schema. |
 | `actions` | No | List of `{ name, label }` tables exposed while the tool runs. |
 | `read_only` | No | Whether the tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: `false`. |
+| `visibility` | No | Where the tool is offered: `"both"` (default), `"direct"` (model only, unavailable in `lua`), `"codemode"` (`lua` only), or `"deferred"` (hidden until discovered). |
 | `execute` | Yes | Function `execute(ctx, args)` that runs the tool. |
 | `rendercall` | No | Function `rendercall(ctx, args)` that formats the call in the UI. |
 | `renderresult` | No | Function `renderresult(ctx, result)` that formats the result in the UI. |
@@ -114,7 +115,7 @@ Visibility and fallback rules:
 
 ## Built-in tools
 
-Jig registers seven built-in tools before `init.lua` runs:
+Jig registers eight built-in tools before `init.lua` runs:
 
 | Tool | Purpose | Actions | `details` fields |
 | --- | --- | --- | --- |
@@ -124,6 +125,7 @@ Jig registers seven built-in tools before `init.lua` runs:
 | `bash` | Run a command with `bash -c` (merged stdout/stderr, last 2000 lines / 50 KiB, default 120 s timeout). Output streams while the command runs. Commands receive `JIG_SESSION_ID` (unset without a session), `JIG_MODEL` (`provider/name`), and `JIG_THINKING` (unset if the model does not support thinking). | `bash.stop`, `bash.background` | Foreground: `output`, `code`, `killed` (`"aborted"`, `"stopped"`, `"timed_out"`), `elapsed`. Backgrounded: `job` (plus `output` if backgrounded mid-run). Either: `omitted` (bytes omitted before `output`) and `denied` (one line per sandbox denial), if present. `file` and `file_bytes` (plus `file_total` when capped at 64 MiB): spill file path and byte counts for long output when the session has a directory. |
 | `job` | Read incremental output from or stop a background `bash` job. | — | `job`, `running`, `output` (when `action` is `"output"`), `code`, `signal`, `killed`, `omitted`, `denied`, `file`, `file_bytes`, `file_total`. |
 | `cd` | Change the agent's working directory. Later tools, commands, and subagents start there. A resumed session starts in the root agent's last directory. | — | `cwd`. |
+| `lua` | Run a Lua 5.5 script in a fresh sandboxed VM. Scripts call agent tools via `tools.<name>(args)` and batch concurrent calls with `parallel(f1, f2, ...)`. Only printed text and non-nil return values go to the model. | — | None. |
 | `agent` | Start a subagent with a fresh conversation in the background. Its last reply comes back as an event. | — | None. |
 
 ### File safety and change tracking
@@ -144,7 +146,7 @@ Jig tracks text files read with `read` or modified with `write` or `edit` (inclu
 
 Registering a tool with an existing name replaces it. Inside the replacement, `ctx.tools[name]` refers to the previous implementation and runs as part of the same call without running hooks again.
 
-`jig.tools[name]` returns fresh copies of `{ name, description, prompt, parameters, actions, read_only, annotations }` for any registered tool (including `agent` and connected MCP tools), or `nil` if unregistered. `annotations` holds semantic hints when known (`title`, `read_only`, `destructive`, `idempotent`, `open_world`, populated from MCP `annotations` or `read_only`). `jig.tools` is read-only and cannot be iterated with `pairs`.
+`jig.tools[name]` returns fresh copies of `{ name, description, prompt, parameters, actions, read_only, visibility, annotations }` for any registered tool (including `agent` and connected MCP tools), or `nil` if unregistered. `annotations` holds semantic hints when known (`title`, `read_only`, `destructive`, `idempotent`, `open_world`, populated from MCP `annotations` or `read_only`). `jig.tools` is read-only and cannot be iterated with `pairs`.
 
 Pass `actions` through so existing key bindings (such as `bash.stop` and `bash.background`) continue to work:
 

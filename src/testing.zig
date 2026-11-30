@@ -53,6 +53,7 @@ pub const Scripted = struct {
         system: []const u8,
         messages: []const provider.Message,
         tools: []const []const u8,
+        tool_descriptions: []const []const u8 = &.{},
         model: []const u8,
         /// The model's name in the provider's API.
         id: []const u8,
@@ -166,11 +167,16 @@ pub const Scripted = struct {
         const messages = try arena.alloc(provider.Message, request.messages.len);
         for (request.messages, messages) |message, *copy| copy.* = try copyMessage(arena, message);
         const names = try arena.alloc([]const u8, request.tools.count());
-        for (request.tools.keys(), names) |key, *name| name.* = try arena.dupe(u8, key);
+        const descs = try arena.alloc([]const u8, request.tools.count());
+        for (request.tools.keys(), request.tools.values(), names, descs) |key, def, *name, *desc| {
+            name.* = try arena.dupe(u8, key);
+            desc.* = try arena.dupe(u8, def.description);
+        }
         try self.requests.append(arena, .{
             .system = try arena.dupe(u8, request.system),
             .messages = messages,
             .tools = names,
+            .tool_descriptions = descs,
             .model = try arena.dupe(u8, request.model.name),
             .id = try arena.dupe(u8, request.model.id),
             .level = request.level,

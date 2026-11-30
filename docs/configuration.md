@@ -10,7 +10,7 @@ table.insert(jig.resources.context, "CLAUDE.md")
 jig.prompt.tests = "Run the tests before reporting a change as complete."
 ```
 
-Structured settings (`jig.resources`, `jig.providers`, `jig.auth`, `jig.mcp`, `jig.agents`, `jig.compaction`, `jig.limits`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.resources` and its lists, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.compaction` or `jig.limits` resets it to its defaults.
+Structured settings (`jig.resources`, `jig.providers`, `jig.auth`, `jig.mcp`, `jig.agents`, `jig.compaction`, `jig.limits`, `jig.lua`, and `jig.sandbox`) reject unknown fields. If a top-level setting is invalid, Jig reports a notice and reverts that setting to its default. An invalid `jig.sandbox` instead activates a sandbox with no user rules. Assigning `nil` clears table and list settings (`jig.providers`, `jig.auth`, `jig.mcp`, `jig.resources` and its lists, `jig.agents`, `jig.prompt`) to empty. Assigning `nil` to `jig.compaction`, `jig.limits`, or `jig.lua` resets it to its defaults.
 
 Place extensions in separate `.lua` modules and load them with `require`:
 
@@ -369,6 +369,18 @@ jig.agents.reviewer = {
 | `depth` | `2` | How many levels of subagents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns subagents off. |
 
 When session saving is active, Jig writes each subagent's conversation to `<session id>/agents/<number>.jsonl` beside the session file. Subagents get the numbers 1, 2, 3 and so on in each session. A number whose file exists is skipped. The model sees the number in its `agent` call's result and in the subagent's reply. A subagent's id is `<session id>/<number>`.
+
+### Lua code mode
+
+`jig.lua` sets resource limits for the built-in `lua` tool:
+
+| Field in `jig.lua` | Default | Description |
+| --- | --- | --- |
+| `timeout` | `120` | Wall-clock limit in seconds for one `lua` script, including nested tool calls. |
+| `memory` | `67108864` | Memory cap in bytes for one throwaway `lua` VM (64 MiB). |
+| `output_bytes` | `51200` | Maximum bytes captured from `print`, `io.write`, and return values (50 KiB). |
+| `output_lines` | `2000` | Maximum lines captured from `print`, `io.write`, and return values. |
+| `calls` | `200` | Maximum nested tool calls allowed in one `lua` script. |
 
 ## Paths and editor support
 

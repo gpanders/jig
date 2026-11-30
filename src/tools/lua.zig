@@ -81,6 +81,184 @@ pub fn renderResult(arena: Allocator, text: []const u8, _: Data) Allocator.Error
     };
 }
 
+/// Builds the `lua` tool description with LuaLS signatures for every tool in
+/// `offered` whose visibility includes code mode.
+pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    const timeout_s = limits.timeout;
+    const max_u64: f64 = @floatFromInt(std.math.maxInt(u64));
+    const whole_secs = std.math.isFinite(timeout_s) and
+        timeout_s >= 0 and
+        timeout_s < max_u64 and
+        @floor(timeout_s) == timeout_s;
+    const timeout_text = if (whole_secs)
+        try arena.print("{d}s", .{@as(u64, @intFromFloat(timeout_s))})
+    else
+        try arena.print("{d:.1}s", .{timeout_s});
+    const mem_text = try tools.sizeText(arena, limits.memory);
+    const out_text = try tools.sizeText(arena, limits.output_bytes);
+
+    try out.print(
+        arena,
+        "Run a Lua 5.5 script in a fresh sandboxed VM. Only `print` and `io.write` output plus non-nil return " ++
+            "values are returned.\n" ++
+            "Available: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, `io.write`, text-only `load`, " ++
+            "`tools`, `parallel`. No `os`, file `io`, `require`, or `debug`.\n" ++
+            "Call tools with `local text, err, details = tools.<name>(args)`. Run calls concurrently with " ++
+            "`local results, errors = parallel(f1, f2, ...)` (read-only and concurrent tools run together up to " ++
+            "16 at once, mutating tools run serially).\n" ++
+            "Limits: {s} wall time, {s} memory, {d} tool calls, {s} / {d} lines output.\n\n" ++
+            "```lua\n" ++
+            "---@param ... fun(): any\n" ++
+            "---@return table results, table errors\n" ++
+            "function parallel(...) end\n",
+        .{ timeout_text, mem_text, limits.calls, out_text, limits.output_lines },
+    );
+
+    for (offered.keys(), offered.values()) |name, def| {
+        if (!def.visibility.inCodeMode()) continue;
+        try appendToolSignature(arena, name, def.parameters_json, &out);
+    }
+    try out.appendSlice(arena, "```");
+    return out.items;
+}
+
+fn appendToolSignature(
+    arena: Allocator,
+    name: []const u8,
+    parameters_json: []const u8,
+    out: *std.ArrayList(u8),
+) Allocator.Error!void {
+    const param_info = rootParamType(arena, parameters_json) catch ParamInfo{ .type_text = "table", .optional = true };
+    if (param_info.optional) {
+        try out.print(arena, "---@param args? {s}\n", .{param_info.type_text});
+    } else {
+        try out.print(arena, "---@param args {s}\n", .{param_info.type_text});
+    }
+    try out.appendSlice(arena, "---@return string? text, string? err, table? details\n");
+    if (isLuaIdentifier(name)) {
+        try out.print(arena, "function tools.{s}(args) end\n", .{name});
+    } else {
+        try out.appendSlice(arena, "tools[");
+        try writeQuoted(arena, name, out);
+        try out.appendSlice(arena, "] = function(args) end\n");
+    }
+}
+
+const ParamInfo = struct {
+    type_text: []const u8,
+    optional: bool,
+};
+
+fn rootParamType(arena: Allocator, parameters_json: []const u8) !ParamInfo {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch {
+        return .{ .type_text = "table", .optional = true };
+    };
+    if (parsed != .object) return .{ .type_text = "table", .optional = true };
+    const obj = parsed.object;
+    if (obj.get("anyOf") != null or obj.get("oneOf") != null or obj.get("allOf") != null) {
+        return .{ .type_text = "table", .optional = true };
+    }
+    const props_val = obj.get("properties") orelse return .{ .type_text = "table", .optional = true };
+    if (props_val != .object or props_val.object.count() == 0) {
+        return .{ .type_text = "table", .optional = true };
+    }
+    const req = obj.get("required");
+    const has_required = req != null and req.? == .array and req.?.array.items.len > 0;
+    const text = try formatObjectSchema(arena, obj, 0);
+    return .{ .type_text = text, .optional = !has_required };
+}
+
+fn formatObjectSchema(arena: Allocator, obj: std.json.ObjectMap, depth: usize) Allocator.Error![]const u8 {
+    if (depth >= 2) return "table";
+    if (obj.get("anyOf") != null or obj.get("oneOf") != null or obj.get("allOf") != null) return "table";
+    const props_val = obj.get("properties") orelse return "table";
+    if (props_val != .object or props_val.object.count() == 0) return "table";
+    const props = props_val.object;
+    if (props.count() > 12) return "table";
+
+    const required_val = obj.get("required");
+    var buf: std.ArrayList(u8) = .empty;
+    try buf.appendSlice(arena, "{ ");
+    var it = props.iterator();
+    var first = true;
+    while (it.next()) |entry| {
+        if (!first) try buf.appendSlice(arena, ", ");
+        first = false;
+        const field_name = entry.key_ptr.*;
+        if (isLuaIdentifier(field_name)) {
+            try buf.appendSlice(arena, field_name);
+        } else {
+            try buf.append(arena, '[');
+            try writeQuoted(arena, field_name, &buf);
+            try buf.append(arena, ']');
+        }
+        if (!isRequiredField(required_val, field_name)) try buf.append(arena, '?');
+        try buf.appendSlice(arena, ": ");
+        try buf.appendSlice(arena, try formatSchemaType(arena, entry.value_ptr.*, depth + 1));
+    }
+    try buf.appendSlice(arena, " }");
+    return buf.items;
+}
+
+fn isRequiredField(required_val: ?std.json.Value, name: []const u8) bool {
+    const val = required_val orelse return false;
+    if (val != .array) return false;
+    for (val.array.items) |item| {
+        if (item == .string and std.mem.eql(u8, item.string, name)) return true;
+    }
+    return false;
+}
+
+fn formatSchemaType(arena: Allocator, value: std.json.Value, depth: usize) Allocator.Error![]const u8 {
+    if (value != .object) return "any";
+    const obj = value.object;
+    if (obj.get("anyOf") != null or obj.get("oneOf") != null or obj.get("allOf") != null) return "table";
+    if (obj.get("enum")) |enum_val| {
+        if (enum_val == .array and enum_val.array.items.len > 0 and enum_val.array.items.len <= 10) {
+            if (try formatEnum(arena, enum_val.array.items)) |formatted| return formatted;
+        }
+    }
+    const kind_val = obj.get("type") orelse return "table";
+    if (kind_val != .string) return "table";
+    const kind = kind_val.string;
+    if (std.mem.eql(u8, kind, "string")) return "string";
+    if (std.mem.eql(u8, kind, "integer")) return "integer";
+    if (std.mem.eql(u8, kind, "number")) return "number";
+    if (std.mem.eql(u8, kind, "boolean")) return "boolean";
+    if (std.mem.eql(u8, kind, "null")) return "nil";
+    if (std.mem.eql(u8, kind, "object")) return formatObjectSchema(arena, obj, depth);
+    if (std.mem.eql(u8, kind, "array")) {
+        if (depth >= 2) return "table";
+        const items = obj.get("items") orelse return "table";
+        const elem = try formatSchemaType(arena, items, depth + 1);
+        if (std.mem.eql(u8, elem, "table") or std.mem.eql(u8, elem, "any")) return "table";
+        if (std.mem.findAny(u8, elem, "|{ ") != null) return arena.print("({s})[]", .{elem});
+        return arena.print("{s}[]", .{elem});
+    }
+    return "table";
+}
+
+fn formatEnum(arena: Allocator, items: []const std.json.Value) Allocator.Error!?[]const u8 {
+    var buf: std.ArrayList(u8) = .empty;
+    for (items, 0..) |item, index| {
+        if (index > 0) try buf.append(arena, '|');
+        switch (item) {
+            .string => |s| try writeQuoted(arena, s, &buf),
+            .integer => |n| try buf.print(arena, "{d}", .{n}),
+            .float => |f| try buf.print(arena, "{d}", .{f}),
+            .bool => |b| try buf.appendSlice(arena, if (b) "true" else "false"),
+            else => return null,
+        }
+    }
+    return buf.items;
+}
+
+fn writeQuoted(arena: Allocator, text: []const u8, out: *std.ArrayList(u8)) Allocator.Error!void {
+    var fmt: Formatter = .{ .arena = arena, .budget = std.math.maxInt(usize) };
+    return writeQuotedString(&fmt, text, out);
+}
+
 fn firstLine(script: []const u8) []const u8 {
     var lines = std.mem.splitScalar(u8, script, '\n');
     while (lines.next()) |line| {
@@ -2037,7 +2215,6 @@ test "lua tool stops a script waiting on a slow tool call when Esc aborts or tim
     try testing.expect(timed_waiter.aborted.load(.acquire));
     try testing.expect(std.mem.find(u8, timed.text, "stopped: time limit") != null);
 }
-
 test "lua tool bounds shared DAG return formatting and simultaneous byte+line truncation" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
@@ -2076,4 +2253,95 @@ test "lua tool bounds shared DAG return formatting and simultaneous byte+line tr
     const aborted = try execute(dir.context(), dir.arena(), .{ .script = .{ .value = "return 'should not run'" } });
     try testing.expect(aborted.is_error);
     try testing.expectEqualStrings("interrupted", aborted.text);
+}
+
+test "lua tool description maps JSON Schema string, optional number, enum and complex types to LuaLS" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var offered: tools.Set = .empty;
+    try offered.put(arena, "search", .{
+        .description = "Search items.",
+        .parameters_json =
+        \\{"type":"object","properties":{
+        \\  "query":{"type":"string"},
+        \\  "limit":{"type":"number"},
+        \\  "mode":{"type":"string","enum":["fast","exact"]}
+        \\},"required":["query","mode"]}
+        ,
+    });
+    try offered.put(arena, "complex", .{
+        .description = "Complex schema.",
+        .parameters_json =
+        \\{"type":"object","anyOf":[{"properties":{"a":{"type":"string"}}},{"properties":{"b":{"type":"number"}}}]}
+        ,
+    });
+    try offered.put(arena, "dash-tool", .{
+        .description = "Hyphenated tool.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+    });
+    try offered.put(arena, "cm_only", .{
+        .description = "Code mode only.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+        .visibility = .codemode,
+    });
+    try offered.put(arena, "later", .{
+        .description = "Deferred tool.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+        .visibility = .deferred,
+    });
+    try offered.put(arena, "lua", .{
+        .description = definition.description,
+        .parameters_json = "{}",
+        .visibility = .direct,
+    });
+
+    const desc = try describe(arena, offered, .{});
+    try testing.expect(std.mem.find(u8, desc, "parallel") != null);
+    try testing.expect(std.mem.find(u8, desc, "120s") != null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            desc,
+            "---@param args { query: string, limit?: number, mode: \"fast\"|\"exact\" }\n" ++
+                "---@return string? text, string? err, table? details\n" ++
+                "function tools.search(args) end",
+        ) != null,
+    );
+    try testing.expect(
+        std.mem.find(
+            u8,
+            desc,
+            "---@param args? table\n" ++
+                "---@return string? text, string? err, table? details\n" ++
+                "function tools.complex(args) end",
+        ) != null,
+    );
+    try testing.expect(
+        std.mem.find(u8, desc, "tools[\"dash-tool\"] = function(args) end") != null,
+    );
+    try testing.expect(std.mem.find(u8, desc, "tools.cm_only") != null);
+    try testing.expect(std.mem.find(u8, desc, "tools.later") == null);
+    try testing.expect(std.mem.find(u8, desc, "tools.lua") == null);
+
+    // Huge finite timeout values do not overflow integer formatting.
+    const huge = try describe(arena, offered, .{ .timeout = 1e20 });
+    try testing.expect(huge.len > 0);
+}
+
+test "lua tool description lists code-mode-eligible built-in tools and stays compact" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const offered = try tools.definitionsOf(arena, &tools.builtin);
+    const desc = try describe(arena, offered, .{});
+    for ([_][]const u8{ "tools.read", "tools.write", "tools.edit", "tools.bash", "tools.job" }) |name| {
+        try testing.expect(std.mem.find(u8, desc, name) != null);
+    }
+    try testing.expect(std.mem.find(u8, desc, "tools.lua") == null);
+    try testing.expect(std.mem.find(u8, desc, "tools.cd") == null);
+    // Keep prompt cost small (< 400 tokens ~= 1600 bytes for the default tool set).
+    try testing.expect(desc.len < 1600);
 }

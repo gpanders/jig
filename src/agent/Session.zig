@@ -402,6 +402,11 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
         if (definition.visibility.inDirect()) direct.putAssumeCapacity(name, definition);
     }
     const has_lua = direct.contains(tools.lua.definition.name);
+    if (direct.getPtr(tools.lua.definition.name)) |lua_def| {
+        if (std.mem.eql(u8, lua_def.description, tools.lua.definition.description)) {
+            lua_def.description = try tools.lua.describe(arena, shown.tools, core.lua);
+        }
+    }
     var prompted: tools.Set = .empty;
     try prompted.ensureTotalCapacity(arena, shown.tools.count());
     for (shown.tools.keys(), shown.tools.values()) |name, definition| {
