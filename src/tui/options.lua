@@ -9,6 +9,7 @@
 ---@field thinking "hidden"|"collapsed"|"expanded" How thinking blocks show when the UI attaches. Defaults to `"hidden"`.
 ---@field tools "coalesced"|"collapsed"|"expanded" How tool calls show when the UI attaches. Defaults to `"coalesced"`.
 ---@field divider integer Seconds. A prompt that comes more than this long after the latest time above it has a rule with its time. `0` shows no rules. Defaults to `900`.
+---@field timestamps boolean Whether each prompt, reply and tool call shows its time at the right edge. Defaults to `false`.
 ---@field footer jig.Segment[][]? Rows below the editor. Defaults to template rows for directory, usage, and model. Strings expand `$var` and conditional `(...)` groups.
 ---@field editor jig.ui.TuiEditor? Editor borders. Defaults to template rows for activity and action hints. Strings expand `$var` and conditional `(...)` groups.
 

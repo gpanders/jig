@@ -134,6 +134,11 @@ const tui_actions = [_]TuiActionSpec{
         .description = "Group tool calls, show one row for each call, or open every call",
     },
     .{
+        .name = "toggle_timestamps",
+        .label = "Toggle timestamps",
+        .description = "Show or hide the time of each prompt, reply and tool call",
+    },
+    .{
         .name = "set_view",
         .label = "Set view",
         .description = "Set the thinking and tools display",
@@ -1601,6 +1606,7 @@ pub const Tui = struct {
         }
         if (options.thinking != self.options.thinking) self.transcript.setThinking(options.thinking);
         if (options.tools != self.options.tools) self.transcript.setTools(options.tools);
+        if (options.timestamps != self.options.timestamps) self.view.timestamps = options.timestamps;
         self.options = options;
         self.options_arena.deinit();
         self.options_arena = next_arena;
@@ -2310,6 +2316,7 @@ pub const Tui = struct {
             cycle_tools,
             cycle_thinking,
             set_view,
+            toggle_timestamps,
             cycle_model,
             cycle_level,
             pick_model,
@@ -2326,7 +2333,7 @@ pub const Tui = struct {
         // Modal dialogs block global bindings except terminal job control and
         // read-only transcript inspection needed while answering a dialog.
         if (!self.dialogs.isEmpty()) switch (action) {
-            .@"suspend", .page_up, .page_down, .cycle_tools, .cycle_thinking, .set_view => {},
+            .@"suspend", .page_up, .page_down, .cycle_tools, .cycle_thinking, .set_view, .toggle_timestamps => {},
             else => return .passed,
         };
         switch (action) {
@@ -2343,6 +2350,10 @@ pub const Tui = struct {
             },
             .set_view => {
                 try self.setView(args);
+                self.view.unselect();
+            },
+            .toggle_timestamps => {
+                self.view.timestamps = !self.view.timestamps;
                 self.view.unselect();
             },
             .cycle_thinking => {
@@ -3840,6 +3851,25 @@ test "ctrl o cycles the tools display, which starts at the tools option" {
 
     try harness.setOptions("{\"tools\":\"expanded\"}");
     try testing.expectEqual(.expanded, tui.transcript.tools);
+}
+
+test "toggle_timestamps flips the timestamps, which start at the timestamps option" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    const list = try testing.allocator.alloc(protocol.Binding, 1);
+    list[0] = .{ .key = try dupe("f1"), .action = try dupe("tui:toggle_timestamps") };
+    try harness.apply(.{ .bindings = list });
+
+    try testing.expect(!tui.view.timestamps);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f1 } }));
+    try testing.expect(tui.view.timestamps);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f1 } }));
+    try testing.expect(!tui.view.timestamps);
+
+    try harness.setOptions("{\"timestamps\":true}");
+    try testing.expect(tui.view.timestamps);
 }
 
 test "the divider option sets the pause before a prompt's rule, and 0 turns rules off" {

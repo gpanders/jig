@@ -50,6 +50,9 @@ pub const Options = struct {
     /// A prompt that comes more than this many seconds after the latest
     /// time above it has a rule with its time. 0 shows no rules.
     divider: u32 = 900,
+    /// Whether prompts, replies and calls show their time when the UI
+    /// attaches.
+    timestamps: bool = false,
     /// Rows below the editor. Null falls back to `default_footer`.
     footer: ?[]const Row = default_footer,
     /// Editor borders. Null falls back to `default_editor`.

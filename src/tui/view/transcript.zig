@@ -2,6 +2,7 @@
 //! for the rows the ListView draws.
 
 const std = @import("std");
+const assert = std.debug.assert;
 const vaxis = @import("vaxis");
 
 const vxfw = vaxis.vxfw;
@@ -40,6 +41,12 @@ pub const Builder = struct {
     /// The rule above each item, by index. An item past the end has none.
     dividers: []const ?Divider = &.{},
     zone: local_time.Zone = local_time.local,
+    /// Whether prompts, replies and calls show their time at the right
+    /// edge of their first row.
+    timestamps: bool = false,
+    /// Whether rules and times draw. Text still wraps short of a time when
+    /// they do not, so the rows stay the same.
+    decorations: bool = true,
 
     pub fn source(self: *const Builder) vxfw.ScrollView.Source {
         return .{ .builder = .{ .userdata = self, .buildFn = build } };
@@ -63,6 +70,8 @@ pub const Builder = struct {
             .sources = self.sources,
             .divider = if (index < self.dividers.len) self.dividers[index] else null,
             .zone = self.zone,
+            .timestamps = self.timestamps,
+            .decorations = self.decorations,
         };
         return item.widget();
     }
@@ -291,6 +300,11 @@ const Item = struct {
     sources: bool = false,
     divider: ?Divider = null,
     zone: local_time.Zone = local_time.local,
+    timestamps: bool = false,
+    decorations: bool = true,
+
+    /// The cells of a time at the right edge: a space and `HH:MM`.
+    const stamp_width = 6;
 
     fn item(self: *const Item) transcripts.Transcript.Item {
         return self.transcript.items.items[self.index];
@@ -384,7 +398,7 @@ const Item = struct {
         children[0] = .{ .origin = .{ .row = top, .col = 0 }, .surface = row };
         children[1] = .{ .origin = .{ .row = top + row.size.height, .col = 0 }, .surface = below };
         return .{
-            .size = .{ .width = width, .height = top + row.size.height + below.size.height },
+            .size = .{ .width = @max(width, below.size.width), .height = top + row.size.height + below.size.height },
             .widget = self.widget(),
             .buffer = &.{},
             .children = children,
@@ -451,14 +465,71 @@ const Item = struct {
         // A scroll view leaves the width open for scrolling sideways, and sets it as the least width.
         const width = ctx.max.width orelse ctx.min.width;
         if (width == 0 or self.hidden()) return vxfw.Surface.empty(self.widget());
-        if (self.place.group) |group| return self.drawGroup(ctx, width, group);
-        const surface = if (self.memo) |memo| surface: {
-            var key = keyOf(self.item(), width, memo.width_method, self.now_ms);
+        const stamp = self.stampTime(width);
+        const text_width = if (stamp != null) width - stamp_width else width;
+        const surface = if (self.place.group) |group|
+            try self.drawGroup(ctx, text_width, group)
+        else if (self.memo) |memo| surface: {
+            var key = keyOf(self.item(), text_width, memo.width_method, self.now_ms);
             key.separator = self.separator;
             key.depth = self.place.depth;
-            break :surface try memo.memoize(.{ .item = self.index }, key, ctx, width, self);
-        } else try self.layout(ctx, width, null);
-        return self.withDivider(ctx.arena, try self.withSpinner(ctx.arena, surface));
+            break :surface try self.withSpinner(
+                ctx.arena,
+                try memo.memoize(.{ .item = self.index }, key, ctx, text_width, self),
+            );
+        } else try self.withSpinner(ctx.arena, try self.layout(ctx, text_width, null));
+        return self.withDivider(ctx.arena, try self.withStamp(ctx.arena, surface, width, stamp));
+    }
+
+    /// The time that the first row shows at its right edge, in Unix
+    /// milliseconds. Null when timestamps are off, the item has no time,
+    /// or the row is too narrow.
+    fn stampTime(self: *const Item, width: u16) ?i64 {
+        if (!self.timestamps or width < 2 * stamp_width + gutters.width) return null;
+        const time = switch (self.item()) {
+            .user => |prompt| prompt.time,
+            .assistant => |reply| reply.time,
+            .tool => |tool| tool.started_ms orelse tool.ended_ms orelse 0,
+            .thinking, .notice, .event => 0,
+        };
+        return if (time > 0) time else null;
+    }
+
+    /// The surface at `width`, with the time of `stamp` at the right edge of
+    /// its first row.
+    fn withStamp(
+        self: *const Item,
+        arena: std.mem.Allocator,
+        surface: vxfw.Surface,
+        width: u16,
+        stamp: ?i64,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const ms = stamp orelse return surface;
+        if (surface.size.height == 0) return surface;
+        const children = try arena.alloc(vxfw.SubSurface, if (self.decorations) 2 else 1);
+        children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
+        if (self.decorations) {
+            const time = self.zone(ms);
+            // The cells point into the label until the frame ends.
+            const label = try arena.print(" {d:0>2}:{d:0>2}", .{ time.hour, time.minute });
+            assert(label.len == stamp_width);
+            const cells = try vxfw.Surface.init(arena, self.widget(), .{ .width = stamp_width, .height = 1 });
+            const style = theme.role(.muted);
+            for (label, 0..) |_, col| {
+                const char: vaxis.Cell.Character = .{ .grapheme = label[col..][0..1], .width = 1 };
+                cells.writeCell(@intCast(col), 0, .{ .char = char, .style = style });
+            }
+            children[1] = .{
+                .origin = .{ .row = @intFromBool(self.separator), .col = width - stamp_width },
+                .surface = cells,
+            };
+        }
+        return .{
+            .size = .{ .width = width, .height = surface.size.height },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children,
+        };
     }
 
     /// The surface with the rule of `divider` over its separator row. It
@@ -468,6 +539,7 @@ const Item = struct {
         arena: std.mem.Allocator,
         surface: vxfw.Surface,
     ) std.mem.Allocator.Error!vxfw.Surface {
+        if (!self.decorations) return surface;
         const divider = self.divider orelse return surface;
         if (!self.separator or surface.size.height == 0) return surface;
         const time = self.zone(divider.time);
@@ -638,7 +710,7 @@ fn markdownWidget(
     sources: bool,
 ) std.mem.Allocator.Error!vxfw.Widget {
     if (scope) |kept| {
-        std.debug.assert(!sources);
+        assert(!sources);
         return view_markdown.memoized(arena, kept, text, theme, base, breaks);
     }
     return view_markdown.widget(arena, text, theme, base, breaks, sources);
@@ -959,6 +1031,76 @@ test "a rule after a day changed shows the date" {
         "\u{2500}\u{2500} 2026-12-01 00:30",
         try ruleOf(arena, &transcript, 1, 15 * std.time.ms_per_min),
     );
+}
+
+/// The surface of the item at `index`, at a width of 30, with timestamps.
+fn stampedOf(arena: std.mem.Allocator, transcript: *transcripts.Transcript, index: usize) !vxfw.Surface {
+    const builder: Builder = .{
+        .transcript = transcript,
+        .arena = arena,
+        .places = try transcript.places(arena),
+        .timestamps = true,
+        .zone = local_time.utc,
+    };
+    const source = builder.source();
+    return source.builder.buildFn(source.builder.userdata, index, 0).?.draw(context(arena, 30));
+}
+
+test "with timestamps, the first row of a prompt, a reply, a call and a group shows its time at the right edge" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    var transcript = transcripts.Transcript.init(testing.allocator);
+    defer transcript.deinit();
+    const gpa = testing.allocator;
+    try transcript.items.append(gpa, .{ .user = .{ .text = try gpa.dupe(u8, "go"), .time = two_pm } });
+    try transcript.items.append(gpa, .{
+        .assistant = .{ .text = .fromOwnedSlice(try gpa.dupe(u8, "ok")), .time = two_pm + std.time.ms_per_min },
+    });
+    try namedCall(gpa, &transcript, "a", "read", .ok);
+    transcript.items.items[2].tool.started_ms = two_pm + 2 * std.time.ms_per_min;
+    try transcript.items.append(gpa, .{
+        .assistant = .{ .text = .fromOwnedSlice(try gpa.dupe(u8, "next")), .time = two_pm + 3 * std.time.ms_per_min },
+    });
+    try namedCall(gpa, &transcript, "b", "read", .ok);
+    transcript.items.items[4].tool.started_ms = two_pm + 4 * std.time.ms_per_min;
+    try namedCall(gpa, &transcript, "c", "edit", .ok);
+    transcript.items.items[5].tool.started_ms = two_pm + 5 * std.time.ms_per_min;
+
+    const prompt = try stampedOf(arena, &transcript, 0);
+    try testing.expect(std.mem.startsWith(u8, try rowOf(arena, prompt, 0), "\u{25b6} go"));
+    try testing.expect(std.mem.endsWith(u8, try rowOf(arena, prompt, 0), " 14:00"));
+    try testing.expectEqual(theme.role(.muted), cellAt(prompt, 29, 0).?.style);
+    try testing.expect(std.mem.endsWith(u8, try rowOf(arena, try stampedOf(arena, &transcript, 1), 1), " 14:01"));
+    try testing.expect(std.mem.endsWith(u8, try rowOf(arena, try stampedOf(arena, &transcript, 2), 1), " 14:02"));
+    // The group's row shows the time of its first call.
+    const group = try stampedOf(arena, &transcript, 4);
+    try testing.expect(std.mem.startsWith(u8, try rowOf(arena, group, 1), "\u{2713} read, edit"));
+    try testing.expect(std.mem.endsWith(u8, try rowOf(arena, group, 1), " 14:04"));
+}
+
+test "the text of an item with a timestamp wraps short of the time" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    var transcript = transcripts.Transcript.init(testing.allocator);
+    defer transcript.deinit();
+    // 26 cells fill a row of 30 after the gutter, and not a row of 24.
+    const text = "aaaaaaaaaaaaa bbbbbbbbbbbb";
+    try transcript.items.append(testing.allocator, .{
+        .user = .{ .text = try testing.allocator.dupe(u8, text), .time = two_pm },
+    });
+
+    const builder: Builder = .{ .transcript = &transcript, .arena = arena, .zone = local_time.utc };
+    const source = builder.source();
+    const plain = try source.builder.buildFn(source.builder.userdata, 0, 0).?.draw(context(arena, 30));
+    try testing.expectEqual(1, plain.size.height);
+    const stamped = try stampedOf(arena, &transcript, 0);
+    try testing.expectEqual(2, stamped.size.height);
+    try testing.expectEqualStrings("\u{25b6} aaaaaaaaaaaaa          14:00", try rowOf(arena, stamped, 0));
+    try testing.expectEqualStrings("  bbbbbbbbbbbb", try rowOf(arena, stamped, 1));
 }
 
 test "a memoized item is laid out again only when it changes" {

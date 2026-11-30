@@ -60,6 +60,7 @@ The TUI has these actions, with their default keys:
 - `tui:clear_prompt`, `tui:quit` (`ctrl+c`)
 - `tui:page_up`, `tui:page_down` (`pageup`, `pagedown`)
 - `tui:cycle_tools` (`ctrl+o`), `tui:cycle_thinking` (`shift+tab`): step through the values of the `tools` and `thinking` [TUI options](ui.md).
+- `tui:toggle_timestamps` (unbound, also in the command palette): shows or hides the time of each prompt, reply and tool call.
 - `tui:set_view` (unbound): sets the thinking display, the tools display or both. Values that the TUI does not know show a notice:
 
 ```lua

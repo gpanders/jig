@@ -57,6 +57,7 @@ Each hook gets the changes made by earlier hooks. Unknown option keys emit a not
 | `thinking` | `"hidden"` | How thinking blocks show: `"hidden"`, `"collapsed"` to one label each, or `"expanded"` in full. `tui:cycle_thinking` changes it until the option changes. |
 | `tools` | `"coalesced"` | How tool calls show: `"coalesced"` shows the calls between two replies as one row, `"collapsed"` shows one row for each call, and `"expanded"` opens every call. `tui:cycle_tools` changes it until the option changes. |
 | `divider` | `900` | Seconds. A prompt that comes more than this long after the latest time above it has a dim rule with its local time, and the date when the day changed. `0` shows no rules. |
+| `timestamps` | `false` | Whether each prompt, reply and tool call shows its local time at the right edge of its first row. A group of calls shows its first call's time. `tui:toggle_timestamps` changes it until the option changes. |
 | `footer` | Template rows | Rows below the editor. Defaults to directory, usage, and model. `nil` resets to the default. |
 | `editor` | Template borders | Editor borders. Defaults to activity and action hints on top. `nil` resets to the default. |
 

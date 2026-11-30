@@ -321,6 +321,8 @@ pub const View = struct {
     working: bool = false,
     /// True while the view follows new output, i.e. while it sits at the bottom.
     follow: bool = true,
+    /// Whether prompts, replies and calls show their time.
+    timestamps: bool = false,
     /// Transcript rows drawn last frame; a page is one viewport.
     viewport: u16 = 1,
     /// The surface drawn last frame, for hit testing. Valid until the next
@@ -564,7 +566,7 @@ pub const View = struct {
         builder.whole = true;
         builder.places = try self.builder.transcript.places(arena);
         builder.sources = how == .source;
-        builder.dividers = &.{};
+        builder.decorations = false;
         const source = builder.source().builder;
         const placed = try arena.alloc(selections.Placed, high - low + 1);
         var row: i32 = 0;
@@ -716,6 +718,7 @@ pub const View = struct {
         self.builder.memo = &self.memo;
         self.builder.look = &self.look;
         self.builder.places = try transcript.places(arena);
+        self.builder.timestamps = self.timestamps;
         self.builder.dividers = try transcript_view.dividers(
             arena,
             transcript,
