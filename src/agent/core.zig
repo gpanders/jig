@@ -169,6 +169,8 @@ pub const Core = struct {
         end,
         /// The function of an action ended.
         action_ended,
+        /// The root agent changed its working directory.
+        root_moved,
         /// A handler of a dialog handled its reply.
         delivered,
         /// Tests read the run state of an agent.
@@ -821,7 +823,7 @@ pub const Core = struct {
                 .err => |msg| self.gpa.free(msg),
             },
             .dialog_close, .catalog, .models, .compacting => {},
-            .action_ended, .delivered, .stale, .marked => {},
+            .action_ended, .delivered, .stale, .marked, .root_moved => {},
             .disconnected => |closed| closed.forgotten.set(self.io),
             .inspect => |seen| seen.done.set(self.io),
         };
@@ -932,12 +934,28 @@ pub const Core = struct {
     pub fn confirm(self: *Core, question: []const u8, ends: []const *const Latch) bool {
         const block = ui_content.Block.init(self.gpa, &.{.{ .text = question }}) catch return false;
         defer block.deinit(self.gpa);
+        return switch (self.ask(.{ .confirm = .{ .text = block } }, ends)) {
+            .confirm => |yes| yes,
+            else => false,
+        };
+    }
+
+    /// Shows `items` under `title` and waits for a choice, as `confirm`
+    /// does. Returns the index of the chosen item, or null when none is.
+    pub fn chooseItem(self: *Core, title: []const u8, items: []const dialogs.Item, ends: []const *const Latch) ?u32 {
+        return switch (self.ask(.{ .select = .{ .title = title, .items = items } }, ends)) {
+            .select => |index| if (index < items.len) index else null,
+            else => null,
+        };
+    }
+
+    fn ask(self: *Core, body: dialogs.Body, ends: []const *const Latch) dialogs.Answer {
         const id = self.next_dialog.fetchAdd(1, .monotonic);
         var reply: Reply = .{};
         {
             self.confirms_lock.lockUncancelable(self.io);
             defer self.confirms_lock.unlock(self.io);
-            self.confirms.put(self.gpa, id, &reply) catch return false;
+            self.confirms.put(self.gpa, id, &reply) catch return .cancel;
         }
         // The answer of a dialog that no one waits for any more is dropped.
         defer {
@@ -952,8 +970,8 @@ pub const Core = struct {
             latch.listen(self.io, listener);
         }
         defer for (ends, listeners[0..ends.len]) |latch, *listener| latch.unlisten(self.io, listener);
-        const dialog: dialogs.Dialog = .{ .id = id, .body = .{ .confirm = .{ .text = block } } };
-        self.openDialogAs(id, dialog, .{ .ctx = self, .deliver = confirmReply }) catch return false;
+        const dialog: dialogs.Dialog = .{ .id = id, .body = body };
+        self.openDialogAs(id, dialog, .{ .ctx = self, .deliver = confirmReply }) catch return .cancel;
         const canceled = if (reply.done.wait(self.io)) false else |err| switch (err) {
             error.Canceled => true,
         };
@@ -964,30 +982,30 @@ pub const Core = struct {
         if (canceled or ended) {
             if (canceled) self.io.recancel();
             self.closeDialog(id);
-            return false;
+            return .cancel;
         }
-        return reply.yes;
+        return reply.answer;
     }
 
     /// How many latches can end one `confirm`.
     const max_confirm_ends = 4;
 
     const Reply = struct {
-        yes: bool = false,
+        answer: dialogs.Answer = .cancel,
         done: std.Io.Event = .unset,
     };
 
     pub fn confirmReply(ctx: *anyopaque, reply: dialogs.Reply, ended: dialogs.Ended) error{OutOfMemory}!void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         defer ended.call();
-        const yes = switch (reply.answer) {
-            .confirm => |accepted| accepted,
-            else => false,
+        const answer: dialogs.Answer = switch (reply.answer) {
+            .confirm, .select => reply.answer,
+            .input, .cancel => .cancel,
         };
         self.confirms_lock.lockUncancelable(self.io);
         defer self.confirms_lock.unlock(self.io);
         const waiter = self.confirms.get(reply.id) orelse return;
-        waiter.yes = yes;
+        waiter.answer = answer;
         waiter.done.set(self.io);
     }
 
@@ -1585,6 +1603,7 @@ const Answered = enum {
     unknown_action,
     unsupported,
     unreadable,
+    invalid,
 };
 
 /// A started core with a scripted provider and an attached message log. Do
@@ -4364,8 +4383,8 @@ test "registered tool runs and sends its result to UI and model" {
     try harness.run("go");
 
     const listed = harness.request(0).tools;
-    try testing.expectEqual(6, listed.len);
-    try testing.expectEqualStrings("echo", listed[5]);
+    try testing.expectEqual(7, listed.len);
+    try testing.expectEqualStrings("echo", listed[6]);
     try testing.expectEqualSlices(
         Tag,
         &.{
@@ -5160,6 +5179,350 @@ test "a root and its subagent read the place of the root's directory" {
         std.meta.activeTag(back.outcome.result),
     );
     try testing.expectEqual(1, places.freed);
+}
+
+test "a cd moves the agent to the place of another directory and its later subagents with it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "other");
+    try tmp.dir.writeFile(io, .{ .sub_path = "other/AGENTS.md", .data = "Rules of other." });
+    const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
+    const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
+
+    var context_cache: FileCache = .{ .gpa = testing.allocator };
+    defer context_cache.deinit();
+    var skill_cache: FileCache = .{ .gpa = testing.allocator };
+    defer skill_cache.deinit();
+    const Places = struct {
+        const Self = @This();
+        context_cache: *FileCache,
+        skill_cache: *FileCache,
+        place: Place = undefined,
+        source: system_prompt.Source = undefined,
+        kinds: tools.agent.Agents = undefined,
+        built: u32 = 0,
+        const helpers_of_other: []const agents.Definition = &.{
+            agents.default,
+            .{ .name = "helper", .description = "Helps.", .prompt = "Helper of other." },
+        };
+
+        fn build(ctx: *anyopaque, cwd: []const u8) anyerror!*Place {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.built += 1;
+            const owned = try testing.allocator.dupe(u8, cwd);
+            self.source = .{
+                .io = testing.io,
+                .cwd = owned,
+                .context = &.{"AGENTS.md"},
+                .context_cache = self.context_cache,
+                .skill_cache = self.skill_cache,
+            };
+            self.kinds = .{ .definitions = helpers_of_other };
+            self.place = .{ .cwd = owned, .prompt = &self.source, .agents = &self.kinds };
+            return &self.place;
+        }
+
+        fn free(_: *anyopaque, place: *Place) void {
+            testing.allocator.free(place.cwd);
+        }
+    };
+    var places: Places = .{ .context_cache = &context_cache, .skill_cache = &skill_cache };
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    kinds.definitions = &.{
+        agents.default,
+        .{ .name = "helper", .description = "Helps.", .prompt = "Helper of work." },
+    };
+    const work_source: system_prompt.Source = .{
+        .io = io,
+        .cwd = work,
+        .context_cache = &context_cache,
+        .skill_cache = &skill_cache,
+    };
+
+    var options = testOptions(&.{});
+    options.cwd = work;
+    options.registry = &registry;
+    options.prompt = &work_source;
+    options.agents = &kinds;
+    options.places = .{ .ctx = &places, .build = Places.build, .free = Places.free };
+    const pwd = "{\"command\":\"pwd\",\"timeout\":5,\"cwd\":\".\"}";
+    const helper_first = "{\"description\":\"a\",\"prompt\":\"first\",\"agent\":\"helper\"}";
+    const helper_second = "{\"description\":\"b\",\"prompt\":\"second\",\"agent\":\"helper\"}";
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", helper_first)},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .calls = &.{toolCall("call-h1", "bash", pwd)}, .finish = .tool_calls, .hold = true, .prompt = "first" },
+        .{ .calls = &.{toolCall("call-2", "cd", "{\"path\":\"../other\"}")}, .finish = .tool_calls, .prompt = "go" },
+        .{ .calls = &.{toolCall("call-3", "bash", pwd)}, .finish = .tool_calls, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("call-4", "agent", helper_second)},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"second done"}, .hold = true, .prompt = "second" },
+        .{ .text = &.{"first done"}, .prompt = "first" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+    try harness.script.waitForCount(7);
+    harness.script.release();
+    for (0..10_000) |_| {
+        if (harness.script.answered(7) != null) break;
+        try io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    try harness.log.waitForRunEnds(2);
+
+    try testing.expect(std.mem.find(u8, harness.script.answered(2).?.system, work) != null);
+    const moved = harness.script.answered(3).?;
+    try testing.expect(std.mem.find(u8, resultText(moved.messages, "call-2"), other) != null);
+    try testing.expect(std.mem.find(u8, moved.system, other) != null);
+    try testing.expect(std.mem.find(u8, moved.system, "Rules of other.") != null);
+    const ran = resultText(harness.script.answered(4).?.messages, "call-3");
+    try testing.expect(std.mem.find(u8, ran, other) != null);
+    try testing.expect(std.mem.find(u8, harness.script.answered(6).?.system, "Helper of other.") != null);
+    const kept = resultText(harness.script.answered(7).?.messages, "call-h1");
+    try testing.expect(std.mem.find(u8, kept, work) != null);
+    try testing.expectEqual(1, places.built);
+}
+
+test "a cd out of the writable directories asks, and an allow for the session asks no more" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.createDirPath(io, "work/sub");
+    try tmp.dir.createDirPath(io, "other");
+    const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
+
+    const Places = struct {
+        const Self = @This();
+        arena: std.mem.Allocator,
+        const Built = struct { place: Place, limits: Sandbox };
+
+        /// Tools in `cwd` may write only in `cwd`.
+        fn limitsOf(a: std.mem.Allocator, cwd: []const u8) !Sandbox {
+            var problems: std.ArrayList([]const u8) = .empty;
+            const spec: sandbox.Spec = .{ .write = .{ .allow = &.{"."} } };
+            return .{ .cwd = cwd, .policy = try sandbox.build(a, testing.io, &.{spec}, .{ .cwd = cwd }, &problems) };
+        }
+
+        fn build(ctx: *anyopaque, cwd: []const u8) anyerror!*Place {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const built = try self.arena.create(Built);
+            const owned = try testing.allocator.dupe(u8, cwd);
+            built.limits = try limitsOf(self.arena, owned);
+            built.place = .{ .cwd = owned, .sandbox = &built.limits };
+            return &built.place;
+        }
+
+        fn free(_: *anyopaque, place: *Place) void {
+            testing.allocator.free(place.cwd);
+        }
+    };
+    var places: Places = .{ .arena = arena };
+    const work_limits = try Places.limitsOf(arena, work);
+    const registry = try Registry.builtin(arena);
+
+    var options = testOptions(&.{});
+    options.cwd = work;
+    options.registry = &registry;
+    options.sandbox = &work_limits;
+    options.places = .{ .ctx = &places, .build = Places.build, .free = Places.free };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "cd", "{\"path\":\"sub\"}")}, .finish = .tool_calls },
+        .{ .calls = &.{toolCall("call-2", "cd", "{\"path\":\"../../other\"}")}, .finish = .tool_calls },
+        .{ .calls = &.{toolCall("call-3", "cd", "{\"path\":\"../work\"}")}, .finish = .tool_calls },
+        .{ .calls = &.{toolCall("call-4", "cd", "{\"path\":\"../work\"}")}, .finish = .tool_calls },
+        .{ .calls = &.{toolCall("call-5", "cd", "{\"path\":\"../other\"}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    const replies = [_]u32{ 1, 2, 0 };
+    for (replies, 1..) |choice, count| {
+        try harness.log.waitFor(.dialog_open, count);
+        const reply: dialogs.Reply = .{ .id = lastDialog(&harness.log), .answer = .{ .select = choice } };
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = reply }));
+    }
+    try harness.log.waitForRunEnds(1);
+    try testing.expectEqual(3, harness.log.count(.dialog_open));
+    const last = harness.script.answered(5).?.messages;
+    try testing.expect(std.mem.find(u8, resultText(last, "call-1"), "/work/sub") != null);
+    try testing.expect(std.mem.find(u8, resultText(last, "call-2"), "/other") != null);
+    try testing.expect(std.mem.endsWith(u8, resultText(last, "call-3"), "/work: the user did not allow it"));
+    try testing.expect(std.mem.find(u8, resultText(last, "call-4"), "/work") != null);
+    try testing.expect(std.mem.find(u8, resultText(last, "call-5"), "/other") != null);
+}
+
+test "a resumed session puts the root back in the directory of its last cd" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "other");
+    const root_path = try std.Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
+    const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
+    const gone = try std.Io.Dir.path.join(arena, &.{ base, "gone" });
+    const work_dir = try session_dirs.openDir(io, root_path, work);
+    defer work_dir.close(io);
+    const gone_id = "20260102T020000-bbbbbbbb";
+    {
+        var j: Journal = undefined;
+        try j.create(io, work_dir, gone_id, work);
+        try j.user("x", 0);
+        try j.changeDir(gone);
+        j.close();
+    }
+    const first_id = "20260102T040000-dddddddd";
+    const first_journal = try testing.allocator.create(Journal);
+    try first_journal.create(io, work_dir, first_id, work);
+
+    const Places = struct {
+        fn build(ctx: *anyopaque, cwd: []const u8) anyerror!*Place {
+            const a: *const std.mem.Allocator = @ptrCast(@alignCast(ctx));
+            const place = try a.create(Place);
+            place.* = .{ .cwd = try testing.allocator.dupe(u8, cwd) };
+            return place;
+        }
+
+        fn free(_: *anyopaque, place: *Place) void {
+            testing.allocator.free(place.cwd);
+        }
+    };
+    const registry = try Registry.builtin(arena);
+    var options = testOptions(&.{});
+    options.cwd = work;
+    options.sessions_root = root_path;
+    options.session_id = first_id;
+    options.journal = first_journal;
+    options.session_dir = work_dir;
+    options.registry = &registry;
+    options.places = .{ .ctx = @constCast(&arena), .build = Places.build, .free = Places.free };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "cd", "{\"path\":\"../other\"}")}, .finish = .tool_calls, .prompt = "go" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+    try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
+    const back = try harness.call(.{ .switch_session = .{
+        .id = try testing.allocator.dupe(u8, first_id),
+        .cwd = try testing.allocator.dupe(u8, work),
+    } });
+    try testing.expectEqual(
+        std.meta.Tag(protocol.Response.Result).switch_session,
+        std.meta.activeTag(back.outcome.result),
+    );
+    try testing.expectEqualStrings(other, harness.core.tree.root.place.cwd);
+
+    const missing = try harness.call(.{ .switch_session = .{
+        .id = try testing.allocator.dupe(u8, gone_id),
+        .cwd = try testing.allocator.dupe(u8, work),
+    } });
+    try testing.expectEqual(
+        std.meta.Tag(protocol.Response.Result).switch_session,
+        std.meta.activeTag(missing.outcome.result),
+    );
+    try testing.expectEqualStrings(work, harness.core.tree.root.place.cwd);
+    harness.log.collect();
+    for (harness.log.events.items) |event| {
+        if (event == .notice and std.mem.find(u8, event.notice.text, gone) != null) break;
+    } else return error.TestUnexpectedResult;
+}
+
+test "a UI cd moves the root agent and changes the header of a session with no file yet" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "other");
+    const root_path = try std.Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
+    const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
+    const work_dir = try session_dirs.openDir(io, root_path, work);
+    defer work_dir.close(io);
+    const first_id = "20260102T040000-dddddddd";
+    const file_name = first_id ++ Journal.extension;
+    const first_journal = try testing.allocator.create(Journal);
+    try first_journal.createDeferred(testing.allocator, io, work_dir, first_id, work);
+
+    const Places = struct {
+        fn build(ctx: *anyopaque, cwd: []const u8) anyerror!*Place {
+            const a: *const std.mem.Allocator = @ptrCast(@alignCast(ctx));
+            const place = try a.create(Place);
+            place.* = .{ .cwd = try testing.allocator.dupe(u8, cwd) };
+            return place;
+        }
+
+        fn free(_: *anyopaque, place: *Place) void {
+            testing.allocator.free(place.cwd);
+        }
+    };
+    var options = testOptions(&.{});
+    options.cwd = work;
+    options.sessions_root = root_path;
+    options.session_id = first_id;
+    options.journal = first_journal;
+    options.session_dir = work_dir;
+    options.places = .{ .ctx = @constCast(&arena), .build = Places.build, .free = Places.free };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"done"} }}, options);
+    defer harness.deinit();
+
+    try testing.expectEqual(.invalid, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, "nope") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, "../other") }));
+    try testing.expectEqualStrings(other, harness.core.tree.root.place.cwd);
+    harness.log.collect();
+    for (harness.log.events.items) |event| {
+        if (event == .session and std.mem.eql(u8, event.session.cwd, other)) break;
+    } else return error.TestUnexpectedResult;
+    try testing.expectError(error.FileNotFound, work_dir.statFile(io, file_name, .{}));
+
+    try harness.run("go");
+    const text = try work_dir.readFileAlloc(io, file_name, arena, .limited(1 << 16));
+    const header = text[0..std.mem.findScalar(u8, text, '\n').?];
+    try testing.expect(std.mem.find(u8, header, other) != null);
+    try testing.expect(std.mem.find(u8, text, "\"type\":\"cwd\"") == null);
 }
 
 test "the tools of an agent use the limits of its place" {

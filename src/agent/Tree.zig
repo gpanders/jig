@@ -33,6 +33,9 @@ used: models.Used = .{},
 /// The last request that reported usage. Null until one did.
 last: ?Last = null,
 usage_lock: std.Io.Mutex = .init,
+/// The directories, with those below them, that the user let agents cd to
+/// for this session. Guarded by the core's `status_lock`.
+enterable: std.ArrayList([]const u8) = .empty,
 
 pub fn deinit(self: *Tree) void {
     const gpa = self.core.gpa;
@@ -41,7 +44,40 @@ pub fn deinit(self: *Tree) void {
     gpa.free(self.id);
     models.freeUsed(gpa, &self.used);
     if (self.last) |last| gpa.free(last.model);
+    self.forgetEnterable();
+    self.enterable.deinit(gpa);
     self.* = undefined;
+}
+
+/// Whether the user let agents cd to `cwd` for this session.
+pub fn mayEnter(self: *Tree, cwd: []const u8) bool {
+    self.core.status_lock.lockUncancelable(self.core.io);
+    defer self.core.status_lock.unlock(self.core.io);
+    for (self.enterable.items) |dir| if (within(cwd, dir)) return true;
+    return false;
+}
+
+/// Lets agents cd to `cwd` and below it for this session.
+pub fn allowEntering(self: *Tree, cwd: []const u8) std.mem.Allocator.Error!void {
+    const gpa = self.core.gpa;
+    const owned = try gpa.dupe(u8, cwd);
+    errdefer gpa.free(owned);
+    self.core.status_lock.lockUncancelable(self.core.io);
+    defer self.core.status_lock.unlock(self.core.io);
+    try self.enterable.append(gpa, owned);
+}
+
+/// The caller holds the core's `status_lock`, or no other task runs.
+pub fn forgetEnterable(self: *Tree) void {
+    for (self.enterable.items) |dir| self.core.gpa.free(dir);
+    self.enterable.clearRetainingCapacity();
+}
+
+/// Whether `path` is `dir` or below it.
+pub fn within(path: []const u8, dir: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, dir, "/");
+    if (!std.mem.startsWith(u8, path, trimmed)) return false;
+    return path.len == trimmed.len or path[trimmed.len] == '/';
 }
 
 pub const Last = struct {

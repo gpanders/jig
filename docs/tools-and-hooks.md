@@ -114,7 +114,7 @@ Visibility and fallback rules:
 
 ## Built-in tools
 
-Jig registers six built-in tools before `init.lua` runs:
+Jig registers seven built-in tools before `init.lua` runs:
 
 | Tool | Purpose | Actions | `details` fields |
 | --- | --- | --- | --- |
@@ -123,6 +123,7 @@ Jig registers six built-in tools before `init.lua` runs:
 | `edit` | Apply exact, non-overlapping text replacements atomically (up to 64 MiB). | — | `path`, `added`, `removed`, `hunks` (`{ old_start, old_lines, new_start, new_lines, lines }`, where each line starts with ` `, `-` or `+`, as in `git diff`). |
 | `bash` | Run a command with `bash -c` (merged stdout/stderr, last 2000 lines / 50 KiB, default 120 s timeout). Output streams while the command runs. Commands receive `JIG_SESSION_ID` (unset without a session), `JIG_MODEL` (`provider/name`), and `JIG_THINKING` (unset if the model does not support thinking). | `bash.stop`, `bash.background` | Foreground: `output`, `code`, `killed` (`"aborted"`, `"stopped"`, `"timed_out"`), `elapsed`. Backgrounded: `job` (plus `output` if backgrounded mid-run). Either: `omitted` (bytes omitted before `output`) and `denied` (one line per sandbox denial), if present. `file` and `file_bytes` (plus `file_total` when capped at 64 MiB): spill file path and byte counts for long output when the session has a directory. |
 | `job` | Read incremental output from or stop a background `bash` job. | — | `job`, `running`, `output` (when `action` is `"output"`), `code`, `signal`, `killed`, `omitted`, `denied`, `file`, `file_bytes`, `file_total`. |
+| `cd` | Change the agent's working directory. Later tools, commands, and subagents start there. A resumed session starts in the root agent's last directory. | — | `cwd`. |
 | `agent` | Start a subagent with a fresh conversation in the background. Its last reply comes back as an event. | — | None. |
 
 ### File safety and change tracking

@@ -154,6 +154,15 @@ pub const Selection = struct {
     level: models.Level,
 };
 
+/// The agent works in `cwd` from here on.
+pub const Cwd = struct {
+    type: []const u8 = "cwd",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    cwd: []const u8,
+};
+
 pub const Usage = struct {
     type: []const u8 = "usage",
     id: u32,
@@ -196,6 +205,9 @@ pub const Loaded = struct {
     added: usize,
     /// The last selection of the conversation. Null when the file has none.
     selection: ?struct { model: []const u8, level: models.Level },
+    /// The last working directory of the conversation. Null when the file
+    /// has none, so the agent works where the session began.
+    cwd: ?[]const u8,
     /// Cumulative per-model usage across all branches in the file.
     used: models.Used,
     /// The last request of the file. Null when the file has none.
@@ -211,6 +223,7 @@ pub const Loaded = struct {
         for (self.history) |message| message.deinit(gpa);
         gpa.free(self.history);
         if (self.selection) |chosen| gpa.free(chosen.model);
+        if (self.cwd) |cwd| gpa.free(cwd);
         var used = self.used;
         models.freeUsed(gpa, &used);
     }
@@ -251,6 +264,7 @@ pub const Record = union(enum) {
     selection: Selection,
     usage: Usage,
     compaction: Compaction,
+    cwd: Cwd,
 };
 
 /// A session file as its records.
@@ -359,7 +373,7 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
     var calls: []const Assistant.Call = &.{};
     var first = path.len;
     while (first > 0) : (first -= 1) switch (path[first - 1]) {
-        .tool_result, .usage, .selection => {},
+        .tool_result, .usage, .selection, .cwd => {},
         .assistant => |record| {
             calls = record.calls;
             break;
@@ -406,6 +420,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
         history.deinit(gpa);
     }
     var chosen: ?Selection = null;
+    var moved: ?Cwd = null;
     for (file.path) |entry| switch (entry) {
         .user => |record| try appendOwned(gpa, &history, .{ .user = record.text }),
         .assistant => |record| {
@@ -440,6 +455,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
         ),
         .compaction => |record| try compact(gpa, &history, record),
         .selection => |record| chosen = record,
+        .cwd => |record| moved = record,
         .usage => {},
     };
 
@@ -450,6 +466,8 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
     errdefer gpa.free(id);
     const model = if (chosen) |selected| try gpa.dupe(u8, selected.model) else null;
     errdefer if (model) |name| gpa.free(name);
+    const cwd = if (moved) |record| try gpa.dupe(u8, record.cwd) else null;
+    errdefer if (cwd) |path| gpa.free(path);
     const added = history.items.len - complete;
     var used = try models.cloneUsed(gpa, file.used);
     errdefer models.freeUsed(gpa, &used);
@@ -463,6 +481,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
         .history = try history.toOwnedSlice(gpa),
         .added = added,
         .selection = if (chosen) |selected| .{ .model = model.?, .level = selected.level } else null,
+        .cwd = cwd,
         .used = used,
         .leaf = file.leaf,
         .valid_len = file.valid_len,
@@ -876,6 +895,21 @@ pub fn selection(self: *Journal, model: []const u8, level: models.Level) Error!v
     );
 }
 
+/// Records that the agent works in `cwd` from here on. Before the first
+/// record of a journal whose file waits for it, it changes the header
+/// instead, so that an empty session still has no file.
+pub fn changeDir(self: *Journal, cwd: []const u8) Error!void {
+    if (self.pending) |*pending| {
+        const owned = pending.gpa.dupe(u8, cwd) catch return error.WriteFailed;
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        pending.gpa.free(pending.cwd);
+        pending.cwd = owned;
+        return;
+    }
+    return self.appendRecord(Cwd{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .cwd = cwd });
+}
+
 pub fn compaction(
     self: *Journal,
     summary: []const u8,
@@ -1070,7 +1104,9 @@ test "a session that was written loads with the same history, selection and tota
         .{ .text = "content", .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }} },
         0,
     );
+    try journal.changeDir("/elsewhere");
     try journal.selection("gpt-oss-120b", .low);
+    try journal.changeDir("/other");
     try journal.usage("gpt-oss-120b", .{ .input = 2_000_000 });
     try journal.usage("gone", .{ .input = 3 });
     try journal.assistant("gpt-oss-120b", .{ .text = "done", .tool_calls = &.{} }, &.{}, 0);
@@ -1106,6 +1142,7 @@ test "a session that was written loads with the same history, selection and tota
     try testing.expectEqual(0, loaded.added);
     try testing.expectEqualStrings("gpt-oss-120b", loaded.selection.?.model);
     try testing.expectEqual(models.Level.low, loaded.selection.?.level);
+    try testing.expectEqualStrings("/other", loaded.cwd.?);
     try testing.expectEqual(3, loaded.used.map.count());
     try testing.expectEqual(
         provider.Usage{ .input = 1_000_000, .output = 10, .cache_read = 5 },
@@ -1151,6 +1188,7 @@ test "reopened session continues appending to one parent chain" {
     try testing.expectEqual(2, loaded.leaf.?);
     try testing.expect(std.mem.find(u8, text, "\"id\":2,\"parent\":1,") != null);
     try testing.expectEqual(null, loaded.selection);
+    try testing.expectEqual(null, loaded.cwd);
 }
 
 test "compaction replaces earlier messages with summary and subsequent ones replace it" {
@@ -1532,9 +1570,11 @@ test "deferred journal creates no file until a record is appended" {
     {
         var unused: Journal = undefined;
         try unused.createDeferred(testing.allocator, testing.io, tmp.dir, test_id, "/work");
+        try unused.changeDir("/moved");
         const snap = try unused.snapshot(arena);
         const parsed = try read(arena, snap);
         try testing.expectEqual(0, parsed.path.len);
+        try testing.expect(std.mem.find(u8, snap, "\"cwd\":\"/moved\"") != null);
         try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, test_id ++ extension, .{}));
         unused.close();
         try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, test_id ++ extension, .{}));

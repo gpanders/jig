@@ -837,6 +837,7 @@ pub fn main(core: *Core, root: *Session) void {
                 self.publish();
             },
             .delivered => self.deliveries -= 1,
+            .root_moved => self.sendSession(),
             .stale => |serial| self.resync(serial),
             .marked => |serial| if (self.restarting == serial) {
                 self.restarting = null;
@@ -1447,6 +1448,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         },
         .list_sessions => |params| self.listSessions(reply, params.all),
         .new_session => self.newSession(reply),
+        .change_dir => |path| self.changeDir(reply, path),
         .switch_session => |target| self.switchSession(reply, target.id, target.cwd),
         // Only the shims ask, on the socket of the core.
         .sandbox_run => {
@@ -1706,7 +1708,7 @@ fn replayFile(self: *Loop) !void {
             var buffer: [64]u8 = undefined;
             self.sendNotice(.info, compaction.describe(&buffer, done.tokens_before, done.tokens_after));
         },
-        .selection, .usage => {},
+        .selection, .usage, .cwd => {},
     };
 }
 
@@ -1810,7 +1812,7 @@ fn describeSession(self: *Loop) protocol.Session {
     const entry: ?*const models.Entry = if (selected.isNone()) null else &self.core.models[selected.model];
     const name = if (selected.isNone()) "" else self.core.full_names[selected.model];
     const model = gpa.dupe(u8, name) catch return .{ .model = "", .cwd = "" };
-    const cwd = gpa.dupe(u8, self.core.tree.root.place.cwd) catch {
+    const cwd = self.core.rootCwd(gpa) catch {
         gpa.free(model);
         return .{ .model = "", .cwd = "" };
     };
@@ -2604,7 +2606,7 @@ fn failMessage(self: *Loop, reply: Reply, code: protocol.Response.Error.Code, me
 fn sendSession(self: *Loop) void {
     const gpa = self.core.gpa;
     const id = gpa.dupe(u8, self.core.tree.id) catch return;
-    const cwd = gpa.dupe(u8, self.core.tree.root.place.cwd) catch {
+    const cwd = self.core.rootCwd(gpa) catch {
         gpa.free(id);
         return;
     };
@@ -2864,6 +2866,30 @@ fn newSession(self: *Loop, reply: Reply) void {
     self.answer(reply, .new_session);
 }
 
+fn changeDir(self: *Loop, reply: Reply, path: []const u8) void {
+    const core = self.core;
+    const gpa = core.gpa;
+    defer gpa.free(path);
+    if (!self.canSwitchSession()) return self.fail(reply, .busy);
+    const root = &core.tree.root;
+    const cwd = std.Io.Dir.path.resolveAlloc(gpa, &.{ root.place.cwd, path }) catch {
+        return self.fail(reply, .busy);
+    };
+    defer gpa.free(cwd);
+    var buffer: [256]u8 = undefined;
+    const dir = std.Io.Dir.cwd().openDir(core.io, cwd, .{}) catch |err| {
+        const message = std.mem.print(&buffer, "{s}: {t}", .{ path, err }) catch "not a directory";
+        return self.failMessage(reply, .invalid, message);
+    };
+    dir.close(core.io);
+    root.enter(cwd) catch |err| {
+        const message = std.mem.print(&buffer, "{s}: {t}", .{ path, err }) catch "cannot change directory";
+        return self.failMessage(reply, .invalid, message);
+    };
+    self.sendSession();
+    self.answer(reply, .change_dir);
+}
+
 fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const u8) void {
     const core = self.core;
     const gpa = core.gpa;
@@ -2907,6 +2933,14 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
     const context_tokens: u64 = if (loaded.last_request) |last| last.usage.total() else 0;
     self.commitSession(prepared, place, loaded.history, context_tokens, loaded.used, loaded.last_request);
     if (loaded.last_request) |last| gpa.free(last.model);
+    var gone: ?[]const u8 = null;
+    defer if (gone) |text| gpa.free(text);
+    if (loaded.cwd) |cwd| {
+        defer gpa.free(cwd);
+        core.tree.root.restoreCwd(cwd) catch |err| {
+            gone = gpa.print("cannot work in {s}, the last directory of the session: {t}", .{ cwd, err }) catch null;
+        };
+    }
 
     var unknown: ?[]const u8 = null;
     defer if (unknown) |text| gpa.free(text);
@@ -2943,7 +2977,8 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
         }
     }
 
-    self.finishSessionSwitch(new_selection, unknown, changed, place);
+    self.finishSessionSwitch(new_selection, unknown, changed, core.tree.root.place);
+    if (gone) |text| self.sendNotice(.err, text);
     self.answer(reply, .switch_session);
 }
 
@@ -2976,6 +3011,7 @@ fn useSessionId(self: *Loop, id: []const u8) void {
     defer core.status_lock.unlock(core.io);
     core.gpa.free(core.tree.id);
     core.tree.id = id;
+    core.tree.forgetEnterable();
 }
 
 /// Puts a new root with the core's session id in the place of the idle

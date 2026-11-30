@@ -24,6 +24,7 @@ const Place = @import("Place.zig");
 const Tree = @import("Tree.zig");
 const Run = @import("Run.zig");
 const Latch = @import("../Latch.zig");
+const dialogs = @import("../ui/dialog.zig");
 const Registry = @import("../registry.zig").Registry;
 const HookCall = @import("../registry.zig").Call;
 
@@ -44,6 +45,9 @@ journal: ?*Journal = null,
 unrecorded: bool = false,
 /// The selection that the journal has last.
 journaled: ?struct { model: []const u8, wanted: models.Level } = null,
+/// The working directory that the journal holds last. Null until the first
+/// request, which takes the directory where the session began.
+journaled_cwd: ?[]const u8 = null,
 /// The context of the last request, or a guess after a compaction.
 context_tokens: u64 = 0,
 /// The agent the session runs. Null for the core's root agent.
@@ -84,6 +88,8 @@ batch: ?Batch = null,
 memory: std.heap.ArenaAllocator,
 /// The place of the session's working directory, which the session uses.
 place: *Place,
+/// The places that a cd left, which the session uses until it ends.
+left: std.ArrayList(*Place) = .empty,
 /// The tree of the session's agent.
 tree: *Tree,
 
@@ -164,6 +170,8 @@ pub fn deinit(self: *Session) void {
     self.useFile(null);
     self.memory.deinit();
     self.core.leave(self.place);
+    for (self.left.items) |place| self.core.leave(place);
+    self.left.deinit(self.core.gpa);
     self.* = undefined;
 }
 
@@ -450,7 +458,10 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
     const core = self.core;
     switch (command) {
         .check_model => return .{ .model = self.checkModel() },
-        .record_selection => self.recordSelection(ctx.now),
+        .record_selection => {
+            self.recordSelection(ctx.now);
+            self.recordCwd();
+        },
         .compact => |why| {
             const ok = try self.summarize(ctx, why);
             return .{ .compacted = if (ok) .ok else .failed };
@@ -526,6 +537,18 @@ fn recordSelection(self: *Session, now: Core.Chosen) void {
     }
     self.journaled = .{ .model = now.name, .wanted = now.selection.wanted };
     self.keep(journal.selection(now.name, now.selection.wanted));
+}
+
+fn recordCwd(self: *Session) void {
+    const cwd = self.place.cwd;
+    const last = self.journaled_cwd orelse {
+        self.journaled_cwd = cwd;
+        return;
+    };
+    if (std.mem.eql(u8, last, cwd)) return;
+    const journal = self.recorder() orelse return;
+    self.journaled_cwd = cwd;
+    self.keep(journal.changeDir(cwd));
 }
 
 fn prepare(self: *Session, ctx: *RunContext) !void {
@@ -733,6 +756,7 @@ fn callContext(
         .sandbox = self.place.sandbox,
         .actions = queue,
         .jobs = core.jobs,
+        .cd = .{ .ctx = self, .change = changeDir },
         .call_id = scoped_id,
         .hidden = hidden,
         .depth = self.depth,
@@ -743,6 +767,78 @@ fn callContext(
         .spill = self.tree.spill,
         .metadata = run,
     };
+}
+
+fn changeDir(ctx: *anyopaque, cwd: []const u8) anyerror!void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    if (!try self.mayEnter(cwd)) return error.NotAllowed;
+    try self.moveTo(cwd);
+    if (self.isRoot()) self.core.events.putUncancelable(self.core.io, .root_moved) catch unreachable;
+}
+
+/// Puts the session in `cwd`, its last directory in the journal that it
+/// resumes. When `cwd` is not a directory, the session stays and the next
+/// request records where it is.
+pub fn restoreCwd(self: *Session, cwd: []const u8) !void {
+    if (std.mem.eql(u8, cwd, self.place.cwd)) return;
+    const dir = std.Io.Dir.cwd().openDir(self.core.io, cwd, .{}) catch |err| {
+        self.journaled_cwd = self.memory.allocator().dupe(u8, cwd) catch null;
+        return err;
+    };
+    dir.close(self.core.io);
+    try self.moveTo(cwd);
+    self.journaled_cwd = self.place.cwd;
+}
+
+/// Moves the session to `cwd` while it does not run. A session with no file
+/// yet keeps the new directory in its header.
+pub fn enter(self: *Session, cwd: []const u8) !void {
+    const before = self.place.cwd;
+    try self.moveTo(cwd);
+    const journal = self.journal orelse return;
+    if (journal.pending != null) {
+        try journal.changeDir(self.place.cwd);
+        self.journaled_cwd = self.place.cwd;
+    } else if (self.journaled_cwd == null) {
+        self.journaled_cwd = before;
+    }
+}
+
+/// Moves the session to the place of the directory `cwd`. It keeps the
+/// place it leaves until it ends, since a background command may still use
+/// its limits.
+pub fn moveTo(self: *Session, cwd: []const u8) !void {
+    const core = self.core;
+    try self.left.ensureUnusedCapacity(core.gpa, 1);
+    const place = try core.placeFor(cwd);
+    {
+        core.status_lock.lockUncancelable(core.io);
+        defer core.status_lock.unlock(core.io);
+        self.left.appendAssumeCapacity(self.place);
+        self.place = place;
+    }
+    self.seen.cwd = place.cwd;
+}
+
+/// Whether the agent may cd to `cwd`. A directory where it may not write,
+/// outside its working directory, asks the user.
+fn mayEnter(self: *Session, cwd: []const u8) !bool {
+    const limits = self.place.sandbox orelse return true;
+    if (Tree.within(cwd, self.place.cwd)) return true;
+    var scratch: std.heap.ArenaAllocator = .init(self.core.gpa);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    if (limits.permits(arena, self.core.io, .write, cwd) catch false) return true;
+    if (self.tree.mayEnter(cwd)) return true;
+    const title = try arena.print("Let the agent work in {s}, where it may not write?", .{cwd});
+    const items: []const dialogs.Item = &.{
+        .{ .label = "Yes" },
+        .{ .label = "Yes, for this session" },
+        .{ .label = "No" },
+    };
+    const choice = self.core.chooseItem(title, items, &.{&self.abort}) orelse return false;
+    if (choice == 1) try self.tree.allowEntering(cwd);
+    return choice < 2;
 }
 
 pub fn allows(ctx: ?*const anyopaque, name: []const u8) bool {

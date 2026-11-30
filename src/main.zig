@@ -1296,6 +1296,7 @@ pub fn main(init: std.process.Init) !void {
     var name: []const u8 = root_agent.model orelse "";
     catalogs.model = name;
     var level = root_agent.thinking orelse models.default_level;
+    var root_cwd: ?[]const u8 = null;
     if (earlier) |earlier_session| {
         if (earlier_session.selection) |selection| {
             level = selection.level;
@@ -1312,6 +1313,10 @@ pub fn main(init: std.process.Init) !void {
                 );
             }
             gpa.free(selection.model);
+        }
+        if (earlier_session.cwd) |path| {
+            defer gpa.free(path);
+            root_cwd = try arena.dupe(u8, path);
         }
         gpa.free(earlier_session.id);
     }
@@ -1479,6 +1484,7 @@ pub fn main(init: std.process.Init) !void {
         .history = if (earlier) |earlier_session| earlier_session.history else &.{},
         .used = if (earlier) |earlier_session| earlier_session.used else .{},
         .last_request = if (earlier) |earlier_session| earlier_session.last_request else null,
+        .root_cwd = root_cwd,
         .compaction = settings.compaction,
         .limits = settings.limits,
         .servers = servers,
@@ -2106,6 +2112,8 @@ const CoreSetup = struct {
     history: []Message,
     used: models.Used,
     last_request: ?Journal.Request,
+    /// The root agent's last directory in the session that it resumes.
+    root_cwd: ?[]const u8 = null,
     compaction: compaction.Settings = .{},
     limits: agents.Limits = .{},
     /// The MCP servers, which connect once the core runs.
@@ -2158,6 +2166,13 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .limits = options.limits,
     });
     defer core.deinit();
+    if (options.root_cwd) |cwd| core.tree.root.restoreCwd(cwd) catch |err| {
+        const text = try init.arena.allocator().print(
+            "cannot work in {s}, the last directory of the session: {t}",
+            .{ cwd, err },
+        );
+        core.sendNotice(.err, text);
+    };
     // Lua finalizers can still run when the host ends, after the core.
     defer if (options.host) |host| {
         host.sink = null;

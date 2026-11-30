@@ -288,6 +288,7 @@ pub const Response = struct {
         list_sessions: []const SessionSummary,
         new_session,
         switch_session,
+        change_dir,
         /// Verdict and optional profile for a shimmed command.
         sandbox_run: Checked,
         /// The new core takes the place of this one next.
@@ -345,7 +346,8 @@ pub const Response = struct {
             unknown_agent,
             /// The method is not offered here.
             unsupported,
-            /// The params do not fit the method.
+            /// The params do not fit the method. To `change_dir`: the path
+            /// is not a directory.
             invalid,
             /// The client could not read the result. The core never sends it.
             unreadable,
@@ -431,7 +433,9 @@ pub const Message = union(enum) {
     notice: Notice,
     /// Something happened outside the conversation. The model gets it as an event, not as a prompt.
     event: struct { source: []const u8, text: []const u8 },
-    /// The active session ID and working directory changed (after `new_session` or `switch_session`).
+    /// The active session ID or the root agent's working directory changed:
+    /// after `new_session`, `switch_session` or `change_dir`, or after the
+    /// root agent's cd.
     session: struct { id: []const u8, cwd: []const u8 },
     /// The model or the reasoning level changed. Requests that already
     /// run keep the selection they started with. Arrives before the
@@ -622,6 +626,9 @@ pub const Request = struct {
         new_session,
         /// Switches to an existing saved session in-process.
         switch_session: struct { id: []const u8, cwd: []const u8 = "" },
+        /// Moves the root agent to this directory while it does not run. A
+        /// relative path starts at the root agent's working directory.
+        change_dir: []const u8,
         /// Shim authorization request for a sandboxed command. May block
         /// waiting for user confirmation.
         sandbox_run: SandboxRun,
@@ -648,6 +655,7 @@ pub const Request = struct {
             .subscribe,
             .unsubscribe,
             .interrupt,
+            .change_dir,
             => |text| gpa.free(text),
             .dialog_reply => |reply| reply.deinit(gpa),
             .run_action => |action| {

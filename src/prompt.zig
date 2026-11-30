@@ -343,6 +343,10 @@ test "the built-in tools have their guidelines, one bullet each" {
     ++ "\n- Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and " ++
         "`JIG_THINKING`.\n" ++
         \\
+        \\## cd
+        \\
+        \\- Use cd to work in another directory, such as another workspace of the project, for more than one call.
+        \\
         \\## edit
         \\
         \\- Read the file first, and copy old from what you read, without the line numbers.

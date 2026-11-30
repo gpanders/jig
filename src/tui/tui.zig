@@ -1161,6 +1161,7 @@ pub const Tui = struct {
                 .dialog_reply,
                 .new_session,
                 .switch_session,
+                .change_dir,
                 .stop,
                 => {},
             },

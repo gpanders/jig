@@ -41,6 +41,8 @@ When multiple rules match a path, precedence is:
 3. On equal prefix length, a per-command rule wins over a base rule.
 4. On equal prefix length and rank, `deny` wins over `allow`.
 
+The `cd` tool moves an agent to another directory. The agent then gets that directory's rules. If the agent may not write in the new directory and it is outside the agent's working directory, Jig asks the user first. "Yes, for this session" also allows later moves to that directory and the directories below it until the session changes.
+
 ## Environment and network
 
 Commands always receive `PATH`, `HOME`, `TMPDIR`, `LANG`, and the seven POSIX `LC_*` variables (`LC_ALL`, `LC_COLLATE`, `LC_CTYPE`, `LC_MESSAGES`, `LC_MONETARY`, `LC_NUMERIC`, `LC_TIME`). They also receive `JIG_SESSION_ID`, `JIG_MODEL`, and `JIG_THINKING` from Jig.

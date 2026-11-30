@@ -49,7 +49,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(selected);
         },
-        .submit, .subscribe, .unsubscribe, .interrupt => |text| {
+        .submit, .subscribe, .unsubscribe, .interrupt, .change_dir => |text| {
             try json.objectField("params");
             try json.write(text);
         },
@@ -123,6 +123,9 @@ pub fn readRequest(
         .detach => .detach,
         .submit => .{
             .submit = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
+        },
+        .change_dir => .{
+            .change_dir = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
         },
         .set_model => .{
             .set_model = try own(
@@ -761,6 +764,7 @@ test "every request is one line and reads back as the same request" {
             .id = 11,
             .method = .{ .sandbox_run = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } },
         },
+        .{ .id = 21, .method = .{ .change_dir = "../work dir" } },
         .{ .id = std.math.maxInt(protocol.RequestId), .method = .{ .interrupt = "" } },
     };
     for (requests) |request| {
@@ -781,6 +785,7 @@ test "every request is one line and reads back as the same request" {
             .subscribe => |id| try testing.expectEqualStrings(request.method.subscribe, id),
             .unsubscribe => |id| try testing.expectEqualStrings(request.method.unsubscribe, id),
             .interrupt => |id| try testing.expectEqualStrings(request.method.interrupt, id),
+            .change_dir => |path| try testing.expectEqualStrings(request.method.change_dir, path),
             .run_action => |action| try testing.expectEqualDeep(request.method.run_action, action),
             .sandbox_run => |check| try testing.expectEqualDeep(request.method.sandbox_run, check),
             .dialog_reply => |reply| try testing.expectEqualDeep(request.method.dialog_reply, reply),

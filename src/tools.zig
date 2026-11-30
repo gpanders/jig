@@ -9,6 +9,7 @@ pub const write = @import("tools/write.zig");
 pub const edit = @import("tools/edit.zig");
 pub const bash = @import("tools/bash.zig");
 pub const job = @import("tools/job.zig");
+pub const cd = @import("tools/cd.zig");
 pub const agent = @import("tools/agent.zig");
 pub const schema = @import("tools/schema.zig");
 pub const diff = @import("tools/diff.zig");
@@ -53,6 +54,9 @@ pub const Context = struct {
     actions: ?*Actions = null,
     /// Where commands go on in the background. Null when they cannot.
     jobs: ?*Jobs = null,
+    /// Changes the working directory of the agent that made the call. Null
+    /// when the call cannot.
+    cd: ?Cd = null,
     /// The id of the call. Empty when the caller is not a model.
     call_id: []const u8 = "",
     /// Whether a UI shows nothing of the call.
@@ -145,6 +149,12 @@ pub const Tools = struct {
 /// Interactive actions requested for a running call, identified by index in
 /// the tool's `actions` slice.
 pub const Actions = std.Io.Queue(u8);
+
+/// Moves an agent to the existing directory `cwd`, an absolute path.
+pub const Cd = struct {
+    ctx: *anyopaque,
+    change: *const fn (ctx: *anyopaque, cwd: []const u8) anyerror!void,
+};
 
 /// Sends a single notification line to the user. Copies retained text.
 /// Sets the text of the activity of a run, on any task.
@@ -305,7 +315,7 @@ pub const Tool = struct {
 };
 
 /// The tool modules. Order sets the schema order.
-pub const modules = .{ read, write, edit, bash, job };
+pub const modules = .{ read, write, edit, bash, job, cd };
 
 fn Builtin(comptime module: type) type {
     return struct {
@@ -837,7 +847,7 @@ test "the definitions name the tools in order" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const set = try definitionsOf(arena_state.allocator(), &builtin);
-    const names = [_][]const u8{ "read", "write", "edit", "bash", "job" };
+    const names = [_][]const u8{ "read", "write", "edit", "bash", "job", "cd" };
     try testing.expectEqual(names.len, set.count());
     for (set.keys(), set.values(), names) |key, definition, name| {
         try testing.expectEqualStrings(name, key);
