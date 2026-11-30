@@ -543,37 +543,45 @@ const Item = struct {
         };
     }
 
-    /// The surface with the rule of `divider` over its separator row. It
-    /// goes over the surface, so the item is not laid out again.
+    /// The surface with a centered `divider` rule and one blank row above and
+    /// below it. When `decorations` is false, the rule is omitted while the
+    /// vertical offset stays the same for selection mapping.
     fn withDivider(
         self: *const Item,
         arena: std.mem.Allocator,
         surface: vxfw.Surface,
     ) std.mem.Allocator.Error!vxfw.Surface {
-        if (!self.decorations) return surface;
         const divider = self.divider orelse return surface;
         if (!self.separator or surface.size.height == 0) return surface;
-        const time = self.zone(divider.time);
-        // The cells point into the label until the frame ends.
-        const label = if (divider.new_day)
-            try arena.print(" {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2} ", .{
-                time.year, time.month, time.day, time.hour, time.minute,
-            })
-        else
-            try arena.print(" {d:0>2}:{d:0>2} ", .{ time.hour, time.minute });
         const width = surface.size.width;
-        const rule = try vxfw.Surface.init(arena, self.widget(), .{ .width = width, .height = 1 });
-        const style = theme.role(.muted);
-        const lead = 2;
-        for (0..width) |col| {
-            const at = col -| lead;
-            const grapheme = if (col >= lead and at < label.len) label[at..][0..1] else "\u{2500}";
-            rule.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = grapheme, .width = 1 }, .style = style });
+        const children = try arena.alloc(vxfw.SubSurface, if (self.decorations) 2 else 1);
+        // Row 0 is blank above the rule, row 1 is the rule, row 2 is surface's blank separator row.
+        children[0] = .{ .origin = .{ .row = 2, .col = 0 }, .surface = surface };
+        if (self.decorations) {
+            const time = self.zone(divider.time);
+            // The cells point into the label until the frame ends.
+            const label = if (divider.new_day)
+                try arena.print(" {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2} ", .{
+                    time.year, time.month, time.day, time.hour, time.minute,
+                })
+            else
+                try arena.print(" {d:0>2}:{d:0>2} ", .{ time.hour, time.minute });
+            const rule = try vxfw.Surface.init(arena, self.widget(), .{ .width = width, .height = 1 });
+            const style = theme.role(.muted);
+            const lead = (width -| label.len) / 2;
+            for (0..width) |col| {
+                const at = col -| lead;
+                const grapheme = if (col >= lead and at < label.len) label[at..][0..1] else "\u{2500}";
+                rule.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = grapheme, .width = 1 }, .style = style });
+            }
+            children[1] = .{ .origin = .{ .row = 1, .col = 0 }, .surface = rule };
         }
-        const children = try arena.alloc(vxfw.SubSurface, 2);
-        children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
-        children[1] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = rule };
-        return .{ .size = surface.size, .widget = self.widget(), .buffer = &.{}, .children = children };
+        return .{
+            .size = .{ .width = width, .height = surface.size.height + 2 },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children,
+        };
     }
 
     /// A running call with the frame of its spinner as its mark. It goes over
@@ -1008,22 +1016,34 @@ fn pause(gpa: std.mem.Allocator, transcript: *transcripts.Transcript, after: i64
     try transcript.items.append(gpa, .{ .user = .{ .text = try gpa.dupe(u8, "two"), .time = two_pm + after } });
 }
 
-/// The first row of the item at `index`, with a rule after a pause longer
-/// than `gap_ms`.
-fn ruleOf(arena: std.mem.Allocator, transcript: *transcripts.Transcript, index: usize, gap_ms: i64) ![]const u8 {
+/// The surface of the item at `index` at width 20, with a rule after a pause
+/// longer than `gap_ms`.
+fn dividerSurfaceOf(
+    arena: std.mem.Allocator,
+    transcript: *transcripts.Transcript,
+    index: usize,
+    gap_ms: i64,
+    decorations: bool,
+) !vxfw.Surface {
     const builder: Builder = .{
         .transcript = transcript,
         .arena = arena,
         .places = try transcript.places(arena),
         .dividers = try dividers(arena, transcript, gap_ms, local_time.utc),
         .zone = local_time.utc,
+        .decorations = decorations,
     };
     const source = builder.source();
-    const surface = try source.builder.buildFn(source.builder.userdata, index, 0).?.draw(context(arena, 20));
-    return std.mem.trimEnd(u8, try rowOf(arena, surface, 0), " ");
+    return source.builder.buildFn(source.builder.userdata, index, 0).?.draw(context(arena, 20));
 }
 
-test "a prompt long after the item above it has a rule with its time on its separator row" {
+fn ruleOf(arena: std.mem.Allocator, transcript: *transcripts.Transcript, index: usize, gap_ms: i64) ![]const u8 {
+    const surface = try dividerSurfaceOf(arena, transcript, index, gap_ms, true);
+    const row: u16 = if (surface.size.height >= 4) 1 else 0;
+    return std.mem.trimEnd(u8, try rowOf(arena, surface, row), " ");
+}
+
+test "a prompt long after the item above it has a centered rule padded by blank rows" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1032,11 +1052,23 @@ test "a prompt long after the item above it has a rule with its time on its sepa
     defer transcript.deinit();
     try pause(testing.allocator, &transcript, 20 * std.time.ms_per_min);
 
+    const surface = try dividerSurfaceOf(arena, &transcript, 1, 15 * std.time.ms_per_min, true);
+    try testing.expectEqual(4, surface.size.height);
+    try testing.expectEqualStrings("", std.mem.trimEnd(u8, try rowOf(arena, surface, 0), " "));
     try testing.expectEqualStrings(
-        "\u{2500}\u{2500} 14:20 " ++ "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}" ++
-            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}",
-        try ruleOf(arena, &transcript, 1, 15 * std.time.ms_per_min),
+        "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500} 14:20 " ++
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}",
+        std.mem.trimEnd(u8, try rowOf(arena, surface, 1), " "),
     );
+    try testing.expectEqualStrings("", std.mem.trimEnd(u8, try rowOf(arena, surface, 2), " "));
+    try testing.expectEqualStrings("\u{25b6} two", std.mem.trimEnd(u8, try rowOf(arena, surface, 3), " "));
+
+    // Without decorations (for selection mapping), the prompt stays at the same row.
+    const plain = try dividerSurfaceOf(arena, &transcript, 1, 15 * std.time.ms_per_min, false);
+    try testing.expectEqual(4, plain.size.height);
+    try testing.expectEqualStrings("", std.mem.trimEnd(u8, try rowOf(arena, plain, 1), " "));
+    try testing.expectEqualStrings("\u{25b6} two", std.mem.trimEnd(u8, try rowOf(arena, plain, 3), " "));
+
     try testing.expectEqualStrings("", try ruleOf(arena, &transcript, 1, 0));
     try testing.expectEqualStrings("\u{25b6} one", try ruleOf(arena, &transcript, 0, 15 * std.time.ms_per_min));
 }
@@ -1070,7 +1102,7 @@ test "a rule after a day changed shows the date" {
     try pause(testing.allocator, &transcript, 10 * std.time.ms_per_hour + 30 * std.time.ms_per_min);
 
     try testing.expectEqualStrings(
-        "\u{2500}\u{2500} 2026-12-01 00:30",
+        "\u{2500} 2026-12-01 00:30 \u{2500}",
         try ruleOf(arena, &transcript, 1, 15 * std.time.ms_per_min),
     );
 }
