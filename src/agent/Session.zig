@@ -134,7 +134,7 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
     agent.* = try options.agent.dupe(memory);
     self.agent = agent;
     try self.assignId();
-    try self.addPrompt(try gpa.dupe(u8, options.task));
+    try self.addPrompt(try gpa.dupe(u8, options.task), self.clock());
     core.status_lock.lockUncancelable(core.io);
     defer core.status_lock.unlock(core.io);
     try core.sessions.append(gpa, self);
@@ -277,6 +277,11 @@ pub fn send(self: *const Session, message: protocol.Message) void {
     if (!out.send(message)) message.deinit(self.core.gpa);
 }
 
+/// The current time in Unix milliseconds.
+fn clock(self: *const Session) i64 {
+    return std.Io.Clock.real.now(self.core.io).toMilliseconds();
+}
+
 fn sendNotice(self: *const Session, kind: Notice.Kind, text: []const u8) void {
     // A provider detail can hold server text that is not UTF-8, or end inside a code point.
     const copy = self.core.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return;
@@ -320,19 +325,20 @@ pub fn addEvent(self: *Session, given: provider.Event) !void {
     if (self.recorder()) |journal| self.keep(journal.event(event.source, event.text));
 }
 
-/// Adds a prompt of the user and takes ownership of it.
-pub fn addPrompt(self: *Session, prompt: []const u8) !void {
+/// Adds a prompt of the user and takes ownership of it. `time` is in Unix
+/// milliseconds.
+pub fn addPrompt(self: *Session, prompt: []const u8, time: i64) !void {
     self.history.append(self.core.gpa, .{ .user = prompt }) catch |err| {
         self.core.gpa.free(prompt);
         return err;
     };
-    if (self.recorder()) |journal| self.keep(journal.user(prompt));
+    if (self.recorder()) |journal| self.keep(journal.user(prompt, time));
 }
 
 /// Adds prompts of the user in order and takes ownership of them.
-pub fn addPrompts(self: *Session, prompts: []const []const u8) !void {
+pub fn addPrompts(self: *Session, prompts: []const []const u8, time: i64) !void {
     for (prompts, 0..) |prompt, index| {
-        self.addPrompt(prompt) catch |err| {
+        self.addPrompt(prompt, time) catch |err| {
             for (prompts[index + 1 ..]) |rest| self.core.gpa.free(rest);
             return err;
         };
@@ -584,7 +590,9 @@ fn keepReply(self: *Session, ctx: *RunContext) !void {
     };
     stream.state = null;
     self.history.appendAssumeCapacity(.{ .assistant = answer });
-    if (self.recorder()) |journal| self.keep(journal.assistant(ctx.now.name, answer, stream.shown.items));
+    if (self.recorder()) |journal| self.keep(
+        journal.assistant(ctx.now.name, answer, stream.shown.items, stream.time orelse self.clock()),
+    );
     stream.kept_calls = calls;
     stream.hidden = try hiddenCalls(stream.arena.allocator(), calls, stream.shown.items);
 }
@@ -599,7 +607,9 @@ fn keepText(self: *Session, ctx: *RunContext) !void {
     try self.history.ensureUnusedCapacity(gpa, 1);
     const answer: provider.Assistant = .{ .text = try stream.text.toOwnedSlice(gpa), .tool_calls = &.{} };
     self.history.appendAssumeCapacity(.{ .assistant = answer });
-    if (self.recorder()) |journal| self.keep(journal.assistant(ctx.now.name, answer, &.{}));
+    if (self.recorder()) |journal| self.keep(
+        journal.assistant(ctx.now.name, answer, &.{}, stream.time orelse self.clock()),
+    );
 }
 
 fn waitRetry(self: *Session, ctx: *const RunContext, attempt: u8) void {
@@ -1162,6 +1172,7 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
                     images,
                     .{},
                     .{ .text = text },
+                    self.clock(),
                 ),
             );
         }
@@ -1185,6 +1196,7 @@ fn dropShown(self: *Session, stream: *const Stream) void {
             .is_error = true,
             .summary = .{ .text = text },
             .expanded = .{},
+            .time = self.clock(),
         } });
     }
 }
@@ -1203,8 +1215,9 @@ fn showResult(
     const summary: Block = try .init(gpa, result.summary);
     errdefer summary.deinit(gpa);
     const expanded: Block = try .init(gpa, result.expanded);
+    const time = self.clock();
     if (self.recorder()) |journal| self.keep(
-        journal.toolResult(call_id, result.is_error, text, result.images, summary, expanded),
+        journal.toolResult(call_id, result.is_error, text, result.images, summary, expanded, time),
     );
     const message: protocol.Message = .{
         .tool_result = .{
@@ -1212,6 +1225,7 @@ fn showResult(
             .is_error = result.is_error,
             .summary = summary,
             .expanded = expanded,
+            .time = time,
         },
     };
     if (self.hides(stream, call_id)) return message.deinit(gpa);
@@ -1230,6 +1244,9 @@ pub const Stream = struct {
     shown: std.ArrayList(?Journal.Assistant.Shown) = .empty,
     arena: std.heap.ArenaAllocator,
     usage: ?provider.Usage = null,
+    /// When the reply started, in Unix milliseconds. Null until its first
+    /// text, thinking or call.
+    time: ?i64 = null,
     /// The full name of the model that is asked.
     model: []const u8,
     state: ?provider.State = null,
@@ -1277,12 +1294,18 @@ pub const Stream = struct {
         self.state = kept;
     }
 
+    fn begin(self: *Stream) void {
+        if (self.time != null) return;
+        trace.mark("agent.first_token");
+        const time = self.session.clock();
+        self.time = time;
+        self.session.send(.{ .reply_start = .{ .time = time } });
+    }
+
     fn onText(ctx: *anyopaque, delta: []const u8) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         const gpa = self.session.core.gpa;
-        if (self.text.items.len == 0 and self.thinking.items.len == 0) {
-            trace.mark("agent.first_token");
-        }
+        self.begin();
         self.text.appendSlice(gpa, delta) catch return self.failOutOfMemory();
         const copy = gpa.dupe(u8, delta) catch return;
         self.session.send(.{ .text_delta = copy });
@@ -1291,9 +1314,7 @@ pub const Stream = struct {
     fn onThinking(ctx: *anyopaque, delta: []const u8) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         const gpa = self.session.core.gpa;
-        if (self.text.items.len == 0 and self.thinking.items.len == 0) {
-            trace.mark("agent.first_token");
-        }
+        self.begin();
         self.thinking.appendSlice(gpa, delta) catch return self.failOutOfMemory();
         const copy = gpa.dupe(u8, delta) catch return;
         self.session.send(.{ .thinking_delta = copy });
@@ -1302,6 +1323,7 @@ pub const Stream = struct {
     fn onCall(ctx: *anyopaque, call: ToolCall) void {
         const self: *Stream = @ptrCast(@alignCast(ctx));
         const gpa = self.session.core.gpa;
+        self.begin();
         const owned = call.dupe(gpa) catch return self.failOutOfMemory();
         self.calls.append(gpa, owned) catch {
             owned.deinit(gpa);

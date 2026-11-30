@@ -458,7 +458,7 @@ test "an outbox over its limit keeps the client's state and reports stale only w
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 16, reports.report());
     outbox.put(.resync, .exempt);
-    outbox.put(.{ .user_message = dupe("state") }, .exempt);
+    outbox.put(.{ .user_message = .{ .text = dupe("state"), .time = 0 } }, .exempt);
     const failure: protocol.Response.Error = .{ .code = .detached, .message = dupe(&@as([32]u8, @splat('e'))) };
     outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .err = failure } } }, .limited);
     outbox.close();
@@ -469,7 +469,7 @@ test "an outbox over its limit keeps the client's state and reports stale only w
     const events = log.events.items;
     try testing.expectEqual(3, events.len);
     try testing.expect(events[0] == .resync);
-    try testing.expectEqualStrings("state", events[1].user_message);
+    try testing.expectEqualStrings("state", events[1].user_message.text);
     try testing.expect(events[2] == .response);
     try testing.expectEqual(0, reports.news.items.len);
 }
@@ -520,11 +520,11 @@ test "an outbox gives up on a client once what it cannot drop passes a hard limi
     var sent: u32 = 0;
     while (!outbox.gave_up and sent < 2_000) : (sent += 1) {
         outbox.put(.{ .response = .{ .id = sent, .outcome = .{ .result = .submit } } }, .limited);
-        outbox.put(.{ .user_message = dupe("a prompt from the replay") }, .exempt);
+        outbox.put(.{ .user_message = .{ .text = dupe("a prompt from the replay"), .time = 0 } }, .exempt);
     }
     try testing.expect(outbox.gave_up);
     try testing.expectEqual(0, outbox.entries.items.len);
-    outbox.put(.{ .user_message = dupe("after") }, .exempt);
+    outbox.put(.{ .user_message = .{ .text = dupe("after"), .time = 0 } }, .exempt);
     try testing.expectEqual(0, outbox.entries.items.len);
     outbox.mark();
     var writer = try testing.io.concurrent(write, .{outbox});

@@ -585,12 +585,15 @@ pub const Agent = struct {
 };
 
 const Streaming = struct {
+    /// The time of the reply's `reply_start`.
+    time: ?i64 = null,
     thinking: std.ArrayList(u8) = .empty,
     text: std.ArrayList(u8) = .empty,
     /// `tool_call` messages.
     calls: std.ArrayList(protocol.Message) = .empty,
 
     fn clear(self: *Streaming, gpa: Allocator) void {
+        self.time = null;
         self.thinking.clearRetainingCapacity();
         self.text.clearRetainingCapacity();
         for (self.calls.items) |call| call.deinit(gpa);
@@ -1137,6 +1140,7 @@ fn keep(self: *Loop, agent: *Agent, message: protocol.Message) void {
     const gpa = self.core.gpa;
     const streaming = &agent.streaming;
     switch (message) {
+        .reply_start => |reply| streaming.time = reply.time,
         .thinking_delta => |delta| streaming.thinking.appendSlice(gpa, delta) catch return,
         .text_delta => |delta| streaming.text.appendSlice(gpa, delta) catch return,
         .tool_call => |call| {
@@ -1154,7 +1158,7 @@ fn keep(self: *Loop, agent: *Agent, message: protocol.Message) void {
 fn reachesUis(agent: *const Agent, kind: std.meta.Tag(protocol.Message)) bool {
     if (agent.parent == null) return true;
     return switch (kind) {
-        .text_delta, .thinking_delta, .user_message => false,
+        .reply_start, .text_delta, .thinking_delta, .user_message => false,
         else => true,
     };
 }
@@ -1644,6 +1648,7 @@ fn replay(self: *Loop) void {
         self.send(.{ .event = copy });
     }
     const streaming = &self.shownRoot().streaming;
+    if (streaming.time) |time| self.send(.{ .reply_start = .{ .time = time } });
     if (streaming.thinking.items.len > 0) {
         self.send(.{ .thinking_delta = gpa.dupe(u8, streaming.thinking.items) catch return });
     }
@@ -1679,8 +1684,9 @@ fn replayFile(self: *Loop) !void {
     const file = (try core.readEarlier(arena)) orelse return;
     var hidden: std.ArrayList([]const u8) = .empty;
     for (file.path) |record| switch (record) {
-        .user => |user| self.send(.{ .user_message = try gpa.dupe(u8, user.text) }),
+        .user => |user| self.send(.{ .user_message = .{ .text = try gpa.dupe(u8, user.text), .time = user.time } }),
         .assistant => |assistant| {
+            self.send(.{ .reply_start = .{ .time = assistant.time } });
             if (assistant.thinking.len > 0) self.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
             if (assistant.text.len > 0) self.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
             for (assistant.calls) |call| {
@@ -1708,6 +1714,7 @@ fn replayFile(self: *Loop) !void {
                 .is_error = result.is_error,
                 .summary = result.summary,
                 .expanded = result.expanded,
+                .time = result.time,
             }) });
         },
         .event => |event| self.send(
@@ -1939,7 +1946,7 @@ fn addInput(self: *Loop, agent: *Agent, prompts: Core.Prompts) !void {
         for (prompts.items()) |prompt| self.core.gpa.free(prompt);
         return err;
     };
-    try agent.session.?.addPrompts(prompts.items());
+    try agent.session.?.addPrompts(prompts.items(), prompts.time);
 }
 
 /// Adds the events that wait for `agent` to its session's history.
@@ -2142,7 +2149,8 @@ fn execute(self: *Loop, agent: *Agent, commands: []const Run.Command) ?Step {
         .add_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
             if (!agent.abort.isSet()) {
-                agent.session.?.addPrompts(self.takeQueued(agent).items()) catch return .{ .next = .out_of_memory };
+                const taken = self.takeQueued(agent);
+                agent.session.?.addPrompts(taken.items(), taken.time) catch return .{ .next = .out_of_memory };
             }
         },
         .add_events => self.addEvents(agent) catch return .{ .next = .out_of_memory },
@@ -2444,7 +2452,8 @@ fn askBeforeEnd(self: *Loop, agent: *Agent) bool {
 /// Continues the run of `agent` with the prompts of `before_run_end` hooks,
 /// or with the input that waits. Ends the run when there is none. Takes
 /// ownership of `prompts`.
-fn continueWith(self: *Loop, agent: *Agent, prompts: Core.Prompts) void {
+fn continueWith(self: *Loop, agent: *Agent, given: Core.Prompts) void {
+    var prompts = given;
     const gpa = self.core.gpa;
     if (prompts.len == 0 or !self.mayRunAgain(agent)) {
         for (prompts.items()) |prompt| gpa.free(prompt);
@@ -2453,9 +2462,10 @@ fn continueWith(self: *Loop, agent: *Agent, prompts: Core.Prompts) void {
     }
 
     agent.continues += 1;
+    prompts.time = self.clock();
     if (reachesUis(agent, .user_message)) for (prompts.items()) |prompt| {
         const shown = gpa.dupe(u8, prompt) catch continue;
-        self.send(.{ .user_message = shown });
+        self.send(.{ .user_message = .{ .text = shown, .time = prompts.time } });
     };
     self.startRun(agent, prompts, true);
 }
@@ -2476,6 +2486,11 @@ fn sendOwn(ctx: *anyopaque, message: protocol.Message) bool {
     self.observe(message);
     self.send(message);
     return true;
+}
+
+/// The current time in Unix milliseconds.
+fn clock(self: *const Loop) i64 {
+    return std.Io.Clock.real.now(self.core.io).toMilliseconds();
 }
 
 /// Whether the UIs view the tree of `agent`.
@@ -2545,11 +2560,14 @@ fn submit(self: *Loop, reply: Reply, prompt: []const u8) void {
 /// Drains all queued prompts and sends `prompt_start` for each.
 fn takeQueued(self: *Loop, agent: *Agent) Core.Prompts {
     if (agent.queued.items.len == 0) return .{};
-    var taken: Core.Prompts = .{ .len = agent.queued.items.len };
+    var taken: Core.Prompts = .{ .len = agent.queued.items.len, .time = self.clock() };
     @memcpy(taken.buffer[0..taken.len], agent.queued.items);
     agent.queued.clearRetainingCapacity();
     agent.continues = 0;
-    for (taken.items()) |prompt| self.send(.{ .prompt_start = self.core.gpa.dupe(u8, prompt) catch "" });
+    for (taken.items()) |prompt| {
+        const text = self.core.gpa.dupe(u8, prompt) catch "";
+        self.send(.{ .prompt_start = .{ .text = text, .time = taken.time } });
+    }
     self.publish();
     return taken;
 }

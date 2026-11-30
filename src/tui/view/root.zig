@@ -862,12 +862,15 @@ const Draw = struct {
 
     fn user(self: *Draw, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
-        self.transcript.items.append(testing.allocator, .{ .user = copy }) catch unreachable;
+        self.transcript.items.append(testing.allocator, .{ .user = .{ .text = copy, .time = 0 } }) catch unreachable;
     }
 
     fn assistant(self: *Draw, text: []const u8) void {
         const copy = testing.allocator.dupe(u8, text) catch unreachable;
-        self.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(copy) }) catch unreachable;
+        self.transcript.items.append(
+            testing.allocator,
+            .{ .assistant = .{ .text = .fromOwnedSlice(copy) } },
+        ) catch unreachable;
     }
 
     fn thinking(self: *Draw, text: []const u8) void {
@@ -1088,7 +1091,7 @@ test "a drawn item shows its changes in the next frame" {
     try draw_state.redraw();
 
     draw_state.transcript.toggleItem(0);
-    try draw_state.transcript.items.items[1].assistant.appendSlice(testing.allocator, "ng");
+    try draw_state.transcript.items.items[1].assistant.text.appendSlice(testing.allocator, "ng");
     try draw_state.redraw();
 
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  \u{2502} hi "));
@@ -1100,6 +1103,7 @@ test "a drawn item shows its changes in the next frame" {
         .is_error = false,
         .summary = try .init(testing.allocator, &.{.{ .text = "4.56s" }}),
         .expanded = try .init(testing.allocator, &.{.{ .text = "ho" }}),
+        .time = 0,
     } });
     try draw_state.redraw();
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  \u{2502} ho "));

@@ -910,7 +910,7 @@ pub const Tui = struct {
                         if (self.queued.items.len > 0) self.gpa.free(self.queued.orderedRemove(0));
                         self.transcript.release();
                         self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
-                            self.gpa.free(prompt);
+                            self.gpa.free(prompt.text);
                             return err;
                         };
                         self.view.toBottom();
@@ -949,7 +949,7 @@ pub const Tui = struct {
                     .user_message => |prompt| {
                         self.transcript.release();
                         self.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
-                            self.gpa.free(prompt);
+                            self.gpa.free(prompt.text);
                             return err;
                         };
                     },
@@ -1021,6 +1021,7 @@ pub const Tui = struct {
                             if (items[at] == .tool and items[at].tool.id.ptr == id) break self.view.inserted(at);
                         }
                     },
+                    .reply_start => self.transcript.apply(update),
                     .text_delta,
                     .thinking_delta,
                     .stream_discard,
@@ -3610,6 +3611,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
                 .is_error = false,
                 .summary = try .init(gpa, &.{}),
                 .expanded = try .init(gpa, &.{}),
+                .time = 0,
             },
         },
     );
@@ -3805,7 +3807,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     try harness.apply(.{ .queued_prompt = try dupe("first") });
     try harness.respond(.ok);
     try harness.startRun();
-    try harness.apply(.{ .prompt_start = try dupe("first") });
+    try harness.apply(.{ .prompt_start = .{ .text = try dupe("first"), .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("one") });
     try tui.editor.insert("second");
     try harness.key(vaxis.Key.enter);
@@ -3817,7 +3819,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     try testing.expect(tui.editor.isEmpty());
     try testing.expectEqual(@as(usize, 1), tui.queued.items.len);
     try testing.expectEqualStrings("second", tui.queued.items[0]);
-    try testing.expectEqualStrings("first", tui.transcript.items.items[0].user);
+    try testing.expectEqualStrings("first", tui.transcript.items.items[0].user.text);
     try testing.expectEqual(@as(usize, 2), tui.transcript.items.items.len);
 
     var screen: Fixture = undefined;
@@ -3831,11 +3833,11 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     while (!std.mem.startsWith(u8, try screen.row(reply, arena_state.allocator()), "\u{25b6} one")) reply += 1;
     try testing.expect(reply < line);
 
-    try harness.apply(.{ .prompt_start = try dupe("second") });
+    try harness.apply(.{ .prompt_start = .{ .text = try dupe("second"), .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("two") });
     try harness.endRun();
     try testing.expectEqual(@as(usize, 0), tui.queued.items.len);
-    try testing.expectEqualStrings("second", tui.transcript.items.items[2].user);
+    try testing.expectEqualStrings("second", tui.transcript.items.items[2].user.text);
 }
 
 test "a prompt that the core has no room or no model for goes back to the editor with a notice" {
@@ -4030,11 +4032,11 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try testing.expectEqualStrings("next", tui.session.?.model);
     try testing.expectEqual(1, next.count(.subscribe));
     try harness.apply(.replay_start);
-    try harness.apply(.{ .user_message = try dupe("earlier") });
+    try harness.apply(.{ .user_message = .{ .text = try dupe("earlier"), .time = 0 } });
     try harness.apply(.replay_end);
     const items = tui.transcript.items.items;
     try testing.expectEqual(3, items.len);
-    try testing.expectEqualStrings("earlier", items[0].user);
+    try testing.expectEqualStrings("earlier", items[0].user.text);
     try testing.expectEqualStrings("the core stopped: warning: low\nerror: boom", items[1].notice.text);
     try testing.expectEqualStrings("the conversation above is what the session file recorded", items[2].notice.text);
     try testing.expectEqualStrings("one\n\ntwo\n\ndraft", tui.editor.slice());
@@ -4251,9 +4253,9 @@ test "a resync replay takes the place of the transcript and shows each prompt" {
     try harness.apply(.resync);
     try harness.apply(.replay_start);
     try testing.expectEqual(0, tui.transcript.items.items.len);
-    try harness.apply(.{ .user_message = try dupe("go") });
+    try harness.apply(.{ .user_message = .{ .text = try dupe("go"), .time = 10 } });
     try harness.apply(.{ .text_delta = try dupe("done") });
-    try harness.apply(.{ .user_message = try dupe("more") });
+    try harness.apply(.{ .user_message = .{ .text = try dupe("more"), .time = 20 } });
     try testing.expect(!tui.needsFrame());
     try harness.key(vaxis.Key.down);
     try testing.expect(!tui.needsFrame());
@@ -4262,9 +4264,11 @@ test "a resync replay takes the place of the transcript and shows each prompt" {
 
     const items = tui.transcript.items.items;
     try testing.expectEqual(3, items.len);
-    try testing.expectEqualStrings("go", items[0].user);
-    try testing.expectEqualStrings("done", items[1].assistant.items);
-    try testing.expectEqualStrings("more", items[2].user);
+    try testing.expectEqualStrings("go", items[0].user.text);
+    try testing.expectEqualStrings("done", items[1].assistant.text.items);
+    try testing.expectEqualStrings("more", items[2].user.text);
+    try testing.expectEqual(10, items[0].user.time);
+    try testing.expectEqual(20, items[2].user.time);
 }
 
 test "a resync clears stale usage from the footer while later usage restores it" {
@@ -4313,7 +4317,7 @@ test "a replay brings back the prompts that wait and the run that goes on" {
 
     try harness.apply(.resync);
     try harness.apply(.replay_start);
-    try harness.apply(.{ .user_message = try dupe("go") });
+    try harness.apply(.{ .user_message = .{ .text = try dupe("go"), .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("par") });
     try harness.apply(.{ .queued_prompt = try dupe("next") });
     try harness.startRun();
@@ -4323,10 +4327,10 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try testing.expectEqualStrings("next", tui.queued.items[0]);
     try testing.expect(tui.view.working);
     try testing.expectEqualStrings("draft", tui.editor.slice());
-    try harness.apply(.{ .prompt_start = try dupe("next") });
+    try harness.apply(.{ .prompt_start = .{ .text = try dupe("next"), .time = 0 } });
     const items = tui.transcript.items.items;
     try testing.expectEqual(3, items.len);
-    try testing.expectEqualStrings("next", items[2].user);
+    try testing.expectEqualStrings("next", items[2].user.text);
 }
 
 test "responses match requests by id out of order and ignore unknown ids" {
@@ -4664,7 +4668,7 @@ test "the selection stays on its items when a nested call comes in before them" 
     try appendTool(tui);
     try tui.transcript.items.append(
         testing.allocator,
-        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, "reply")) },
+        .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "reply")) } },
     );
     var screen: Fixture = undefined;
     try screen.init(12, 40);
@@ -4775,7 +4779,7 @@ test "a drag of the scrollbar's thumb scrolls the transcript and stops it follow
     defer tui.deinit();
     for (0..30) |index| {
         const text = try testing.allocator.print("reply {d}", .{index});
-        try tui.transcript.items.append(testing.allocator, .{ .assistant = .fromOwnedSlice(text) });
+        try tui.transcript.items.append(testing.allocator, .{ .assistant = .{ .text = .fromOwnedSlice(text) } });
     }
     var screen: Fixture = undefined;
     try screen.init(12, 40);
@@ -4806,7 +4810,7 @@ test "the wheel scrolls the transcript" {
     const lines = "0  \n1  \n2  \n3  \n4  \n5  \n6  \n7  \n8  \n9  \n10  \n11  \n12  \n13  \n14  \n15";
     try tui.transcript.items.append(
         testing.allocator,
-        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) },
+        .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) } },
     );
     var screen: Fixture = undefined;
     try screen.init(12, 40);
@@ -4841,7 +4845,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     const lines = "0  \n1  \n2  \n3  \n4  \n5  \n6  \n7  \n8  \n9  \n10  \n11  \n12  \n13  \n14  \n15";
     try tui.transcript.items.append(
         testing.allocator,
-        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) },
+        .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) } },
     );
     try tui.transcript.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
@@ -5011,7 +5015,7 @@ fn selectReply(tui: *Tui, screen: *Fixture) !void {
     const md = "First **bold** line\r\n\r\nSecond `code` line";
     try tui.transcript.items.append(
         testing.allocator,
-        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, md)) },
+        .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, md)) } },
     );
     try tui.draw(screen.win);
     _ = try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } });
@@ -5086,7 +5090,7 @@ test "copy_to_prompt expands tabs in quoted text" {
     const md = "```go\n\tfmt.Println()\n```";
     try tui.transcript.items.append(
         testing.allocator,
-        .{ .assistant = .fromOwnedSlice(try testing.allocator.dupe(u8, md)) },
+        .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, md)) } },
     );
     try tui.draw(screen.win);
     _ = try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } });

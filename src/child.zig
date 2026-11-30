@@ -1136,8 +1136,9 @@ test "the built jig restarts into a new core that goes on with the session and s
     try testing.expectEqualStrings("fake/fake", after[0].response.outcome.result.attach.session.model);
     try testing.expectEqual(.response, std.meta.activeTag(after[1]));
     try testing.expectEqual(.replay_start, std.meta.activeTag(after[2]));
-    try testing.expectEqualStrings("ping", after[3].user_message);
-    try testing.expectEqualStrings("pong", after[4].text_delta);
+    try testing.expectEqualStrings("ping", after[3].user_message.text);
+    try testing.expectEqual(.reply_start, std.meta.activeTag(after[4]));
+    try testing.expectEqualStrings("pong", after[5].text_delta);
 
     try testing.expect(
         core.send(

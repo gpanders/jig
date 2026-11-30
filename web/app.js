@@ -327,10 +327,10 @@ function handle(message) {
   switch (message.method) {
     case "resync": clearTranscript(); break;
     case "subscription_end": clearTranscript(); subscribe(); break;
-    case "replay_start": case "replay_end": case "bindings": break;
-    case "user_message": user(params); break;
+    case "replay_start": case "replay_end": case "reply_start": case "bindings": break;
+    case "user_message": user(params.text); break;
     case "queued_prompt": queued.push(params); renderQueue(); break;
-    case "prompt_start": queued.shift(); user(params); renderQueue(); break;
+    case "prompt_start": queued.shift(); user(params.text); renderQueue(); break;
     case "prompts_returned":
       queued.splice(0, params.count);
       renderQueue();

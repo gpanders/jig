@@ -124,6 +124,7 @@ pub fn wireEncode(h: *Harness) !Result {
             .is_error = false,
             .summary = .{ .text = "a result" },
             .expanded = .{ .text = text, .runs = runs },
+            .time = 0,
         } },
         .buffer = buffer,
     };
@@ -150,6 +151,7 @@ pub fn wireDecode(h: *Harness) !Result {
         .is_error = false,
         .summary = .{ .text = "a result" },
         .expanded = .{ .text = text },
+        .time = 0,
     } };
     var encoding: std.Io.Writer.Allocating = .init(h.setup);
     defer encoding.deinit();
@@ -357,11 +359,11 @@ fn writeSession(h: *Harness, dir: std.Io.Dir, bytes: usize) !void {
     while (written < bytes) : (turn += 1) {
         var id_buffer: [16]u8 = undefined;
         const call_id = try std.mem.print(&id_buffer, "call-{d}", .{turn});
-        try file.user("a question about the code");
+        try file.user("a question about the code", 0);
         try file.assistant(model, .{
             .text = "an answer",
             .tool_calls = &.{.{ .id = call_id, .name = "read", .args_json = "{\"path\":\"a\"}" }},
-        }, &.{});
+        }, &.{}, 0);
         try file.toolResult(
             call_id,
             false,
@@ -369,6 +371,7 @@ fn writeSession(h: *Harness, dir: std.Io.Dir, bytes: usize) !void {
             &.{},
             .{ .text = "a result" },
             .{ .text = text },
+            0,
         );
         written += text.len * 2;
     }

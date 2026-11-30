@@ -580,7 +580,8 @@ test "every message is one line and reads back as the same message" {
         .{ .response = .{ .id = 3, .outcome = .{ .err = .{ .code = .already_attached } } } },
         .{ .response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy, .message = tricky } } } },
         .replay_start,
-        .{ .user_message = tricky },
+        .{ .user_message = .{ .text = tricky, .time = 1_794_000_000_000 } },
+        .{ .reply_start = .{ .time = 1_794_000_000_001 } },
         .replay_end,
         .resync,
         .{ .response = .{ .id = std.math.maxInt(protocol.RequestId), .outcome = .{ .result = .interrupt } } },
@@ -607,6 +608,7 @@ test "every message is one line and reads back as the same message" {
                 .is_error = true,
                 .summary = .{ .text = "short" },
                 .expanded = block,
+                .time = 1_794_000_000_456,
             },
         },
         .{ .notice = .{ .kind = .err, .text = tricky } },
@@ -651,7 +653,7 @@ test "every message is one line and reads back as the same message" {
         .{ .agent_start = .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "" } },
         .{ .agent_end = "s/2" },
         .{ .stream_discard = .{ .text = 12, .thinking = 7 } },
-        .{ .prompt_start = "one" },
+        .{ .prompt_start = .{ .text = "one", .time = -1 } },
         .{ .subscription_end = "20260102T030405-0123abcd" },
         .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
     };
@@ -907,7 +909,7 @@ test "a failed allocation while a message is read leaks nothing" {
 
     const block: protocol.Block = .{ .text = "ab", .runs = &.{.{ .start = 0, .len = 2, .style = .{} }} };
     const messages = [_]Message{
-        .{ .tool_result = .{ .call_id = "call-1", .is_error = false, .summary = block, .expanded = block } },
+        .{ .tool_result = .{ .call_id = "call-1", .is_error = false, .summary = block, .expanded = block, .time = 0 } },
         .{
             .response = .{
                 .id = 1,

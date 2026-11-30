@@ -21,6 +21,9 @@ pub const ToolResult = struct {
     summary: protocol.Block = .{},
     /// When the call started to run, in Unix milliseconds. Null until it starts.
     started_ms: ?i64 = null,
+    /// When the call's result was recorded, in Unix milliseconds. Null until
+    /// it ends.
+    ended_ms: ?i64 = null,
     /// Interactive actions available while the call runs (empty once finished).
     actions: []const protocol.Action = &.{},
     expanded: protocol.Block = .{},
@@ -81,6 +84,9 @@ pub const Transcript = struct {
     /// Events and notices that came while the text at the end grew. They
     /// show when the next item starts or the run ends, so a reply is not cut.
     held: std.ArrayList(Item) = .empty,
+    /// The time of the latest `reply_start`, in Unix milliseconds. The
+    /// reply's text and thinking items get it.
+    reply_time: i64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) Transcript {
         return .{ .gpa = gpa };
@@ -129,7 +135,8 @@ pub const Transcript = struct {
 
     pub fn apply(self: *Transcript, event: protocol.Message) void {
         switch (event) {
-            .text_delta => |text| self.appendText(.assistant, text),
+            .reply_start => |reply| self.reply_time = reply.time,
+            .text_delta => |text| self.appendText(text),
             .thinking_delta => |text| self.appendThinking(text),
             .stream_discard => |discard| self.discardStream(discard.text, discard.thinking),
             .tool_call => |call| {
@@ -172,6 +179,7 @@ pub const Transcript = struct {
                 tool.summary.deinit(self.gpa);
                 tool.expanded.deinit(self.gpa);
                 tool.state = if (result.is_error) .failed else .ok;
+                tool.ended_ms = result.time;
                 tool.summary = result.summary;
                 tool.expanded = result.expanded;
             },
@@ -223,16 +231,16 @@ pub const Transcript = struct {
         return index;
     }
 
-    fn appendText(self: *Transcript, comptime tag: std.meta.Tag(Item), text: []const u8) void {
+    fn appendText(self: *Transcript, text: []const u8) void {
         defer self.gpa.free(text);
         const items = self.items.items;
-        if (items.len == 0 or std.meta.activeTag(items[items.len - 1]) != tag) {
+        if (items.len == 0 or items[items.len - 1] != .assistant) {
             self.release();
-            self.items.append(self.gpa, @unionInit(Item, @tagName(tag), .empty)) catch return;
+            self.items.append(self.gpa, .{ .assistant = .{ .time = self.reply_time } }) catch return;
         }
         const last = &self.items.items[self.items.items.len - 1];
         // ziglint-ignore: Z026
-        @field(last, @tagName(tag)).appendSlice(self.gpa, text) catch {};
+        last.assistant.text.appendSlice(self.gpa, text) catch {};
     }
 
     fn appendThinking(self: *Transcript, text: []const u8) void {
@@ -240,7 +248,8 @@ pub const Transcript = struct {
         const items = self.items.items;
         if (items.len == 0 or items[items.len - 1] != .thinking) {
             self.release();
-            self.items.append(self.gpa, .{ .thinking = .{ .open = self.thinking == .expanded } }) catch return;
+            const thinking: Thinking = .{ .open = self.thinking == .expanded, .time = self.reply_time };
+            self.items.append(self.gpa, .{ .thinking = thinking }) catch return;
         }
         const last = &self.items.items[self.items.items.len - 1];
         // ziglint-ignore: Z026
@@ -254,7 +263,8 @@ pub const Transcript = struct {
         while ((rem_text > 0 or rem_thinking > 0) and i > 0) {
             i -= 1;
             switch (self.items.items[i]) {
-                .assistant => |*buf| {
+                .assistant => |*reply| {
+                    const buf = &reply.text;
                     if (rem_text == 0) continue;
                     const take = @min(rem_text, buf.items.len);
                     buf.shrinkRetainingCapacity(buf.items.len - take);
@@ -423,11 +433,19 @@ pub const Transcript = struct {
         text: std.ArrayList(u8) = .empty,
         /// Whether it shows in full or as one short label.
         open: bool,
+        /// When the reply started, in Unix milliseconds.
+        time: i64 = 0,
+    };
+
+    pub const Reply = struct {
+        text: std.ArrayList(u8) = .empty,
+        /// When the reply started, in Unix milliseconds.
+        time: i64 = 0,
     };
 
     pub const Item = union(enum) {
-        user: []const u8,
-        assistant: std.ArrayList(u8),
+        user: protocol.Prompt,
+        assistant: Reply,
         thinking: Thinking,
         tool: ToolResult,
         notice: protocol.Notice,
@@ -436,8 +454,8 @@ pub const Transcript = struct {
 
         fn deinit(self: Item, gpa: std.mem.Allocator) void {
             switch (self) {
-                .user => |text| gpa.free(text),
-                .assistant => |text| gpa.free(text.allocatedSlice()),
+                .user => |prompt| gpa.free(prompt.text),
+                .assistant => |reply| gpa.free(reply.text.allocatedSlice()),
                 .thinking => |thinking| gpa.free(thinking.text.allocatedSlice()),
                 .tool => |tool| {
                     gpa.free(tool.id);
@@ -492,7 +510,29 @@ fn makeResult(
         .is_error = is_error,
         .summary = try .init(gpa, &.{.{ .text = summary }}),
         .expanded = try .init(gpa, &.{.{ .text = expanded }}),
+        .time = 0,
     } };
+}
+
+test "a reply's items and a call's result keep the times that the core sent" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+    transcript.apply(.{ .reply_start = .{ .time = 20 } });
+    transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "hm") });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "ok") });
+    transcript.apply(try makeCall(gpa, "a"));
+    var result = try makeResult(gpa, "a", "done", "", false);
+    result.tool_result.time = 30;
+    transcript.apply(result);
+    transcript.apply(.{ .reply_start = .{ .time = 40 } });
+    transcript.apply(.{ .text_delta = try gpa.dupe(u8, "end") });
+
+    const items = transcript.items.items;
+    try testing.expectEqual(20, items[0].thinking.time);
+    try testing.expectEqual(20, items[1].assistant.time);
+    try testing.expectEqual(30, items[2].tool.ended_ms.?);
+    try testing.expectEqual(40, items[3].assistant.time);
 }
 
 test "text deltas join one assistant item" {
@@ -504,7 +544,7 @@ test "text deltas join one assistant item" {
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "ng") });
 
     try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
-    try testing.expectEqualStrings("pong", transcript.items.items[0].assistant.items);
+    try testing.expectEqualStrings("pong", transcript.items.items[0].assistant.text.items);
 }
 
 test "subagent calls nest after their parent call while other items append at end" {
@@ -533,7 +573,7 @@ test "subagent calls nest after their parent call while other items append at en
     try testing.expectEqualStrings("a/2", items[2].tool.id);
     try testing.expectEqualStrings("b", items[3].tool.id);
     try testing.expectEqualStrings("x/1", items[4].tool.id);
-    try testing.expectEqualStrings("done", items[5].assistant.items);
+    try testing.expectEqualStrings("done", items[5].assistant.text.items);
 }
 
 fn nestedCall(gpa: std.mem.Allocator, id: []const u8, parent: ?[]const u8) !protocol.Message {
@@ -631,7 +671,7 @@ test "thinking deltas join their own item" {
 
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "answer") });
     try testing.expectEqual(@as(usize, 2), transcript.items.items.len);
-    try testing.expectEqualStrings("answer", transcript.items.items[1].assistant.items);
+    try testing.expectEqualStrings("answer", transcript.items.items[1].assistant.text.items);
 }
 
 test "the thinking display sets every block and the blocks to come, and a click toggles one" {
@@ -796,7 +836,7 @@ test "an event or a notice during a reply shows after it, so the reply stays who
     transcript.apply(.{ .notice = .{ .kind = .info, .text = try gpa.dupe(u8, "retrying") } });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "- two") });
     try testing.expectEqual(1, transcript.items.items.len);
-    try testing.expectEqualStrings("- one\n- two", transcript.items.items[0].assistant.items);
+    try testing.expectEqualStrings("- one\n- two", transcript.items.items[0].assistant.text.items);
 
     transcript.setRunning(false);
     try testing.expectEqual(3, transcript.items.items.len);
@@ -810,21 +850,21 @@ test "stream_discard removes failed partial thinking and text without touching e
     defer transcript.deinit();
 
     transcript.setRunning(true);
-    try transcript.items.append(gpa, .{ .user = try gpa.dupe(u8, "hello") });
+    try transcript.items.append(gpa, .{ .user = .{ .text = try gpa.dupe(u8, "hello"), .time = 0 } });
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "partial thought") });
     transcript.apply(.{ .notice = .{ .kind = .info, .text = try gpa.dupe(u8, "mid-thought") } });
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "half reply") });
     transcript.apply(.{ .notice = .{ .kind = .info, .text = try gpa.dupe(u8, "held") } });
     transcript.apply(.{ .stream_discard = .{ .text = "half reply".len, .thinking = "partial thought".len } });
     try testing.expectEqual(@as(usize, 3), transcript.items.items.len);
-    try testing.expectEqualStrings("hello", transcript.items.items[0].user);
+    try testing.expectEqualStrings("hello", transcript.items.items[0].user.text);
     try testing.expectEqualStrings("mid-thought", transcript.items.items[1].notice.text);
     try testing.expectEqualStrings("held", transcript.items.items[2].notice.text);
 
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "full reply") });
     transcript.setRunning(false);
     try testing.expectEqual(@as(usize, 4), transcript.items.items.len);
-    try testing.expectEqualStrings("full reply", transcript.items.items[3].assistant.items);
+    try testing.expectEqualStrings("full reply", transcript.items.items[3].assistant.text.items);
 }
 
 test "a failed result marks the tool failed and notices are kept" {
@@ -877,7 +917,7 @@ test "toggling one item leaves the others alone" {
     try testing.expect(!transcript.items.items[2].tool.open);
 
     transcript.toggleItem(1);
-    try testing.expectEqualStrings("text", transcript.items.items[1].assistant.items);
+    try testing.expectEqualStrings("text", transcript.items.items[1].assistant.text.items);
     transcript.toggleItem(9);
 }
 

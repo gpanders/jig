@@ -354,7 +354,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
             "20260101T235959-ffffffff",
         }, 1..) |id, second| {
             try journal.create(io, dir, id, project);
-            try journal.user("hi");
+            try journal.user("hi", 0);
             journal.close();
             try setModified(io, dir, id, @intCast(second));
         }
@@ -367,7 +367,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         // A session that was started earlier and used later is the one to go on with.
         const loaded = try journal.open(testing.allocator, io, dir, "20260102T030405-0123abcd", null);
         loaded.deinit(testing.allocator);
-        try journal.user("more");
+        try journal.user("more", 0);
         journal.close();
         try testing.expectEqualStrings("20260102T030405-0123abcd", &(try lastUsed(testing.allocator, io, dir)).?);
     }
@@ -380,7 +380,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
         journal.close();
         try testing.expectEqual(null, try lastUsed(testing.allocator, io, dir));
         try journal.create(io, dir, "20260102T000000-00000000", project);
-        try journal.user("hi");
+        try journal.user("hi", 0);
         journal.close();
         try setModified(io, dir, "20260102T000000-00000000", 1);
         try setModified(io, dir, "20260103T000000-00000000", 3);
@@ -422,7 +422,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
             try held.create(io, dir, newer, project);
             defer dir.deleteFile(io, newer ++ Journal.extension) catch {};
             defer held.close();
-            if (has_record) try held.user("hi");
+            if (has_record) try held.user("hi", 0);
             try setModified(io, dir, newer, 2);
             try testing.expectEqualStrings(newer, &(try lastUsed(testing.allocator, io, dir)).?);
         }
@@ -464,9 +464,9 @@ test "list scans cwd or all project dirs with previews, counts, lock state and s
     // Older alpha session with multi-line prompt and 3 messages (2 user, 1 assistant).
     const a1 = "20260102T010000-00000001";
     try j.create(io, alpha_dir, a1, alpha);
-    try j.user("  first\n\tline   here  ");
-    try j.assistant("fake", .{ .text = "ok", .tool_calls = &.{} }, &.{});
-    try j.user("second prompt");
+    try j.user("  first\n\tline   here  ", 0);
+    try j.assistant("fake", .{ .text = "ok", .tool_calls = &.{} }, &.{}, 0);
+    try j.user("second prompt", 0);
     j.close();
     j.close(); // Idempotent close.
     try setModified(io, alpha_dir, a1, 100);
@@ -482,13 +482,13 @@ test "list scans cwd or all project dirs with previews, counts, lock state and s
     var held: Journal = undefined;
     try held.create(io, alpha_dir, a2, alpha);
     defer held.close();
-    try held.user("active work");
+    try held.user("active work", 0);
     try setModified(io, alpha_dir, a2, 200);
 
     // Beta session (newest overall).
     const b1 = "20260102T030000-00000004";
     try j.create(io, beta_dir, b1, beta);
-    try j.user("beta task");
+    try j.user("beta task", 0);
     j.close();
     try setModified(io, beta_dir, b1, 300);
 

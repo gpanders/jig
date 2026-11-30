@@ -7468,18 +7468,20 @@ test "Lua tool and hook participate in an agent run" {
             .response,
             .status,
             .prompt_start,
+            .reply_start,
             .tool_call,
             .tool_start,
             .notice,
             .tool_result,
+            .reply_start,
             .text_delta,
             .status,
         },
         try log.tags(arena),
     );
-    try testing.expectEqualStrings("adding", log.events.items[9].notice.text);
-    try testing.expectEqual(protocol.Notice.Kind.info, log.events.items[9].notice.kind);
-    try testing.expect(!log.events.items[10].tool_result.is_error);
+    try testing.expectEqualStrings("adding", log.events.items[10].notice.text);
+    try testing.expectEqual(protocol.Notice.Kind.info, log.events.items[10].notice.kind);
+    try testing.expect(!log.events.items[11].tool_result.is_error);
 }
 
 test "sandbox command function receives command and call, yields on wait, and stops on abandon" {

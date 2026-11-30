@@ -365,6 +365,13 @@ pub const Response = struct {
     }
 };
 
+/// A user's prompt and the time it was recorded.
+pub const Prompt = struct {
+    text: []const u8,
+    /// Unix milliseconds.
+    time: i64,
+};
+
 /// A message that the core sends without a request.
 pub const Message = union(enum) {
     response: Response,
@@ -380,11 +387,17 @@ pub const Message = union(enum) {
     /// full core state and a replay of the subscribed transcript. A client clears
     /// what it shows on receipt.
     resync,
-    /// User prompt replayed from the session.
-    user_message: []const u8,
+    /// User prompt replayed from the session, or a prompt that a hook
+    /// added. `time` is when the session recorded it, in Unix
+    /// milliseconds.
+    user_message: Prompt,
     /// A prompt joined the end of the queue. Sent when it does and in a
     /// replay, in queue order.
     queued_prompt: []const u8,
+    /// A reply starts. Comes before its first text, thinking or call.
+    /// `time` is when the session recorded the reply, in Unix
+    /// milliseconds.
+    reply_start: struct { time: i64 },
     text_delta: []const u8,
     thinking_delta: []const u8,
     /// Discards trailing streamed bytes from a failed attempt that is about
@@ -412,8 +425,9 @@ pub const Message = union(enum) {
     /// holds the end of the output of each running call in one message.
     tool_output: struct { call_id: []const u8, text: []const u8 },
     /// Completed tool call. `summary` is the collapsed one-line label;
-    /// `expanded` is the body shown when open.
-    tool_result: struct { call_id: []const u8, is_error: bool, summary: Block, expanded: Block },
+    /// `expanded` is the body shown when open. `time` is when the session
+    /// recorded the result, in Unix milliseconds.
+    tool_result: struct { call_id: []const u8, is_error: bool, summary: Block, expanded: Block, time: i64 },
     notice: Notice,
     /// Something happened outside the conversation. The model gets it as an event, not as a prompt.
     event: struct { source: []const u8, text: []const u8 },
@@ -456,8 +470,9 @@ pub const Message = union(enum) {
     /// Current core status. Sent when it changes and after the `attach`
     /// response, before a replay. A run starts before its `prompt_start`.
     status: Status,
-    /// The first queued prompt started running. Holds its text.
-    prompt_start: []const u8,
+    /// The first queued prompt started running. `time` is when the
+    /// session recorded it, in Unix milliseconds.
+    prompt_start: Prompt,
     /// An interrupt took the first `count` queued prompts off the queue. `text`
     /// joins them in queue order with blank lines. A `count` of 0 after an
     /// attach returns the prompts of an interrupt while no UI was attached.
@@ -466,7 +481,9 @@ pub const Message = union(enum) {
     pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
         switch (self) {
             .response => |response| response.deinit(gpa),
-            .user_message, .queued_prompt, .prompt_start, .subscription_end, .agent_end => |text| gpa.free(text),
+            .user_message, .prompt_start => |prompt| gpa.free(prompt.text),
+            .queued_prompt, .subscription_end, .agent_end => |text| gpa.free(text),
+            .reply_start => {},
             .agent_start => |agent| agent.deinit(gpa),
             .session => |info| {
                 gpa.free(info.id);

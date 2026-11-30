@@ -3377,7 +3377,11 @@ test "the tools prompt shows its tool calls as one done group and then the answe
             _ = try ui.handle(try ui.loop.queue.pop());
             const items = ui.transcript.items.items;
             const last = if (items.len > 0) items[items.len - 1] else null;
-            const answered = last != null and last.? == .assistant and std.mem.eql(u8, last.?.assistant.items, "done");
+            const answered = last != null and last.? == .assistant and std.mem.eql(
+                u8,
+                last.?.assistant.text.items,
+                "done",
+            );
             if (answered and !ui.view.working) {
                 break;
             }

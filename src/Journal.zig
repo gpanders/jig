@@ -69,6 +69,7 @@ pub const Assistant = struct {
     type: []const u8 = "assistant",
     id: u32,
     parent: ?u32,
+    /// When the reply started, in Unix milliseconds.
     time: i64,
     /// The short name of the model that wrote the reply.
     model: []const u8,
@@ -704,6 +705,7 @@ pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8,
             &.{},
             .{ .text = "interrupted" },
             .{ .text = result_unknown },
+            self.now(),
         );
     }
     return loaded;
@@ -750,23 +752,26 @@ pub fn event(self: *Journal, source: []const u8, text: []const u8) Error!void {
     );
 }
 
-pub fn user(self: *Journal, text: []const u8) Error!void {
-    return self.appendRecord(User{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .text = text });
+/// `time` is in Unix milliseconds.
+pub fn user(self: *Journal, text: []const u8, time: i64) Error!void {
+    return self.appendRecord(User{ .id = self.next_id, .parent = self.leaf, .time = time, .text = text });
 }
 
 /// Appends an assistant reply for `model`. `shown` carries per-call UI
 /// display metadata in call order (null or out-of-range means none).
+/// `time` is in Unix milliseconds.
 pub fn assistant(
     self: *Journal,
     model: []const u8,
     reply: provider.Assistant,
     shown: []const ?Assistant.Shown,
+    time: i64,
 ) Error!void {
     return self.appendRecord(.{
         .type = "assistant",
         .id = self.next_id,
         .parent = self.leaf,
-        .time = self.now(),
+        .time = time,
         .model = model,
         .text = reply.text,
         .thinking = reply.thinking,
@@ -775,6 +780,7 @@ pub fn assistant(
     });
 }
 
+/// `time` is in Unix milliseconds.
 pub fn toolResult(
     self: *Journal,
     call_id: []const u8,
@@ -783,11 +789,12 @@ pub fn toolResult(
     images: []const tools.Image,
     summary: content.Block,
     expanded: content.Block,
+    time: i64,
 ) Error!void {
     return self.appendRecord(ToolResult{
         .id = self.next_id,
         .parent = self.leaf,
-        .time = self.now(),
+        .time = time,
         .call_id = call_id,
         .is_error = is_error,
         .text = text,
@@ -943,7 +950,7 @@ test "a session that was written loads with the same history, selection and tota
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
     try journal.selection("kimi-k2.6", .high);
-    try journal.user("read \"a\"\nplease");
+    try journal.user("read \"a\"\nplease", 0);
     try journal.usage("kimi-k2.6", .{ .input = 1_000_000, .output = 10, .cache_read = 5 });
     try journal.assistant(
         "kimi-k2.6",
@@ -954,6 +961,7 @@ test "a session that was written loads with the same history, selection and tota
             .state = .{ .shape = .anthropic_messages, .model = "p/m", .json = "[{\"type\":\"thinking\"}]" },
         },
         &.{},
+        0,
     );
     try journal.toolResult(
         "call-1",
@@ -962,11 +970,12 @@ test "a session that was written loads with the same history, selection and tota
         &.{.{ .media_type = "image/png", .data = "iVBO" }},
         .{ .text = "1 line" },
         .{ .text = "content", .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }} },
+        0,
     );
     try journal.selection("gpt-oss-120b", .low);
     try journal.usage("gpt-oss-120b", .{ .input = 2_000_000 });
     try journal.usage("gone", .{ .input = 3 });
-    try journal.assistant("gpt-oss-120b", .{ .text = "done", .tool_calls = &.{} }, &.{});
+    try journal.assistant("gpt-oss-120b", .{ .text = "done", .tool_calls = &.{} }, &.{}, 0);
     try journal.event("bash", "job 1 ended");
     journal.close();
 
@@ -1020,8 +1029,8 @@ test "reopened session continues appending to one parent chain" {
 
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
-    try journal.user("one");
-    try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} }, &.{});
+    try journal.user("one", 0);
+    try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} }, &.{}, 0);
     journal.close();
 
     {
@@ -1029,7 +1038,7 @@ test "reopened session continues appending to one parent chain" {
         const loaded = try again.open(testing.allocator, testing.io, tmp.dir, test_id, null);
         defer loaded.deinit(testing.allocator);
         defer again.close();
-        try again.user("two");
+        try again.user("two", 0);
     }
 
     const text = try readSession(tmp.dir, testing.allocator);
@@ -1052,11 +1061,11 @@ test "compaction replaces earlier messages with summary and subsequent ones repl
 
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
-    try journal.user("one");
-    try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} }, &.{});
-    try journal.user("two");
+    try journal.user("one", 0);
+    try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} }, &.{}, 0);
+    try journal.user("two", 0);
     try journal.compaction("about one", 1, 900, 30, "p/m");
-    try journal.assistant("fake", .{ .text = "second", .tool_calls = &.{} }, &.{});
+    try journal.assistant("fake", .{ .text = "second", .tool_calls = &.{} }, &.{}, 0);
     {
         const text = try readSession(tmp.dir, testing.allocator);
         defer testing.allocator.free(text);
@@ -1104,7 +1113,7 @@ test "a new session is private and allows only one writer" {
     {
         try first.create(io, dir, test_id, cwd);
         defer first.close();
-        try first.user("one");
+        try first.user("one", 0);
         if (second.open(testing.allocator, io, dir, test_id, null)) |loaded| {
             defer loaded.deinit(testing.allocator);
             defer second.close();
@@ -1133,7 +1142,7 @@ test "the file of a subagent goes below its session, named after its id" {
     defer tmp.cleanup();
     var journal: Journal = undefined;
     try journal.createAgent(io, tmp.dir, test_id, 12, "/work");
-    try journal.user("find x");
+    try journal.user("find x", 0);
     journal.close();
 
     const text = try tmp.dir.readFileAlloc(io, test_id ++ "/agents/12.jsonl", testing.allocator, .limited(4096));
@@ -1149,7 +1158,7 @@ test "truncated trailing line is ignored on load and next record starts cleanly"
 
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
-    try journal.user("one");
+    try journal.user("one", 0);
     try journal.writer.interface.writeAll("{\"type\":\"user\",\"id\":1,\"parent\":0,\"time\":5,\"text\":\"cu");
     try journal.writer.interface.flush();
     journal.close();
@@ -1160,7 +1169,7 @@ test "truncated trailing line is ignored on load and next record starts cleanly"
         defer loaded.deinit(testing.allocator);
         defer again.close();
         try expectHistory(&.{.{ .user = "one" }}, loaded.history);
-        try again.user("two");
+        try again.user("two", 0);
     }
 
     const text = try readSession(tmp.dir, testing.allocator);
@@ -1189,9 +1198,9 @@ test "dangling tool calls get synthetic error results persisted on reopen" {
 
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
-    try journal.user("go");
-    try journal.assistant("fake", .{ .text = "", .tool_calls = &calls }, &.{});
-    try journal.toolResult("call-1", false, "content", &.{}, .{}, .{});
+    try journal.user("go", 0);
+    try journal.assistant("fake", .{ .text = "", .tool_calls = &calls }, &.{}, 0);
+    try journal.toolResult("call-1", false, "content", &.{}, .{}, .{}, 0);
     journal.close();
 
     {
@@ -1368,12 +1377,12 @@ test "opening a session holds at most 4 times the file" {
     for (0..50) |turn| {
         var id_buffer: [16]u8 = undefined;
         const call_id = try std.mem.print(&id_buffer, "call-{d}", .{turn});
-        try journal.user("a question about the code");
+        try journal.user("a question about the code", 0);
         try journal.assistant("fake", .{
             .text = "an answer",
             .tool_calls = &.{.{ .id = call_id, .name = "read", .args_json = "{}" }},
-        }, &.{});
-        try journal.toolResult(call_id, false, result, &.{}, .{ .text = "a result" }, .{ .text = result });
+        }, &.{}, 0);
+        try journal.toolResult(call_id, false, result, &.{}, .{ .text = "a result" }, .{ .text = result }, 0);
     }
     const written = try journal.snapshot(testing.allocator);
     defer testing.allocator.free(written);
@@ -1421,7 +1430,7 @@ test "journal snapshot captures written records including UI display metadata" {
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
     defer journal.close();
-    try journal.user("go");
+    try journal.user("go", 0);
     try journal.usage("fake", .{ .input = 3 });
     try journal.assistant("fake", .{
         .text = "",
@@ -1433,8 +1442,8 @@ test "journal snapshot captures written records including UI display metadata" {
     }, &.{
         .{ .view = .{ .name = "Read", .summary = .{ .text = "a file" }, .expanded = .{ .text = "all of it" } } },
         .nothing,
-    });
-    try journal.toolResult("call-1", true, "no", &.{}, .{ .text = "short" }, .{ .text = "long" });
+    }, 0);
+    try journal.toolResult("call-1", true, "no", &.{}, .{ .text = "short" }, .{ .text = "long" }, 0);
     try journal.usage("fake", .{ .input = 9, .output = 1 });
 
     const file = try read(arena, try journal.snapshot(arena));
@@ -1453,7 +1462,7 @@ test "journal snapshot captures written records including UI display metadata" {
     try testing.expectEqual(provider.Usage{ .input = 9, .output = 1 }, tokens(file.last_request.?));
 
     // The journal still writes at its end after a snapshot.
-    try journal.user("more");
+    try journal.user("more", 0);
     const again = try read(arena, try journal.snapshot(arena));
     try testing.expectEqual(6, again.path.len);
 }
@@ -1462,7 +1471,7 @@ test "a journal in memory holds its records until it is cleared" {
     var journal: Journal = undefined;
     try journal.createMemory(testing.allocator, testing.io, "/work");
     defer journal.close();
-    try journal.user("hi");
+    try journal.user("hi", 0);
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

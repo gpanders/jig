@@ -208,6 +208,8 @@ pub const Core = struct {
     pub const Prompts = struct {
         buffer: [Core.max_queued][]const u8 = undefined,
         len: usize = 0,
+        /// When the prompts were taken, in Unix milliseconds.
+        time: i64 = 0,
 
         pub fn items(self: *const Prompts) []const []const u8 {
             return self.buffer[0..self.len];
@@ -1948,8 +1950,12 @@ test "a submitted prompt joins the queue and starts with its text" {
     var order: std.ArrayList(Tag) = .empty;
     defer order.deinit(testing.allocator);
     for (harness.log.events.items) |event| switch (event) {
-        .queued_prompt, .prompt_start => |text| {
+        .queued_prompt => |text| {
             try testing.expectEqualStrings("ping", text);
+            try order.append(testing.allocator, event);
+        },
+        .prompt_start => |prompt| {
+            try testing.expectEqualStrings("ping", prompt.text);
             try order.append(testing.allocator, event);
         },
         .response => try order.append(testing.allocator, event),
@@ -1971,7 +1977,7 @@ test "a text reply streams while a run is active" {
 
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .text_delta, .status },
+        &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .status },
         try joinedTags(arena, &harness.log),
     );
     try testing.expectEqual(
@@ -2478,10 +2484,10 @@ test "a UI whose outbox overflows gets resync and then a replay of the session" 
     try testing.expectEqual(1, shut.count(.resync));
     try testing.expect(events[at + 1] == .status);
     try testing.expect(events[at + 2] == .replay_start);
-    try testing.expectEqualStrings("go", events[at + 3].user_message);
+    try testing.expectEqualStrings("go", events[at + 3].user_message.text);
     const expected: [many_deltas.len]u8 = @splat('a');
-    try testing.expectEqualStrings(&expected, events[at + 4].text_delta);
-    try testing.expect(events[at + 5] == .replay_end);
+    try testing.expectEqualStrings(&expected, events[at + 5].text_delta);
+    try testing.expect(events[at + 6] == .replay_end);
 }
 
 /// Tells when the core hung up a connection.
@@ -2864,17 +2870,17 @@ test "an attach that asks for a replay gets the conversation of the session agai
     try second.waitFor(.replay_end, 1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,       .response,  .replay_start, .user_message,
-        .thinking_delta, .tool_call, .tool_result,  .text_delta,
-        .replay_end,
+        .response,    .response,       .replay_start, .user_message,
+        .reply_start, .thinking_delta, .tool_call,    .tool_result,
+        .reply_start, .text_delta,     .replay_end,
     }, try second.tags(arena));
     const again = second.events.items;
-    try testing.expectEqualStrings("go", again[3].user_message);
-    try testing.expectEqualStrings("hm", again[4].thinking_delta);
+    try testing.expectEqualStrings("go", again[3].user_message.text);
+    try testing.expectEqualStrings("hm", again[5].thinking_delta);
     try testing.expectEqualStrings("render 1", live[called.?].tool_call.summary.text);
-    try testing.expectEqualDeep(live[called.?].tool_call, again[5].tool_call);
-    try testing.expectEqualDeep(live[shown.?].tool_result, again[6].tool_result);
-    try testing.expectEqualStrings("done", again[7].text_delta);
+    try testing.expectEqualDeep(live[called.?].tool_call, again[6].tool_call);
+    try testing.expectEqualDeep(live[shown.?].tool_result, again[7].tool_result);
+    try testing.expectEqualStrings("done", again[9].text_delta);
     const usage = again[0].response.outcome.result.attach.usage.?;
     const session_usage = usage.session.map.get("fake/model").?;
     try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, session_usage);
@@ -2962,7 +2968,7 @@ const Shown = struct {
         errdefer shown.deinit();
         for (events) |event| switch (event) {
             .replay_start, .resync => shown.clear(),
-            .user_message, .prompt_start => |text| try shown.add(.user, text, false),
+            .user_message, .prompt_start => |prompt| try shown.add(.user, prompt.text, false),
             .thinking_delta => |text| try shown.add(.thinking, text, true),
             .text_delta => |text| try shown.add(.text, text, true),
             .tool_call => |call| try shown.add(.call, call.id, false),
@@ -3086,7 +3092,7 @@ test "a session without a file replays its conversation until a new session star
     try second.waitFor(.replay_end, 1);
     try testing.expectEqual(1, second.count(.user_message));
     for (second.events.items) |event| switch (event) {
-        .user_message => |text| try testing.expectEqualStrings("go", text),
+        .user_message => |prompt| try testing.expectEqualStrings("go", prompt.text),
         .text_delta => |text| try testing.expectEqualStrings("done", text),
         else => {},
     };
@@ -3136,14 +3142,14 @@ test "an attach during a streaming reply replays the reply so far" {
     try second.waitForRunEnds(1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,   .response,    .replay_start, .user_message, .thinking_delta, .text_delta, .tool_call,
-        .replay_end, .tool_result, .text_delta,
+        .response,   .response,    .replay_start, .user_message, .reply_start, .thinking_delta, .text_delta, .tool_call,
+        .replay_end, .tool_result, .reply_start,  .text_delta,
     }, try withoutStatus(arena, try joinedTags(arena, &second)));
     const events = second.events.items;
-    try testing.expectEqualStrings("hm", events[4].thinking_delta);
-    try testing.expectEqualStrings("partial", events[5].text_delta);
-    try testing.expectEqualStrings("call-1", events[6].tool_call.id);
-    try testing.expectEqualStrings("done", events[9].text_delta);
+    try testing.expectEqualStrings("hm", events[5].thinking_delta);
+    try testing.expectEqualStrings("partial", events[6].text_delta);
+    try testing.expectEqualStrings("call-1", events[7].tool_call.id);
+    try testing.expectEqualStrings("done", events[11].text_delta);
 }
 
 /// Holds its call until the test sets `open`.
@@ -3204,8 +3210,8 @@ test "an attach during a call gets the call, its start and its output so far, th
     try second.waitForRunEnds(1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,    .response,   .replay_start, .user_message, .tool_call, .tool_start,
-        .tool_output, .replay_end, .tool_result,  .text_delta,
+        .response,    .response,   .replay_start, .user_message, .reply_start, .tool_call, .tool_start,
+        .tool_output, .replay_end, .tool_result,  .reply_start,  .text_delta,
     }, try withoutStatus(arena, try joinedTags(arena, &second)));
     const events = second.events.items;
     var live_start: ?i64 = null;
@@ -3214,10 +3220,10 @@ test "an attach during a call gets the call, its start and its output so far, th
         .tool_start => |start| live_start = start.started_ms,
         else => {},
     };
-    try testing.expectEqualStrings("call-1", events[5].tool_start.call_id);
-    try testing.expectEqual(live_start.?, events[5].tool_start.started_ms);
-    try testing.expectEqualStrings("half\n", events[6].tool_output.text);
-    try testing.expectEqualStrings("call-1", events[8].tool_result.call_id);
+    try testing.expectEqualStrings("call-1", events[6].tool_start.call_id);
+    try testing.expectEqual(live_start.?, events[6].tool_start.started_ms);
+    try testing.expectEqualStrings("half\n", events[7].tool_output.text);
+    try testing.expectEqualStrings("call-1", events[9].tool_result.call_id);
 }
 
 test "a replay leaves out the running calls of subagents" {
@@ -3397,7 +3403,7 @@ test "an attach after a steered prompt started replays the prompt once" {
 
     var prompts: usize = 0;
     for (second.events.items) |event| switch (event) {
-        .user_message => |text| prompts += @intFromBool(std.mem.eql(u8, text, "more")),
+        .user_message => |prompt| prompts += @intFromBool(std.mem.eql(u8, prompt.text, "more")),
         .queued_prompt, .prompt_start => return error.TestUnexpectedResult,
         else => {},
     };
@@ -3409,11 +3415,12 @@ test "a call that the session file holds without how it was shown replays with i
     defer tmp.cleanup();
     const journal = try testing.allocator.create(Journal);
     try journal.create(testing.io, tmp.dir, session_id, "/work");
-    try journal.user("go");
+    try journal.user("go", 0);
     try journal.assistant(
         "fake",
         .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{\"a\":1}")} },
         &.{},
+        0,
     );
 
     var options = testOptions(&.{});
@@ -3428,9 +3435,83 @@ test "a call that the session file holds without how it was shown replays with i
     try harness.subscribeFrom(second.sink());
     try second.waitFor(.replay_end, 1);
 
-    const call = second.events.items[4].tool_call;
+    const call = second.events.items[5].tool_call;
     try testing.expectEqualStrings("nope", call.name);
     try testing.expectEqualStrings("{\"a\":1}", call.summary.text);
+}
+
+test "a replay gives each prompt, reply and result the time in its record" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    try journal.user("go", 10);
+    try journal.assistant("fake", .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{}")} }, &.{}, 20);
+    try journal.toolResult("call-1", false, "ok", &.{}, .{}, .{}, 30);
+    try journal.assistant("fake", .{ .text = "done", .tool_calls = &.{} }, &.{}, 40);
+
+    var options = testOptions(&.{});
+    options.journal = journal;
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+    try harness.send(.detach);
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(second.sink());
+    try second.waitFor(.replay_end, 1);
+
+    var times: std.ArrayList(i64) = .empty;
+    defer times.deinit(testing.allocator);
+    for (second.events.items) |event| switch (event) {
+        .user_message => |prompt| try times.append(testing.allocator, prompt.time),
+        .reply_start => |reply| try times.append(testing.allocator, reply.time),
+        .tool_result => |result| try times.append(testing.allocator, result.time),
+        else => {},
+    };
+    try testing.expectEqualSlices(i64, &.{ 10, 20, 30, 40 }, times.items);
+}
+
+test "a live prompt, reply and result carry the times of their records" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    var options = testOptions(&.{});
+    options.journal = journal;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "nope", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try harness.log.waitForRunEnds(1);
+
+    var sent: std.ArrayList(i64) = .empty;
+    harness.log.collect();
+    for (harness.log.events.items) |event| switch (event) {
+        .prompt_start => |prompt| try sent.append(arena, prompt.time),
+        .reply_start => |reply| try sent.append(arena, reply.time),
+        .tool_result => |result| try sent.append(arena, result.time),
+        else => {},
+    };
+    var recorded: std.ArrayList(i64) = .empty;
+    const file = try Journal.read(arena, try journal.snapshot(arena));
+    for (file.path) |record| switch (record) {
+        .user => |user| try recorded.append(arena, user.time),
+        .assistant => |reply| try recorded.append(arena, reply.time),
+        .tool_result => |result| try recorded.append(arena, result.time),
+        else => {},
+    };
+    try testing.expectEqual(4, recorded.items.len);
+    try testing.expect(recorded.items[0] > 0);
+    try testing.expectEqualSlices(i64, recorded.items, sent.items);
 }
 
 test "hidden tool calls reach model and session but not UI live or on replay" {
@@ -3468,7 +3549,7 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
     harness.log.collect();
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .text_delta, .status },
+        &.{ .response, .status, .prompt_start, .reply_start, .reply_start, .text_delta, .status },
         try harness.log.tags(arena),
     );
     const messages = harness.request(1).messages;
@@ -3496,7 +3577,7 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
     try second.waitFor(.replay_end, 1);
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .response, .replay_start, .user_message, .text_delta, .replay_end },
+        &.{ .response, .response, .replay_start, .user_message, .reply_start, .reply_start, .text_delta, .replay_end },
         try second.tags(arena),
     );
 }
@@ -3595,7 +3676,7 @@ test "a call that a tool shows as nothing shows no result when the reply is cut 
         harness.log.collect();
         try testing.expectEqualSlices(
             Tag,
-            &.{ .response, .status, .prompt_start, .text_delta, .status },
+            &.{ .response, .status, .prompt_start, .reply_start, .reply_start, .text_delta, .status },
             try harness.log.tags(arena),
         );
         const messages = harness.request(1).messages;
@@ -3612,7 +3693,7 @@ test "a call that a tool shows as nothing shows no result when the reply is cut 
     try harness.log.waitForRunEnds(1);
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .text_delta, .response, .notice, .status },
+        &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .response, .notice, .status },
         try harness.log.tags(arena),
     );
 }
@@ -3657,12 +3738,15 @@ test "the calls of a subagent that a call shown as nothing starts show nothing e
             .response,
             .status,
             .prompt_start,
+            .reply_start,
             .agent_start,
+            .reply_start,
             .text_delta,
             .status,
             .agent_end,
             .event,
             .status,
+            .reply_start,
             .text_delta,
             .status,
         },
@@ -4114,12 +4198,12 @@ test "detach is the last message on a sink while the run continues for the next 
     harness.log.collect();
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .text_delta, .response },
+        &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .response },
         try harness.log.tags(arena),
     );
     try testing.expectEqual(
         protocol.Response{ .id = 2, .outcome = .{ .result = .detach } },
-        harness.log.events.items[4].response,
+        harness.log.events.items[5].response,
     );
 }
 
@@ -4222,13 +4306,24 @@ test "a tool call runs and its result goes back to the model" {
 
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .tool_call, .tool_start, .tool_result, .text_delta, .status },
+        &.{
+            .response,
+            .status,
+            .prompt_start,
+            .reply_start,
+            .tool_call,
+            .tool_start,
+            .tool_result,
+            .reply_start,
+            .text_delta,
+            .status,
+        },
         try harness.log.tags(arena),
     );
     try testing.expectEqualStrings("hi", try dir.read("out.txt"));
 
     const wrote = try arena.print("wrote 2 bytes to {s}", .{path});
-    const result = harness.log.events.items[5].tool_result;
+    const result = harness.log.events.items[6].tool_result;
     try testing.expectEqualStrings("call-1", result.call_id);
     try testing.expect(!result.is_error);
 
@@ -4275,16 +4370,27 @@ test "registered tool runs and sends its result to UI and model" {
     try testing.expectEqualStrings("echo", listed[5]);
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .tool_call, .tool_start, .tool_result, .text_delta, .status },
+        &.{
+            .response,
+            .status,
+            .prompt_start,
+            .reply_start,
+            .tool_call,
+            .tool_start,
+            .tool_result,
+            .reply_start,
+            .text_delta,
+            .status,
+        },
         try harness.log.tags(arena),
     );
     // The call starts after the reply, with the time it started and its actions.
-    const started = harness.log.events.items[4].tool_start;
+    const started = harness.log.events.items[5].tool_start;
     try testing.expectEqualStrings("call-1", started.call_id);
     try testing.expect(started.started_ms > 1_700_000_000_000);
     try testing.expectEqualStrings("echo.stop", started.actions[0].name);
     try testing.expectEqualStrings("Stop", started.actions[0].label);
-    try testing.expect(!harness.log.events.items[5].tool_result.is_error);
+    try testing.expect(!harness.log.events.items[6].tool_result.is_error);
     try expectMessages(&.{
         .{ .user = "go" },
         .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "echo", "{\"a\":1}")} } },
@@ -4703,16 +4809,16 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     {
         var j: Journal = undefined;
         try j.create(io, work_dir, saved_work_id, work);
-        try j.user("saved work question");
-        try j.assistant("fake", .{ .text = "saved work answer", .tool_calls = &.{} }, &.{});
+        try j.user("saved work question", 0);
+        try j.assistant("fake", .{ .text = "saved work answer", .tool_calls = &.{} }, &.{}, 0);
         j.close();
     }
     const saved_other_id = "20260102T020000-bbbbbbbb";
     {
         var j: Journal = undefined;
         try j.create(io, other_dir, saved_other_id, other);
-        try j.user("other dir question");
-        try j.assistant("fake", .{ .text = "other dir answer", .tool_calls = &.{} }, &.{});
+        try j.user("other dir question", 0);
+        try j.assistant("fake", .{ .text = "other dir answer", .tool_calls = &.{} }, &.{}, 0);
         j.close();
     }
     // Locked session held by another writer.
@@ -4720,7 +4826,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     var locked_journal: Journal = undefined;
     try locked_journal.create(io, work_dir, locked_id, work);
     defer locked_journal.close();
-    try locked_journal.user("locked prompt");
+    try locked_journal.user("locked prompt", 0);
 
     // Start the core on initial session in `work`.
     const initial_id = "20260102T040000-dddddddd";
@@ -4841,7 +4947,11 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
         try harness.log.waitFor(.replay_end, 1);
         var saw_replayed = false;
         for (harness.log.events.items) |ev| {
-            if (ev == .user_message and std.mem.eql(u8, ev.user_message, "saved work question")) saw_replayed = true;
+            if (ev == .user_message and std.mem.eql(
+                u8,
+                ev.user_message.text,
+                "saved work question",
+            )) saw_replayed = true;
         }
         try testing.expect(saw_replayed);
     }
@@ -5514,16 +5624,18 @@ test "run hooks mutate requests without changing session prompt, block calls and
             .response,
             .status,
             .prompt_start,
+            .reply_start,
             .tool_call,
             .tool_result,
+            .reply_start,
             .text_delta,
             .notice,
             .status,
         },
         try harness.log.tags(arena),
     );
-    try testing.expect(events[4].tool_result.is_error);
-    try testing.expectEqualStrings("the hook run failed in run_end: Tired", events[6].notice.text);
+    try testing.expect(events[5].tool_result.is_error);
+    try testing.expectEqualStrings("the hook run failed in run_end: Tired", events[8].notice.text);
     try testing.expectEqual(1, state.ended);
 
     // The run after a hook failed is a run like any other.
@@ -5583,10 +5695,10 @@ test "an interrupt during the tool_call hooks answers the call without running i
 
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .tool_call, .response, .tool_result, .notice, .status },
+        &.{ .response, .status, .prompt_start, .reply_start, .tool_call, .response, .tool_result, .notice, .status },
         try harness.log.tags(arena),
     );
-    try testing.expectEqualStrings("not run: aborted by user", harness.log.events.items[5].tool_result.expanded.text);
+    try testing.expectEqualStrings("not run: aborted by user", harness.log.events.items[6].tool_result.expanded.text);
     try testing.expectEqual(0, held.changed);
 }
 
@@ -6825,7 +6937,7 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
 
     try harness.run("go");
 
-    const shown = harness.log.events.items[5].tool_result.expanded.text;
+    const shown = harness.log.events.items[6].tool_result.expanded.text;
     const sent = harness.request(1).messages[2].tool_result.text;
     try testing.expect(std.unicode.utf8ValidateSlice(shown));
     try testing.expect(std.mem.find(u8, shown, "1  caf\u{fffd}\n") != null);
@@ -6848,10 +6960,20 @@ test "a failed tool call is a result for the model, not the end of the run" {
 
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .tool_call, .tool_result, .text_delta, .status },
+        &.{
+            .response,
+            .status,
+            .prompt_start,
+            .reply_start,
+            .tool_call,
+            .tool_result,
+            .reply_start,
+            .text_delta,
+            .status,
+        },
         try harness.log.tags(arena),
     );
-    const result = harness.log.events.items[4].tool_result;
+    const result = harness.log.events.items[5].tool_result;
     try testing.expect(result.is_error);
     try expectMessages(&.{
         .{ .user = "go" },
@@ -6969,7 +7091,7 @@ test "allocation failure during a run leaks nothing" {
         const prompt = gpa.dupe(u8, "go") catch continue;
         // The loop never starts, so the root session stays with the core.
         const root = &core.shown.root;
-        root.addPrompt(prompt) catch continue;
+        root.addPrompt(prompt, 0) catch continue;
         driveRun(root) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
             continue;
@@ -7005,7 +7127,7 @@ test "a reply cut off by the length limit answers its calls without running them
     try harness.run("go");
 
     try testing.expectError(error.FileNotFound, dir.read("out.txt"));
-    const result = harness.log.events.items[4].tool_result;
+    const result = harness.log.events.items[5].tool_result;
     try testing.expect(result.is_error);
     try testing.expect(std.mem.find(u8, result.expanded.text, "truncated") != null);
     const messages = harness.request(1).messages;
@@ -7025,10 +7147,10 @@ test "a reply cut off by the length limit without calls ends with a notice" {
 
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .text_delta, .notice, .status },
+        &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .notice, .status },
         try harness.log.tags(arena),
     );
-    const notice = harness.log.events.items[4].notice;
+    const notice = harness.log.events.items[5].notice;
     try testing.expectEqual(Notice.Kind.err, notice.kind);
     try testing.expectEqualStrings("the reply reached the token limit", notice.text);
 }
@@ -7052,14 +7174,14 @@ test "a reply stopped by the content filter ends with a notice and answers its c
 
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .text_delta, .tool_call, .tool_result, .notice, .status },
+        &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .tool_call, .tool_result, .notice, .status },
         try harness.log.tags(arena),
     );
     try testing.expectError(error.FileNotFound, dir.read("out.txt"));
-    const result = harness.log.events.items[5].tool_result;
+    const result = harness.log.events.items[6].tool_result;
     try testing.expect(result.is_error);
     try testing.expectEqualStrings("not run: the reply ended early", result.expanded.text);
-    const notice = harness.log.events.items[6].notice;
+    const notice = harness.log.events.items[7].notice;
     try testing.expectEqual(Notice.Kind.err, notice.kind);
     try testing.expectEqualStrings("the provider's content filter stopped the reply", notice.text);
 
@@ -7084,10 +7206,10 @@ test "a reply that ends for an unknown reason ends with a notice that names the 
 
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .text_delta, .notice, .status },
+        &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .notice, .status },
         try harness.log.tags(arena),
     );
-    const notice = harness.log.events.items[4].notice;
+    const notice = harness.log.events.items[5].notice;
     try testing.expectEqual(Notice.Kind.err, notice.kind);
     try testing.expectEqualStrings("the reply ended early: finish reason: overloaded", notice.text);
 }
@@ -7144,14 +7266,24 @@ test "an interrupt while streaming keeps the partial text without the thinking" 
 
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .status, .prompt_start, .thinking_delta, .text_delta, .response, .notice, .status },
+        &.{
+            .response,
+            .status,
+            .prompt_start,
+            .reply_start,
+            .thinking_delta,
+            .text_delta,
+            .response,
+            .notice,
+            .status,
+        },
         try harness.log.tags(arena),
     );
     try testing.expectEqual(
         protocol.Response{ .id = 2, .outcome = .{ .result = .interrupt } },
-        harness.log.events.items[5].response,
+        harness.log.events.items[6].response,
     );
-    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[6].notice.kind);
+    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[7].notice.kind);
 
     try harness.run("second");
     try expectMessages(
@@ -7187,6 +7319,7 @@ test "an interrupt that the provider does not report keeps the text and drops th
             .response,
             .status,
             .prompt_start,
+            .reply_start,
             .text_delta,
             .tool_call,
             .response,
@@ -7196,8 +7329,8 @@ test "an interrupt that the provider does not report keeps the text and drops th
         },
         try harness.log.tags(arena),
     );
-    try testing.expect(harness.log.events.items[6].tool_result.is_error);
-    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[7].notice.kind);
+    try testing.expect(harness.log.events.items[7].tool_result.is_error);
+    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[8].notice.kind);
     try testing.expectError(error.FileNotFound, dir.read("out.txt"));
 
     try harness.run("second");
@@ -7250,6 +7383,7 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
             .response,
             .status,
             .prompt_start,
+            .reply_start,
             .tool_call,
             .tool_call,
             .tool_start,
@@ -7262,12 +7396,12 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
         },
         try harness.log.tags(arena),
     );
-    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[10].notice.kind);
-    const first = harness.log.events.items[8].tool_result;
+    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[11].notice.kind);
+    const first = harness.log.events.items[9].tool_result;
     try testing.expect(!first.is_error);
     try testing.expectEqualStrings("partial\n", first.expanded.text);
     try testing.expectStringStartsWith(first.summary.text, "aborted after ");
-    const second = harness.log.events.items[9].tool_result;
+    const second = harness.log.events.items[10].tool_result;
     try testing.expect(second.is_error);
     try testing.expectEqualStrings("not run: aborted by user", second.expanded.text);
 
@@ -7305,9 +7439,11 @@ test "thinking and the state of the provider go back to the model with their rep
             .response,
             .status,
             .prompt_start,
+            .reply_start,
             .thinking_delta,
             .tool_call,
             .tool_result,
+            .reply_start,
             .text_delta,
             .status,
         },
@@ -8149,10 +8285,12 @@ test "usage arrives after the reply it belongs to and before the tool results" {
             .response,
             .status,
             .prompt_start,
+            .reply_start,
             .text_delta,
             .tool_call,
             .usage,
             .tool_result,
+            .reply_start,
             .text_delta,
             .status,
         },
@@ -8481,11 +8619,13 @@ test "prompts queued during the last reply of a run continue the run" {
             .response,
             .status,
             .prompt_start,
+            .reply_start,
             .text_delta,
             .response,
             .response,
             .prompt_start,
             .prompt_start,
+            .reply_start,
             .text_delta,
             .status,
         },
@@ -8493,7 +8633,7 @@ test "prompts queued during the last reply of a run continue the run" {
     );
     try testing.expectEqual(
         protocol.Response{ .id = 2, .outcome = .{ .result = .submit } },
-        harness.log.events.items[4].response,
+        harness.log.events.items[5].response,
     );
     try testing.expectEqual(2, harness.script.requests.items.len);
     try expectMessages(&.{
@@ -8567,7 +8707,7 @@ test "a before_run_end hook continues the run with its prompt" {
     try testing.expectEqual(1, harness.log.runEnds());
     var shown = false;
     for (harness.log.events.items) |event| switch (event) {
-        .user_message => |text| shown = shown or std.mem.eql(u8, text, "again"),
+        .user_message => |prompt| shown = shown or std.mem.eql(u8, prompt.text, "again"),
         else => {},
     };
     try testing.expect(shown);
@@ -8949,6 +9089,7 @@ test "prompts submitted during a call join the next request of the same run, in 
             .response,
             .status,
             .prompt_start,
+            .reply_start,
             .tool_call,
             .tool_start,
             .response,
@@ -8956,6 +9097,7 @@ test "prompts submitted during a call join the next request of the same run, in 
             .tool_result,
             .prompt_start,
             .prompt_start,
+            .reply_start,
             .text_delta,
             .status,
         },
@@ -9088,6 +9230,7 @@ test "an interrupt returns the queued prompts in order and runs none of them" {
             .response,
             .status,
             .prompt_start,
+            .reply_start,
             .text_delta,
             .response,
             .response,
@@ -9099,7 +9242,7 @@ test "an interrupt returns the queued prompts in order and runs none of them" {
         },
         try harness.log.tags(arena),
     );
-    const returned = harness.log.events.items[9].prompts_returned;
+    const returned = harness.log.events.items[10].prompts_returned;
     try testing.expectEqual(3, returned.count);
     try testing.expectEqualStrings("second\n\nthird", returned.text);
     try testing.expectEqual(1, harness.script.requests.items.len);
@@ -9126,7 +9269,7 @@ test "stopping the agent during a run ends the run" {
     try harness.log.waitFor(.text_delta, 1);
     harness.core.stop();
     try harness.log.waitForRunEnds(1);
-    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[4].notice.kind);
+    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[5].notice.kind);
 }
 
 test "an event with bytes that are not UTF-8 reaches the user, the provider and the session file as text" {
@@ -9185,7 +9328,7 @@ test "an event starts a run on an idle agent and goes into the history as an eve
     try harness.log.waitForRunEnds(1);
     try testing.expectEqualSlices(
         Tag,
-        &.{ .event, .status, .text_delta, .status },
+        &.{ .event, .status, .reply_start, .text_delta, .status },
         try harness.log.tags(arena),
     );
     try testing.expectEqualStrings("bash", harness.log.events.items[0].event.source);
@@ -9337,10 +9480,12 @@ test "retryable mid-stream failure discards partial output, retries and succeeds
             .response,
             .status,
             .prompt_start,
+            .reply_start,
             .thinking_delta,
             .text_delta,
             .usage,
             .stream_discard,
+            .reply_start,
             .text_delta,
             .usage,
             .status,
@@ -9349,7 +9494,7 @@ test "retryable mid-stream failure discards partial output, retries and succeeds
     );
     try testing.expectEqual(@as(usize, 0), harness.log.count(.notice));
     try testing.expectEqual(@as(usize, 2), harness.script.count());
-    const discard = harness.log.events.items[6].stream_discard;
+    const discard = harness.log.events.items[7].stream_discard;
     try testing.expectEqual(@as(usize, "half".len), discard.text);
     try testing.expectEqual(@as(usize, "half thought".len), discard.thinking);
 
