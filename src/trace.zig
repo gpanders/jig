@@ -85,11 +85,11 @@ const Signposts = struct {
     /// No arguments: a summary byte and a count of zero.
     const no_arguments = [_]u8{ 0, 0 };
 
-    const Span = struct {
+    pub const Span = struct {
         name: [*:0]const u8,
         id: Id,
 
-        fn end(self: Signposts.Span) void {
+        pub fn end(self: Signposts.Span) void {
             if (self.id == .none) {
                 return;
             }
