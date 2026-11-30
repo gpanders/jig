@@ -304,6 +304,8 @@ pub const Definition = struct {
     /// Guidelines added to the system prompt when this tool is offered.
     prompt: []const []const u8 = &.{},
     visibility: Visibility = .both,
+    /// Optional summary of the tool's namespace (the prefix before `__`).
+    namespace_description: ?[]const u8 = null,
 };
 
 pub const Set = std.array_hash_map.String(Definition);
@@ -360,6 +362,8 @@ pub const Tool = struct {
     concurrent: bool = false,
     /// Where this tool is offered to the model.
     visibility: Visibility = .both,
+    /// Optional summary of the tool's namespace (the prefix before `__`).
+    namespace_description: ?[]const u8 = null,
     /// The tool that this one took the place of. A registry sets it.
     previous: ?*const Tool = null,
 
@@ -389,6 +393,7 @@ pub const Tool = struct {
             .parameters_json = self.parameters_json,
             .prompt = self.prompt,
             .visibility = self.visibility,
+            .namespace_description = self.namespace_description,
         };
     }
 };

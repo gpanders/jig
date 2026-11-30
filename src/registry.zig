@@ -189,12 +189,7 @@ pub const Registry = struct {
         try set.ensureUnusedCapacity(arena, listed.len);
         for (listed) |tool| {
             if (set.contains(tool.name)) continue;
-            const definition: tools.Definition = .{
-                .description = tool.description,
-                .parameters_json = tool.parameters_json,
-                .visibility = tool.visibility,
-            };
-            set.putAssumeCapacity(tool.name, definition);
+            set.putAssumeCapacity(tool.name, tool.definition());
         }
         return set;
     }

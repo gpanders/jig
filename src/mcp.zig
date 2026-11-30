@@ -73,6 +73,8 @@ pub const Server = struct {
     tools: ?[]const []const u8 = null,
     /// Where this server's tools are offered to the model.
     visibility: tools.Visibility = .codemode,
+    /// Short summary of what this server provides. Overrides `initialize` `instructions`.
+    description: ?[]const u8 = null,
 };
 
 /// The servers of a core and their tools. Must outlive every user of its tools.
@@ -782,6 +784,7 @@ const Connection = struct {
     stdio: ?StdioClient = null,
     keep: ?[]const []const u8 = null,
     visibility: tools.Visibility = .codemode,
+    description: ?[]const u8 = null,
     /// Why the config cannot be used, before it connects.
     problem: ?[]const u8 = null,
     client: http_client.Client,
@@ -815,6 +818,10 @@ const Connection = struct {
             self.client.ssl_cert_file = try arena.dupe(u8, path);
         };
         self.name = try arena.dupe(u8, server.name);
+        if (server.description) |desc| {
+            const trimmed = std.mem.trim(u8, desc, " \t\r\n");
+            if (trimmed.len > 0) self.description = try arena.dupe(u8, trimmed);
+        }
         if (server.tools) |names| {
             const kept = try arena.alloc([]const u8, names.len);
             for (kept, names) |*copy, name| copy.* = try arena.dupe(u8, name);
@@ -1175,6 +1182,12 @@ const Connection = struct {
         if (started.object.get("protocolVersion")) |version| if (version == .string) {
             self.version = try arena.dupe(u8, version.string);
         };
+        if (self.description == null) {
+            if (started.object.get("instructions")) |inst| if (inst == .string) {
+                const trimmed = std.mem.trim(u8, inst.string, " \t\r\n");
+                if (trimmed.len > 0) self.description = try arena.dupe(u8, trimmed);
+            };
+        }
         try self.notifyServer(scratch, "notifications/initialized", diagnostics, challenge_arena, challenge_out);
 
         var found: std.ArrayList(Tool) = .empty;
@@ -1245,6 +1258,7 @@ const Connection = struct {
                 .parameters_json = try std.json.Stringify.valueAlloc(arena, schema, .{}),
                 .annotations = try parseAnnotations(arena, item),
                 .visibility = self.visibility,
+                .namespace_description = self.description,
                 .execute = call,
             },
             .remote = .{ .connection = self, .name = try arena.dupe(u8, name.string) },
@@ -1974,6 +1988,7 @@ const FakeServer = struct {
     reject_refresh: bool = false,
     refresh_count: std.atomic.Value(u32) = .init(0),
     refresh_delay_ms: u32 = 0,
+    instructions: ?[]const u8 = null,
     base_buf: [64]u8 = undefined,
 
     fn baseUrl(self: *FakeServer) []const u8 {
@@ -2101,11 +2116,15 @@ const FakeServer = struct {
                 continue;
             };
             if (std.mem.eql(u8, method, "initialize")) {
+                const inst_field = if (self.instructions) |inst|
+                    try arena.print(",\"instructions\":{f}", .{std.json.fmt(inst, .{})})
+                else
+                    "";
                 const init_body = try arena.print(
                     "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"result\":{{\"protocolVersion\":\"2025-06-18\"," ++
                         "\"capabilities\":{{\"tools\":{{}}}}," ++
-                        "\"serverInfo\":{{\"name\":\"fake\",\"version\":\"1\"}}}}}}",
-                    .{id},
+                        "\"serverInfo\":{{\"name\":\"fake\",\"version\":\"1\"}}{s}}}}}",
+                    .{ id, inst_field },
                 );
                 try request.respond(init_body, .{ .extra_headers = &.{
                     .{ .name = "content-type", .value = "application/json" },
@@ -2378,7 +2397,33 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     , fake.requests());
     try testing.expectEqual(0, notices.texts.items.len);
 
-    // Explicit visibility on Server overrides the codemode default.
+    // Explicit visibility and description on Server override defaults and initialize instructions.
+    fake.instructions = "Server instructions from initialize.\nSecond line.";
+    const inst_servers = try Servers.init(
+        testing.allocator,
+        testing.io,
+        &.{.{
+            .name = "inst_srv",
+            .transport = .{ .http = .{
+                .url = try arena.print("{s}/mcp", .{fake.baseUrl()}),
+                .headers = &.{.{ .name = "authorization", .value = "Bearer tok" }},
+            } },
+        }},
+        &env,
+        .{},
+    );
+    defer inst_servers.deinit();
+    inst_servers.start(null);
+    settled(inst_servers);
+    const inst_listed = try inst_servers.dynamic().list(inst_servers, arena);
+    try testing.expectEqual(3, inst_listed.len);
+    for (inst_listed) |tool| {
+        try testing.expectEqualStrings(
+            "Server instructions from initialize.\nSecond line.",
+            tool.namespace_description.?,
+        );
+    }
+
     const both_servers = try Servers.init(
         testing.allocator,
         testing.io,
@@ -2389,6 +2434,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
                 .headers = &.{.{ .name = "authorization", .value = "Bearer tok" }},
             } },
             .visibility = .both,
+            .description = "Configured summary.",
         }},
         &env,
         .{},
@@ -2400,6 +2446,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expectEqual(3, both_listed.len);
     for (both_listed) |tool| {
         try testing.expectEqual(tools.Visibility.both, tool.visibility);
+        try testing.expectEqualStrings("Configured summary.", tool.namespace_description.?);
     }
 }
 
