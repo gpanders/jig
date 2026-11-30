@@ -1357,7 +1357,7 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
     owned.setTools(.collapsed);
     try owned.items.append(gpa, .{ .tool = .{
         .id = try gpa.dupe(u8, "p"),
-        .name = try gpa.dupe(u8, "lua"),
+        .name = try gpa.dupe(u8, "codemode"),
         .state = .ok,
         .call = try .init(gpa, &.{.{ .text = "run()" }}),
     } });
@@ -1381,7 +1381,7 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
     };
     try testing.expect(parent_one.opens());
     try testing.expectEqualStrings(
-        "\u{2713} lua  run() \u{25b8}  1 call",
+        "\u{2713} codemode  run() \u{25b8}  1 call",
         std.mem.trimEnd(u8, try rowOf(arena, try parent_one.widget().draw(context(arena, 40)), 0), " "),
     );
 
@@ -1401,7 +1401,7 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
         .place = second_places[0],
     };
     try testing.expectEqualStrings(
-        "\u{2713} lua  run() \u{25b8}  2 calls",
+        "\u{2713} codemode  run() \u{25b8}  2 calls",
         std.mem.trimEnd(u8, try rowOf(arena, try parent_two.widget().draw(context(arena, 40)), 0), " "),
     );
 
@@ -1423,7 +1423,7 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
     };
     const surface = try grouped.widget().draw(context(arena, 40));
     try testing.expectEqualStrings(
-        "  \u{2713} lua  run() \u{25b8}  2 calls",
+        "  \u{2713} codemode  run() \u{25b8}  2 calls",
         std.mem.trimEnd(u8, try rowOf(arena, surface, 1), " "),
     );
 }

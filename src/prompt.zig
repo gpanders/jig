@@ -347,6 +347,11 @@ test "the built-in tools have their guidelines, one bullet each" {
         \\
         \\- Use cd to work in another directory, such as another workspace of the project, for more than one call.
         \\
+        \\## codemode
+        \\
+        \\- Use codemode to run a short Lua script when combining or filtering several steps in one turn.
+        \\- Print the output you want returned.
+        \\
         \\## edit
         \\
         \\- Read the file first, and copy old from what you read, without the line numbers.
@@ -356,11 +361,6 @@ test "the built-in tools have their guidelines, one bullet each" {
         \\## job
         \\
         \\- Use job to read what a background command wrote since the last time, or to stop it.
-        \\
-        \\## lua
-        \\
-        \\- Use lua to run a short script when combining or filtering several steps in one turn.
-        \\- Print the output you want returned.
         \\
         \\## read
         \\

@@ -541,7 +541,7 @@ pub const Host = struct {
         auth: []const auth.Source = &.{},
         compaction: compaction.Settings = .{},
         limits: agents.Limits = .{},
-        lua: tools.lua.Limits = .{},
+        codemode: tools.codemode.Limits = .{},
         /// The MCP servers, sorted by name.
         mcp: []const mcp.Server = &.{},
     };
@@ -589,8 +589,8 @@ pub const Host = struct {
             c.lua_pushinteger(state, self.settings.limits.depth);
             c.lua_setfield(state, -2, "depth");
             c.lua_setfield(state, -2, "limits");
-            pushLuaLimits(state, self.settings.lua);
-            c.lua_setfield(state, -2, "lua");
+            pushCodeModeLimits(state, self.settings.codemode);
+            c.lua_setfield(state, -2, "codemode");
             c.lua_createtable(state, 0, 0);
             c.lua_setfield(state, -2, "mcp");
             c.lua_settop(state, 0);
@@ -609,7 +609,7 @@ pub const Host = struct {
             if (settings.prompt) |prompt| setString(state, "prompt", prompt);
         }
 
-        fn pushLuaLimits(state: State, limits: tools.lua.Limits) void {
+        fn pushCodeModeLimits(state: State, limits: tools.codemode.Limits) void {
             c.lua_createtable(state, 0, 5);
             c.lua_pushnumber(state, limits.timeout);
             c.lua_setfield(state, -2, "timeout");
@@ -824,7 +824,7 @@ pub const Host = struct {
                         &.{}
                     else
                         readServers(state, self.arena, index),
-                    compaction.Settings, agents.Limits, tools.lua.Limits => field.* = switch (kind) {
+                    compaction.Settings, agents.Limits, tools.codemode.Limits => field.* = switch (kind) {
                         c.LUA_TNIL => .{},
                         c.LUA_TTABLE => readAt(state, @TypeOf(field.*), self.arena, index, who),
                         else => lua.raise(state, who ++ " must be a table", .{}),
@@ -5217,7 +5217,7 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\assert(bash.read_only == false and next(bash.annotations) == nil)
         \\assert(jig.tools.read.read_only == true and jig.tools.read.annotations.read_only == true)
         \\assert(jig.tools.read.visibility == "both" and jig.tools.cd.visibility == "direct")
-        \\assert(jig.tools.lua.visibility == "direct")
+        \\assert(jig.tools.codemode.visibility == "direct")
         \\assert(jig.tools.read.annotations ~= jig.tools.read.annotations)
         \\jig.tool { name = "lookup", read_only = true, visibility = "codemode", execute = function() return "ok" end }
         \\assert(jig.tools.lookup.read_only == true and jig.tools.lookup.visibility == "codemode")
@@ -6623,24 +6623,24 @@ test "jig.compaction with a field that jig does not know gives a notice and the 
     try testing.expectEqual(1, t.host.notices.items.len);
 }
 
-test "jig.lua reads code mode limit defaults and overrides" {
+test "jig.codemode reads code mode limit defaults and overrides" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean(
-        \\assert(jig.lua.timeout == 120)
-        \\assert(jig.lua.memory == 64 * 1024 * 1024)
-        \\assert(jig.lua.output_bytes == 50 * 1024)
-        \\assert(jig.lua.output_lines == 2000)
-        \\assert(jig.lua.calls == 200)
-        \\jig.lua.timeout = 30
-        \\jig.lua.calls = 50
+        \\assert(jig.codemode.timeout == 120)
+        \\assert(jig.codemode.memory == 64 * 1024 * 1024)
+        \\assert(jig.codemode.output_bytes == 50 * 1024)
+        \\assert(jig.codemode.output_lines == 2000)
+        \\assert(jig.codemode.calls == 200)
+        \\jig.codemode.timeout = 30
+        \\jig.codemode.calls = 50
     );
     const read = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(@as(f64, 30), read.lua.timeout);
-    try testing.expectEqual(@as(u32, 50), read.lua.calls);
-    try testing.expectEqual(tools.lua.default_memory_limit, read.lua.memory);
+    try testing.expectEqual(@as(f64, 30), read.codemode.timeout);
+    try testing.expectEqual(@as(u32, 50), read.codemode.calls);
+    try testing.expectEqual(tools.codemode.default_memory_limit, read.codemode.memory);
 }
 
 test "jig.sandbox.commands gives each command its rules or a deny with a reason, sorted by name" {

@@ -90,7 +90,7 @@ pub const Core = struct {
     restart: ?Restart,
     compaction: compaction.Settings,
     limits: agents.Limits,
-    lua: tools.lua.Limits,
+    codemode: tools.codemode.Limits,
     /// Where the workers send their messages for clients.
     out: ClientSink,
     /// Rings when `inbox` or `events` gets an item.
@@ -329,7 +329,7 @@ pub const Core = struct {
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
         limits: agents.Limits = .{},
-        lua: tools.lua.Limits = .{},
+        codemode: tools.codemode.Limits = .{},
         retry: RetryPolicy = .{},
         /// How many bytes of messages wait for a client before it misses
         /// messages and gets the whole state again.
@@ -515,7 +515,7 @@ pub const Core = struct {
             .sessions = sessions,
             .compaction = options.compaction,
             .limits = options.limits,
-            .lua = options.lua,
+            .codemode = options.codemode,
             .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.doorbell, &self.inbox_buffer),
             .events = .init(&self.doorbell, &self.events_buffer),
@@ -2975,7 +2975,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
 
     var harness: Harness = undefined;
     try harness.initOptions(&.{
-        .{ .calls = &.{toolCall("call-lua", "lua", lua_args)}, .finish = .tool_calls },
+        .{ .calls = &.{toolCall("call-cm", "codemode", lua_args)}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
@@ -2987,15 +2987,15 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
     var saw_nested_start = false;
     var saw_nested_result = false;
     for (harness.log.events.items) |event| switch (event) {
-        .tool_call => |call| if (std.mem.eql(u8, call.id, "call-lua/1")) {
+        .tool_call => |call| if (std.mem.eql(u8, call.id, "call-cm/1")) {
             saw_nested_call = true;
-            try testing.expectEqualStrings("call-lua", call.parent.?);
+            try testing.expectEqualStrings("call-cm", call.parent.?);
             try testing.expectEqualStrings("read", call.name);
         },
-        .tool_start => |start| if (std.mem.eql(u8, start.call_id, "call-lua/1")) {
+        .tool_start => |start| if (std.mem.eql(u8, start.call_id, "call-cm/1")) {
             saw_nested_start = true;
         },
-        .tool_result => |result| if (std.mem.eql(u8, result.call_id, "call-lua/1")) {
+        .tool_result => |result| if (std.mem.eql(u8, result.call_id, "call-cm/1")) {
             saw_nested_result = true;
             try testing.expect(!result.is_error);
         },
@@ -3007,7 +3007,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
 
     const next_messages = harness.request(1).messages;
     try testing.expectEqual(@as(usize, 3), next_messages.len);
-    try testing.expectEqualStrings("call-lua", next_messages[2].tool_result.call_id);
+    try testing.expectEqualStrings("call-cm", next_messages[2].tool_result.call_id);
     try testing.expectEqualStrings("1│ from nested read\n", next_messages[2].tool_result.text);
 
     try harness.send(.detach);
@@ -3018,12 +3018,12 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
     var replayed_call = false;
     var replayed_result = false;
     for (second.events.items) |event| switch (event) {
-        .tool_call => |call| if (std.mem.eql(u8, call.id, "call-lua/1")) {
+        .tool_call => |call| if (std.mem.eql(u8, call.id, "call-cm/1")) {
             replayed_call = true;
-            try testing.expectEqualStrings("call-lua", call.parent.?);
+            try testing.expectEqualStrings("call-cm", call.parent.?);
             try testing.expectEqualStrings("read", call.name);
         },
-        .tool_result => |result| if (std.mem.eql(u8, result.call_id, "call-lua/1")) {
+        .tool_result => |result| if (std.mem.eql(u8, result.call_id, "call-cm/1")) {
             replayed_result = true;
             try testing.expect(!result.is_error);
         },
@@ -3082,7 +3082,7 @@ test "tool visibility filters direct tools and before_request hides removed tool
     try harness.initOptions(&.{
         .{ .calls = &.{
             toolCall("call-direct-cm", "cm_tool", "{}"),
-            toolCall("call-lua", "lua", lua_args),
+            toolCall("call-cm", "codemode", lua_args),
         }, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -3090,32 +3090,32 @@ test "tool visibility filters direct tools and before_request hides removed tool
 
     try harness.run("go");
     const first_tools = harness.request(0).tools;
-    var lua_desc: ?[]const u8 = null;
+    var cm_desc: ?[]const u8 = null;
     for (first_tools, harness.request(0).tool_descriptions) |name, desc| {
         try testing.expect(!std.mem.eql(u8, name, "cm_tool"));
         try testing.expect(!std.mem.eql(u8, name, "deferred_tool"));
         try testing.expect(!std.mem.eql(u8, name, "bash"));
-        if (std.mem.eql(u8, name, "lua")) lua_desc = desc;
+        if (std.mem.eql(u8, name, "codemode")) cm_desc = desc;
     }
-    try testing.expect(lua_desc != null);
-    try testing.expect(std.mem.find(u8, lua_desc.?, "tools.cm_tool") != null);
-    try testing.expect(std.mem.find(u8, lua_desc.?, "tools.deferred_tool") == null);
-    try testing.expect(std.mem.find(u8, lua_desc.?, "tools.bash") == null);
-    try testing.expect(std.mem.find(u8, lua_desc.?, "tools.cd") == null);
+    try testing.expect(cm_desc != null);
+    try testing.expect(std.mem.find(u8, cm_desc.?, "tools.cm_tool") != null);
+    try testing.expect(std.mem.find(u8, cm_desc.?, "tools.deferred_tool") == null);
+    try testing.expect(std.mem.find(u8, cm_desc.?, "tools.bash") == null);
+    try testing.expect(std.mem.find(u8, cm_desc.?, "tools.cd") == null);
 
     const messages = harness.request(1).messages;
     try testing.expect(std.mem.find(u8, messages[2].tool_result.text, "not") != null);
     try testing.expectEqualStrings("from-codemode", messages[3].tool_result.text);
 }
 
-test "lua tool description in provider request includes LuaLS types for offered tools and active limits" {
+test "codemode tool description in provider request includes LuaLS types for offered tools and active limits" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
     var options = testOptions(&.{});
     options.registry = &dir.registry;
     options.cwd = dir.root;
-    options.lua = .{ .timeout = 45, .calls = 80 };
+    options.codemode = .{ .timeout = 45, .calls = 80 };
 
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"ok"} }}, options);
@@ -3123,17 +3123,17 @@ test "lua tool description in provider request includes LuaLS types for offered 
 
     try harness.run("hi");
     const req = harness.request(0);
-    var lua_desc: ?[]const u8 = null;
+    var cm_desc: ?[]const u8 = null;
     for (req.tools, req.tool_descriptions) |name, desc| {
-        if (std.mem.eql(u8, name, "lua")) lua_desc = desc;
+        if (std.mem.eql(u8, name, "codemode")) cm_desc = desc;
     }
-    try testing.expect(lua_desc != null);
-    const desc = lua_desc.?;
+    try testing.expect(cm_desc != null);
+    const desc = cm_desc.?;
     try testing.expect(std.mem.find(u8, desc, "45s wall time") != null);
     try testing.expect(std.mem.find(u8, desc, "80 tool calls") != null);
     try testing.expect(std.mem.find(u8, desc, "function tools.read(args) end") != null);
     try testing.expect(std.mem.find(u8, desc, "function tools.bash(args) end") != null);
-    try testing.expect(std.mem.find(u8, desc, "tools.lua") == null);
+    try testing.expect(std.mem.find(u8, desc, "tools.codemode") == null);
     try testing.expect(std.mem.find(u8, desc, "tools.cd") == null);
 }
 test "a UI gets the transcript of an agent only while it subscribes, after a replay" {

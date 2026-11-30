@@ -1720,13 +1720,13 @@ test "nested_call records round-trip and do not affect model history or result o
     try journal.assistant("fake/m", .{
         .text = "",
         .thinking = "",
-        .tool_calls = &.{helpers.toolCall("call-lua", "lua", "{\"script\":\"return 1\"}")},
+        .tool_calls = &.{helpers.toolCall("call-cm", "codemode", "{\"script\":\"return 1\"}")},
     }, &.{
         .{ .view = .{ .summary = .{ .text = "return 1" } } },
     }, 2);
     try journal.nestedCall(
-        "call-lua/1",
-        "call-lua",
+        "call-cm/1",
+        "call-cm",
         "read",
         .{ .view = .{ .summary = .{ .text = "a.txt" } } },
         false,
@@ -1734,7 +1734,7 @@ test "nested_call records round-trip and do not affect model history or result o
         .{ .text = "1│ hi" },
         3,
     );
-    try journal.toolResult("call-lua", false, "hi", &.{}, .{}, .{ .text = "hi" }, 4);
+    try journal.toolResult("call-cm", false, "hi", &.{}, .{}, .{ .text = "hi" }, 4);
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1743,8 +1743,8 @@ test "nested_call records round-trip and do not affect model history or result o
     const file = try read(arena, bytes);
     try testing.expectEqual(4, file.path.len);
     const nested = file.path[2].nested_call;
-    try testing.expectEqualStrings("call-lua/1", nested.call_id);
-    try testing.expectEqualStrings("call-lua", nested.parent_call_id);
+    try testing.expectEqualStrings("call-cm/1", nested.call_id);
+    try testing.expectEqualStrings("call-cm", nested.parent_call_id);
     try testing.expectEqualStrings("read", nested.name);
     try testing.expectEqualStrings("a.txt", nested.shown.view.summary.text);
     try testing.expectEqualStrings("1 line", nested.summary.text);
@@ -1753,5 +1753,5 @@ test "nested_call records round-trip and do not affect model history or result o
     var loaded = try parse(testing.allocator, bytes);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(3, loaded.history.len);
-    try testing.expectEqualStrings("call-lua", loaded.history[2].tool_result.call_id);
+    try testing.expectEqualStrings("call-cm", loaded.history[2].tool_result.call_id);
 }

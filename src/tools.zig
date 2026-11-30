@@ -10,7 +10,7 @@ pub const edit = @import("tools/edit.zig");
 pub const bash = @import("tools/bash.zig");
 pub const job = @import("tools/job.zig");
 pub const cd = @import("tools/cd.zig");
-pub const lua = @import("tools/lua.zig");
+pub const codemode = @import("tools/codemode.zig");
 pub const agent = @import("tools/agent.zig");
 pub const schema = @import("tools/schema.zig");
 pub const diff = @import("tools/diff.zig");
@@ -81,8 +81,8 @@ pub const Context = struct {
     /// Reports nested tool calls made inside a tool. Null when nested calls
     /// are not streamed to UIs.
     nested: ?Nested = null,
-    /// Resource limits for the `lua` code mode tool.
-    lua: lua.Limits = .{},
+    /// Resource limits for the `codemode` tool.
+    codemode: codemode.Limits = .{},
     /// Session, model and thinking metadata exposed to tool commands.
     metadata: Metadata = .{},
 
@@ -394,7 +394,7 @@ pub const Tool = struct {
 };
 
 /// The tool modules. Order sets the schema order.
-pub const modules = .{ read, write, edit, bash, job, cd, lua };
+pub const modules = .{ read, write, edit, bash, job, cd, codemode };
 
 fn Builtin(comptime module: type) type {
     return struct {
@@ -947,7 +947,7 @@ test "the definitions name the tools in order" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const set = try definitionsOf(arena_state.allocator(), &builtin);
-    const names = [_][]const u8{ "read", "write", "edit", "bash", "job", "cd", "lua" };
+    const names = [_][]const u8{ "read", "write", "edit", "bash", "job", "cd", "codemode" };
     try testing.expectEqual(names.len, set.count());
     for (set.keys(), set.values(), names) |key, definition, name| {
         try testing.expectEqualStrings(name, key);

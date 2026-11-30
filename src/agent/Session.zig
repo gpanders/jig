@@ -404,16 +404,16 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
     for (shown.tools.keys(), shown.tools.values()) |name, definition| {
         if (definition.visibility.inDirect()) direct.putAssumeCapacity(name, definition);
     }
-    const has_lua = direct.contains(tools.lua.definition.name);
-    if (direct.getPtr(tools.lua.definition.name)) |lua_def| {
-        if (std.mem.eql(u8, lua_def.description, tools.lua.definition.description)) {
-            lua_def.description = try tools.lua.describe(arena, shown.tools, core.lua);
+    const has_codemode = direct.contains(tools.codemode.definition.name);
+    if (direct.getPtr(tools.codemode.definition.name)) |cm_def| {
+        if (std.mem.eql(u8, cm_def.description, tools.codemode.definition.description)) {
+            cm_def.description = try tools.codemode.describe(arena, shown.tools, core.codemode);
         }
     }
     var prompted: tools.Set = .empty;
     try prompted.ensureTotalCapacity(arena, shown.tools.count());
     for (shown.tools.keys(), shown.tools.values()) |name, definition| {
-        if (definition.visibility.inDirect() or (has_lua and definition.visibility.inCodeMode())) {
+        if (definition.visibility.inDirect() or (has_codemode and definition.visibility.inCodeMode())) {
             prompted.putAssumeCapacity(name, definition);
         }
     }
@@ -850,7 +850,7 @@ fn callContext(
         .agents = self.place.agents,
         .output = if (hidden) null else core.outputSender(),
         .nested = if (hidden or self.quiet) null else self.nestedReporter(),
-        .lua = core.lua,
+        .codemode = core.codemode,
         .spill = self.tree.spill,
         .metadata = run,
     };

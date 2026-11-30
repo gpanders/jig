@@ -51,7 +51,7 @@ jig = {}
 ---@field parameters? table JSON Schema object for tool arguments.
 ---@field actions? jig.ToolAction[] Interactive actions available while the call runs (keys and hints). Using the replaced tool's name forwards its actions in the same order when invoked via `ctx.tools`.
 ---@field read_only? boolean Whether this tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: false.
----@field visibility? jig.ToolVisibility Where the tool is offered: `"both"` (default), `"direct"` (model only), `"codemode"` (inside `lua` only), or `"deferred"` (hidden until discovered).
+---@field visibility? jig.ToolVisibility Where the tool is offered: `"both"` (default), `"direct"` (model only), `"codemode"` (inside `codemode` only), or `"deferred"` (hidden until discovered).
 ---@field execute fun(ctx: jig.ToolContext, args: table): string?, string?, any? Returns output text for the model, an optional failure message (sent instead of text), and optional UI-only details (any `jig.json.encode`-able value). Raising an error produces a failed result with a traceback.
 ---@field rendercall? fun(ctx: jig.RenderContext, args: table): jig.Segment?, jig.Segment? Formats a tool call for UIs. Returns a one-line summary of the call and a body. Returning nil for the summary hides the call, its result and any subagent calls it starts. Replacement tools inherit the replaced tool's `rendercall` if omitted; other tools show raw arguments.
 ---@field renderresult? fun(ctx: jig.RenderContext, result: { text: string, details: any? }): jig.Segment?, jig.Segment? Formats a tool result for UIs. Returns a one-line summary of the result and a body. A plain string summary uses the muted role. Runs even when `execute` returns `nil, err`, so check `result.details` before indexing it. If omitted on a replacement tool, inherits the replaced tool's `renderresult`. Otherwise, the body is the result text.
@@ -295,16 +295,16 @@ jig.agents = { default = {} }
 ---@type jig.Limits
 jig.limits = { subagents = 8, depth = 2 }
 
----@class jig.LuaLimits
----@field timeout number Wall-clock limit in seconds for one `lua` tool call. Defaults to `120`.
----@field memory integer Memory cap in bytes for one `lua` VM. Defaults to `67108864` (64 MiB).
+---@class jig.CodeModeLimits
+---@field timeout number Wall-clock limit in seconds for one `codemode` tool call. Defaults to `120`.
+---@field memory integer Memory cap in bytes for one `codemode` VM. Defaults to `67108864` (64 MiB).
 ---@field output_bytes integer Maximum output bytes captured from `print`, `io.write`, and return values. Defaults to `51200`.
 ---@field output_lines integer Maximum output lines captured from `print`, `io.write`, and return values. Defaults to `2000`.
----@field calls integer Maximum nested tool calls per `lua` script. Defaults to `200`.
+---@field calls integer Maximum nested tool calls per `codemode` script. Defaults to `200`.
 
----Resource limits for the built-in `lua` code mode tool.
----@type jig.LuaLimits
-jig.lua = { timeout = 120, memory = 67108864, output_bytes = 51200, output_lines = 2000, calls = 200 }
+---Resource limits for the built-in `codemode` tool.
+---@type jig.CodeModeLimits
+jig.codemode = { timeout = 120, memory = 67108864, output_bytes = 51200, output_lines = 2000, calls = 200 }
 
 ---@class jig.Compaction
 ---@field auto boolean Compact by itself when the context of the last request is above the context window less `reserve`.

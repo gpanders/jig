@@ -1057,16 +1057,16 @@ test "a parent call shows its nested call count and stays expandable even with e
     vxfw.DrawContext.init(.wcwidth);
 
     var parent = try TestTool.init(arena, .ok, "run()", &.{}, "", false);
-    parent.tool.name = "lua";
+    parent.tool.name = "codemode";
     const single_w = try gutters.gutter(
         arena,
         mark(&parent.tool, &Look.default),
         try widget(arena, &parent.tool, default_theme, 0, .{ .children = 1 }),
     );
     const single = try single_w.draw(
-        context(arena).withConstraints(.{ .width = 30, .height = 0 }, .{ .width = 30, .height = null }),
+        context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
     );
-    try testing.expectEqualStrings("\u{2713} lua  run() \u{25b8}  1 call", try rowText(arena, single, 0));
+    try testing.expectEqualStrings("\u{2713} codemode  run() \u{25b8}  1 call", try rowText(arena, single, 0));
 
     parent.tool.summary = try .init(arena, &.{.{ .text = "ok" }});
     const summary_w = try gutters.gutter(
@@ -1078,7 +1078,7 @@ test "a parent call shows its nested call count and stays expandable even with e
         context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
     );
     try testing.expectEqualStrings(
-        "\u{2713} lua  run() \u{25b8}  ok \u{b7} 3 calls",
+        "\u{2713} codemode  run() \u{25b8}  ok \u{b7} 3 calls",
         try rowText(arena, with_summary, 0),
     );
 
@@ -1092,5 +1092,5 @@ test "a parent call shows its nested call count and stays expandable even with e
     const running = try running_w.draw(
         context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
     );
-    try testing.expectEqualStrings("  lua  run() \u{25b8}  2s \u{b7} 2 calls", try rowText(arena, running, 0));
+    try testing.expectEqualStrings("  codemode  run() \u{25b8}  2s \u{b7} 2 calls", try rowText(arena, running, 0));
 }
