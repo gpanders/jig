@@ -495,7 +495,7 @@ const SessionEnv = struct {
 
     fn changed(
         ctx: *anyopaque,
-        session_id: []const u8,
+        _: []const u8,
         new_cwd: []const u8,
         spill_path: ?[]const u8,
     ) anyerror!Core.SessionChange.Changed {
@@ -593,7 +593,6 @@ const SessionEnv = struct {
             self.agent_kinds.root_agent = found.root;
         }
         self.fake.cwd = owned_cwd;
-        if (self.host) |host| host.setSession(session_id, owned_cwd);
 
         if (next_agents_arena) |next| {
             self.agents_arena.deinit();
@@ -1245,7 +1244,6 @@ pub fn main(init: std.process.Init) !void {
         session_file.close();
         gpa.destroy(session_file);
     };
-    if (host) |lua_host| lua_host.setSession(session_id, cwd);
     const spill = if (session_dir) |dir| spillFor(arena, io, dir, session_id) catch |err|
         fail("cannot find the directory for sessions: {t}", .{err}) else null;
 

@@ -106,13 +106,10 @@ pub const Host = struct {
     waits_lock: Io.Mutex = .init,
     custom_actions: std.ArrayList(CustomAction) = .empty,
     custom_actions_lock: Io.Mutex = .init,
+    /// The working directory of callbacks outside an agent's run.
     cwd: []const u8 = "",
-    cwd_buf: [std.fs.max_path_bytes]u8 = undefined,
     environ: ?*const std.process.Environ.Map = null,
     read_limit: usize = library.max_read,
-    session: []const u8 = "",
-    session_buf: [64]u8 = undefined,
-    session_lock: Io.Mutex = .init,
     abort: ?*const Latch = null,
     tool_registry: ?*const registry.Registry = null,
     /// Hash of the last UI option function error, or 0 after all functions succeed.
@@ -235,11 +232,14 @@ pub const Host = struct {
     }
 
     fn renderContext(self: *const Host) tools.RenderContext {
-        if (self.job()) |work| if (work.rendering) |rendering| return rendering.ctx;
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const cwd = self.readCwd(&buf);
-        const owned = (@constCast(self)).jobArena().dupe(u8, cwd) catch return .{ .cwd = "" };
-        return .{ .cwd = owned };
+        if (self.job()) |work| {
+            if (work.rendering) |rendering| return rendering.ctx;
+            if (work.running) |running| {
+                const run = running.ctx.metadata;
+                return .{ .cwd = run.cwd orelse self.cwd, .session = run.session };
+            }
+        }
+        return .{ .cwd = self.cwd };
     }
 
     fn registered(self: *const Host, name: []const u8) ?*const tools.Tool {
@@ -471,38 +471,6 @@ pub const Host = struct {
         /// The directory of the data of jig and its extensions.
         data: ?[]const u8 = null,
     };
-
-    /// Updates the active session ID and working directory seen by Lua callbacks.
-    pub fn setSession(self: *Host, id: []const u8, cwd: []const u8) void {
-        self.session_lock.lockUncancelable(self.io);
-        defer self.session_lock.unlock(self.io);
-        const id_len = @min(id.len, self.session_buf.len);
-        @memcpy(self.session_buf[0..id_len], id[0..id_len]);
-        self.session = self.session_buf[0..id_len];
-        if (cwd.len > 0) {
-            const cwd_len = @min(cwd.len, self.cwd_buf.len);
-            @memcpy(self.cwd_buf[0..cwd_len], cwd[0..cwd_len]);
-            self.cwd = self.cwd_buf[0..cwd_len];
-        }
-    }
-
-    fn readLocked(self: *const Host, comptime field: []const u8, buf: []u8) []const u8 {
-        const lock: *Io.Mutex = @constCast(&self.session_lock);
-        lock.lockUncancelable(self.io);
-        defer lock.unlock(self.io);
-        const value = @field(self, field);
-        const len = @min(value.len, buf.len);
-        @memcpy(buf[0..len], value[0..len]);
-        return buf[0..len];
-    }
-
-    fn readCwd(self: *const Host, buf: *[std.fs.max_path_bytes]u8) []const u8 {
-        return self.readLocked("cwd", buf);
-    }
-
-    fn readSession(self: *const Host, buf: *[64]u8) []const u8 {
-        return self.readLocked("session", buf);
-    }
 
     /// Sets `jig.paths`, so that Lua code can name the places of jig.
     pub fn setPaths(self: *Host, paths: Paths) error{OutOfMemory}!void {
@@ -2035,6 +2003,7 @@ const ToolRun = struct {
                     .arena = arena,
                     .text = text,
                     .details_json = details_json,
+                    .ctx = host.renderContext(),
                 };
                 if (renderWithin(host.vm, ResultShow, ResultShow.body, &show)) {
                     result.summary = show.shown.summary;
@@ -2078,12 +2047,13 @@ const ResultShow = struct {
     arena: Allocator,
     text: []const u8,
     details_json: []const u8,
+    ctx: tools.RenderContext,
     shown: tools.RenderedResult = .{},
 
     fn body(vm: *lua.Vm, self: *ResultShow) void {
         const state = vm.state;
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
-        pushBase(state, self.host, .{}, 1);
+        pushBase(state, self.host, renderBase(self.ctx), 1);
         setTools(state, self.host, self.of, .render_result);
         const details = if (self.details_json.len == 0) .null else std.json.parseFromSliceLeaky(
             std.json.Value,
@@ -2196,17 +2166,17 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
     return run.result;
 }
 
+fn renderBase(ctx: tools.RenderContext) tools.Context.Metadata {
+    return .{ .cwd = if (ctx.cwd.len > 0) ctx.cwd else null, .session = ctx.session };
+}
+
 /// Pushes the common hook context to the top of the stack.
 fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: c_int) void {
     c.lua_createtable(state, 0, 7 + more);
     pushNow(state, @intCast(@divTrunc(Io.Clock.real.now(host.io).nanoseconds, std.time.ns_per_ms)));
-    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-    setString(state, "cwd", host.readCwd(&cwd_buf));
-    var session_buf: [64]u8 = undefined;
-    const session = host.readSession(&session_buf);
-    if (session.len > 0) {
-        setString(state, "session", session);
-    }
+    setString(state, "cwd", run.cwd orelse host.cwd);
+    const session = run.session orelse "";
+    if (session.len > 0) setString(state, "session", session);
     c.lua_pushlightuserdata(state, @constCast(host));
     lua.pushString(state, run.agent_id orelse session);
     c.lua_pushcclosure(state, ctxSelect, 2);
@@ -2459,7 +2429,7 @@ fn renderToolCall(state_or_null: ?State) callconv(.c) c_int {
     switch (Renderer.ofCall(target)) {
         .lua => |renderer| {
             _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, renderer.function);
-            pushBase(state, host, .{}, 1);
+            pushBase(state, host, renderBase(host.renderContext()), 1);
             setTools(state, host, renderer.of, .render_call);
             c.lua_pushvalue(state, 1);
             c.lua_callk(state, 2, 2, 0, null);
@@ -2501,7 +2471,7 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
     switch (Renderer.ofResult(target)) {
         .lua => |renderer| {
             _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, renderer.function);
-            pushBase(state, host, .{}, 1);
+            pushBase(state, host, renderBase(host.renderContext()), 1);
             setTools(state, host, renderer.of, .render_result);
             c.lua_pushvalue(state, 1);
             c.lua_callk(state, 2, 2, 0, null);
@@ -2687,8 +2657,7 @@ const CallShow = struct {
     fn body(vm: *lua.Vm, self: *CallShow) void {
         const state = vm.state;
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
-        pushBase(state, self.host, .{}, 1);
-        if (self.ctx.cwd.len > 0) setString(state, "cwd", self.ctx.cwd);
+        pushBase(state, self.host, renderBase(self.ctx), 1);
         setTools(state, self.host, self.of, .render_call);
         lua.pushJson(state, self.args);
         c.lua_callk(state, 2, 2, 0, null);
@@ -5680,7 +5649,6 @@ test "ctx.select selects for the agent of the ctx" {
     defer chooser.agent.deinit(testing.allocator);
     defer chooser.model.deinit(testing.allocator);
     t.host.selector = .{ .ctx = &chooser, .get = Chooser.get, .set = Chooser.set };
-    t.host.setSession("s1", "/work");
     try t.loadClean(
         \\jig.tool { name = "pick", execute = function(ctx, args)
         \\  ctx.select({ model = args.model, thinking = "low" })
@@ -5698,7 +5666,7 @@ test "ctx.select selects for the agent of the ctx" {
     try testing.expect(failed.is_error);
     try testing.expect(std.mem.find(u8, failed.text, "ctx.select: unknown model nope") != null);
 
-    t.made.runEnd(.{}, null, null);
+    t.made.runEnd(.{ .session = "s1" }, null, null);
     try testing.expectEqualStrings("s1", chooser.agent.items);
     try testing.expectEqualStrings("", chooser.model.items);
     try testing.expectEqual(.max, chooser.level);
@@ -6393,8 +6361,7 @@ test "callbacks receive context with time, cwd, session and model" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    t.host.cwd = "/work";
-    t.host.session = "s1";
+    t.host.cwd = "/start";
     const Chooser = struct {
         fn get(_: *anyopaque) Host.Selector.Current {
             return .{ .model = "cloud/big", .level = .high, .reasons = true };
@@ -6421,10 +6388,10 @@ test "callbacks receive context with time, cwd, session and model" {
         \\}
     );
     // A run has its own model, such as the model of a subagent.
-    t.dir.metadata = .{ .session = "s1", .model = "local/small" };
+    const run: tools.Context.Metadata = .{ .session = "s1", .cwd = "/work", .model = "local/small" };
+    t.dir.metadata = run;
     try testing.expectEqualStrings("ok", t.call("clock", "{}").text);
-    _ = t.made.beforeRequest(t.dir.arena(), .{ .sections = &.{}, .run = .{ .model = "local/small" } }, null);
-    const run: tools.Context.Metadata = .{ .model = "local/small" };
+    _ = t.made.beforeRequest(t.dir.arena(), .{ .sections = &.{}, .run = run }, null);
     t.made.runStart(run, null, null);
     var returned: std.ArrayList([]const u8) = .empty;
     try t.made.beforeRunEnd(t.dir.arena(), run, null, null, &returned);

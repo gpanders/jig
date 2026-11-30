@@ -76,8 +76,8 @@ Callbacks invoked by Jig receive a context table `ctx` as their first argument (
 | Field | Available in | Description |
 | --- | --- | --- |
 | `ctx.now` | All callbacks | Current Unix time in seconds (with fraction). |
-| `ctx.cwd` | All callbacks | Working directory of the session. |
-| `ctx.session` | All callbacks | Session ID, or `nil` during `init.lua` or with `--no-session`. |
+| `ctx.cwd` | All callbacks | Working directory of the agent that runs. Outside a run, the directory where jig started. |
+| `ctx.session` | All callbacks | Session ID of the agent that runs. `nil` outside a run or with `--no-session`. |
 | `ctx.model` | All callbacks | Active model as `provider/name`. Subagents report their own model. Outside a run, reports the selected model. |
 | `ctx.thinking` | All callbacks | Active thinking level for `ctx.model`, or `nil` if the model does not support thinking. |
 | `ctx.select{ model, thinking }` | All callbacks | Selects the model, the thinking level, or both for the next requests of the agent that `ctx` belongs to. Outside an agent's run, that agent is the session's root agent. The level is the one nearest to `thinking` that the model supports. Raises an error for an unknown model or level. `ctx.model` and `ctx.thinking` keep their values. |

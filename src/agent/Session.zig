@@ -243,6 +243,7 @@ fn metadataWith(self: *const Session, model: ?Core.Writer) tools.Context.Metadat
     const core = self.core;
     var run: tools.Context.Metadata = .{
         .session = if (core.recorded()) core.session_id else null,
+        .cwd = core.cwd,
         .agent = self.agentDefinition(),
         .agent_id = self.agentId(),
         .parent = self.parentId(),
@@ -1338,6 +1339,7 @@ pub const Stream = struct {
         const core = session.core;
         const ctx: tools.RenderContext = .{
             .cwd = core.cwd,
+            .session = if (core.recorded()) core.session_id else null,
             .tools = .{ .registry = core.registry, .ctx = session, .allows = Session.allows },
         };
         const rendered = try core.registry.renderCall(arena, ctx, name, args_json) orelse return .nothing;

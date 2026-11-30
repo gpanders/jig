@@ -8,8 +8,8 @@ jig = {}
 
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
 ---@field now number Unix time in seconds (with fraction).
----@field cwd string Working directory of the session.
----@field session? string Session ID, or nil during init.lua or without a session.
+---@field cwd string Working directory of the agent that runs. Outside a run, the directory where jig started.
+---@field session? string Session ID of the agent that runs. Nil outside a run or without a session.
 ---@field model? string Active model as `provider/name` (selected model outside a run, or nil if none is usable).
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level for `model`, or nil if the model does not support thinking.
 ---@field agent? jig.AgentView The agent of the request, call or run, or nil outside an agent's run. Changes to the table have no effect.

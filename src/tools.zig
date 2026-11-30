@@ -83,6 +83,9 @@ pub const Context = struct {
         /// The id of the agent that made the call. Null outside an agent's
         /// run.
         agent_id: ?[]const u8 = null,
+        /// The working directory of the agent that made the call. Null
+        /// outside an agent's run.
+        cwd: ?[]const u8 = null,
         /// The id of the agent that started the agent of the call. Null for
         /// the root and outside an agent's run.
         parent: ?[]const u8 = null,
@@ -189,6 +192,8 @@ pub const RenderedResult = struct {
 pub const RenderContext = struct {
     /// The working directory of the session.
     cwd: []const u8 = "",
+    /// The id of the session. Null when the session is not recorded.
+    session: ?[]const u8 = null,
     /// The tools whose renderers a render function may use. Null for every
     /// tool.
     tools: ?Tools = null,
