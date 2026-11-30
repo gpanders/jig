@@ -7409,6 +7409,70 @@ test "interrupt ends a prompt waiting on a pending model" {
     try testing.expectEqual(0, harness.script.requests.items.len);
 }
 
+/// A `run_start` hook that holds the run of the agent `id` until `open` is set.
+const RunGate = struct {
+    id: []const u8,
+    entered: std.Io.Event = .unset,
+    open: std.Io.Event = .unset,
+
+    fn start(ctx: ?*anyopaque, run: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
+        const self: *RunGate = @ptrCast(@alignCast(ctx.?));
+        if (!std.mem.eql(u8, run.agent_id.?, self.id)) return;
+        self.entered.set(testing.io);
+        self.open.waitUncancelable(testing.io);
+    }
+};
+
+test "stop ends a subagent that waits for a pending model along with its idle parent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    var gate: RunGate = .{ .id = "s/2" };
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(kinds.tool());
+    try builder.hook(.{ .name = "gate", .ctx = &gate, .run_start = RunGate.start });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.models = catalog_models[0..1];
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"outer\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("sub-1", "agent", "{\"description\":\"d\",\"prompt\":\"inner\"}")},
+            .finish = .tool_calls,
+            .prompt = "outer",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "outer" },
+    }, options);
+    defer harness.deinit();
+    defer gate.open.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+    gate.entered.waitUncancelable(testing.io);
+    try harness.script.waitForCount(4);
+    for (0..10_000) |_| {
+        if (!harness.inspect("s/1").running) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    const pending: models.Entry = .{ .name = "a", .id = "a", .provider = "fake", .pending = true, .max_output = 0 };
+    try replaceWith(arena, harness.core, &.{pending}, "fake/a");
+    gate.open.set(testing.io);
+    for (0..10_000) |_| {
+        if (harness.inspect("s/2").waiting_model) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.stop));
+}
+
 test "attaching after a detached interrupt delivers the notice once and returns queued prompts" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

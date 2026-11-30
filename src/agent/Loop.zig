@@ -981,6 +981,7 @@ pub const Inspect = struct {
     agent: []const u8,
     running: bool = false,
     started: bool = false,
+    waiting_model: bool = false,
     /// The start of its reply so far.
     text: [16]u8 = undefined,
     text_len: usize = 0,
@@ -996,6 +997,7 @@ fn inspect(self: *Loop, seen: *Inspect) void {
     const agent = self.agentWith(seen.agent) orelse return;
     seen.running = agent.running;
     seen.started = agent.run_started_ms != null;
+    seen.waiting_model = if (agent.run) |run| run.state == .waiting_model else false;
     const text = agent.streaming.text.items;
     seen.text_len = @min(text.len, seen.text.len);
     @memcpy(seen.text[0..seen.text_len], text[0..seen.text_len]);
@@ -2224,11 +2226,16 @@ fn abortAll(self: *Loop) void {
 /// the interrupt with the worker's answer. The abort makes the worker end early.
 fn interruptRun(self: *Loop) void {
     self.interruptOne(self.agents.root());
-    var index = self.agents.all().len;
-    while (index > 1) {
-        index -= 1;
-        self.interruptOne(self.agents.all()[index]);
+    // Ending an agent can end its idle parent too, so each one is looked up again.
+    while (self.nextToInterrupt()) |agent| _ = self.advance(agent, .interrupt);
+}
+
+fn nextToInterrupt(self: *Loop) ?*Agent {
+    for (self.agents.all()[1..]) |agent| {
+        const run = agent.run orelse continue;
+        if (agent.session != null and !run.interrupted) return agent;
     }
+    return null;
 }
 
 fn interruptOne(self: *Loop, agent: *Agent) void {
