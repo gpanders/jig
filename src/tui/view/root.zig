@@ -418,7 +418,7 @@ pub const View = struct {
                 if (inside and (mouse.mods.ctrl or mouse.mods.alt)) if (spotAt(
                     shown,
                     point,
-                )) |spot| if (self.fold(spot.item, null)) |open| {
+                )) |spot| if (self.fold(spot, null)) |open| {
                     self.folding = open;
                     self.selection = null;
                     self.pressed = null;
@@ -440,7 +440,7 @@ pub const View = struct {
             },
             .drag => {
                 if (self.folding) |open| {
-                    if (spotAt(shown, point)) |spot| _ = self.fold(spot.item, open);
+                    if (spotAt(shown, point)) |spot| _ = self.fold(spot, open);
                     return ctx.consumeAndRedraw();
                 }
                 self.last_press = null;
@@ -477,12 +477,21 @@ pub const View = struct {
         }
     }
 
-    /// Opens or closes the item at `index`: to `open`, or the other way when
-    /// it is null. Returns the state of the item, or null when it does not
-    /// open and close.
-    fn fold(self: *View, index: usize, open: ?bool) ?bool {
+    /// Opens or closes the item at `spot`: to `open`, or the other way when
+    /// it is null. The row of a group opens or closes the group. Returns the
+    /// new state, or null when the item does not open and close.
+    fn fold(self: *View, spot: Spot, open: ?bool) ?bool {
         const transcript = self.builder.transcript;
+        const index = spot.item;
         if (index >= transcript.items.items.len) return null;
+        if (self.builder.placeOf(index).group) |group| {
+            const summary = spot.row <= @intFromBool(self.builder.separates(index));
+            if (summary or !group.open) {
+                const want = open orelse !group.open;
+                if (want != group.open) transcript.toggleGroup(index);
+                return want;
+            }
+        }
         const now = transcript_view.openState(transcript.items.items[index]) orelse return null;
         const want = open orelse !now;
         if (want != now) transcript.toggleItem(index);
@@ -553,7 +562,7 @@ pub const View = struct {
         var builder = self.builder;
         builder.memo = null;
         builder.whole = true;
-        builder.depths = try self.builder.transcript.depths(arena);
+        builder.places = try self.builder.transcript.places(arena);
         builder.sources = how == .source;
         const source = builder.source().builder;
         const placed = try arena.alloc(selections.Placed, high - low + 1);
@@ -705,7 +714,7 @@ pub const View = struct {
         self.builder.arena = arena;
         self.builder.memo = &self.memo;
         self.builder.look = &self.look;
-        self.builder.depths = try transcript.depths(arena);
+        self.builder.places = try transcript.places(arena);
         self.prompt.cursor = self.look.cursor;
         self.builder.now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
         const count: u32 = @intCast(self.builder.transcript.items.items.len);
@@ -715,6 +724,7 @@ pub const View = struct {
         // Text starts after the gutter and ends before the scrollbar.
         self.bars.estimated_content_height = try self.heights.total(
             transcript,
+            self.builder.places,
             win.width -| (gutters.width + 1),
             self.look.open_call_rows,
         );
@@ -965,7 +975,7 @@ test "assistant text is plain and thinking is italic" {
     try testing.expect(draw_state.fixture.style(2, 2).italic);
 }
 
-test "tool calls in a row take one row each, with a mark in the color of the state and a bold name" {
+test "the calls of an open group take one row each, with a mark in the color of the state and a bold name" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -976,36 +986,34 @@ test "tool calls in a row take one row each, with a mark in the color of the sta
     draw_state.tool("read", "a.txt", .running, "", "", false);
     draw_state.tool("read", "b.txt", .ok, "2 lines", "", false);
     draw_state.tool("bash", "false", .failed, "", "boom", false);
+    draw_state.transcript.toggleGroup(0);
 
     try draw_state.redraw();
 
-    try testing.expectEqual(theme.running.fg, draw_state.fixture.style(0, 0).fg);
-    try testing.expectEqual(theme.done.fg, draw_state.fixture.style(0, 1).fg);
-    try testing.expectEqual(theme.failed.fg, draw_state.fixture.style(0, 2).fg);
-    try testing.expect(draw_state.fixture.style(2, 1).bold);
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(1, arena), "\u{2713} read  b.txt"));
-    try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, try draw_state.fixture.row(1, arena), " "), "2 lines"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(3, arena), "  \u{2502} boom"));
+    // The group's row, then each call one gutter to the right.
+    try testing.expectEqual(theme.running.fg, draw_state.fixture.style(2, 1).fg);
+    try testing.expectEqual(theme.done.fg, draw_state.fixture.style(2, 2).fg);
+    try testing.expectEqual(theme.failed.fg, draw_state.fixture.style(2, 3).fg);
+    try testing.expect(draw_state.fixture.style(4, 2).bold);
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  \u{2713} read  b.txt"));
+    try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, try draw_state.fixture.row(2, arena), " "), "2 lines"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(4, arena), "    \u{2502} boom"));
 }
 
-test "a click on a tool block expands only that block" {
+test "a click on a group's row opens the group, and a click on a call opens only that call" {
     var draw_state: Draw = undefined;
     try draw_state.init(20, 40);
     defer draw_state.deinit();
     const output = "hi\n[exit code 0, elapsed 1.20s]";
     draw_state.tool("bash", "echo hi", .ok, "1.20s", output, false);
     draw_state.tool("bash", "echo hi", .ok, "1.20s", output, false);
+    const items = draw_state.transcript.items.items;
 
     // Nothing was drawn yet, so there is nothing to hit.
     var hits: std.ArrayList(vxfw.HitResult) = .empty;
     defer hits.deinit(testing.allocator);
     try draw_state.view.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
     try testing.expectEqual(@as(usize, 0), hits.items.len);
-
-    try draw_state.redraw();
-    try draw_state.view.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
-    try testing.expect(hits.items.len > 0);
-    const target = hits.items[hits.items.len - 1];
 
     var ctx: vxfw.EventContext = .{
         .io = testing.io,
@@ -1014,14 +1022,29 @@ test "a click on a tool block expands only that block" {
         .cmds = .empty,
     };
     defer ctx.cmds.deinit(testing.allocator);
+    try draw_state.redraw();
+    try draw_state.view.hitTest(testing.allocator, .{ .row = 0, .col = 2 }, &hits);
+    try hits.items[hits.items.len - 1].widget.handleEvent(
+        &ctx,
+        .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .release } },
+    );
+    try testing.expect(items[0].tool.group_open);
+    try testing.expect(!items[0].tool.open);
+
+    hits.clearRetainingCapacity();
+    try draw_state.redraw();
+    try draw_state.view.hitTest(testing.allocator, .{ .row = 1, .col = 4 }, &hits);
+    try testing.expect(hits.items.len > 0);
+    const target = hits.items[hits.items.len - 1];
+    ctx.redraw = false;
     try target.widget.handleEvent(
         &ctx,
         .{ .mouse = .{ .row = 0, .col = 2, .button = .left, .mods = .{}, .type = .release } },
     );
 
     try testing.expect(ctx.redraw);
-    try testing.expect(draw_state.transcript.items.items[0].tool.open);
-    try testing.expect(!draw_state.transcript.items.items[1].tool.open);
+    try testing.expect(items[0].tool.open);
+    try testing.expect(!items[1].tool.open);
 
     // A press or a right button must not toggle.
     try target.widget.handleEvent(
@@ -1032,7 +1055,7 @@ test "a click on a tool block expands only that block" {
         &ctx,
         .{ .mouse = .{ .row = 0, .col = 2, .button = .right, .mods = .{}, .type = .release } },
     );
-    try testing.expect(draw_state.transcript.items.items[0].tool.open);
+    try testing.expect(items[0].tool.open);
 }
 
 test "hitTest after setLook does not walk cleared memo surfaces" {

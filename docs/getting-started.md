@@ -68,7 +68,7 @@ If the core stops unexpectedly during a saved session, the terminal UI starts a 
 | `ctrl+l` | Open the model picker. |
 | `ctrl+p` | Switch to the next model. |
 | `ctrl+t` | Switch to the next thinking level. |
-| `ctrl+o` | Expand or collapse all tool calls. |
+| `ctrl+o` | Expand or collapse all tool calls and groups. |
 | `shift+tab` | Cycle thinking blocks: hidden, one label each, or in full. |
 | `alt+b` | Move a running `bash` command to the background. |
 | `alt+x` | Stop a running `bash` command. |
@@ -88,6 +88,7 @@ Press `alt+up` to move queued prompts back into the editor while the run continu
 ## Transcript interactions
 
 - Click the first row of a tool call or thinking block to expand or collapse it. The pointer changes to a hand over that row.
+- The tool calls between two replies show as one row that counts each tool and the failed calls. A running call shows its own row below it. Click the group's row to show one row for each call. `ctrl+o` shows every call.
 - An expanded tool call renders in a box showing at most 20 rows (configurable via the `open_call_rows` TUI option). Short call headers, such as a `bash` command, stay pinned in a top section while only the result scrolls. When the body exceeds the limit, a scrollbar marks the visible slice inside the right border. Use the mouse wheel over the box to scroll the body; scrolling up at the top or down at the end scrolls the transcript instead. Click `↕` on the call's header row to toggle between the row limit and the full body.
 - An expanded running call shows its output as it comes, such as the output of `bash`. The body follows the end of the output until you scroll it up. Scroll it down to the end to follow the end again.
 - An expanded `read` shows the lines read with line numbers. An expanded `write` shows the written content with line numbers. An expanded `edit` shows changes as hunks with three lines of context, like `git diff`.

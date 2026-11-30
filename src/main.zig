@@ -3337,7 +3337,7 @@ test "a model with the name fake that the config has is the one that starts" {
     try testing.expectEqualStrings("mine", (try loaded.start("fake")).id);
 }
 
-test "the tools prompt shows every tool call as done and then the answer" {
+test "the tools prompt shows its tool calls as one done group and then the answer" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3393,10 +3393,7 @@ test "the tools prompt shows every tool call as done and then the answer" {
     const expected = [_]struct { prefix: []const u8, suffix: []const u8 = "", user: bool = false }{
         .{ .prefix = "\u{25b6} tools ", .user = true },
         .{ .prefix = "\u{25b6} running the tools " },
-        .{ .prefix = "\u{2713} write  ", .suffix = "2 bytes" },
-        .{ .prefix = "\u{2713} read  ", .suffix = "1 line" },
-        .{ .prefix = "\u{2713} edit  ", .suffix = "+1/-1" },
-        .{ .prefix = "\u{2713} bash  cat fake.txt ", .suffix = "s" },
+        .{ .prefix = "\u{2713} write, read, edit, bash" },
         .{ .prefix = "\u{25b6} done " },
     };
     var found: usize = 0;

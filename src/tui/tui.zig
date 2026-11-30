@@ -4589,32 +4589,33 @@ test "a drag with ctrl held gives each tool call it moves over the state that th
     try appendCall(tui, "b", "read", "b.zig");
     try appendCall(tui, "c", "read", "c.zig");
     const items = tui.transcript.items.items;
+    tui.transcript.toggleGroup(0);
     items[1].tool.open = true;
     var screen: Fixture = undefined;
     try screen.init(12, 40);
     defer screen.deinit();
     try tui.draw(screen.win);
 
-    // a; b and the box of its output; c
+    // the group's row; a; b and the box of its output; c
     const held: vaxis.Mouse.Modifiers = .{ .ctrl = true };
     try testing.expect(
-        try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = held, .type = .press } }),
+        try tui.handle(.{ .mouse = .{ .col = 4, .row = 1, .button = .left, .mods = held, .type = .press } }),
     );
     try testing.expect(items[0].tool.open);
     try tui.draw(screen.win);
-    // a and its box; b and its box; c
+    // the group's row; a and its box; b and its box; c
     try testing.expect(
-        try tui.handle(.{ .mouse = .{ .col = 2, .row = 4, .button = .left, .mods = held, .type = .drag } }),
+        try tui.handle(.{ .mouse = .{ .col = 4, .row = 5, .button = .left, .mods = held, .type = .drag } }),
     );
     try testing.expect(items[1].tool.open);
     try tui.draw(screen.win);
     try testing.expect(
-        try tui.handle(.{ .mouse = .{ .col = 2, .row = 8, .button = .left, .mods = held, .type = .drag } }),
+        try tui.handle(.{ .mouse = .{ .col = 4, .row = 9, .button = .left, .mods = held, .type = .drag } }),
     );
     try testing.expect(items[2].tool.open);
     try tui.draw(screen.win);
     try testing.expect(
-        try tui.handle(.{ .mouse = .{ .col = 2, .row = 8, .button = .left, .mods = held, .type = .release } }),
+        try tui.handle(.{ .mouse = .{ .col = 4, .row = 9, .button = .left, .mods = held, .type = .release } }),
     );
     for (items) |item| try testing.expect(item.tool.open);
     try testing.expect(tui.view.selection == null);

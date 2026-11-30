@@ -30,9 +30,8 @@ pub const Builder = struct {
     /// The time of the frame, in Unix milliseconds, for running calls.
     now_ms: i64 = 0,
     look: *const Look = &Look.default,
-    /// How many calls each item nests under. An item past the end nests
-    /// under none.
-    depths: []const u8 = &.{},
+    /// Where each item shows. An item past the end shows at no depth.
+    places: []const transcripts.Place = &.{},
     /// Whether each open call shows all of its body.
     whole: bool = false,
     /// Whether rendered text keeps its source, for a selection to copy.
@@ -48,16 +47,11 @@ pub const Builder = struct {
             return null;
         }
         const item = self.arena.create(Item) catch return null;
-        const items = self.transcript.items.items;
-        var above = index;
-        while (above > 0 and self.transcript.hides(items[above - 1])) above -= 1;
-        // Tool calls in a row stay together.
-        const both_tools = above > 0 and items[index] == .tool and items[above - 1] == .tool;
         item.* = .{
             .transcript = self.transcript,
             .index = index,
-            .separator = above > 0 and !both_tools,
-            .depth = if (index < self.depths.len) self.depths[index] else 0,
+            .separator = self.separates(index),
+            .place = self.placeOf(index),
             .memo = self.memo,
             .now_ms = self.now_ms,
             .look = self.look,
@@ -65,6 +59,23 @@ pub const Builder = struct {
             .sources = self.sources,
         };
         return item.widget();
+    }
+
+    /// Whether a blank row separates the item at `index` from the shown
+    /// item above it. Tool calls in a row stay together.
+    pub fn separates(self: *const Builder, index: usize) bool {
+        const items = self.transcript.items.items;
+        var above = index;
+        while (above > 0 and self.hides(above - 1)) above -= 1;
+        return above > 0 and !(items[index] == .tool and items[above - 1] == .tool);
+    }
+
+    pub fn placeOf(self: *const Builder, index: usize) transcripts.Place {
+        return if (index < self.places.len) self.places[index] else .{};
+    }
+
+    fn hides(self: *const Builder, index: usize) bool {
+        return self.placeOf(index).hidden or self.transcript.hides(self.transcript.items.items[index]);
     }
 };
 
@@ -143,6 +154,7 @@ pub const Heights = struct {
     pub fn total(
         self: *Heights,
         transcript: *const transcripts.Transcript,
+        places: []const transcripts.Place,
         width: u16,
         rows: u16,
     ) std.mem.Allocator.Error!u32 {
@@ -170,7 +182,8 @@ pub const Heights = struct {
                     known.rows = estimate(item, width, limit);
                 }
             }
-            if (!transcript.hides(item)) sum +|= self.items.items[index].rows;
+            const hidden = index < places.len and places[index].hidden;
+            if (!hidden and !transcript.hides(item)) sum +|= self.items.items[index].rows;
         }
         return sum;
     }
@@ -217,8 +230,9 @@ const Item = struct {
     transcript: *transcripts.Transcript,
     index: usize,
     separator: bool,
-    /// How many rows the call nests under.
-    depth: u8 = 0,
+    place: transcripts.Place = .{},
+    /// Shows a call as its one row, even when it is open.
+    one_line: bool = false,
     memo: ?*Memo = null,
     /// The time of the frame, in Unix milliseconds.
     now_ms: i64 = 0,
@@ -248,6 +262,13 @@ const Item = struct {
         if (self.index >= self.transcript.items.items.len) return;
         switch (event) {
             .mouse => |mouse| {
+                if (self.place.group != null) {
+                    if (mouse.row != @intFromBool(self.separator)) return;
+                    try ctx.addCmd(.{ .set_mouse_shape = .pointer });
+                    if (mouse.type != .release or mouse.button != .left) return;
+                    self.transcript.toggleGroup(self.index);
+                    return ctx.consumeAndRedraw();
+                }
                 const toggles = self.opens();
                 const on_button = toggles and mouse.row == @intFromBool(self.separator);
                 // Not setMouseShape, which asks for a frame on each motion.
@@ -274,17 +295,116 @@ const Item = struct {
 
     /// Whether a click on the item opens or closes it.
     fn opens(self: *const Item) bool {
-        return openState(self.item()) != null;
+        return !self.one_line and openState(self.item()) != null;
+    }
+
+    fn hidden(self: *const Item) bool {
+        return self.place.hidden or self.transcript.hides(self.item());
+    }
+
+    /// The group's row and, below it, the first call while the group is
+    /// open, or the running call's row while it is closed.
+    fn drawGroup(
+        self: *const Item,
+        ctx: vxfw.DrawContext,
+        width: u16,
+        group: transcripts.Group,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const arena = ctx.arena;
+        const summary = try self.summaryWidget(arena, group);
+        const row = try summary.draw(ctx.withConstraints(
+            .{ .width = width, .height = 0 },
+            .{ .width = width, .height = null },
+        ));
+        const shown: ?usize = if (group.open) self.index else self.runningIn(group);
+        var below: vxfw.Surface = .{ .size = .{}, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
+        if (shown) |index| {
+            const call = try arena.create(Item);
+            call.* = self.*;
+            call.index = index;
+            call.separator = false;
+            call.place = .{ .depth = self.place.depth + 1 };
+            call.one_line = !group.open;
+            if (call.one_line) call.memo = null;
+            below = try call.draw(ctx);
+        }
+        const top: u16 = @intFromBool(self.separator);
+        const children = try arena.alloc(vxfw.SubSurface, 2);
+        children[0] = .{ .origin = .{ .row = top, .col = 0 }, .surface = row };
+        children[1] = .{ .origin = .{ .row = top + row.size.height, .col = 0 }, .surface = below };
+        return .{
+            .size = .{ .width = width, .height = top + row.size.height + below.size.height },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children,
+        };
+    }
+
+    /// The index of the group's running call, if one runs.
+    fn runningIn(self: *const Item, group: transcripts.Group) ?usize {
+        const items = self.transcript.items.items;
+        for (items[self.index .. group.last + 1], self.index..) |entry, index| switch (entry) {
+            .tool => |tool| if (tool.parent == null and tool.state == .running) return index,
+            else => {},
+        };
+        return null;
+    }
+
+    /// The group's row: each tool's name in call order with its count, then
+    /// the count of failed calls.
+    fn summaryWidget(
+        self: *const Item,
+        arena: std.mem.Allocator,
+        group: transcripts.Group,
+    ) std.mem.Allocator.Error!vxfw.Widget {
+        const Count = struct { name: []const u8, calls: u32 };
+        var counts: std.ArrayList(Count) = .empty;
+        var failed: u32 = 0;
+        var running = false;
+        for (self.transcript.items.items[self.index .. group.last + 1]) |entry| {
+            const tool = switch (entry) {
+                .tool => |tool| if (tool.parent == null) tool else continue,
+                else => continue,
+            };
+            failed += @intFromBool(tool.state == .failed);
+            running = running or tool.state == .running;
+            const count = for (counts.items) |*known| {
+                if (std.mem.eql(u8, known.name, tool.name)) break known;
+            } else added: {
+                const added = try counts.addOne(arena);
+                added.* = .{ .name = tool.name, .calls = 0 };
+                break :added added;
+            };
+            count.calls += 1;
+        }
+        var segments: std.ArrayList(vaxis.Segment) = .empty;
+        for (counts.items, 0..) |count, index| {
+            if (index > 0) try segments.append(arena, .{ .text = ", " });
+            try segments.append(arena, .{ .text = count.name, .style = theme.tool_name });
+            if (count.calls > 1) try segments.append(arena, .{ .text = try arena.print(" \u{d7}{d}", .{count.calls}) });
+        }
+        if (failed > 0) {
+            try segments.append(arena, .{ .text = " \u{b7} " });
+            try segments.append(arena, .{
+                .text = try arena.print("{d} failed", .{failed}),
+                .style = theme.role(.err),
+            });
+        }
+        const mark: gutters.Mark = if (running)
+            .{ .glyph = " ", .style = self.look.running.style }
+        else if (failed > 0) self.look.failed else self.look.done;
+        return gutters.gutter(arena, mark, try view_text.text(arena, segments.items, .{}, false));
     }
 
     pub fn draw(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         // A scroll view leaves the width open for scrolling sideways, and sets it as the least width.
         const width = ctx.max.width orelse ctx.min.width;
-        if (width == 0 or self.transcript.hides(self.item())) return vxfw.Surface.empty(self.widget());
+        if (width == 0 or self.hidden()) return vxfw.Surface.empty(self.widget());
+        if (self.place.group) |group| return self.drawGroup(ctx, width, group);
         const surface = if (self.memo) |memo| surface: {
             var key = keyOf(self.item(), width, memo.width_method, self.now_ms);
             key.separator = self.separator;
-            key.depth = self.depth;
+            key.depth = self.place.depth;
             break :surface try memo.memoize(.{ .item = self.index }, key, ctx, width, self);
         } else try self.layout(ctx, width, null);
         return self.withSpinner(ctx.arena, surface);
@@ -309,7 +429,7 @@ const Item = struct {
         const children = try arena.alloc(vxfw.SubSurface, 2);
         children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
         children[1] = .{
-            .origin = .{ .row = @intFromBool(self.separator), .col = @as(u16, self.depth) * gutters.width },
+            .origin = .{ .row = @intFromBool(self.separator), .col = @as(u16, self.place.depth) * gutters.width },
             .surface = cell,
         };
         return .{ .size = surface.size, .widget = self.widget(), .buffer = &.{}, .children = children };
@@ -384,7 +504,13 @@ const Item = struct {
                     try view_text.text(arena, segments, style, true),
                 );
             },
-            .tool => |*tool| {
+            .tool => |*shown| {
+                const tool = if (self.one_line and shown.open) closed: {
+                    const copy = try arena.create(transcripts.ToolResult);
+                    copy.* = shown.*;
+                    copy.open = false;
+                    break :closed copy;
+                } else shown;
                 return try nest(
                     arena,
                     try gutters.gutter(
@@ -398,7 +524,7 @@ const Item = struct {
                             .{ .rows = self.look.open_call_rows, .scope = scope, .place = place, .whole = self.whole },
                         ),
                     ),
-                    self.depth,
+                    self.place.depth,
                 );
             },
             .event => |event| {
@@ -565,6 +691,109 @@ test "tool calls in a row have no blank row between them" {
     try testing.expectEqualSlices(u16, &.{ 1, 2, 1, 2 }, &heights);
 }
 
+fn namedCall(
+    gpa: std.mem.Allocator,
+    transcript: *transcripts.Transcript,
+    id: []const u8,
+    name: []const u8,
+    state: transcripts.State,
+) !void {
+    try transcript.items.append(gpa, .{ .tool = .{
+        .id = try gpa.dupe(u8, id),
+        .name = try gpa.dupe(u8, name),
+        .state = state,
+        .call = try .init(gpa, &.{.{ .text = id }}),
+        .expanded = try .init(gpa, &.{.{ .text = "out" }}),
+    } });
+}
+
+/// The heights of the items' surfaces at a width of 40.
+fn heightsOf(arena: std.mem.Allocator, transcript: *transcripts.Transcript) ![]const u16 {
+    const builder: Builder = .{ .transcript = transcript, .arena = arena, .places = try transcript.places(arena) };
+    const source = builder.source();
+    const heights = try arena.alloc(u16, transcript.items.items.len);
+    for (heights, 0..) |*height, index| {
+        const widget = source.builder.buildFn(source.builder.userdata, index, 0).?;
+        height.* = (try widget.draw(context(arena, 40))).size.height;
+    }
+    return heights;
+}
+
+fn surfaceOf(arena: std.mem.Allocator, transcript: *transcripts.Transcript, index: usize) !vxfw.Surface {
+    const builder: Builder = .{ .transcript = transcript, .arena = arena, .places = try transcript.places(arena) };
+    const source = builder.source();
+    return source.builder.buildFn(source.builder.userdata, index, 0).?.draw(context(arena, 40));
+}
+
+test "a closed group is one row that counts each tool in call order and the failed calls" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    const gpa = testing.allocator;
+
+    var transcript = transcripts.Transcript.init(gpa);
+    defer transcript.deinit();
+    try namedCall(gpa, &transcript, "1", "read", .ok);
+    try namedCall(gpa, &transcript, "2", "edit", .ok);
+    try namedCall(gpa, &transcript, "3", "read", .failed);
+    try namedCall(gpa, &transcript, "4", "bash", .ok);
+    try namedCall(gpa, &transcript, "5", "edit", .failed);
+    try namedCall(gpa, &transcript, "6", "read", .ok);
+
+    try testing.expectEqualSlices(u16, &.{ 1, 0, 0, 0, 0, 0 }, try heightsOf(arena, &transcript));
+    const row = try surfaceOf(arena, &transcript, 0);
+    try testing.expectEqualStrings(
+        "\u{2717} read \u{d7}3, edit \u{d7}2, bash \u{b7} 2 failed",
+        try rowOf(arena, row, 0),
+    );
+    const failed = "\u{2717} read \u{d7}3, edit \u{d7}2, bash \u{b7} ".len - 5;
+    try testing.expectEqual(theme.role(.err).fg, cellAt(row, @intCast(failed), 0).?.style.fg);
+}
+
+test "a running call shows its line below the closed group until it finishes" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    const gpa = testing.allocator;
+
+    var transcript = transcripts.Transcript.init(gpa);
+    defer transcript.deinit();
+    try namedCall(gpa, &transcript, "1", "read", .ok);
+    try namedCall(gpa, &transcript, "2", "bash", .running);
+
+    const running = try surfaceOf(arena, &transcript, 0);
+    try testing.expectEqual(2, running.size.height);
+    try testing.expect(std.mem.find(u8, try rowOf(arena, running, 1), "bash  2") != null);
+
+    transcript.items.items[1].tool.state = .ok;
+    try testing.expectEqual(1, (try surfaceOf(arena, &transcript, 0)).size.height);
+}
+
+test "an open group shows each call's row, and an open call shows its body" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    const gpa = testing.allocator;
+
+    var transcript = transcripts.Transcript.init(gpa);
+    defer transcript.deinit();
+    try namedCall(gpa, &transcript, "1", "read", .ok);
+    try namedCall(gpa, &transcript, "2", "bash", .ok);
+
+    transcript.toggleGroup(0);
+    try testing.expectEqualSlices(u16, &.{ 2, 1 }, try heightsOf(arena, &transcript));
+    const head = try surfaceOf(arena, &transcript, 0);
+    try testing.expect(std.mem.startsWith(u8, try rowOf(arena, head, 1), "  \u{2713} read  1"));
+
+    transcript.toggleItem(1);
+    try testing.expect((try heightsOf(arena, &transcript))[1] > 1);
+    transcript.toggleGroup(0);
+    try testing.expectEqualSlices(u16, &.{ 1, 0 }, try heightsOf(arena, &transcript));
+}
+
 test "a memoized item is laid out again only when it changes" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -621,9 +850,9 @@ test "the estimate of an open call counts at most its limit, unless it shows all
     var heights: Heights = .init(testing.allocator);
     defer heights.deinit();
     // The separator and the row of the call, then its body in a box.
-    try testing.expectEqual(@as(u32, 8), try heights.total(&owned, 20, 4));
+    try testing.expectEqual(@as(u32, 8), try heights.total(&owned, &.{}, 20, 4));
     owned.items.items[0].tool.full = true;
-    try testing.expect(try heights.total(&owned, 20, 4) >= 12);
+    try testing.expect(try heights.total(&owned, &.{}, 20, 4) >= 12);
 }
 
 test "scrolling an open call lays out its row again and not its body" {
@@ -896,9 +1125,9 @@ test "a hidden thinking block adds no rows and no separator" {
 
     var estimates: Heights = .init(testing.allocator);
     defer estimates.deinit();
-    const hidden = try estimates.total(&transcript, 10, 4);
+    const hidden = try estimates.total(&transcript, &.{}, 10, 4);
     transcript.cycleThinking();
-    try testing.expectEqual(hidden + 4, try estimates.total(&transcript, 10, 4));
+    try testing.expectEqual(hidden + 4, try estimates.total(&transcript, &.{}, 10, 4));
 }
 
 test "a notice that only informs is dim" {
