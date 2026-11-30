@@ -69,7 +69,7 @@ A span in the TUI options can also set `spinner`, a number of seconds from `0.05
 
 The web UI in `web/` attaches with the name `"web"`. Its options `thinking`, `tools`, `divider` and `timestamps` take the same values and defaults as the TUI options of the same names. An invalid value emits a notice in the web UI and keeps that option's default.
 
-The web UI's header has a control for each display. The Thinking and Tools buttons cycle `thinking` and `tools` until the UI attaches again.
+The web UI's header has a control for each display. The Thinking and Tools buttons cycle `thinking` and `tools`, and the Times button toggles `timestamps`, until the UI attaches again.
 
 ### Values that change
 

@@ -18,6 +18,8 @@ let items = [];
 let tools = new Map();
 let open = null;
 let run = null;
+let replyTime = 0;
+let latest = 0;
 let sessionsAll = false;
 
 const defaults = { thinking: "hidden", tools: "coalesced", divider: 900, timestamps: false };
@@ -108,6 +110,8 @@ function clearTranscript() {
   tools = new Map();
   open = null;
   run = null;
+  replyTime = 0;
+  latest = 0;
   queued = [];
   renderQueue();
 }
@@ -117,16 +121,50 @@ function note(kind, text) {
   add({ kind: "notice", node: el("div", `item notice ${kind}`, text) });
 }
 
-function user(text) {
+function clock(time, withDate) {
+  const date = new Date(time);
+  const pad = (number) => String(number).padStart(2, "0");
+  const hours = `${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  if (!withDate) return hours;
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${hours}`;
+}
+
+function seen(time) {
+  if (time > 0) latest = Math.max(latest, time);
+}
+
+// The time shows at the right edge of the item's first row while timestamps are on.
+function stamp(parent, time, before = null) {
+  if (!(time > 0)) return;
+  let node = parent.querySelector(":scope > .stamp");
+  if (!node) {
+    node = el("time", "stamp");
+    parent.insertBefore(node, before);
+  }
+  node.textContent = clock(time, false);
+}
+
+function user(text, time) {
   open = null;
   run = null;
-  add({ kind: "user", node: el("div", "item user", text) });
+  if (options.divider > 0 && latest > 0 && time - latest > options.divider * 1000) {
+    const newDay = new Date(latest).toDateString() !== new Date(time).toDateString();
+    add({ kind: "divider", node: el("div", "divider", clock(time, newDay)) });
+  }
+  seen(time);
+  const node = el("div", "item user");
+  stamp(node, time);
+  node.append(text);
+  add({ kind: "user", node });
 }
 
 function textItem(kind) {
   if (kind !== "thinking") {
     const node = el("div", `item ${kind}`);
-    return { kind, text: "", node, body: node };
+    const body = el("span");
+    stamp(node, replyTime);
+    node.append(body);
+    return { kind, text: "", node, body };
   }
   const node = el("details", "item thinking");
   node.open = options.thinking === "expanded";
@@ -181,8 +219,8 @@ function toolCall(call) {
   body.append(expanded, output, children);
   node.append(summary, body);
   const tool = {
-    kind: "tool", call, state: "pending", group: null,
-    node, mark, result, actions, body, output, children, outputText: "",
+    kind: "tool", call, state: "pending", group: null, time: 0,
+    node, summary, mark, result, actions, body, output, children, outputText: "",
   };
   tools.set(call.id, tool);
   if (call.parent) return add(tool, tools.get(call.parent));
@@ -209,7 +247,7 @@ function group(first) {
   node.append(summary, list);
   first.node.before(node);
   list.append(first.node);
-  const known = { kind: "group", node, mark, counts, current, list, calls: [first] };
+  const known = { kind: "group", node, summary, mark, counts, current, list, calls: [first] };
   first.group = known;
   items.push(known);
   return known;
@@ -233,11 +271,18 @@ function renderGroup(known) {
   if (failed) known.counts.append(" · ", el("span", "error", `${failed} failed`));
   known.mark.textContent = running ? "●" : failed ? "✗" : "✓";
   known.mark.className = `mark ${running ? "running" : failed ? "failed" : "done"}`;
+  stamp(known.summary, known.calls[0].time, known.current);
   known.current.replaceChildren();
   if (running) known.current.append(el("span", "name", running.call.name), " ", renderBlock(running.call.summary));
 }
 
 const nextTools = { coalesced: "collapsed", collapsed: "expanded", expanded: "coalesced" };
+
+function setTimestamps(on) {
+  options.timestamps = on;
+  $("transcript").classList.toggle("stamps", on);
+  $("timestamps").textContent = `Times: ${on ? "on" : "off"}`;
+}
 
 function setTools(display) {
   options.tools = display;
@@ -253,6 +298,9 @@ function toolStart(start) {
   tool.mark.textContent = "●";
   tool.mark.className = "mark running";
   tool.state = "running";
+  tool.time = start.started_ms;
+  seen(tool.time);
+  stamp(tool.summary, tool.time);
   if (tool.group) renderGroup(tool.group);
   for (const action of start.actions) {
     const button = el("button", "", action.label);
@@ -278,6 +326,9 @@ function toolResult(result) {
   tool.mark.textContent = result.is_error ? "✗" : "✓";
   tool.mark.className = `mark ${result.is_error ? "failed" : "done"}`;
   tool.state = result.is_error ? "failed" : "done";
+  tool.time ||= result.time;
+  seen(result.time);
+  stamp(tool.summary, tool.time);
   if (tool.group) renderGroup(tool.group);
   tool.actions.replaceChildren();
   tool.result.replaceChildren(renderBlock(result.summary));
@@ -437,10 +488,11 @@ function handle(message) {
   switch (message.method) {
     case "resync": clearTranscript(); break;
     case "subscription_end": clearTranscript(); subscribe(); break;
-    case "replay_start": case "replay_end": case "reply_start": case "bindings": break;
-    case "user_message": user(params.text); break;
+    case "replay_start": case "replay_end": case "bindings": break;
+    case "reply_start": replyTime = params.time; seen(replyTime); break;
+    case "user_message": user(params.text, params.time); break;
     case "queued_prompt": queued.push(params); renderQueue(); break;
-    case "prompt_start": queued.shift(); user(params.text); renderQueue(); break;
+    case "prompt_start": queued.shift(); user(params.text, params.time); renderQueue(); break;
     case "prompts_returned":
       queued.splice(0, params.count);
       renderQueue();
@@ -486,6 +538,7 @@ function attach() {
     options = readOptions(result.options);
     setThinking(options.thinking);
     setTools(options.tools);
+    setTimestamps(options.timestamps);
     session = result.session;
     models = session.models;
     selection = { model: session.model, level: session.level };
@@ -532,6 +585,7 @@ $("prompt").addEventListener("keydown", (event) => {
 });
 $("model").onchange = (event) => request("set_model", { agent: session.id ?? "", model: event.target.value });
 $("level").onchange = (event) => request("set_thinking", { agent: session.id ?? "", level: event.target.value });
+$("timestamps").onclick = () => setTimestamps(!options.timestamps);
 $("tools").onclick = () => setTools(nextTools[options.tools]);
 $("thinking").onclick = () => setThinking(nextThinking[options.thinking]);
 $("new-session").onclick = () => request("new_session");

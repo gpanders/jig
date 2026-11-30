@@ -44,6 +44,12 @@
   .flat .group { border: 0; }
   .flat .group > summary { display: none; }
   .flat .group > .calls { padding: 0; gap: 8px; }
+  .stamp { display: none; color: var(--muted); font-size: 12px; font-style: normal; font-weight: normal; }
+  .stamps .stamp { display: inline; }
+  .item > .stamp { float: right; margin-left: 8px; }
+  summary > .stamp { margin-left: auto; }
+  .divider { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
+  .divider::before, .divider::after { content: ""; flex: 1; border-top: 1px solid var(--line); }
   .mark.running { color: var(--accent); }
   .mark.done { color: var(--added); }
   .mark.failed { color: var(--error); }
@@ -73,6 +79,7 @@
   <span id="session" class="muted"></span>
   <span class="grow"></span>
   <span id="usage" class="muted"></span>
+  <button id="timestamps" title="Show the time of each prompt, reply and call"></button>
   <button id="tools" title="How tool calls show"></button>
   <button id="thinking" title="How thinking shows"></button>
   <button id="new-session">New session</button>
