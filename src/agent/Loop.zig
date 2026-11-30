@@ -26,6 +26,7 @@ const connection = @import("connection.zig");
 const Peer = connection.Peer;
 const Session = @import("Session.zig");
 const Place = @import("Place.zig");
+const Tree = @import("Tree.zig");
 const Run = @import("Run.zig");
 
 const Loop = @This();
@@ -522,6 +523,7 @@ const Reported = struct {
 pub const Agent = struct {
     /// Null while a worker holds the session.
     session: ?*Session,
+    tree: *Tree,
     run: ?Run = null,
     /// Its id, as `Session.id` holds it.
     id: []const u8,
@@ -635,12 +637,7 @@ const Agents = struct {
         self.* = undefined;
     }
 
-    fn root(self: *const Agents) *Agent {
-        assert(self.pinned == self);
-        return self.list.items[0];
-    }
-
-    /// All agents in the order that they started, the root first.
+    /// All agents in the order that they started.
     fn all(self: *const Agents) []const *Agent {
         assert(self.pinned == self);
         assert(self.list.items.len > 0);
@@ -652,11 +649,9 @@ const Agents = struct {
         try self.list.append(self.allocator(), agent);
     }
 
-    /// Removes `agent`, which must not be the root. The root stays first.
     fn remove(self: *Agents, agent: *Agent) void {
         assert(self.pinned == self);
         const index = std.mem.findScalar(*Agent, self.list.items, agent).?;
-        assert(index > 0);
         _ = self.list.orderedRemove(index);
     }
 
@@ -762,6 +757,7 @@ pub fn main(core: *Core, root: *Session) void {
     var buffer: [Core.max_queued][]const u8 = undefined;
     var root_agent: Agent = .{
         .session = root,
+        .tree = root.tree,
         .id = root.id,
         .abort = &root.abort,
         .queued = .initBuffer(&buffer),
@@ -873,7 +869,7 @@ pub fn main(core: *Core, root: *Session) void {
                 if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
             },
             .activity => |text| {
-                const shown = self.agents.root();
+                const shown = self.shownRoot();
                 if (!shown.running or text.len == 0) {
                     self.setActivityText(shown, null);
                     core.gpa.free(text);
@@ -882,7 +878,7 @@ pub fn main(core: *Core, root: *Session) void {
                 }
             },
             .compacting => |now| {
-                self.agents.root().compacting = now;
+                self.shownRoot().compacting = now;
                 self.showActivity();
             },
             .models => |list| {
@@ -925,7 +921,7 @@ pub fn main(core: *Core, root: *Session) void {
         }
     }
     self.workers.await(core.io);
-    assert(self.agents.all().len == 1);
+    assert(self.subagentCount() == 0);
     self.calls.deinit(core.gpa);
     for (root_agent.events.items) |event| event.deinit(core.gpa);
     root_agent.events.deinit(core.gpa);
@@ -938,7 +934,7 @@ pub fn main(core: *Core, root: *Session) void {
 fn shouldContinue(self: *Loop) bool {
     if (!self.ending) return true;
     if (self.anyRuns() or self.functions > 0 or self.deliveries > 0 or !self.workers.idle()) return true;
-    if (self.agents.all().len > 1) return true;
+    if (self.subagentCount() > 0) return true;
     self.clients.close();
     return false;
 }
@@ -1021,7 +1017,7 @@ fn setActivityText(self: *Loop, agent: *Agent, text: ?[]const u8) void {
 
 /// Sends the status when the activity changed.
 fn showActivity(self: *Loop) void {
-    const root = self.agents.root();
+    const root = self.shownRoot();
     const wanted: ?protocol.Activity = switch (self.catalog) {
         .loading => |progress| .{ .text = "Downloading model catalog", .progress = progress },
         .idle => if (root.compacting) .{
@@ -1041,7 +1037,7 @@ fn sendStatus(self: *Loop) void {
 
 fn status(self: *Loop) error{OutOfMemory}!protocol.Status {
     var now: protocol.Status = .{ .blocked = self.open_dialogs.blocked() };
-    if (self.agents.root().run_started_ms) |ms| now.run = .{ .started_ms = ms };
+    if (self.shownRoot().run_started_ms) |ms| now.run = .{ .started_ms = ms };
     if (self.reported) |*shown| {
         now.activity = .{ .text = try self.core.gpa.dupe(u8, shown.text()), .progress = shown.progress };
     }
@@ -1059,9 +1055,9 @@ fn snapshot(self: *Loop) protocol.Attached {
     attached.dialogs = self.open_dialogs.copies(gpa);
     attached.agents = self.describeAgents() catch &.{};
     attached.queue = queue: {
-        const list = gpa.alloc([]const u8, self.agents.root().queued.items.len) catch break :queue &.{};
+        const list = gpa.alloc([]const u8, self.shownRoot().queued.items.len) catch break :queue &.{};
         var copied: usize = 0;
-        for (self.agents.root().queued.items) |prompt| {
+        for (self.shownRoot().queued.items) |prompt| {
             list[copied] = gpa.dupe(u8, prompt) catch continue;
             copied += 1;
         }
@@ -1070,17 +1066,21 @@ fn snapshot(self: *Loop) protocol.Attached {
     return attached;
 }
 
-/// Copies of what UIs learn of each subagent, in the order that they started.
+/// Copies of what UIs learn of each subagent of the shown tree, in the
+/// order that they started.
 fn describeAgents(self: *Loop) Allocator.Error![]const protocol.Agent {
     const gpa = self.core.gpa;
-    const subagents = self.agents.all()[1..];
-    const list = try gpa.alloc(protocol.Agent, subagents.len);
+    const tree = self.core.tree;
+    var count: usize = 0;
+    for (self.agents.all()) |agent| count += @intFromBool(agent.parent != null and agent.tree == tree);
+    const list = try gpa.alloc(protocol.Agent, count);
     var made: usize = 0;
     errdefer {
         for (list[0..made]) |agent| agent.deinit(gpa);
         gpa.free(list);
     }
-    for (subagents) |agent| {
+    for (self.agents.all()) |agent| {
+        if (agent.parent == null or agent.tree != tree) continue;
         list[made] = try wire.own(protocol.Agent, gpa, agent.describe());
         made += 1;
     }
@@ -1099,7 +1099,7 @@ fn showRun(self: *Loop, agent: *Agent) void {
 fn observe(self: *Loop, message: protocol.Message) void {
     switch (message) {
         .tool_start => |start| {
-            self.calls.start(self.core.gpa, start, self.agents.root()) catch return;
+            self.calls.start(self.core.gpa, start, self.shownRoot()) catch return;
             self.publish();
         },
         .tool_output => |output| self.calls.show(self.core.gpa, output.call_id, output.text),
@@ -1206,7 +1206,7 @@ fn refreshCustomActions(self: *Loop) void {
 /// call, then `recall` and `interrupt` or `compact`.
 fn coreAvailable(self: *Loop, buffer: []actions.Available) []const actions.Available {
     var count: usize = 0;
-    if (self.calls.newest(self.agents.root())) |call| for (call.actions) |action| {
+    if (self.calls.newest(self.shownRoot())) |call| for (call.actions) |action| {
         if (count == buffer.len - 2) break;
         buffer[count] = action;
         count += 1;
@@ -1218,11 +1218,11 @@ fn coreAvailable(self: *Loop, buffer: []actions.Available) []const actions.Avail
         }
         return buffer[0..count];
     }
-    if (self.agents.root().queued.items.len > 0) {
+    if (self.shownRoot().queued.items.len > 0) {
         buffer[count] = actions.recall;
         count += 1;
     }
-    buffer[count] = if (self.agents.root().running or self.functions > 0) actions.interrupt else actions.compact;
+    buffer[count] = if (self.shownRoot().running or self.functions > 0) actions.interrupt else actions.compact;
     count += 1;
     return buffer[0..count];
 }
@@ -1295,25 +1295,43 @@ fn runAction(self: *Loop, name: []const u8, args_json: []const u8) bool {
     if (std.mem.eql(u8, name, actions.interrupt.name)) {
         const stopped = self.functions > 0;
         if (stopped) if (core.caller) |caller| caller.stop(caller.ctx);
-        return self.interrupt(self.agents.root()) or stopped;
+        return self.interrupt(self.shownRoot()) or stopped;
     }
     if (std.mem.eql(u8, name, actions.recall.name)) {
-        if (self.agents.root().queued.items.len == 0) return false;
-        self.returnQueued(self.agents.root());
+        if (self.shownRoot().queued.items.len == 0) return false;
+        self.returnQueued(self.shownRoot());
         self.publish();
         return true;
     }
     if (std.mem.eql(u8, name, actions.compact.name)) {
-        if (self.agents.root().running or self.stopping or self.selection().isNone()) return false;
+        if (self.shownRoot().running or self.stopping or self.selection().isNone()) return false;
         return self.startCompact(args_json);
     }
-    const call = self.calls.newest(self.agents.root()) orelse return false;
+    const call = self.calls.newest(self.shownRoot()) orelse return false;
     for (call.actions, 0..) |action, index| {
         if (!std.mem.eql(u8, action.name, name)) continue;
         const put = core.actions.putUncancelable(core.io, &.{@intCast(index)}, 0) catch 0;
         return put == 1;
     }
     return false;
+}
+
+/// The root agent of the tree that the UIs view.
+fn shownRoot(self: *const Loop) *Agent {
+    return self.rootOf(self.core.tree);
+}
+
+fn rootOf(self: *const Loop, tree: *const Tree) *Agent {
+    for (self.agents.all()) |agent| {
+        if (agent.parent == null and agent.tree == tree) return agent;
+    }
+    unreachable;
+}
+
+fn subagentCount(self: *const Loop) usize {
+    var count: usize = 0;
+    for (self.agents.all()) |agent| count += @intFromBool(agent.parent != null);
+    return count;
 }
 
 /// Whether `agent` runs, runs hooks or compacts.
@@ -1390,7 +1408,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         .detach => self.detach(reply),
         .subscribe => |id| {
             const gpa = self.core.gpa;
-            const root = self.agents.root();
+            const root = self.shownRoot();
             const found = self.agentWith(id);
             gpa.free(id);
             if (found != root) return self.fail(reply, .unknown_agent);
@@ -1402,7 +1420,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         },
         .unsubscribe => |id| {
             defer self.core.gpa.free(id);
-            if (self.agentWith(id) != self.agents.root()) return self.fail(reply, .unknown_agent);
+            if (self.agentWith(id) != self.shownRoot()) return self.fail(reply, .unknown_agent);
             self.clients.unsubscribe(self.core.gpa, reply.to.serial);
             self.answer(reply, .unsubscribe);
         },
@@ -1464,7 +1482,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
 /// cannot go on with them.
 fn busy(self: *Loop) bool {
     const jobs_run = if (self.core.jobs) |jobs| jobs.running() > 0 else false;
-    return self.anyRuns() or self.agents.root().queued.items.len > 0 or jobs_run or self.agents.all().len > 1;
+    return self.anyRuns() or self.shownRoot().queued.items.len > 0 or jobs_run or self.subagentCount() > 0;
 }
 
 /// Replaces the core, or tells why it cannot.
@@ -1602,7 +1620,7 @@ fn replay(self: *Loop) void {
         );
     };
     const gpa = self.core.gpa;
-    for (self.agents.root().events.items) |event| {
+    for (self.shownRoot().events.items) |event| {
         const copy = wire.own(
             @FieldType(protocol.Message, "event"),
             gpa,
@@ -1610,7 +1628,7 @@ fn replay(self: *Loop) void {
         ) catch continue;
         self.send(.{ .event = copy });
     }
-    const streaming = &self.agents.root().streaming;
+    const streaming = &self.shownRoot().streaming;
     if (streaming.thinking.items.len > 0) {
         self.send(.{ .thinking_delta = gpa.dupe(u8, streaming.thinking.items) catch return });
     }
@@ -1622,7 +1640,7 @@ fn replay(self: *Loop) void {
         self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
     }
     for (self.calls.running.items) |call| {
-        if (call.agent != self.agents.root()) continue;
+        if (call.agent != self.shownRoot()) continue;
         const start: @FieldType(protocol.Message, "tool_start") = .{
             .call_id = call.id,
             .started_ms = call.started_ms,
@@ -1742,7 +1760,7 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
 fn greet(self: *Loop, ui: Peer) void {
     self.sendStatus();
     const gpa = self.core.gpa;
-    for (self.agents.root().queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
+    for (self.shownRoot().queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
     if (self.clients.isSubscriber(ui)) self.replayTo(ui);
     if (self.core.tree.usageReport()) |report| self.send(.{ .usage = report });
     self.sendEvents();
@@ -1850,7 +1868,7 @@ fn wake(self: *Loop, event: provider.Event) void {
         self.send(.{ .event = .{ .source = shown.source, .text = shown.text } });
     } else |_| {}
     if (self.stopping) return event.deinit(gpa);
-    self.agents.root().events.append(gpa, event) catch return event.deinit(gpa);
+    self.shownRoot().events.append(gpa, event) catch return event.deinit(gpa);
     self.wakeHeld();
 }
 
@@ -1858,11 +1876,11 @@ fn wake(self: *Loop, event: provider.Event) void {
 /// wait while the answer to a restart is on its way, so the restart finds
 /// the core idle.
 fn wakeHeld(self: *Loop) void {
-    const root = self.agents.root();
+    const root = self.shownRoot();
     if (root.events.items.len == 0 or root.running or root.waiting_for_user) return;
     if (self.restarting != null or self.selection().isNone()) return;
     self.showRun(root);
-    self.startRun(self.agents.root(), .{}, false);
+    self.startRun(self.shownRoot(), .{}, false);
 }
 
 /// Starts a run of `agent` with `prompts`. A run that `continues` the one
@@ -1927,13 +1945,14 @@ fn addEvents(self: *Loop, agent: *Agent) !void {
 fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     const core = self.core;
     if (self.stopping) return answerSpawn(core, spawn, .stopping);
-    if (self.agents.all().len - 1 >= core.limits.subagents) return answerSpawn(core, spawn, .full);
+    if (self.subagentCount() >= core.limits.subagents) return answerSpawn(core, spawn, .full);
     const session = spawn.session;
     const child = core.gpa.create(Agent) catch return answerSpawn(core, spawn, .out_of_memory);
     const id = session.id;
-    const parent = if (session.caller) |caller| self.agentWith(caller).? else self.agents.root();
+    const parent = if (session.caller) |caller| self.agentWith(caller).? else self.rootOf(session.tree);
     child.* = .{
         .session = session,
+        .tree = session.tree,
         .id = id,
         .call = session.call_id,
         .name = session.agent.?.name,
@@ -2232,13 +2251,14 @@ fn abortAll(self: *Loop) void {
 /// Gives each run an interrupt. While a worker holds a session, its run gets
 /// the interrupt with the worker's answer. The abort makes the worker end early.
 fn interruptRun(self: *Loop) void {
-    self.interruptOne(self.agents.root());
+    self.interruptOne(self.shownRoot());
     // Ending an agent can end its idle parent too, so each one is looked up again.
     while (self.nextToInterrupt()) |agent| _ = self.advance(agent, .interrupt);
 }
 
 fn nextToInterrupt(self: *Loop) ?*Agent {
-    for (self.agents.all()[1..]) |agent| {
+    for (self.agents.all()) |agent| {
+        if (agent.parent == null) continue;
         const run = agent.run orelse continue;
         if (agent.session != null and !run.interrupted) return agent;
     }
@@ -2332,7 +2352,7 @@ fn workerAnswered(self: *Loop, agent: *Agent, event: Run.Event) void {
 
 /// Ends a manual compaction.
 fn compacted(self: *Loop, event: Run.Event) void {
-    const root = self.agents.root();
+    const root = self.shownRoot();
     if (event == .out_of_memory) return self.endRun(root, .out_of_memory);
     _ = root.session.?.execute(.record_summary) catch return self.endRun(root, .out_of_memory);
     if (self.core.tree.root.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
@@ -2340,11 +2360,12 @@ fn compacted(self: *Loop, event: Run.Event) void {
 }
 
 fn checkModelAgain(self: *Loop) void {
-    self.checkModel(self.agents.root());
+    self.checkModel(self.shownRoot());
     var index = self.agents.all().len;
-    while (index > 1) {
+    while (index > 0) {
         index -= 1;
-        self.checkModel(self.agents.all()[index]);
+        const agent = self.agents.all()[index];
+        if (agent.parent != null) self.checkModel(agent);
     }
 }
 
@@ -2436,7 +2457,7 @@ fn sendOwn(ctx: *anyopaque, message: protocol.Message) bool {
 }
 
 fn startCompact(self: *Loop, args_json: []const u8) bool {
-    const root = self.agents.root();
+    const root = self.shownRoot();
     assert(!root.running);
     assert(root.session.?.run_context == null);
     const core = self.core;
@@ -2451,9 +2472,9 @@ fn startCompact(self: *Loop, args_json: []const u8) bool {
     ) catch .{};
     const instructions = core.gpa.dupe(u8, args.instructions) catch return false;
     core.tree.root.abort.reset();
-    self.agents.root().session.?.run_context = .{
+    self.shownRoot().session.?.run_context = .{
         .waited = null,
-        .now = self.agents.root().session.?.chosen(),
+        .now = self.shownRoot().session.?.chosen(),
         .prompt_arena = .init(core.gpa),
         .instructions = instructions,
     };
@@ -2474,13 +2495,13 @@ fn submit(self: *Loop, reply: Reply, prompt: []const u8) void {
         self.core.gpa.free(prompt);
         return self.fail(reply, .no_model);
     }
-    self.agents.root().waiting_for_user = false;
-    self.agents.root().queued.appendBounded(prompt) catch {
+    self.shownRoot().waiting_for_user = false;
+    self.shownRoot().queued.appendBounded(prompt) catch {
         self.core.gpa.free(prompt);
         return self.fail(reply, .refused);
     };
     if (self.core.gpa.dupe(u8, prompt)) |copy| self.send(.{ .queued_prompt = copy }) else |_| {}
-    const root = self.agents.root();
+    const root = self.shownRoot();
     if (root.running) self.publish();
     self.answer(reply, .submit);
     if (!root.running) {
@@ -2523,8 +2544,8 @@ fn nextInput(self: *Loop, agent: *Agent) ?Core.Prompts {
 fn stop(self: *Loop) void {
     const core = self.core;
     self.stopping = true;
-    for (self.agents.root().queued.items) |prompt| core.gpa.free(prompt);
-    self.agents.root().queued.clearRetainingCapacity();
+    for (self.shownRoot().queued.items) |prompt| core.gpa.free(prompt);
+    self.shownRoot().queued.clearRetainingCapacity();
     self.cancelDialogs();
     self.abortAll();
     if (core.caller) |caller| caller.stop(caller.ctx);
@@ -2962,7 +2983,7 @@ fn resetSession(
 ) void {
     const core = self.core;
     const gpa = core.gpa;
-    const root_agent = self.agents.root();
+    const root_agent = self.shownRoot();
     const root = root_agent.session.?;
     assert(root_agent.run == null);
     {
@@ -2987,10 +3008,10 @@ fn resetSession(
     }
     core.tree.resetUsage(used, last_request);
 
-    const root_events = &self.agents.root().events;
+    const root_events = &self.shownRoot().events;
     for (root_events.items) |event| event.deinit(gpa);
     root_events.clearRetainingCapacity();
-    self.agents.root().waiting_for_user = false;
+    self.shownRoot().waiting_for_user = false;
     self.clients.dropKept(gpa);
     self.cancelDialogs();
 }
@@ -3050,15 +3071,15 @@ const testing = std.testing;
 var test_abort: Latch = .{};
 
 test "the root takes no heap memory" {
-    var root_agent: Agent = .{ .session = null, .id = "", .abort = &test_abort };
+    var root_agent: Agent = .{ .session = null, .tree = undefined, .id = "", .abort = &test_abort };
     var agents: Agents = undefined;
     agents.init(testing.failing_allocator, &root_agent);
     defer agents.deinit();
-    try testing.expectEqual(&root_agent, agents.root());
+    try testing.expectEqual(&root_agent, agents.all()[0]);
 }
 
-test "the root stays first when subagents are removed" {
-    var nodes: [20]Agent = @splat(.{ .session = null, .id = "", .abort = &test_abort });
+test "agents keep the order that they started in when some are removed" {
+    var nodes: [20]Agent = @splat(.{ .session = null, .tree = undefined, .id = "", .abort = &test_abort });
     var agents: Agents = undefined;
     agents.init(testing.allocator, &nodes[0]);
     defer agents.deinit();
@@ -3069,11 +3090,13 @@ test "the root stays first when subagents are removed" {
     agents.remove(&nodes[19]);
     agents.remove(&nodes[7]);
     try testing.expectEqual(nodes.len - 3, agents.all().len);
-    try testing.expectEqual(&nodes[0], agents.root());
+    try testing.expectEqual(&nodes[0], agents.all()[0]);
+    try testing.expectEqual(&nodes[2], agents.all()[1]);
+    try testing.expectEqual(&nodes[18], agents.all()[agents.all().len - 1]);
 }
 
 test "a full inline list reports running out of memory" {
-    var nodes: [9]Agent = @splat(.{ .session = null, .id = "", .abort = &test_abort });
+    var nodes: [9]Agent = @splat(.{ .session = null, .tree = undefined, .id = "", .abort = &test_abort });
     var agents: Agents = undefined;
     agents.init(testing.failing_allocator, &nodes[0]);
     defer agents.deinit();
