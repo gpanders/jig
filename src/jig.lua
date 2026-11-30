@@ -521,7 +521,7 @@ function jig.json.decode(text) end
 ---@return table
 function jig.json.array(table) end
 
----Files and directories. Relative paths start at the working directory of the session. A function that fails returns `nil` and `"<path>: <reason>"`.
+---Files and directories. Relative paths start at the directory where jig started. A function that fails returns `nil` and `"<path>: <reason>"`.
 jig.fs = {}
 
 ---@class jig.FileInfo

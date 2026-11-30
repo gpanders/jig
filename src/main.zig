@@ -475,8 +475,6 @@ const SessionEnv = struct {
     /// The agents that `init.lua` set.
     agent_settings: []const agents.Named,
     fake: *providers.fake.Fake,
-    /// The process working directory, in `arena`.
-    cwd: []const u8,
     /// The long output directory of the tree, which commands may read. In
     /// `arena`.
     spill: ?[]const u8 = null,
@@ -598,8 +596,7 @@ const SessionEnv = struct {
         self.gpa.destroy(built);
     }
 
-    /// Points the working directory at `new_cwd`, and lets the commands of
-    /// every place read the tree's long output.
+    /// Lets the commands of every place read the tree's long output.
     fn changed(
         ctx: *anyopaque,
         _: []const u8,
@@ -607,21 +604,14 @@ const SessionEnv = struct {
         spill_path: ?[]const u8,
     ) anyerror!Core.SessionChange.Changed {
         const self: *SessionEnv = @ptrCast(@alignCast(ctx));
-        const cwd_changed = new_cwd.len > 0 and !std.mem.eql(u8, new_cwd, self.cwd);
         var next_arena: std.heap.ArenaAllocator = .init(self.gpa);
         errdefer next_arena.deinit();
         const arena = next_arena.allocator();
 
-        const owned_cwd = try arena.dupe(u8, if (new_cwd.len > 0) new_cwd else self.cwd);
+        const owned_cwd = try arena.dupe(u8, if (new_cwd.len > 0) new_cwd else self.fake.cwd);
         const spill = if (spill_path) |path| try arena.dupe(u8, path) else null;
         const spill_changed = !std.mem.eql(u8, spill orelse "", self.spill orelse "");
         self.spill = spill;
-
-        if (cwd_changed) {
-            const dir = try std.Io.Dir.cwd().openDir(self.io, owned_cwd, .{});
-            defer dir.close(self.io);
-            try std.process.setCurrentDir(self.io, dir);
-        }
 
         if (self.limits) |limits| {
             var ignored: std.ArrayList(Core.Problem) = .empty;
@@ -640,7 +630,6 @@ const SessionEnv = struct {
             }
         }
         self.fake.cwd = owned_cwd;
-        self.cwd = owned_cwd;
 
         self.arena.deinit();
         self.arena = next_arena;
@@ -1410,7 +1399,6 @@ pub fn main(init: std.process.Init) !void {
         .agent_dirs = agent_dirs,
         .agent_settings = settings.agents,
         .fake = &fake,
-        .cwd = cwd,
         .spill = if (spill) |found| found.path else null,
         .arena = .init(gpa),
     };
@@ -3757,7 +3745,6 @@ test "each place limits write and bash to its own directory when the rules allow
         .agent_dirs = &.{},
         .agent_settings = &.{},
         .fake = &fake,
-        .cwd = dir_a,
         .arena = .init(testing.allocator),
     };
     defer session_env.deinit();
@@ -3784,6 +3771,46 @@ test "each place limits write and bash to its own directory when the rules allow
         const denied = try arena.print("{s}/from_{s}.txt.sh", .{ case.other, case.own });
         try testing.expectError(error.FileNotFound, temp.tmp.dir.statFile(io, denied, .{}));
     }
+}
+
+test "a session in another directory leaves the core's working directory alone" {
+    var temp = try tools.TestDir.init();
+    defer temp.deinit();
+    const arena = temp.arena();
+    const io = testing.io;
+    try temp.tmp.dir.createDirPath(io, "other");
+    const other = try temp.path("other");
+    var before_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const before = before_buffer[0..try std.process.currentPath(io, &before_buffer)];
+
+    var environ: std.process.Environ.Map = .init(arena);
+    var context_cache: FileCache = .{ .gpa = testing.allocator };
+    defer context_cache.deinit();
+    var skill_cache: FileCache = .{ .gpa = testing.allocator };
+    defer skill_cache.deinit();
+    var prompt_source: system_prompt.Source = .{
+        .io = io,
+        .cwd = before,
+        .context_cache = &context_cache,
+        .skill_cache = &skill_cache,
+    };
+    var fake: providers.fake.Fake = .{ .io = io, .cwd = before };
+    var session_env: SessionEnv = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .environ = &environ,
+        .limits = null,
+        .prompt_source = &prompt_source,
+        .skill_specs = &.{},
+        .agent_dirs = &.{},
+        .agent_settings = &.{},
+        .fake = &fake,
+        .arena = .init(testing.allocator),
+    };
+    defer session_env.deinit();
+    _ = try SessionEnv.changed(&session_env, "", other, null);
+    var after_buffer: [std.fs.max_path_bytes]u8 = undefined;
+    try testing.expectEqualStrings(before, after_buffer[0..try std.process.currentPath(io, &after_buffer)]);
 }
 
 test "a place has the problems, skills, agents and default model of its directory" {
@@ -3836,7 +3863,6 @@ test "a place has the problems, skills, agents and default model of its director
         .agent_dirs = &.{".jig/agents"},
         .agent_settings = &.{},
         .fake = &fake,
-        .cwd = dir_a,
         .arena = .init(testing.allocator),
     };
     defer session_env.deinit();

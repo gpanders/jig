@@ -4,10 +4,10 @@ Extensions get files, paths, commands and hashes from tables under `jig`. Each f
 
 ## Paths and errors
 
-- A relative path starts at the working directory of the session.
+- A relative path starts at the directory where Jig started. This directory does not change while Jig runs.
 - I/O and command failures return `nil` and an error such as `"notes.txt: file not found"` instead of raising. Invalid argument types or values raise. `jig.fs.lines` also raises during iteration if a line exceeds 64 MiB or reading fails. `jig.crypto.randomuuid` and `jig.crypto.randombytes` raise if the system random source fails.
 - The library runs outside the sandbox. The sandbox limits the agent, not user extensions.
-- `loadfile` and `dofile` resolve relative paths against the working directory, enforce the 64 MiB read limit, require a non-empty path (never reading standard input), and accept text chunks only (mode `"t"`).
+- `loadfile` and `dofile` resolve relative paths against the same directory, enforce the 64 MiB read limit, require a non-empty path (never reading standard input), and accept text chunks only (mode `"t"`).
 
 ## Files
 
