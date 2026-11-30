@@ -69,6 +69,8 @@ A span in the TUI options can also set `spinner`, a number of seconds from `0.05
 
 The web UI in `web/` attaches with the name `"web"`. Its options `thinking`, `tools`, `divider` and `timestamps` take the same values and defaults as the TUI options of the same names. An invalid value emits a notice in the web UI and keeps that option's default.
 
+The web UI's header has a control for each display. The Thinking button cycles `thinking` until the UI attaches again.
+
 ### Values that change
 
 Options are data. A function in the options fails the `ui_attach` hook. To show a value that changes, use a template in `footer` or `editor`, such as `${run.started|elapsed}` (see [Templates](#templates)). To show a custom value, publish it with `jig.var` and insert it with `$var.name`.

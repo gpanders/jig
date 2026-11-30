@@ -120,12 +120,32 @@ function user(text) {
   add({ kind: "user", node: el("div", "item user", text) });
 }
 
-function appendDelta(kind, text) {
-  if (!open || open.kind !== kind) {
-    open = add({ kind, text: "", node: el("div", `item ${kind}`) });
+function textItem(kind) {
+  if (kind !== "thinking") {
+    const node = el("div", `item ${kind}`);
+    return { kind, text: "", node, body: node };
   }
+  const node = el("details", "item thinking");
+  node.open = options.thinking === "expanded";
+  const body = el("div");
+  node.append(el("summary", "", "Thinking..."), body);
+  return { kind, text: "", node, body };
+}
+
+function appendDelta(kind, text) {
+  if (!open || open.kind !== kind) open = add(textItem(kind));
   open.text += text;
-  follow(() => (open.node.textContent = open.text));
+  follow(() => (open.body.textContent = open.text));
+}
+
+const nextThinking = { hidden: "collapsed", collapsed: "expanded", expanded: "hidden" };
+
+function setThinking(thinking) {
+  options.thinking = thinking;
+  $("transcript").classList.toggle("hide-thinking", thinking === "hidden");
+  $("thinking").textContent = `Thinking: ${thinking}`;
+  if (thinking === "hidden") return;
+  for (const node of $("transcript").querySelectorAll(".thinking")) node.open = thinking === "expanded";
 }
 
 function discard(kind, count) {
@@ -135,7 +155,7 @@ function discard(kind, count) {
     const bytes = encoder.encode(item.text);
     const keep = Math.max(0, bytes.length - count);
     item.text = decoder.decode(bytes.subarray(0, keep));
-    item.node.textContent = item.text;
+    item.body.textContent = item.text;
     return;
   }
 }
@@ -393,6 +413,7 @@ function attach() {
   request("attach", { version: 1, name: "web", options: defaults }, (result) => {
     if (!result) return;
     options = readOptions(result.options);
+    setThinking(options.thinking);
     session = result.session;
     models = session.models;
     selection = { model: session.model, level: session.level };
@@ -439,6 +460,7 @@ $("prompt").addEventListener("keydown", (event) => {
 });
 $("model").onchange = (event) => request("set_model", { agent: session.id ?? "", model: event.target.value });
 $("level").onchange = (event) => request("set_thinking", { agent: session.id ?? "", level: event.target.value });
+$("thinking").onclick = () => setThinking(nextThinking[options.thinking]);
 $("new-session").onclick = () => request("new_session");
 $("list-sessions").onclick = listSessions;
 $("restart").onclick = () => request("restart", undefined, (result, error) => !error && attach());

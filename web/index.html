@@ -23,6 +23,8 @@
   .item { white-space: pre-wrap; overflow-wrap: anywhere; }
   .user { border-left: 3px solid var(--accent); padding-left: 8px; }
   .thinking { color: var(--muted); font-style: italic; }
+  .thinking > summary { cursor: pointer; }
+  .hide-thinking .thinking { display: none; }
   .notice { color: var(--muted); font-size: 13px; }
   .notice.err { color: var(--error); }
   .notice.interrupted { color: var(--warning); }
@@ -62,6 +64,7 @@
   <span id="session" class="muted"></span>
   <span class="grow"></span>
   <span id="usage" class="muted"></span>
+  <button id="thinking" title="How thinking shows"></button>
   <button id="new-session">New session</button>
   <button id="list-sessions">Sessions</button>
   <button id="restart">Restart core</button>
