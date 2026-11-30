@@ -144,15 +144,14 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
         if (std.mem.find(u8, name, "__")) |sep| {
             if (sep > 0) {
                 const ns = name[0..sep];
-                const ns_summary = if (def.namespace_description) |text| summaryLine(text) else null;
                 const gop = try namespaces.getOrPut(arena, ns);
                 if (gop.found_existing) {
                     const entry = &unlisted.items[gop.value_ptr.*];
                     entry.count += 1;
-                    if (entry.summary == null) entry.summary = ns_summary;
+                    if (entry.summary == null) entry.summary = def.namespace_description;
                 } else {
                     gop.value_ptr.* = unlisted.items.len;
-                    try unlisted.append(arena, .{ .name = ns, .count = 1, .summary = ns_summary });
+                    try unlisted.append(arena, .{ .name = ns, .count = 1, .summary = def.namespace_description });
                 }
                 continue;
             }
@@ -160,7 +159,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
         try unlisted.append(arena, .{
             .name = name,
             .count = 0,
-            .summary = summaryLine(def.description),
+            .summary = def.description,
         });
     }
     try out.appendSlice(arena, "```");
@@ -183,9 +182,10 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             } else {
                 try out.print(arena, "- {s}", .{entry.name});
             }
-            if (entry.summary) |summary| {
-                const clipped = truncateSummary(summary, &buf);
-                try out.print(arena, ": {s}", .{clipped});
+            if (entry.summary) |raw| {
+                if (summaryParagraph(raw, &buf)) |clipped| {
+                    try out.print(arena, ": {s}", .{clipped});
+                }
             }
             try out.append(arena, '\n');
         }
@@ -220,24 +220,40 @@ fn appendToolSignature(
     }
 }
 
-fn summaryLine(description: []const u8) ?[]const u8 {
+fn summaryParagraph(description: []const u8, buf: *[max_doc_summary_bytes + 3]u8) ?[]const u8 {
+    var len: usize = 0;
     var lines = std.mem.splitScalar(u8, description, '\n');
     while (lines.next()) |line| {
         const trimmed = std.mem.trim(u8, line, " \t\r");
-        if (trimmed.len == 0) continue;
-        if (std.mem.startsWith(u8, trimmed, "```")) continue;
-        return trimmed;
+        if (trimmed.len == 0 or std.mem.startsWith(u8, trimmed, "```")) {
+            if (len > 0) break;
+            continue;
+        }
+        if (len > 0) {
+            if (len >= max_doc_summary_bytes) {
+                return appendEllipsis(buf, len);
+            }
+            buf[len] = ' ';
+            len += 1;
+        }
+        const room = max_doc_summary_bytes - len;
+        if (trimmed.len <= room) {
+            @memcpy(buf[len .. len + trimmed.len], trimmed);
+            len += trimmed.len;
+        } else {
+            const kept = utf8Prefix(trimmed, room);
+            @memcpy(buf[len .. len + kept.len], kept);
+            return appendEllipsis(buf, len + kept.len);
+        }
     }
-    return null;
+    return if (len > 0) buf[0..len] else null;
 }
 
-fn truncateSummary(summary: []const u8, buf: *[max_doc_summary_bytes + 3]u8) []const u8 {
-    if (summary.len <= max_doc_summary_bytes) return summary;
-    var cut: usize = max_doc_summary_bytes;
-    while (cut > 0 and (summary[cut] & 0xC0) == 0x80) cut -= 1;
-    @memcpy(buf[0..cut], summary[0..cut]);
-    @memcpy(buf[cut .. cut + 3], "...");
-    return buf[0 .. cut + 3];
+fn appendEllipsis(buf: *[max_doc_summary_bytes + 3]u8, raw_len: usize) []const u8 {
+    var len = raw_len;
+    while (len > 0 and buf[len - 1] == ' ') len -= 1;
+    @memcpy(buf[len .. len + 3], "...");
+    return buf[0 .. len + 3];
 }
 
 const ParamInfo = struct {
@@ -692,7 +708,7 @@ const Runner = struct {
             lua.c.lua_createtable(state, 0, 2);
             lua.pushString(state, tool.name);
             lua.c.lua_setfield(state, -2, "name");
-            const summary = if (summaryLine(tool.description)) |line| truncateSummary(line, &summary_buf) else "";
+            const summary = summaryParagraph(tool.description, &summary_buf) orelse "";
             lua.pushString(state, summary);
             lua.c.lua_setfield(state, -2, "description");
             lua.c.lua_rawseti(state, -2, out_idx);
@@ -809,10 +825,7 @@ const Runner = struct {
             lua.c.lua_createtable(state, 0, 3);
             lua.pushString(state, hit.tool.name);
             lua.c.lua_setfield(state, -2, "name");
-            const summary = if (summaryLine(hit.tool.description)) |line|
-                truncateSummary(line, &summary_buf)
-            else
-                "";
+            const summary = summaryParagraph(hit.tool.description, &summary_buf) orelse "";
             lua.pushString(state, summary);
             lua.c.lua_setfield(state, -2, "description");
             const param_info = rootParamType(self.arena, hit.tool.parameters_json) catch ParamInfo{
@@ -2596,7 +2609,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
     });
     try offered.put(arena, "cm_only", .{
-        .description = "```ts\nCode mode only.\nSecond line.",
+        .description = "```ts\nCode mode only.\nSecond line.\n\nSecond paragraph.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
         .visibility = .codemode,
     });
@@ -2604,13 +2617,13 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         .description = "Search docs.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}",
         .visibility = .codemode,
-        .namespace_description = "Product documentation.\nExtra detail.",
+        .namespace_description = "Product documentation\nfor all teams.\n\nExtra paragraph.",
     });
     try offered.put(arena, "docs__get", .{
         .description = "Fetch one doc.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}",
         .visibility = .codemode,
-        .namespace_description = "Product documentation.\nExtra detail.",
+        .namespace_description = "Product documentation\nfor all teams.\n\nExtra paragraph.",
     });
     try offered.put(arena, "tickets__get", .{
         .description = "Fetch a ticket.",
@@ -2660,8 +2673,10 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     try testing.expect(std.mem.find(u8, desc, "function tools.cm_only") == null);
     try testing.expect(std.mem.find(u8, desc, "tools.docs__search") == null);
     try testing.expect(std.mem.find(u8, desc, "tools.tickets__get") == null);
-    try testing.expect(std.mem.find(u8, desc, "- cm_only: Code mode only.") != null);
-    try testing.expect(std.mem.find(u8, desc, "- docs (2 tools): Product documentation.") != null);
+    try testing.expect(std.mem.find(u8, desc, "- cm_only: Code mode only. Second line.") != null);
+    try testing.expect(std.mem.find(u8, desc, "Second paragraph.") == null);
+    try testing.expect(std.mem.find(u8, desc, "- docs (2 tools): Product documentation for all teams.") != null);
+    try testing.expect(std.mem.find(u8, desc, "Extra paragraph.") == null);
     try testing.expect(std.mem.find(u8, desc, "- tickets (1 tool)") != null);
     try testing.expect(std.mem.find(u8, desc, "```ts") == null);
     try testing.expect(std.mem.find(u8, desc, "tools.later") == null);
@@ -2721,7 +2736,7 @@ test "catalog discovers, describes, lists, and filters code-mode tools" {
     var builder: Registry.Builder = try .init(arena);
     try builder.register(.{
         .name = "tracker__get_ticket",
-        .description = "Fetch one issue ticket by ID.\nReturns full metadata.",
+        .description = "Fetch one issue ticket by ID.\n\nReturns full metadata.",
         .parameters_json =
         \\{"type":"object","properties":{
         \\  "id":{"type":"string"},
@@ -2809,7 +2824,7 @@ test "catalog discovers, describes, lists, and filters code-mode tools" {
         \\local info = catalog.describe("tracker__get_ticket")
         \\assert(info ~= nil)
         \\assert(info.name == "tracker__get_ticket")
-        \\assert(info.description == "Fetch one issue ticket by ID.\nReturns full metadata.")
+        \\assert(info.description == "Fetch one issue ticket by ID.\n\nReturns full metadata.")
         \\assert(info.read_only == true)
         \\assert(info.signature:find("function tools.tracker__get_ticket") ~= nil)
         \\assert(info.parameters.properties.id.type == "string")
