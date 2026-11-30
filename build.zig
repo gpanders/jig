@@ -9,6 +9,7 @@ pub fn build(b: *std.Build) void {
         "Run only the tests whose names contain this text",
     ) orelse &.{};
     const trace = b.option(bool, "trace", "Emit signposts for Instruments (macOS)") orelse false;
+    const tree_sitter = b.option(bool, "tree-sitter", "Include tree-sitter syntax highlighting") orelse true;
     const single_cpu = b.option(bool, "single-cpu", "Run the tests on one CPU (Linux)") orelse false;
 
     const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
@@ -37,35 +38,64 @@ pub fn build(b: *std.Build) void {
     lua_headers.addIncludePath(lua.path("src"));
 
     const mbedtls_build = addMbedtls(b, target, optimize);
+    const ts_build = if (tree_sitter) addTreeSitter(b, target, optimize) else null;
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "trace", trace);
+    build_options.addOption(bool, "tree_sitter", tree_sitter);
     const build_options_mod = build_options.createModule();
     const lua_c_mod = lua_headers.createModule();
+    const empty_ts = if (!tree_sitter) blk: {
+        const stub = b.addWriteFiles().add("treesitter_stub.zig", "");
+        break :blk b.createModule(.{ .root_source_file = stub });
+    } else null;
     for ([_]*std.Build.Module{ root_module, test_module }) |module| {
         module.addImport("build_options", build_options_mod);
         module.addImport("lua_c", lua_c_mod);
         module.linkLibrary(lua_library);
         module.addImport("mbedtls_c", mbedtls_build.headers);
         module.linkLibrary(mbedtls_build.library);
+        if (ts_build) |ts| {
+            ts.addTo(module);
+        } else if (empty_ts) |stub| {
+            module.addImport("treesitter_c", stub);
+        }
     }
 
     const exe = b.addExecutable(.{ .name = "jig", .root_module = root_module });
     // A copy of jig runs outside the sandbox as a shim, so dyld must not load
     // what a sandboxed caller names in DYLD_* variables: the hardened runtime.
+    // When tree-sitter is enabled, disable library validation so dlopen can load
+    // user-built grammar dylibs while hardened runtime still ignores DYLD_*.
     if (b.graph.host.result.os.tag.isDarwin() and target.result.os.tag.isDarwin()) {
         const files = b.addWriteFiles();
-        const entitlements = files.add("entitlements.plist", if (optimize == .debug)
+        const entitlements_xml = if (optimize == .debug and tree_sitter)
+            \\<?xml version="1.0" encoding="UTF-8"?>
+            \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            \\<plist version="1.0"><dict>
+            \\<key>com.apple.security.get-task-allow</key><true/>
+            \\<key>com.apple.security.cs.disable-library-validation</key><true/>
+            \\</dict></plist>
+            \\
+        else if (optimize == .debug)
             \\<?xml version="1.0" encoding="UTF-8"?>
             \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
             \\<plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>
+            \\
+        else if (tree_sitter)
+            \\<?xml version="1.0" encoding="UTF-8"?>
+            \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            \\<plist version="1.0"><dict>
+            \\<key>com.apple.security.cs.disable-library-validation</key><true/>
+            \\</dict></plist>
             \\
         else
             \\<?xml version="1.0" encoding="UTF-8"?>
             \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
             \\<plist version="1.0"><dict/></plist>
             \\
-        );
+        ;
+        const entitlements = files.add("entitlements.plist", entitlements_xml);
         const sign = b.addSystemCommand(
             &.{
                 "/bin/sh",
@@ -92,6 +122,7 @@ pub fn build(b: *std.Build) void {
     b.installDirectory(
         .{ .source_dir = b.path("examples"), .install_dir = .prefix, .install_subdir = "share/jig/doc/examples" },
     );
+    const test_grammars = if (tree_sitter) installTreeSitterGrammars(b, target, optimize) else null;
 
     const jig: std.Build.LazyPath = .{ .relative = .{ .base = .install_bin, .sub_path = "jig" } };
     const run = b.addRunFile(jig);
@@ -113,6 +144,11 @@ pub fn build(b: *std.Build) void {
 
     const test_options = b.addOptions();
     test_options.addOptionPathUntracked("jig_exe", jig);
+    if (test_grammars) |staged| {
+        test_options.addOptionPathUntracked("grammars_dir", staged.getDirectory());
+    } else {
+        test_options.addOption([]const u8, "grammars_dir", "");
+    }
     test_module.addImport("test_options", test_options.createModule());
     const tests = b.addTest(.{ .root_module = test_module, .filters = test_filters });
     const test_step = b.step("test", "Run tests");
@@ -123,6 +159,7 @@ pub fn build(b: *std.Build) void {
         break :pinned taskset;
     } else b.addRunArtifact(tests);
     run_tests.step.dependOn(b.getInstallStep());
+    if (test_grammars) |staged| run_tests.step.dependOn(&staged.step);
     run_tests.setCwd(b.path("."));
     // Tests read the docs and the examples, so a change to them runs the tests again.
     for ([_][]const u8{ "docs", "examples" }) |dir| {
@@ -132,6 +169,7 @@ pub fn build(b: *std.Build) void {
 
     const unit_step = b.step("test-unit", "Run unit tests without building jig");
     const run_unit = b.addRunArtifact(tests);
+    if (test_grammars) |staged| run_unit.step.dependOn(&staged.step);
     run_unit.setEnvironmentVariable("JIG_SKIP_EXE_TESTS", "1");
     run_unit.setCwd(b.path("."));
     for ([_][]const u8{ "docs", "examples" }) |dir| {
@@ -151,11 +189,22 @@ pub fn build(b: *std.Build) void {
     });
     const bench_lua = if (bench_optimize == optimize) lua_library else addLua(b, lua, target, bench_optimize);
     const bench_mbedtls = if (bench_optimize == optimize) mbedtls_build else addMbedtls(b, target, bench_optimize);
+    const bench_ts = if (!tree_sitter)
+        null
+    else if (bench_optimize == optimize)
+        ts_build
+    else
+        addTreeSitter(b, target, bench_optimize);
     bench_module.addImport("build_options", build_options_mod);
     bench_module.addImport("lua_c", lua_c_mod);
     bench_module.linkLibrary(bench_lua);
     bench_module.addImport("mbedtls_c", bench_mbedtls.headers);
     bench_module.linkLibrary(bench_mbedtls.library);
+    if (bench_ts) |ts| {
+        ts.addTo(bench_module);
+    } else if (empty_ts) |stub| {
+        bench_module.addImport("treesitter_c", stub);
+    }
     const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = bench_module });
     const run_bench = b.addRunArtifact(bench_exe);
     run_bench.setCwd(b.path("."));
@@ -315,3 +364,102 @@ const mbedtls_sources = [_][]const u8{
     "x509.c",
     "x509_crt.c",
 };
+
+const TreeSitterBuild = struct {
+    runtime: *std.Build.Step.Compile,
+    headers: *std.Build.Module,
+
+    fn addTo(self: TreeSitterBuild, module: *std.Build.Module) void {
+        module.addImport("treesitter_c", self.headers);
+        module.linkLibrary(self.runtime);
+    }
+};
+
+const GrammarSpec = struct {
+    name: []const u8,
+    dep: []const u8,
+    has_scanner: bool,
+};
+
+const ts_grammars = [_]GrammarSpec{
+    .{ .name = "bash", .dep = "tree_sitter_bash", .has_scanner = true },
+    .{ .name = "json", .dep = "tree_sitter_json", .has_scanner = false },
+    .{ .name = "javascript", .dep = "tree_sitter_javascript", .has_scanner = true },
+    .{ .name = "lua", .dep = "tree_sitter_lua", .has_scanner = true },
+    .{ .name = "zig", .dep = "tree_sitter_zig", .has_scanner = false },
+};
+
+fn addTreeSitter(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+) ?TreeSitterBuild {
+    const ts = b.dependencyLazy("tree_sitter", .{}) catch return null;
+    const runtime_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    runtime_mod.addIncludePath(ts.path("lib/include"));
+    runtime_mod.addIncludePath(ts.path("lib/src"));
+    runtime_mod.addCMacro("_POSIX_C_SOURCE", "200112L");
+    runtime_mod.addCMacro("_DEFAULT_SOURCE", "");
+    runtime_mod.addCMacro("_BSD_SOURCE", "");
+    runtime_mod.addCMacro("_DARWIN_C_SOURCE", "");
+    runtime_mod.addCSourceFile(.{
+        .file = ts.path("lib/src/lib.c"),
+        .flags = &.{ "-std=c11", "-fvisibility=hidden" },
+    });
+    const runtime = b.addLibrary(.{ .name = "tree-sitter", .root_module = runtime_mod });
+
+    const headers = b.addTranslateC(.{
+        .root_source_file = b.path("src/treesitter.h"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    headers.addIncludePath(ts.path("lib/include"));
+
+    return .{
+        .runtime = runtime,
+        .headers = headers.createModule(),
+    };
+}
+
+fn installTreeSitterGrammars(
+    b: *std.Build,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+) ?*std.Build.Step.WriteFile {
+    const ext = if (target.result.os.tag.isDarwin()) "dylib" else "so";
+    const staged = b.addWriteFiles();
+    var missing = false;
+    for (ts_grammars) |spec| {
+        const dep = b.dependencyLazy(spec.dep, .{}) catch {
+            missing = true;
+            continue;
+        };
+        const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        mod.addIncludePath(dep.path("src"));
+        mod.addCSourceFiles(.{
+            .root = dep.path("src"),
+            .files = if (spec.has_scanner) &.{ "parser.c", "scanner.c" } else &.{"parser.c"},
+            .flags = &.{"-std=c11"},
+        });
+        const lib = b.addLibrary(.{
+            .linkage = .dynamic,
+            .name = b.fmt("tree-sitter-{s}", .{spec.name}),
+            .root_module = mod,
+        });
+        const bin = lib.getEmittedBin();
+        const query = dep.path("queries/highlights.scm");
+        const parser_rel = b.fmt("{s}/parser.{s}", .{ spec.name, ext });
+        const query_rel = b.fmt("{s}/highlights.scm", .{spec.name});
+        b.getInstallStep().dependOn(
+            &b.addInstallFile(bin, b.fmt("share/jig/grammars/{s}", .{parser_rel})).step,
+        );
+        b.getInstallStep().dependOn(
+            &b.addInstallFile(query, b.fmt("share/jig/grammars/{s}", .{query_rel})).step,
+        );
+        _ = staged.addCopyFile(bin, parser_rel);
+        _ = staged.addCopyFile(query, query_rel);
+    }
+    if (missing) return null;
+    return staged;
+}

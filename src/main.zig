@@ -2954,6 +2954,7 @@ test {
     _ = @import("trace.zig");
     _ = @import("tui/markdown.zig");
     _ = @import("tui/source.zig");
+    _ = @import("tui/syntax.zig");
     _ = @import("tui/options.zig");
     _ = @import("prompt.zig");
     _ = @import("docs.zig");

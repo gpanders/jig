@@ -10,6 +10,9 @@ const Latch = @import("Latch.zig");
 
 const test_options = @import("test_options");
 
+/// Directory of compiled tree-sitter test grammars, or empty when built with `-Dtree-sitter=false`.
+pub const grammars_dir = test_options.grammars_dir;
+
 const io = std.testing.io;
 
 /// How long a test waits for an event before it fails.
