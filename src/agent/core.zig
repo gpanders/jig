@@ -5148,7 +5148,7 @@ test "a root and its subagent read the place of the root's directory" {
             .prompt = "in other",
         },
         .{ .text = &.{"waiting"}, .prompt = "in other" },
-        .{ .text = &.{"helped"}, .prompt = "help" },
+        .{ .text = &.{"helped"}, .hold = true, .prompt = "help" },
         .{ .text = &.{"done"}, .prompt = "in other" },
     }, options);
     defer harness.deinit();
@@ -5166,7 +5166,10 @@ test "a root and its subagent read the place of the root's directory" {
         std.meta.activeTag(resp.outcome.result),
     );
     try testing.expectEqual(1, places.built);
-    try harness.runAndWake("in other");
+    try harness.run("in other");
+    // A reply that came before the root's next request would join it.
+    try harness.script.waitForCount(4);
+    harness.script.release();
     try harness.log.waitForRunEnds(3);
 
     const root = harness.script.answered(1).?.system;
