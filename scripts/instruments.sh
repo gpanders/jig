@@ -21,7 +21,13 @@
 # The session directory follows the working directory, so run this from the
 # project the session belongs to, or pass --cwd.
 #
-# To profile the TUI instead, start jig in a terminal and attach to it:
+# This records startup. A run does not finish when jig is started by the
+# recorder, so record every process instead and run jig yourself:
+#
+#   xcrun xctrace record --all-processes --output scratch/jig.trace --time-limit 20s &
+#   sleep 2 && jig            # then use jig as usual
+#
+# To profile the TUI, start jig in a terminal and attach to it:
 #
 #   xcrun xctrace record --template 'Time Profiler' --attach "$(pgrep -n jig)" \
 #       --output scratch/jig.trace --time-limit 30s
@@ -40,7 +46,7 @@ while [ $# -gt 0 ]; do
         --output) output=$2; shift 2 ;;
         --time-limit) time_limit=$2; shift 2 ;;
         --cwd) cwd=$2; shift 2 ;;
-        -h|--help) sed -n '2,27p' "$0"; exit 0 ;;
+        -h|--help) sed -n '2,33p' "$0"; exit 0 ;;
         -*) echo "unknown option: $1" >&2; exit 2 ;;
         *) session=$1; shift ;;
     esac
