@@ -201,6 +201,73 @@ pub const Entry = struct {
     message: Message,
 };
 
+/// One conversation entry copied for read-only inspection, omitting raw image
+/// bytes and provider-internal state.
+pub const Snapshot = struct {
+    id: u32,
+    body: Body,
+
+    pub const Image = struct {
+        media_type: []const u8,
+        bytes: usize,
+    };
+
+    pub const Body = union(enum) {
+        user: []const u8,
+        assistant: struct {
+            text: []const u8,
+            thinking: []const u8,
+            calls: []const provider.ToolCall,
+        },
+        tool_result: struct {
+            call_id: []const u8,
+            text: []const u8,
+            images: []const Image,
+        },
+        event: provider.Event,
+        summary: []const u8,
+    };
+
+    pub fn fromEntry(arena: Allocator, entry: Entry) Allocator.Error!Snapshot {
+        return .{
+            .id = entry.id,
+            .body = switch (entry.message) {
+                .user => |text| .{ .user = try arena.dupe(u8, text) },
+                .assistant => |reply| blk: {
+                    const calls = try arena.alloc(provider.ToolCall, reply.tool_calls.len);
+                    for (calls, reply.tool_calls) |*dst, src| dst.* = .{
+                        .id = try arena.dupe(u8, src.id),
+                        .name = try arena.dupe(u8, src.name),
+                        .args_json = try arena.dupe(u8, src.args_json),
+                    };
+                    break :blk .{ .assistant = .{
+                        .text = try arena.dupe(u8, reply.text),
+                        .thinking = try arena.dupe(u8, reply.thinking),
+                        .calls = calls,
+                    } };
+                },
+                .tool_result => |result| blk: {
+                    const images = try arena.alloc(Image, result.images.len);
+                    for (images, result.images) |*dst, src| dst.* = .{
+                        .media_type = try arena.dupe(u8, src.media_type),
+                        .bytes = std.base64.standard.Decoder.calcSizeForSlice(src.data) catch src.data.len,
+                    };
+                    break :blk .{ .tool_result = .{
+                        .call_id = try arena.dupe(u8, result.call_id),
+                        .text = try arena.dupe(u8, result.text),
+                        .images = images,
+                    } };
+                },
+                .event => |ev| .{ .event = .{
+                    .source = try arena.dupe(u8, ev.source),
+                    .text = try arena.dupe(u8, ev.text),
+                } },
+                .summary => |text| .{ .summary = try arena.dupe(u8, text) },
+            },
+        };
+    }
+};
+
 /// Conversation entries stored as parallel `id` and `message` arrays so
 /// `items(.message)` passes directly to providers without copying.
 pub const History = std.MultiArrayList(Entry);

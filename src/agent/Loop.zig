@@ -590,8 +590,6 @@ pub const Agent = struct {
     children: u32 = 0,
     /// Events for its model. They go into the history before its next request.
     events: std.ArrayList(provider.Event) = .empty,
-    /// The prompts of a run whose `run_start` hooks run.
-    starting: ?Core.Prompts = null,
     /// The user interrupted its last run, so events wait for their next prompt.
     waiting_for_user: bool = false,
     /// Prompts for its next request. Only the root's take prompts, from UIs.
@@ -860,9 +858,7 @@ pub fn main(core: *Core, root: *Session) void {
             .started => |agent| {
                 self.workers.ended();
                 agent.in_hooks = false;
-                const prompts = agent.starting.?;
-                agent.starting = null;
-                self.beginRun(agent, prompts);
+                self.beginRun(agent);
             },
             .ending => |ending| {
                 self.workers.ended();
@@ -2012,23 +2008,21 @@ fn startRun(self: *Loop, agent: *Agent, prompts: Core.Prompts, continues: bool) 
     self.publish();
     self.showActivity();
     if (!continues) agent.continues = 0;
+    self.addInput(agent, prompts) catch return self.endRun(agent, .out_of_memory);
     if (!continues and core.registry.hasRunStart()) {
         if (self.workers.start(core.io, workStart, .{ core, agent, session.metadata() })) {
-            agent.starting = prompts;
             agent.in_hooks = true;
             return;
         } else |_| {}
     }
-    self.beginRun(agent, prompts);
+    self.beginRun(agent);
 }
 
-/// Sends the first request of the run that `startRun` set up. Takes
-/// ownership of `prompts`.
-fn beginRun(self: *Loop, agent: *Agent, prompts: Core.Prompts) void {
+/// Sends the first request of the run that `startRun` set up.
+fn beginRun(self: *Loop, agent: *Agent) void {
     const session = agent.session.?;
     agent.run = .{ .max_retries = self.core.retry.max_retries };
     session.out = self.ownSink();
-    self.addInput(agent, prompts) catch return self.endRun(agent, .out_of_memory);
     _ = self.advance(agent, if (agent.abort.isSet()) .interrupt else null);
 }
 

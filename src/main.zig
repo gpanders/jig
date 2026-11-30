@@ -696,6 +696,17 @@ fn chooseFor(
     return core.choose(agent, model, level);
 }
 
+fn historyOf(
+    ctx: *anyopaque,
+    arena: std.mem.Allocator,
+    agent: []const u8,
+    at: ?u32,
+    as_context: bool,
+) extension.Host.History.Error!?[]const Journal.Snapshot {
+    const core: *Core = @ptrCast(@alignCast(ctx));
+    return core.readHistory(arena, agent, at, as_context);
+}
+
 fn isFake(name: []const u8) bool {
     return models.indexOf((&fake_model)[0..1], name) != null;
 }
@@ -2230,6 +2241,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         host.sink = null;
         host.abort = null;
         host.selector = null;
+        host.history = null;
         host.reporter = null;
         host.actor = null;
         host.dialoger = null;
@@ -2242,6 +2254,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         host.sink = core.notifier();
         host.abort = &core.tree.root.abort;
         host.selector = .{ .ctx = core, .get = currentOf, .set = chooseFor };
+        host.history = .{ .ctx = core, .read = historyOf };
         host.reporter = .{ .ctx = core, .fill = fillUsage };
         host.actor = .{ .ctx = core, .list = actionsOf, .trigger = triggerFor };
         host.dialoger = .{ .ctx = core, .open = openDialogOf, .close = closeDialogOf };

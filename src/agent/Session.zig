@@ -42,6 +42,8 @@ const tools_wait: std.Io.Duration = .fromSeconds(30);
 
 core: *Core,
 history: Journal.History = .empty,
+/// Guards mutations and cross-task snapshots of `history`.
+history_lock: std.Io.Mutex = .init,
 /// Next entry id when no journal records the session (or after a write error).
 next_id: u32 = 0,
 /// The file that records the session, which the session owns. It is
@@ -410,6 +412,59 @@ fn readUnrecorded(
     return if (at != null) &.{} else out.items;
 }
 
+/// Copies conversation entries on the branch ending at `at` (or the current
+/// position when null) into `arena` without raw image bytes. Safe from any task
+/// while the caller keeps `self` alive.
+pub fn snapshotHistory(
+    self: *Session,
+    arena: std.mem.Allocator,
+    at: ?u32,
+    context: bool,
+) ![]const Journal.Snapshot {
+    const use_memory = blk: {
+        self.history_lock.lockUncancelable(self.core.io);
+        defer self.history_lock.unlock(self.core.io);
+        if ((context and at == null) or !self.hasCompacted() or self.journal == null) {
+            const ids = self.history.items(.id);
+            const messages = self.history.items(.message);
+            const count = if (at) |target| found: {
+                const index = std.mem.findScalar(u32, ids, target) orelse return &.{};
+                break :found index + 1;
+            } else self.history.len;
+            const out = try arena.alloc(Journal.Snapshot, count);
+            for (out, ids[0..count], messages[0..count]) |*dst, id, message| {
+                dst.* = try Journal.Snapshot.fromEntry(arena, .{ .id = id, .message = message });
+            }
+            return out;
+        }
+        break :blk false;
+    };
+    _ = use_memory;
+    // Use a scratch arena for raw journal bytes so image base64 is freed before returning.
+    var scratch: std.heap.ArenaAllocator = .init(self.core.gpa);
+    defer scratch.deinit();
+    const raw = try self.snapshotJournalEntries(scratch.allocator(), at, context);
+    const out = try arena.alloc(Journal.Snapshot, raw.len);
+    for (out, raw) |*dst, entry| dst.* = try Journal.Snapshot.fromEntry(arena, entry);
+    return out;
+}
+
+fn snapshotJournalEntries(
+    self: *Session,
+    scratch: std.mem.Allocator,
+    at: ?u32,
+    context: bool,
+) ![]const Journal.Entry {
+    const journal = self.journal.?;
+    if (!self.unrecorded) {
+        const text = try journal.snapshot(scratch);
+        return Journal.branchEntries(scratch, text, at, context);
+    }
+    self.history_lock.lockUncancelable(self.core.io);
+    defer self.history_lock.unlock(self.core.io);
+    return self.readUnrecorded(scratch, journal, at, context);
+}
+
 /// Adds an event to the history. Frees it when it cannot. A note at the end
 /// of its text tells the model which files that it read changed.
 pub fn addEvent(self: *Session, given: provider.Event) !void {
@@ -422,22 +477,34 @@ pub fn addEvent(self: *Session, given: provider.Event) !void {
         gpa.free(event.text);
         event.text = noted;
     } else |_| {};
-    self.history.ensureUnusedCapacity(gpa, 1) catch |err| {
-        event.deinit(gpa);
-        return err;
-    };
+    {
+        self.history_lock.lockUncancelable(self.core.io);
+        defer self.history_lock.unlock(self.core.io);
+        self.history.ensureUnusedCapacity(gpa, 1) catch |err| {
+            event.deinit(gpa);
+            return err;
+        };
+    }
     const id = self.recordEntry(if (self.recorder()) |journal| journal.event(event.source, event.text) else null);
+    self.history_lock.lockUncancelable(self.core.io);
+    defer self.history_lock.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .event = event } });
 }
 
 /// Adds a prompt of the user and takes ownership of it. `time` is in Unix
 /// milliseconds.
 pub fn addPrompt(self: *Session, prompt: []const u8, time: i64) !void {
-    self.history.ensureUnusedCapacity(self.core.gpa, 1) catch |err| {
-        self.core.gpa.free(prompt);
-        return err;
-    };
+    {
+        self.history_lock.lockUncancelable(self.core.io);
+        defer self.history_lock.unlock(self.core.io);
+        self.history.ensureUnusedCapacity(self.core.gpa, 1) catch |err| {
+            self.core.gpa.free(prompt);
+            return err;
+        };
+    }
     const id = self.recordEntry(if (self.recorder()) |journal| journal.user(prompt, time) else null);
+    self.history_lock.lockUncancelable(self.core.io);
+    defer self.history_lock.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .user = prompt } });
 }
 
@@ -742,7 +809,11 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
 fn keepReply(self: *Session, ctx: *RunContext) !void {
     const gpa = self.core.gpa;
     const stream = &ctx.stream.?;
-    try self.history.ensureUnusedCapacity(gpa, 1);
+    {
+        self.history_lock.lockUncancelable(self.core.io);
+        defer self.history_lock.unlock(self.core.io);
+        try self.history.ensureUnusedCapacity(gpa, 1);
+    }
     const text = try stream.text.toOwnedSlice(gpa);
     errdefer gpa.free(text);
     const thinking = try stream.thinking.toOwnedSlice(gpa);
@@ -759,7 +830,11 @@ fn keepReply(self: *Session, ctx: *RunContext) !void {
         journal.assistant(ctx.now.name, answer, stream.shown.items, stream.time orelse self.clock())
     else
         null);
-    self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
+    {
+        self.history_lock.lockUncancelable(self.core.io);
+        defer self.history_lock.unlock(self.core.io);
+        self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
+    }
     stream.kept_calls = calls;
     stream.hidden = try hiddenCalls(stream.arena.allocator(), calls, stream.shown.items);
 }
@@ -771,12 +846,18 @@ fn keepText(self: *Session, ctx: *RunContext) !void {
     const stream = &ctx.stream.?;
     // Providers reject a text block that holds only whitespace.
     if (std.mem.trim(u8, stream.text.items, &std.ascii.whitespace).len == 0) return;
-    try self.history.ensureUnusedCapacity(gpa, 1);
+    {
+        self.history_lock.lockUncancelable(self.core.io);
+        defer self.history_lock.unlock(self.core.io);
+        try self.history.ensureUnusedCapacity(gpa, 1);
+    }
     const answer: provider.Assistant = .{ .text = try stream.text.toOwnedSlice(gpa), .tool_calls = &.{} };
     const id = self.recordEntry(if (self.recorder()) |journal|
         journal.assistant(ctx.now.name, answer, &.{}, stream.time orelse self.clock())
     else
         null);
+    self.history_lock.lockUncancelable(self.core.io);
+    defer self.history_lock.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
 }
 
@@ -1537,8 +1618,12 @@ fn keepSummary(self: *Session, ctx: *RunContext) void {
         journal.compaction(text, kept, before, after, summarized.writer.name, summarized.elapsed_ms)
     else
         null);
-    Journal.compactHistory(gpa, &self.history, summarized.at, .{ .id = id, .message = .{ .summary = text } }) catch
-        unreachable;
+    {
+        self.history_lock.lockUncancelable(self.core.io);
+        defer self.history_lock.unlock(self.core.io);
+        Journal.compactHistory(gpa, &self.history, summarized.at, .{ .id = id, .message = .{ .summary = text } }) catch
+            unreachable;
+    }
     self.context_tokens = after;
     if (self.isRoot()) {
         self.send(.{ .compaction = .{
@@ -1563,7 +1648,11 @@ fn recordPlain(self: *Session, stream: *const Stream, call_id: []const u8, text:
 
 fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, result: tools.Result) !void {
     const gpa = self.core.gpa;
-    try self.history.ensureUnusedCapacity(gpa, 1);
+    {
+        self.history_lock.lockUncancelable(self.core.io);
+        defer self.history_lock.unlock(self.core.io);
+        try self.history.ensureUnusedCapacity(gpa, 1);
+    }
     const id = try gpa.dupe(u8, call_id);
     errdefer gpa.free(id);
     // Tool output can hold any bytes, and the request JSON needs UTF-8.
@@ -1573,17 +1662,6 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
         try gpa.print("{f}", .{std.unicode.fmtUtf8(result.text)});
     errdefer gpa.free(text);
     const images = try provider.dupeImages(gpa, result.images);
-    const entry_index = self.history.len;
-    self.history.appendAssumeCapacity(.{
-        .id = 0,
-        .message = .{
-            .tool_result = .{
-                .call_id = id,
-                .text = text,
-                .images = images,
-            },
-        },
-    });
     // A call without a result breaks every later request, so a failure here
     // only hides the result from clients.
     const entry_id = self.showResult(stream, call_id, text, result) catch self.recordEntry(
@@ -1600,7 +1678,18 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
         else
             null,
     );
-    self.history.items(.id)[entry_index] = entry_id;
+    self.history_lock.lockUncancelable(self.core.io);
+    defer self.history_lock.unlock(self.core.io);
+    self.history.appendAssumeCapacity(.{
+        .id = entry_id,
+        .message = .{
+            .tool_result = .{
+                .call_id = id,
+                .text = text,
+                .images = images,
+            },
+        },
+    });
 }
 
 /// Tells clients that the calls that a dropped reply showed do not run.

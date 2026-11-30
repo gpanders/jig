@@ -25,6 +25,7 @@ const Vars = @import("ui/Vars.zig");
 const keys = @import("ui/keys.zig");
 const Latch = @import("Latch.zig");
 const Ended = @import("ui/Ended.zig");
+const Journal = @import("Journal.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -92,6 +93,7 @@ pub const Host = struct {
     notices: std.ArrayList(Notice) = .empty,
     sink: ?tools.Notify = null,
     selector: ?Selector = null,
+    history: ?History = null,
     reporter: ?Reporter = null,
     /// Key bindings modified by `jig.bind`. Must outlive the host.
     bindings: ?*actions.Bindings = null,
@@ -276,6 +278,22 @@ pub const Host = struct {
         };
 
         pub const Error = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
+    };
+
+    /// Reads one branch of an agent's conversation history. Safe from any task.
+    pub const History = struct {
+        ctx: *anyopaque,
+        /// Copies entries of `agent`'s branch ending at `at` (or its current
+        /// position when null) into `arena`. Returns null when `agent` is unknown.
+        read: *const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            at: ?u32,
+            context: bool,
+        ) Error!?[]const Journal.Snapshot,
+
+        pub const Error = error{ OutOfMemory, ReadFailed };
     };
 
     /// Lists and triggers currently available core actions. Safe from any task.
@@ -2281,7 +2299,7 @@ fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
 
 /// Pushes the common hook context to the top of the stack.
 fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: c_int) void {
-    c.lua_createtable(state, 0, 7 + more);
+    c.lua_createtable(state, 0, 8 + more);
     _ = c.lua_getfield(state, c.LUA_REGISTRYINDEX, ctx_meta);
     _ = c.lua_setmetatable(state, -2);
     pushNow(state, @intCast(@divTrunc(Io.Clock.real.now(host.io).nanoseconds, std.time.ns_per_ms)));
@@ -2297,6 +2315,15 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     lua.pushString(state, run.agent_id orelse session);
     c.lua_pushcclosure(state, ctxSelect, 2);
     c.lua_setfield(state, -2, "select");
+
+    c.lua_pushlightuserdata(state, @constCast(host));
+    if (run.agent != null) {
+        lua.pushString(state, run.agent_id orelse "");
+    } else {
+        c.lua_pushnil(state);
+    }
+    c.lua_pushcclosure(state, ctxHistory, 2);
+    c.lua_setfield(state, -2, "history");
 
     if (run.agent) |agent| {
         pushAgent(state, agent, run);
@@ -2353,6 +2380,295 @@ fn ctxSelect(state_or_null: ?State) callconv(.c) c_int {
         }
     };
     return 0;
+}
+
+const HistoryKind = std.meta.Tag(Journal.Snapshot.Body);
+const HistoryKinds = std.EnumSet(HistoryKind);
+
+const HistoryBound = union(enum) {
+    position: i64,
+    id: []const u8,
+};
+
+const HistoryOptions = struct {
+    kinds: HistoryKinds = .full,
+    tool: ?[]const u8 = null,
+    from: ?HistoryBound = null,
+    to: ?HistoryBound = null,
+    at: ?[]const u8 = null,
+    context: bool = false,
+};
+
+const KeptEntry = struct {
+    branch_index: usize,
+    entry: Journal.Snapshot,
+};
+
+/// `ctx.history(opts?)`: reads one branch of the agent's history as plain
+/// tables and returns `(entries, count)`, or `nil` outside an agent.
+fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
+    const opts = parseHistoryOptions(state);
+    if (c.lua_isnil(state, c.lua_upvalueindex(2))) {
+        c.lua_pushnil(state);
+        return 1;
+    }
+    const agent = lua.string(state, c.lua_upvalueindex(2)).?;
+    const reader = host.history orelse {
+        c.lua_pushnil(state);
+        return 1;
+    };
+    const at_id: ?u32 = if (opts.at) |raw|
+        std.fmt.parseInt(u32, raw, 10) catch {
+            c.lua_createtable(state, 0, 0);
+            c.lua_pushinteger(state, 0);
+            return 2;
+        }
+    else
+        null;
+
+    var arena_state: std.heap.ArenaAllocator = .init(host.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const branch = (reader.read(reader.ctx, arena, agent, at_id, opts.context) catch |err| switch (err) {
+        error.OutOfMemory => outOfMemory(state),
+        error.ReadFailed => lua.raise(state, "ctx.history: cannot read session history", .{}),
+    }) orelse {
+        c.lua_pushnil(state);
+        return 1;
+    };
+
+    const kept = filterHistory(arena, branch, opts) catch outOfMemory(state);
+    const shown = sliceHistory(branch, kept, opts.from, opts.to);
+    c.lua_createtable(state, @intCast(shown.len), 0);
+    for (shown, 1..) |item, index| {
+        pushHistoryEntry(state, arena, item.entry);
+        c.lua_rawseti(state, -2, @intCast(index));
+    }
+    c.lua_pushinteger(state, @intCast(kept.len));
+    return 2;
+}
+
+fn parseHistoryOptions(state: State) HistoryOptions {
+    var opts: HistoryOptions = .{};
+    const arg_type = c.lua_type(state, 1);
+    if (arg_type == c.LUA_TNONE or arg_type == c.LUA_TNIL) return opts;
+    if (arg_type != c.LUA_TTABLE) lua.raise(state, "ctx.history takes a table", .{});
+
+    if (c.lua_getfield(state, 1, "kind") != c.LUA_TNIL) {
+        opts.kinds = parseHistoryKinds(state, -1);
+    }
+    c.lua_pop(state, 1);
+
+    switch (c.lua_getfield(state, 1, "tool")) {
+        c.LUA_TNIL => {},
+        c.LUA_TSTRING => opts.tool = lua.string(state, -1).?,
+        else => lua.raise(state, "ctx.history: tool must be a string", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    opts.from = parseHistoryBound(state, 1, "from");
+    opts.to = parseHistoryBound(state, 1, "to");
+
+    switch (c.lua_getfield(state, 1, "at")) {
+        c.LUA_TNIL => {},
+        c.LUA_TSTRING => opts.at = lua.string(state, -1).?,
+        else => lua.raise(state, "ctx.history: at must be an entry id", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    switch (c.lua_getfield(state, 1, "context")) {
+        c.LUA_TNIL => {},
+        c.LUA_TBOOLEAN => opts.context = c.lua_toboolean(state, -1) != 0,
+        else => lua.raise(state, "ctx.history: context must be a boolean", .{}),
+    }
+    c.lua_pop(state, 1);
+    return opts;
+}
+
+fn parseHistoryKinds(state: State, index: c_int) HistoryKinds {
+    const abs = c.lua_absindex(state, index);
+    var kinds: HistoryKinds = .empty;
+    if (c.lua_type(state, abs) == c.LUA_TSTRING) {
+        kinds.insert(parseHistoryKind(state, lua.string(state, abs).?));
+        return kinds;
+    }
+    if (c.lua_type(state, abs) != c.LUA_TTABLE) {
+        lua.raise(state, "ctx.history: kind must be a kind name or list of kind names", .{});
+    }
+    const len = c.lua_rawlen(state, abs);
+    for (1..len + 1) |i| {
+        if (c.lua_rawgeti(state, abs, @intCast(i)) != c.LUA_TSTRING) {
+            lua.raise(state, "ctx.history: kind must be a kind name or list of kind names", .{});
+        }
+        kinds.insert(parseHistoryKind(state, lua.string(state, -1).?));
+        c.lua_pop(state, 1);
+    }
+    return kinds;
+}
+
+fn parseHistoryKind(state: State, name: []const u8) HistoryKind {
+    return std.meta.stringToEnum(HistoryKind, name) orelse
+        lua.raise(state, "ctx.history: kind must be one of user, assistant, tool_result, event, summary", .{});
+}
+
+fn parseHistoryBound(state: State, table: c_int, field: [*:0]const u8) ?HistoryBound {
+    defer c.lua_pop(state, 1);
+    switch (c.lua_getfield(state, table, field)) {
+        c.LUA_TNIL => return null,
+        c.LUA_TSTRING => return .{ .id = lua.string(state, -1).? },
+        c.LUA_TNUMBER => {
+            var is_int: c_int = 0;
+            const value = c.lua_tointegerx(state, -1, &is_int);
+            if (is_int == 0) {
+                lua.raise(state, "ctx.history: {s} must be an integer or entry id", .{field});
+            }
+            return .{ .position = @intCast(value) };
+        },
+        else => lua.raise(state, "ctx.history: {s} must be an integer or entry id", .{field}),
+    }
+}
+
+fn filterHistory(
+    arena: Allocator,
+    branch: []const Journal.Snapshot,
+    opts: HistoryOptions,
+) Allocator.Error![]const KeptEntry {
+    var call_names: std.StringHashMapUnmanaged([]const u8) = .empty;
+    var kept: std.ArrayList(KeptEntry) = .empty;
+    for (branch, 0..) |entry, branch_index| {
+        if (entry.body == .assistant) {
+            for (entry.body.assistant.calls) |call| {
+                try call_names.put(arena, call.id, call.name);
+            }
+        }
+        const tag = std.meta.activeTag(entry.body);
+        if (!opts.kinds.contains(tag)) continue;
+        if (opts.tool) |wanted| {
+            const matched = switch (entry.body) {
+                .assistant => |reply| blk: {
+                    for (reply.calls) |call| if (std.mem.eql(u8, call.name, wanted)) break :blk true;
+                    break :blk false;
+                },
+                .tool_result => |result| blk: {
+                    const name = call_names.get(result.call_id) orelse break :blk false;
+                    break :blk std.mem.eql(u8, name, wanted);
+                },
+                .user, .event, .summary => false,
+            };
+            if (!matched) continue;
+        }
+        try kept.append(arena, .{ .branch_index = branch_index, .entry = entry });
+    }
+    return kept.items;
+}
+
+fn sliceHistory(
+    branch: []const Journal.Snapshot,
+    kept: []const KeptEntry,
+    from: ?HistoryBound,
+    to: ?HistoryBound,
+) []const KeptEntry {
+    if (kept.len == 0) return &.{};
+    const start = resolveStart(branch, kept, from) orelse return &.{};
+    const end = resolveEnd(branch, kept, to) orelse return &.{};
+    if (start > end or start >= kept.len) return &.{};
+    return kept[start .. end + 1];
+}
+
+fn resolveStart(branch: []const Journal.Snapshot, kept: []const KeptEntry, bound: ?HistoryBound) ?usize {
+    const some = bound orelse return 0;
+    switch (some) {
+        .position => |pos| {
+            if (pos > 0) {
+                const idx: usize = @intCast(pos - 1);
+                return if (idx < kept.len) idx else null;
+            }
+            if (pos == 0) return 0;
+            const resolved = @as(i64, @intCast(kept.len)) + pos;
+            return if (resolved <= 0) 0 else @intCast(resolved);
+        },
+        .id => |raw| {
+            const target = std.fmt.parseInt(u32, raw, 10) catch return null;
+            const branch_start = findBranchIndex(branch, target) orelse return null;
+            for (kept, 0..) |item, index| if (item.branch_index >= branch_start) return index;
+            return null;
+        },
+    }
+}
+
+fn resolveEnd(branch: []const Journal.Snapshot, kept: []const KeptEntry, bound: ?HistoryBound) ?usize {
+    const some = bound orelse return kept.len - 1;
+    switch (some) {
+        .position => |pos| {
+            if (pos > 0) return @min(@as(usize, @intCast(pos - 1)), kept.len - 1);
+            if (pos == 0) return null;
+            const resolved = @as(i64, @intCast(kept.len)) + pos;
+            return if (resolved < 0) null else @intCast(resolved);
+        },
+        .id => |raw| {
+            const target = std.fmt.parseInt(u32, raw, 10) catch return null;
+            const branch_end = findBranchIndex(branch, target) orelse return null;
+            var index = kept.len;
+            while (index > 0) {
+                index -= 1;
+                if (kept[index].branch_index <= branch_end) return index;
+            }
+            return null;
+        },
+    }
+}
+
+fn findBranchIndex(branch: []const Journal.Snapshot, id: u32) ?usize {
+    for (branch, 0..) |entry, index| if (entry.id == id) return index;
+    return null;
+}
+
+fn pushHistoryEntry(state: State, arena: Allocator, entry: Journal.Snapshot) void {
+    var id_buf: [16]u8 = undefined;
+    const id_text = std.mem.print(&id_buf, "{d}", .{entry.id}) catch unreachable;
+    c.lua_createtable(state, 0, 5);
+    setString(state, "id", id_text);
+    setString(state, "kind", @tagName(std.meta.activeTag(entry.body)));
+    switch (entry.body) {
+        .user, .summary => |text| setString(state, "text", text),
+        .event => |ev| {
+            setString(state, "source", ev.source);
+            setString(state, "text", ev.text);
+        },
+        .assistant => |reply| {
+            setString(state, "text", reply.text);
+            if (reply.thinking.len > 0) setString(state, "thinking", reply.thinking);
+            c.lua_createtable(state, @intCast(reply.calls.len), 0);
+            for (reply.calls, 1..) |call, index| {
+                c.lua_createtable(state, 0, 3);
+                setString(state, "id", call.id);
+                setString(state, "name", call.name);
+                if (std.json.parseFromSliceLeaky(std.json.Value, arena, call.args_json, .{})) |args| {
+                    lua.pushJson(state, args);
+                    c.lua_setfield(state, -2, "args");
+                } else |_| {}
+                c.lua_rawseti(state, -2, @intCast(index));
+            }
+            c.lua_setfield(state, -2, "calls");
+        },
+        .tool_result => |result| {
+            setString(state, "call_id", result.call_id);
+            setString(state, "text", result.text);
+            if (result.images.len > 0) {
+                c.lua_createtable(state, @intCast(result.images.len), 0);
+                for (result.images, 1..) |image, index| {
+                    c.lua_createtable(state, 0, 2);
+                    setString(state, "media_type", image.media_type);
+                    c.lua_pushinteger(state, @intCast(image.bytes));
+                    c.lua_setfield(state, -2, "bytes");
+                    c.lua_rawseti(state, -2, @intCast(index));
+                }
+                c.lua_setfield(state, -2, "images");
+            }
+        },
+    }
 }
 
 /// Pushes a new table with the fields of `agent`.
@@ -8635,4 +8951,258 @@ test "sandbox command function can return a dialog with or without rules and clo
         try testing.expect(fake.closedContains(fake.last().id));
         try testing.expectEqual(@as(usize, 0), t.host.waits.count());
     }
+}
+
+test "ctx.history filters by kind and tool, slices by position or id, omits image bytes" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    const Source = struct {
+        const Self = @This();
+        entries: []const Journal.Snapshot,
+        last_at: ?u32 = null,
+        last_context: bool = false,
+        fn read(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            at: ?u32,
+            context: bool,
+        ) Host.History.Error!?[]const Journal.Snapshot {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (!std.mem.eql(u8, agent, "s1")) return null;
+            self.last_at = at;
+            self.last_context = context;
+            var out: std.ArrayList(Journal.Snapshot) = .empty;
+            for (self.entries) |entry| {
+                if (context and entry.id < 5) continue;
+                try out.append(arena, entry);
+                if (at) |target| if (entry.id == target) break;
+            }
+            if (at) |target| {
+                if (out.items.len == 0 or out.items[out.items.len - 1].id != target) return &.{};
+            }
+            return out.items;
+        }
+    };
+
+    const calls_read = [_]provider.ToolCall{.{ .id = "c1", .name = "read", .args_json = "{\"path\":\"a.png\"}" }};
+    const calls_bash = [_]provider.ToolCall{.{ .id = "c2", .name = "bash", .args_json = "{\"command\":\"ls\"}" }};
+    const imgs = [_]Journal.Snapshot.Image{.{ .media_type = "image/png", .bytes = 1234 }};
+    const entries = [_]Journal.Snapshot{
+        .{ .id = 1, .body = .{ .user = "first" } },
+        .{ .id = 3, .body = .{ .assistant = .{ .text = "reading", .thinking = "hmm", .calls = &calls_read } } },
+        .{ .id = 4, .body = .{ .tool_result = .{ .call_id = "c1", .text = "a.png: image/png", .images = &imgs } } },
+        .{ .id = 5, .body = .{ .summary = "earlier summary" } },
+        .{ .id = 6, .body = .{ .user = "second" } },
+        .{ .id = 7, .body = .{ .assistant = .{ .text = "", .thinking = "", .calls = &calls_bash } } },
+        .{ .id = 8, .body = .{ .tool_result = .{ .call_id = "c2", .text = "ok", .images = &.{} } } },
+        .{ .id = 9, .body = .{ .event = .{ .source = "agent", .text = "done" } } },
+    };
+    var source: Source = .{ .entries = &entries };
+    t.host.history = .{ .ctx = &source, .read = Source.read };
+
+    try t.loadClean(
+        \\outside = "unset"
+        \\jig.on("ui_attach", function(ctx) outside = ctx.history() end)
+        \\jig.tool { name = "check", execute = function(ctx)
+        \\  local all, n = ctx.history()
+        \\  assert(n == 8 and #all == 8, "all: " .. tostring(n))
+        \\  assert(all[1].id == "1" and all[1].kind == "user" and all[1].text == "first")
+        \\  assert(all[2].kind == "assistant" and all[2].thinking == "hmm" and all[2].calls[1].args.path == "a.png")
+        \\  assert(all[3].kind == "tool_result" and all[3].call_id == "c1")
+        \\  local img = all[3].images[1]
+        \\  assert(#all[3].images == 1 and img.media_type == "image/png" and img.bytes == 1234 and img.data == nil)
+        \\  assert(all[4].kind == "summary" and all[4].text == "earlier summary")
+        \\  assert(all[7].images == nil)
+        \\  assert(all[8].kind == "event" and all[8].source == "agent" and all[8].text == "done")
+        \\
+        \\  -- Kind filter and positions count after filter (positive and negative).
+        \\  local u, un = ctx.history({ kind = "user", from = -1 })
+        \\  assert(un == 2 and #u == 1 and u[1].id == "6" and u[1].text == "second")
+        \\  local first_u, fun = ctx.history({ kind = "user", from = 1, to = 1 })
+        \\  assert(fun == 2 and #first_u == 1 and first_u[1].id == "1")
+        \\
+        \\  -- Kind list + tool filter (maps call_id to tool name across the branch).
+        \\  local read_only, rn = ctx.history({ tool = "read" })
+        \\  assert(rn == 2 and #read_only == 2 and read_only[1].id == "3" and read_only[2].id == "4")
+        \\  local read_res, rrn = ctx.history({ kind = { "tool_result" }, tool = "read" })
+        \\  assert(rrn == 1 and #read_res == 1 and read_res[1].id == "4")
+        \\
+        \\  -- from/to by entry id, including when from id is excluded by kind filter.
+        \\  local since_u, sn = ctx.history({ kind = "assistant", from = "6" })
+        \\  assert(sn == 2 and #since_u == 1 and since_u[1].id == "7")
+        \\  local span, spn = ctx.history({ from = "3", to = "6" })
+        \\  assert(spn == 8 and #span == 4 and span[1].id == "3" and span[4].id == "6")
+        \\
+        \\  -- at ends the branch at an older entry.
+        \\  local older, on = ctx.history({ at = "4" })
+        \\  assert(on == 3 and #older == 3 and older[3].id == "4")
+        \\
+        \\  -- context = true starts at the summary.
+        \\  local view, vn = ctx.history({ context = true })
+        \\  assert(vn == 5 and #view == 5 and view[1].id == "5" and view[1].kind == "summary")
+        \\
+        \\  -- Invalid options raise clear errors.
+        \\  assert(not pcall(ctx.history, "bad"))
+        \\  assert(not pcall(ctx.history, { kind = "bogus" }))
+        \\  assert(not pcall(ctx.history, { at = 1 }))
+        \\  return "ok"
+        \\end }
+    );
+
+    t.made = t.builder.registry();
+    const ui: registry.Ui = .{ .name = "tui", .options_json = "{}" };
+    _ = t.made.uiAttach(t.dir.arena(), ui, null);
+    try t.host.vm.run("assert(outside == nil)", "=test");
+
+    t.dir.metadata = .{ .session = "s1", .agent = &agents.default, .agent_id = "s1", .cwd = "/work" };
+    const result = t.call("check", "{}");
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("ok", result.text);
+}
+
+test "ctx.history sees prompt in run_start, pre-compaction entries, and subagent's own history" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    try t.loadClean(
+        \\seen = { starts = {}, sub = {} }
+        \\jig.on("run_start", function(ctx)
+        \\  local last, n = ctx.history({ kind = "user", from = -1 })
+        \\  if ctx.agent.parent then
+        \\    table.insert(seen.sub, { count = n, text = last[1] and last[1].text, id = last[1] and last[1].id })
+        \\  else
+        \\    table.insert(seen.starts, { count = n, text = last[1] and last[1].text, id = last[1] and last[1].id })
+        \\  end
+        \\end)
+        \\jig.on("run_end", function(ctx)
+        \\  if ctx.agent.parent then return end
+        \\  local all, n = ctx.history()
+        \\  seen.last_all = { count = n, first_text = all[1] and all[1].text, first_id = all[1] and all[1].id }
+        \\  local view, vn = ctx.history({ context = true })
+        \\  seen.last_view = { count = vn, first_kind = view[1] and view[1].kind }
+        \\  if seen.starts[1] and seen.starts[1].id then
+        \\    local since, sn = ctx.history({ from = seen.starts[1].id })
+        \\    seen.since_first = { count = sn, len = #since, first_id = since[1] and since[1].id }
+        \\    local at_first, an = ctx.history({ at = seen.starts[1].id })
+        \\    seen.at_first = { count = an, len = #at_first, text = at_first[1] and at_first[1].text }
+        \\  end
+        \\end)
+    );
+    var kinds: tools.agent.Agents = .{ .definitions = &.{agents.default} };
+    try t.builder.register(kinds.tool());
+    const made = t.builder.registry();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    const sid = "20260102T030405-0123abcd";
+    try journal.create(testing.io, tmp.dir, sid, "/work");
+
+    var script: helpers.Scripted = .init(&.{
+        .{
+            .calls = &.{helpers.toolCall("call-sub", "agent", "{\"description\":\"help\",\"prompt\":\"sub task\"}")},
+            .finish = .tool_calls,
+            .prompt = "first prompt",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "first prompt" },
+        .{ .text = &.{"sub reply"}, .hold = true, .prompt = "sub task" },
+        .{ .text = &.{"root reply"}, .prompt = "first prompt" },
+        .{ .text = &.{"compacted summary"} },
+        .{ .text = &.{"after compact"} },
+    });
+    defer script.deinit();
+    var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
+    defer log.deinit();
+    const model: models.Entry = .{
+        .name = "model",
+        .id = "provider/model",
+        .provider = "fake",
+        .context_window = 1000,
+        .max_output = 0,
+    };
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+    const core = try Core.init(testing.allocator, testing.io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+        .bindings = &bindings,
+        .base_prompt = "system",
+        .registry = &made,
+        .models = (&model)[0..1],
+        .model = 0,
+        .cwd = "/work",
+        .session_id = sid,
+        .journal = journal,
+        .agents = &kinds,
+        .compaction = .{ .auto = false, .reserve = 200, .keep_recent = 1 },
+    });
+    defer core.deinit();
+    kinds.spawner = core.spawner();
+
+    const Reader = struct {
+        fn read(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            at: ?u32,
+            context: bool,
+        ) Host.History.Error!?[]const Journal.Snapshot {
+            const c_ptr: *Core = @ptrCast(@alignCast(ctx));
+            return c_ptr.readHistory(arena, agent, at, context);
+        }
+    };
+    t.host.sink = core.notifier();
+    t.host.abort = &core.tree.root.abort;
+    t.host.history = .{ .ctx = core, .read = Reader.read };
+    try core.start();
+    const link = try core.connect(log.sink(), null);
+    defer link.close();
+
+    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(
+        link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+    );
+    try testing.expect(link.requests().send(.{
+        .id = 2,
+        .method = .{ .submit = .{
+            .agent = try testing.allocator.dupe(u8, sid),
+            .text = try testing.allocator.dupe(u8, "first prompt"),
+        } },
+    }));
+    // Hold the subagent reply until run 1 finishes so run 2 always runs deterministically.
+    try log.waitForRunEnds(1);
+    script.release();
+    try log.waitForRunEnds(2);
+
+    try testing.expect(link.requests().send(.{
+        .id = 3,
+        .method = .{ .run_action = .{
+            .agent = try testing.allocator.dupe(u8, sid),
+            .name = try testing.allocator.dupe(u8, "compact"),
+        } },
+    }));
+    try log.waitForRunEnds(3);
+
+    try testing.expect(link.requests().send(.{
+        .id = 4,
+        .method = .{ .submit = .{
+            .agent = try testing.allocator.dupe(u8, sid),
+            .text = try testing.allocator.dupe(u8, "second prompt"),
+        } },
+    }));
+    try log.waitForRunEnds(4);
+
+    try t.host.vm.run(
+        \\assert(seen.starts[1] and seen.starts[1].count == 1 and seen.starts[1].text == "first prompt")
+        \\assert(#seen.sub == 1 and seen.sub[1].count == 1)
+        \\assert(seen.sub[1].text:find("sub task", 1, true) and not seen.sub[1].text:find("first prompt", 1, true))
+        \\assert(seen.last_all.first_text == "first prompt" and seen.last_all.first_id == seen.starts[1].id)
+        \\assert(seen.last_view.first_kind == "summary")
+        \\assert(seen.since_first.first_id == seen.starts[1].id and seen.since_first.len == seen.last_all.count)
+        \\assert(seen.at_first.count == 1 and seen.at_first.len == 1 and seen.at_first.text == "first prompt")
+    , "=test");
 }

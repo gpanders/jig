@@ -628,6 +628,27 @@ pub const Core = struct {
         };
     }
 
+    pub const HistoryError = error{ OutOfMemory, ReadFailed };
+
+    /// Copies the conversation entries of `agent`'s branch ending at `at` (or
+    /// its current position when null) into `arena` from any task. Returns null
+    /// when `agent` does not exist.
+    pub fn readHistory(
+        self: *Core,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+        at: ?u32,
+        context: bool,
+    ) HistoryError!?[]const Journal.Snapshot {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return null;
+        return session.snapshotHistory(arena, at, context) catch |err| switch (err) {
+            error.OutOfMemory => error.OutOfMemory,
+            else => error.ReadFailed,
+        };
+    }
+
     pub const ChooseError = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
 
     /// Selects `model`, `level` or both for the agent with the id `agent`

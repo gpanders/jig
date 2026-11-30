@@ -16,6 +16,36 @@ jig = {}
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level for `model`, or nil if the model does not support thinking.
 ---@field agent? jig.AgentView The agent of the request, call or run, or nil outside an agent's run. Changes to the table have no effect.
 ---@field select fun(selection: jig.Selection) Selects for the next requests of the agent of this context, or of the root agent outside an agent's run. Does not change `model` or `thinking`.
+---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
+
+---@alias jig.HistoryKind "user"|"assistant"|"tool_result"|"event"|"summary"
+
+---@class jig.HistoryOptions
+---@field kind? jig.HistoryKind|jig.HistoryKind[] Keep only entries with this kind or one of these kinds.
+---@field tool? string Keep only assistant entries that call this tool and its tool results.
+---@field from? integer|string Start position (1-based, negative from the end, counted over kept entries) or entry id.
+---@field to? integer|string End position (1-based, negative from the end, counted over kept entries) or entry id.
+---@field at? string Entry id that ends the branch. Defaults to the agent's current position.
+---@field context? boolean True returns the compacted context sent to the model. Default false returns the stored branch including entries before compaction.
+
+---@class jig.HistoryCall
+---@field id string
+---@field name string
+---@field args? any Decoded JSON arguments, or nil if invalid JSON.
+
+---@class jig.HistoryImage
+---@field media_type string
+---@field bytes integer Decoded image byte size. Raw image data is omitted.
+
+---@class jig.HistoryEntry
+---@field id string Stable entry id from the session journal.
+---@field kind jig.HistoryKind
+---@field text string
+---@field thinking? string Present on `assistant` entries when non-empty.
+---@field calls? jig.HistoryCall[] Present on `assistant` entries.
+---@field call_id? string Present on `tool_result` entries.
+---@field images? jig.HistoryImage[] Present on `tool_result` entries that carry images.
+---@field source? string Present on `event` entries.
 
 ---@class jig.Selection
 ---@field model? string `provider/name`, or the name alone when one provider has it.
