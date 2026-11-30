@@ -211,10 +211,12 @@ pub const Host = struct {
     }
 
     /// Runs a yieldable `T.start`/`T.finish` request synchronously on `lua_actor`.
+    /// Runs `T` with `start`, `finish`, and optional `cleanup` on the actor thread.
     fn runWith(self: *Host, work: *Job, comptime T: type, ctx: *anyopaque) error{Lua}!void {
         work.request.ctx = ctx;
         work.request.start = T.start;
         work.request.finish = T.finish;
+        if (@hasDecl(T, "cleanup")) work.request.cleanup = T.cleanup;
         self.lua_actor.call(&work.request);
         if (work.request.failure != null) return error.Lua;
     }
@@ -459,6 +461,7 @@ pub const Host = struct {
         c.lua_pushcclosure(state, ctxIndex, 1);
         c.lua_setfield(state, -2, "__index");
         c.lua_setfield(state, c.LUA_REGISTRYINDEX, ctx_meta);
+        initBeforeMeta(state);
     }
 
     /// Where jig keeps things, for `jig.paths`. A place that is null is nil.
@@ -3426,6 +3429,362 @@ fn pushCall(state: State, arena: Allocator, call: registry.Call) void {
     } else |_| {}
 }
 
+const before_event_meta = "jig.before_event";
+const before_tools_meta = "jig.before_tools";
+const before_tool_meta = "jig.before_tool";
+var before_state_key: u8 = 0;
+
+const BeforeBox = struct {
+    state: ?*BeforeState,
+};
+
+const ToolBox = struct {
+    box: *BeforeBox,
+    index: usize,
+};
+
+const BeforeState = struct {
+    arena: Allocator,
+    prompt: *registry.Prompt,
+    prompt_touched: bool = false,
+    tools_touched: bool = false,
+    tools_dirty: bool = false,
+    slots: []ToolSlot = &.{},
+    box: ?*BeforeBox = null,
+
+    const ToolSlot = struct {
+        exposed: bool = false,
+        removed: bool = false,
+        params_touched: bool = false,
+        initial_params_json: ?[]const u8 = null,
+        prompt_touched: bool = false,
+    };
+
+    fn detach(self: *BeforeState) void {
+        if (self.box) |box| {
+            box.state = null;
+            self.box = null;
+        }
+    }
+};
+
+fn initBeforeMeta(state: State) void {
+    // Weak-keyed registry map associating lazy before_request tables with their Zig state.
+    c.lua_createtable(state, 0, 0);
+    c.lua_createtable(state, 0, 1);
+    setString(state, "__mode", "k");
+    _ = c.lua_setmetatable(state, -2);
+    c.lua_rawsetp(state, c.LUA_REGISTRYINDEX, &before_state_key);
+
+    registerBeforeMeta(state, before_event_meta, beforeEventIndex, beforeEventNewIndex, beforeEventPairs);
+    registerBeforeMeta(state, before_tools_meta, beforeToolsIndex, beforeToolsNewIndex, beforeToolsPairs);
+    registerBeforeMeta(state, before_tool_meta, beforeToolIndex, beforeToolNewIndex, beforeToolPairs);
+}
+
+fn registerBeforeMeta(
+    state: State,
+    comptime name: [:0]const u8,
+    index_fn: c.lua_CFunction,
+    newindex_fn: c.lua_CFunction,
+    pairs_fn: c.lua_CFunction,
+) void {
+    _ = c.luaL_newmetatable(state, name);
+    c.lua_pushcclosure(state, index_fn, 0);
+    c.lua_setfield(state, -2, "__index");
+    c.lua_pushcclosure(state, newindex_fn, 0);
+    c.lua_setfield(state, -2, "__newindex");
+    c.lua_pushcclosure(state, pairs_fn, 0);
+    c.lua_setfield(state, -2, "__pairs");
+    c.lua_settop(state, -2);
+}
+
+fn luaNext(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    c.lua_settop(state, 2);
+    if (c.lua_next(state, 1) != 0) return 2;
+    c.lua_pushnil(state);
+    return 1;
+}
+
+fn bindBeforeMap(state: State, table_index: c_int, value_index: c_int) void {
+    const abs_table = c.lua_absindex(state, table_index);
+    const abs_value = c.lua_absindex(state, value_index);
+    _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &before_state_key);
+    c.lua_pushvalue(state, abs_table);
+    c.lua_pushvalue(state, abs_value);
+    c.lua_rawset(state, -3);
+    c.lua_settop(state, -2);
+}
+
+fn lookupBeforeBox(state: State, table_index: c_int) ?*BeforeBox {
+    const abs_table = c.lua_absindex(state, table_index);
+    _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &before_state_key);
+    c.lua_pushvalue(state, abs_table);
+    const kind = c.lua_rawget(state, -2);
+    const ptr: ?*BeforeBox = if (kind == c.LUA_TUSERDATA) @ptrCast(@alignCast(c.lua_touserdata(state, -1))) else null;
+    c.lua_settop(state, -3);
+    return ptr;
+}
+
+fn lookupToolBox(state: State, table_index: c_int) ?*ToolBox {
+    const abs_table = c.lua_absindex(state, table_index);
+    _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &before_state_key);
+    c.lua_pushvalue(state, abs_table);
+    const kind = c.lua_rawget(state, -2);
+    const ptr: ?*ToolBox = if (kind == c.LUA_TUSERDATA) @ptrCast(@alignCast(c.lua_touserdata(state, -1))) else null;
+    c.lua_settop(state, -3);
+    return ptr;
+}
+
+fn pushLazyToolsTable(state: State, before: *BeforeState, box_index: c_int) void {
+    const abs_box = c.lua_absindex(state, box_index);
+    const slots = before.arena.alloc(BeforeState.ToolSlot, before.prompt.tools.count()) catch outOfMemory(state);
+    @memset(slots, .{});
+    before.slots = slots;
+    c.lua_createtable(state, 0, 0);
+    _ = c.luaL_getmetatable(state, before_tools_meta);
+    _ = c.lua_setmetatable(state, -2);
+    bindBeforeMap(state, -1, abs_box);
+}
+
+fn pushLazyToolEntry(state: State, before: *BeforeState, box_index: c_int, index: usize) void {
+    const abs_box = c.lua_absindex(state, box_index);
+    const box: *BeforeBox = @ptrCast(@alignCast(c.lua_touserdata(state, abs_box).?));
+    const definition = before.prompt.tools.values()[index];
+    c.lua_createtable(state, 0, 1);
+    setString(state, "description", definition.description);
+    _ = c.luaL_getmetatable(state, before_tool_meta);
+    _ = c.lua_setmetatable(state, -2);
+    const raw = c.lua_newuserdatauv(state, @sizeOf(ToolBox), 1);
+    const tool_box: *ToolBox = @ptrCast(@alignCast(raw.?));
+    tool_box.* = .{ .box = box, .index = index };
+    // Pin the BeforeBox userdata so GC cannot free it while this ToolBox is reachable.
+    c.lua_pushvalue(state, abs_box);
+    _ = c.lua_setiuservalue(state, -2, 1);
+    bindBeforeMap(state, -2, -1);
+    c.lua_settop(state, -2);
+}
+
+fn beforeEventIndex(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const box = lookupBeforeBox(state, 1) orelse return 0;
+    const before = box.state orelse return 0;
+    const key = lua.string(state, 2) orelse return 0;
+    if (std.mem.eql(u8, key, "prompt")) {
+        if (before.prompt_touched) return 0;
+        before.prompt_touched = true;
+        pushSections(state, before.prompt.sections);
+        lua.pushString(state, "prompt");
+        c.lua_pushvalue(state, -2);
+        c.lua_rawset(state, 1);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "tools")) {
+        if (before.tools_touched) return 0;
+        before.tools_touched = true;
+        _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &before_state_key);
+        c.lua_pushvalue(state, 1);
+        _ = c.lua_rawget(state, -2);
+        const box_idx = c.lua_gettop(state);
+        pushLazyToolsTable(state, before, box_idx);
+        c.lua_remove(state, box_idx);
+        c.lua_remove(state, box_idx - 1);
+        lua.pushString(state, "tools");
+        c.lua_pushvalue(state, -2);
+        c.lua_rawset(state, 1);
+        return 1;
+    }
+    return 0;
+}
+
+fn beforeEventNewIndex(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    if (lookupBeforeBox(state, 1)) |box| if (box.state) |before| {
+        if (lua.string(state, 2)) |key| {
+            if (std.mem.eql(u8, key, "prompt")) {
+                before.prompt_touched = true;
+            } else if (std.mem.eql(u8, key, "tools")) {
+                before.tools_touched = true;
+            }
+        }
+    };
+    c.lua_rawset(state, 1);
+    return 0;
+}
+
+fn beforeEventPairs(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    if (lookupBeforeBox(state, 1)) |box| if (box.state) |before| {
+        if (!before.prompt_touched) {
+            _ = c.lua_getfield(state, 1, "prompt");
+            c.lua_settop(state, -2);
+        }
+        if (!before.tools_touched) {
+            _ = c.lua_getfield(state, 1, "tools");
+            c.lua_settop(state, -2);
+        }
+    };
+    c.lua_pushcclosure(state, luaNext, 0);
+    c.lua_pushvalue(state, 1);
+    c.lua_pushnil(state);
+    return 3;
+}
+
+fn beforeToolsIndex(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const box = lookupBeforeBox(state, 1) orelse return 0;
+    const before = box.state orelse return 0;
+    const name = lua.string(state, 2) orelse return 0;
+    const index = before.prompt.tools.getIndex(name) orelse return 0;
+    const slot = &before.slots[index];
+    if (slot.removed or slot.exposed) return 0;
+    _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &before_state_key);
+    c.lua_pushvalue(state, 1);
+    _ = c.lua_rawget(state, -2);
+    const box_idx = c.lua_gettop(state);
+    pushLazyToolEntry(state, before, box_idx, index);
+    c.lua_remove(state, box_idx);
+    c.lua_remove(state, box_idx - 1);
+    slot.exposed = true;
+    before.tools_dirty = true;
+    c.lua_pushvalue(state, 2);
+    c.lua_pushvalue(state, -2);
+    c.lua_rawset(state, 1);
+    return 1;
+}
+
+fn beforeToolsNewIndex(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    if (lookupBeforeBox(state, 1)) |box| if (box.state) |before| {
+        before.tools_dirty = true;
+        if (lua.string(state, 2)) |name| if (before.prompt.tools.getIndex(name)) |index| {
+            const slot = &before.slots[index];
+            if (c.lua_type(state, 3) == c.LUA_TNIL) {
+                slot.removed = true;
+                return 0;
+            }
+            slot.removed = false;
+            slot.exposed = true;
+            slot.params_touched = true;
+            slot.initial_params_json = null;
+            slot.prompt_touched = true;
+        };
+    };
+    c.lua_rawset(state, 1);
+    return 0;
+}
+
+fn beforeToolsPairs(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    if (lookupBeforeBox(state, 1)) |box| if (box.state) |before| {
+        _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &before_state_key);
+        c.lua_pushvalue(state, 1);
+        _ = c.lua_rawget(state, -2);
+        const box_idx = c.lua_gettop(state);
+        const offered = before.prompt.tools;
+        for (offered.keys(), 0..) |name, index| {
+            const slot = &before.slots[index];
+            if (slot.removed or slot.exposed) continue;
+            lua.pushString(state, name);
+            pushLazyToolEntry(state, before, box_idx, index);
+            c.lua_rawset(state, 1);
+            slot.exposed = true;
+            before.tools_dirty = true;
+        }
+        c.lua_settop(state, -3);
+    };
+    c.lua_pushcclosure(state, luaNext, 0);
+    c.lua_pushvalue(state, 1);
+    c.lua_pushnil(state);
+    return 3;
+}
+
+fn materializeToolParams(state: State, before: *BeforeState, entry_index: c_int, tool_index: usize) void {
+    const definition = before.prompt.tools.values()[tool_index];
+    const slot = &before.slots[tool_index];
+    const parameters = std.json.parseFromSliceLeaky(
+        std.json.Value,
+        before.arena,
+        definition.parameters_json,
+        .{},
+    ) catch |err| switch (err) {
+        error.OutOfMemory => outOfMemory(state),
+        else => std.json.Value{ .object = .empty },
+    };
+    lua.pushJson(state, parameters);
+    slot.initial_params_json = encode(state, before.arena, -1, "parameters");
+    slot.params_touched = true;
+    lua.pushString(state, "parameters");
+    c.lua_pushvalue(state, -2);
+    c.lua_rawset(state, entry_index);
+}
+
+fn materializeToolPrompt(state: State, before: *BeforeState, entry_index: c_int, tool_index: usize) void {
+    const definition = before.prompt.tools.values()[tool_index];
+    const slot = &before.slots[tool_index];
+    pushList(state, definition.prompt);
+    slot.prompt_touched = true;
+    lua.pushString(state, "prompt");
+    c.lua_pushvalue(state, -2);
+    c.lua_rawset(state, entry_index);
+}
+
+fn beforeToolIndex(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const tool_box = lookupToolBox(state, 1) orelse return 0;
+    const before = tool_box.box.state orelse return 0;
+    const slot = &before.slots[tool_box.index];
+    const key = lua.string(state, 2) orelse return 0;
+    if (std.mem.eql(u8, key, "parameters")) {
+        if (slot.params_touched) return 0;
+        materializeToolParams(state, before, 1, tool_box.index);
+        return 1;
+    }
+    if (std.mem.eql(u8, key, "prompt")) {
+        if (slot.prompt_touched) return 0;
+        materializeToolPrompt(state, before, 1, tool_box.index);
+        return 1;
+    }
+    return 0;
+}
+
+fn beforeToolNewIndex(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    if (lookupToolBox(state, 1)) |tool_box| if (tool_box.box.state) |before| {
+        const slot = &before.slots[tool_box.index];
+        if (lua.string(state, 2)) |key| {
+            if (std.mem.eql(u8, key, "parameters")) {
+                slot.params_touched = true;
+                if (c.lua_type(state, 3) == c.LUA_TNIL) return 0;
+            } else if (std.mem.eql(u8, key, "prompt")) {
+                slot.prompt_touched = true;
+                if (c.lua_type(state, 3) == c.LUA_TNIL) return 0;
+            }
+        }
+    };
+    c.lua_rawset(state, 1);
+    return 0;
+}
+
+fn beforeToolPairs(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    if (lookupToolBox(state, 1)) |tool_box| if (tool_box.box.state) |before| {
+        const slot = &before.slots[tool_box.index];
+        if (!slot.params_touched) {
+            materializeToolParams(state, before, 1, tool_box.index);
+            c.lua_settop(state, -2);
+        }
+        if (!slot.prompt_touched) {
+            materializeToolPrompt(state, before, 1, tool_box.index);
+            c.lua_settop(state, -2);
+        }
+    };
+    c.lua_pushcclosure(state, luaNext, 0);
+    c.lua_pushvalue(state, 1);
+    c.lua_pushnil(state);
+    return 3;
+}
+
 const HookRun = struct {
     hook: *const LuaHook,
     arena: Allocator = undefined,
@@ -3440,8 +3799,7 @@ const HookRun = struct {
     reason: ?[]const u8 = null,
     wait: ?u32 = null,
     answered: Io.Event = .unset,
-    /// Original encoded JSON parameters per tool, used to skip re-encoding unchanged schemas.
-    given: []const []const u8 = &.{},
+    before: ?BeforeState = null,
 
     fn dupe(self: *HookRun, state: State, text: []const u8) []const u8 {
         return self.arena.dupe(u8, text) catch outOfMemory(state);
@@ -3454,33 +3812,17 @@ const HookRun = struct {
     }
 
     fn beforeStart(self: *HookRun, state: State) u16 {
-        const prompt = self.prompt.?;
-        c.lua_createtable(state, 0, 2);
-        pushSections(state, prompt.sections);
-        c.lua_setfield(state, -2, "prompt");
-        const given = self.arena.alloc([]const u8, prompt.tools.count()) catch outOfMemory(state);
-        self.given = given;
-        c.lua_createtable(state, 0, @intCast(@min(prompt.tools.count(), std.math.maxInt(c_int))));
-        for (prompt.tools.keys(), prompt.tools.values(), given) |name, definition, *json| {
-            c.lua_createtable(state, 0, 3);
-            setString(state, "description", definition.description);
-            const parameters = std.json.parseFromSliceLeaky(
-                std.json.Value,
-                self.arena,
-                definition.parameters_json,
-                .{},
-            ) catch |err| switch (err) {
-                error.OutOfMemory => outOfMemory(state),
-                else => std.json.Value{ .object = .empty },
-            };
-            lua.pushJson(state, parameters);
-            json.* = encode(state, self.arena, -1, "parameters");
-            c.lua_setfield(state, -2, "parameters");
-            pushList(state, definition.prompt);
-            c.lua_setfield(state, -2, "prompt");
-            c.lua_setfield(state, -2, self.dupeZ(state, name));
-        }
-        c.lua_setfield(state, -2, "tools");
+        self.before = .{ .arena = self.arena, .prompt = self.prompt.? };
+        const before = &self.before.?;
+        c.lua_createtable(state, 0, 0);
+        _ = c.luaL_getmetatable(state, before_event_meta);
+        _ = c.lua_setmetatable(state, -2);
+        const raw = c.lua_newuserdatauv(state, @sizeOf(BeforeBox), 0);
+        const box: *BeforeBox = @ptrCast(@alignCast(raw.?));
+        box.* = .{ .state = before };
+        before.box = box;
+        bindBeforeMap(state, -2, -1);
+        c.lua_settop(state, -2);
         self.function(state);
         c.lua_pushvalue(state, 1);
         return 2;
@@ -3488,66 +3830,122 @@ const HookRun = struct {
 
     fn beforeFinish(self: *HookRun, state: State, _: c_int) void {
         const prompt = self.prompt.?;
-        if (c.lua_getfield(state, 1, "prompt") != c.LUA_TTABLE) {
-            lua.raise(state, "event.prompt must be a table", .{});
+        const before = &self.before.?;
+        if (before.prompt_touched) {
+            lua.pushString(state, "prompt");
+            if (c.lua_rawget(state, 1) != c.LUA_TTABLE) {
+                lua.raise(state, "event.prompt must be a table", .{});
+            }
+            prompt.sections = readSections(state, self.arena, c.lua_gettop(state), "event.prompt", 0, 0);
+            c.lua_settop(state, 1);
         }
-        prompt.sections = readSections(state, self.arena, c.lua_gettop(state), "event.prompt", 0, 0);
-        c.lua_settop(state, 1);
-        if (c.lua_getfield(state, 1, "tools") != c.LUA_TTABLE) {
-            lua.raise(state, "event.tools must be a table", .{});
+        if (before.tools_touched) {
+            lua.pushString(state, "tools");
+            if (c.lua_rawget(state, 1) != c.LUA_TTABLE) {
+                lua.raise(state, "event.tools must be a table", .{});
+            }
+            prompt.tools = self.readTools(state, before);
         }
-        prompt.tools = self.readTools(state, self.given);
+    }
+
+    fn cleanup(ctx: *anyopaque) void {
+        const self: *HookRun = @ptrCast(@alignCast(ctx));
+        if (self.before) |*before| before.detach();
     }
 
     fn dupeZ(self: *HookRun, state: State, text: []const u8) [:0]const u8 {
         return self.arena.dupeSentinel(u8, text, 0) catch outOfMemory(state);
     }
 
-    /// The tools of the request that the table on top of the stack keeps,
-    /// in their order. `given` holds the JSON of the parameters of each, as
-    /// the hook got them.
-    fn readTools(self: *HookRun, state: State, given: []const []const u8) tools.Set {
+    /// Reads the tools kept in the table on top of the stack in their offered order.
+    fn readTools(self: *HookRun, state: State, before: *BeforeState) tools.Set {
         const list = c.lua_gettop(state);
         const offered = self.prompt.?.tools;
+        const is_proxy = lookupBeforeBox(state, list) == before.box;
+        if (is_proxy and !before.tools_dirty) return offered;
+
         c.lua_pushnil(state);
         while (c.lua_next(state, list) != 0) : (c.lua_settop(state, -2)) {
             const name = if (c.lua_type(state, -2) == c.LUA_TSTRING) lua.string(state, -2).? else "";
             if (!offered.contains(name)) lua.raise(state, "event.tools.{s} is not a tool of the request", .{name});
         }
         var kept: tools.Set = .empty;
-        for (offered.keys(), offered.values(), given) |offered_name, definition, json| {
-            const name = self.dupeZ(state, offered_name);
-            const kind = c.lua_getfield(state, list, name);
+        for (offered.keys(), offered.values(), 0..) |offered_name, definition, index| {
+            if (is_proxy) {
+                const slot = &before.slots[index];
+                if (!slot.exposed and !slot.removed) {
+                    kept.put(self.arena, offered_name, definition) catch outOfMemory(state);
+                    continue;
+                }
+                if (slot.removed) continue;
+            }
+            lua.pushString(state, offered_name);
+            const kind = c.lua_rawget(state, list);
             defer c.lua_settop(state, list);
             if (kind == c.LUA_TNIL) continue;
-            if (kind != c.LUA_TTABLE) lua.raise(state, "event.tools.{s} must be a table", .{name});
+            if (kind != c.LUA_TTABLE) lua.raise(state, "event.tools.{s} must be a table", .{offered_name});
             const entry = c.lua_gettop(state);
-            const who = self.arena.print("event.tools.{s}", .{name}) catch outOfMemory(state);
+            const who = self.arena.print("event.tools.{s}", .{offered_name}) catch outOfMemory(state);
+            const same_lazy = if (lookupToolBox(state, entry)) |tb|
+                tb.box == before.box and tb.index == index
+            else
+                false;
             var changed = definition;
-            if (c.lua_getfield(state, entry, "description") != c.LUA_TSTRING) {
+
+            lua.pushString(state, "description");
+            const desc_kind = if (same_lazy) c.lua_rawget(state, entry) else c.lua_gettable(state, entry);
+            if (desc_kind != c.LUA_TSTRING) {
                 lua.raise(state, "{s}.description must be a string", .{who});
             }
-            changed.description = utf8Text(state, self.arena, lua.string(state, -1).?);
-            if (c.lua_getfield(state, entry, "parameters") != c.LUA_TTABLE) {
-                lua.raise(state, "{s}.parameters must be a table", .{who});
+            const desc = lua.string(state, -1).?;
+            if (!std.mem.eql(u8, desc, definition.description)) {
+                changed.description = utf8Text(state, self.arena, desc);
             }
-            const parameters = encode(state, self.arena, -1, who);
-            if (!std.mem.eql(u8, parameters, json)) changed.parameters_json = parameters;
-            if (c.lua_getfield(state, entry, "prompt") != c.LUA_TTABLE) {
-                lua.raise(state, "{s}.prompt must be a list of strings", .{who});
-            }
-            const lines = self.arena.alloc([]const u8, c.lua_rawlen(state, -1)) catch outOfMemory(state);
-            for (lines, 1..) |*line, position| {
-                if (c.lua_rawgeti(state, -1, @intCast(position)) != c.LUA_TSTRING) {
-                    lua.raise(state, "{s}.prompt must be a list of strings", .{who});
+            c.lua_settop(state, entry);
+
+            if (same_lazy) {
+                const slot = &before.slots[index];
+                lua.pushString(state, "parameters");
+                const pk = c.lua_rawget(state, entry);
+                if (pk != c.LUA_TNIL or slot.params_touched) {
+                    if (pk != c.LUA_TTABLE) lua.raise(state, "{s}.parameters must be a table", .{who});
+                    const parameters = encode(state, self.arena, -1, who);
+                    if (slot.initial_params_json == null or !std.mem.eql(u8, parameters, slot.initial_params_json.?)) {
+                        changed.parameters_json = parameters;
+                    }
                 }
-                line.* = utf8Text(state, self.arena, lua.string(state, -1).?);
-                c.lua_settop(state, -2);
+                c.lua_settop(state, entry);
+
+                lua.pushString(state, "prompt");
+                const prk = c.lua_rawget(state, entry);
+                if (prk != c.LUA_TNIL or slot.prompt_touched) {
+                    changed.prompt = self.readToolPrompt(state, prk, who);
+                }
+            } else {
+                if (c.lua_getfield(state, entry, "parameters") != c.LUA_TTABLE) {
+                    lua.raise(state, "{s}.parameters must be a table", .{who});
+                }
+                changed.parameters_json = encode(state, self.arena, -1, who);
+                c.lua_settop(state, entry);
+                const prk = c.lua_getfield(state, entry, "prompt");
+                changed.prompt = self.readToolPrompt(state, prk, who);
             }
-            changed.prompt = lines;
             kept.put(self.arena, offered_name, changed) catch outOfMemory(state);
         }
         return kept;
+    }
+
+    fn readToolPrompt(self: *HookRun, state: State, kind: c_int, who: []const u8) []const []const u8 {
+        if (kind != c.LUA_TTABLE) lua.raise(state, "{s}.prompt must be a list of strings", .{who});
+        const lines = self.arena.alloc([]const u8, c.lua_rawlen(state, -1)) catch outOfMemory(state);
+        for (lines, 1..) |*line, position| {
+            if (c.lua_rawgeti(state, -1, @intCast(position)) != c.LUA_TSTRING) {
+                lua.raise(state, "{s}.prompt must be a list of strings", .{who});
+            }
+            line.* = utf8Text(state, self.arena, lua.string(state, -1).?);
+            c.lua_settop(state, -2);
+        }
+        return lines;
     }
 
     fn attachStart(self: *HookRun, state: State) u16 {
@@ -3660,6 +4058,7 @@ const HookRun = struct {
             fn finish(ctx: *anyopaque, state: State, results: c_int) void {
                 reads(@ptrCast(@alignCast(ctx)), state, results);
             }
+            pub const cleanup = HookRun.cleanup;
         };
         const host = self.hook.host;
         // The hook fails, so nothing waits for its dialog.
@@ -5321,6 +5720,143 @@ test "invalid prompt section fails before_request hook without mutating prompt" 
         try testing.expectEqual(1, notices.lines.items.len);
         try testing.expectEqualStrings(case[1], notices.lines.items[0].text);
     }
+}
+
+test "before_request does not parse or encode untouched tool schemas" {
+    const CountingAllocator = @import("CountingAllocator.zig");
+
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.on("before_request", function(_, _) end)
+        \\jig.on("before_request", function(_, event)
+        \\  event.tools.tool_0.description = "Edited."
+        \\  event.tools.tool_1 = nil
+        \\end)
+    );
+    const arena = t.dir.arena();
+    const count = 40;
+    const names = try arena.alloc([]const u8, count);
+    const defs = try arena.alloc(tools.Definition, count);
+    var big_schema: std.ArrayList(u8) = .empty;
+    try big_schema.appendSlice(arena, "{\"type\":\"object\",\"properties\":{");
+    for (0..32) |field| {
+        if (field > 0) try big_schema.append(arena, ',');
+        try big_schema.print(
+            arena,
+            "\"field_{d}\":{{\"type\":\"string\",\"description\":\"property number {d} description text\"}}",
+            .{ field, field },
+        );
+    }
+    try big_schema.appendSlice(arena, "}}");
+    for (0..count) |i| {
+        names[i] = try arena.print("tool_{d}", .{i});
+        defs[i] = .{
+            .description = "Desc.",
+            .parameters_json = big_schema.items,
+            .prompt = &.{"Use carefully."},
+        };
+    }
+    const offered: tools.Set = try .init(arena, names, defs);
+
+    var counting = CountingAllocator.init(testing.allocator);
+    var req_arena = std.heap.ArenaAllocator.init(counting.allocator());
+    defer req_arena.deinit();
+
+    const shown = t.builder.registry().beforeRequest(
+        req_arena.allocator(),
+        .{ .sections = &.{}, .tools = offered },
+        null,
+    );
+    try testing.expectEqual(count - 1, shown.tools.count());
+    try testing.expectEqualStrings("Edited.", shown.tools.get("tool_0").?.description);
+    try testing.expectEqual(null, shown.tools.get("tool_1"));
+    try testing.expectEqualStrings(big_schema.items, shown.tools.get("tool_0").?.parameters_json);
+    try testing.expectEqualStrings(big_schema.items, shown.tools.get("tool_39").?.parameters_json);
+    // 40 tools * ~2.5 KB schema = ~100 KB of JSON; lazy hooks must not parse or re-encode them.
+    try testing.expect(counting.counts().bytes < 32 * 1024);
+}
+
+test "lazy before_request event supports pairs, replacements, nil validation, and post-hook access" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var notices: Notices = .{};
+    defer notices.deinit();
+    try t.loadClean(
+        \\saved = {}
+        \\jig.on("before_request", function(_, event)
+        \\  local event_keys = {}
+        \\  for k in pairs(event) do event_keys[k] = true end
+        \\  assert(event_keys.prompt and event_keys.tools)
+        \\
+        \\  local tool_keys = {}
+        \\  for k in pairs(event.tools) do tool_keys[k] = true end
+        \\  assert(tool_keys.read and tool_keys.write and tool_keys.bash)
+        \\
+        \\  local entry_keys = {}
+        \\  for k in pairs(event.tools.read) do entry_keys[k] = true end
+        \\  assert(entry_keys.description and entry_keys.parameters and entry_keys.prompt)
+        \\
+        \\  saved.event = event
+        \\  saved.tools = event.tools
+        \\  saved.read = event.tools.read
+        \\  saved.write = event.tools.write
+        \\end)
+        \\jig.on("before_request", function(_, event)
+        \\  event.tools.read.parameters = nil
+        \\end)
+        \\jig.on("before_request", function(_, event)
+        \\  local _ = event.tools.read.parameters
+        \\  event.tools.read.parameters = nil
+        \\end)
+        \\jig.on("before_request", function(_, event)
+        \\  event.tools.read.prompt = nil
+        \\end)
+        \\jig.on("before_request", function(_, event)
+        \\  event.tools.bash = { description = "Replaced.", parameters = { type = "object" }, prompt = { "P." } }
+        \\end)
+        \\jig.on("before_request", function(_, event)
+        \\  event.tools = { bash = event.tools.bash, write = event.tools.write }
+        \\end)
+    );
+    const offered: tools.Set = try .init(t.dir.arena(), &.{ "read", "write", "bash" }, &.{
+        .{ .description = "Reads.", .parameters_json = "{\"type\":\"object\"}", .prompt = &.{"Read first."} },
+        .{ .description = "Writes.", .parameters_json = "{\"z\":1,\"a\":2}", .prompt = &.{"Write first."} },
+        .{ .description = "Runs.", .parameters_json = "{}" },
+    });
+    const shown = t.builder.registry().beforeRequest(
+        t.dir.arena(),
+        .{ .sections = &.{}, .tools = offered },
+        notices.sink(),
+    );
+    try testing.expectEqual(3, notices.lines.items.len);
+    try testing.expect(
+        std.mem.endsWith(u8, notices.lines.items[0].text, "event.tools.read.parameters must be a table"),
+    );
+    try testing.expect(
+        std.mem.endsWith(u8, notices.lines.items[1].text, "event.tools.read.parameters must be a table"),
+    );
+    try testing.expect(
+        std.mem.endsWith(u8, notices.lines.items[2].text, "event.tools.read.prompt must be a list of strings"),
+    );
+
+    try testing.expectEqual(2, shown.tools.count());
+    try testing.expectEqualStrings("write", shown.tools.keys()[0]);
+    try testing.expectEqualStrings("bash", shown.tools.keys()[1]);
+    try testing.expectEqualStrings("{\"z\":1,\"a\":2}", shown.tools.get("write").?.parameters_json);
+    try testing.expectEqualStrings("Replaced.", shown.tools.get("bash").?.description);
+    try testing.expectEqualDeep(&[_][]const u8{"P."}, shown.tools.get("bash").?.prompt);
+
+    // Indexing escaped tables after before_request finishes (even after GC) must be safe and return nil.
+    try t.loadClean(
+        \\saved.event = nil
+        \\saved.tools = nil
+        \\collectgarbage("collect")
+        \\assert(saved.write.parameters == nil)
+        \\assert(saved.write.prompt == nil)
+    );
 }
 
 test "a Lua tool_call hook that fails keeps the call from running" {

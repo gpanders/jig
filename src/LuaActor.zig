@@ -52,6 +52,9 @@ pub const Request = struct {
     start: *const fn (ctx: *anyopaque, state: State) ?u16,
     /// Reads `results` return values from the stack. May raise Lua errors; must not yield.
     finish: *const fn (ctx: *anyopaque, state: State, results: c_int) void,
+    /// Optional teardown called on the actor thread when the request ends, whether
+    /// it succeeded, failed, or was canceled.
+    cleanup: ?*const fn (ctx: *anyopaque) void = null,
     abort: ?*const Latch = null,
     /// Arena used to allocate `failure`.
     arena: Allocator,
@@ -286,6 +289,7 @@ fn end(self: *LuaActor, request: *Request, failure: ?[]const u8) void {
         self.vm.release(request.thread);
         self.active -= 1;
     }
+    if (request.cleanup) |cleanup| cleanup(request.ctx);
     request.failure = failure;
     request.phase = .done;
     // The caller may free the request from here on.

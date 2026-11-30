@@ -27,14 +27,7 @@ pub fn build(b: *std.Build) void {
     });
 
     const lua = b.dependency("lua", .{});
-    const lua_module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
-    lua_module.addCSourceFiles(.{
-        .root = lua.path("src"),
-        .files = &lua_sources,
-        // No LUA_USE_DLOPEN: jig does not load C modules.
-        .flags = &.{ "-std=c99", "-DLUA_USE_POSIX" },
-    });
-    const lua_library = b.addLibrary(.{ .name = "lua", .root_module = lua_module });
+    const lua_library = addLua(b, lua, target, optimize);
     const lua_headers = b.addTranslateC(.{
         .root_source_file = b.path("src/lua.h"),
         .target = target,
@@ -156,13 +149,13 @@ pub fn build(b: *std.Build) void {
         .optimize = bench_optimize,
         .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
     });
-    for ([_]*std.Build.Module{ bench_module, test_module }) |module| {
-        module.addImport("build_options", build_options_mod);
-        module.addImport("lua_c", lua_c_mod);
-        module.linkLibrary(lua_library);
-        module.addImport("mbedtls_c", mbedtls_build.headers);
-        module.linkLibrary(mbedtls_build.library);
-    }
+    const bench_lua = if (bench_optimize == optimize) lua_library else addLua(b, lua, target, bench_optimize);
+    const bench_mbedtls = if (bench_optimize == optimize) mbedtls_build else addMbedtls(b, target, bench_optimize);
+    bench_module.addImport("build_options", build_options_mod);
+    bench_module.addImport("lua_c", lua_c_mod);
+    bench_module.linkLibrary(bench_lua);
+    bench_module.addImport("mbedtls_c", bench_mbedtls.headers);
+    bench_module.linkLibrary(bench_mbedtls.library);
     const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = bench_module });
     const run_bench = b.addRunArtifact(bench_exe);
     run_bench.setCwd(b.path("."));
@@ -171,6 +164,22 @@ pub fn build(b: *std.Build) void {
     }
     run_bench.addPassthruArgs();
     b.step("bench", "Run the benchmarks").dependOn(&run_bench.step);
+}
+
+fn addLua(
+    b: *std.Build,
+    lua: *std.Build.Dependency,
+    target: std.Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+) *std.Build.Step.Compile {
+    const module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+    module.addCSourceFiles(.{
+        .root = lua.path("src"),
+        .files = &lua_sources,
+        // No LUA_USE_DLOPEN: jig does not load C modules.
+        .flags = &.{ "-std=c99", "-DLUA_USE_POSIX" },
+    });
+    return b.addLibrary(.{ .name = "lua", .root_module = module });
 }
 
 /// Registers every file under `dir` as a `run` input and marks each directory

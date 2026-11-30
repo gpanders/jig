@@ -7,11 +7,13 @@ const http = @import("../src/providers/http.zig");
 const chat_completions = @import("../src/providers/chat_completions.zig");
 const anthropic_messages = @import("../src/providers/anthropic_messages.zig");
 const Journal = @import("../src/Journal.zig");
+const extension = @import("../src/extension.zig");
 const markdown = @import("../src/tui/markdown.zig");
 const models = @import("../src/models.zig");
 const prompt = @import("../src/prompt.zig");
 const protocol = @import("../src/protocol.zig");
 const provider = @import("../src/provider.zig");
+const registry = @import("../src/registry.zig");
 const tools = @import("../src/tools.zig");
 const wire = @import("../src/wire.zig");
 
@@ -405,4 +407,88 @@ fn removeFixtureDir(h: *Harness, dir: std.Io.Dir) void {
     // A fixture that cannot be removed is not worth failing a benchmark over.
     // ziglint-ignore: Z026
     std.Io.Dir.cwd().deleteTree(h.io, fixture_dir) catch {};
+}
+
+pub fn beforeRequestNoHooks(h: *Harness) !Result {
+    return beforeRequestBench(h, 50, "");
+}
+
+pub fn beforeRequestOneHook10(h: *Harness) !Result {
+    return beforeRequestBench(h, 10, "jig.on('before_request', function(_, _) end)");
+}
+
+pub fn beforeRequestOneHook50(h: *Harness) !Result {
+    return beforeRequestBench(h, 50, "jig.on('before_request', function(_, _) end)");
+}
+
+pub fn beforeRequestFiveHooks50(h: *Harness) !Result {
+    return beforeRequestBench(
+        h,
+        50,
+        \\jig.on('before_request', function(_, _) end)
+        \\jig.on('before_request', function(_, _) end)
+        \\jig.on('before_request', function(_, event) event.tools.tool_0.description = 'Edited.' end)
+        \\jig.on('before_request', function(_, event) table.insert(event.prompt.jig, 'Note.') end)
+        \\jig.on('before_request', function(_, _) end)
+    );
+}
+
+const BeforeBench = struct {
+    h: *Harness,
+    reg: registry.Registry,
+    sections: []const prompt.Section,
+    offered: tools.Set,
+};
+
+fn beforeRequestBench(h: *Harness, count: usize, script: []const u8) !Result {
+    var setup: std.heap.ArenaAllocator = .init(h.setup);
+    defer setup.deinit();
+    const arena = setup.allocator();
+
+    var builder: registry.Registry.Builder = try .init(arena);
+    const host = try extension.Host.create(h.setup, h.io, &builder, .{});
+    defer host.destroy();
+
+    if (script.len > 0) try host.loadSource(script, "bench.lua");
+    host.freezeRegistration();
+
+    var big_schema: std.ArrayList(u8) = .empty;
+    try big_schema.appendSlice(arena, "{\"type\":\"object\",\"properties\":{");
+    for (0..16) |field| {
+        if (field > 0) try big_schema.append(arena, ',');
+        try big_schema.print(
+            arena,
+            "\"field_{d}\":{{\"type\":\"string\",\"description\":\"property number {d} description\"}}",
+            .{ field, field },
+        );
+    }
+    try big_schema.appendSlice(arena, "}}");
+
+    const names = try arena.alloc([]const u8, count);
+    const defs = try arena.alloc(tools.Definition, count);
+    for (0..count) |i| {
+        names[i] = try arena.print("tool_{d}", .{i});
+        defs[i] = .{
+            .description = "A benchmark tool.",
+            .parameters_json = big_schema.items,
+            .prompt = &.{"Use when needed."},
+        };
+    }
+    const offered: tools.Set = try .init(arena, names, defs);
+    const lines = try arena.dupe([]const u8, &.{"You are a helpful assistant."});
+    const sections = try arena.dupe(prompt.Section, &.{.{ .name = "jig", .lines = lines }});
+
+    var ctx: BeforeBench = .{
+        .h = h,
+        .reg = builder.registry(),
+        .sections = sections,
+        .offered = offered,
+    };
+    return h.measure(&ctx, beforeRequestRun);
+}
+
+fn beforeRequestRun(ctx: *BeforeBench) !void {
+    var arena: std.heap.ArenaAllocator = .init(ctx.h.allocator());
+    defer arena.deinit();
+    _ = ctx.reg.beforeRequest(arena.allocator(), .{ .sections = ctx.sections, .tools = ctx.offered }, null);
 }
