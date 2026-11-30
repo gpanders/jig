@@ -598,17 +598,17 @@ pub fn replay(comptime Parser: type, recorder: *Recorder, events: []const u8) pr
     var parser: Parser = .init(testing.allocator, &diagnostics);
     defer parser.deinit();
     const out = recorder.sink();
-    try feed(&parser, out, events);
+    try feed(testing.allocator, &parser, out, events);
     return parser.end(out);
 }
 
 /// Feeds the events of the event stream `events` to `parser` until one ends the reply.
-pub fn feed(parser: anytype, out: provider.StreamSink, events: []const u8) provider.StreamError!void {
+pub fn feed(gpa: Allocator, parser: anytype, out: provider.StreamSink, events: []const u8) provider.StreamError!void {
     var reader: std.Io.Reader = .fixed(events);
     var framing: sse.Events = .{};
-    defer framing.deinit(testing.allocator);
+    defer framing.deinit(gpa);
     while (framing.next(
-        testing.allocator,
+        gpa,
         &reader,
     ) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Provider) |data| {
         if (data.len > 0 and try parser.apply(data, out)) return;
@@ -643,7 +643,12 @@ pub const Recorder = struct {
     usage_reports: usize = 0,
     state: ?provider.State = null,
     /// Set when the first text arrives.
-    abort: ?*Latch = null,
+    abort: ?Abort = null,
+
+    pub const Abort = struct {
+        latch: *Latch,
+        io: std.Io,
+    };
 
     pub fn deinit(self: *Recorder) void {
         self.text.deinit(self.gpa);
@@ -679,9 +684,7 @@ pub const Recorder = struct {
     fn onText(ctx: *anyopaque, delta: []const u8) void {
         const self: *Recorder = @ptrCast(@alignCast(ctx));
         self.text.appendSlice(self.gpa, delta) catch unreachable;
-        if (self.abort) |abort| {
-            abort.set(testing.io);
-        }
+        if (self.abort) |abort| abort.latch.set(abort.io);
     }
 
     fn onThinking(ctx: *anyopaque, delta: []const u8) void {
@@ -749,9 +752,7 @@ const TestServer = struct {
         var read_buffer: [4096]u8 = undefined;
         var reader = connection.reader(testing.io, &read_buffer);
         try readRequest(&reader.interface, &self.request);
-        if (self.abort) |abort| {
-            abort.set(testing.io);
-        }
+        if (self.abort) |abort| abort.set(testing.io);
         try reply(connection, self.response);
         if (self.stall) {
             try testing.io.sleep(.fromSeconds(10), .awake);
@@ -1290,7 +1291,7 @@ test "an abort ends a stream that the server keeps open" {
     , true);
     defer server.deinit();
     var abort: Latch = .{};
-    var recorder: Recorder = .{ .gpa = testing.allocator, .abort = &abort };
+    var recorder: Recorder = .{ .gpa = testing.allocator, .abort = .{ .latch = &abort, .io = testing.io } };
     defer recorder.deinit();
     var diagnostics: Diagnostics = .{};
 
@@ -1312,7 +1313,7 @@ test "an abort stops the events that are already buffered and the calls at the e
     , false);
     defer server.deinit();
     var abort: Latch = .{};
-    var recorder: Recorder = .{ .gpa = testing.allocator, .abort = &abort };
+    var recorder: Recorder = .{ .gpa = testing.allocator, .abort = .{ .latch = &abort, .io = testing.io } };
     defer recorder.deinit();
     var diagnostics: Diagnostics = .{};
 
@@ -1388,7 +1389,7 @@ test "an aborted stream reports the usage it received" {
     , true);
     defer server.deinit();
     var abort: Latch = .{};
-    var recorder: Recorder = .{ .gpa = testing.allocator, .abort = &abort };
+    var recorder: Recorder = .{ .gpa = testing.allocator, .abort = .{ .latch = &abort, .io = testing.io } };
     defer recorder.deinit();
     var diagnostics: Diagnostics = .{};
 

@@ -1049,7 +1049,7 @@ fn chainedReply(recorder: *Recorder, chain: *const Chain, events: []const u8) !?
     var parser: Parser = .init(testing.allocator, &diagnostics);
     defer parser.deinit();
     parser.chain = chain;
-    try http.feed(&parser, recorder.sink(), events);
+    try http.feed(testing.allocator, &parser, recorder.sink(), events);
     _ = try parser.end(recorder.sink());
     var state = recorder.state orelse return null;
     state.model = "fake/claude";

@@ -801,7 +801,7 @@ test "error events, a skipped tool call index and a chunk that is not JSON are e
         defer parser.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        try testing.expectError(error.Provider, http.feed(&parser, recorder.sink(), events));
+        try testing.expectError(error.Provider, http.feed(testing.allocator, &parser, recorder.sink(), events));
         try testing.expect(diagnostics.message().len > 0);
     }
 }

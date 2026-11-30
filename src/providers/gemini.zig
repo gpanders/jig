@@ -809,7 +809,7 @@ test "error events, a call without a name and a chunk that is not JSON are error
         defer parser.deinit();
         var recorder: Recorder = .{ .gpa = testing.allocator };
         defer recorder.deinit();
-        try testing.expectError(error.Provider, http.feed(&parser, recorder.sink(), events));
+        try testing.expectError(error.Provider, http.feed(testing.allocator, &parser, recorder.sink(), events));
         try testing.expect(diagnostics.message().len > 0);
     }
 }
