@@ -63,6 +63,8 @@ pub const Client = struct {
     ssl_cert_file: ?[]const u8 = null,
     /// Optional caller-owned trust store. Overrides `ssl_cert_file` and OS roots when set.
     custom_trust: ?*const tls.TrustStore = null,
+    /// Idle connections older than this are closed instead of reused.
+    max_idle_age: Io.Duration = .fromSeconds(60),
 
     trust_mutex: Io.Mutex = .init,
     owned_trust: ?*tls.TrustStore = null,
@@ -129,6 +131,7 @@ pub const Client = struct {
         return .{
             .client = self,
             .connection = conn,
+            .reused = conn.reused,
             .method = method,
             .uri = uri,
             .content_type = options.content_type,
@@ -183,8 +186,11 @@ pub const Client = struct {
         try self.pool_mutex.lock(self.io);
         defer self.pool_mutex.unlock(self.io);
 
+        self.evictExpired(Io.Clock.awake.now(self.io));
+
         var next = self.free.last;
-        while (next) |node| : (next = node.prev) {
+        while (next) |node| {
+            next = node.prev;
             const conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
             if (conn.protocol != protocol) continue;
             if (conn.port != port) continue;
@@ -192,10 +198,26 @@ pub const Client = struct {
 
             self.free.remove(&conn.pool_node);
             self.free_len -= 1;
+            if (probeConnection(conn) != .alive) {
+                conn.destroy(self.io);
+                continue;
+            }
+            conn.reused = true;
             self.used_count += 1;
             return conn;
         }
         return null;
+    }
+
+    /// Evicts idle connections past `max_idle_age`. Caller must hold `pool_mutex`.
+    fn evictExpired(self: *Client, now: Io.Timestamp) void {
+        while (self.free.first) |node| {
+            const conn: *Connection = @alignCast(@fieldParentPtr("pool_node", node));
+            if (conn.idle_since.durationTo(now).nanoseconds < self.max_idle_age.nanoseconds) break;
+            self.free.remove(&conn.pool_node);
+            self.free_len -= 1;
+            conn.destroy(self.io);
+        }
     }
 
     fn releaseConnection(self: *Client, conn: *Connection) void {
@@ -212,6 +234,7 @@ pub const Client = struct {
             self.free_len -= 1;
             oldest.destroy(self.io);
         }
+        conn.idle_since = Io.Clock.awake.now(self.io);
         self.free.append(&conn.pool_node);
         self.free_len += 1;
     }
@@ -242,16 +265,49 @@ fn configureTcpSocket(fd: std.c.fd_t) void {
     }
 }
 
+const ProbeResult = enum {
+    alive,
+    buffered_data,
+    eof,
+    unexpected_data,
+    socket_error,
+};
+
+/// Non-blocking liveness check for an idle pooled connection. Any buffered
+/// bytes, EOF, unread kernel bytes (such as a server TLS close_notify), or
+/// socket error marks the connection stale so a fresh one is dialed.
+fn probeConnection(conn: *const Connection) ProbeResult {
+    if (conn.stream_reader.interface.bufferedLen() > 0) return .buffered_data;
+    if (conn.protocol == .tls) {
+        const tc: *const TlsConn = @alignCast(@fieldParentPtr("connection", conn));
+        if (tc.tls_stream.reader.bufferedLen() > 0) return .buffered_data;
+    }
+    const fd = conn.stream_reader.stream.socket.handle;
+    var byte: [1]u8 = undefined;
+    while (true) {
+        const rc = std.c.recv(fd, &byte, byte.len, std.c.MSG.PEEK | std.c.MSG.DONTWAIT);
+        if (rc == 0) return .eof;
+        if (rc > 0) return .unexpected_data;
+        switch (std.posix.errno(rc)) {
+            .INTR => continue,
+            .AGAIN => return .alive,
+            else => return .socket_error,
+        }
+    }
+}
+
 pub const Connection = struct {
     client: *Client,
     stream_reader: Io.net.Stream.Reader,
     stream_writer: Io.net.Stream.Writer,
     pool_node: std.DoublyLinkedList.Node = .{},
+    idle_since: Io.Timestamp = .zero,
     port: u16,
     host_buf: [HostName.max_len]u8,
     host_len: u16,
     protocol: Protocol,
     closing: bool = false,
+    reused: bool = false,
 
     pub fn host(self: *const Connection) HostName {
         return .{ .bytes = self.host_buf[0..self.host_len] };
@@ -418,6 +474,7 @@ const TlsConn = struct {
 pub const Request = struct {
     client: *Client,
     connection: ?*Connection,
+    reused: bool = false,
     method: Method,
     uri: Uri,
     content_type: ?[]const u8,
@@ -1290,5 +1347,278 @@ test "http.Client sets TCP keepalive and outbound retransmit timeout on connecti
     const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
     defer testing.allocator.free(body);
     try testing.expectEqualStrings("ok", body);
+    try task.await(io);
+}
+
+test "http.Client evicts server-closed idle connection before reuse" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(l: *Io.net.Server, io_arg: Io, accepted: *u32, first_closed: *Io.Event) !void {
+            {
+                var conn = try l.accept(io_arg);
+                accepted.* += 1;
+                var r_buf: [512]u8 = undefined;
+                var sr = conn.reader(io_arg, &r_buf);
+                _ = try sr.interface.discardDelimiterInclusive('\n');
+                var w_buf: [256]u8 = undefined;
+                var sw = conn.writer(io_arg, &w_buf);
+                try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
+                try sw.interface.flush();
+                conn.close(io_arg);
+                first_closed.set(io_arg);
+            }
+            {
+                var conn = try l.accept(io_arg);
+                defer conn.close(io_arg);
+                accepted.* += 1;
+                var r_buf: [512]u8 = undefined;
+                var sr = conn.reader(io_arg, &r_buf);
+                _ = try sr.interface.discardDelimiterInclusive('\n');
+                var w_buf: [256]u8 = undefined;
+                var sw = conn.writer(io_arg, &w_buf);
+                try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
+                try sw.interface.flush();
+            }
+        }
+    };
+
+    var accepted: u32 = 0;
+    var first_closed: Io.Event = .unset;
+    var task = try io.concurrent(Server.run, .{ &listener, io, &accepted, &first_closed });
+    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+
+    var client: Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{port});
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("one", body);
+    }
+
+    try first_closed.wait(io);
+    // Wait until the loopback FIN arrives in the client socket buffer.
+    const pooled: *Connection = @alignCast(@fieldParentPtr("pool_node", client.free.last.?));
+    const fd = pooled.stream_reader.stream.socket.handle;
+    const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(2));
+    while (Io.Clock.awake.now(io).compare(.lt, deadline)) {
+        var byte: [1]u8 = undefined;
+        if (std.c.recv(fd, &byte, 1, std.c.MSG.PEEK | std.c.MSG.DONTWAIT) == 0) break;
+        try Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("two", body);
+    }
+    try testing.expectEqual(@as(u32, 2), accepted);
+    try task.await(io);
+}
+
+test "http.Client evicts pooled TLS connection after server sends close_notify" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(
+            l: *Io.net.Server,
+            io_arg: Io,
+            accepted: *u32,
+            notified: *Io.Event,
+            done: *Io.Event,
+        ) !void {
+            var conn1 = try l.accept(io_arg);
+            defer conn1.close(io_arg);
+            accepted.* += 1;
+            {
+                var r_buf: [4096]u8 = undefined;
+                var w_buf: [4096]u8 = undefined;
+                var sr = conn1.reader(io_arg, &r_buf);
+                var sw = conn1.writer(io_arg, &w_buf);
+                var rx: [tls.bio_buffer_len]u8 = undefined;
+                var tx: [tls.bio_buffer_len]u8 = undefined;
+                var srv: tls.TestServer = undefined;
+                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem, &rx, &tx);
+                defer srv.deinit();
+                try srv.accept(&sr.interface, &sw.interface);
+                var req_buf: [512]u8 = undefined;
+                var got: usize = 0;
+                while (std.mem.find(u8, req_buf[0..got], "\r\n\r\n") == null) {
+                    const n = try srv.readSome(&sr.interface, &sw.interface, req_buf[got..]);
+                    if (n == 0) break;
+                    got += n;
+                }
+                try srv.writeAll(&sw.interface, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
+                // Send close_notify while keeping TCP open (no FIN yet).
+                try srv.closeNotify(&sw.interface);
+                notified.set(io_arg);
+            }
+            {
+                var conn2 = try l.accept(io_arg);
+                defer conn2.close(io_arg);
+                accepted.* += 1;
+                var r_buf: [4096]u8 = undefined;
+                var w_buf: [4096]u8 = undefined;
+                var sr = conn2.reader(io_arg, &r_buf);
+                var sw = conn2.writer(io_arg, &w_buf);
+                var rx: [tls.bio_buffer_len]u8 = undefined;
+                var tx: [tls.bio_buffer_len]u8 = undefined;
+                var srv: tls.TestServer = undefined;
+                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem, &rx, &tx);
+                defer srv.deinit();
+                try srv.accept(&sr.interface, &sw.interface);
+                var req_buf: [512]u8 = undefined;
+                var got: usize = 0;
+                while (std.mem.find(u8, req_buf[0..got], "\r\n\r\n") == null) {
+                    const n = try srv.readSome(&sr.interface, &sw.interface, req_buf[got..]);
+                    if (n == 0) break;
+                    got += n;
+                }
+                try srv.writeAll(&sw.interface, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
+                try srv.closeNotify(&sw.interface);
+            }
+            try done.wait(io_arg);
+        }
+    };
+
+    var accepted: u32 = 0;
+    var notified: Io.Event = .unset;
+    var done: Io.Event = .unset;
+    var task = try io.concurrent(Server.run, .{ &listener, io, &accepted, &notified, &done });
+    defer {
+        done.set(io);
+        task.cancel(io) catch {}; // ziglint-ignore: Z026
+    }
+
+    var trust: tls.TrustStore = undefined;
+    try trust.initPem(tls.test_p521_root_pem);
+    defer trust.deinit(testing.allocator);
+
+    var client: Client = .{ .allocator = testing.allocator, .io = io, .custom_trust = &trust };
+    defer client.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://localhost:{d}/", .{port});
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("one", body);
+    }
+
+    try notified.wait(io);
+    const pooled: *Connection = @alignCast(@fieldParentPtr("pool_node", client.free.last.?));
+    const fd = pooled.stream_reader.stream.socket.handle;
+    const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(2));
+    while (Io.Clock.awake.now(io).compare(.lt, deadline)) {
+        var byte: [1]u8 = undefined;
+        if (std.c.recv(fd, &byte, 1, std.c.MSG.PEEK | std.c.MSG.DONTWAIT) > 0) break;
+        try Io.sleep(io, .fromMilliseconds(1), .awake);
+    }
+
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("two", body);
+    }
+    try testing.expectEqual(@as(u32, 2), accepted);
+    done.set(io);
+    try task.await(io);
+}
+
+test "http.Client evicts pooled connections past max_idle_age" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(l: *Io.net.Server, io_arg: Io, accepted: *u32) !void {
+            for ([_][]const u8{ "one", "two" }) |payload| {
+                var conn = try l.accept(io_arg);
+                defer conn.close(io_arg);
+                accepted.* += 1;
+                var r_buf: [512]u8 = undefined;
+                var sr = conn.reader(io_arg, &r_buf);
+                _ = try sr.interface.discardDelimiterInclusive('\n');
+                var w_buf: [256]u8 = undefined;
+                var sw = conn.writer(io_arg, &w_buf);
+                try sw.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ payload.len, payload });
+                try sw.interface.flush();
+            }
+        }
+    };
+
+    var accepted: u32 = 0;
+    var task = try io.concurrent(Server.run, .{ &listener, io, &accepted });
+    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+
+    var client: Client = .{
+        .allocator = testing.allocator,
+        .io = io,
+        .max_idle_age = .fromMilliseconds(15),
+    };
+    defer client.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{port});
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try testing.expect(!req.reused);
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("one", body);
+    }
+
+    try Io.sleep(io, .fromMilliseconds(25), .awake);
+
+    {
+        var req = try client.request(.GET, try Uri.parse(url), .{});
+        defer req.deinit();
+        try testing.expect(!req.reused);
+        try req.sendBodiless();
+        var resp = try req.receiveHead();
+        var transfer: [64]u8 = undefined;
+        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
+        defer testing.allocator.free(body);
+        try testing.expectEqualStrings("two", body);
+    }
+    try testing.expectEqual(@as(u32, 2), accepted);
+    try testing.expectEqual(@as(u32, 1), client.free_len);
     try task.await(io);
 }
