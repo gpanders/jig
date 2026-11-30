@@ -374,6 +374,8 @@ When session saving is active, Jig writes each subagent's conversation to `<sess
 
 `jig.paths` provides five read-only directory and file paths: `config`, `sessions`, `program`, `docs`, and `data`. `data` is `$XDG_DATA_HOME/jig` (default: `~/.local/share/jig`), where extensions can keep their own data. Any path Jig cannot determine is `nil`.
 
+`jig.project.root` is the root of the project where Jig started. The [`project` hooks](tools-and-hooks.md#project) find it. Without one, it is the directory where Jig started.
+
 For Lua language server completion and type checking, add the installed `types` directory and Lua module directory to `~/.config/jig/.luarc.json` using absolute paths:
 
 ```json

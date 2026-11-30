@@ -96,6 +96,9 @@ function jig.tool(tool) end
 ---@field old string The directory it left, an absolute path.
 ---@field new string The directory it moved to, an absolute path.
 
+---@class jig.event.Project The directory to find the project of.
+---@field dir string An absolute path.
+
 ---Adds a hook during init. Hooks run in registration order. Mutate `event` to
 ---change the outcome; each hook gets the changes from earlier hooks.
 ---
@@ -118,6 +121,9 @@ function jig.tool(tool) end
 ---`ui_attach` runs when a UI attaches and can change `event.options`.
 ---`change_directory` runs after an agent moves to another directory with the
 ---cd tool, or after a UI moves the root agent.
+---`project` runs once after init.lua, with the directory where Jig started. It
+---returns the absolute root of the directory's project, or nil to let the next
+---hook answer. The first root wins. Without one, the root is the directory.
 ---@overload fun(event: "before_request", hook: fun(ctx: jig.Context, event: jig.event.BeforeRequest))
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Dialog)?)
 ---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, event: jig.event.ToolResult))
@@ -126,7 +132,8 @@ function jig.tool(tool) end
 ---@overload fun(event: "run_end", hook: fun(ctx: jig.Context, event: jig.event.RunEnd))
 ---@overload fun(event: "ui_attach", hook: fun(ctx: jig.Context, event: jig.event.UiAttach))
 ---@overload fun(event: "change_directory", hook: fun(ctx: jig.Context, event: jig.event.ChangeDirectory))
----@param event "before_request"|"tool_call"|"tool_result"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"
+---@overload fun(event: "project", hook: fun(ctx: jig.Context, event: jig.event.Project): string?)
+---@param event "before_request"|"tool_call"|"tool_result"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"|"project"
 ---@param hook function
 function jig.on(event, hook) end
 
@@ -483,6 +490,13 @@ function jig.bindings() end
 ---Paths used by Jig, useful in sandbox rules.
 ---@type jig.Paths
 jig.paths = {}
+
+---@class jig.Project The project of the directory where Jig started.
+---@field root string The project's root directory, from the `project` hooks.
+
+---The project of the directory where Jig started. Set after init.lua runs.
+---@type jig.Project
+jig.project = {}
 
 ---@class jig.ToolAnnotations Semantic hints about a tool's effects (for example, from MCP `annotations`). Unspecified fields are nil.
 ---@field title? string

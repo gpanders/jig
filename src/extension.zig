@@ -502,6 +502,25 @@ pub const Host = struct {
         }
     };
 
+    /// Sets `jig.project.root` to `root`.
+    pub fn setProject(self: *Host, root: []const u8) error{OutOfMemory}!void {
+        var request: ProjectRequest = .{ .root = root };
+        try self.runSetUp(ProjectRequest, ProjectRequest.body, &request);
+    }
+
+    const ProjectRequest = struct {
+        root: []const u8,
+
+        fn body(vm: *lua.Vm, self: *ProjectRequest) void {
+            const state = vm.state;
+            _ = c.lua_getglobal(state, "jig");
+            c.lua_createtable(state, 0, 1);
+            setString(state, "root", self.root);
+            c.lua_setfield(state, -2, "project");
+            c.lua_settop(state, 0);
+        }
+    };
+
     /// The files and places where every agent finds its resources.
     pub const Resources = struct {
         /// The names of context files.
@@ -1692,6 +1711,16 @@ pub const Host = struct {
     }
 
     /// Shows one line to the user: at once when the core runs.
+    /// Shows the notices it gets as `showLine` does.
+    pub fn notifier(self: *Host) tools.Notify {
+        return .{ .ctx = self, .send = sendLine };
+    }
+
+    fn sendLine(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        self.showLine(level, text);
+    }
+
     pub fn showLine(self: *Host, level: tools.Notify.Level, text: []const u8) void {
         if (self.sink) |sink| {
             sink.send(sink.ctx, level, text);
@@ -3364,6 +3393,7 @@ const events = [_][:0]const u8{
     "run_end",
     "ui_attach",
     "change_directory",
+    "project",
 };
 
 const LuaHook = struct {
@@ -3381,7 +3411,10 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         state,
         1,
         null,
-        &[_:null][*c]const u8{ events[0], events[1], events[2], events[3], events[4], events[5], events[6], events[7] },
+        &[_:null][*c]const u8{
+            events[0], events[1], events[2], events[3], events[4],
+            events[5], events[6], events[7], events[8],
+        },
     );
     c.luaL_checktype(state, 2, c.LUA_TFUNCTION);
 
@@ -3402,7 +3435,8 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         4 => hook.before_run_end = beforeRunEnd,
         5 => hook.run_end = runEnd,
         6 => hook.ui_attach = attachUi,
-        else => hook.change_directory = changedDirectory,
+        7 => hook.change_directory = changedDirectory,
+        else => hook.project = resolveProject,
     }
     builder.hook(hook) catch outOfMemory(state);
     return 0;
@@ -3799,6 +3833,7 @@ const HookRun = struct {
     result: ?*tools.Result = null,
     ui: ?*registry.Ui = null,
     change_directory: ?registry.DirectoryChange = null,
+    dir: ?[]const u8 = null,
     reason: ?[]const u8 = null,
     wait: ?u32 = null,
     answered: Io.Event = .unset,
@@ -4036,6 +4071,22 @@ const HookRun = struct {
     }
 
     fn emptyFinish(_: *HookRun, _: State, _: c_int) void {}
+
+    fn projectStart(self: *HookRun, state: State) u16 {
+        self.function(state);
+        c.lua_createtable(state, 0, 1);
+        setString(state, "dir", self.dir.?);
+        return 2;
+    }
+
+    /// Keeps a returned absolute path as the project's root.
+    fn projectFinish(self: *HookRun, state: State, results: c_int) void {
+        keepFirst(state, results);
+        if (c.lua_type(state, -1) <= c.LUA_TNIL) return;
+        const root = lua.string(state, -1) orelse lua.raise(state, "the project root must be a string", .{});
+        if (!Io.Dir.path.isAbsolute(root)) lua.raise(state, "the project root must be absolute: {s}", .{root});
+        self.reason = self.dupe(state, root);
+    }
 
     fn changeDirectoryStart(self: *HookRun, state: State) u16 {
         const change = self.change_directory.?;
@@ -4337,6 +4388,22 @@ fn changedDirectory(
         .change_directory = change,
     };
     try run.run(HookRun.changeDirectoryStart, HookRun.emptyFinish);
+}
+
+fn resolveProject(
+    ctx: ?*anyopaque,
+    arena: Allocator,
+    dir: []const u8,
+    diagnostics: *registry.Diagnostics,
+) anyerror!?[]const u8 {
+    var run: HookRun = .{
+        .hook = @ptrCast(@alignCast(ctx.?)),
+        .arena = arena,
+        .diagnostics = diagnostics,
+        .dir = dir,
+    };
+    try run.run(HookRun.projectStart, HookRun.projectFinish);
+    return run.reason;
 }
 
 fn notify(state_or_null: ?State) callconv(.c) c_int {
@@ -7116,6 +7183,81 @@ test "ctx.agent is a copy of the agent of the call" {
     const scout: agents.Definition = .{ .name = "scout", .description = "Looks.", .without = &.{ "bash", "agent" } };
     t.dir.metadata = .{ .agent = &scout };
     try testing.expectEqualStrings("nil bash,agent", t.call("removed", "{}").text);
+}
+
+test "the project hooks give the first root that a hook returns, or else the directory itself" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const arena = t.dir.arena();
+    try testing.expectEqualStrings("/w/sub", t.builder.registry().project(arena, "/w/sub", null));
+
+    try t.loadClean(
+        \\jig.on("project", function(_, event) seen = event.dir end)
+        \\jig.on("project", function() error("broken", 0) end)
+        \\jig.on("project", function() return "relative" end)
+        \\jig.on("project", function(_, event) return jig.fs.path.dirname(event.dir) end)
+        \\jig.on("project", function() return "/other" end)
+    );
+    var notices: Notices = .{};
+    defer notices.deinit();
+    const root = t.builder.registry().project(arena, "/w/sub", notices.sink());
+    try testing.expectEqualStrings("/w", root);
+    try testing.expectEqual(2, notices.lines.items.len);
+    try testing.expect(std.mem.find(u8, notices.lines.items[0].text, "broken") != null);
+    try testing.expect(std.mem.find(u8, notices.lines.items[1].text, "absolute") != null);
+
+    try t.host.setProject(root);
+    try t.host.vm.run(
+        \\assert(seen == "/w/sub", seen)
+        \\assert(jig.project.root == "/w", jig.project.root)
+    , "=test");
+}
+
+test "the example project hooks find the main workspace of jj and the main worktree of git" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const arena = t.dir.arena();
+    // The tests run in the root of the repository.
+    try t.host.setModuleDirs(&.{"examples"});
+    try t.loadClean("require('hooks.project')");
+    const made = t.builder.registry();
+
+    _ = try t.dir.write("main/.jj/repo/store", "");
+    _ = try t.dir.write("main/src/deep/file", "");
+    _ = try t.dir.write("workspace/.jj/repo", "../../main/.jj/repo\n");
+    _ = try t.dir.write("absolute/.jj/repo", try t.dir.path("main/.jj/repo"));
+    const main = try t.dir.path("main");
+    try testing.expectEqualStrings(main, made.project(arena, try t.dir.path("main"), null));
+    try testing.expectEqualStrings(main, made.project(arena, try t.dir.path("main/src/deep"), null));
+    try testing.expectEqualStrings(main, made.project(arena, try t.dir.path("workspace"), null));
+    try testing.expectEqualStrings(main, made.project(arena, try t.dir.path("absolute"), null));
+
+    // The git repository goes outside this repository, which jj finds first.
+    const state = t.host.vm.state;
+    try t.host.vm.run(
+        \\local function git(...)
+        \\  local result = jig.exec({ "git", "-c", "commit.gpgsign=false", "-c", "user.name=t",
+        \\    "-c", "user.email=t@t", ... })
+        \\  return result and result.ok
+        \\end
+        \\base = jig.fs.realpath(assert(jig.fs.tempdir()))
+        \\has_git = git("--version") and git("init", "-q", base .. "/repo")
+        \\  and git("-C", base .. "/repo", "commit", "-q", "--allow-empty", "-m", "first")
+        \\  and git("-C", base .. "/repo", "worktree", "add", "-q", base .. "/tree")
+    , "=test");
+    defer t.host.vm.run("jig.fs.remove(base, { recursive = true })", "=test") catch {};
+    _ = c.lua_getglobal(state, "has_git");
+    const has_git = c.lua_toboolean(state, -1) != 0;
+    _ = c.lua_getglobal(state, "base");
+    const base = try arena.dupe(u8, lua.string(state, -1).?);
+    c.lua_settop(state, 0);
+    if (!has_git) return error.SkipZigTest;
+    const repo = try Io.Dir.path.join(arena, &.{ base, "repo" });
+    const tree = try Io.Dir.path.join(arena, &.{ base, "tree" });
+    try testing.expectEqualStrings(repo, made.project(arena, tree, null));
+    try testing.expectEqualStrings(repo, made.project(arena, repo, null));
 }
 
 test "a change_directory hook gets the old and new directory and the ctx of the agent that moved" {

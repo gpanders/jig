@@ -107,6 +107,15 @@ pub const Hook = struct {
         abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
+    /// Returns the absolute root of the project that holds the absolute
+    /// directory `dir`, or null to pass. The root must live at least as long
+    /// as `arena`.
+    project: ?*const fn (
+        ctx: ?*anyopaque,
+        arena: Allocator,
+        dir: []const u8,
+        diagnostics: *Diagnostics,
+    ) anyerror!?[]const u8 = null,
     /// Mutates attaching UI options. Added slices must live at least as long
     /// as `arena`.
     ui_attach: ?*const fn (
@@ -398,6 +407,21 @@ pub const Registry = struct {
             var diagnostics: Diagnostics = .{};
             on_end(hook.ctx, about, abort, &diagnostics) catch |err| failed(notify, hook, "run_end", err, &diagnostics);
         }
+    }
+
+    /// The root of the project that holds `dir`: the first root that a
+    /// `project` hook returns, or else `dir`.
+    pub fn project(self: *const Registry, arena: Allocator, dir: []const u8, notify: ?tools.Notify) []const u8 {
+        for (self.hooks) |hook| {
+            const resolve = hook.project orelse continue;
+            var diagnostics: Diagnostics = .{};
+            const root = resolve(hook.ctx, arena, dir, &diagnostics) catch |err| {
+                failed(notify, hook, "project", err, &diagnostics);
+                continue;
+            } orelse continue;
+            return root;
+        }
+        return dir;
     }
 
     pub fn hasChangeDirectory(self: *const Registry) bool {

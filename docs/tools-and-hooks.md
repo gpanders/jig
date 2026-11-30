@@ -181,7 +181,7 @@ See `examples/tools/described_bash.lua` and `examples/tools/strict_bash.lua` for
 
 Register hooks with `jig.on(event, fn)` during `init.lua`. Hooks for each event run in registration order.
 
-Every hook is `function(ctx, event)`. `ctx` describes the execution context (see [Callback context](#callback-context)) and must not be modified. `event` holds the hook payload. Mutate `event` to change the outcome. Each hook sees changes from earlier hooks. Only `tool_call` and `before_run_end` use their return values.
+Every hook is `function(ctx, event)`. `ctx` describes the execution context (see [Callback context](#callback-context)) and must not be modified. `event` holds the hook payload. Mutate `event` to change the outcome. Each hook sees changes from earlier hooks. Only `tool_call`, `before_run_end`, and `project` use their return values.
 
 | Event | `event` | To change the outcome |
 | --- | --- | --- |
@@ -193,6 +193,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `run_end` | Empty | None. |
 | `ui_attach` | `name`, `options` | Change `options`. |
 | `change_directory` | `old`, `new` | None. |
+| `project` | `dir` | Return the project's root. |
 
 ### `before_request`
 
@@ -297,6 +298,14 @@ jig.on("change_directory", function(ctx, event)
   jig.notify(ctx.agent.id .. " works in " .. event.new)
 end)
 ```
+
+### `project`
+
+Finds the root of the project that holds a directory. Jig itself knows no version control system, so hooks give the root. The hooks run once after `init.lua`, with `event.dir` set to the absolute path of the directory where Jig started. A hook returns an absolute path, or `nil` to let the next hook answer. The first path wins. If no hook returns a path, the root is `event.dir`. A hook that raises an error or returns a relative path emits a notice and counts as `nil`. The hooks do not run again when an agent changes directory.
+
+`jig.project.root` holds the result. The hooks may call `jig.exec` and `jig.fs`.
+
+[examples/hooks/project.lua](../examples/hooks/project.lua) finds the main workspace of a jj repository and the main worktree of a git repository.
 
 ### Hook errors and interrupts
 
