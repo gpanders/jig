@@ -579,7 +579,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
         }
     }
     const system = try system_prompt.render(arena, try system_prompt.withTools(arena, shown.sections, prompted));
-    return .{ .system = system, .tools = direct, .offered = shown.tools };
+    return .{ .system = system, .tools = direct, .offered = shown.tools, .events = shown.events };
 }
 
 /// One run's model check, prompt, reply and compaction. `execute` reads and
@@ -604,13 +604,15 @@ pub const RunContext = struct {
     retrying: bool = false,
 };
 
-/// The system prompt and the tools of a request.
+/// The system prompt, tools, and ephemeral events of a request.
 pub const Prompt = struct {
     system: []const u8 = "",
     /// Direct tools sent to the model provider (`visibility.inDirect()`).
     tools: tools.Set = .empty,
     /// All tools surviving `before_request` hooks, including codemode-only tools.
     offered: tools.Set = .empty,
+    /// Ephemeral events appended at the tail of this request only.
+    events: []const provider.Event = &.{},
 };
 
 pub const Summarized = struct {
@@ -762,11 +764,20 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
         .clear_retry = ctx.retrying and self.isRoot(),
     };
     const stream = &ctx.stream.?;
+    const history_messages = self.history.items(.message);
+    const messages = if (ctx.prompt.events.len == 0)
+        history_messages
+    else blk: {
+        const joined = try stream.arena.allocator().alloc(Message, history_messages.len + ctx.prompt.events.len);
+        @memcpy(joined[0..history_messages.len], history_messages);
+        for (joined[history_messages.len..], ctx.prompt.events) |*dst, ev| dst.* = .{ .event = ev };
+        break :blk joined;
+    };
     const span = trace.begin("agent.reply");
     const reply = core.providerOf(now.entry).?.stream(
         .{
             .system = ctx.prompt.system,
-            .messages = self.history.items(.message),
+            .messages = messages,
             .tools = ctx.prompt.tools,
             .model = now.entry,
             .level = now.selection.level,
@@ -1512,10 +1523,11 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const messages = try arena.alloc(Message, at + 1);
+    const prompt = try self.buildPrompt(arena, self.metadataWith(writer));
+    const messages = try arena.alloc(Message, at + 1 + prompt.events.len);
     @memcpy(messages[0..at], self.history.items(.message)[0..at]);
     messages[at] = .{ .user = try compaction.request(arena, core.compaction, ctx.instructions) };
-    const prompt = try self.buildPrompt(arena, self.metadataWith(writer));
+    for (messages[at + 1 ..], prompt.events) |*dst, ev| dst.* = .{ .event = ev };
 
     const shows = self.isRoot();
     if (shows) {

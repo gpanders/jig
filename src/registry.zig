@@ -2,6 +2,7 @@
 //! during startup.
 
 const std = @import("std");
+const provider = @import("provider.zig");
 const system_prompt = @import("prompt.zig");
 const tools = @import("tools.zig");
 
@@ -27,13 +28,17 @@ pub const Call = struct {
     abort: ?*const Latch = null,
 };
 
-/// System prompt sections and tool definitions sent on one provider request.
+/// System prompt sections, tool definitions, and ephemeral events sent on one
+/// provider request.
 pub const Prompt = struct {
     /// System prompt sections excluding tool guidelines.
     sections: []const system_prompt.Section,
     /// Tools offered in order. Hooks can remove or edit tool definitions but
     /// cannot add new ones.
     tools: tools.Set = .empty,
+    /// Ephemeral events appended at the tail of this request only. Never stored
+    /// in conversation history or sent to UIs.
+    events: []const provider.Event = &.{},
     run: tools.Context.Metadata = .{},
 };
 

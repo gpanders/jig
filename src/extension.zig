@@ -3841,6 +3841,7 @@ const BeforeState = struct {
     prompt: *registry.Prompt,
     prompt_touched: bool = false,
     tools_touched: bool = false,
+    events_touched: bool = false,
     tools_dirty: bool = false,
     slots: []ToolSlot = &.{},
     box: ?*BeforeBox = null,
@@ -3987,7 +3988,26 @@ fn beforeEventIndex(state_or_null: ?State) callconv(.c) c_int {
         c.lua_rawset(state, 1);
         return 1;
     }
+    if (std.mem.eql(u8, key, "events")) {
+        if (before.events_touched) return 0;
+        before.events_touched = true;
+        pushBeforeEvents(state, before.prompt.events);
+        lua.pushString(state, "events");
+        c.lua_pushvalue(state, -2);
+        c.lua_rawset(state, 1);
+        return 1;
+    }
     return 0;
+}
+
+fn pushBeforeEvents(state: State, items: []const provider.Event) void {
+    c.lua_createtable(state, @intCast(items.len), 0);
+    for (items, 1..) |ev, index| {
+        c.lua_createtable(state, 0, 2);
+        setString(state, "source", ev.source);
+        setString(state, "text", ev.text);
+        c.lua_rawseti(state, -2, @intCast(index));
+    }
 }
 
 fn beforeEventNewIndex(state_or_null: ?State) callconv(.c) c_int {
@@ -3998,6 +4018,8 @@ fn beforeEventNewIndex(state_or_null: ?State) callconv(.c) c_int {
                 before.prompt_touched = true;
             } else if (std.mem.eql(u8, key, "tools")) {
                 before.tools_touched = true;
+            } else if (std.mem.eql(u8, key, "events")) {
+                before.events_touched = true;
             }
         }
     };
@@ -4014,6 +4036,10 @@ fn beforeEventPairs(state_or_null: ?State) callconv(.c) c_int {
         }
         if (!before.tools_touched) {
             _ = c.lua_getfield(state, 1, "tools");
+            c.lua_settop(state, -2);
+        }
+        if (!before.events_touched) {
+            _ = c.lua_getfield(state, 1, "events");
             c.lua_settop(state, -2);
         }
     };
@@ -4240,7 +4266,49 @@ const HookRun = struct {
                 lua.raise(state, "event.tools must be a table", .{});
             }
             prompt.tools = self.readTools(state, before);
+            c.lua_settop(state, 1);
         }
+        if (before.events_touched) {
+            lua.pushString(state, "events");
+            if (c.lua_rawget(state, 1) != c.LUA_TTABLE) {
+                lua.raise(state, "event.events must be a table", .{});
+            }
+            prompt.events = self.readEvents(state, c.lua_gettop(state));
+        }
+    }
+
+    fn readEvents(self: *HookRun, state: State, table: c_int) []const provider.Event {
+        const len = c.lua_rawlen(state, table);
+        if (len == 0) return &.{};
+        const out = self.arena.alloc(provider.Event, len) catch outOfMemory(state);
+        for (out, 1..) |*slot, index| {
+            const kind = c.lua_rawgeti(state, table, @intCast(index));
+            defer c.lua_settop(state, table);
+            switch (kind) {
+                c.LUA_TSTRING => {
+                    slot.* = .{ .source = "hook", .text = utf8Text(state, self.arena, lua.string(state, -1).?) };
+                },
+                c.LUA_TTABLE => {
+                    const entry = c.lua_gettop(state);
+                    if (c.lua_getfield(state, entry, "text") != c.LUA_TSTRING) {
+                        lua.raise(state, "event.events[{d}].text must be a string", .{index});
+                    }
+                    const text = utf8Text(state, self.arena, lua.string(state, -1).?);
+                    c.lua_settop(state, entry);
+                    const source = switch (c.lua_getfield(state, entry, "source")) {
+                        c.LUA_TNIL => "hook",
+                        c.LUA_TSTRING => blk: {
+                            const raw = lua.string(state, -1).?;
+                            break :blk if (raw.len > 0) utf8Text(state, self.arena, raw) else "hook";
+                        },
+                        else => lua.raise(state, "event.events[{d}].source must be a string", .{index}),
+                    };
+                    slot.* = .{ .source = source, .text = text };
+                },
+                else => lua.raise(state, "event.events[{d}] must be a string or a table with text", .{index}),
+            }
+        }
+        return out;
     }
 
     fn cleanup(ctx: *anyopaque) void {
@@ -6249,7 +6317,7 @@ test "lazy before_request event supports pairs, replacements, nil validation, an
         \\jig.on("before_request", function(_, event)
         \\  local event_keys = {}
         \\  for k in pairs(event) do event_keys[k] = true end
-        \\  assert(event_keys.prompt and event_keys.tools)
+        \\  assert(event_keys.prompt and event_keys.tools and event_keys.events)
         \\
         \\  local tool_keys = {}
         \\  for k in pairs(event.tools) do tool_keys[k] = true end
@@ -9204,5 +9272,127 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and subagent
         \\assert(seen.last_view.first_kind == "summary")
         \\assert(seen.since_first.first_id == seen.starts[1].id and seen.since_first.len == seen.last_all.count)
         \\assert(seen.at_first.count == 1 and seen.at_first.len == 1 and seen.at_first.text == "first prompt")
+    , "=test");
+}
+
+test "before_request event.events appends ephemeral events to one request without entering history or UI" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    try t.loadClean(
+        \\calls = 0
+        \\saw_from_first = nil
+        \\events_in_history = nil
+        \\jig.tool { name = "ping", execute = function() return "pong" end }
+        \\jig.on("before_request", function(_, event)
+        \\  calls = calls + 1
+        \\  if calls == 1 then
+        \\    table.insert(event.events, "first note")
+        \\    table.insert(event.events, { source = "nudge", text = "second note" })
+        \\  end
+        \\end)
+        \\jig.on("before_request", function(_, event)
+        \\  if calls == 1 then
+        \\    saw_from_first = #event.events .. ":" .. event.events[1].source .. ":" .. event.events[2].source
+        \\    table.insert(event.events, { text = "third note" })
+        \\  end
+        \\end)
+        \\jig.on("before_request", function(_, event)
+        \\  if calls == 1 then
+        \\    event.events = { 123 }
+        \\  end
+        \\end)
+        \\jig.on("run_end", function(ctx)
+        \\  local _, n = ctx.history({ kind = "event" })
+        \\  events_in_history = n
+        \\end)
+    );
+    const made = t.builder.registry();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    const sid = "20260102T030405-0123abcd";
+    try journal.create(testing.io, tmp.dir, sid, "/work");
+
+    var script: helpers.Scripted = .init(&.{
+        .{ .calls = &.{helpers.toolCall("call-1", "ping", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    });
+    defer script.deinit();
+    var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
+    defer log.deinit();
+    const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+    const core = try Core.init(testing.allocator, testing.io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+        .bindings = &bindings,
+        .base_prompt = "system",
+        .registry = &made,
+        .models = (&model)[0..1],
+        .model = 0,
+        .cwd = "/work",
+        .session_id = sid,
+        .journal = journal,
+    });
+    defer core.deinit();
+    const Reader = struct {
+        fn read(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            at: ?u32,
+            context: bool,
+        ) Host.History.Error!?[]const Journal.Snapshot {
+            const c_ptr: *Core = @ptrCast(@alignCast(ctx));
+            return c_ptr.readHistory(arena, agent, at, context);
+        }
+    };
+    t.host.sink = core.notifier();
+    t.host.abort = &core.tree.root.abort;
+    t.host.history = .{ .ctx = core, .read = Reader.read };
+    try core.start();
+    const link = try core.connect(log.sink(), null);
+    defer link.close();
+
+    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(
+        link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+    );
+    try testing.expect(link.requests().send(.{
+        .id = 2,
+        .method = .{ .submit = .{
+            .agent = try testing.allocator.dupe(u8, sid),
+            .text = try testing.allocator.dupe(u8, "go"),
+        } },
+    }));
+    try log.waitForRunEnds(1);
+
+    // Request 1 gets the 3 events appended at the tail (the 3rd failing hook leaves them intact).
+    const first = script.requests.items[0].messages;
+    try testing.expectEqual(4, first.len);
+    try testing.expectEqualStrings("go", first[0].user);
+    try testing.expectEqualStrings("hook", first[1].event.source);
+    try testing.expectEqualStrings("first note", first[1].event.text);
+    try testing.expectEqualStrings("nudge", first[2].event.source);
+    try testing.expectEqualStrings("second note", first[2].event.text);
+    try testing.expectEqualStrings("hook", first[3].event.source);
+    try testing.expectEqualStrings("third note", first[3].event.text);
+
+    // Request 2 has only user, assistant, tool_result — no ephemeral events carried over.
+    const second = script.requests.items[1].messages;
+    try testing.expectEqual(3, second.len);
+    try testing.expectEqualStrings("pong", second[2].tool_result.text);
+
+    // UI transcript received no event messages, and the journal recorded no event records.
+    for (log.events.items) |msg| try testing.expect(msg != .event);
+    const snap = try journal.snapshot(t.dir.arena());
+    try testing.expect(std.mem.find(u8, snap, "\"type\":\"event\"") == null);
+    try t.host.vm.run(
+        \\assert(saw_from_first == "2:hook:nudge", tostring(saw_from_first))
+        \\assert(events_in_history == 0, tostring(events_in_history))
     , "=test");
 }

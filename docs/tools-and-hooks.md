@@ -188,7 +188,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 
 | Event | `event` | To change the outcome |
 | --- | --- | --- |
-| `before_request` | `prompt`, `tools` | Change `prompt` or `tools`. |
+| `before_request` | `prompt`, `tools`, `events` | Change `prompt`, `tools`, or `events`. |
 | `tool_call` | `name`, `args` | Return a reason or a dialog. |
 | `tool_result` | `call`, `text`, `is_error` | Change `text` or `is_error`. |
 | `run_start` | Empty | None. |
@@ -232,6 +232,14 @@ jig.on("before_request", function(_, event)
     event.prompt.notes = "Keep notes in NOTES.md."
   end
   event.tools.job = nil
+end)
+```
+
+`event.events` is a list of ephemeral events appended at the tail of this request only. Each entry is a string (using source `"hook"`) or `{ source = "...", text = "..." }` (where `source` defaults to `"hook"`). The model receives each entry as `<event source="...">...</event>` after the conversation messages, which preserves the prompt cache. Ephemeral events are not stored in the session journal, do not appear in `ctx.history()`, and are not shown in UI transcripts.
+
+```lua
+jig.on("before_request", function(_, event)
+  table.insert(event.events, { source = "reminder", text = "Keep your reply brief." })
 end)
 ```
 
