@@ -2618,6 +2618,7 @@ test {
     _ = @import("agent/core.zig");
     _ = @import("agent/Outbox.zig");
     _ = @import("agent/Loop.zig");
+    _ = @import("agent/Agent.zig");
     _ = @import("agent/Run.zig");
     _ = @import("child.zig");
     _ = @import("denials.zig");
