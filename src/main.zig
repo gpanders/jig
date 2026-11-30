@@ -478,6 +478,9 @@ const SessionEnv = struct {
     fake: *providers.fake.Fake,
     /// The process working directory, in `arena`.
     cwd: []const u8,
+    /// The long output directory of the tree, which commands may read. In
+    /// `arena`.
+    spill: ?[]const u8 = null,
     arena: std.heap.ArenaAllocator,
     built: std.ArrayList(*Built) = .empty,
 
@@ -485,6 +488,7 @@ const SessionEnv = struct {
         place: Place,
         source: system_prompt.Source,
         kinds: tools.agent.Agents,
+        limits: sandbox.Sandbox,
         arena: std.heap.ArenaAllocator,
     };
 
@@ -534,7 +538,12 @@ const SessionEnv = struct {
         built.source.cwd = owned_cwd;
         built.source.skills = skill_dirs;
         built.source.agents = try agents.section(arena, found.definitions);
-        built.source.sandbox = try arena.dupe(u8, self.prompt_source.sandbox);
+        built.source.sandbox = "";
+        if (try self.limitsFor(arena, owned_cwd, &problems)) |limits| {
+            read.insert(.sandbox_rules);
+            built.limits = limits;
+            built.source.sandbox = try limits.policy.describe(arena);
+        }
         built.kinds = .{ .definitions = found.definitions, .root_agent = found.root };
         const root = found.root;
         built.place = .{
@@ -545,9 +554,40 @@ const SessionEnv = struct {
             .problems = problems.items,
             .model = root.model,
             .level = root.thinking,
+            .sandbox = if (self.limits != null) &built.limits else null,
         };
         self.built.appendAssumeCapacity(built);
         return &built.place;
+    }
+
+    /// The limits of the tools in `cwd`: the rules of `init.lua` with
+    /// relative patterns from `cwd`, and the fixed rules. Null when there
+    /// is no sandbox.
+    fn limitsFor(
+        self: *SessionEnv,
+        arena: std.mem.Allocator,
+        cwd: []const u8,
+        problems: *std.ArrayList(Core.Problem),
+    ) !?sandbox.Sandbox {
+        const base = self.limits orelse return null;
+        const base_places = base.places orelse return null;
+        var places = base_places;
+        places.cwd = cwd;
+        places.closed = try dupeStrings(arena, base_places.closed);
+        places.sealed = try dupeStrings(arena, base_places.sealed);
+        places.readable = if (self.spill) |path| try dupeStrings(arena, &.{path}) else &.{};
+        var rules: std.ArrayList([]const u8) = .empty;
+        var policy = try sandbox.build(arena, self.io, base.specs, places, &rules);
+        for (rules.items) |text| try problems.append(arena, .{ .source = .sandbox_rules, .text = text });
+        policy.shims = base.policy.shims;
+        policy.blocked_exec = try dupeStrings(arena, base.policy.blocked_exec);
+        policy.hidden_sockets = try dupeStrings(arena, base.policy.hidden_sockets);
+        var limits = base.*;
+        limits.policy = policy;
+        limits.cwd = cwd;
+        limits.places = places;
+        limits.profile = if (base.profile.len > 0) try policy.profile(arena) else "";
+        return limits;
     }
 
     fn free(ctx: *anyopaque, place: *Place) void {
@@ -559,8 +599,8 @@ const SessionEnv = struct {
         self.gpa.destroy(built);
     }
 
-    /// Points the process-wide sandbox, shims and working directory at
-    /// `new_cwd`.
+    /// Points the shims and the working directory at `new_cwd`, and lets
+    /// the commands of every place read the tree's long output.
     fn changed(
         ctx: *anyopaque,
         _: []const u8,
@@ -576,33 +616,14 @@ const SessionEnv = struct {
         const owned_cwd = try arena.dupe(u8, if (new_cwd.len > 0) new_cwd else self.cwd);
         var read: std.EnumSet(Core.Problem.Source) = .empty;
         var problems: std.ArrayList(Core.Problem) = .empty;
-
-        var next_policy: ?sandbox.Policy = null;
-        var next_places: sandbox.Places = undefined;
-        var next_profile: [:0]const u8 = "";
-        var next_sandbox_desc: []const u8 = "";
-        if (self.limits) |limits| if (limits.places) |base_places| {
-            next_places = base_places;
-            next_places.cwd = owned_cwd;
-            next_places.closed = try dupeStrings(arena, base_places.closed);
-            next_places.sealed = try dupeStrings(arena, base_places.sealed);
-            next_places.readable = if (spill_path) |path|
-                try arena.dupe([]const u8, &.{try arena.dupe(u8, path)})
-            else
-                &.{};
-            var rules: std.ArrayList([]const u8) = .empty;
-            var policy = try sandbox.build(arena, self.io, limits.specs, next_places, &rules);
-            read.insert(.sandbox_rules);
-            for (rules.items) |text| try problems.append(arena, .{ .source = .sandbox_rules, .text = text });
-            if (self.policies != null) {
-                policy.shims = limits.policy.shims;
-                policy.blocked_exec = try dupeStrings(arena, limits.policy.blocked_exec);
-                policy.hidden_sockets = try dupeStrings(arena, limits.policy.hidden_sockets);
-            }
-            next_profile = if (limits.profile.len > 0) try policy.profile(arena) else "";
-            next_sandbox_desc = try policy.describe(arena);
-            next_policy = policy;
-        };
+        const spill = if (spill_path) |path| try arena.dupe(u8, path) else null;
+        const spill_changed = !std.mem.eql(u8, spill orelse "", self.spill orelse "");
+        self.spill = spill;
+        var here: ?sandbox.Sandbox = null;
+        if (self.limits != null) {
+            here = try self.limitsFor(arena, owned_cwd, &problems);
+            if (here != null) read.insert(.sandbox_rules);
+        }
 
         if (cwd_changed) {
             const dir = try std.Io.Dir.cwd().openDir(self.io, owned_cwd, .{});
@@ -610,18 +631,21 @@ const SessionEnv = struct {
             try std.process.setCurrentDir(self.io, dir);
         }
 
-        if (self.limits) |limits| if (next_policy) |policy| {
-            limits.policy = policy;
-            limits.cwd = owned_cwd;
-            limits.places = next_places;
-            limits.profile = next_profile;
-            if (self.policies) |policies| {
-                policies.update(next_places, policy);
-            }
-            // The sandbox is the same for every place until each place has one.
-            self.prompt_source.sandbox = next_sandbox_desc;
-            for (self.built.items) |built| {
-                built.source.sandbox = try built.arena.allocator().dupe(u8, next_sandbox_desc);
+        if (self.limits) |limits| if (here) |policies_limits| {
+            if (self.policies) |policies| policies.update(policies_limits.places.?, policies_limits.policy);
+            var ignored: std.ArrayList(Core.Problem) = .empty;
+            const first = (try self.limitsFor(arena, limits.cwd, &ignored)).?;
+            limits.policy = first.policy;
+            limits.places = first.places;
+            limits.profile = first.profile;
+            self.prompt_source.sandbox = try first.policy.describe(arena);
+            // Every place lets commands read the tree's long output.
+            if (spill_changed) {
+                for (self.built.items) |built| {
+                    const built_arena = built.arena.allocator();
+                    built.limits = (try self.limitsFor(built_arena, built.place.cwd, &ignored)).?;
+                    built.source.sandbox = try built.limits.policy.describe(built_arena);
+                }
             }
         };
         self.fake.cwd = owned_cwd;
@@ -1397,6 +1421,7 @@ pub fn main(init: std.process.Init) !void {
         .agent_settings = settings.agents,
         .fake = &fake,
         .cwd = cwd,
+        .spill = if (spill) |found| found.path else null,
         .arena = .init(gpa),
     };
     defer session_env.deinit();
@@ -3691,6 +3716,85 @@ test "loadSettings writes init.lua errors" {
     defer err.deinit();
     _ = try loadSettings(testing.allocator, arena, testing.io, &env, temp.root, &err.writer);
     try testing.expectEqualStrings("init.lua:2: stop here\n", err.written());
+}
+
+test "each place limits write and bash to its own directory when the rules allow writes in \".\"" {
+    var temp = try tools.TestDir.init();
+    defer temp.deinit();
+    const arena = temp.arena();
+    const io = testing.io;
+    try temp.tmp.dir.createDirPath(io, "a");
+    try temp.tmp.dir.createDirPath(io, "b");
+    const dir_a = try temp.path("a");
+    const dir_b = try temp.path("b");
+
+    var environ: std.process.Environ.Map = .init(arena);
+    try environ.put("TMPDIR", temp.root);
+    try environ.put("PATH", "/bin:/usr/bin");
+    const runtime: ?shims.Runtime = if (sandbox.supported)
+        try shims.Runtime.create(testing.allocator, arena, io, &environ, try helpers.builtJig(arena))
+    else
+        null;
+    defer if (runtime) |staged| shims.removeRoot(io, staged.root);
+    var problems: std.ArrayList(Core.Problem) = .empty;
+    var shim_set: ?*shims.Shims = null;
+    var limits = (try sandboxFor(testing.allocator, arena, io, .{
+        .cwd = dir_a,
+        .runtime = runtime,
+        .environ = &environ,
+        .specs = &.{.{ .write = .{ .allow = &.{"."} } }},
+    }, &problems, &shim_set)).?;
+    defer if (limits.watch) |watch| watch.stop();
+
+    var context_cache: FileCache = .{ .gpa = testing.allocator };
+    defer context_cache.deinit();
+    var skill_cache: FileCache = .{ .gpa = testing.allocator };
+    defer skill_cache.deinit();
+    var prompt_source: system_prompt.Source = .{
+        .io = io,
+        .cwd = dir_a,
+        .context_cache = &context_cache,
+        .skill_cache = &skill_cache,
+    };
+    var fake: providers.fake.Fake = .{ .io = io, .cwd = dir_a };
+    var session_env: SessionEnv = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .environ = &environ,
+        .limits = &limits,
+        .policies = null,
+        .prompt_source = &prompt_source,
+        .skill_specs = &.{},
+        .agent_dirs = &.{},
+        .agent_settings = &.{},
+        .fake = &fake,
+        .cwd = dir_a,
+        .arena = .init(testing.allocator),
+    };
+    defer session_env.deinit();
+    const places = session_env.builder();
+    const b = try places.build(places.ctx, dir_b);
+    defer places.free(places.ctx, b);
+    try testing.expect(std.mem.find(u8, b.prompt.?.sandbox, dir_b) != null);
+
+    const cases = [_]struct { place: *const sandbox.Sandbox, own: []const u8, other: []const u8 }{
+        .{ .place = &limits, .own = "a", .other = "b" },
+        .{ .place = b.sandbox.?, .own = "b", .other = "a" },
+    };
+    for (cases) |case| {
+        temp.sandbox = case.place;
+        const own = try arena.print("{s}/{s}/from_{s}.txt", .{ temp.root, case.own, case.own });
+        const other = try arena.print("{s}/{s}/from_{s}.txt", .{ temp.root, case.other, case.own });
+        try testing.expect(!temp.call("write", .{ .path = own, .content = "own" }).is_error);
+        try testing.expect(temp.call("write", .{ .path = other, .content = "other" }).is_error);
+        if (!sandbox.supported) continue;
+        const script = try arena.print("echo own > {s}.sh; echo other > {s}.sh", .{ own, other });
+        _ = temp.call("bash", .{ .command = script, .timeout = 20, .cwd = temp.root });
+        const written = try arena.print("{s}/from_{s}.txt.sh", .{ case.own, case.own });
+        try testing.expectEqualStrings("own\n", try temp.read(written));
+        const denied = try arena.print("{s}/from_{s}.txt.sh", .{ case.other, case.own });
+        try testing.expectError(error.FileNotFound, temp.tmp.dir.statFile(io, denied, .{}));
+    }
 }
 
 test "a place has the problems, skills, agents and default model of its directory" {

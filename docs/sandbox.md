@@ -28,7 +28,7 @@ When the sandbox is enabled:
 - The directory where a session keeps long command output is always readable and never writable, so the model can read output files referenced in tool result notes.
 - On macOS, a write deny also blocks renaming or removing ancestor directories above the denied path.
 
-Path patterns may be absolute, relative to `~` (home directory), or relative to the working directory.
+Path patterns may be absolute, relative to `~` (home directory), or relative to the agent's working directory. Each agent's tools and commands get the rules of its own directory, so `"."` is the directory of the agent that runs the tool.
 
 - `*` and `?` match within one path segment.
 - `**` matches across path segments.

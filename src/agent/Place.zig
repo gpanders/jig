@@ -3,6 +3,7 @@
 const std = @import("std");
 
 const models = @import("../models.zig");
+const Sandbox = @import("../sandbox.zig").Sandbox;
 const system_prompt = @import("../prompt.zig");
 const tools = @import("../tools.zig");
 const Core = @import("core.zig").Core;
@@ -19,6 +20,9 @@ problems: []const Core.Problem = &.{},
 /// selection.
 model: ?[]const u8 = null,
 level: ?models.Level = null,
+/// The limits of the tools of the agents in the place. Null when there
+/// are none.
+sandbox: ?*const Sandbox = null,
 /// How many sessions use the place. Guarded by `Core.places_lock`.
 users: u32 = 0,
 

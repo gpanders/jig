@@ -730,7 +730,7 @@ fn callContext(
         .abort = &self.abort,
         .notify = core.notifier(),
         .activity = if (self.isRoot()) core.activitySetter() else null,
-        .sandbox = core.sandbox,
+        .sandbox = self.place.sandbox,
         .actions = queue,
         .jobs = core.jobs,
         .call_id = scoped_id,

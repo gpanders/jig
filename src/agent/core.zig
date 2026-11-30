@@ -11,7 +11,8 @@ const Prompt = @import("../registry.zig").Prompt;
 const Ui = @import("../registry.zig").Ui;
 const system_prompt = @import("../prompt.zig");
 const Latch = @import("../Latch.zig");
-const Sandbox = @import("../sandbox.zig").Sandbox;
+const sandbox = @import("../sandbox.zig");
+const Sandbox = sandbox.Sandbox;
 const http = @import("../providers/http.zig");
 const chat_completions = @import("../providers/chat_completions.zig");
 const Jobs = tools.Jobs;
@@ -51,7 +52,6 @@ pub const Core = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     environ: std.process.Environ,
-    sandbox: ?*const Sandbox,
     jobs: ?*Jobs,
     providers: []const NamedProvider,
     base_prompt: []const u8,
@@ -238,7 +238,8 @@ pub const Core = struct {
     pub const Options = struct {
         /// The environment of child processes.
         environ: std.process.Environ,
-        /// Sandbox limits for tools. Must outlive the core. Null disables sandboxing.
+        /// The limits of the tools in the starting directory. Must outlive
+        /// the core. Null disables sandboxing.
         sandbox: ?*const Sandbox = null,
         /// Background job manager. Must outlive the core; notifies the core
         /// when jobs finish. Null disables background jobs.
@@ -468,7 +469,6 @@ pub const Core = struct {
             .gpa = gpa,
             .io = io,
             .environ = options.environ,
-            .sandbox = options.sandbox,
             .jobs = options.jobs,
             .providers = providers,
             .problems = options.problems,
@@ -479,6 +479,7 @@ pub const Core = struct {
                 .cwd = place_cwd,
                 .prompt = options.prompt,
                 .agents = options.agents,
+                .sandbox = options.sandbox,
                 .users = 1,
             },
             .place_builder = options.places,
@@ -5145,6 +5146,118 @@ test "a root and its subagent read the place of the root's directory" {
         std.meta.activeTag(back.outcome.result),
     );
     try testing.expectEqual(1, places.freed);
+}
+
+test "the tools of an agent use the limits of its place" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "other");
+    const root_path = try std.Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
+    const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
+    const work_dir = try session_dirs.openDir(io, root_path, work);
+    defer work_dir.close(io);
+    const other_dir = try session_dirs.openDir(io, root_path, other);
+    defer other_dir.close(io);
+    const saved_id = "20260102T020000-bbbbbbbb";
+    {
+        var j: Journal = undefined;
+        try j.create(io, other_dir, saved_id, other);
+        j.close();
+    }
+    const first_id = "20260102T040000-dddddddd";
+    const first_journal = try testing.allocator.create(Journal);
+    try first_journal.create(io, work_dir, first_id, work);
+
+    const Places = struct {
+        const Self = @This();
+        arena: std.mem.Allocator,
+        place: Place = undefined,
+        limits: Sandbox = undefined,
+
+        /// Tools in `cwd` may write only in `cwd`.
+        fn limitsOf(a: std.mem.Allocator, cwd: []const u8) !Sandbox {
+            var problems: std.ArrayList([]const u8) = .empty;
+            const spec: sandbox.Spec = .{ .write = .{ .allow = &.{"."} } };
+            return .{ .cwd = cwd, .policy = try sandbox.build(a, testing.io, &.{spec}, .{ .cwd = cwd }, &problems) };
+        }
+
+        fn build(ctx: *anyopaque, cwd: []const u8) anyerror!*Place {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const owned = try testing.allocator.dupe(u8, cwd);
+            self.limits = try limitsOf(self.arena, owned);
+            self.place = .{ .cwd = owned, .sandbox = &self.limits };
+            return &self.place;
+        }
+
+        fn free(_: *anyopaque, place: *Place) void {
+            testing.allocator.free(place.cwd);
+        }
+    };
+    var places: Places = .{ .arena = arena };
+    const work_limits = try Places.limitsOf(arena, work);
+    const registry = try Registry.builtin(arena);
+
+    var options = testOptions(&.{});
+    options.cwd = work;
+    options.sessions_root = root_path;
+    options.session_id = first_id;
+    options.journal = first_journal;
+    options.session_dir = work_dir;
+    options.registry = &registry;
+    options.sandbox = &work_limits;
+    options.places = .{ .ctx = &places, .build = Places.build, .free = Places.free };
+    const writes = struct {
+        fn of(a: std.mem.Allocator, dir: []const u8, name: []const u8) ![]const u8 {
+            return a.print("{{\"path\":\"{s}/{s}\",\"content\":\"x\"}}", .{ dir, name });
+        }
+    };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{
+                toolCall("call-1", "write", try writes.of(arena, work, "from_work")),
+                toolCall("call-2", "write", try writes.of(arena, other, "from_work")),
+            },
+            .finish = .tool_calls,
+            .prompt = "in work",
+        },
+        .{ .text = &.{"done"}, .prompt = "in work" },
+        .{
+            .calls = &.{
+                toolCall("call-3", "write", try writes.of(arena, other, "from_other")),
+                toolCall("call-4", "write", try writes.of(arena, work, "from_other")),
+            },
+            .finish = .tool_calls,
+            .prompt = "in other",
+        },
+        .{ .text = &.{"done"}, .prompt = "in other" },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("in work");
+    const switched = try harness.call(.{ .switch_session = .{
+        .id = try testing.allocator.dupe(u8, saved_id),
+        .cwd = try testing.allocator.dupe(u8, other),
+    } });
+    try testing.expectEqual(
+        std.meta.Tag(protocol.Response.Result).switch_session,
+        std.meta.activeTag(switched.outcome.result),
+    );
+    try harness.run("in other");
+
+    _ = try tmp.dir.statFile(io, "work/from_work", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "other/from_work", .{}));
+    _ = try tmp.dir.statFile(io, "other/from_other", .{});
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "work/from_other", .{}));
 }
 
 test "an unrecorded root has a session id, and new_session makes a root with another" {
