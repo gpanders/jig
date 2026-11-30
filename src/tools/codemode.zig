@@ -105,8 +105,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
             "Available: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, `io.write`, text-only `load`, " ++
             "`tools`, `parallel`, `catalog`. No `os`, file `io`, `require`, or `debug`.\n" ++
             "Call tools with `local text, err, details = tools.<name>(args)`. Run calls concurrently with " ++
-            "`local results, errors = parallel(f1, f2, ...)` (read-only and concurrent tools run together up to " ++
-            "16 at once, mutating tools run serially).\n" ++
+            "`local results, errors = parallel(f1, f2, ...)` (up to 16 at once).\n" ++
             "Discover unlisted tools with `catalog.search`, `catalog.describe`, and `catalog.list`.\n" ++
             "Limits: {s} wall time, {s} memory, {d} tool calls, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++
@@ -586,8 +585,7 @@ const Runner = struct {
                 break;
             }
             const remaining: usize = @intCast(self.limits.calls - self.calls_made);
-            const raw_count = if (self.ctx.tools) |available| batchTogether(available, pending[offset..]) else 1;
-            const count = @min(raw_count, remaining);
+            const count = @min(pending.len - offset, @min(max_concurrent_calls, remaining));
             if (count == 1 or self.ctx.gpa == null) {
                 out[offset] = try self.runToolCall(pending[offset].name, pending[offset].args_json);
                 offset += 1;
@@ -996,24 +994,6 @@ fn executeSlot(ctx: tools.Context, slot: *ConcurrentSlot) void {
     };
     slot.result = outcome.result;
     slot.nested = outcome.nested;
-}
-
-fn batchTogether(available: tools.Tools, pending: []const PendingCall) usize {
-    if (pending.len == 0) return 0;
-    const first = available.find(pending[0].name) orelse return 1;
-    const mode = first.concurrency();
-    if (mode == .serial) return 1;
-    const limit = @min(pending.len, max_concurrent_calls);
-    var count: usize = 1;
-    while (count < limit) : (count += 1) {
-        const next = available.find(pending[count].name) orelse break;
-        switch (mode) {
-            .serial => unreachable,
-            .read_only => if (next.concurrency() != .read_only) break,
-            .same_tool => if (!std.mem.eql(u8, next.name, first.name)) break,
-        }
-    }
-    return count;
 }
 
 fn cloneContent(arena: Allocator, spans: content.Content) Allocator.Error!content.Content {
@@ -2278,28 +2258,11 @@ test "lua tool parallel isolates function errors and supports multi-step functio
     try testing.expectEqualStrings("alpha+beta,beta", result.text);
 }
 
-test "lua tool parallel runs serial tools one at a time and same-tool concurrent tools together" {
+test "lua tool parallel runs mutating tools concurrently" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    const SerialCheck = struct {
-        const Self = @This();
-        active: std.atomic.Value(u32) = .init(0),
-        overlap: std.atomic.Value(bool) = .init(false),
-        order: std.atomic.Value(u32) = .init(0),
-
-        fn exec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
-            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
-            if (self.active.fetchAdd(1, .acq_rel) != 0) self.overlap.store(true, .release);
-            // Yield across the scheduler to expose any unintended overlap.
-            // ziglint-ignore: Z026
-            ctx.io.sleep(.fromMilliseconds(5), .awake) catch {};
-            _ = self.active.fetchSub(1, .acq_rel);
-            const seq = self.order.fetchAdd(1, .acq_rel) + 1;
-            return tools.plainResult(arena, arena.print("{d}", .{seq}) catch "", false);
-        }
-    };
-    const SameToolBarrier = struct {
+    const Barrier = struct {
         const Self = @This();
         entered: std.atomic.Value(u32) = .init(0),
         ready: std.Io.Event = .unset,
@@ -2313,46 +2276,38 @@ test "lua tool parallel runs serial tools one at a time and same-tool concurrent
             return tools.plainResult(arena, "ok", false);
         }
     };
-    var serial: SerialCheck = .{};
-    var same: SameToolBarrier = .{};
+    var barrier: Barrier = .{};
     var builder: Registry.Builder = try .init(dir.arena());
     try builder.register(.{
-        .name = "mutate",
-        .description = "Serial mutating tool.",
+        .name = "mutate_a",
+        .description = "First mutating tool.",
         .parameters_json = "{\"type\":\"object\"}",
-        .ctx = &serial,
-        .execute = SerialCheck.exec,
+        .ctx = &barrier,
+        .execute = Barrier.exec,
     });
     try builder.register(.{
-        .name = "same_conc",
-        .description = "Same-tool concurrent tool.",
+        .name = "mutate_b",
+        .description = "Second mutating tool.",
         .parameters_json = "{\"type\":\"object\"}",
-        .concurrent = true,
-        .ctx = &same,
-        .execute = SameToolBarrier.exec,
+        .ctx = &barrier,
+        .execute = Barrier.exec,
     });
     const registry = builder.registry();
     var ctx = dir.context();
     ctx.tools = .{ .registry = &registry };
 
     const script =
-        \\local r1, e1 = parallel(
-        \\  function() return assert(tools.mutate{}) end,
-        \\  function() return assert(tools.mutate{}) end
+        \\local r, e = parallel(
+        \\  function() return assert(tools.mutate_a{}) end,
+        \\  function() return assert(tools.mutate_b{}) end
         \\)
-        \\assert(e1[1] == nil and e1[2] == nil)
-        \\local r2, e2 = parallel(
-        \\  function() return assert(tools.same_conc{}) end,
-        \\  function() return assert(tools.same_conc{}) end
-        \\)
-        \\assert(e2[1] == nil and e2[2] == nil)
-        \\return r1[1] .. "," .. r1[2] .. ":" .. r2[1] .. "," .. r2[2]
+        \\assert(e[1] == nil and e[2] == nil)
+        \\return r[1] .. "," .. r[2]
     ;
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script }, .{});
     const result = registry.call(ctx, dir.arena(), "codemode", args);
     try testing.expect(!result.is_error);
-    try testing.expect(!serial.overlap.load(.acquire));
-    try testing.expectEqualStrings("1,2:ok,ok", result.text);
+    try testing.expectEqualStrings("ok,ok", result.text);
 }
 
 test "lua tool stops an endless loop at the time limit and keeps prior output" {
