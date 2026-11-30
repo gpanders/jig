@@ -38,7 +38,8 @@ jig --model workers-ai/deepseek-v4.1-flash
 | `jig --model <name>` | Select the starting model (`provider/name` or unambiguous `name`). |
 | `jig --thinking <level>` | Set the starting thinking level: `off`, `low`, `medium`, `high`, or `max`. |
 | `jig --no-init` | Start without loading `init.lua`. |
-| `jig --stdio` | Run only the core, for one client on standard input and output. |
+| `jig --stdio` | Run only the core, for a client on standard input and output. The core ends once that client and every UI on its socket disconnected. |
+| `jig serve [options]` | Run only the core, with no client. UIs attach through its socket. The core runs until a UI sends `stop`. |
 | `jig --log-file <path>` | Write the core's standard error (including panics) to `<path>`. |
 | `jig attach fd://<n>[?pid=<p>] [options]` | Attach the TUI to a core on socket file descriptor `<n>` (`>= 3`). With `?pid=<p>`, the TUI collects the exit status of core process `<p>`, a child of the TUI's process. Additional options apply if the TUI starts a replacement core. |
 | `jig attach unix://<path> [options]` | Attach the TUI to the core that listens on the socket at the absolute path `<path>`. |
@@ -60,6 +61,8 @@ Each core listens on a socket in a private runtime directory:
 - On macOS: `$TMPDIR/jig-<uid>/<pid>/core.sock`.
 
 The `session` file next to the socket holds the id of the core's session. More than one UI can attach to the core through the socket. Commands in the sandbox cannot reach the socket.
+
+A core that the TUI starts ends when no client is connected: when the TUI and every UI on the socket closed their connections. A UI on the socket keeps the core running after the TUI quits. The session file keeps the session, so `jig --session <id>` resumes it later.
 
 If the core stops unexpectedly during a saved session, the terminal UI starts a new core and resumes from the session file. Any unfinished tool call receives the result `result unknown: the core stopped` and does not run again. If the core stops twice in quick succession, or stops under `--no-session`, Jig exits.
 

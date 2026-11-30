@@ -81,6 +81,12 @@ pub const Core = struct {
     /// The agent tree.
     tree: *Tree,
     on_session: ?SessionChange = null,
+    ends_alone: bool,
+    on_ending: ?connection.Hangup,
+    /// Set once the core should end: after a `stop`, or when the last
+    /// client of a core that ends alone left. Whoever runs the core then
+    /// stops it.
+    ending: std.Io.Event = .unset,
     restart: ?Restart,
     compaction: compaction.Settings,
     limits: agents.Limits,
@@ -282,6 +288,11 @@ pub const Core = struct {
         session_id: []const u8 = "",
         /// Called when the active session ID changes in-process.
         on_session: ?SessionChange = null,
+        /// The core got its first client when it started, so it ends once
+        /// no client is left.
+        ends_alone: bool = false,
+        /// Called once the core should end.
+        on_ending: ?connection.Hangup = null,
         /// Gets a record of each message, of the usage of each request and
         /// of each selection that a request used. It is allocated with the
         /// core's allocator. `init` takes ownership of it.
@@ -494,6 +505,8 @@ pub const Core = struct {
             .sessions_root = options.sessions_root,
             .tree = tree,
             .on_session = options.on_session,
+            .ends_alone = options.ends_alone,
+            .on_ending = options.on_ending,
             .restart = options.restart,
             .sessions = sessions,
             .compaction = options.compaction,
@@ -790,6 +803,13 @@ pub const Core = struct {
 
     /// Ends the running prompt, stops the tasks and frees the prompts that
     /// wait. An attached UI must not block forever meanwhile.
+    /// Sets `ending` and calls `on_ending`, once. From the loop's task.
+    pub fn end(self: *Core) void {
+        if (self.ending.isSet()) return;
+        self.ending.set(self.io);
+        if (self.on_ending) |hook| hook.run(hook.ctx);
+    }
+
     pub fn stop(self: *Core) void {
         // While the loop runs, so that a report on its way can still reach it.
         if (self.loop_task != null) {
@@ -4248,6 +4268,54 @@ test "restart from a client that is not attached is refused without running the 
 
     try testing.expectEqual(.not_attached, other.events.items[0].response.outcome.err.code);
     try testing.expect(!restart.asked);
+}
+
+const ending_timeout: std.Io.Timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } };
+
+test "a core that ends alone ends once its only client disconnects, and its run is interrupted" {
+    var options = testOptions(&.{});
+    options.ends_alone = true;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"partial"}, .hold = true }}, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.text_delta, 1);
+    try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+    try testing.expect(!harness.core.ending.isSet());
+    try harness.unlink(harness.log.sink());
+    try harness.core.ending.waitTimeout(testing.io, ending_timeout);
+    try testing.expect(harness.core.tree.root.abort.isSet());
+}
+
+test "a core that ends alone runs while a second client is connected and ends when it disconnects" {
+    var options = testOptions(&.{});
+    options.ends_alone = true;
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{}, options);
+    defer harness.deinit();
+
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try second.waitFor(.response, 1);
+    try harness.unlink(harness.log.sink());
+    try testing.expect(!harness.core.ending.isSet());
+    try harness.unlink(second.sink());
+    try harness.core.ending.waitTimeout(testing.io, ending_timeout);
+}
+
+test "a core started without a client runs after its last UI detaches until a stop" {
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.detach));
+    try harness.unlink(harness.log.sink());
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
+    try testing.expect(!harness.core.ending.isSet());
+    try testing.expectEqual(.ok, try harness.roundTrip(.stop));
+    try harness.core.ending.waitTimeout(testing.io, ending_timeout);
 }
 
 test "any attached UI may stop the core, and a client that is not attached may not" {

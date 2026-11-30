@@ -714,6 +714,64 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     child.stop();
 }
 
+/// A client on a core's socket. Do not move it after `init`.
+const SocketClient = struct {
+    stream: Io.net.Stream,
+    in_buffer: [4096]u8 = undefined,
+    out_buffer: [4096]u8 = undefined,
+    reader: Io.net.Stream.Reader = undefined,
+    writer: Io.net.Stream.Writer = undefined,
+    end: remote.ClientEnd = undefined,
+    pumping: Io.Future(remote.ReadError!void) = undefined,
+    next_id: protocol.RequestId = 1,
+
+    /// Connects to the socket at `path`, which a starting core may not have
+    /// made yet, and passes the core's messages to `messages`.
+    fn init(self: *SocketClient, path: []const u8, messages: *Messages) !void {
+        const io = testing.io;
+        const address = try Io.net.UnixAddress.init(path);
+        const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(10));
+        const stream = while (true) break address.connect(io) catch |err| switch (err) {
+            error.FileNotFound, error.ConnectionRefused => {
+                if (Io.Clock.awake.now(io).compare(.gt, deadline)) return err;
+                try Io.sleep(io, .fromMilliseconds(10), .awake);
+                continue;
+            },
+            else => return err,
+        };
+        self.* = .{ .stream = stream };
+        self.reader = stream.reader(io, &self.in_buffer);
+        self.writer = stream.writer(io, &self.out_buffer);
+        self.end = .{ .gpa = testing.allocator, .io = io, .out = &self.writer.interface };
+        self.pumping = try io.concurrent(
+            remote.ClientEnd.pump,
+            .{ &self.end, &self.reader.interface, messages.sink() },
+        );
+    }
+
+    fn send(self: *SocketClient, method: Request.Method) !void {
+        defer self.next_id += 1;
+        if (!self.end.sink().send(.{ .id = self.next_id, .method = method })) return error.Closed;
+    }
+
+    fn deinit(self: *SocketClient) void {
+        const io = testing.io;
+        // ziglint-ignore: Z026
+        self.stream.shutdown(io, .both) catch {};
+        // ziglint-ignore: Z026
+        _ = self.pumping.cancel(io) catch {};
+        self.end.deinit();
+        self.stream.close(io);
+        self.* = undefined;
+    }
+};
+
+/// The path of the socket of the core with process id `pid`.
+fn socketOf(arena: Allocator, environ: *const std.process.Environ.Map, pid: std.process.Child.Id) ![]const u8 {
+    const parent = Io.Dir.path.dirname(try shims.rootPath(arena, testing.io, environ)).?;
+    return arena.print("{s}/{d}/core.sock", .{ parent, pid });
+}
+
 test "a second client finds a core by its session and gets its transcript through the core's socket" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -747,29 +805,119 @@ test "a second client finds a core by its session and gets its transcript throug
     const id = try arena.dupe(u8, try rootId(&messages));
 
     const parent = Io.Dir.path.dirname(try shims.rootPath(arena, io, &environ)).?;
-    const path = (try shims.liveSocket(arena, io, parent, id)).?;
-    const stream = try (try Io.net.UnixAddress.init(path)).connect(io);
-    defer stream.close(io);
-    var in_buffer: [4096]u8 = undefined;
-    var reader = stream.reader(io, &in_buffer);
-    var out_buffer: [4096]u8 = undefined;
-    var writer = stream.writer(io, &out_buffer);
-    var client: remote.ClientEnd = .{ .gpa = testing.allocator, .io = io, .out = &writer.interface };
+    var client: SocketClient = undefined;
+    try client.init((try shims.liveSocket(arena, io, parent, id)).?, &watcher);
     defer client.deinit();
-    var pumping = try io.concurrent(remote.ClientEnd.pump, .{ &client, &reader.interface, watcher.sink() });
-    defer {
-        // ziglint-ignore: Z026
-        stream.shutdown(io, .both) catch {};
-        // ziglint-ignore: Z026
-        _ = pumping.cancel(io) catch {};
-    }
-    const subscribe: Request.Method = .{ .subscribe = try testing.allocator.dupe(u8, id) };
-    try testing.expect(client.sink().send(.{ .id = 1, .method = subscribe }));
+    try client.send(.{ .subscribe = try testing.allocator.dupe(u8, id) });
     try watcher.waitFor(.replay_end, 1);
 
     try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } }));
     try watcher.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try watcher.text(arena));
+}
+
+test "a core spawned with a client runs for a UI on its socket after that client hangs up" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const environ = try testEnviron(arena, tmp.dir);
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var watcher: Messages = .{ .skip = helpers.isState };
+    defer watcher.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ exe, "--stdio", "--no-init", "--model", "fake" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
+    defer child.stop();
+    const core = child.sink();
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    const id = try arena.dupe(u8, try rootId(&messages));
+
+    var client: SocketClient = undefined;
+    try client.init(try socketOf(arena, &environ, child.process.id.?), &watcher);
+    var connected = true;
+    defer if (connected) client.deinit();
+    try client.send(.{ .attach = .{} });
+    try watcher.waitFor(.response, 1);
+    child.hangUp();
+
+    try client.send(.{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try watcher.waitFor(.replay_end, 1);
+    try client.send(.{ .submit = .{
+        .agent = try testing.allocator.dupe(u8, id),
+        .text = try testing.allocator.dupe(u8, "ping"),
+    } });
+    try watcher.waitForRunEnds(1);
+    try testing.expectEqualStrings("pong", try watcher.text(arena));
+    try testing.expect(!ending.happened.isSet());
+
+    client.deinit();
+    connected = false;
+    _ = try ending.wait();
+}
+
+test "the built jig serve runs without a client until a stop" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const environ = try testEnviron(arena, tmp.dir);
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var first: Messages = .{ .skip = helpers.isState };
+    defer first.deinit();
+    var second: Messages = .{ .skip = helpers.isState };
+    defer second.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ exe, "serve", "--no-init", "--model", "fake" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
+    defer child.stop();
+    const path = try socketOf(arena, &environ, child.process.id.?);
+
+    {
+        var client: SocketClient = undefined;
+        try client.init(path, &first);
+        defer client.deinit();
+        try client.send(.{ .attach = .{} });
+        try first.waitFor(.response, 1);
+        try client.send(.detach);
+        try first.waitFor(.response, 2);
+    }
+    var client: SocketClient = undefined;
+    try client.init(path, &second);
+    defer client.deinit();
+    try client.send(.{ .attach = .{} });
+    try second.waitFor(.response, 1);
+    try testing.expect(!ending.happened.isSet());
+    try client.send(.stop);
+    try testing.expectEqualStrings("", try ending.wait());
 }
 
 test "a core runs in a new process group" {

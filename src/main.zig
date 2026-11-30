@@ -1068,13 +1068,20 @@ pub fn main(init: std.process.Init) !void {
         error.MissingAddress => fail("jig attach needs an ADDRESS", .{}),
         error.UnknownAddress => fail("jig attach requires fd://N with N >= 3, or unix://PATH", .{}),
     } else null;
+    // A core that starts without a client runs until a stop.
+    const serves = args.len > 1 and std.mem.eql(u8, args[1], "serve");
+    const own_args = if (serves) try std.mem.concat(arena, []const u8, &.{ args[0..1], args[2..] }) else args;
     var unknown: []const u8 = undefined;
-    const flags = parseFlagsNaming(if (attach) |found| found.args else args, &unknown) catch |err| switch (err) {
+    var flags = parseFlagsNaming(if (attach) |found| found.args else own_args, &unknown) catch |err| switch (err) {
         error.UnknownArgument => fail("unknown argument: {s}", .{unknown}),
         else => fail("{s}", .{explain(err)}),
     };
     if (attach != null and flags.stdio) {
         fail("jig attach cannot be used with --stdio", .{});
+    }
+    if (serves) {
+        if (flags.stdio) fail("jig serve cannot be used with --stdio", .{});
+        flags.stdio = true;
     }
     const adopted: ?Adopted = if (attach) |found| .{
         .connection = found.connect(io) catch |err| fail("jig attach: cannot connect to {s}: {t}", .{ args[2], err }),
@@ -1416,7 +1423,7 @@ pub fn main(init: std.process.Init) !void {
     };
     agent_kinds.definitions = found_agents.definitions;
     agent_kinds.root_agent = found_agents.root;
-    var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = args };
+    var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = own_args, .serves = serves };
 
     var fake: providers.fake.Fake = .{ .io = io, .cwd = cwd };
     var session_env: SessionEnv = .{
@@ -1484,6 +1491,7 @@ pub fn main(init: std.process.Init) !void {
         .bindings = &bindings,
         .shim_set = shim_set,
         .runtime = runtime,
+        .serves = serves,
         .problems = problems.items,
         .events = events.items,
         .cwd = cwd,
@@ -1764,6 +1772,8 @@ const Replacer = struct {
     args: []const []const u8,
     /// Reads on when the restart fails.
     end: ?*remote.CoreEnd = null,
+    /// The core started without a client.
+    serves: bool = false,
 
     fn hook(self: *Replacer) Core.Restart {
         return .{ .ctx = self, .run = run, .cancel = cancel };
@@ -1778,7 +1788,10 @@ const Replacer = struct {
         const self: *Replacer = @ptrCast(@alignCast(ctx));
         defer if (self.end) |end| end.readOn();
         const selected: ?Selected = if (model) |name| .{ .model = name, .level = level } else null;
-        const argv = try coreArgs(self.arena, self.exe, self.args, session_id, selected);
+        const argv = if (self.serves)
+            try argsOf(self.arena, &.{ self.exe, "serve" }, self.args, session_id, selected)
+        else
+            try coreArgs(self.arena, self.exe, self.args, session_id, selected);
         return std.process.replace(self.io, .{ .argv = argv });
     }
 };
@@ -2117,6 +2130,8 @@ const CoreSetup = struct {
     shim_set: ?*shims.Shims = null,
     /// The core's runtime directory, where it listens for UIs and shims.
     runtime: ?shims.Runtime = null,
+    /// The core started without a client, so it runs until a stop.
+    serves: bool = false,
     problems: []const Core.Problem,
     events: []const protocol.Notice,
     cwd: []const u8,
@@ -2185,6 +2200,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .caller = if (options.host) |host| host.caller() else null,
         .compaction = options.compaction,
         .limits = options.limits,
+        .ends_alone = !options.serves,
     });
     defer core.deinit();
     if (options.root_cwd) |cwd| core.tree.root.restoreCwd(cwd) catch |err| {
@@ -2223,7 +2239,10 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     var out = std.Io.File.stdout().writerStreaming(io, &out_buffer);
     var log = std.Io.File.stderr().writerStreaming(io, &log_buffer);
     var end: remote.CoreEnd = .{ .gpa = init.gpa, .io = io, .out = &out.interface, .log = &log.interface };
-    options.replacer.end = &end;
+    if (!options.serves) {
+        options.replacer.end = &end;
+        core.on_ending = end.hangup();
+    }
 
     if (options.agents) |kinds| kinds.spawner = core.spawner();
     defer if (options.agents) |kinds| {
@@ -2259,9 +2278,19 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     // Before the core stops, so that no check or UI reaches a core that is gone.
     defer if (socket) |listening| listening.destroy();
 
+    if (options.serves) {
+        if (socket == null) return error.NoSocket;
+        core.ending.waitUncancelable(io);
+        return;
+    }
     const link = try core.connect(end.sink(), end.hangup());
-    defer link.close();
+    var linked = true;
+    defer if (linked) link.close();
     try end.serveUntilHangup(&in.interface, link.requests());
+    // The clients on the socket keep the core until they leave too.
+    link.close();
+    linked = false;
+    core.ending.waitUncancelable(io);
 }
 
 fn authFailure(core: *Core) auth.Commands.Failure {

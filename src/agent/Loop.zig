@@ -995,6 +995,7 @@ fn shouldContinue(self: *Loop) bool {
 /// Drops every reference to the connection `serial`.
 fn forget(self: *Loop, serial: u32) void {
     self.clients.forget(self.core.gpa, serial);
+    self.endIfAlone();
     if (self.restarting == serial) {
         self.restarting = null;
         self.core.restart.?.cancel(self.core.restart.?.ctx);
@@ -1477,6 +1478,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.clients.removeUi(reply.to.serial);
             self.clients.unsubscribe(self.core.gpa, reply.to.serial);
             self.stop();
+            self.core.end();
         },
         .run_action => |action| {
             defer self.core.gpa.free(action.agent);
@@ -1921,6 +1923,14 @@ fn detach(self: *Loop, reply: Reply) void {
     self.clients.removeUi(reply.to.serial);
     self.clients.unsubscribe(self.core.gpa, reply.to.serial);
     reply.to.send(.{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } }, .exempt);
+}
+
+/// Ends a core that ends alone once no client is connected. Its runs stop,
+/// and the journal keeps the session.
+fn endIfAlone(self: *Loop) void {
+    if (!self.core.ends_alone or self.clients.connections.items.len > 0 or self.stopping) return;
+    self.stop();
+    self.core.end();
 }
 
 /// Displays an event to the user and delivers it to the model per `raise`.
