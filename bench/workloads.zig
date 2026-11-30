@@ -6,7 +6,7 @@ const harness = @import("harness.zig");
 const http = @import("../src/providers/http.zig");
 const chat_completions = @import("../src/providers/chat_completions.zig");
 const anthropic_messages = @import("../src/providers/anthropic_messages.zig");
-const journal = @import("../src/journal.zig");
+const Journal = @import("../src/Journal.zig");
 const markdown = @import("../src/tui/markdown.zig");
 const models = @import("../src/models.zig");
 const prompt = @import("../src/prompt.zig");
@@ -24,7 +24,7 @@ const session_id = "20260102T030405-0123abcd";
 const model = "bench";
 /// Where the fixtures are written. The build directory is not in the source.
 const fixture_dir = "zig-out/bench";
-/// The longest file that `journal.read` accepts here.
+/// The longest file that `Journal.read` accepts here.
 const file_limit = 1 << 30;
 
 /// A tool result of this many bytes is like the ones jig writes.
@@ -66,7 +66,7 @@ fn journalOpen(h: *Harness, bytes: usize) !Result {
 }
 
 fn openRun(ctx: *Open) !void {
-    var file: journal.Journal = undefined;
+    var file: Journal = undefined;
     const loaded = try file.open(ctx.h.allocator(), ctx.h.io, ctx.dir, session_id, null);
     defer file.close();
     defer loaded.deinit(ctx.h.allocator());
@@ -89,7 +89,7 @@ fn journalRead(h: *Harness, bytes: usize) !Result {
     try writeSession(h, dir, bytes);
     const text = try dir.readFileAlloc(
         h.io,
-        session_id ++ journal.extension,
+        session_id ++ Journal.extension,
         h.setup,
         .limited(file_limit),
     );
@@ -101,7 +101,7 @@ fn journalRead(h: *Harness, bytes: usize) !Result {
 fn readRun(ctx: *Read) !void {
     var arena_state: std.heap.ArenaAllocator = .init(ctx.h.allocator());
     defer arena_state.deinit();
-    const file = try journal.read(arena_state.allocator(), ctx.text);
+    const file = try Journal.read(arena_state.allocator(), ctx.text);
     std.mem.doNotOptimizeAway(file.path.len);
 }
 
@@ -344,7 +344,7 @@ pub fn promptRender(h: *Harness) !Result {
 
 /// Writes a session of at least `bytes` bytes into `dir`.
 fn writeSession(h: *Harness, dir: std.Io.Dir, bytes: usize) !void {
-    var file: journal.Journal = undefined;
+    var file: Journal = undefined;
     try file.create(h.io, dir, session_id, "/work");
     defer file.close();
 

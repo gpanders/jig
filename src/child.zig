@@ -8,7 +8,7 @@ const protocol = @import("protocol.zig");
 const sandbox = @import("sandbox.zig");
 const shims = @import("shims.zig");
 const remote = @import("remote.zig");
-const journal = @import("journal.zig");
+const Journal = @import("Journal.zig");
 const session_dirs = @import("session_dirs.zig");
 const tools = @import("tools.zig");
 const extension = @import("extension.zig");
@@ -1054,7 +1054,7 @@ test "a new core goes on with the session file of an earlier core" {
         try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
         try messages.waitFor(.response, 1);
         const session = messages.events.items[0].response.outcome.result.attach.session;
-        try testing.expectEqual(journal.id_len, session.id.len);
+        try testing.expectEqual(Journal.id_len, session.id.len);
         // The second core has no model flag: the session names the model.
         try testing.expectEqualStrings("fake/fake", session.model);
         if (id.len > 0) {
@@ -1073,7 +1073,7 @@ test "a new core goes on with the session file of an earlier core" {
     const dir = try session_dirs.openDir(io, try Io.Dir.path.join(arena, &.{ state, "jig", "sessions" }), state);
     defer dir.close(io);
     const text = try dir.readFileAlloc(io, try arena.print("{s}.jsonl", .{id}), arena, .limited(1 << 20));
-    const loaded = try journal.parse(testing.allocator, text);
+    const loaded = try Journal.parse(testing.allocator, text);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(4, loaded.history.len);
     try testing.expectEqualStrings("ping", loaded.history[2].user);

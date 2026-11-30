@@ -10,7 +10,7 @@ const models = @import("../models.zig");
 const tools = @import("../tools.zig");
 const protocol = @import("../protocol.zig");
 const actions = @import("../ui/actions.zig");
-const journal = @import("../journal.zig");
+const Journal = @import("../Journal.zig");
 const compaction = @import("../compaction.zig");
 const agents = @import("../agents.zig");
 const system_prompt = @import("../prompt.zig");
@@ -39,7 +39,7 @@ core: *Core,
 history: std.ArrayList(Message) = .empty,
 /// The file that records the session, which the session owns. It is
 /// allocated with the core's `gpa`. Null when the session is not recorded.
-session_file: ?*journal.Journal = null,
+session_file: ?*Journal = null,
 /// A write to `session_file` failed, so the session writes no more to it.
 unrecorded: bool = false,
 /// The selection that the journal has last.
@@ -169,7 +169,7 @@ pub fn deinit(self: *Session) void {
 
 /// Records the session in `file` from here on, and takes ownership of it.
 /// Closes the file that it had before.
-pub fn useFile(self: *Session, file: ?*journal.Journal) void {
+pub fn useFile(self: *Session, file: ?*Journal) void {
     if (self.session_file) |old| if (old != file) {
         old.close();
         self.core.gpa.destroy(old);
@@ -193,7 +193,7 @@ fn record(self: *Session) u32 {
     var id = self.tree.next_agent.fetchAdd(1, .monotonic);
     const dir = self.tree.session_dir orelse return id;
     const failed = "cannot write the session file of a subagent; its run is not recorded";
-    const file = core.gpa.create(journal.Journal) catch {
+    const file = core.gpa.create(Journal) catch {
         core.sendNotice(.err, failed);
         return id;
     };
@@ -217,7 +217,7 @@ fn record(self: *Session) u32 {
 const max_taken_ids = 1000;
 
 /// The file that the session writes to. Null when it writes to none.
-fn recorder(self: *const Session) ?*journal.Journal {
+fn recorder(self: *const Session) ?*Journal {
     return if (self.unrecorded) null else self.session_file;
 }
 
@@ -294,7 +294,7 @@ pub fn notify(self: *Session, kind: Notice.Kind, text: []const u8) void {
 
 /// Takes the result of a write to the journal. After a write failed, the
 /// file would have a hole, so the session stops writing to it.
-pub fn keep(self: *Session, written: journal.Journal.Error!void) void {
+pub fn keep(self: *Session, written: Journal.Error!void) void {
     written catch {
         self.unrecorded = true;
         self.sendNotice(.err, "cannot write the session file; the session is not recorded from here on");
@@ -659,14 +659,14 @@ fn showProblem(self: *Session, ctx: *const RunContext, problem: Run.Problem) voi
 fn hiddenCalls(
     arena: std.mem.Allocator,
     calls: []const ToolCall,
-    shown: []const ?journal.Assistant.Shown,
+    shown: []const ?Journal.Assistant.Shown,
 ) ![]const []const u8 {
     var hidden: std.ArrayList([]const u8) = .empty;
     for (calls, 0..) |call, index| if (showsNothing(shown, index)) try hidden.append(arena, call.id);
     return hidden.items;
 }
 
-fn showsNothing(shown: []const ?journal.Assistant.Shown, index: usize) bool {
+fn showsNothing(shown: []const ?Journal.Assistant.Shown, index: usize) bool {
     if (index >= shown.len) return false;
     const known = shown[index] orelse return false;
     return known == .nothing;
@@ -1227,7 +1227,7 @@ pub const Stream = struct {
     thinking: std.ArrayList(u8) = .empty,
     calls: std.ArrayList(ToolCall) = .empty,
     /// UI display metadata recorded for each call in `calls`. Allocated in `arena`.
-    shown: std.ArrayList(?journal.Assistant.Shown) = .empty,
+    shown: std.ArrayList(?Journal.Assistant.Shown) = .empty,
     arena: std.heap.ArenaAllocator,
     usage: ?provider.Usage = null,
     /// The full name of the model that is asked.
@@ -1320,7 +1320,7 @@ pub const Stream = struct {
         self.out_of_memory = true;
     }
 
-    fn show(self: *Stream, call: ToolCall, shown: journal.Assistant.View) !void {
+    fn show(self: *Stream, call: ToolCall, shown: Journal.Assistant.View) !void {
         const gpa = self.session.core.gpa;
         const id = try self.session.wireId(call.id);
         errdefer gpa.free(id);
@@ -1346,7 +1346,7 @@ pub const Stream = struct {
         session: *const Session,
         name: []const u8,
         args_json: []const u8,
-    ) !journal.Assistant.Shown {
+    ) !Journal.Assistant.Shown {
         const span = trace.begin("agent.render_call");
         defer span.end();
         const core = session.core;

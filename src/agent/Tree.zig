@@ -2,7 +2,7 @@
 
 const std = @import("std");
 
-const journal = @import("../journal.zig");
+const Journal = @import("../Journal.zig");
 const models = @import("../models.zig");
 const protocol = @import("../protocol.zig");
 const provider = @import("../provider.zig");
@@ -74,7 +74,7 @@ pub fn recorded(self: *const Tree) bool {
 }
 
 /// Replaces cumulative usage and last-request state under `usage_lock`.
-pub fn resetUsage(self: *Tree, used: models.Used, last_request: ?journal.Request) void {
+pub fn resetUsage(self: *Tree, used: models.Used, last_request: ?Journal.Request) void {
     const window: u32 = if (last_request) |last| blk: {
         self.core.status_lock.lockUncancelable(self.core.io);
         defer self.core.status_lock.unlock(self.core.io);

@@ -25,7 +25,7 @@ const oauth = @import("oauth.zig");
 const http_client = @import("http.zig");
 const providers = @import("providers.zig");
 const remote = @import("remote.zig");
-const journal = @import("journal.zig");
+const Journal = @import("Journal.zig");
 const session_dirs = @import("session_dirs.zig");
 const sandbox = @import("sandbox.zig");
 const context = @import("context.zig");
@@ -1201,9 +1201,9 @@ pub fn main(init: std.process.Init) !void {
     };
     for (loaded.notices) |text| try problems.append(arena, .{ .source = .config, .text = text });
 
-    const session_file = try gpa.create(journal.Journal);
-    var earlier: ?journal.Loaded = null;
-    var new_id: [journal.id_len]u8 = undefined;
+    const session_file = try gpa.create(Journal);
+    var earlier: ?Journal.Loaded = null;
+    var new_id: [Journal.id_len]u8 = undefined;
     var session_id: []const u8 = "";
     var session_dir: ?std.Io.Dir = null;
     defer if (session_dir) |dir| dir.close(io);
@@ -1237,11 +1237,11 @@ pub fn main(init: std.process.Init) !void {
             },
         };
         if (wanted) |id| {
-            var damage: journal.Damage = .{};
+            var damage: Journal.Damage = .{};
             earlier = session_file.open(gpa, io, dir, id, &damage) catch |err| switch (err) {
                 error.WouldBlock => fail("session {s} is already in use", .{id}),
                 error.Invalid, error.UnsupportedVersion => {
-                    const name = try arena.print("{s}{s}", .{ id, journal.extension });
+                    const name = try arena.print("{s}{s}", .{ id, Journal.extension });
                     var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
                     const path = if (dir.realPath(
                         io,
@@ -1258,7 +1258,7 @@ pub fn main(init: std.process.Init) !void {
             };
             session_id = try arena.dupe(u8, id);
         } else {
-            new_id = journal.newId(io);
+            new_id = Journal.newId(io);
             session_file.create(io, dir, &new_id, cwd) catch |err| fail("cannot start a session file: {t}", .{err});
             session_id = &new_id;
         }
@@ -2059,10 +2059,10 @@ const CoreSetup = struct {
     session_id: []const u8,
     on_session: ?Core.SessionChange = null,
     places: ?Place.Builder = null,
-    journal: ?*journal.Journal,
+    journal: ?*Journal,
     history: []Message,
     used: models.Used,
-    last_request: ?journal.Request,
+    last_request: ?Journal.Request,
     compaction: compaction.Settings = .{},
     limits: agents.Limits = .{},
     /// The MCP servers, which connect once the core runs.
@@ -2642,7 +2642,7 @@ test {
     _ = @import("tls.zig");
     _ = @import("remote.zig");
     _ = @import("sandbox.zig");
-    _ = @import("journal.zig");
+    _ = @import("Journal.zig");
     _ = @import("session_dirs.zig");
     _ = @import("providers.zig");
     _ = @import("testing.zig");
@@ -3483,7 +3483,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
         .cwd = dir.root,
     };
 
-    const session_file = try testing.allocator.create(journal.Journal);
+    const session_file = try testing.allocator.create(Journal);
     try session_file.create(testing.io, state.dir, id, dir.root);
     options.journal = session_file;
     const before = before: {
@@ -3493,7 +3493,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
         break :before try shownRows(arena, core, "tools");
     };
 
-    const reopened = try testing.allocator.create(journal.Journal);
+    const reopened = try testing.allocator.create(Journal);
     const loaded = try reopened.open(testing.allocator, testing.io, state.dir, id, null);
     options.journal = reopened;
     testing.allocator.free(loaded.id);

@@ -9,7 +9,7 @@ const protocol = @import("../protocol.zig");
 const content = @import("../ui/content.zig");
 const actions = @import("../ui/actions.zig");
 const dialogs = @import("../ui/dialog.zig");
-const journal = @import("../journal.zig");
+const Journal = @import("../Journal.zig");
 const session_dirs = @import("../session_dirs.zig");
 const tools = @import("../tools.zig");
 const compaction = @import("../compaction.zig");
@@ -1684,7 +1684,7 @@ fn replayFile(self: *Loop) !void {
             if (assistant.thinking.len > 0) self.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
             if (assistant.text.len > 0) self.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
             for (assistant.calls) |call| {
-                const raw: journal.Assistant.Shown = .{ .view = .{ .summary = .{ .text = call.args } } };
+                const raw: Journal.Assistant.Shown = .{ .view = .{ .summary = .{ .text = call.args } } };
                 const shown = switch (call.shown orelse raw) {
                     .view => |view| view,
                     .nothing => {
@@ -2676,11 +2676,11 @@ fn canSwitchSession(self: *Loop) bool {
 const PreparedSession = struct {
     id: []const u8,
     cwd: []const u8,
-    journal: *journal.Journal,
+    journal: *Journal,
     dir: std.Io.Dir,
     own_dir: ?std.Io.Dir,
     spill: tools.Context.Spill,
-    loaded: ?journal.Loaded = null,
+    loaded: ?Journal.Loaded = null,
 
     fn deinit(self: *PreparedSession, gpa: Allocator, io: std.Io) void {
         if (self.loaded) |loaded| loaded.deinit(gpa);
@@ -2713,13 +2713,13 @@ fn prepareNewSession(self: *Loop, err_buf: *[192]u8, err_msg: *[]const u8) !Prep
         break :blk opened;
     } else core.shown.session_dir.?;
 
-    const id_buf = journal.newId(core.io);
+    const id_buf = Journal.newId(core.io);
     const new_id = try gpa.dupe(u8, &id_buf);
     errdefer gpa.free(new_id);
     const new_cwd = try gpa.dupe(u8, core.shown.root.place.cwd);
     errdefer gpa.free(new_cwd);
 
-    const new_journal = try gpa.create(journal.Journal);
+    const new_journal = try gpa.create(Journal);
     errdefer gpa.destroy(new_journal);
     new_journal.create(core.io, dir, new_id, new_cwd) catch |err| {
         err_msg.* = std.mem.print(
@@ -2805,9 +2805,9 @@ fn prepareSwitchSession(
     const new_id = try gpa.dupe(u8, id);
     errdefer gpa.free(new_id);
 
-    const new_journal = try gpa.create(journal.Journal);
+    const new_journal = try gpa.create(Journal);
     errdefer gpa.destroy(new_journal);
-    var damage: journal.Damage = .{};
+    var damage: Journal.Damage = .{};
     const loaded = new_journal.open(gpa, core.io, dir, id, &damage) catch |err| {
         err_msg.* = switch (err) {
             error.WouldBlock => "session is already in use",
@@ -2843,7 +2843,7 @@ fn newSession(self: *Loop, reply: Reply) void {
 
     const keeps_file = if (core.shown.root.session_file) |session_file| session_file.memory == null else false;
     if (!keeps_file and core.shown.session_dir == null) {
-        const id_buf = journal.newId(core.io);
+        const id_buf = Journal.newId(core.io);
         const new_id = core.gpa.dupe(u8, &id_buf) catch {
             return self.failMessage(reply, .session_failed, "out of memory");
         };
@@ -3029,14 +3029,14 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
 /// The parts of a tree that `openTree` takes.
 const TreeParts = struct {
     id: []const u8,
-    file: ?*journal.Journal,
+    file: ?*Journal,
     dir: ?std.Io.Dir = null,
     own_dir: ?std.Io.Dir = null,
     spill: ?tools.Context.Spill = null,
     history: []provider.Message = &.{},
     context_tokens: u64 = 0,
     used: models.Used = .{},
-    last_request: ?journal.Request = null,
+    last_request: ?Journal.Request = null,
 };
 
 /// Makes a tree of `parts` in `place` and shows it. Takes ownership of
@@ -3109,11 +3109,11 @@ fn showTree(self: *Loop, tree: *Tree) void {
 
 /// A new journal in memory, when the shown root keeps its journal in
 /// memory.
-fn memoryFile(self: *Loop, cwd: []const u8) !?*journal.Journal {
+fn memoryFile(self: *Loop, cwd: []const u8) !?*Journal {
     const old = self.core.shown.root.session_file orelse return null;
     if (old.memory == null) return null;
     const gpa = self.core.gpa;
-    const file = try gpa.create(journal.Journal);
+    const file = try gpa.create(Journal);
     errdefer gpa.destroy(file);
     try file.createMemory(gpa, self.core.io, cwd);
     return file;

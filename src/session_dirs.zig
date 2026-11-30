@@ -3,7 +3,7 @@
 
 const std = @import("std");
 
-const Journal = @import("journal.zig");
+const Journal = @import("Journal.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -342,7 +342,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
     const sessions = try Io.Dir.path.join(arena, &.{ base, "state" });
     const project = try Io.Dir.path.join(arena, &.{ base, "project" });
 
-    var journal: Journal.Journal = undefined;
+    var journal: Journal = undefined;
     {
         const dir = try openDir(io, sessions, project);
         defer dir.close(io);
@@ -418,7 +418,7 @@ test "equivalent cwd paths map to same session directory while distinct paths di
 
         // A session that another core writes is not skipped, so that opening it reports that.
         for ([_]bool{ false, true }) |has_record| {
-            var held: Journal.Journal = undefined;
+            var held: Journal = undefined;
             try held.create(io, dir, newer, project);
             defer dir.deleteFile(io, newer ++ Journal.extension) catch {};
             defer held.close();
@@ -460,7 +460,7 @@ test "list scans cwd or all project dirs with previews, counts, lock state and s
     const beta_dir = try openDir(io, state, beta);
     defer beta_dir.close(io);
 
-    var j: Journal.Journal = undefined;
+    var j: Journal = undefined;
     // Older alpha session with multi-line prompt and 3 messages (2 user, 1 assistant).
     const a1 = "20260102T010000-00000001";
     try j.create(io, alpha_dir, a1, alpha);
@@ -479,7 +479,7 @@ test "list scans cwd or all project dirs with previews, counts, lock state and s
 
     // Locked alpha session (newer than a1).
     const a2 = "20260102T020000-00000003";
-    var held: Journal.Journal = undefined;
+    var held: Journal = undefined;
     try held.create(io, alpha_dir, a2, alpha);
     defer held.close();
     try held.user("active work");
@@ -522,7 +522,7 @@ test "list scans cwd or all project dirs with previews, counts, lock state and s
     try tmp.dir.deleteDir(io, "beta");
     const found = try openDirExisting(io, state, beta);
     defer found.close(io);
-    var reopen: Journal.Journal = undefined;
+    var reopen: Journal = undefined;
     const loaded = try reopen.open(testing.allocator, io, found, b1, null);
     defer loaded.deinit(testing.allocator);
     defer reopen.close();

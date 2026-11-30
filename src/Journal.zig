@@ -1,5 +1,5 @@
-//! Append-only JSONL journals storing one conversation tree, in a session
-//! file or in memory.
+//! An append-only JSONL journal that stores one conversation tree, in a
+//! session file or in memory. One task writes it.
 //!
 //! Line 1 is the header. Each subsequent line is a record with an incrementing
 //! `id` (from 0) and a `parent` id. The active conversation is the path from
@@ -20,6 +20,22 @@ const Permissions = Io.File.Permissions;
 pub const private_file: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o600) else .default_file;
 pub const private_dir: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
 const Io = std.Io;
+
+const Journal = @This();
+
+io: Io,
+file: Io.File,
+writer: Io.File.Writer,
+buffer: [4096]u8,
+next_id: u32,
+leaf: ?u32,
+is_open: bool = false,
+/// The records of a journal with no file.
+memory: ?Io.Writer.Allocating = null,
+/// The length of the header in `memory`.
+header_len: usize = 0,
+/// Guards `memory`, which `snapshot` reads from another task.
+lock: Io.Mutex = .init,
 
 pub const version = 1;
 
@@ -183,7 +199,7 @@ pub const Loaded = struct {
         if (self.last_request) |last| gpa.free(last.model);
         for (self.history) |message| message.deinit(gpa);
         gpa.free(self.history);
-        if (self.selection) |selection| gpa.free(selection.model);
+        if (self.selection) |chosen| gpa.free(chosen.model);
         var used = self.used;
         models.freeUsed(gpa, &used);
     }
@@ -378,7 +394,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
         for (history.items) |message| message.deinit(gpa);
         history.deinit(gpa);
     }
-    var selection: ?Selection = null;
+    var chosen: ?Selection = null;
     for (file.path) |entry| switch (entry) {
         .user => |record| try appendOwned(gpa, &history, .{ .user = record.text }),
         .assistant => |record| {
@@ -412,7 +428,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
             .{ .event = .{ .source = record.source, .text = record.text } },
         ),
         .compaction => |record| try compact(gpa, &history, record),
-        .selection => |record| selection = record,
+        .selection => |record| chosen = record,
         .usage => {},
     };
 
@@ -421,7 +437,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
 
     const id = try gpa.dupe(u8, file.id);
     errdefer gpa.free(id);
-    const model = if (selection) |selected| try gpa.dupe(u8, selected.model) else null;
+    const model = if (chosen) |selected| try gpa.dupe(u8, selected.model) else null;
     errdefer if (model) |name| gpa.free(name);
     const added = history.items.len - complete;
     var used = try models.cloneUsed(gpa, file.used);
@@ -435,7 +451,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
         .id = id,
         .history = try history.toOwnedSlice(gpa),
         .added = added,
-        .selection = if (selection) |selected| .{ .model = model.?, .level = selected.level } else null,
+        .selection = if (chosen) |selected| .{ .model = model.?, .level = selected.level } else null,
         .used = used,
         .leaf = file.leaf,
         .valid_len = file.valid_len,
@@ -466,21 +482,21 @@ fn appendOwned(gpa: Allocator, history: *std.ArrayList(Message), message: Messag
     try history.ensureUnusedCapacity(gpa, 1);
     history.appendAssumeCapacity(switch (message) {
         .user => |text| .{ .user = try gpa.dupe(u8, text) },
-        .assistant => |assistant| copy: {
-            const text = try gpa.dupe(u8, assistant.text);
+        .assistant => |reply| copy: {
+            const text = try gpa.dupe(u8, reply.text);
             errdefer gpa.free(text);
-            const thinking = try gpa.dupe(u8, assistant.thinking);
+            const thinking = try gpa.dupe(u8, reply.thinking);
             errdefer gpa.free(thinking);
-            const state: ?provider.State = if (assistant.state) |state| try state.dupe(gpa) else null;
+            const state: ?provider.State = if (reply.state) |state| try state.dupe(gpa) else null;
             errdefer if (state) |owned| owned.deinit(gpa);
-            const calls = try gpa.alloc(provider.ToolCall, assistant.tool_calls.len);
+            const calls = try gpa.alloc(provider.ToolCall, reply.tool_calls.len);
             var done: usize = 0;
             errdefer {
                 for (calls[0..done]) |call| call.deinit(gpa);
                 gpa.free(calls);
             }
             while (done < calls.len) : (done += 1) {
-                calls[done] = try assistant.tool_calls[done].dupe(gpa);
+                calls[done] = try reply.tool_calls[done].dupe(gpa);
             }
             break :copy .{ .assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls, .state = state } };
         },
@@ -497,7 +513,7 @@ fn appendOwned(gpa: Allocator, history: *std.ArrayList(Message), message: Messag
                 },
             };
         },
-        .event => |event| .{ .event = try event.dupe(gpa) },
+        .event => |raised| .{ .event = try raised.dupe(gpa) },
         .summary => |text| .{ .summary = try gpa.dupe(u8, text) },
     });
 }
@@ -564,307 +580,289 @@ pub fn safeName(buffer: *[max_safe_name]u8, call_id: []const u8) []const u8 {
     return buffer[0..kept.len];
 }
 
-/// Writes the records of one session, to its file or to memory. One task
-/// writes them.
-pub const Journal = struct {
-    io: Io,
-    file: Io.File,
-    writer: Io.File.Writer,
-    buffer: [4096]u8,
-    next_id: u32,
-    leaf: ?u32,
-    is_open: bool = false,
-    /// The records of a journal with no file.
-    memory: ?Io.Writer.Allocating = null,
-    /// The length of the header in `memory`.
-    header_len: usize = 0,
-    /// Guards `memory`, which `snapshot` reads from another task.
-    lock: Io.Mutex = .init,
+pub const Error = error{WriteFailed};
 
-    pub const Error = error{WriteFailed};
+/// Makes a journal that keeps its records in memory and writes no
+/// file.
+pub fn createMemory(self: *Journal, gpa: Allocator, io: Io, cwd: []const u8) Error!void {
+    self.* = .{
+        .io = io,
+        .file = undefined,
+        .writer = undefined,
+        .buffer = undefined,
+        .next_id = 0,
+        .leaf = null,
+        .is_open = true,
+        .memory = .init(gpa),
+    };
+    errdefer self.close();
+    try self.write(Header{ .type = "session", .version = version, .id = "", .cwd = cwd, .time = self.now() });
+    self.header_len = self.memory.?.written().len;
+}
 
-    /// Makes a journal that keeps its records in memory and writes no
-    /// file.
-    pub fn createMemory(self: *Journal, gpa: Allocator, io: Io, cwd: []const u8) Error!void {
-        self.* = .{
-            .io = io,
-            .file = undefined,
-            .writer = undefined,
-            .buffer = undefined,
-            .next_id = 0,
-            .leaf = null,
-            .is_open = true,
-            .memory = .init(gpa),
-        };
-        errdefer self.close();
-        try self.write(Header{ .type = "session", .version = version, .id = "", .cwd = cwd, .time = self.now() });
-        self.header_len = self.memory.?.written().len;
+/// Forgets the records of a journal with no file and frees their memory.
+pub fn clear(self: *Journal) void {
+    const memory = &(self.memory orelse return);
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    var fresh: Io.Writer.Allocating = .init(memory.allocator);
+    if (fresh.writer.writeAll(memory.written()[0..self.header_len])) {
+        memory.deinit();
+        memory.* = fresh;
+    } else |_| {
+        fresh.deinit();
+        memory.shrinkRetainingCapacity(self.header_len);
     }
+    self.next_id = 0;
+    self.leaf = null;
+}
 
-    /// Forgets the records of a journal with no file and frees their memory.
-    pub fn clear(self: *Journal) void {
-        const memory = &(self.memory orelse return);
+/// Makes the file of a new session with this id in `dir`. Do not move
+/// the journal after this.
+pub fn create(self: *Journal, io: Io, dir: Io.Dir, id: []const u8, cwd: []const u8) !void {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const file = try dir.createFile(
+        io,
+        try fileName(&name_buffer, id),
+        .{
+            .exclusive = true,
+            .read = true,
+            .lock = .exclusive,
+            .lock_nonblocking = true,
+            .permissions = private_file,
+        },
+    );
+    errdefer file.close(io);
+    self.begin(io, file, 0, null);
+    try self.write(Header{ .type = "session", .version = version, .id = id, .cwd = cwd, .time = self.now() });
+}
+
+/// Makes the file of a subagent's run in `dir`, the directory of the
+/// session `session_id`: `<session id>/agents/<agent id>.jsonl`. Fails
+/// with `error.PathAlreadyExists` when the file exists. Do not move the
+/// journal after this.
+pub fn createAgent(
+    self: *Journal,
+    io: Io,
+    dir: Io.Dir,
+    session_id: []const u8,
+    agent_id: u32,
+    cwd: []const u8,
+) !void {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const session = (try fileName(&name_buffer, session_id))[0..id_len];
+    const max_agent_id = comptime std.fmt.count("{d}", .{std.math.maxInt(u32)});
+    var path_buffer: [id_len + "/agents/".len + max_agent_id + extension.len]u8 = undefined;
+    var path: std.ArrayList(u8) = .initBuffer(&path_buffer);
+    path.appendSliceAssumeCapacity(session);
+    path.appendSliceAssumeCapacity("/agents");
+    try dir.createDirPath(io, path.items);
+    path.appendAssumeCapacity('/');
+    const id_start = path.items.len;
+    path.printAssumeCapacity("{d}", .{agent_id});
+    const id = path.items[id_start..];
+    path.appendSliceAssumeCapacity(extension);
+    const file = try dir.createFile(
+        io,
+        path.items,
+        .{ .exclusive = true, .read = true, .permissions = private_file },
+    );
+    errdefer file.close(io);
+    self.begin(io, file, 0, null);
+    try self.write(Header{ .type = "session", .version = version, .id = id, .cwd = cwd, .time = self.now() });
+}
+
+/// Resumes the session and holds its exclusive lock until `close`.
+/// Returns `error.WouldBlock` if another writer holds the lock.
+/// Repairs only a last line that was cut. When the file is not valid,
+/// leaves it as it is and sets `damage`. The caller owns the result. Do
+/// not move the open journal.
+pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8, damage: ?*Damage) !Loaded {
+    const span = trace.begin("session.open");
+    defer span.end();
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const name = try fileName(&name_buffer, id);
+    const file = try dir.openFile(io, name, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
+    errdefer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    const text = try reader.interface.allocRemaining(gpa, .limited(1 << 30));
+    defer gpa.free(text);
+    const loaded = try parseLines(gpa, text, damage);
+    errdefer loaded.deinit(gpa);
+    // A line that was cut must not become the start of the next record.
+    // A whole file stays as it is, so that reading it is not a use of it.
+    if (loaded.valid_len != text.len) {
+        try file.setLength(io, loaded.valid_len);
+    }
+    self.begin(io, file, loaded.valid_len, loaded.leaf);
+    for (loaded.history[loaded.history.len - loaded.added ..]) |message| {
+        try self.toolResult(
+            message.tool_result.call_id,
+            true,
+            result_unknown,
+            &.{},
+            .{ .text = "interrupted" },
+            .{ .text = result_unknown },
+        );
+    }
+    return loaded;
+}
+
+fn begin(self: *Journal, io: Io, file: Io.File, offset: u64, leaf: ?u32) void {
+    self.* = .{
+        .io = io,
+        .file = file,
+        .writer = undefined,
+        .buffer = undefined,
+        .next_id = if (leaf) |id| id + 1 else 0,
+        .leaf = leaf,
+        .is_open = true,
+    };
+    self.writer = file.writer(io, &self.buffer);
+    self.writer.pos = offset;
+}
+
+/// The text of the journal as it is now. The caller owns it. Another task
+/// can call this while the task of the journal writes; the text then
+/// ends with the last record that was written whole, or inside the next.
+pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
+    if (self.memory) |*memory| {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        var fresh: Io.Writer.Allocating = .init(memory.allocator);
-        if (fresh.writer.writeAll(memory.written()[0..self.header_len])) {
-            memory.deinit();
-            memory.* = fresh;
-        } else |_| {
-            fresh.deinit();
-            memory.shrinkRetainingCapacity(self.header_len);
-        }
-        self.next_id = 0;
-        self.leaf = null;
+        return gpa.dupe(u8, memory.written());
     }
+    var buffer: [4096]u8 = undefined;
+    var reader = self.file.reader(self.io, &buffer);
+    return reader.interface.allocRemaining(gpa, .limited(1 << 30));
+}
 
-    /// Makes the file of a new session with this id in `dir`. Do not move
-    /// the journal after this.
-    pub fn create(self: *Journal, io: Io, dir: Io.Dir, id: []const u8, cwd: []const u8) !void {
-        var name_buffer: [id_len + extension.len]u8 = undefined;
-        const file = try dir.createFile(
-            io,
-            try fileName(&name_buffer, id),
-            .{
-                .exclusive = true,
-                .read = true,
-                .lock = .exclusive,
-                .lock_nonblocking = true,
-                .permissions = private_file,
-            },
-        );
-        errdefer file.close(io);
-        self.start(io, file, 0, null);
-        try self.write(Header{ .type = "session", .version = version, .id = id, .cwd = cwd, .time = self.now() });
-    }
+pub fn close(self: *Journal) void {
+    if (!self.is_open) return;
+    self.is_open = false;
+    if (self.memory) |*memory| return memory.deinit();
+    self.file.close(self.io);
+}
 
-    /// Makes the file of a subagent's run in `dir`, the directory of the
-    /// session `session_id`: `<session id>/agents/<agent id>.jsonl`. Fails
-    /// with `error.PathAlreadyExists` when the file exists. Do not move the
-    /// journal after this.
-    pub fn createAgent(
-        self: *Journal,
-        io: Io,
-        dir: Io.Dir,
-        session_id: []const u8,
-        agent_id: u32,
-        cwd: []const u8,
-    ) !void {
-        var name_buffer: [id_len + extension.len]u8 = undefined;
-        const session = (try fileName(&name_buffer, session_id))[0..id_len];
-        const max_agent_id = comptime std.fmt.count("{d}", .{std.math.maxInt(u32)});
-        var path_buffer: [id_len + "/agents/".len + max_agent_id + extension.len]u8 = undefined;
-        var path: std.ArrayList(u8) = .initBuffer(&path_buffer);
-        path.appendSliceAssumeCapacity(session);
-        path.appendSliceAssumeCapacity("/agents");
-        try dir.createDirPath(io, path.items);
-        path.appendAssumeCapacity('/');
-        const id_start = path.items.len;
-        path.printAssumeCapacity("{d}", .{agent_id});
-        const id = path.items[id_start..];
-        path.appendSliceAssumeCapacity(extension);
-        const file = try dir.createFile(
-            io,
-            path.items,
-            .{ .exclusive = true, .read = true, .permissions = private_file },
-        );
-        errdefer file.close(io);
-        self.start(io, file, 0, null);
-        try self.write(Header{ .type = "session", .version = version, .id = id, .cwd = cwd, .time = self.now() });
-    }
+pub fn event(self: *Journal, source: []const u8, text: []const u8) Error!void {
+    return self.appendRecord(
+        Event{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .source = source, .text = text },
+    );
+}
 
-    /// Resumes the session and holds its exclusive lock until `close`.
-    /// Returns `error.WouldBlock` if another writer holds the lock.
-    /// Repairs only a last line that was cut. When the file is not valid,
-    /// leaves it as it is and sets `damage`. The caller owns the result. Do
-    /// not move the open journal.
-    pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8, damage: ?*Damage) !Loaded {
-        const span = trace.begin("session.open");
-        defer span.end();
-        var name_buffer: [id_len + extension.len]u8 = undefined;
-        const name = try fileName(&name_buffer, id);
-        const file = try dir.openFile(io, name, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
-        errdefer file.close(io);
-        var buffer: [4096]u8 = undefined;
-        var reader = file.reader(io, &buffer);
-        const text = try reader.interface.allocRemaining(gpa, .limited(1 << 30));
-        defer gpa.free(text);
-        const loaded = try parseLines(gpa, text, damage);
-        errdefer loaded.deinit(gpa);
-        // A line that was cut must not become the start of the next record.
-        // A whole file stays as it is, so that reading it is not a use of it.
-        if (loaded.valid_len != text.len) {
-            try file.setLength(io, loaded.valid_len);
-        }
-        self.start(io, file, loaded.valid_len, loaded.leaf);
-        for (loaded.history[loaded.history.len - loaded.added ..]) |message| {
-            try self.toolResult(
-                message.tool_result.call_id,
-                true,
-                result_unknown,
-                &.{},
-                .{ .text = "interrupted" },
-                .{ .text = result_unknown },
-            );
-        }
-        return loaded;
-    }
+pub fn user(self: *Journal, text: []const u8) Error!void {
+    return self.appendRecord(User{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .text = text });
+}
 
-    fn start(self: *Journal, io: Io, file: Io.File, offset: u64, leaf: ?u32) void {
-        self.* = .{
-            .io = io,
-            .file = file,
-            .writer = undefined,
-            .buffer = undefined,
-            .next_id = if (leaf) |id| id + 1 else 0,
-            .leaf = leaf,
-            .is_open = true,
-        };
-        self.writer = file.writer(io, &self.buffer);
-        self.writer.pos = offset;
-    }
+/// Appends an assistant reply for `model`. `shown` carries per-call UI
+/// display metadata in call order (null or out-of-range means none).
+pub fn assistant(
+    self: *Journal,
+    model: []const u8,
+    reply: provider.Assistant,
+    shown: []const ?Assistant.Shown,
+) Error!void {
+    return self.appendRecord(.{
+        .type = "assistant",
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = self.now(),
+        .model = model,
+        .text = reply.text,
+        .thinking = reply.thinking,
+        .calls = Calls{ .made = reply.tool_calls, .shown = shown },
+        .state = reply.state,
+    });
+}
 
-    /// The text of the journal as it is now. The caller owns it. Another task
-    /// can call this while the task of the journal writes; the text then
-    /// ends with the last record that was written whole, or inside the next.
-    pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
-        if (self.memory) |*memory| {
-            self.lock.lockUncancelable(self.io);
-            defer self.lock.unlock(self.io);
-            return gpa.dupe(u8, memory.written());
-        }
-        var buffer: [4096]u8 = undefined;
-        var reader = self.file.reader(self.io, &buffer);
-        return reader.interface.allocRemaining(gpa, .limited(1 << 30));
-    }
+pub fn toolResult(
+    self: *Journal,
+    call_id: []const u8,
+    is_error: bool,
+    text: []const u8,
+    images: []const tools.Image,
+    summary: content.Block,
+    expanded: content.Block,
+) Error!void {
+    return self.appendRecord(ToolResult{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = self.now(),
+        .call_id = call_id,
+        .is_error = is_error,
+        .text = text,
+        .images = images,
+        .summary = summary,
+        .expanded = expanded,
+    });
+}
 
-    pub fn close(self: *Journal) void {
-        if (!self.is_open) return;
-        self.is_open = false;
-        if (self.memory) |*memory| return memory.deinit();
-        self.file.close(self.io);
-    }
+/// `level` is the level the user asked for.
+pub fn selection(self: *Journal, model: []const u8, level: models.Level) Error!void {
+    return self.appendRecord(
+        Selection{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .model = model, .level = level },
+    );
+}
 
-    pub fn event(self: *Journal, source: []const u8, text: []const u8) Error!void {
-        return self.record(
-            Event{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .source = source, .text = text },
-        );
-    }
+pub fn compaction(
+    self: *Journal,
+    summary: []const u8,
+    kept: usize,
+    tokens_before: u64,
+    tokens_after: u64,
+    model: []const u8,
+) Error!void {
+    return self.appendRecord(Compaction{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = self.now(),
+        .summary = summary,
+        .kept = @intCast(kept),
+        .tokens_before = tokens_before,
+        .tokens_after = tokens_after,
+        .model = model,
+    });
+}
 
-    pub fn user(self: *Journal, text: []const u8) Error!void {
-        return self.record(User{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .text = text });
-    }
+pub fn usage(self: *Journal, model: []const u8, used: provider.Usage) Error!void {
+    return self.appendRecord(Usage{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = self.now(),
+        .model = model,
+        .input = used.input,
+        .output = used.output,
+        .cache_read = used.cache_read,
+        .cache_write = used.cache_write,
+    });
+}
 
-    /// Appends an assistant reply for `model`. `shown` carries per-call UI
-    /// display metadata in call order (null or out-of-range means none).
-    pub fn assistant(
-        self: *Journal,
-        model: []const u8,
-        reply: provider.Assistant,
-        shown: []const ?Assistant.Shown,
-    ) Error!void {
-        return self.record(.{
-            .type = "assistant",
-            .id = self.next_id,
-            .parent = self.leaf,
-            .time = self.now(),
-            .model = model,
-            .text = reply.text,
-            .thinking = reply.thinking,
-            .calls = Calls{ .made = reply.tool_calls, .shown = shown },
-            .state = reply.state,
-        });
-    }
+fn appendRecord(self: *Journal, value: anytype) Error!void {
+    try self.write(value);
+    self.leaf = self.next_id;
+    self.next_id += 1;
+}
 
-    pub fn toolResult(
-        self: *Journal,
-        call_id: []const u8,
-        is_error: bool,
-        text: []const u8,
-        images: []const tools.Image,
-        summary: content.Block,
-        expanded: content.Block,
-    ) Error!void {
-        return self.record(ToolResult{
-            .id = self.next_id,
-            .parent = self.leaf,
-            .time = self.now(),
-            .call_id = call_id,
-            .is_error = is_error,
-            .text = text,
-            .images = images,
-            .summary = summary,
-            .expanded = expanded,
-        });
+fn write(self: *Journal, value: anytype) Error!void {
+    const span = trace.begin("session.write");
+    defer span.end();
+    if (self.memory) |*memory| {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        return writeLine(&memory.writer, value);
     }
+    return writeLine(&self.writer.interface, value);
+}
 
-    /// `level` is the level the user asked for.
-    pub fn selection(self: *Journal, model: []const u8, level: models.Level) Error!void {
-        return self.record(
-            Selection{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .model = model, .level = level },
-        );
-    }
+fn writeLine(out: *Io.Writer, value: anytype) Error!void {
+    std.json.Stringify.value(value, .{}, out) catch return error.WriteFailed;
+    out.writeByte('\n') catch return error.WriteFailed;
+    out.flush() catch return error.WriteFailed;
+}
 
-    pub fn compaction(
-        self: *Journal,
-        summary: []const u8,
-        kept: usize,
-        tokens_before: u64,
-        tokens_after: u64,
-        model: []const u8,
-    ) Error!void {
-        return self.record(Compaction{
-            .id = self.next_id,
-            .parent = self.leaf,
-            .time = self.now(),
-            .summary = summary,
-            .kept = @intCast(kept),
-            .tokens_before = tokens_before,
-            .tokens_after = tokens_after,
-            .model = model,
-        });
-    }
-
-    pub fn usage(self: *Journal, model: []const u8, used: provider.Usage) Error!void {
-        return self.record(Usage{
-            .id = self.next_id,
-            .parent = self.leaf,
-            .time = self.now(),
-            .model = model,
-            .input = used.input,
-            .output = used.output,
-            .cache_read = used.cache_read,
-            .cache_write = used.cache_write,
-        });
-    }
-
-    fn record(self: *Journal, value: anytype) Error!void {
-        try self.write(value);
-        self.leaf = self.next_id;
-        self.next_id += 1;
-    }
-
-    fn write(self: *Journal, value: anytype) Error!void {
-        const span = trace.begin("session.write");
-        defer span.end();
-        if (self.memory) |*memory| {
-            self.lock.lockUncancelable(self.io);
-            defer self.lock.unlock(self.io);
-            return writeLine(&memory.writer, value);
-        }
-        return writeLine(&self.writer.interface, value);
-    }
-
-    fn writeLine(out: *Io.Writer, value: anytype) Error!void {
-        std.json.Stringify.value(value, .{}, out) catch return error.WriteFailed;
-        out.writeByte('\n') catch return error.WriteFailed;
-        out.flush() catch return error.WriteFailed;
-    }
-
-    fn now(self: *const Journal) i64 {
-        return Io.Timestamp.now(self.io, .real).toMilliseconds();
-    }
-};
+fn now(self: *const Journal) i64 {
+    return Io.Timestamp.now(self.io, .real).toMilliseconds();
+}
 
 fn fileName(buffer: *[id_len + extension.len]u8, id: []const u8) error{InvalidSessionId}![]const u8 {
     if (id.len != id_len) {
@@ -1222,27 +1220,27 @@ test "dangling tool calls get synthetic error results persisted on reopen" {
 
 test "invalid complete record fails open with line number without altering file" {
     const header = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n";
-    const user = "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2,\"text\":\"one\"}\n";
+    const prompt = "{\"type\":\"user\",\"id\":0,\"parent\":null,\"time\":2,\"text\":\"one\"}\n";
     const calls = "{\"type\":\"assistant\",\"id\":1,\"parent\":0,\"time\":3,\"model\":\"fake\",\"text\":\"\"," ++
         "\"calls\":[{\"id\":\"c1\",\"name\":\"bash\",\"args\":\"{}\"},{\"id\":\"c2\",\"name\":\"bash\"," ++
         "\"args\":\"{}\"}]}\n";
-    const usage = "{\"type\":\"usage\",\"id\":2,\"parent\":1,\"time\":3,\"model\":\"fake\",\"input\":1,\"output\":1," ++
+    const used = "{\"type\":\"usage\",\"id\":2,\"parent\":1,\"time\":3,\"model\":\"fake\",\"input\":1,\"output\":1," ++
         "\"cache_read\":0,\"cache_write\":0}\n";
     const cases = [_]struct { usize, []const u8 }{
-        .{ 3, header ++ user ++ "not json\n" ++ "{\"type\":\"user\",\"id\":2,\"parent\":1,\"time\":3,\"text\":\"cu" },
-        .{ 1, "{\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n" ++ user },
-        .{ 3, header ++ user ++ "{\"type\":\"user\",\"id\":1,\"parent\":0,\"time\":3,\"text\":\"cut\"\n" },
+        .{ 3, header ++ prompt ++ "not json\n" ++ "{\"type\":\"user\",\"id\":2,\"parent\":1,\"time\":3,\"text\":\"cu" },
+        .{ 1, "{\"version\":1,\"id\":\"" ++ test_id ++ "\",\"cwd\":\"/work\",\"time\":1}\n" ++ prompt },
+        .{ 3, header ++ prompt ++ "{\"type\":\"user\",\"id\":1,\"parent\":0,\"time\":3,\"text\":\"cut\"\n" },
         .{
             3,
-            header ++ user ++ "{\"type\":\"tool_result\",\"id\":1,\"parent\":0,\"time\":3,\"call_id\":\"c1\"," ++
+            header ++ prompt ++ "{\"type\":\"tool_result\",\"id\":1,\"parent\":0,\"time\":3,\"call_id\":\"c1\"," ++
                 "\"is_error\":false,\"text\":\"\",\"expanded\":{}}\n",
         },
         .{
             5,
-            header ++ user ++ calls ++ usage ++ "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3," ++
+            header ++ prompt ++ calls ++ used ++ "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3," ++
                 "\"call_id\":\"c2\",\"is_error\":false,\"text\":\"\",\"expanded\":{}}\n",
         },
-        .{ 6, header ++ user ++ calls ++ usage ++
+        .{ 6, header ++ prompt ++ calls ++ used ++
             "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3,\"call_id\":\"c1\",\"is_error\":false," ++
             "\"text\":\"\",\"expanded\":{}}\n" ++
             "{\"type\":\"tool_result\",\"id\":4,\"parent\":3,\"time\":3,\"call_id\":\"c1\",\"is_error\":false," ++
