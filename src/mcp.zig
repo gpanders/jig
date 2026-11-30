@@ -71,6 +71,8 @@ pub const Server = struct {
     transport: Transport,
     /// Raw server tool names to expose. Null keeps all tools.
     tools: ?[]const []const u8 = null,
+    /// Where this server's tools are offered to the model.
+    visibility: tools.Visibility = .codemode,
 };
 
 /// The servers of a core and their tools. Must outlive every user of its tools.
@@ -779,6 +781,7 @@ const Connection = struct {
     oauth_cfg: OAuthConfig = .{},
     stdio: ?StdioClient = null,
     keep: ?[]const []const u8 = null,
+    visibility: tools.Visibility = .codemode,
     /// Why the config cannot be used, before it connects.
     problem: ?[]const u8 = null,
     client: http_client.Client,
@@ -803,6 +806,7 @@ const Connection = struct {
             .owner = owner,
             .arena_state = .init(owner.gpa),
             .name = undefined,
+            .visibility = server.visibility,
             .client = .{ .allocator = owner.gpa, .io = owner.io },
         };
         errdefer self.arena_state.deinit();
@@ -1240,6 +1244,7 @@ const Connection = struct {
                 .description = try arena.dupe(u8, description),
                 .parameters_json = try std.json.Stringify.valueAlloc(arena, schema, .{}),
                 .annotations = try parseAnnotations(arena, item),
+                .visibility = self.visibility,
                 .execute = call,
             },
             .remote = .{ .connection = self, .name = try arena.dupe(u8, name.string) },
@@ -2332,6 +2337,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expectEqual(2, listed.len);
     try testing.expectEqualStrings("work__search", listed[0].name);
     try testing.expectEqualStrings("Finds things.", listed[0].description);
+    try testing.expectEqual(tools.Visibility.codemode, listed[0].visibility);
     try testing.expectEqualStrings(
         "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}",
         listed[0].parameters_json,
@@ -2344,6 +2350,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expect(listed[0].isReadOnly());
     try testing.expectEqual(Tool.Concurrency.read_only, listed[0].concurrency());
     try testing.expectEqualStrings("work__drop_all", listed[1].name);
+    try testing.expectEqual(tools.Visibility.codemode, listed[1].visibility);
     try testing.expectEqual(@as(?[]const u8, null), listed[1].annotations.title);
     try testing.expectEqual(@as(?bool, false), listed[1].annotations.read_only);
     try testing.expectEqual(@as(?bool, true), listed[1].annotations.destructive);
@@ -2370,6 +2377,30 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
         \\
     , fake.requests());
     try testing.expectEqual(0, notices.texts.items.len);
+
+    // Explicit visibility on Server overrides the codemode default.
+    const both_servers = try Servers.init(
+        testing.allocator,
+        testing.io,
+        &.{.{
+            .name = "direct_srv",
+            .transport = .{ .http = .{
+                .url = try arena.print("{s}/mcp", .{fake.baseUrl()}),
+                .headers = &.{.{ .name = "authorization", .value = "Bearer tok" }},
+            } },
+            .visibility = .both,
+        }},
+        &env,
+        .{},
+    );
+    defer both_servers.deinit();
+    both_servers.start(null);
+    settled(both_servers);
+    const both_listed = try both_servers.dynamic().list(both_servers, arena);
+    try testing.expectEqual(3, both_listed.len);
+    for (both_listed) |tool| {
+        try testing.expectEqual(tools.Visibility.both, tool.visibility);
+    }
 }
 
 fn unstarted(names: []const []const u8) !*Servers {

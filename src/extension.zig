@@ -1007,6 +1007,7 @@ pub const Host = struct {
             cwd: ?[]const u8 = null,
             sandbox: ?std.json.Value = null,
             tools: ?[]const []const u8 = null,
+            visibility: ?[]const u8 = null,
         };
 
         var servers: std.ArrayList(mcp.Server) = .empty;
@@ -1018,6 +1019,14 @@ pub const Host = struct {
             if (name.len == 0) lua.raise(state, "jig.mcp: a server needs a name", .{});
             if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
             const fields = readAt(state, Fields, arena, at, who);
+            const visibility: tools.Visibility = if (fields.visibility) |raw|
+                std.meta.stringToEnum(tools.Visibility, raw) orelse lua.raise(
+                    state,
+                    "{s}: visibility must be one of both, direct, codemode, deferred",
+                    .{who},
+                )
+            else
+                .codemode;
             if (fields.url != null and fields.command != null) {
                 lua.raise(state, "{s}: give either url or command, not both", .{who});
             }
@@ -1036,6 +1045,7 @@ pub const Host = struct {
                         .sandbox = sb_mode,
                     } },
                     .tools = fields.tools,
+                    .visibility = visibility,
                 }) catch outOfMemory(state);
             } else if (fields.url) |url| {
                 if (fields.env != null or fields.cwd != null or fields.sandbox != null) {
@@ -1054,6 +1064,7 @@ pub const Host = struct {
                         .oauth = oauth_cfg,
                     } },
                     .tools = fields.tools,
+                    .visibility = visibility,
                 }) catch outOfMemory(state);
             } else {
                 lua.raise(state, "{s} needs a url or command", .{who});
@@ -6492,7 +6503,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
     try t.loadClean(
         \\assert(next(jig.mcp) == nil)
         \\jig.mcp.work = { url = "http://localhost:8800/mcp", headers = { authorization = "Bearer ${WORK_TOKEN}" },
-        \\  tools = { "search" } }
+        \\  tools = { "search" }, visibility = "both" }
         \\jig.mcp.docs = { url = "https://example.com/mcp", oauth = { client_id = "cid", client_secret = "${SEC}",
         \\  scopes = { "read", "write" } } }
         \\jig.mcp.gh = { command = { "github-mcp-server", "stdio" }, env = { GITHUB_TOKEN = "${GH}" }, sandbox = false }
@@ -6501,6 +6512,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
     try testing.expectEqual(3, read.mcp.len);
     try testing.expectEqualStrings("docs", read.mcp[0].name);
     try testing.expectEqual(null, read.mcp[0].tools);
+    try testing.expectEqual(tools.Visibility.codemode, read.mcp[0].visibility);
     try testing.expectEqualStrings("cid", read.mcp[0].transport.http.oauth.client_id.?);
     try testing.expectEqualStrings("${SEC}", read.mcp[0].transport.http.oauth.client_secret.?);
     try testing.expectEqual(2, read.mcp[0].transport.http.oauth.scopes.len);
@@ -6509,11 +6521,13 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
     try testing.expectEqualStrings("github-mcp-server", read.mcp[1].transport.stdio.command[0]);
     try testing.expectEqualStrings("GITHUB_TOKEN", read.mcp[1].transport.stdio.env[0].name);
     try testing.expectEqual(mcp.SandboxMode.disabled, read.mcp[1].transport.stdio.sandbox);
+    try testing.expectEqual(tools.Visibility.codemode, read.mcp[1].visibility);
     try testing.expectEqualStrings("work", read.mcp[2].name);
     try testing.expectEqualStrings("http://localhost:8800/mcp", read.mcp[2].transport.http.url);
     try testing.expectEqualStrings("authorization", read.mcp[2].transport.http.headers[0].name);
     try testing.expectEqualStrings("Bearer ${WORK_TOKEN}", read.mcp[2].transport.http.headers[0].value);
     try testing.expectEqualStrings("search", read.mcp[2].tools.?[0]);
+    try testing.expectEqual(tools.Visibility.both, read.mcp[2].visibility);
 
     for ([_][2][]const u8{
         .{ "jig.mcp.x = { headers = {} }", "jig.mcp.x needs a url or command" },
@@ -6522,6 +6536,10 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
             "give either url or command, not both",
         },
         .{ "jig.mcp.x = { command = { \"srv\" }, headers = {} }", "apply only to HTTP MCP servers" },
+        .{
+            "jig.mcp.x = { url = \"https://a.example\", visibility = \"hidden\" }",
+            "visibility must be one of both, direct, codemode, deferred",
+        },
     }) |case| {
         try t.host.setSettings(.{});
         try t.loadClean(case[0]);

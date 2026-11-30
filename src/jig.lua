@@ -333,6 +333,7 @@ jig.compaction = { auto = true, reserve = 16384, keep_recent = 20000 }
 ---@field cwd? string Working directory for a stdio server. Relative paths resolve from the session working directory. Defaults to the session working directory.
 ---@field sandbox? boolean|jig.SandboxRules Sandbox override for a stdio server when `jig.sandbox` is active. Defaults to the agent sandbox. `false` disables sandboxing.
 ---@field tools? string[] Raw server tool names to expose. Default exposes all tools.
+---@field visibility? "both"|"direct"|"codemode"|"deferred" Where this server's tools are offered. Defaults to `"codemode"`.
 
 ---MCP servers by name. Jig connects in the background on startup. The first
 ---prompt waits up to 30 seconds for pending connections. Servers waiting on

@@ -117,19 +117,38 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
 
     for (offered.keys(), offered.values()) |name, def| {
         if (!def.visibility.inCodeMode()) continue;
-        try appendToolSignature(arena, name, def.parameters_json, &out);
+        try appendToolSignature(arena, name, def, &out);
     }
     try out.appendSlice(arena, "```");
     return out.items;
 }
 
+const max_doc_summary_bytes = 240;
+
 fn appendToolSignature(
     arena: Allocator,
     name: []const u8,
-    parameters_json: []const u8,
+    def: tools.Definition,
     out: *std.ArrayList(u8),
 ) Allocator.Error!void {
-    const param_info = rootParamType(arena, parameters_json) catch ParamInfo{ .type_text = "table", .optional = true };
+    if (!def.visibility.inDirect()) {
+        if (summaryLine(def.description)) |summary| {
+            try out.appendSlice(arena, "---");
+            if (summary.len <= max_doc_summary_bytes) {
+                try out.appendSlice(arena, summary);
+            } else {
+                var cut: usize = max_doc_summary_bytes;
+                while (cut > 0 and (summary[cut] & 0xC0) == 0x80) cut -= 1;
+                try out.appendSlice(arena, summary[0..cut]);
+                try out.appendSlice(arena, "...");
+            }
+            try out.append(arena, '\n');
+        }
+    }
+    const param_info = rootParamType(arena, def.parameters_json) catch ParamInfo{
+        .type_text = "table",
+        .optional = true,
+    };
     if (param_info.optional) {
         try out.print(arena, "---@param args? {s}\n", .{param_info.type_text});
     } else {
@@ -143,6 +162,17 @@ fn appendToolSignature(
         try writeQuoted(arena, name, out);
         try out.appendSlice(arena, "] = function(args) end\n");
     }
+}
+
+fn summaryLine(description: []const u8) ?[]const u8 {
+    var lines = std.mem.splitScalar(u8, description, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trim(u8, line, " \t\r");
+        if (trimmed.len == 0) continue;
+        if (std.mem.startsWith(u8, trimmed, "```")) continue;
+        return trimmed;
+    }
+    return null;
 }
 
 const ParamInfo = struct {
@@ -2282,7 +2312,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
     });
     try offered.put(arena, "cm_only", .{
-        .description = "Code mode only.",
+        .description = "```ts\nCode mode only.\nSecond line.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
         .visibility = .codemode,
     });
@@ -2321,7 +2351,18 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     try testing.expect(
         std.mem.find(u8, desc, "tools[\"dash-tool\"] = function(args) end") != null,
     );
-    try testing.expect(std.mem.find(u8, desc, "tools.cm_only") != null);
+    try testing.expect(std.mem.find(u8, desc, "---Search items.") == null);
+    try testing.expect(
+        std.mem.find(
+            u8,
+            desc,
+            "---Code mode only.\n" ++
+                "---@param args? table\n" ++
+                "---@return string? text, string? err, table? details\n" ++
+                "function tools.cm_only(args) end",
+        ) != null,
+    );
+    try testing.expect(std.mem.find(u8, desc, "```ts") == null);
     try testing.expect(std.mem.find(u8, desc, "tools.later") == null);
     try testing.expect(std.mem.find(u8, desc, "tools.lua") == null);
 
