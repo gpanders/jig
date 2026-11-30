@@ -20,6 +20,14 @@ const net = Io.net;
 pub const socket_name = "core.sock";
 pub const session_name = "session";
 
+/// A Unix socket address for `path`, checking the platform's `sun_path` limit
+/// so macOS returns `error.NameTooLong` instead of panicking in `std.Io`.
+pub fn unixAddress(path: []const u8) net.UnixAddress.InitError!net.UnixAddress {
+    const max = if (builtin.os.tag.isDarwin()) 104 else net.UnixAddress.max_len;
+    if (path.len >= max) return error.NameTooLong;
+    return net.UnixAddress.init(path);
+}
+
 /// Maximum request line length (including newline) read from a shim.
 pub const max_line = 1024 * 1024;
 
@@ -210,7 +218,7 @@ pub const Socket = struct {
         const path = try Io.Dir.path.join(gpa, &.{ root, socket_name });
         defer gpa.free(path);
         errdefer Io.Dir.cwd().deleteFile(io, path) catch {};
-        const address = try net.UnixAddress.init(path);
+        const address = try unixAddress(path);
         var server = try address.listen(io, .{});
         errdefer server.deinit(io);
         return serve(gpa, io, server, decider, ui);
@@ -729,7 +737,7 @@ fn runOrFail(
 /// Queries the core socket at `socket` for `check`, returning the outcome in
 /// `arena`.
 fn query(arena: Allocator, io: Io, socket: []const u8, check: Check) !protocol.Response.Outcome {
-    const stream = try (try net.UnixAddress.init(socket)).connect(io);
+    const stream = try (try unixAddress(socket)).connect(io);
     defer stream.close(io);
     var out_buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &out_buffer);
@@ -776,6 +784,7 @@ fn exec(arena: Allocator, io: Io, path: []const u8, args: []const []const u8, en
 }
 
 const testing = std.testing;
+const helpers = @import("testing.zig");
 
 test "find takes the first program in PATH outside the directory to skip" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -1099,7 +1108,7 @@ test "shim function entries decide each run dynamically" {
 /// A core's socket in a test directory, with a decider that records the
 /// checks and allows each with `env`.
 const TestCore = struct {
-    tmp: testing.TmpDir,
+    tmp: helpers.TempDir,
     socket_set: *Socket,
     socket: []const u8,
     ui: ?Ui = null,
@@ -1111,10 +1120,9 @@ const TestCore = struct {
     abandoned: Io.Event = .unset,
 
     fn init(self: *TestCore, arena: Allocator, ui: ?Ui) !void {
-        self.* = .{ .tmp = testing.tmpDir(.{}), .socket_set = undefined, .socket = undefined, .ui = ui };
+        self.* = .{ .tmp = try helpers.TempDir.init(), .socket_set = undefined, .socket = undefined, .ui = ui };
         errdefer self.tmp.cleanup();
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const root = try arena.dupe(u8, buffer[0..try self.tmp.dir.realPath(testing.io, &buffer)]);
+        const root = try arena.dupe(u8, self.tmp.path());
         self.socket = try Io.Dir.path.join(arena, &.{ root, socket_name });
         self.socket_set = try Socket.listen(
             testing.allocator,
@@ -1153,7 +1161,7 @@ const TestCore = struct {
 /// when the core closes the connection without an answer.
 fn sendRaw(arena: Allocator, socket: []const u8, line: []const u8) !?[]const u8 {
     const io = testing.io;
-    const stream = try (try net.UnixAddress.init(socket)).connect(io);
+    const stream = try (try unixAddress(socket)).connect(io);
     defer stream.close(io);
     var out_buffer: [4096]u8 = undefined;
     var writer = stream.writer(io, &out_buffer);
@@ -1307,7 +1315,7 @@ test "a check whose shim ends or sends more is abandoned" {
 
     for ([_]bool{ true, false }, 1..) |ends, round| {
         core.abandoned.reset();
-        const stream = try (try net.UnixAddress.init(core.socket)).connect(testing.io);
+        const stream = try (try unixAddress(core.socket)).connect(testing.io);
         defer stream.close(testing.io);
         var buffer: [4096]u8 = undefined;
         var writer = stream.writer(testing.io, &buffer);
@@ -1366,14 +1374,10 @@ test "a shim reports a missing answer" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const socket = try Io.Dir.path.join(
-        arena,
-        &.{ path_buffer[0..try tmp.dir.realPath(io, &path_buffer)], socket_name },
-    );
-    var server = try (try net.UnixAddress.init(socket)).listen(io, .{});
+    const socket = try Io.Dir.path.join(arena, &.{ tmp.path(), socket_name });
+    var server = try (try unixAddress(socket)).listen(io, .{});
     defer server.deinit(io);
 
     const Answer = struct {
@@ -1394,4 +1398,13 @@ test "a shim reports a missing answer" {
     // ziglint-ignore: Z026
     answering.cancel(io) catch {};
     try testing.expectError(error.NoAnswer, asked);
+}
+
+test "unixAddress rejects paths that exceed the platform sun_path limit" {
+    const too_long: [105]u8 = @splat('a');
+    if (builtin.os.tag.isDarwin()) {
+        try testing.expectError(error.NameTooLong, unixAddress(&too_long));
+    }
+    const over_max: [net.UnixAddress.max_len]u8 = @splat('a');
+    try testing.expectError(error.NameTooLong, unixAddress(&over_max));
 }

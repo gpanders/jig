@@ -627,37 +627,6 @@ test "stop gives up on held stdout without reporting an unexpected end" {
     try testing.expectEqual(null, ending.text);
 }
 
-fn testEnviron(arena: Allocator, dir: Io.Dir) !std.process.Environ.Map {
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const root = buffer[0..try dir.realPath(testing.io, &buffer)];
-    var environ: std.process.Environ.Map = .init(arena);
-    for ([_][]const u8{ "HOME", "XDG_CONFIG_HOME", "XDG_STATE_HOME" }) |name| try environ.put(name, root);
-    try dir.createDirPath(testing.io, "runtime");
-    try environ.put("TMPDIR", try Io.Dir.path.join(arena, &.{ root, "runtime" }));
-    try environ.put("PATH", "/usr/bin:/bin");
-    try environ.put("LC_ALL", "C");
-    return environ;
-}
-
-/// A directory in `/tmp` for the runtime of a core. A socket path has at most
-/// 104 bytes on macOS, which a deep checkout leaves no room for.
-const ShortTemp = struct {
-    path: []const u8,
-
-    fn init(arena: Allocator, name: []const u8) !ShortTemp {
-        const path = try arena.print("/tmp/jig-{s}-{d}", .{ name, std.c.getpid() });
-        // ziglint-ignore: Z026
-        Io.Dir.cwd().deleteTree(testing.io, path) catch {};
-        try Io.Dir.cwd().createDirPath(testing.io, path);
-        return .{ .path = path };
-    }
-
-    fn deinit(self: ShortTemp) void {
-        // ziglint-ignore: Z026
-        Io.Dir.cwd().deleteTree(testing.io, self.path) catch {};
-    }
-};
-
 fn builtJig() ![:0]const u8 {
     return helpers.builtJig(testing.allocator);
 }
@@ -665,9 +634,9 @@ fn builtJig() ![:0]const u8 {
 test "the built jig serve --stdio is a core that answers a prompt and ends on stop" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    const environ = try testEnviron(arena_state.allocator(), tmp.dir);
+    const environ = try tmp.env(arena_state.allocator());
     const exe = try builtJig();
     defer testing.allocator.free(exe);
     var messages: Messages = .{ .skip = helpers.isState };
@@ -729,7 +698,7 @@ const SocketClient = struct {
     /// made yet, and passes the core's messages to `messages`.
     fn init(self: *SocketClient, path: []const u8, messages: *Messages) !void {
         const io = testing.io;
-        const address = try Io.net.UnixAddress.init(path);
+        const address = try shims.unixAddress(path);
         const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(10));
         const stream = while (true) break address.connect(io) catch |err| switch (err) {
             error.FileNotFound, error.ConnectionRefused => {
@@ -778,9 +747,9 @@ test "a second client finds a core by its session and gets its transcript throug
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    const environ = try testEnviron(arena, tmp.dir);
+    const environ = try tmp.env(arena);
     const exe = try builtJig();
     defer testing.allocator.free(exe);
     var messages: Messages = .{ .skip = helpers.isState };
@@ -821,9 +790,9 @@ test "a core spawned with a client runs for a UI on its socket after that client
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    const environ = try testEnviron(arena, tmp.dir);
+    const environ = try tmp.env(arena);
     const exe = try builtJig();
     defer testing.allocator.free(exe);
     var messages: Messages = .{ .skip = helpers.isState };
@@ -875,9 +844,9 @@ test "the built jig serve runs without a client until a stop" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    const environ = try testEnviron(arena, tmp.dir);
+    const environ = try tmp.env(arena);
     const exe = try builtJig();
     defer testing.allocator.free(exe);
     var messages: Messages = .{ .skip = helpers.isState };
@@ -945,11 +914,11 @@ test "a core runs in a new process group" {
 extern "c" fn getpgid(pid: std.c.pid_t) std.c.pid_t;
 
 test "a core that cannot start reports why" {
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const environ = try testEnviron(arena_state.allocator(), tmp.dir);
+    const environ = try tmp.env(arena_state.allocator());
     const exe = try builtJig();
     defer testing.allocator.free(exe);
     var messages: Messages = .{ .skip = helpers.isState };
@@ -973,12 +942,12 @@ test "a core that cannot start reports why" {
 }
 
 test "the built jig with --log-file writes its problems to the file, but not a bad flag" {
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const environ = try testEnviron(arena, tmp.dir);
+    const environ = try tmp.env(arena);
     const exe = try builtJig();
     defer testing.allocator.free(exe);
 
@@ -1009,11 +978,11 @@ test "the built jig with --log-file writes its problems to the file, but not a b
 }
 
 test "the built jig ends when the client hangs up" {
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const environ = try testEnviron(arena_state.allocator(), tmp.dir);
+    const environ = try tmp.env(arena_state.allocator());
     const exe = try builtJig();
     defer testing.allocator.free(exe);
     var messages: Messages = .{ .skip = helpers.isState };
@@ -1038,11 +1007,11 @@ test "the built jig ends when the client hangs up" {
 }
 
 test "adopted core answers requests and stop reaps its PID" {
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const environ = try testEnviron(arena_state.allocator(), tmp.dir);
+    const environ = try tmp.env(arena_state.allocator());
     const exe = try builtJig();
     defer testing.allocator.free(exe);
     var messages: Messages = .{ .skip = helpers.isState };
@@ -1084,15 +1053,15 @@ test "adopted core answers requests and stop reaps its PID" {
 }
 
 test "a core that writes its problems to a log file reports them when it ends" {
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const environ = try testEnviron(arena, tmp.dir);
+    const environ = try tmp.env(arena);
     const exe = try builtJig();
     defer testing.allocator.free(exe);
-    const log = try Io.Dir.path.join(arena, &.{ try tmp.dir.realPathFileAlloc(testing.io, ".", arena), "core.log" });
+    const log = try Io.Dir.path.join(arena, &.{ tmp.path(), "core.log" });
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
     var ending: Ending = .{};
@@ -1118,14 +1087,14 @@ test "built jig starts without key, reports notice and refuses prompts" {
     defer arena_state.deinit();
     const exe = try builtJig();
     defer testing.allocator.free(exe);
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     try tmp.dir.createDirPath(testing.io, "jig");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.providers["hosted"] = { url = "https://llm.example/v1", models = { big = {} } }
         \\jig.auth["hosted"] = { env = "HOSTED_API_KEY" }
     });
-    const environ = try testEnviron(arena_state.allocator(), tmp.dir);
+    const environ = try tmp.env(arena_state.allocator());
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -1253,11 +1222,10 @@ test "a new core goes on with the session file of an earlier core" {
     const exe = try builtJig();
     defer testing.allocator.free(exe);
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const state = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    const environ = try testEnviron(arena, tmp.dir);
+    const state = tmp.path();
+    const environ = try tmp.env(arena);
 
     var id: []const u8 = "";
     for ([_][]const []const u8{
@@ -1318,9 +1286,9 @@ test "the built jig restarts into a new core that goes on with the session and s
     const exe = try builtJig();
     defer testing.allocator.free(exe);
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    const environ = try testEnviron(arena, tmp.dir);
+    const environ = try tmp.env(arena);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -1384,13 +1352,13 @@ test "built jig reports unusable provider while working with another" {
     const arena = arena_state.allocator();
     const exe = try builtJig();
     defer testing.allocator.free(exe);
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     try tmp.dir.createDirPath(testing.io, "jig");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.providers["hosted"] = { url = "https://llm.example/${HOSTED_ACCOUNT}/v1", models = { big = {} } }
     });
-    const environ = try testEnviron(arena, tmp.dir);
+    const environ = try tmp.env(arena);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -1434,9 +1402,9 @@ test "a core that restarts before the first prompt keeps the model that it start
     const exe = try builtJig();
     defer testing.allocator.free(exe);
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    const environ = try testEnviron(arena, tmp.dir);
+    const environ = try tmp.env(arena);
     const state = environ.get("XDG_STATE_HOME").?;
     const sessions_root = try Io.Dir.path.join(arena, &.{ state, "jig", "sessions" });
 
@@ -1506,7 +1474,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
     const exe = try builtJig();
     defer testing.allocator.free(exe);
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/words.lua", .data = "return { ended = 'the run ended' }" });
@@ -1519,7 +1487,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
         \\jig.on("tool_call", function(_, call) return "no " .. call.name end)
         \\error("the rest is skipped")
     });
-    var environ = try testEnviron(arena, tmp.dir);
+    var environ = try tmp.env(arena);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -1585,11 +1553,11 @@ test "built jig --no-init skips init.lua" {
     const exe = try builtJig();
     defer testing.allocator.free(exe);
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data = "jig.notify('loaded')" });
-    var environ = try testEnviron(arena, tmp.dir);
+    var environ = try tmp.env(arena);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -1638,7 +1606,7 @@ test "the built jig freezes Lua tool and hook registration after init" {
         \\  end
         \\end)
     );
-    const environ = try testEnviron(temp.arena(), dir);
+    const environ = try temp.tmp.env(temp.arena());
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
     var ending: Ending = .{};
@@ -1680,7 +1648,7 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
     const exe = try builtJig();
     defer testing.allocator.free(exe);
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
@@ -1689,7 +1657,7 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
         \\  ui.options.footer = { { ui.options.footer[1][1] .. " changed" } }
         \\end)
     });
-    const environ = try testEnviron(arena, tmp.dir);
+    const environ = try tmp.env(arena);
 
     for ([_]struct { []const []const u8, []const u8 }{
         .{
@@ -1746,15 +1714,13 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const exe = try temp.path("program");
     try Io.Dir.cwd().copyFile(built, dir, "program", io, .{});
     _ = try temp.write("jig/init.lua", "jig.sandbox = {}\n");
-    var environ = try testEnviron(arena, dir);
-    const short = try ShortTemp.init(arena, "restart");
-    defer short.deinit();
-    try environ.put("TMPDIR", short.path);
+    const environ = try temp.tmp.env(arena);
+    const rt = environ.get("TMPDIR").?;
     const runtime_name = if (builtin.os.tag.isDarwin())
         try arena.print("jig-{d}", .{std.c.getuid()})
     else
         "jig";
-    const live = try arena.print("{s}/{s}/{d}", .{ short.path, runtime_name, std.c.getpid() });
+    const live = try arena.print("{s}/{s}/{d}", .{ rt, runtime_name, std.c.getpid() });
     try Io.Dir.cwd().createDirPath(io, live);
     const sibling = try Io.Dir.path.join(arena, &.{ live, "live" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = sibling, .data = "another live core" });
@@ -1778,7 +1744,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
 
-    const root = try arena.print("{s}/{s}/{d}", .{ short.path, runtime_name, child.process.id.? });
+    const root = try arena.print("{s}/{s}/{d}", .{ rt, runtime_name, child.process.id.? });
     const launcher = try Io.Dir.path.join(arena, &.{ root, sandbox.launcher_name });
     const socket = try Io.Dir.path.join(arena, &.{ root, "core.sock" });
     const marker = try Io.Dir.path.join(arena, &.{ root, "old-runtime" });
@@ -1834,11 +1800,11 @@ test "the built jig refuses to start a sandbox without a pinned launcher" {
     defer testing.allocator.free(exe);
     _ = try temp.write("jig/init.lua", "jig.sandbox = {}\n");
     const blocked = if (builtin.os.tag.isDarwin())
-        try arena.print("runtime/jig-{d}", .{std.c.getuid()})
+        try arena.print("rt/jig-{d}", .{std.c.getuid()})
     else
-        "runtime/jig";
+        "rt/jig";
     _ = try temp.write(blocked, "cannot create the runtime directory here");
-    const environ = try testEnviron(arena, dir);
+    const environ = try temp.tmp.env(arena);
     const result = try std.process.run(arena, io, .{
         .argv = &.{ exe, "serve", "--stdio", "--no-session", "--model", "fake" },
         .cwd = .{ .dir = dir },
@@ -1857,13 +1823,11 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     const exe = try builtJig();
     defer testing.allocator.free(exe);
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.createDirPath(io, "work/guarded");
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const root = try arena.dupe(u8, buffer[0..try tmp.dir.realPath(io, &buffer)]);
-    const work = try Io.Dir.path.join(arena, &.{ root, "work" });
+    const work = try Io.Dir.path.join(arena, &.{ tmp.path(), "work" });
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data = try arena.print(
         \\jig.agents.default = {{ model = "fake" }}
         \\jig.sandbox = {{
@@ -1874,10 +1838,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
         \\  }},
         \\}}
     , .{work}) });
-    var environ = try testEnviron(arena, tmp.dir);
-    const temp = try ShortTemp.init(arena, "shim");
-    defer temp.deinit();
-    try environ.put("TMPDIR", temp.path);
+    const environ = try tmp.env(arena);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -1936,7 +1897,10 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     // The socket of the core is next to the shims, and no sandboxed process reaches it.
     try testing.expect(std.mem.find(u8, output, "nc=0") == null);
     try testing.expect(std.mem.find(u8, output, "nc=1") != null);
-    const runtime = try arena.print("{s}/jig-{d}/{d}", .{ temp.path, std.c.getuid(), child.process.id.? });
+    const runtime = try arena.print(
+        "{s}/jig-{d}/{d}",
+        .{ environ.get("TMPDIR").?, std.c.getuid(), child.process.id.? },
+    );
     try expectSigned(arena, try Io.Dir.path.join(arena, &.{ runtime, sandbox.launcher_name }));
     try expectSigned(arena, try Io.Dir.path.join(arena, &.{ runtime, "bin/touch" }));
 }
@@ -1949,7 +1913,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     const exe = try builtJig();
     defer testing.allocator.free(exe);
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
@@ -1960,7 +1924,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
         \\    jig.notify("the prompt has the policy") end
         \\end)
     });
-    var environ = try testEnviron(arena, tmp.dir);
+    var environ = try tmp.env(arena);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -2024,11 +1988,9 @@ test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3
     const arena = arena_state.allocator();
     const exe = try builtJig();
     defer testing.allocator.free(exe);
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    const blocked = try Io.Dir.path.join(arena, &.{ root, "blocked" });
+    const blocked = try Io.Dir.path.join(arena, &.{ tmp.path(), "blocked" });
     const jig = try Io.Dir.cwd().realPathFileAlloc(io, exe, arena);
     const profile = "(version 1)(allow default)(deny file-write*)(allow file-write* (literal \"/dev/null\"))";
 
@@ -2037,7 +1999,7 @@ test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3
             "2>&1; echo \"fd3: $(ls /dev/fd/3 2>&1 | head -c 2)\"'",
         .{ profile, jig, blocked },
     );
-    const environ = try testEnviron(arena, tmp.dir);
+    const environ = try tmp.env(arena);
     const sandboxed = try std.process.run(
         arena,
         io,
@@ -2080,7 +2042,7 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
     const exe = try builtJig();
     defer testing.allocator.free(exe);
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
@@ -2095,7 +2057,7 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
         \\  if prompt.project[1] ~= "Rules of the project." then jig.notify("missing: project") end
         \\end)
     });
-    var environ = try testEnviron(arena, tmp.dir);
+    var environ = try tmp.env(arena);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -2144,7 +2106,7 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     const docs = try Io.Dir.path.join(arena, &.{ prefix, "share", "jig", "doc" });
     const root = try Io.Dir.cwd().realPathFileAlloc(io, docs, arena);
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
@@ -2154,7 +2116,7 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
         \\  jig.notify(event.prompt.jig.docs[1]:find(section, 1, true) and "docs" or "no docs")
         \\end)
     });
-    const environ = try testEnviron(arena, tmp.dir);
+    const environ = try tmp.env(arena);
 
     var messages: Messages = .{ .skip = helpers.isState };
     defer messages.deinit();
@@ -2210,7 +2172,7 @@ test "built jig includes context files and skills in prompt and warns on duplica
     const exe = try builtJig();
     defer testing.allocator.free(exe);
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
     const files = [_][2][]const u8{
         .{ "config/jig/AGENTS.md", "GLOBAL RULES" },
@@ -2234,9 +2196,8 @@ test "built jig includes context files and skills in prompt and warns on duplica
         try tmp.dir.createDirPath(io, Io.Dir.path.dirname(file[0]).?);
         try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
     }
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    var environ = try testEnviron(arena, tmp.dir);
+    const root = tmp.path();
+    var environ = try tmp.env(arena);
     try environ.put("XDG_CONFIG_HOME", try Io.Dir.path.join(arena, &.{ root, "config" }));
     try environ.put("XDG_DATA_HOME", try Io.Dir.path.join(arena, &.{ root, "data" }));
 

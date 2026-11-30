@@ -687,10 +687,12 @@ pub const Target = struct {
     }
 };
 
+const helpers = @import("testing.zig");
+
 /// Temporary directory used by the tool tests. Paths handed to the tools are
 /// absolute, so the process working directory does not have to change.
 pub const TestDir = struct {
-    tmp: testing.TmpDir,
+    tmp: helpers.TempDir,
     arena_state: std.heap.ArenaAllocator,
     root: []const u8,
     abort: Latch = .{},
@@ -706,16 +708,14 @@ pub const TestDir = struct {
     registry: Registry,
 
     pub fn init() !TestDir {
-        var tmp = testing.tmpDir(.{});
+        var tmp = try helpers.TempDir.init();
         errdefer tmp.cleanup();
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         errdefer arena_state.deinit();
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const length = try tmp.dir.realPath(io_for_tests, &buffer);
 
         // The arena is filled after it is in place in this struct.
         var dir: TestDir = .{ .tmp = tmp, .arena_state = arena_state, .root = &.{}, .registry = undefined };
-        dir.root = try dir.arena_state.allocator().dupe(u8, buffer[0..length]);
+        dir.root = try dir.arena_state.allocator().dupe(u8, tmp.path());
         dir.registry = try .builtin(dir.arena_state.allocator());
         return dir;
     }
@@ -736,7 +736,10 @@ pub const TestDir = struct {
 
     /// Path relative to the process working directory.
     pub fn relative(self: *TestDir, sub: []const u8) ![]const u8 {
-        return std.Io.Dir.path.join(self.arena(), &.{ ".zig-cache", "tmp", &self.tmp.sub_path, sub });
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd = cwd_buf[0..try std.Io.Dir.cwd().realPath(io_for_tests, &cwd_buf)];
+        const target = try self.path(sub);
+        return std.Io.Dir.path.relativeAllocPosix(self.arena(), cwd, cwd, target);
     }
 
     pub fn write(self: *TestDir, sub: []const u8, data: []const u8) ![]const u8 {

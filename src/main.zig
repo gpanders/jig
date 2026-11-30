@@ -2497,7 +2497,7 @@ pub const Attach = struct {
             .fd => |fd| return .{ .handle = fd, .flags = .{ .nonblocking = false } },
             .unix => |path| path,
         };
-        const address = try std.Io.net.UnixAddress.init(path);
+        const address = try shims.unixAddress(path);
         const deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(listen_timeout_ms));
         while (true) {
             const stream = address.connect(io) catch |err| switch (err) {
@@ -3092,10 +3092,9 @@ test "logPath wipes the process directory when fresh and keeps it when reused" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const root = root_buf[0..try tmp.dir.realPath(testing.io, &root_buf)];
+    const root = tmp.path();
     var env: std.process.Environ.Map = .init(arena);
     try env.put("TMPDIR", root);
     try env.put("XDG_RUNTIME_DIR", root);

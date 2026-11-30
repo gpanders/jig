@@ -839,15 +839,14 @@ test "a second client reaches the core through its socket and gets the transcrip
     try messages.waitFor(.response, 1);
     const root = try arena.dupe(u8, messages.events.items[0].response.outcome.result.attach.session.id);
 
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    const dir = tmp.path();
     var socket_ui: SocketUi = .{ .core = link.core };
     const socket = try shims.Socket.listen(testing.allocator, io, dir, null, socket_ui.ui());
     defer socket.destroy();
     const path = try Io.Dir.path.join(arena, &.{ dir, "core.sock" });
-    const stream = try (try Io.net.UnixAddress.init(path)).connect(io);
+    const stream = try (try shims.unixAddress(path)).connect(io);
     defer stream.close(io);
     var in_buffer: [4096]u8 = undefined;
     var reader = stream.reader(io, &in_buffer);
