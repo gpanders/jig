@@ -19,6 +19,25 @@ let tools = new Map();
 let open = null;
 let sessionsAll = false;
 
+const defaults = { thinking: "hidden", tools: "coalesced", divider: 900, timestamps: false };
+const choices = {
+  thinking: ["hidden", "collapsed", "expanded"],
+  tools: ["coalesced", "collapsed", "expanded"],
+};
+let options = { ...defaults };
+
+function readOptions(given) {
+  const result = { ...defaults };
+  for (const [name, value] of Object.entries(given ?? {})) {
+    const fits = name in choices
+      ? choices[name].includes(value)
+      : typeof value === typeof defaults[name] && !(typeof value === "number" && value < 0);
+    if (fits) result[name] = value;
+    else note("err", `invalid web option ${name}: ${JSON.stringify(value)}`);
+  }
+  return result;
+}
+
 function el(tag, className, text) {
   const node = document.createElement(tag);
   if (className) node.className = className;
@@ -371,8 +390,9 @@ function subscribe() {
 
 function attach() {
   clearTranscript();
-  request("attach", { version: 1, name: "web" }, (result) => {
+  request("attach", { version: 1, name: "web", options: defaults }, (result) => {
     if (!result) return;
+    options = readOptions(result.options);
     session = result.session;
     models = session.models;
     selection = { model: session.model, level: session.level };

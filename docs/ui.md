@@ -65,6 +65,10 @@ Each mark is a span one cell wide and uses the default color for its kind unless
 
 A span in the TUI options can also set `spinner`, a number of seconds from `0.05` to `60`. The TUI then shows each line of the span text as a frame, and a new frame every `spinner` seconds.
 
+### Web UI options
+
+The web UI in `web/` attaches with the name `"web"`. Its options `thinking`, `tools`, `divider` and `timestamps` take the same values and defaults as the TUI options of the same names. An invalid value emits a notice in the web UI and keeps that option's default.
+
 ### Values that change
 
 Options are data. A function in the options fails the `ui_attach` hook. To show a value that changes, use a template in `footer` or `editor`, such as `${run.started|elapsed}` (see [Templates](#templates)). To show a custom value, publish it with `jig.var` and insert it with `$var.name`.
