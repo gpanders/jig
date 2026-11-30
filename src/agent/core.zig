@@ -4560,10 +4560,7 @@ test "an interrupted compact action keeps the history" {
     try harness.run("first");
     try expectActions(&harness, &.{"compact"});
     try testing.expect(harness.core.trigger("compact"));
-    for (0..5000) |_| {
-        if (harness.script.count() == 2) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-    } else return error.Timeout;
+    try harness.script.waitForCount(2);
     try harness.interrupt();
     try harness.log.waitForRunEnds(2);
     try testing.expect(hasNotice(&harness, "interrupted"));
@@ -6136,10 +6133,7 @@ test "parallel subagent calls run concurrently and each reply names its agent" {
 
     try harness.submit("go");
     // Both subagents asked before either one answered.
-    for (0..5000) |_| {
-        if (harness.script.count() == 4) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-    } else return error.Timeout;
+    try harness.script.waitForCount(4);
     try harness.log.waitForRunEnds(1);
     harness.script.release();
     try harness.log.waitFor(.event, 2);
@@ -6193,10 +6187,7 @@ test "a subagent with running subagents ends after their replies" {
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
-    for (0..5000) |_| {
-        if (harness.script.count() == 5) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-    } else return error.Timeout;
+    try harness.script.waitForCount(5);
     try harness.log.waitForRunEnds(1);
     harness.script.release();
     try harness.log.waitForRunEnds(2);
@@ -6243,10 +6234,7 @@ test "a nested subagent's reply goes to the agent that started it, whatever its 
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
-    for (0..10_000) |_| {
-        if (harness.script.count() == 5) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-    } else return error.Timeout;
+    try harness.script.waitForCount(5);
     try harness.log.waitForRunEnds(1);
     harness.script.release();
     try harness.log.waitForRunEnds(2);
@@ -6531,10 +6519,7 @@ test "each agent holds the state of its own run" {
 
     try harness.submit("go");
     try harness.log.waitForRunEnds(1);
-    for (0..10_000) |_| {
-        if (harness.script.count() == 3) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-    } else return error.Timeout;
+    try harness.script.waitForCount(3);
 
     var child = harness.inspect("s/1");
     for (0..10_000) |_| {
@@ -6584,10 +6569,7 @@ test "an interrupt ends the run of any agent and leaves the agents below it runn
         const id = target orelse harness.core.root.agentId();
 
         try harness.submit("go");
-        for (0..10_000) |_| {
-            if (harness.script.count() == 5) break;
-            try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-        } else return error.Timeout;
+        try harness.script.waitForCount(5);
         try testing.expectEqual(.ok, try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, id) }));
         const ended = try arena_state.allocator().print("end {s};", .{id});
         for (0..10_000) |_| {
@@ -6633,10 +6615,7 @@ test "UIs learn when an agent joins and leaves the tree" {
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
-    for (0..5000) |_| {
-        if (harness.script.count() == 5) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-    } else return error.Timeout;
+    try harness.script.waitForCount(5);
     try harness.sendFrom(second.sink(), .{ .attach = .{} });
     try second.waitFor(.response, 1);
     const listed = second.events.items[0].response.outcome.result.attach.agents;
@@ -7906,10 +7885,7 @@ test "a subagent's usage keeps the root session's context size" {
     // The subagent's reply comes after the root's second request started, so
     // it starts a third.
     try harness.submit("go");
-    for (0..5000) |_| {
-        if (harness.script.count() == 3) break;
-        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-    } else return error.Timeout;
+    try harness.script.waitForCount(3);
     harness.script.release();
     try harness.log.waitFor(.usage, 3);
 

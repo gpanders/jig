@@ -81,6 +81,15 @@ pub const Scripted = struct {
         return self.requests.items.len;
     }
 
+    /// Waits until `n` requests came, from any task.
+    pub fn waitForCount(self: *Scripted, n: usize) !void {
+        for (0..10_000) |_| {
+            if (self.count() >= n) return;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        return error.Timeout;
+    }
+
     /// The request that step `index` answered.
     pub fn answered(self: *Scripted, index: usize) ?Request {
         self.lock.lockUncancelable(io);
