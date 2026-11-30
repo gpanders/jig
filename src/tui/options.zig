@@ -45,6 +45,8 @@ pub const Options = struct {
     open_call_rows: u16 = 20,
     /// How thinking blocks show when the UI attaches.
     thinking: transcripts.ThinkingDisplay = .hidden,
+    /// How tool calls show when the UI attaches.
+    tools: transcripts.ToolsDisplay = .coalesced,
     /// Rows below the editor. Null falls back to `default_footer`.
     footer: ?[]const Row = default_footer,
     /// Editor borders. Null falls back to `default_editor`.

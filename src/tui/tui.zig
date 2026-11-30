@@ -128,10 +128,15 @@ const tui_actions = [_]TuiActionSpec{
         .when = .has_levels,
     },
     .{
-        .name = "toggle_expanded",
+        .name = "cycle_tools",
         .keys = &.{"ctrl+o"},
-        .label = "Toggle tool details",
-        .description = "Expand or collapse tool calls",
+        .label = "Cycle tools display",
+        .description = "Group tool calls, show one row for each call, or open every call",
+    },
+    .{
+        .name = "set_view",
+        .label = "Set view",
+        .description = "Set the thinking and tools display",
     },
     .{
         .name = "cycle_thinking",
@@ -1595,6 +1600,7 @@ pub const Tui = struct {
             self.look_arena = next_look_arena;
         }
         if (options.thinking != self.options.thinking) self.transcript.setThinking(options.thinking);
+        if (options.tools != self.options.tools) self.transcript.setTools(options.tools);
         self.options = options;
         self.options_arena.deinit();
         self.options_arena = next_arena;
@@ -2270,6 +2276,29 @@ pub const Tui = struct {
         try self.setThinking(levels[(at + 1) % levels.len]);
     }
 
+    /// Sets the thinking and tools display from `args`, a JSON object with
+    /// optional `thinking` and `tools` strings. Shows a notice for a value
+    /// that it does not know.
+    fn setView(self: *Tui, args: []const u8) !void {
+        const Args = struct { thinking: ?[]const u8 = null, tools: ?[]const u8 = null };
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const view = std.json.parseFromSliceLeaky(Args, arena, if (args.len == 0) "{}" else args, .{
+            .ignore_unknown_fields = true,
+        }) catch return self.note(.err, "set_view takes { thinking?, tools? }");
+        if (view.thinking) |name| {
+            if (std.meta.stringToEnum(transcripts.ThinkingDisplay, name)) |thinking| {
+                self.transcript.setThinking(thinking);
+            } else try self.note(.err, try arena.print("unknown thinking display \"{s}\"", .{name}));
+        }
+        if (view.tools) |name| {
+            if (std.meta.stringToEnum(transcripts.ToolsDisplay, name)) |tools| {
+                self.transcript.setTools(tools);
+            } else try self.note(.err, try arena.print("unknown tools display \"{s}\"", .{name}));
+        }
+    }
+
     fn runUiAction(self: *Tui, name: []const u8, args: []const u8) !KeyResult {
         const Name = enum {
             submit,
@@ -2278,8 +2307,9 @@ pub const Tui = struct {
             quit,
             page_up,
             page_down,
-            toggle_expanded,
+            cycle_tools,
             cycle_thinking,
+            set_view,
             cycle_model,
             cycle_level,
             pick_model,
@@ -2296,7 +2326,7 @@ pub const Tui = struct {
         // Modal dialogs block global bindings except terminal job control and
         // read-only transcript inspection needed while answering a dialog.
         if (!self.dialogs.isEmpty()) switch (action) {
-            .@"suspend", .page_up, .page_down, .toggle_expanded, .cycle_thinking => {},
+            .@"suspend", .page_up, .page_down, .cycle_tools, .cycle_thinking, .set_view => {},
             else => return .passed,
         };
         switch (action) {
@@ -2307,8 +2337,12 @@ pub const Tui = struct {
             },
             .submit => try self.submit(),
             .newline => try self.editor.newline(),
-            .toggle_expanded => {
-                self.transcript.toggleExpanded();
+            .cycle_tools => {
+                self.transcript.cycleTools();
+                self.view.unselect();
+            },
+            .set_view => {
+                try self.setView(args);
                 self.view.unselect();
             },
             .cycle_thinking => {
@@ -3011,10 +3045,6 @@ test "enter submits, modified enter inserts newline and page/ctrl+o reach view" 
     try testing.expectEqualStrings("a\n\nb", tui.editor.slice());
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"a\n\nb"});
-
-    const expanded = tui.transcript.expanded_all;
-    try testing.expect(try tui.handle(ctrl('o')));
-    try testing.expectEqual(!expanded, tui.transcript.expanded_all);
 }
 
 test "core bindings replace prior ones and the newest that can run sends its action" {
@@ -3070,9 +3100,8 @@ test "an open dialog takes keys, replies to the core and closes itself" {
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
 
     // A key that the dialog has no use for still reaches the bindings.
-    const expanded = tui.transcript.expanded_all;
     try testing.expect(try tui.handle(ctrl('o')));
-    try testing.expectEqual(!expanded, tui.transcript.expanded_all);
+    try testing.expectEqual(.collapsed, tui.transcript.tools);
 
     var screen: Fixture = undefined;
     try screen.init(16, 40);
@@ -3159,6 +3188,7 @@ test "open modal dialogs block global bindings except allowlisted TUI actions" {
 
     // Allowlisted view inspection and suspend actions still work.
     try testing.expect(!tui.transcript.items.items[0].tool.open);
+    try testing.expect(try tui.handle(ctrl('o')));
     try testing.expect(try tui.handle(ctrl('o')));
     try testing.expect(tui.transcript.items.items[0].tool.open);
     try testing.expectEqual(KeyResult.@"suspend", try tui.pressKey(.{ .codepoint = 'z', .mods = .{ .ctrl = true } }));
@@ -3792,6 +3822,61 @@ test "shift tab cycles the thinking display, which starts at the thinking option
     try testing.expect(try tui.handle(shift_tab));
     try harness.setOptions("{\"thinking\":\"collapsed\",\"open_call_rows\":4}");
     try testing.expectEqual(.expanded, tui.transcript.thinking);
+}
+
+test "ctrl o cycles the tools display, which starts at the tools option" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try testing.expectEqual(.coalesced, tui.transcript.tools);
+    try testing.expect(try tui.handle(ctrl('o')));
+    try testing.expectEqual(.collapsed, tui.transcript.tools);
+    try testing.expect(try tui.handle(ctrl('o')));
+    try testing.expectEqual(.expanded, tui.transcript.tools);
+    try testing.expect(try tui.handle(ctrl('o')));
+    try testing.expectEqual(.coalesced, tui.transcript.tools);
+
+    try harness.setOptions("{\"tools\":\"expanded\"}");
+    try testing.expectEqual(.expanded, tui.transcript.tools);
+}
+
+test "set_view sets the thinking and tools display, also while a dialog is open" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    const list = try testing.allocator.alloc(protocol.Binding, 3);
+    list[0] = .{
+        .key = try dupe("f1"),
+        .action = try dupe("tui:set_view"),
+        .args = try dupe("{\"tools\":\"expanded\"}"),
+    };
+    list[1] = .{
+        .key = try dupe("f2"),
+        .action = try dupe("tui:set_view"),
+        .args = try dupe("{\"thinking\":\"collapsed\",\"tools\":\"collapsed\"}"),
+    };
+    list[2] = .{ .key = try dupe("f3"), .action = try dupe("tui:set_view"), .args = try dupe("{\"tools\":\"open\"}") };
+    try harness.apply(.{ .bindings = list });
+
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f1 } }));
+    try testing.expectEqual(.expanded, tui.transcript.tools);
+    try testing.expectEqual(.hidden, tui.transcript.thinking);
+
+    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .select = .{
+        .title = "Pick",
+        .items = &.{ .{ .label = "one" }, .{ .label = "two" } },
+    } } }));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f2 } }));
+    try testing.expectEqual(.collapsed, tui.transcript.tools);
+    try testing.expectEqual(.collapsed, tui.transcript.thinking);
+
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f3 } }));
+    try testing.expectEqual(.collapsed, tui.transcript.tools);
+    const items = tui.transcript.items.items;
+    try testing.expectEqualStrings("unknown tools display \"open\"", items[items.len - 1].notice.text);
 }
 
 test "a prompt submitted during a run waits below the transcript and then runs" {

@@ -3449,7 +3449,7 @@ fn shownRows(arena: std.mem.Allocator, core: *Core, prompt: ?[]const u8) ![]cons
         }
     }
     // Each call and its result shows.
-    ui.transcript.toggleExpanded();
+    ui.transcript.setTools(.expanded);
     var screen: Fixture = undefined;
     try screen.init(40, 120);
     defer screen.deinit();

@@ -59,7 +59,13 @@ The TUI has these actions, with their default keys:
 - `tui:newline` (`shift+enter`, `alt+enter`)
 - `tui:clear_prompt`, `tui:quit` (`ctrl+c`)
 - `tui:page_up`, `tui:page_down` (`pageup`, `pagedown`)
-- `tui:toggle_expanded` (`ctrl+o`), `tui:cycle_thinking` (`shift+tab`)
+- `tui:cycle_tools` (`ctrl+o`), `tui:cycle_thinking` (`shift+tab`): step through the values of the `tools` and `thinking` [TUI options](ui.md).
+- `tui:set_view` (unbound): sets the thinking display, the tools display or both. Values that the TUI does not know show a notice:
+
+```lua
+jig.bind("f2", "tui:set_view", { thinking = "expanded", tools = "expanded" })
+```
+
 - `tui:cycle_model` (`ctrl+p`), `tui:cycle_level` (`ctrl+t`), `tui:pick_model` (`ctrl+l`), `tui:pick_thinking` (unbound)
 - `tui:command_palette` (`ctrl+shift+p`)
 - `tui:new_session`, `tui:resume_session` (unbound, also in the command palette)

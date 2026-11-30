@@ -53,6 +53,10 @@ pub const ToolResult = struct {
 /// How thinking blocks show: not at all, as one label each, or in full.
 pub const ThinkingDisplay = enum { hidden, collapsed, expanded };
 
+/// How tool calls show: the calls between two replies as one row, each call
+/// as one row, or each call open.
+pub const ToolsDisplay = enum { coalesced, collapsed, expanded };
+
 /// Where an item shows.
 pub const Place = struct {
     /// How many rows it nests under.
@@ -73,9 +77,8 @@ pub const Group = struct {
 pub const Transcript = struct {
     gpa: std.mem.Allocator,
     items: std.ArrayList(Item) = .empty,
-    /// Whether tool calls start expanded. Toggling every call flips this, so
-    /// later calls follow the same choice.
-    expanded_all: bool = false,
+    /// How tool calls show. A new call starts open while this is `expanded`.
+    tools: ToolsDisplay = .coalesced,
     /// How thinking blocks show. A new block starts open while this is
     /// `expanded`.
     thinking: ThinkingDisplay = .hidden,
@@ -147,7 +150,7 @@ pub const Transcript = struct {
                     .name = call.name,
                     .call = call.summary,
                     .call_expanded = call.expanded,
-                    .open = self.expanded_all,
+                    .open = self.tools == .expanded,
                     .scroll = std.math.maxInt(u32),
                 } }) catch event.deinit(self.gpa);
             },
@@ -317,11 +320,25 @@ pub const Transcript = struct {
         return item == .thinking and self.thinking == .hidden;
     }
 
-    /// Expands or collapses all tool calls and sets the default for new ones.
-    pub fn toggleExpanded(self: *Transcript) void {
-        self.expanded_all = !self.expanded_all;
+    /// Steps the tools display from coalesced to collapsed to expanded, and
+    /// back to coalesced.
+    pub fn cycleTools(self: *Transcript) void {
+        self.setTools(switch (self.tools) {
+            .coalesced => .collapsed,
+            .collapsed => .expanded,
+            .expanded => .coalesced,
+        });
+    }
+
+    /// Sets how tool calls show. Expanded opens every call. The others
+    /// close every call, and coalesced also closes every group.
+    pub fn setTools(self: *Transcript, tools: ToolsDisplay) void {
+        self.tools = tools;
         for (self.items.items) |*item| switch (item.*) {
-            .tool => |*tool| tool.open = self.expanded_all,
+            .tool => |*tool| {
+                tool.open = tools == .expanded;
+                if (tools == .coalesced) tool.group_open = false;
+            },
             else => {},
         };
     }
@@ -334,7 +351,7 @@ pub const Transcript = struct {
         const items = self.items.items;
         const out = try arena.alloc(Place, items.len);
         @memset(out, .{});
-        if (!self.expanded_all) self.findGroups(out);
+        if (self.tools == .coalesced) self.findGroups(out);
         // The depth of each call's own row, and whether that row shows.
         const rows = try arena.alloc(struct { depth: u8, shown: bool }, items.len);
         var seen: std.StringHashMapUnmanaged(usize) = .empty;
@@ -653,7 +670,7 @@ test "the calls between two replies make one group, which a reply ends" {
     try testing.expectEqual(Place{ .depth = 1 }, open[2]);
     try testing.expectEqual(Place{ .depth = 1 }, open[4]);
 
-    transcript.toggleExpanded();
+    transcript.setTools(.collapsed);
     for (try transcript.places(arena), transcript.items.items) |place, item| {
         try testing.expectEqual(item == .thinking, place.hidden);
         try testing.expectEqual(null, place.group);
@@ -881,26 +898,29 @@ test "a failed result marks the tool failed and notices are kept" {
     try testing.expectEqual(protocol.Notice.Kind.interrupted, transcript.items.items[1].notice.kind);
 }
 
-test "toggling every tool call flips each block and later calls follow" {
+test "the tools display opens or closes every call, and later calls follow it" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
 
     transcript.apply(try makeCall(gpa, "call-1"));
     transcript.apply(try makeCall(gpa, "call-2"));
-    try testing.expect(!transcript.items.items[0].tool.open);
-    try testing.expect(!transcript.items.items[1].tool.open);
+    transcript.toggleGroup(0);
+    transcript.items.items[1].tool.open = true;
 
-    transcript.toggleExpanded();
+    transcript.setTools(.expanded);
     try testing.expect(transcript.items.items[0].tool.open);
     try testing.expect(transcript.items.items[1].tool.open);
-
     transcript.apply(try makeCall(gpa, "call-3"));
     try testing.expect(transcript.items.items[2].tool.open);
 
-    transcript.toggleExpanded();
-    try testing.expect(!transcript.items.items[0].tool.open);
-    try testing.expect(!transcript.items.items[2].tool.open);
+    transcript.setTools(.collapsed);
+    for (transcript.items.items) |item| try testing.expect(!item.tool.open);
+
+    transcript.setTools(.coalesced);
+    try testing.expect(!transcript.items.items[0].tool.group_open);
+    transcript.apply(try makeCall(gpa, "call-4"));
+    try testing.expect(!transcript.items.items[3].tool.open);
 }
 
 test "toggling one item leaves the others alone" {
