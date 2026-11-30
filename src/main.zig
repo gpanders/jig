@@ -466,7 +466,6 @@ const SessionEnv = struct {
     io: std.Io,
     environ: *const std.process.Environ.Map,
     limits: ?*sandbox.Sandbox,
-    policies: ?*shims.Policies,
     /// The prompt of the place where jig starts. The places that `build`
     /// makes copy it.
     prompt_source: *system_prompt.Source,
@@ -599,8 +598,8 @@ const SessionEnv = struct {
         self.gpa.destroy(built);
     }
 
-    /// Points the shims and the working directory at `new_cwd`, and lets
-    /// the commands of every place read the tree's long output.
+    /// Points the working directory at `new_cwd`, and lets the commands of
+    /// every place read the tree's long output.
     fn changed(
         ctx: *anyopaque,
         _: []const u8,
@@ -614,16 +613,9 @@ const SessionEnv = struct {
         const arena = next_arena.allocator();
 
         const owned_cwd = try arena.dupe(u8, if (new_cwd.len > 0) new_cwd else self.cwd);
-        var read: std.EnumSet(Core.Problem.Source) = .empty;
-        var problems: std.ArrayList(Core.Problem) = .empty;
         const spill = if (spill_path) |path| try arena.dupe(u8, path) else null;
         const spill_changed = !std.mem.eql(u8, spill orelse "", self.spill orelse "");
         self.spill = spill;
-        var here: ?sandbox.Sandbox = null;
-        if (self.limits != null) {
-            here = try self.limitsFor(arena, owned_cwd, &problems);
-            if (here != null) read.insert(.sandbox_rules);
-        }
 
         if (cwd_changed) {
             const dir = try std.Io.Dir.cwd().openDir(self.io, owned_cwd, .{});
@@ -631,8 +623,7 @@ const SessionEnv = struct {
             try std.process.setCurrentDir(self.io, dir);
         }
 
-        if (self.limits) |limits| if (here) |policies_limits| {
-            if (self.policies) |policies| policies.update(policies_limits.places.?, policies_limits.policy);
+        if (self.limits) |limits| {
             var ignored: std.ArrayList(Core.Problem) = .empty;
             const first = (try self.limitsFor(arena, limits.cwd, &ignored)).?;
             limits.policy = first.policy;
@@ -647,13 +638,13 @@ const SessionEnv = struct {
                     built.source.sandbox = try built.limits.policy.describe(built_arena);
                 }
             }
-        };
+        }
         self.fake.cwd = owned_cwd;
         self.cwd = owned_cwd;
 
         self.arena.deinit();
         self.arena = next_arena;
-        return .{ .read = read, .problems = problems.items };
+        return .{};
     }
 };
 
@@ -1414,7 +1405,6 @@ pub fn main(init: std.process.Init) !void {
         .io = io,
         .environ = init.environ_map,
         .limits = if (limits) |*found| found else null,
-        .policies = if (shim_set) |set| @ptrCast(@alignCast(set.decider.ctx)) else null,
         .prompt_source = &prompt_source,
         .skill_specs = settings.resources.skills,
         .agent_dirs = agent_dirs,
@@ -3762,7 +3752,6 @@ test "each place limits write and bash to its own directory when the rules allow
         .io = io,
         .environ = &environ,
         .limits = &limits,
-        .policies = null,
         .prompt_source = &prompt_source,
         .skill_specs = &.{},
         .agent_dirs = &.{},
@@ -3842,7 +3831,6 @@ test "a place has the problems, skills, agents and default model of its director
         .io = io,
         .environ = &env_map,
         .limits = null,
-        .policies = null,
         .prompt_source = &prompt_source,
         .skill_specs = &.{ ".jig/skills", ".agents/skills" },
         .agent_dirs = &.{".jig/agents"},

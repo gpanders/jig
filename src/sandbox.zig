@@ -244,6 +244,8 @@ pub const Calls = struct {
     lock: Io.Mutex = .init,
     next: u64 = 1,
     started: [max_running]u64 = undefined,
+    /// The limits of each started call's place, by index in `started`.
+    limits: [max_running]?*const Sandbox = undefined,
     count: usize = 0,
     waiting: std.DoublyLinkedList = .{},
 
@@ -258,16 +260,27 @@ pub const Calls = struct {
         followed: bool = false,
     };
 
-    /// Starts a call and returns its number, which is never zero.
-    pub fn start(self: *Calls, io: Io) error{TooManyCalls}!u64 {
+    /// Starts a call under `limits` and returns its number, which is never
+    /// zero. `limits` must outlive the call.
+    pub fn start(self: *Calls, io: Io, limits: ?*const Sandbox) error{TooManyCalls}!u64 {
         self.lock.lockUncancelable(io);
         defer self.lock.unlock(io);
         if (self.count == max_running) return error.TooManyCalls;
         const call = self.next;
         self.next += 1;
         self.started[self.count] = call;
+        self.limits[self.count] = limits;
         self.count += 1;
         return call;
+    }
+
+    /// The limits that `call` started under. Null when it does not run or
+    /// started without limits.
+    pub fn limitsOf(self: *Calls, io: Io, call: u64) ?*const Sandbox {
+        self.lock.lockUncancelable(io);
+        defer self.lock.unlock(io);
+        const index = std.mem.findScalar(u64, self.started[0..self.count], call) orelse return null;
+        return self.limits[index];
     }
 
     /// Ends `call` and the checks that wait for it.
@@ -279,6 +292,7 @@ pub const Calls = struct {
         const index = started orelse return;
         self.count -= 1;
         self.started[index] = self.started[self.count];
+        self.limits[index] = self.limits[self.count];
         var node = self.waiting.first;
         while (node) |found| : (node = found.next) {
             const wait: *Wait = @fieldParentPtr("node", found);
@@ -346,9 +360,12 @@ pub fn tagged(arena: Allocator, profile: []const u8, tag: []const u8) Allocator.
 /// Lists commands whose per-command rules allow an access the base denies.
 pub const Hints = struct {
     ctx: *anyopaque,
+    /// The commands whose rules allow `access` to `path`, with relative
+    /// patterns from `places`.
     may: *const fn (
         ctx: *anyopaque,
         arena: Allocator,
+        places: ?Places,
         access: Access,
         path: []const u8,
     ) Allocator.Error![]const []const u8,

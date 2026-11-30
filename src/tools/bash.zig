@@ -558,7 +558,7 @@ pub fn explain(
         );
         const hints = if (ctx.sandbox) |limits| limits.hints else null;
         if (access != null and hints != null and denial.target.len > 0) {
-            const names = try hints.?.may(hints.?.ctx, arena, access.?, denial.target);
+            const names = try hints.?.may(hints.?.ctx, arena, ctx.sandbox.?.places, access.?, denial.target);
             if (names.len > 0) {
                 try out.print(
                     arena,
@@ -617,7 +617,10 @@ fn spawn(
     cwd: []const u8,
 ) !Spawned {
     const calls = if (ctx.sandbox) |limits| limits.calls else null;
-    const call: sandbox.Call = if (calls) |found| .{ .calls = found, .id = try found.start(ctx.io) } else .{};
+    const call: sandbox.Call = if (calls) |found|
+        .{ .calls = found, .id = try found.start(ctx.io, ctx.sandbox) }
+    else
+        .{};
     errdefer call.end(ctx.io);
     const fds = try std.Io.Threaded.pipe2(.{ .CLOEXEC = true });
     const output: std.Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
@@ -1603,6 +1606,7 @@ test "bash result reports sandbox denials and which command is allowed" {
         fn may(
             _: *anyopaque,
             a: std.mem.Allocator,
+            _: ?sandbox.Places,
             access: sandbox.Access,
             path: []const u8,
         ) std.mem.Allocator.Error![]const []const u8 {

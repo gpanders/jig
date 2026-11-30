@@ -294,14 +294,20 @@ pub const Policies = struct {
     /// Ends a command's prompt when its bash call ends. Null leaves the
     /// prompt open until the command ends.
     calls: ?*sandbox.Calls = null,
-    lock: Io.Mutex = .init,
 
-    /// Replaces `places` and `base_policy` atomically with respect to concurrent checks.
-    pub fn update(self: *Policies, places: sandbox.Places, base_policy: sandbox.Policy) void {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        self.places = places;
-        self.base_policy.* = base_policy;
+    /// Where the relative patterns of `request` start: the place of its
+    /// call, or the directory where it runs when no running call matches.
+    fn placesOf(self: *Policies, request: Check) sandbox.Places {
+        if (self.placesOfCall(request.call)) |places| return places;
+        var places = self.places;
+        if (request.cwd.len > 0) places.cwd = request.cwd;
+        return places;
+    }
+
+    fn placesOfCall(self: *Policies, call: u64) ?sandbox.Places {
+        const calls = self.calls orelse return null;
+        const limits = calls.limitsOf(self.io, call) orelse return null;
+        return limits.places;
     }
 
     pub fn decider(self: *Policies) Decider {
@@ -335,22 +341,18 @@ pub const Policies = struct {
         switch (decision) {
             .deny => |reason| return .{ .verdict = .deny, .reason = reason },
             .function => return denied(arena, "the function for {s} answered with a function", .{command.name}),
-            .rules => |rules| return self.allowed(arena, command.name, rules, request.call),
+            .rules => |rules| return self.allowed(arena, command.name, rules, request),
             .ask => |rules| {
-                const checked = try self.allowed(arena, command.name, rules, request.call);
+                const checked = try self.allowed(arena, command.name, rules, request);
                 if (checked.verdict == .deny) return checked;
                 const line = try commandLine(arena, request);
                 const asker = self.asker orelse return denied(arena, "no one can allow {s}", .{line});
 
-                const here = blk: {
-                    self.lock.lockUncancelable(self.io);
-                    defer self.lock.unlock(self.io);
-                    break :blk std.mem.eql(
-                        u8,
-                        std.mem.trimEnd(u8, request.cwd, "/"),
-                        std.mem.trimEnd(u8, self.places.cwd, "/"),
-                    );
-                };
+                const here = std.mem.eql(
+                    u8,
+                    std.mem.trimEnd(u8, request.cwd, "/"),
+                    std.mem.trimEnd(u8, (self.placesOfCall(request.call) orelse self.places).cwd, "/"),
+                );
                 const question = if (here)
                     try arena.print("Run {s}?", .{line})
                 else
@@ -377,14 +379,13 @@ pub const Policies = struct {
         arena: Allocator,
         name: []const u8,
         rules: sandbox.Spec,
-        call: u64,
+        request: Check,
     ) Allocator.Error!Checked {
+        const call = request.call;
         const path = try find(arena, self.io, self.env.get("PATH") orelse "", name, self.bin) orelse
             return denied(arena, "{s}: command not found", .{name});
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
         var problems: std.ArrayList([]const u8) = .empty;
-        var policy = try sandbox.buildFor(arena, self.io, self.base, rules, self.places, &problems);
+        var policy = try sandbox.buildFor(arena, self.io, self.base, rules, self.placesOf(request), &problems);
         policy.hidden_sockets = &.{self.root};
         var env: std.ArrayList([]const u8) = .empty;
         for (self.env.keys(), self.env.values()) |variable, value| {
@@ -408,12 +409,12 @@ pub const Policies = struct {
     fn may(
         ctx: *anyopaque,
         arena: Allocator,
+        places: ?sandbox.Places,
         access: sandbox.Access,
         path: []const u8,
     ) Allocator.Error![]const []const u8 {
         const self: *Policies = @ptrCast(@alignCast(ctx));
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
+        const here = places orelse self.places;
         var names: std.ArrayList([]const u8) = .empty;
         for (self.commands) |command| {
             // A function decides only at a run, so it has no rules to look at.
@@ -422,7 +423,7 @@ pub const Policies = struct {
                 .deny, .function => continue,
             };
             var problems: std.ArrayList([]const u8) = .empty;
-            const policy = try sandbox.buildFor(arena, self.io, self.base, rules, self.places, &problems);
+            const policy = try sandbox.buildFor(arena, self.io, self.base, rules, here, &problems);
             if (policy.allows(access, path)) try names.append(arena, command.name);
         }
         return names.items;
@@ -882,7 +883,7 @@ test "an ask prompt ends with its bash call while other entries outlive the call
     };
     var live: Abandoned = .{};
 
-    const call = try calls.start(testing.io);
+    const call = try calls.start(testing.io, null);
     try testing.expectEqual(.allow, (try policies.answer(arena, .{ .command = "tool", .call = call }, &live)).verdict);
     fakes.ends = call;
     try testing.expectEqualStrings(
@@ -896,6 +897,60 @@ test "an ask prompt ends with its bash call while other entries outlive the call
     );
     try testing.expectEqual(2, fakes.asked);
     try testing.expectEqual(.allow, (try policies.answer(arena, .{ .command = "free", .call = call }, &live)).verdict);
+}
+
+test "a check takes the rules of its call's place, or of the directory it runs in without one" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(
+        testing.io,
+        .{ .sub_path = "tool", .data = "", .flags = .{ .permissions = .executable_file } },
+    );
+    for ([_][]const u8{ "work", "other", "elsewhere" }) |name| try tmp.dir.createDirPath(testing.io, name);
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buffer[0..try tmp.dir.realPath(testing.io, &buffer)];
+    const work = try Io.Dir.path.join(arena, &.{ dir, "work" });
+    const other = try Io.Dir.path.join(arena, &.{ dir, "other" });
+    const elsewhere = try Io.Dir.path.join(arena, &.{ dir, "elsewhere" });
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("PATH", dir);
+
+    const base: []const sandbox.Spec = &.{.{}};
+    var problems: std.ArrayList([]const u8) = .empty;
+    const places: sandbox.Places = .{ .cwd = work };
+    var base_policy = try sandbox.build(arena, testing.io, base, places, &problems);
+    const other_places: sandbox.Places = .{ .cwd = other };
+    const other_limits: sandbox.Sandbox = .{
+        .cwd = other,
+        .policy = try sandbox.build(arena, testing.io, base, other_places, &problems),
+        .places = other_places,
+    };
+    var calls: sandbox.Calls = .{};
+    var policies: Policies = .{
+        .io = testing.io,
+        .base = base,
+        .commands = &.{.{ .name = "tool", .decision = .{ .rules = .{ .write = .{ .allow = &.{"."} } } } }},
+        .places = places,
+        .root = "/nowhere",
+        .bin = "/nowhere/bin",
+        .env = &env,
+        .base_policy = &base_policy,
+        .calls = &calls,
+    };
+    var live: Abandoned = .{};
+
+    const call = try calls.start(testing.io, &other_limits);
+    const in_other = try policies.answer(arena, .{ .command = "tool", .call = call, .cwd = elsewhere }, &live);
+    try testing.expect(std.mem.find(u8, in_other.profile, other) != null);
+    try testing.expect(std.mem.find(u8, in_other.profile, elsewhere) == null);
+    calls.end(testing.io, call);
+
+    const unknown = try policies.answer(arena, .{ .command = "tool", .call = call, .cwd = elsewhere }, &live);
+    try testing.expect(std.mem.find(u8, unknown.profile, elsewhere) != null);
+    try testing.expect(std.mem.find(u8, unknown.profile, work) == null);
 }
 
 test "shim function entries decide each run dynamically" {
