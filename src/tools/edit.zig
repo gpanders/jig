@@ -73,7 +73,7 @@ pub const Hunk = struct {
 const context_lines = 3;
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    const path = args.path.value;
+    const path = try ctx.resolve(arena, args.path.value);
     const edits = args.edits.items;
     try tools.permit(ctx, arena, .read, path);
     try tools.permit(ctx, arena, .write, path);

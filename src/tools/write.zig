@@ -44,7 +44,7 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
 }
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    const path = args.path.value;
+    const path = try ctx.resolve(arena, args.path.value);
     if (path.len > 0 and std.Io.Dir.path.isSep(path[path.len - 1])) {
         return tools.pathError(ctx, arena, path, error.IsDir);
     }

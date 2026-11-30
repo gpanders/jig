@@ -72,7 +72,7 @@ pub const Output = struct {
 };
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    const path = args.path.value;
+    const path = try ctx.resolve(arena, args.path.value);
     const first: usize = if (args.offset) |offset| @intCast(offset.value) else 1;
     const end = first +| if (args.limit) |limit| @as(usize, @intCast(limit.value)) else default_limit;
     try tools.permit(ctx, arena, .read, path);

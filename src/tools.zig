@@ -71,6 +71,13 @@ pub const Context = struct {
     /// Session, model and thinking metadata exposed to tool commands.
     metadata: Metadata = .{},
 
+    /// `path` from the agent's working directory when it is relative.
+    pub fn resolve(self: Context, arena: Allocator, path: []const u8) Allocator.Error![]const u8 {
+        const cwd = self.metadata.cwd orelse return path;
+        if (std.Io.Dir.path.isAbsolute(path)) return path;
+        return std.Io.Dir.path.resolveAlloc(arena, &.{ cwd, path });
+    }
+
     pub const Metadata = struct {
         /// The id of the session. Null when the session is not recorded.
         session: ?[]const u8 = null,
@@ -1236,4 +1243,25 @@ test "each tool's call line sums up its arguments" {
 
 test {
     testing.refAllDecls(@This());
+}
+
+test "the file tools and bash resolve relative paths from the agent's cwd" {
+    var dir = try TestDir.init();
+    defer dir.deinit();
+    _ = try dir.write("sub/keep.txt", "x");
+    dir.metadata.cwd = dir.root;
+
+    try testing.expect(!dir.call("write", .{ .path = "f.txt", .content = "hello world" }).is_error);
+    try testing.expectEqualStrings("hello world", try dir.read("f.txt"));
+    const edits = &.{.{ .old = "world", .new = "there" }};
+    try testing.expect(!dir.call("edit", .{ .path = "f.txt", .edits = edits }).is_error);
+    const shown = dir.call("read", .{ .path = "f.txt" });
+    try testing.expect(!shown.is_error);
+    try testing.expect(std.mem.find(u8, shown.text, "hello there") != null);
+
+    const here = dir.call("bash", .{ .command = "pwd", .timeout = @as(u32, 10) });
+    try testing.expect(std.mem.startsWith(u8, here.text, try dir.arena().print("{s}\n", .{dir.root})));
+    const below = dir.call("bash", .{ .command = "pwd", .timeout = @as(u32, 10), .cwd = "sub" });
+    const sub = try std.Io.Dir.path.join(dir.arena(), &.{ dir.root, "sub" });
+    try testing.expect(std.mem.startsWith(u8, below.text, try dir.arena().print("{s}\n", .{sub})));
 }

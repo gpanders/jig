@@ -512,8 +512,7 @@ pub fn shape(
 
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const command = args.command.value;
-    // The core runs in the working directory of the session.
-    const cwd = if (args.cwd) |given| given.value else ".";
+    const cwd = try ctx.resolve(arena, if (args.cwd) |given| given.value else ".");
     if (args.background != null and args.background.?.value) {
         const jobs = ctx.jobs orelse return invalid(ctx, "background jobs are not available here");
         return startJob(ctx, arena, jobs, command, cwd);
