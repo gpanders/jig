@@ -33,6 +33,8 @@ used: models.Used = .{},
 /// The last request that reported usage. Null until one did.
 last: ?Last = null,
 usage_lock: std.Io.Mutex = .init,
+/// The memory of the root agent's queued prompts.
+queued: [Core.max_queued][]const u8 = undefined,
 
 pub fn deinit(self: *Tree) void {
     const gpa = self.core.gpa;

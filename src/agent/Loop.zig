@@ -565,6 +565,10 @@ pub const Agent = struct {
     activity_text: ?[]const u8 = null,
     /// Its reply so far, for a replay.
     streaming: Streaming = .{},
+    own: Own = undefined,
+
+    /// The context of the sink that `Loop.ownSink` makes.
+    const Own = struct { loop: *Loop, agent: *Agent };
 
     /// What UIs learn of a subagent. Borrows from it.
     fn describe(self: *const Agent) protocol.Agent {
@@ -642,6 +646,11 @@ const Agents = struct {
         assert(self.pinned == self);
         assert(self.list.items.len > 0);
         return self.list.items;
+    }
+
+    /// Makes room for one more agent, so the next `add` cannot fail.
+    fn reserve(self: *Agents) Allocator.Error!void {
+        try self.list.ensureUnusedCapacity(self.allocator(), 1);
     }
 
     fn add(self: *Agents, agent: *Agent) Allocator.Error!void {
@@ -754,13 +763,12 @@ const Dialogs = struct {
 };
 
 pub fn main(core: *Core, root: *Session) void {
-    var buffer: [Core.max_queued][]const u8 = undefined;
     var root_agent: Agent = .{
         .session = root,
         .tree = root.tree,
         .id = root.id,
         .abort = &root.abort,
-        .queued = .initBuffer(&buffer),
+        .queued = .initBuffer(&root.tree.queued),
     };
     var self: Loop = .{
         .core = core,
@@ -898,9 +906,9 @@ pub fn main(core: *Core, root: *Session) void {
                 self.workers.ended();
                 switch (listed.result) {
                     .ok => |list| {
-                        if (core.tree.recorded()) {
+                        if (core.shown.recorded()) {
                             for (list) |*entry| {
-                                if (std.mem.eql(u8, entry.id, core.tree.id)) entry.locked = false;
+                                if (std.mem.eql(u8, entry.id, core.shown.id)) entry.locked = false;
                             }
                         }
                         self.answer(listed.reply, .{ .list_sessions = list });
@@ -923,9 +931,15 @@ pub fn main(core: *Core, root: *Session) void {
     self.workers.await(core.io);
     assert(self.subagentCount() == 0);
     self.calls.deinit(core.gpa);
-    for (root_agent.events.items) |event| event.deinit(core.gpa);
-    root_agent.events.deinit(core.gpa);
-    if (root_agent.activity_text) |text| core.gpa.free(text);
+    for (self.agents.all()) |agent| {
+        for (agent.events.items) |event| event.deinit(core.gpa);
+        agent.events.deinit(core.gpa);
+        if (agent.activity_text) |text| core.gpa.free(text);
+        if (agent != &root_agent) {
+            agent.streaming.deinit(core.gpa);
+            core.gpa.destroy(agent);
+        }
+    }
     self.clients.deinit(core.gpa);
 }
 
@@ -960,7 +974,7 @@ fn resync(self: *Loop, serial: u32) void {
     self.sendBindings();
     self.sendSession();
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
-    self.announce(self.core.tree.id, self.selection());
+    self.announce(self.core.shown.id, self.selection());
     if (self.core.vars) |vars| if (vars.snapshot(self.core.gpa)) |all| {
         if (all.len > 0) self.send(.{ .vars = .{ .text = all } }) else self.core.gpa.free(all);
     } else |_| {};
@@ -1051,7 +1065,7 @@ fn snapshot(self: *Loop) protocol.Attached {
     var attached: protocol.Attached = .{ .session = self.describeSession() };
     attached.status = self.status() catch .{};
     attached.actions = actions.copyList(gpa, self.core.available) catch &.{};
-    attached.usage = self.core.tree.usageReport();
+    attached.usage = self.core.shown.usageReport();
     attached.dialogs = self.open_dialogs.copies(gpa);
     attached.agents = self.describeAgents() catch &.{};
     attached.queue = queue: {
@@ -1070,7 +1084,7 @@ fn snapshot(self: *Loop) protocol.Attached {
 /// order that they started.
 fn describeAgents(self: *Loop) Allocator.Error![]const protocol.Agent {
     const gpa = self.core.gpa;
-    const tree = self.core.tree;
+    const tree = self.core.shown;
     var count: usize = 0;
     for (self.agents.all()) |agent| count += @intFromBool(agent.parent != null and agent.tree == tree);
     const list = try gpa.alloc(protocol.Agent, count);
@@ -1112,7 +1126,7 @@ fn observe(self: *Loop, message: protocol.Message) void {
 fn received(self: *Loop, agent: *Agent, message: protocol.Message) void {
     self.keep(agent, message);
     if (message == .tool_call) self.calls.addPending(self.core.gpa, message.tool_call.id, agent);
-    if (!reachesUis(agent, message)) return message.deinit(self.core.gpa);
+    if (!self.isShown(agent) or !reachesUis(agent, message)) return message.deinit(self.core.gpa);
     self.observe(message);
     self.send(message);
 }
@@ -1318,7 +1332,7 @@ fn runAction(self: *Loop, name: []const u8, args_json: []const u8) bool {
 
 /// The root agent of the tree that the UIs view.
 fn shownRoot(self: *const Loop) *Agent {
-    return self.rootOf(self.core.tree);
+    return self.rootOf(self.core.shown);
 }
 
 fn rootOf(self: *const Loop, tree: *const Tree) *Agent {
@@ -1495,13 +1509,13 @@ fn restart(self: *Loop) void {
     }
     const current = self.selection();
     const model = if (current.isNone()) null else self.core.full_names[current.model];
-    const kept = if (self.core.tree.recorded()) self.core.tree.id else "";
+    const kept = if (self.core.shown.recorded()) self.core.shown.id else "";
     const err = replace.run(replace.ctx, kept, model, current.wanted);
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
 }
 
 fn selection(self: *Loop) Core.Selection {
-    return self.core.selectionOf(&self.core.tree.root);
+    return self.core.selectionOf(&self.core.shown.root);
 }
 
 fn selectable(self: *Loop, index: usize) bool {
@@ -1524,7 +1538,7 @@ fn replaceModels(
         const usable = given orelse for (entries, 0..) |*entry, at| {
             if (core.usable(entry)) break at;
         } else null;
-        const root_name = nameOf(core, core.tree.root.selection);
+        const root_name = nameOf(core, core.shown.root.selection);
         const kept = keptIndex(core, entries, full_names, root_name);
         const root_index = kept orelse usable orelse break :swap .{ root_name, kept, null };
         for (core.sessions.items) |session| {
@@ -1538,7 +1552,7 @@ fn replaceModels(
         }
         core.models = entries;
         core.full_names = full_names;
-        break :swap .{ root_name, kept, core.tree.root.selection };
+        break :swap .{ root_name, kept, core.shown.root.selection };
     };
     const now = selected orelse return self.sendNotice(.err, "the new list of models has none that can be used");
     if (kept == null and old_name.len > 0) {
@@ -1553,8 +1567,8 @@ fn replaceModels(
         );
     }
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
-    if (self.core.tree.usageReport()) |report| self.send(.{ .usage = report });
-    self.announce(core.tree.id, now);
+    if (self.core.shown.usageReport()) |report| self.send(.{ .usage = report });
+    self.announce(core.shown.id, now);
     self.publish();
 }
 
@@ -1762,7 +1776,7 @@ fn greet(self: *Loop, ui: Peer) void {
     const gpa = self.core.gpa;
     for (self.shownRoot().queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
     if (self.clients.isSubscriber(ui)) self.replayTo(ui);
-    if (self.core.tree.usageReport()) |report| self.send(.{ .usage = report });
+    if (self.core.shown.usageReport()) |report| self.send(.{ .usage = report });
     self.sendEvents();
     self.sendActions();
 }
@@ -1812,11 +1826,11 @@ fn describeSession(self: *Loop) protocol.Session {
     const entry: ?*const models.Entry = if (selected.isNone()) null else &self.core.models[selected.model];
     const name = if (selected.isNone()) "" else self.core.full_names[selected.model];
     const model = gpa.dupe(u8, name) catch return .{ .model = "", .cwd = "" };
-    const cwd = gpa.dupe(u8, self.core.tree.root.place.cwd) catch {
+    const cwd = gpa.dupe(u8, self.core.shown.root.place.cwd) catch {
         gpa.free(model);
         return .{ .model = "", .cwd = "" };
     };
-    const id = gpa.dupe(u8, self.core.tree.id) catch "";
+    const id = gpa.dupe(u8, self.core.shown.id) catch "";
     return .{
         .id = id,
         .model = model,
@@ -1912,7 +1926,7 @@ fn startRun(self: *Loop, agent: *Agent, prompts: Core.Prompts, continues: bool) 
 fn beginRun(self: *Loop, agent: *Agent, prompts: Core.Prompts) void {
     const session = agent.session.?;
     agent.run = .{ .max_retries = self.core.retry.max_retries };
-    session.out = self.ownSink();
+    session.out = self.ownSink(agent);
     self.addInput(agent, prompts) catch return self.endRun(agent, .out_of_memory);
     _ = self.advance(agent, if (agent.abort.isSet()) .interrupt else null);
 }
@@ -1977,7 +1991,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         return answerSpawn(core, spawn, .out_of_memory);
     };
     child.parent.?.children += 1;
-    self.send(.{ .agent_start = added });
+    self.sendFor(child, .{ .agent_start = added });
     answerSpawn(core, spawn, .started);
     self.startRun(child, .{}, false);
 }
@@ -2030,7 +2044,7 @@ fn endChild(self: *Loop, agent: *Agent) void {
     };
     for (agent.events.items) |event| event.deinit(gpa);
     agent.events.deinit(gpa);
-    self.send(agent.end.?);
+    self.sendFor(agent, agent.end.?);
     self.agents.remove(agent);
     assert(agent.activity_text == null);
     agent.streaming.deinit(gpa);
@@ -2165,7 +2179,7 @@ fn handOff(agent: *Agent) *Session {
 
 fn restore(self: *Loop, returned: Returned) void {
     assert(returned.agent.session == null);
-    returned.session.out = self.ownSink();
+    returned.session.out = self.ownSink(returned.agent);
     returned.agent.session = returned.session;
 }
 
@@ -2355,7 +2369,7 @@ fn compacted(self: *Loop, event: Run.Event) void {
     const root = self.shownRoot();
     if (event == .out_of_memory) return self.endRun(root, .out_of_memory);
     _ = root.session.?.execute(.record_summary) catch return self.endRun(root, .out_of_memory);
-    if (self.core.tree.root.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
+    if (self.core.shown.root.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
     self.endRun(root, .done);
 }
 
@@ -2445,15 +2459,32 @@ fn continueWith(self: *Loop, agent: *Agent, prompts: Core.Prompts) void {
     self.startRun(agent, prompts, true);
 }
 
-fn ownSink(self: *Loop) ClientSink {
-    return .{ .ctx = self, .sendFn = sendOwn };
+/// The sink of `agent`'s session while the loop holds it.
+fn ownSink(self: *Loop, agent: *Agent) ClientSink {
+    agent.own = .{ .loop = self, .agent = agent };
+    return .{ .ctx = &agent.own, .sendFn = sendOwn };
 }
 
 fn sendOwn(ctx: *anyopaque, message: protocol.Message) bool {
-    const self: *Loop = @ptrCast(@alignCast(ctx));
+    const own: *Agent.Own = @ptrCast(@alignCast(ctx));
+    const self = own.loop;
+    if (!self.isShown(own.agent)) {
+        message.deinit(self.core.gpa);
+        return true;
+    }
     self.observe(message);
     self.send(message);
     return true;
+}
+
+/// Whether the UIs view the tree of `agent`.
+fn isShown(self: *const Loop, agent: *const Agent) bool {
+    return agent.tree == self.core.shown;
+}
+
+/// Sends `message` when the UIs view the tree of `agent`.
+fn sendFor(self: *Loop, agent: *const Agent, message: protocol.Message) void {
+    if (self.isShown(agent)) self.send(message) else message.deinit(self.core.gpa);
 }
 
 fn startCompact(self: *Loop, args_json: []const u8) bool {
@@ -2471,7 +2502,7 @@ fn startCompact(self: *Loop, args_json: []const u8) bool {
         .{ .ignore_unknown_fields = true },
     ) catch .{};
     const instructions = core.gpa.dupe(u8, args.instructions) catch return false;
-    core.tree.root.abort.reset();
+    core.shown.root.abort.reset();
     self.shownRoot().session.?.run_context = .{
         .waited = null,
         .now = self.shownRoot().session.?.chosen(),
@@ -2595,8 +2626,8 @@ fn failMessage(self: *Loop, reply: Reply, code: protocol.Response.Error.Code, me
 
 fn sendSession(self: *Loop) void {
     const gpa = self.core.gpa;
-    const id = gpa.dupe(u8, self.core.tree.id) catch return;
-    const cwd = gpa.dupe(u8, self.core.tree.root.place.cwd) catch {
+    const id = gpa.dupe(u8, self.core.shown.id) catch return;
+    const cwd = gpa.dupe(u8, self.core.shown.root.place.cwd) catch {
         gpa.free(id);
         return;
     };
@@ -2608,7 +2639,7 @@ fn listSessions(self: *Loop, reply: Reply, all: bool) void {
     const core = self.core;
     const root = core.sessions_root orelse return self.answer(reply, .{ .list_sessions = &.{} });
     const root_copy = core.gpa.dupe(u8, root) catch return self.fail(reply, .busy);
-    const cwd_copy: ?[]u8 = if (all) null else core.gpa.dupe(u8, core.tree.root.place.cwd) catch {
+    const cwd_copy: ?[]u8 = if (all) null else core.gpa.dupe(u8, core.shown.root.place.cwd) catch {
         core.gpa.free(root_copy);
         return self.fail(reply, .busy);
     };
@@ -2637,7 +2668,7 @@ fn listSessionsWorker(core: *Core, reply: Reply, root: []u8, cwd: ?[]u8) void {
 }
 
 fn canSwitchSession(self: *Loop) bool {
-    return !self.busy() and self.functions == 0 and self.deliveries == 0 and
+    return self.functions == 0 and self.deliveries == 0 and
         self.clients.pending.items.len == 0 and self.restarting == null;
 }
 
@@ -2669,7 +2700,7 @@ fn prepareNewSession(self: *Loop, err_buf: *[192]u8, err_msg: *[]const u8) !Prep
     var own_dir: ?std.Io.Dir = null;
     errdefer if (own_dir) |dir| dir.close(core.io);
     const dir: std.Io.Dir = if (core.sessions_root) |root| blk: {
-        const opened = journal.openDir(core.io, root, core.tree.root.place.cwd) catch |err| {
+        const opened = journal.openDir(core.io, root, core.shown.root.place.cwd) catch |err| {
             err_msg.* = std.mem.print(
                 err_buf,
                 "cannot open sessions directory: {t}",
@@ -2679,12 +2710,12 @@ fn prepareNewSession(self: *Loop, err_buf: *[192]u8, err_msg: *[]const u8) !Prep
         };
         own_dir = opened;
         break :blk opened;
-    } else core.tree.session_dir.?;
+    } else core.shown.session_dir.?;
 
     const id_buf = journal.newId(core.io);
     const new_id = try gpa.dupe(u8, &id_buf);
     errdefer gpa.free(new_id);
-    const new_cwd = try gpa.dupe(u8, core.tree.root.place.cwd);
+    const new_cwd = try gpa.dupe(u8, core.shown.root.place.cwd);
     errdefer gpa.free(new_cwd);
 
     const new_journal = try gpa.create(journal.Journal);
@@ -2723,7 +2754,7 @@ fn prepareSwitchSession(
     const new_cwd: []const u8 = if (target_cwd.len > 0 and !std.mem.eql(
         u8,
         target_cwd,
-        core.tree.root.place.cwd,
+        core.shown.root.place.cwd,
     )) blk: {
         const opened = std.Io.Dir.cwd().openDir(core.io, target_cwd, .{}) catch |err| {
             err_msg.* = std.mem.print(
@@ -2744,7 +2775,7 @@ fn prepareSwitchSession(
             return err;
         }];
         break :blk try gpa.dupe(u8, real);
-    } else try gpa.dupe(u8, core.tree.root.place.cwd);
+    } else try gpa.dupe(u8, core.shown.root.place.cwd);
     errdefer gpa.free(new_cwd);
 
     var own_dir: ?std.Io.Dir = null;
@@ -2763,8 +2794,8 @@ fn prepareSwitchSession(
         };
         own_dir = opened;
         break :blk opened;
-    } else if (target_cwd.len == 0 and core.tree.session_dir != null)
-        core.tree.session_dir.?
+    } else if (target_cwd.len == 0 and core.shown.session_dir != null)
+        core.shown.session_dir.?
     else {
         err_msg.* = "sessions are not available";
         return error.FileNotFound;
@@ -2809,23 +2840,34 @@ fn newSession(self: *Loop, reply: Reply) void {
     const core = self.core;
     if (!self.canSwitchSession()) return self.fail(reply, .busy);
 
-    const keeps_file = if (core.tree.root.session_file) |session_file| session_file.memory == null else false;
-    if (!keeps_file and core.tree.session_dir == null) {
+    const keeps_file = if (core.shown.root.session_file) |session_file| session_file.memory == null else false;
+    if (!keeps_file and core.shown.session_dir == null) {
         const id_buf = journal.newId(core.io);
         const new_id = core.gpa.dupe(u8, &id_buf) catch {
             return self.failMessage(reply, .session_failed, "out of memory");
         };
-        const place = core.placeFor(core.tree.root.place.cwd) catch |err| {
+        const place = core.placeFor(core.shown.root.place.cwd) catch |err| {
             core.gpa.free(new_id);
             return self.failMessage(reply, .session_failed, @errorName(err));
         };
-        self.useSessionId(new_id);
         const changed: Core.SessionChange.Changed = if (core.on_session) |hook|
-            hook.changed(hook.ctx, "", core.tree.root.place.cwd, null) catch .{}
+            hook.changed(hook.ctx, "", place.cwd, null) catch .{}
         else
             .{};
-        if (core.tree.root.session_file) |session_file| session_file.clear();
-        self.resetSession(place, &.{}, core.tree.root.session_file, 0, .{}, null);
+        const file = self.memoryFile(place.cwd) catch {
+            core.leave(place);
+            core.gpa.free(new_id);
+            return self.failMessage(reply, .session_failed, "out of memory");
+        };
+        _ = self.openTree(place, .{ .id = new_id, .file = file }) catch {
+            if (file) |made| {
+                made.close();
+                core.gpa.destroy(made);
+            }
+            core.leave(place);
+            core.gpa.free(new_id);
+            return self.failMessage(reply, .session_failed, "out of memory");
+        };
         self.finishSessionSwitch(null, null, changed, place);
         return self.answer(reply, .new_session);
     }
@@ -2851,7 +2893,18 @@ fn newSession(self: *Loop, reply: Reply) void {
         prepared.deinit(core.gpa, core.io);
         return self.failMessage(reply, .session_failed, @errorName(err));
     };
-    self.commitSession(prepared, place, &.{}, 0, .{}, null);
+    _ = self.openTree(place, .{
+        .id = prepared.id,
+        .file = prepared.journal,
+        .dir = prepared.dir,
+        .own_dir = prepared.own_dir,
+        .spill = prepared.spill,
+    }) catch {
+        core.leave(place);
+        prepared.deinit(core.gpa, core.io);
+        return self.failMessage(reply, .session_failed, "out of memory");
+    };
+    core.gpa.free(prepared.cwd);
     self.finishSessionSwitch(null, null, changed, place);
     self.answer(reply, .new_session);
 }
@@ -2862,7 +2915,25 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
     defer gpa.free(id);
     defer gpa.free(target_cwd);
     if (!self.canSwitchSession()) return self.fail(reply, .busy);
-    if (id.len > 0 and std.mem.eql(u8, id, core.tree.id)) {
+    if (id.len > 0 and std.mem.eql(u8, id, core.shown.id)) {
+        return self.answer(reply, .switch_session);
+    }
+    if (self.treeWith(id)) |tree| {
+        var changed: Core.SessionChange.Changed = .{};
+        if (core.on_session) |hook| {
+            const spill = if (tree.spill) |found| found.path else null;
+            changed = hook.changed(hook.ctx, tree.id, tree.root.place.cwd, spill) catch |err| {
+                var err_buf: [192]u8 = undefined;
+                const msg = std.mem.print(
+                    &err_buf,
+                    "cannot switch to directory {s}: {t}",
+                    .{ tree.root.place.cwd, err },
+                ) catch "cannot switch directory";
+                return self.failMessage(reply, .session_failed, msg);
+            };
+        }
+        self.showTree(tree);
+        self.finishSessionSwitch(tree.root.selection, null, changed, tree.root.place);
         return self.answer(reply, .switch_session);
     }
 
@@ -2894,10 +2965,25 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
     };
     const loaded = prepared.loaded.?;
 
-    // Ownership of `loaded.history` and `loaded.used` transfers to the core.
-    gpa.free(loaded.id);
     const context_tokens: u64 = if (loaded.last_request) |last| last.usage.total() else 0;
-    self.commitSession(prepared, place, loaded.history, context_tokens, loaded.used, loaded.last_request);
+    _ = self.openTree(place, .{
+        .id = prepared.id,
+        .file = prepared.journal,
+        .dir = prepared.dir,
+        .own_dir = prepared.own_dir,
+        .spill = prepared.spill,
+        .history = loaded.history,
+        .context_tokens = context_tokens,
+        .used = loaded.used,
+        .last_request = loaded.last_request,
+    }) catch {
+        core.leave(place);
+        prepared.deinit(gpa, core.io);
+        return self.failMessage(reply, .session_failed, "out of memory");
+    };
+    // The tree took `loaded.history` and `loaded.used`.
+    gpa.free(loaded.id);
+    gpa.free(prepared.cwd);
     if (loaded.last_request) |last| gpa.free(last.model);
 
     var unknown: ?[]const u8 = null;
@@ -2927,7 +3013,7 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
                 .level = models.clamp(&core.models[index], saved.level),
                 .wanted = saved.level,
             };
-            core.tree.root.selection = picked;
+            core.shown.root.selection = picked;
             new_selection = picked;
         } else {
             const of = if (loaded.selection != null) "the session" else "the default agent";
@@ -2939,81 +3025,105 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
     self.answer(reply, .switch_session);
 }
 
-fn commitSession(
-    self: *Loop,
-    prepared: PreparedSession,
-    place: *Place,
-    history: []provider.Message,
-    context_tokens: u64,
-    used: models.Used,
-    last_request: ?journal.Request,
-) void {
+/// The parts of a tree that `openTree` takes.
+const TreeParts = struct {
+    id: []const u8,
+    file: ?*journal.Journal,
+    dir: ?std.Io.Dir = null,
+    own_dir: ?std.Io.Dir = null,
+    spill: ?tools.Context.Spill = null,
+    history: []provider.Message = &.{},
+    context_tokens: u64 = 0,
+    used: models.Used = .{},
+    last_request: ?journal.Request = null,
+};
+
+/// Makes a tree of `parts` in `place` and shows it. Takes ownership of
+/// `parts` and a user of `place` unless it fails, which leaves them with
+/// the caller.
+fn openTree(self: *Loop, place: *Place, parts: TreeParts) Allocator.Error!*Tree {
     const core = self.core;
     const gpa = core.gpa;
-    core.tree.releaseOwnSession();
-    core.tree.own_session_dir = prepared.own_dir;
-    core.tree.session_dir = prepared.dir;
-    core.tree.own_spill = prepared.spill;
-    core.tree.spill = prepared.spill;
-    self.useSessionId(prepared.id);
-    gpa.free(prepared.cwd);
-    core.tree.next_agent.store(1, .monotonic);
-    self.resetSession(place, history, prepared.journal, context_tokens, used, last_request);
-}
-
-/// Makes `id` the session id, which a new root takes. Takes ownership of `id`.
-fn useSessionId(self: *Loop, id: []const u8) void {
-    const core = self.core;
+    const tree = try gpa.create(Tree);
+    errdefer gpa.destroy(tree);
+    const agent = try gpa.create(Agent);
+    errdefer gpa.destroy(agent);
+    try self.agents.reserve();
     core.status_lock.lockUncancelable(core.io);
     defer core.status_lock.unlock(core.io);
-    core.gpa.free(core.tree.id);
-    core.tree.id = id;
-}
+    try core.trees.ensureUnusedCapacity(gpa, 1);
+    try core.sessions.ensureUnusedCapacity(gpa, 1);
 
-/// Puts a new root with the core's session id in the place of the idle
-/// root. Takes a user of `place`.
-fn resetSession(
-    self: *Loop,
-    place: *Place,
-    history: []provider.Message,
-    session_file: ?*journal.Journal,
-    context_tokens: u64,
-    used: models.Used,
-    last_request: ?journal.Request,
-) void {
-    const core = self.core;
-    const gpa = core.gpa;
-    const root_agent = self.shownRoot();
-    const root = root_agent.session.?;
-    assert(root_agent.run == null);
-    {
-        core.status_lock.lockUncancelable(core.io);
-        defer core.status_lock.unlock(core.io);
-        const kept = root.selection;
-        if (root.session_file == session_file) root.session_file = null;
-        root.deinit();
-        root.* = .{
+    tree.* = .{
+        .core = core,
+        .id = parts.id,
+        .session_dir = parts.dir,
+        .own_session_dir = parts.own_dir,
+        .spill = parts.spill,
+        .own_spill = parts.spill,
+        .root = .{
             .core = core,
-            .id = core.tree.id,
-            .history = .fromOwnedSlice(history),
-            .context_tokens = context_tokens,
-            .selection = kept,
+            .tree = tree,
+            .id = parts.id,
+            .history = .fromOwnedSlice(parts.history),
+            .context_tokens = parts.context_tokens,
+            .selection = core.shown.root.selection,
             .seen = .init(gpa, place.cwd),
             .memory = .init(gpa),
             .place = place,
-            .tree = core.tree,
-        };
-        root.useFile(session_file);
-        root_agent.id = root.id;
+        },
+    };
+    tree.root.useFile(parts.file);
+    agent.* = .{
+        .session = &tree.root,
+        .tree = tree,
+        .id = tree.id,
+        .abort = &tree.root.abort,
+        .queued = .initBuffer(&tree.queued),
+    };
+    self.agents.add(agent) catch unreachable;
+    core.trees.appendAssumeCapacity(tree);
+    core.sessions.appendAssumeCapacity(&tree.root);
+    core.shown = tree;
+    tree.used = parts.used;
+    if (parts.last_request) |last| {
+        const index = models.indexOf(core.models, last.model);
+        tree.keepLast(last.model, last.usage, .{
+            .tokens = last.usage.total(),
+            .window = if (index) |at| core.models[at].context_window else 0,
+        });
     }
-    core.tree.resetUsage(used, last_request);
-
-    const root_events = &self.shownRoot().events;
-    for (root_events.items) |event| event.deinit(gpa);
-    root_events.clearRetainingCapacity();
-    self.shownRoot().waiting_for_user = false;
     self.clients.dropKept(gpa);
-    self.cancelDialogs();
+    return tree;
+}
+
+/// Shows the loaded tree `tree`.
+fn showTree(self: *Loop, tree: *Tree) void {
+    const core = self.core;
+    core.status_lock.lockUncancelable(core.io);
+    defer core.status_lock.unlock(core.io);
+    core.shown = tree;
+    self.clients.dropKept(core.gpa);
+}
+
+/// A new journal in memory, when the shown root keeps its journal in
+/// memory.
+fn memoryFile(self: *Loop, cwd: []const u8) !?*journal.Journal {
+    const old = self.core.shown.root.session_file orelse return null;
+    if (old.memory == null) return null;
+    const gpa = self.core.gpa;
+    const file = try gpa.create(journal.Journal);
+    errdefer gpa.destroy(file);
+    try file.createMemory(gpa, self.core.io, cwd);
+    return file;
+}
+
+/// The loaded tree whose id is `id`.
+fn treeWith(self: *Loop, id: []const u8) ?*Tree {
+    for (self.core.trees.items) |tree| {
+        if (std.mem.eql(u8, tree.id, id)) return tree;
+    }
+    return null;
 }
 
 fn finishSessionSwitch(
@@ -3031,9 +3141,9 @@ fn finishSessionSwitch(
         for (changed.problems) |problem| self.sendNotice(problem.kind, problem.text);
         for (place.problems) |problem| self.sendNotice(problem.kind, problem.text);
     }
-    if (selection_changed) |picked| self.announce(self.core.tree.id, picked);
+    if (selection_changed) |picked| self.announce(self.core.shown.id, picked);
     self.clients.endAllSubscriptions(self.core.gpa);
-    if (self.core.tree.usageReport()) |report| self.send(.{ .usage = report });
+    if (self.core.shown.usageReport()) |report| self.send(.{ .usage = report });
     if (unknown) |text| self.sendNotice(.err, text);
     self.publish();
 }

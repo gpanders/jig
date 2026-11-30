@@ -76,8 +76,11 @@ pub const Core = struct {
     sessions: std.ArrayList(*Session) = .empty,
     /// Root directory holding per-project session subdirectories. Null when unavailable.
     sessions_root: ?[]const u8,
-    /// The agent tree.
-    tree: *Tree,
+    /// The tree that every UI views. The loop changes it while it holds
+    /// `status_lock`.
+    shown: *Tree,
+    /// Every loaded tree. Guarded by `status_lock`.
+    trees: std.ArrayList(*Tree) = .empty,
     on_session: ?SessionChange = null,
     restart: ?Restart,
     compaction: compaction.Settings,
@@ -461,6 +464,8 @@ pub const Core = struct {
         errdefer gpa.free(place_cwd);
         var sessions: std.ArrayList(*Session) = try .initCapacity(gpa, 1);
         errdefer sessions.deinit(gpa);
+        var trees: std.ArrayList(*Tree) = try .initCapacity(gpa, 1);
+        errdefer trees.deinit(gpa);
         self.* = .{
             .gpa = gpa,
             .io = io,
@@ -483,7 +488,8 @@ pub const Core = struct {
             .full_names = full_names,
             .own_names = full_names,
             .sessions_root = options.sessions_root,
-            .tree = tree,
+            .shown = tree,
+            .trees = trees,
             .on_session = options.on_session,
             .restart = options.restart,
             .sessions = sessions,
@@ -522,6 +528,7 @@ pub const Core = struct {
             },
         };
         self.sessions.appendAssumeCapacity(&tree.root);
+        self.trees.appendAssumeCapacity(tree);
         self.bindings.changed = .{ .ctx = self, .notify = rebound };
         if (self.vars) |vars| vars.changed = .{ .ctx = self, .notify = published };
         if (options.last_request) |last| {
@@ -540,12 +547,12 @@ pub const Core = struct {
     /// the prompts they submit. No UI is attached yet.
     pub fn start(self: *Core) !void {
         errdefer self.stop();
-        self.loop_task = try self.io.concurrent(Loop.main, .{ self, &self.tree.root });
+        self.loop_task = try self.io.concurrent(Loop.main, .{ self, &self.shown.root });
         if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
     }
 
     pub fn readEarlier(self: *Core, arena: std.mem.Allocator) anyerror!?journal.File {
-        const session_file = self.tree.root.session_file orelse return null;
+        const session_file = self.shown.root.session_file orelse return null;
         return try journal.read(arena, try session_file.snapshot(arena));
     }
 
@@ -561,8 +568,8 @@ pub const Core = struct {
     /// The model and the level of the root session's next request. From
     /// any task.
     pub fn current(self: *Core) Current {
-        const now = self.chosen(&self.tree.root) orelse {
-            return .{ .model = "", .level = self.selectionOf(&self.tree.root).level, .reasons = false };
+        const now = self.chosen(&self.shown.root) orelse {
+            return .{ .model = "", .level = self.selectionOf(&self.shown.root).level, .reasons = false };
         };
         return .{
             .model = now.name,
@@ -604,7 +611,7 @@ pub const Core = struct {
         const id = id: {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
-            const found = if (agent.len == 0) &self.tree.root else self.sessionWith(agent);
+            const found = if (agent.len == 0) &self.shown.root else self.sessionWith(agent);
             const session = found orelse return error.UnknownAgent;
             _ = try self.pickFor(session, model, level);
             break :id self.gpa.dupe(u8, session.agentId()) catch return;
@@ -817,8 +824,11 @@ pub const Core = struct {
         self.bindings.changed = null;
         if (self.vars) |vars| vars.changed = null;
         actions.freeList(self.gpa, self.available);
-        self.tree.deinit();
-        self.gpa.destroy(self.tree);
+        for (self.trees.items) |tree| {
+            tree.deinit();
+            self.gpa.destroy(tree);
+        }
+        self.trees.deinit(self.gpa);
         std.debug.assert(self.places.items.len == 0);
         self.places.deinit(self.gpa);
         self.gpa.free(self.first_place.cwd);
@@ -1154,7 +1164,7 @@ pub const Core = struct {
     ) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const out_of_memory = "the subagent ran out of memory";
-        const caller = self.enterSessionOf(parent.agent_id orelse self.tree.id) orelse
+        const caller = self.enterSessionOf(parent.agent_id orelse self.shown.id) orelse
             return tools.plainResult(arena, "not run: the agent does not run any more", true);
         const place = caller.place;
         defer self.leave(place);
@@ -1208,7 +1218,7 @@ pub const Core = struct {
     fn selectionFor(self: *Core, definition: *const agents.Definition) ?Selection {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
-        var selected = self.tree.root.selection;
+        var selected = self.shown.root.selection;
         if (definition.model) |name| {
             const index = models.indexOf(self.models, name) orelse return null;
             if (!self.usable(&self.models[index])) return null;
@@ -1540,11 +1550,11 @@ test "a UI that attaches later gets the selection and the usage of the session" 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    try harness.core.tree.fillUsage(arena_state.allocator(), &status);
+    try harness.core.shown.fillUsage(arena_state.allocator(), &status);
     try testing.expectEqual(@as(u64, 7), status.usage.input);
 
     _ = try harness.setModel("plain");
-    try harness.core.choose(harness.core.tree.id, "narrow", .low);
+    try harness.core.choose(harness.core.shown.id, "narrow", .low);
     try harness.log.waitFor(.selection, 2);
 
     try harness.send(.detach);
@@ -1634,7 +1644,7 @@ const Harness = struct {
     fn subscribeFrom(self: *Harness, sink: ClientSink) !void {
         const message: Request = .{
             .id = std.math.maxInt(protocol.RequestId),
-            .method = .{ .subscribe = try testing.allocator.dupe(u8, self.core.tree.id) },
+            .method = .{ .subscribe = try testing.allocator.dupe(u8, self.core.shown.id) },
         };
         if (!(try self.link(sink)).requests().send(message)) {
             message.deinit(testing.allocator);
@@ -1810,7 +1820,7 @@ const Harness = struct {
 
     /// Selects a model for the root session.
     fn setModel(self: *Harness, name: []const u8) !Answered {
-        const agent = try testing.allocator.dupe(u8, self.core.tree.id);
+        const agent = try testing.allocator.dupe(u8, self.core.shown.id);
         errdefer testing.allocator.free(agent);
         return self.roundTrip(.{ .set_model = .{ .agent = agent, .model = try testing.allocator.dupe(u8, name) } });
     }
@@ -1818,20 +1828,20 @@ const Harness = struct {
     /// Selects a level for the root session.
     fn setThinking(self: *Harness, level: protocol.Level) !Answered {
         return self.roundTrip(
-            .{ .set_thinking = .{ .agent = try testing.allocator.dupe(u8, self.core.tree.id), .level = level } },
+            .{ .set_thinking = .{ .agent = try testing.allocator.dupe(u8, self.core.shown.id), .level = level } },
         );
     }
 
     /// A request to interrupt the root agent.
     fn interruptRoot(self: *Harness) !Request.Method {
-        return .{ .interrupt = try testing.allocator.dupe(u8, self.core.tree.root.agentId()) };
+        return .{ .interrupt = try testing.allocator.dupe(u8, self.core.shown.root.agentId()) };
     }
 
     /// Interrupts the core and waits until the abort reaches the running prompt.
     fn interrupt(self: *Harness) !void {
         // A run resets the abort after the submit's response, so wait for the loop to answer first.
         _ = try self.roundTrip(try self.interruptRoot());
-        if (!self.core.tree.root.abort.wait(
+        if (!self.core.shown.root.abort.wait(
             testing.io,
             .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
         )) {
@@ -2900,7 +2910,7 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
     try harness.sendFrom(second.sink(), .{ .submit = try testing.allocator.dupe(u8, "second") });
     try second.waitForRunEnds(2);
     try testing.expectEqual(2, second.count(.text_delta));
-    try harness.sendFrom(second.sink(), .{ .unsubscribe = try testing.allocator.dupe(u8, harness.core.tree.id) });
+    try harness.sendFrom(second.sink(), .{ .unsubscribe = try testing.allocator.dupe(u8, harness.core.shown.id) });
     try second.waitFor(.response, 6);
     try harness.sendFrom(second.sink(), .new_session);
     try second.waitFor(.response, 7);
@@ -4478,7 +4488,7 @@ test "an interrupted compact action keeps the history" {
     try harness.log.waitForRunEnds(2);
     try testing.expect(hasNotice(&harness, "interrupted"));
     try testing.expect(!hasNotice(&harness, "compact"));
-    const used = harness.core.tree.usageReport().?;
+    const used = harness.core.shown.usageReport().?;
     defer (protocol.Message{ .usage = used }).deinit(testing.allocator);
     try testing.expectEqual(@as(u64, 10), used.request.input);
     try testing.expectEqual(@as(u64, 4), used.request.output);
@@ -4616,11 +4626,14 @@ test "a dialog reply reaches its handler once and closes the dialog in every UI"
     );
     try testing.expectEqual(@as(usize, 1), received.replies.items.len);
 
-    // A new session cancels the dialog and closes it.
+    // A new session leaves the dialog open, and a later reply reaches it.
     const third = try harness.core.openDialog(picked_dialog, received.handler());
     try harness.log.waitFor(.dialog_open, 3);
     try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
-    try testing.expectEqual(dialogs.Answer.cancel, (try received.waitFor(2)).answer);
+    try testing.expectEqual(.ok, try harness.roundTrip(.{
+        .dialog_reply = .{ .id = third, .answer = .{ .select = 0 } },
+    }));
+    try testing.expectEqual(dialogs.Answer{ .select = 0 }, (try received.waitFor(2)).answer);
     try harness.log.waitFor(.dialog_close, 3);
     try testing.expectEqual(third, lastDialogClose(&harness.log));
 }
@@ -4807,23 +4820,21 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
         const resp = try harness.call(.{ .switch_session = .{ .id = try testing.allocator.dupe(u8, locked_id) } });
         try testing.expectEqual(protocol.Response.Error.Code.session_failed, resp.outcome.err.code);
         try testing.expectEqualStrings("session is already in use", resp.outcome.err.message);
-        try testing.expectEqualStrings(initial_id, harness.core.tree.id);
+        try testing.expectEqualStrings(initial_id, harness.core.shown.id);
     }
 
-    // Switching to saved_work_id loads its history, replays to UI, updates tracker, and releases old lock.
+    // Switching to saved_work_id loads its history, replays to UI and updates tracker.
     {
         const resp = try harness.call(.{ .switch_session = .{ .id = try testing.allocator.dupe(u8, saved_work_id) } });
         try testing.expectEqual(
             std.meta.Tag(protocol.Response.Result).switch_session,
             std.meta.activeTag(resp.outcome.result),
         );
-        try testing.expectEqualStrings(saved_work_id, harness.core.tree.id);
+        try testing.expectEqualStrings(saved_work_id, harness.core.shown.id);
         try testing.expectEqualStrings(saved_work_id, tracker.last[0..tracker.len]);
-        // Old initial_journal was closed so another writer can open it now.
+        // The first tree stays loaded and keeps its journal.
         var check: journal.Journal = undefined;
-        const reopened = try check.open(testing.allocator, io, work_dir, initial_id, null);
-        reopened.deinit(testing.allocator);
-        check.close();
+        try testing.expectError(error.WouldBlock, check.open(testing.allocator, io, work_dir, initial_id, null));
         try harness.log.waitFor(.subscription_end, 1);
         try harness.subscribeFrom(harness.log.sink());
         try harness.log.waitFor(.replay_end, 1);
@@ -4844,8 +4855,8 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
             std.meta.Tag(protocol.Response.Result).switch_session,
             std.meta.activeTag(resp.outcome.result),
         );
-        try testing.expectEqualStrings(saved_other_id, harness.core.tree.id);
-        try testing.expectEqualStrings(other, harness.core.tree.root.place.cwd);
+        try testing.expectEqualStrings(saved_other_id, harness.core.shown.id);
+        try testing.expectEqualStrings(other, harness.core.shown.root.place.cwd);
         try testing.expectEqualStrings(other, tracker.cwd[0..tracker.cwd_len]);
         var saw_session_cwd = false;
         for (harness.log.events.items) |ev| {
@@ -4878,9 +4889,9 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
             std.meta.Tag(protocol.Response.Result).new_session,
             std.meta.activeTag(resp.outcome.result),
         );
-        try testing.expect(!std.mem.eql(u8, saved_other_id, harness.core.tree.id));
-        try testing.expectEqual(@as(usize, journal.id_len), harness.core.tree.id.len);
-        try testing.expectEqualStrings(harness.core.tree.id, tracker.last[0..tracker.len]);
+        try testing.expect(!std.mem.eql(u8, saved_other_id, harness.core.shown.id));
+        try testing.expectEqual(@as(usize, journal.id_len), harness.core.shown.id.len);
+        try testing.expectEqualStrings(harness.core.shown.id, tracker.last[0..tracker.len]);
     }
 
     // A prompt on the new session has empty prior history (only the new prompt).
@@ -5024,16 +5035,95 @@ test "a root and its subagent read the place of the root's directory" {
     try testing.expect(std.mem.find(u8, helper, other) != null);
     try testing.expect(std.mem.find(u8, helper, "Helper of other.") != null);
     try testing.expectEqual(0, places.freed);
+}
 
-    const back = try harness.call(.{ .switch_session = .{
-        .id = try testing.allocator.dupe(u8, first_id),
-        .cwd = try testing.allocator.dupe(u8, work),
-    } });
+test "a tree runs on while another tree is shown, counts its own usage, and a switch back shows its new messages" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.createDirPath(io, "work");
+    const root_path = try std.Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
+    const work_dir = try journal.openDir(io, root_path, work);
+    defer work_dir.close(io);
+    const saved_id = "20260102T010000-aaaaaaaa";
+    {
+        var j: journal.Journal = undefined;
+        try j.create(io, work_dir, saved_id, work);
+        j.close();
+    }
+    const first_id = "20260102T040000-dddddddd";
+    const first_journal = try testing.allocator.create(journal.Journal);
+    try first_journal.create(io, work_dir, first_id, work);
+
+    var options = testOptions(&.{});
+    options.cwd = work;
+    options.sessions_root = root_path;
+    options.session_id = first_id;
+    options.journal = first_journal;
+    options.session_dir = work_dir;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "missing", "{}")},
+            .finish = .tool_calls,
+            .hold = true,
+            .prompt = "slow",
+        },
+        .{ .text = &.{"quick reply"}, .usage = .{ .output = 5 }, .prompt = "quick" },
+        .{ .text = &.{"late reply"}, .usage = .{ .output = 7 }, .prompt = "slow" },
+    }, options);
+    defer harness.deinit();
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "slow") }));
+    try harness.script.waitForCount(1);
+    const away = try harness.call(.{ .switch_session = .{ .id = try testing.allocator.dupe(u8, saved_id) } });
+    try testing.expectEqual(
+        std.meta.Tag(protocol.Response.Result).switch_session,
+        std.meta.activeTag(away.outcome.result),
+    );
+    try testing.expectEqualStrings(saved_id, harness.core.shown.id);
+    try testing.expect(harness.inspect(first_id).running);
+    try harness.subscribeFrom(harness.log.sink());
+    try harness.log.waitFor(.replay_end, 1);
+
+    try harness.run("quick");
+    try testing.expect(harness.inspect(first_id).running);
+    harness.script.release();
+    for (0..10_000) |_| {
+        if (!harness.inspect(first_id).running) break;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    try testing.expectEqual(0, countText(&harness, "late reply"));
+    const other_tree = harness.core.shown;
+    try testing.expectEqual(5, models.totalOf(other_tree.used).output);
+
+    const back = try harness.call(.{ .switch_session = .{ .id = try testing.allocator.dupe(u8, first_id) } });
     try testing.expectEqual(
         std.meta.Tag(protocol.Response.Result).switch_session,
         std.meta.activeTag(back.outcome.result),
     );
-    try testing.expectEqual(1, places.freed);
+    try testing.expectEqualStrings(first_id, harness.core.shown.id);
+    try testing.expectEqual(7, models.totalOf(harness.core.shown.used).output);
+    try testing.expectEqual(5, models.totalOf(other_tree.used).output);
+    try harness.subscribeFrom(harness.log.sink());
+    try harness.log.waitFor(.replay_end, 2);
+    try testing.expectEqual(1, countText(&harness, "late reply"));
+}
+
+fn countText(harness: *Harness, text: []const u8) usize {
+    harness.log.collect();
+    var count: usize = 0;
+    for (harness.log.events.items) |event| {
+        if (event == .text_delta and std.mem.find(u8, event.text_delta, text) != null) count += 1;
+    }
+    return count;
 }
 
 test "an unrecorded root has a session id, and new_session makes a root with another" {
@@ -5046,7 +5136,7 @@ test "an unrecorded root has a session id, and new_session makes a root with ano
     }, options);
     defer harness.deinit();
 
-    const first = try testing.allocator.dupe(u8, harness.core.tree.id);
+    const first = try testing.allocator.dupe(u8, harness.core.shown.id);
     defer testing.allocator.free(first);
     try testing.expectEqual(journal.id_len, first.len);
 
@@ -5054,9 +5144,9 @@ test "an unrecorded root has a session id, and new_session makes a root with ano
     try harness.log.waitForRunEnds(1);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
-    try testing.expectEqual(journal.id_len, harness.core.tree.id.len);
-    try testing.expect(!std.mem.eql(u8, first, harness.core.tree.id));
-    try testing.expectEqualStrings(harness.core.tree.id, harness.core.tree.root.id);
+    try testing.expectEqual(journal.id_len, harness.core.shown.id.len);
+    try testing.expect(!std.mem.eql(u8, first, harness.core.shown.id));
+    try testing.expectEqualStrings(harness.core.shown.id, harness.core.shown.root.id);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "again") }));
     try harness.log.waitForRunEnds(2);
@@ -5245,14 +5335,14 @@ test "confirm outlasts the root's stop, returns false when abandoned and waits f
     var answer: ?bool = null;
     var task = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
     try harness.log.waitFor(.dialog_open, 1);
-    harness.core.tree.root.abort.set(testing.io);
+    harness.core.shown.root.abort.set(testing.io);
     const first = lastDialog(&harness.log);
     const allowed: dialogs.Reply = .{ .id = first, .answer = .{ .confirm = true } };
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = allowed }));
     task.await(testing.io);
     try testing.expectEqual(true, answer.?);
     try harness.log.waitFor(.dialog_close, 1);
-    harness.core.tree.root.abort.reset();
+    harness.core.shown.root.abort.reset();
 
     var gone: Latch = .{};
     var abandoned = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, &gone });
@@ -5483,7 +5573,7 @@ test "an interrupt during the tool_call hooks answers the call without running i
         .{ .calls = &.{toolCall("call-1", "echo", "{}")}, .finish = .tool_calls },
     }, options);
     defer harness.deinit();
-    held.abort = &harness.core.tree.root.abort;
+    held.abort = &harness.core.shown.root.abort;
 
     try harness.submit("go");
     try held.entered.wait(testing.io);
@@ -6603,7 +6693,7 @@ test "each agent holds the state of its own run" {
     try testing.expect(child.running);
     try testing.expect(child.started);
     try testing.expectEqualStrings("half", child.streamed());
-    const root = harness.inspect(harness.core.tree.root.agentId());
+    const root = harness.inspect(harness.core.shown.root.agentId());
     try testing.expect(!root.running);
     try testing.expect(!root.started);
     try testing.expectEqualStrings("", root.streamed());
@@ -6639,7 +6729,7 @@ test "an interrupt ends the run of any agent and leaves the agents below it runn
         }, options);
         defer harness.deinit();
         kinds.spawner = harness.core.spawner();
-        const id = target orelse harness.core.tree.root.agentId();
+        const id = target orelse harness.core.shown.root.agentId();
 
         try harness.submit("go");
         try harness.script.waitForCount(5);
@@ -6877,7 +6967,7 @@ test "allocation failure during a run leaks nothing" {
         core.out = log.sink();
         const prompt = gpa.dupe(u8, "go") catch continue;
         // The loop never starts, so the root session stays with the core.
-        const root = &core.tree.root;
+        const root = &core.shown.root;
         root.addPrompt(prompt) catch continue;
         driveRun(root) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);
@@ -7344,7 +7434,7 @@ test "replaceModels keeps selection by full name and notifies UI of selectable m
     try testing.expectEqualStrings("fake/b", names[2]);
     try testing.expectEqualStrings("fake/b", harness.core.current().model);
     try testing.expectEqual(models.Level.high, harness.core.current().level);
-    try testing.expectError(error.UnknownModel, harness.core.choose(harness.core.tree.id, "later", null));
+    try testing.expectError(error.UnknownModel, harness.core.choose(harness.core.shown.id, "later", null));
 
     try harness.run("go");
     try testing.expectEqualStrings("b", harness.request(0).model);
@@ -7364,7 +7454,7 @@ test "core without a model refuses work until models arrive" {
     try testing.expectEqualStrings("", harness.core.current().model);
     try testing.expectEqual(.no_model, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "go") }));
     try testing.expectEqual(.no_model, try harness.setThinking(.high));
-    try testing.expectError(error.NoModel, harness.core.choose(harness.core.tree.id, null, .high));
+    try testing.expectError(error.NoModel, harness.core.choose(harness.core.shown.id, null, .high));
     try testing.expect(!harness.core.trigger(actions.compact.name));
 
     try replaceWith(arena, harness.core, &catalog_models, "fake/b");
@@ -7885,19 +7975,19 @@ test "external model choice notifies UI and applies to next request" {
     try harness.initModels(&.{.{ .text = &.{"a"} }}, &choices, .high);
     defer harness.deinit();
 
-    try harness.core.choose(harness.core.tree.id, "narrow", null);
+    try harness.core.choose(harness.core.shown.id, "narrow", null);
     // Seen at once by the one that chose.
     try testing.expectEqualStrings("fake/narrow", harness.core.current().model);
     try testing.expectEqual(models.Level.medium, harness.core.current().level);
     try harness.log.waitFor(.selection, 1);
     try expectSelection(&harness, "fake/narrow", .medium);
 
-    try harness.core.choose(harness.core.tree.id, null, .low);
+    try harness.core.choose(harness.core.shown.id, null, .low);
     try harness.log.waitFor(.selection, 2);
     try expectSelection(&harness, "fake/narrow", .low);
 
-    try testing.expectError(error.UnknownModel, harness.core.choose(harness.core.tree.id, "nope", null));
-    try testing.expectError(error.ProviderUnavailable, harness.core.choose(harness.core.tree.id, "away", null));
+    try testing.expectError(error.UnknownModel, harness.core.choose(harness.core.shown.id, "nope", null));
+    try testing.expectError(error.ProviderUnavailable, harness.core.choose(harness.core.shown.id, "away", null));
     try testing.expectEqualStrings("fake/narrow", harness.core.current().model);
 
     try harness.run("go");
@@ -7986,7 +8076,7 @@ test "each request reports its usage, what each model used in the session and it
     try testing.expectApproxEqAbs(@as(f64, 0.00622), reports[2].costs.map.get("fake/priced").?, 1e-12);
 
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    try harness.core.tree.fillUsage(arena, &status);
+    try harness.core.shown.fillUsage(arena, &status);
     try testing.expectEqual(provider.Usage{ .input = 1210, .output = 155, .cache_read = 2250 }, status.usage);
     // 1210 * 2 + 155 * 10 + 2250 * 1 per million tokens.
     try testing.expectApproxEqAbs(@as(f64, 0.00622), status.cost.usd, 1e-12);
@@ -8080,7 +8170,7 @@ test "a model without a price leaves its use out of the cost until it has a pric
     try harness.run("go");
 
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    try harness.core.tree.fillUsage(arena, &status);
+    try harness.core.shown.fillUsage(arena, &status);
     try testing.expectEqual(models.Spent{ .unpriced = 1 }, status.cost);
     try testing.expectEqual(null, status.models[0].cost);
     try testing.expectEqual(null, status.context);
@@ -8089,7 +8179,7 @@ test "a model without a price leaves its use out of the cost until it has a pric
     priced.cost = .{ .input = 1000, .output = 1000 };
     try replaceWith(arena, harness.core, try arena.dupe(models.Entry, &.{priced}), "");
     try harness.log.waitFor(.models, 1);
-    try harness.core.tree.fillUsage(arena, &status);
+    try harness.core.shown.fillUsage(arena, &status);
     try testing.expectApproxEqAbs(@as(f64, 0.009), status.cost.usd, 1e-12);
     try testing.expectEqual(0, status.cost.unpriced);
     try harness.log.waitFor(.usage, 2);
@@ -8229,7 +8319,7 @@ test "the run hooks fire for each agent's run and name its agent" {
 
     try testing.expectEqual(1, runs.count("start s/1;"));
     try testing.expectEqual(1, runs.count("end s/1;"));
-    const root = harness.core.tree.id;
+    const root = harness.core.shown.id;
     try testing.expectEqual(2, runs.count(try arena.print("start {s};", .{root})));
     try testing.expectEqual(2, runs.count(try arena.print("end {s};", .{root})));
 }
@@ -8514,7 +8604,7 @@ test "before_run_end hooks continue any agent's run a limited number of times in
         try harness.initOptions(case.steps, options);
         defer harness.deinit();
         kinds.spawner = harness.core.spawner();
-        continuer.agent = case.agent orelse harness.core.tree.root.agentId();
+        continuer.agent = case.agent orelse harness.core.shown.root.agentId();
 
         try harness.submit("go");
         if (case.agent != null) try harness.log.waitFor(.agent_end, 1);
@@ -8572,7 +8662,7 @@ test "a new run of any agent resets how often before_run_end hooks continued it"
         try harness.initOptions(case.steps, options);
         defer harness.deinit();
         kinds.spawner = harness.core.spawner();
-        continuer.agent = case.agent orelse harness.core.tree.root.agentId();
+        continuer.agent = case.agent orelse harness.core.shown.root.agentId();
 
         try harness.submit("go");
         try harness.log.waitFor(.notice, 1);
