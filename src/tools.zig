@@ -10,6 +10,7 @@ pub const edit = @import("tools/edit.zig");
 pub const bash = @import("tools/bash.zig");
 pub const job = @import("tools/job.zig");
 pub const cd = @import("tools/cd.zig");
+pub const lua = @import("tools/lua.zig");
 pub const agent = @import("tools/agent.zig");
 pub const schema = @import("tools/schema.zig");
 pub const diff = @import("tools/diff.zig");
@@ -38,6 +39,9 @@ pub const max_file_bytes = 64 * 1024 * 1024;
 
 pub const Context = struct {
     io: std.Io,
+    /// General-purpose allocator for tools that allocate and free dynamically.
+    /// Null falls back to the call arena.
+    gpa: ?Allocator = null,
     /// The environment of child processes.
     environ: std.process.Environ,
     abort: *Latch,
@@ -315,7 +319,7 @@ pub const Tool = struct {
 };
 
 /// The tool modules. Order sets the schema order.
-pub const modules = .{ read, write, edit, bash, job, cd };
+pub const modules = .{ read, write, edit, bash, job, cd, lua };
 
 fn Builtin(comptime module: type) type {
     return struct {
@@ -766,6 +770,7 @@ pub const TestDir = struct {
     pub fn context(self: *TestDir) Context {
         return .{
             .io = io_for_tests,
+            .gpa = testing.allocator,
             .environ = self.environ,
             .abort = &self.abort,
             .sandbox = self.sandbox,
@@ -850,7 +855,7 @@ test "the definitions name the tools in order" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const set = try definitionsOf(arena_state.allocator(), &builtin);
-    const names = [_][]const u8{ "read", "write", "edit", "bash", "job", "cd" };
+    const names = [_][]const u8{ "read", "write", "edit", "bash", "job", "cd", "lua" };
     try testing.expectEqual(names.len, set.count());
     for (set.keys(), set.values(), names) |key, definition, name| {
         try testing.expectEqualStrings(name, key);

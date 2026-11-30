@@ -357,6 +357,11 @@ test "the built-in tools have their guidelines, one bullet each" {
         \\
         \\- Use job to read what a background command wrote since the last time, or to stop it.
         \\
+        \\## lua
+        \\
+        \\- Use lua to run a short script when combining or filtering several steps in one turn.
+        \\- Print the output you want returned.
+        \\
         \\## read
         \\
         \\- Read a file before you change it, so that you know what is there.

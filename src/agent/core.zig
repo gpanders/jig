@@ -4581,8 +4581,8 @@ test "registered tool runs and sends its result to UI and model" {
     try harness.run("go");
 
     const listed = harness.request(0).tools;
-    try testing.expectEqual(7, listed.len);
-    try testing.expectEqualStrings("echo", listed[6]);
+    try testing.expectEqual(tools.builtin.len + 1, listed.len);
+    try testing.expectEqualStrings("echo", listed[tools.builtin.len]);
     try testing.expectEqualSlices(
         Tag,
         &.{

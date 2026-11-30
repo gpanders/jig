@@ -4673,9 +4673,9 @@ test "Lua tool exposes schema, receives table args and returns text" {
     );
     const made = t.builder.registry();
     const definitions = try made.definitions(t.dir.arena());
-    try testing.expectEqual(8, definitions.count());
-    try testing.expectEqualStrings("greet", definitions.keys()[6]);
-    const greet = definitions.values()[6];
+    try testing.expectEqual(tools.builtin.len + 2, definitions.count());
+    try testing.expectEqualStrings("greet", definitions.keys()[tools.builtin.len]);
+    const greet = definitions.values()[tools.builtin.len];
     try testing.expectEqualStrings("Greets.", greet.description);
     const schema = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), greet.parameters_json, .{});
     try testing.expectEqualStrings(
@@ -4683,7 +4683,10 @@ test "Lua tool exposes schema, receives table args and returns text" {
         schema.object.get("properties").?.object.get("who").?.object.get("type").?.string,
     );
     try testing.expectEqualStrings("who", schema.object.get("required").?.array.items[0].string);
-    try testing.expectEqualStrings("{\"type\":\"object\",\"properties\":{}}", definitions.values()[7].parameters_json);
+    try testing.expectEqualStrings(
+        "{\"type\":\"object\",\"properties\":{}}",
+        definitions.values()[tools.builtin.len + 1].parameters_json,
+    );
 
     const result = t.call("greet", "{\"who\":\"you\",\"list\":[1,2,3]}");
     try testing.expect(!result.is_error);
@@ -4777,7 +4780,7 @@ test "a wrong argument to a jig function is an error that names the function and
     }
     try t.load("jig.on('nope', function() end)");
     try testing.expect(std.mem.find(u8, t.lastNotice(), "invalid option 'nope'") != null);
-    try testing.expectEqual(6, t.builder.registry().tools.count());
+    try testing.expectEqual(tools.builtin.len, t.builder.registry().tools.count());
 }
 
 test "interrupted Lua tool stops promptly and leaves VM usable" {
@@ -5062,7 +5065,7 @@ test "replacement Lua tool runs in place of read and calls original via ctx.tool
         \\end }
     );
     const made = t.builder.registry();
-    try testing.expectEqual(6, made.tools.count());
+    try testing.expectEqual(tools.builtin.len, made.tools.count());
     try testing.expectEqualStrings("read", made.tools.keys()[0]);
 
     const result = t.call("read", try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{path}));
@@ -8276,8 +8279,8 @@ test "Lua tool and hook participate in an agent run" {
 
     const first = script.requests.items[0];
     try testing.expect(std.mem.startsWith(u8, first.system, "<section name=\"jig\">\nsystem\n(lua)\n\n# tools\n\n"));
-    try testing.expectEqual(7, first.tools.len);
-    try testing.expectEqualStrings("add", first.tools[6]);
+    try testing.expectEqual(tools.builtin.len + 1, first.tools.len);
+    try testing.expectEqualStrings("add", first.tools[tools.builtin.len]);
     const second = script.requests.items[1];
     try testing.expectEqualStrings("5", second.messages[2].tool_result.text);
 

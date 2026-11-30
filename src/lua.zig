@@ -43,14 +43,36 @@ pub const Vm = struct {
     /// Creates a Lua VM with the standard libraries (excluding `io` and C
     /// module loading), capped at `limit` bytes.
     pub fn create(gpa: Allocator, io: Io, limit: usize) error{OutOfMemory}!*Vm {
+        return createWith(setUp, gpa, io, limit, instructions_per_check);
+    }
+
+    /// Creates a throwaway sandboxed Lua VM with only `string`, `table`,
+    /// `math`, `utf8`, `coroutine`, and text-only `load`, capped at `limit`
+    /// bytes and checked every `hook_instructions` instructions.
+    pub fn createSandboxed(
+        gpa: Allocator,
+        io: Io,
+        limit: usize,
+        hook_instructions: c_int,
+    ) error{OutOfMemory}!*Vm {
+        return createWith(setUpSandboxed, gpa, io, limit, hook_instructions);
+    }
+
+    fn createWith(
+        comptime init_fn: fn (vm: *Vm, arg: *Vm) void,
+        gpa: Allocator,
+        io: Io,
+        limit: usize,
+        hook_instructions: c_int,
+    ) error{OutOfMemory}!*Vm {
         const self = try gpa.create(Vm);
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .io = io, .state = undefined, .main = undefined, .limit = limit };
         self.state = c.lua_newstate(alloc, self, 0) orelse return error.OutOfMemory;
         self.main = self.state;
         errdefer c.lua_close(self.state);
-        c.lua_sethook(self.state, checkAbort, c.LUA_MASKCOUNT, instructions_per_check);
-        self.protect(Vm, setUp, self) catch return error.OutOfMemory;
+        c.lua_sethook(self.state, checkAbort, c.LUA_MASKCOUNT, hook_instructions);
+        self.protect(Vm, init_fn, self) catch return error.OutOfMemory;
         return self;
     }
 
@@ -165,6 +187,38 @@ pub const Vm = struct {
             \\end
         ;
         if (c.luaL_loadbufferx(state, limits, limits.len, "=jig", null) != c.LUA_OK) {
+            _ = c.lua_error(state);
+        }
+        c.lua_pushcclosure(state, raiseStop, 0);
+        c.lua_callk(state, 1, 0, 0, null);
+    }
+
+    fn setUpSandboxed(self: *Vm, _: *Vm) void {
+        const state = self.state;
+        const libs =
+            c.LUA_GLIBK | c.LUA_STRLIBK | c.LUA_TABLIBK | c.LUA_MATHLIBK | c.LUA_UTF8LIBK | c.LUA_COLIBK;
+        c.luaL_openselectedlibs(state, libs, 0);
+        _ = c.luaL_newmetatable(state, array_key);
+        c.lua_settop(state, 0);
+        const limits =
+            \\dofile, loadfile, warn = nil, nil, nil
+            \\do
+            \\  local raw_load = load
+            \\  function load(chunk, chunkname, mode, env)
+            \\    if mode ~= nil and mode ~= "t" then error("binary chunks are not allowed", 2) end
+            \\    if env ~= nil then return raw_load(chunk, chunkname, "t", env) end
+            \\    return raw_load(chunk, chunkname, "t")
+            \\  end
+            \\end
+            \\do
+            \\  local checked = ...
+            \\  local raw_pcall, raw_xpcall, raw_resume = pcall, xpcall, coroutine.resume
+            \\  function pcall(...) return checked(raw_pcall(...)) end
+            \\  function xpcall(...) return checked(raw_xpcall(...)) end
+            \\  function coroutine.resume(...) return checked(raw_resume(...)) end
+            \\end
+        ;
+        if (c.luaL_loadbufferx(state, limits, limits.len, "=jig", "t") != c.LUA_OK) {
             _ = c.lua_error(state);
         }
         c.lua_pushcclosure(state, raiseStop, 0);

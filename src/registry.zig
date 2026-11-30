@@ -530,7 +530,7 @@ test "the built-in registry has the six tools and runs them" {
 
     var registry = try Registry.builtin(testing.allocator);
     defer registry.deinit(testing.allocator);
-    try testing.expectEqual(6, registry.tools.count());
+    try testing.expectEqual(tools.builtin.len, registry.tools.count());
     try testing.expectEqualStrings("read", (try registry.definitions(dir.arena())).keys()[0]);
     try testing.expectEqual(null, registry.find("nope"));
     const args = try dir.arena().print("{{\"path\":\"{s}\"}}", .{path});
@@ -550,9 +550,9 @@ test "a registered tool is listed after the built-in ones and runs" {
     const registry = builder.registry();
 
     const definitions = try registry.definitions(dir.arena());
-    try testing.expectEqual(7, definitions.count());
-    try testing.expectEqualStrings("shout", definitions.keys()[6]);
-    try testing.expectEqualStrings("Shouts.", definitions.values()[6].description);
+    try testing.expectEqual(tools.builtin.len + 1, definitions.count());
+    try testing.expectEqualStrings("shout", definitions.keys()[tools.builtin.len]);
+    try testing.expectEqualStrings("Shouts.", definitions.values()[tools.builtin.len].description);
     try testing.expectEqualStrings("shout!{}", registry.call(dir.context(), dir.arena(), "shout", "{}").text);
     // A tool without a form shows the raw arguments, as an unknown tool does.
     const shown = (try registry.renderCall(dir.arena(), .{}, "shout", "{\"a\":1}")).?;
@@ -597,7 +597,7 @@ test "a tool that replaces read keeps its place, runs in its stead and can run t
     );
     const registry = builder.registry();
 
-    try testing.expectEqual(6, registry.tools.count());
+    try testing.expectEqual(tools.builtin.len, registry.tools.count());
     const definitions = try registry.definitions(dir.arena());
     try testing.expectEqualStrings("read", definitions.keys()[0]);
     try testing.expectEqualStrings("Reads and counts twice.", definitions.values()[0].description);
@@ -869,8 +869,8 @@ test "dynamic tools append after static tools without shadowing existing names" 
     registry.dynamic = coming.dynamic();
 
     const definitions = try registry.definitions(dir.arena());
-    try testing.expectEqual(7, definitions.count());
-    try testing.expectEqualStrings("work__search", definitions.keys()[6]);
+    try testing.expectEqual(tools.builtin.len + 1, definitions.count());
+    try testing.expectEqualStrings("work__search", definitions.keys()[tools.builtin.len]);
     try testing.expect(!std.mem.eql(u8, clash.description, definitions.get("read").?.description));
     try testing.expectEqualStrings(
         "work__search!{}",

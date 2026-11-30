@@ -752,6 +752,7 @@ fn callContext(
     const scoped_id = if (self.isRoot()) call.id else try arena.print("{s}/{s}", .{ self.id, call.id });
     return .{
         .io = core.io,
+        .gpa = core.gpa,
         .environ = core.environ,
         .abort = &self.abort,
         .notify = core.notifier(),
