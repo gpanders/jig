@@ -972,7 +972,7 @@ test "a core that cannot start reports why" {
     try testing.expect(std.mem.startsWith(u8, try ending.wait(), "cannot continue session nope"));
 }
 
-test "the built jig with --log-file writes its problems to the file, but not a bad flag or --stdio without serve" {
+test "the built jig with --log-file writes its problems to the file, but not a bad flag" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -1005,7 +1005,7 @@ test "the built jig with --log-file writes its problems to the file, but not a b
         .environ_map = &environ,
     });
     try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, outside.term);
-    try testing.expect(std.mem.startsWith(u8, outside.stderr, "--stdio works only with jig serve"));
+    try testing.expect(std.mem.startsWith(u8, outside.stderr, "unknown argument: --stdio"));
 }
 
 test "the built jig ends when the client hangs up" {

@@ -691,7 +691,7 @@ fn isFake(name: []const u8) bool {
 
 /// Parsed command-line options.
 pub const Flags = struct {
-    /// Be a core for one client on the standard streams: requests arrive on the
+    /// Give the core a client on the standard streams: requests arrive on the
     /// standard input and messages leave on the standard output.
     stdio: bool = false,
     model: ?[]const u8 = null,
@@ -714,13 +714,16 @@ pub const Flags = struct {
     };
 };
 
+/// The command whose flags are parsed.
+pub const Command = enum { ui, serve };
+
 pub fn parseFlags(args: []const []const u8) FlagError!Flags {
     var unknown: []const u8 = undefined;
-    return parseFlagsNaming(args, &unknown);
+    return parseFlagsNaming(args, .ui, &unknown);
 }
 
 /// With `error.UnknownArgument`, `unknown` is the argument.
-pub fn parseFlagsNaming(args: []const []const u8, unknown: *[]const u8) FlagError!Flags {
+pub fn parseFlagsNaming(args: []const []const u8, command: Command, unknown: *[]const u8) FlagError!Flags {
     var flags: Flags = .{};
     var index: usize = 1;
     while (index < args.len) : (index += 1) {
@@ -742,7 +745,7 @@ pub fn parseFlagsNaming(args: []const []const u8, unknown: *[]const u8) FlagErro
             flags.session = .last_used;
         } else if (std.mem.eql(u8, arg, "--no-session")) {
             flags.session = .none;
-        } else if (std.mem.eql(u8, arg, "--stdio")) {
+        } else if (command == .serve and std.mem.eql(u8, arg, "--stdio")) {
             flags.stdio = true;
         } else if (std.mem.eql(u8, arg, "--no-init")) {
             flags.no_init = true;
@@ -1071,13 +1074,14 @@ pub fn main(init: std.process.Init) !void {
     const serves = args.len > 1 and std.mem.eql(u8, args[1], "serve");
     const own_args = if (serves) try std.mem.concat(arena, []const u8, &.{ args[0..1], args[2..] }) else args;
     var unknown: []const u8 = undefined;
-    const flags = parseFlagsNaming(if (attach) |found| found.args else own_args, &unknown) catch |err| switch (err) {
+    const flags = parseFlagsNaming(
+        if (attach) |found| found.args else own_args,
+        if (serves) .serve else .ui,
+        &unknown,
+    ) catch |err| switch (err) {
         error.UnknownArgument => fail("unknown argument: {s}", .{unknown}),
         else => fail("{s}", .{explain(err)}),
     };
-    if (flags.stdio and !serves) {
-        fail("--stdio works only with jig serve", .{});
-    }
     const adopted: ?Adopted = if (attach) |found| .{
         .connection = found.connect(io) catch |err| fail("jig attach: cannot connect to {s}: {t}", .{ args[2], err }),
         .pid = found.pid,
@@ -2972,10 +2976,13 @@ test "a thinking flag without a level or with an unknown level is reported" {
     try testing.expectError(error.UnknownLevel, parseFlags(&.{ "jig", "--model", "fake", "--thinking", "extreme" }));
 }
 
-test "the stdio flag asks for a core, anywhere among the flags" {
-    try testing.expect(!(try parseFlags(&.{ "jig", "--model", "fake" })).stdio);
-    try testing.expect((try parseFlags(&.{ "jig", "--stdio", "--model", "fake" })).stdio);
-    try testing.expect((try parseFlags(&.{ "jig", "--model", "fake", "--stdio" })).stdio);
+test "the stdio flag gives jig serve a client, anywhere among the flags" {
+    var unknown: []const u8 = "";
+    try testing.expect(!(try parseFlagsNaming(&.{ "jig", "--model", "fake" }, .serve, &unknown)).stdio);
+    try testing.expect((try parseFlagsNaming(&.{ "jig", "--stdio", "--model", "fake" }, .serve, &unknown)).stdio);
+    try testing.expect((try parseFlagsNaming(&.{ "jig", "--model", "fake", "--stdio" }, .serve, &unknown)).stdio);
+    try testing.expectError(error.UnknownArgument, parseFlagsNaming(&.{ "jig", "--stdio" }, .ui, &unknown));
+    try testing.expectEqualStrings("--stdio", unknown);
 }
 
 test "the session flags pick a new session, none, the one used last or one by its id" {
@@ -3042,12 +3049,12 @@ test "an argument that jig does not know is an error that names it" {
     var unknown: []const u8 = "";
     try testing.expectError(
         error.UnknownArgument,
-        parseFlagsNaming(&.{ "jig", "--model", "fake", "-x", "--continue" }, &unknown),
+        parseFlagsNaming(&.{ "jig", "--model", "fake", "-x", "--continue" }, .ui, &unknown),
     );
     try testing.expectEqualStrings("-x", unknown);
-    try testing.expectError(error.UnknownArgument, parseFlagsNaming(&.{ "jig", "--contineu" }, &unknown));
+    try testing.expectError(error.UnknownArgument, parseFlagsNaming(&.{ "jig", "--contineu" }, .ui, &unknown));
     try testing.expectEqualStrings("--contineu", unknown);
-    try testing.expectError(error.UnknownArgument, parseFlagsNaming(&.{ "jig", "prompt" }, &unknown));
+    try testing.expectError(error.UnknownArgument, parseFlagsNaming(&.{ "jig", "prompt" }, .ui, &unknown));
     try testing.expectEqualStrings("prompt", unknown);
     // The value of a flag is not a separate argument.
     try testing.expectEqualStrings("-x", (try parseFlags(&.{ "jig", "--session", "-x" })).session.id);
