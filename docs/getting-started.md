@@ -33,7 +33,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 | --- | --- |
 | `jig` | Start a new session in the working directory. |
 | `jig -c`, `jig --continue` | Resume the most recent non-empty session for the working directory. |
-| `jig --session <id>` | Resume a specific session for the working directory. |
+| `jig --session <id>` | Resume a specific session for the working directory. If a running core has the session, attach the TUI to that core. |
 | `jig --no-session` | Run without saving the session to disk. |
 | `jig --model <name>` | Select the starting model (`provider/name` or unambiguous `name`). |
 | `jig --thinking <level>` | Set the starting thinking level: `off`, `low`, `medium`, `high`, or `max`. |
@@ -41,6 +41,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 | `jig --stdio` | Run only the core, for one client on standard input and output. |
 | `jig --log-file <path>` | Write the core's standard error (including panics) to `<path>`. |
 | `jig attach fd://<n>[?pid=<p>] [options]` | Attach the TUI to a core on socket file descriptor `<n>` (`>= 3`). With `?pid=<p>`, the TUI collects the exit status of core process `<p>`, a child of the TUI's process. Additional options apply if the TUI starts a replacement core. |
+| `jig attach unix://<path> [options]` | Attach the TUI to the core that listens on the socket at the absolute path `<path>`. |
 | `jig auth login <provider\|mcp:server>` | Store a provider API key and the values its URL and headers use, or run OAuth 2.1 login for an MCP server. |
 | `jig auth logout <provider\|mcp:server>` | Remove stored credentials for a provider or MCP server. |
 | `jig docs [text...]` | Print the documentation directory, or search installed docs for `text`. |
@@ -52,6 +53,13 @@ Jig stores sessions under `$XDG_STATE_HOME/jig/sessions` (default: `~/.local/sta
 Inside the TUI, open the command palette (`ctrl+shift+p`) to start a new session or resume a saved one without leaving Jig. The session picker defaults to the current working directory. Press `alt+a` inside the picker to toggle between the current directory and all directories.
 
 Press `ctrl+shift+r` while Jig is idle to restart it. Both the TUI and the core restart from the binary on disk, reloading `init.lua`. Restarting preserves a saved session. A session started with `--no-session` is lost on restart, along with any unsent text in the editor.
+
+Each core listens on a socket in a private runtime directory:
+
+- On Linux: `$XDG_RUNTIME_DIR/jig/<pid>/core.sock`, or `/tmp/jig-<uid>/<pid>/core.sock` without `XDG_RUNTIME_DIR`.
+- On macOS: `$TMPDIR/jig-<uid>/<pid>/core.sock`.
+
+The `session` file next to the socket holds the id of the core's session. More than one UI can attach to the core through the socket. Commands in the sandbox cannot reach the socket.
 
 If the core stops unexpectedly during a saved session, the terminal UI starts a new core and resumes from the session file. Any unfinished tool call receives the result `result unknown: the core stopped` and does not run again. If the core stops twice in quick succession, or stops under `--no-session`, Jig exits.
 

@@ -7,6 +7,8 @@ const std = @import("std");
 const protocol = @import("protocol.zig");
 const wire = @import("wire.zig");
 const Hangup = @import("agent/connection.zig").Hangup;
+const Core = @import("agent/core.zig").Core;
+const shims = @import("shims.zig");
 const Request = protocol.Request;
 const Message = protocol.Message;
 
@@ -42,6 +44,8 @@ pub const CoreEnd = struct {
     writing: Io.Mutex = .init,
     /// The longest line that `serve` reads. It skips longer lines.
     max_line: usize = 16 << 20,
+    /// A line that `serve` takes before it reads its input.
+    unread: []const u8 = "",
     /// The `serve` of `serveUntilHangup` returned, or the connection was
     /// hung up. It stays set, so `serveUntilHangup` runs once.
     ended: Io.Event = .unset,
@@ -100,6 +104,7 @@ pub const CoreEnd = struct {
         in: *Io.Reader,
         core: protocol.Sink(Request, .nonblocking),
     ) ServeError!void {
+        if (self.unread.len > 0 and try self.take(self.unread, in, core)) return;
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
         while (true) {
@@ -110,37 +115,49 @@ pub const CoreEnd = struct {
                 },
                 else => |failure| return failure,
             } orelse return;
-            if (text.len == 0) {
-                continue;
-            }
-            const request = wire.readRequest(self.gpa, text) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.Invalid => {
-                    self.report("not a request", text);
-                    if (try wire.rejection(self.gpa, text)) |response| _ = self.sink().send(.{ .response = response });
-                    continue;
-                },
-            };
-            const settles = request.method == .restart or request.method == .stop;
-            if (request.method == .restart and in.bufferedLen() > 0) {
-                request.deinit(self.gpa);
-                _ = self.sink().send(.{ .response = .{ .id = request.id, .outcome = .{ .err = .{ .code = .busy } } } });
-                continue;
-            }
-            if (settles) {
-                self.settled.reset();
-                self.waiting.store(request.id, .release);
-            }
-            if (!core.send(request)) {
-                request.deinit(self.gpa);
-                self.report("the core refused the request", text);
-                return error.Refused;
-            }
-            if (settles) {
-                try self.settled.wait(self.io);
-                if (self.stopped.load(.acquire)) return;
-            }
+            if (try self.take(text, in, core)) return;
         }
+    }
+
+    /// Passes the request on the line `text` to `core`. Returns true once
+    /// the core took a `stop`.
+    fn take(
+        self: *CoreEnd,
+        text: []const u8,
+        in: *Io.Reader,
+        core: protocol.Sink(Request, .nonblocking),
+    ) ServeError!bool {
+        if (text.len == 0) {
+            return false;
+        }
+        const request = wire.readRequest(self.gpa, text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Invalid => {
+                self.report("not a request", text);
+                if (try wire.rejection(self.gpa, text)) |response| _ = self.sink().send(.{ .response = response });
+                return false;
+            },
+        };
+        const settles = request.method == .restart or request.method == .stop;
+        if (request.method == .restart and in.bufferedLen() > 0) {
+            request.deinit(self.gpa);
+            _ = self.sink().send(.{ .response = .{ .id = request.id, .outcome = .{ .err = .{ .code = .busy } } } });
+            return false;
+        }
+        if (settles) {
+            self.settled.reset();
+            self.waiting.store(request.id, .release);
+        }
+        if (!core.send(request)) {
+            request.deinit(self.gpa);
+            self.report("the core refused the request", text);
+            return error.Refused;
+        }
+        if (settles) {
+            try self.settled.wait(self.io);
+            return self.stopped.load(.acquire);
+        }
+        return false;
     }
 
     /// Ends `serveUntilHangup` from a task that must not wait.
@@ -180,6 +197,42 @@ pub const CoreEnd = struct {
         self.log.print("jig: {s}{s}{s}\n", .{ problem, separator, shown }) catch return;
         // ziglint-ignore: Z026
         self.log.flush() catch {};
+    }
+};
+
+/// Serves the UIs that connect to the core's socket.
+pub const SocketUi = struct {
+    core: *Core,
+
+    pub fn ui(self: *SocketUi) shims.Ui {
+        return .{ .ctx = self, .serve = serve };
+    }
+
+    fn serve(
+        ctx: *anyopaque,
+        first: []const u8,
+        stream: Io.net.Stream,
+        reader: *Io.net.Stream.Reader,
+    ) Io.Cancelable!void {
+        const self: *SocketUi = @ptrCast(@alignCast(ctx));
+        const core = self.core;
+        var out_buffer: [4096]u8 = undefined;
+        var out = stream.writer(core.io, &out_buffer);
+        var log_buffer: [256]u8 = undefined;
+        var log = Io.File.stderr().writerStreaming(core.io, &log_buffer);
+        var end: CoreEnd = .{
+            .gpa = core.gpa,
+            .io = core.io,
+            .out = &out.interface,
+            .log = &log.interface,
+            .unread = first,
+        };
+        const link = core.connect(end.sink(), end.hangup()) catch return;
+        defer link.close();
+        end.serveUntilHangup(&reader.interface, link.requests()) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => {},
+        };
     }
 };
 
@@ -308,7 +361,6 @@ fn nextLine(
 const testing = std.testing;
 const helpers = @import("testing.zig");
 const models = @import("models.zig");
-const Core = @import("agent/core.zig").Core;
 const Connection = @import("agent/connection.zig").Connection;
 const actions = @import("ui/actions.zig");
 
@@ -767,6 +819,56 @@ test "restart followed by trailing input answers busy and continues serving" {
         "{\"id\":1,\"error\":{\"code\":\"busy\",\"message\":\"\"}}\n",
         fixture.out.written(),
     );
+}
+
+test "a second client reaches the core through its socket and gets the transcript" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var messages: Messages = .{};
+    defer messages.deinit();
+    var watcher: Messages = .{};
+    defer watcher.deinit();
+    var link: TestLink = undefined;
+    try link.init(&.{.{ .text = &.{"pong"} }});
+    defer link.deinit();
+    try link.pump(messages.sink());
+    const core = link.client_end.sink();
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try messages.waitFor(.response, 1);
+    const root = try arena.dupe(u8, messages.events.items[0].response.outcome.result.attach.session.id);
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    var socket_ui: SocketUi = .{ .core = link.core };
+    const socket = try shims.Socket.listen(testing.allocator, io, dir, null, socket_ui.ui());
+    defer socket.destroy();
+    const path = try Io.Dir.path.join(arena, &.{ dir, "core.sock" });
+    const stream = try (try Io.net.UnixAddress.init(path)).connect(io);
+    defer stream.close(io);
+    var in_buffer: [4096]u8 = undefined;
+    var reader = stream.reader(io, &in_buffer);
+    var out_buffer: [4096]u8 = undefined;
+    var writer = stream.writer(io, &out_buffer);
+    var client: ClientEnd = .{ .gpa = testing.allocator, .io = io, .out = &writer.interface };
+    defer client.deinit();
+    var pumping = try io.concurrent(ClientEnd.pump, .{ &client, &reader.interface, watcher.sink() });
+    const subscribe: Request.Method = .{ .subscribe = try testing.allocator.dupe(u8, root) };
+    try testing.expect(client.sink().send(.{ .id = 7, .method = subscribe }));
+    try watcher.waitFor(.replay_end, 1);
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = .{
+        .agent = try testing.allocator.dupe(u8, root),
+        .text = try testing.allocator.dupe(u8, "ping"),
+    } } }));
+    try watcher.waitForRunEnds(1);
+    socket.stop();
+    try pumping.await(io);
+
+    try testing.expectEqual(1, watcher.count(.prompt_start));
+    try testing.expectEqualStrings("pong", try watcher.text(arena));
 }
 
 test "after a restart that the core refuses, the core's end reads on" {

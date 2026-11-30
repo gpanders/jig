@@ -714,6 +714,64 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     child.stop();
 }
 
+test "a second client finds a core by its session and gets its transcript through the core's socket" {
+    if (builtin.os.tag == .windows) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const environ = try testEnviron(arena, tmp.dir);
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var watcher: Messages = .{ .skip = helpers.isState };
+    defer watcher.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(
+        testing.allocator,
+        io,
+        &.{ exe, "--stdio", "--no-init", "--model", "fake" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
+    defer child.stop();
+    const core = child.sink();
+    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    const id = try arena.dupe(u8, try rootId(&messages));
+
+    const parent = Io.Dir.path.dirname(try shims.rootPath(arena, io, &environ)).?;
+    const path = (try shims.liveSocket(arena, io, parent, id)).?;
+    const stream = try (try Io.net.UnixAddress.init(path)).connect(io);
+    defer stream.close(io);
+    var in_buffer: [4096]u8 = undefined;
+    var reader = stream.reader(io, &in_buffer);
+    var out_buffer: [4096]u8 = undefined;
+    var writer = stream.writer(io, &out_buffer);
+    var client: remote.ClientEnd = .{ .gpa = testing.allocator, .io = io, .out = &writer.interface };
+    defer client.deinit();
+    var pumping = try io.concurrent(remote.ClientEnd.pump, .{ &client, &reader.interface, watcher.sink() });
+    defer {
+        // ziglint-ignore: Z026
+        stream.shutdown(io, .both) catch {};
+        // ziglint-ignore: Z026
+        _ = pumping.cancel(io) catch {};
+    }
+    const subscribe: Request.Method = .{ .subscribe = try testing.allocator.dupe(u8, id) };
+    try testing.expect(client.sink().send(.{ .id = 1, .method = subscribe }));
+    try watcher.waitFor(.replay_end, 1);
+
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } }));
+    try watcher.waitForRunEnds(1);
+    try testing.expectEqualStrings("pong", try watcher.text(arena));
+}
+
 test "a core runs in a new process group" {
     if (builtin.os.tag == .windows) return error.SkipZigTest;
     var messages: Messages = .{};
@@ -1567,7 +1625,10 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const marker = try Io.Dir.path.join(arena, &.{ root, "old-runtime" });
     const signed = try dir.statFile(io, launcher, .{});
     try testing.expect(signed.inode != (try dir.statFile(io, "program", .{})).inode);
-    try testing.expectError(error.FileNotFound, dir.access(io, socket, .{}));
+    try dir.access(io, socket, .{});
+    const session = try Io.Dir.path.join(arena, &.{ root, "session" });
+    var id_buffer: [64]u8 = undefined;
+    try testing.expectEqualStrings(try rootId(&messages), try dir.readFile(io, session, &id_buffer));
 
     try dir.rename("program", dir, "old-program", io);
     try expectSigned(arena, launcher);
@@ -1598,7 +1659,8 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     );
     try testing.expect(core.send(.{ .id = 4, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 5);
-    try testing.expectError(error.FileNotFound, dir.access(io, root, .{}));
+    try testing.expectError(error.FileNotFound, dir.access(io, launcher, .{}));
+    try dir.access(io, socket, .{});
     try dir.access(io, sibling, .{});
 }
 

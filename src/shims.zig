@@ -1,7 +1,8 @@
 //! Shims: copies of the `jig` binary for each command in `jig.sandbox.commands`,
 //! placed first on PATH. The sandbox allows shims to run outside itself. Each
-//! shim queries the core over a private socket and either execs the real
-//! command under its own sandbox profile or exits with a denial reason.
+//! shim queries the core over its private socket and either execs the real
+//! command under its own sandbox profile or exits with a denial reason. UIs
+//! connect to the same socket.
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -16,7 +17,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const net = Io.net;
 
-const socket_name = "core.sock";
+pub const socket_name = "core.sock";
+pub const session_name = "session";
 
 /// Maximum request line length (including newline) read from a shim.
 pub const max_line = 1024 * 1024;
@@ -61,17 +63,20 @@ pub const Asker = struct {
     ask: *const fn (ctx: *anyopaque, question: []const u8, ends: []const *const Latch) bool,
 };
 
-/// Private runtime directory and pinned copy of the launcher binary.
+/// Private runtime directory, with a pinned copy of the launcher binary
+/// when commands run in a sandbox.
 pub const Runtime = struct {
     root: []const u8,
-    launcher: [:0]const u8,
+    launcher: ?[:0]const u8 = null,
 
+    /// Makes the runtime directory. Pins `program` as the launcher when
+    /// it is set.
     pub fn create(
         gpa: Allocator,
         arena: Allocator,
         io: Io,
         env: *const std.process.Environ.Map,
-        program: []const u8,
+        program: ?[]const u8,
     ) !Runtime {
         const root = try rootPath(arena, io, env);
         const parent = Io.Dir.path.dirname(root).?;
@@ -80,9 +85,25 @@ pub const Runtime = struct {
         try Io.Dir.cwd().deleteTree(io, root);
         try Io.Dir.cwd().createDir(io, root, .fromMode(0o700));
         errdefer removeRoot(io, root);
+        const path = program orelse return .{ .root = root };
         const launcher = try arena.printSentinel("{s}/{s}", .{ root, sandbox.launcher_name }, 0);
-        try clone(gpa, io, program, launcher);
+        try clone(gpa, io, path, launcher);
         return .{ .root = root, .launcher = launcher };
+    }
+
+    /// Writes the id of the core's session to the `session` file, which
+    /// UIs read to find the core.
+    pub fn writeSession(self: Runtime, io: Io, id: []const u8) !void {
+        var buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const temp = try std.mem.print(&buffer, "{s}/{s}.new", .{ self.root, session_name });
+        try Io.Dir.cwd().writeFile(io, .{
+            .sub_path = temp,
+            .data = id,
+            .flags = .{ .permissions = .fromMode(0o600) },
+        });
+        var final_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const final = try std.mem.print(&final_buffer, "{s}/{s}", .{ self.root, session_name });
+        try Io.Dir.rename(.cwd(), temp, .cwd(), final, io);
     }
 };
 
@@ -124,20 +145,15 @@ pub fn removeRoot(io: Io, root: []const u8) void {
     Io.Dir.cwd().deleteTree(io, root) catch {};
 }
 
-/// Per-core shim directory and its authorization socket server.
+/// The shims of one core and the policy that answers them.
 pub const Shims = struct {
     gpa: Allocator,
-    io: Io,
     /// The directory of the shims.
     bin: []const u8,
-    server: net.Server,
     decider: Decider,
-    accepting: ?Io.Future(void) = null,
-    answering: Io.Group = .init,
-    stopped: bool = false,
 
-    /// Copies the pinned program for each shim in `bin` and answers the shims
-    /// with `decider` until `stop`. The caller owns the runtime directory.
+    /// Copies the pinned program for each shim in `bin`. The caller owns
+    /// the runtime directory.
     pub fn create(
         gpa: Allocator,
         io: Io,
@@ -151,29 +167,67 @@ pub const Shims = struct {
         for (names) |name| {
             const shim = try Io.Dir.path.join(gpa, &.{ bin, name });
             defer gpa.free(shim);
-            try clone(gpa, io, runtime.launcher, shim);
+            try clone(gpa, io, runtime.launcher.?, shim);
         }
-
-        const socket = try Io.Dir.path.join(gpa, &.{ runtime.root, socket_name });
-        defer gpa.free(socket);
-        errdefer Io.Dir.cwd().deleteFile(io, socket) catch {};
-        const address = try net.UnixAddress.init(socket);
-        var server = try address.listen(io, .{});
-        errdefer server.deinit(io);
-        return serve(gpa, io, bin, server, decider);
+        const self = try gpa.create(Shims);
+        self.* = .{ .gpa = gpa, .bin = bin, .decider = decider };
+        return self;
     }
 
-    fn serve(gpa: Allocator, io: Io, bin: []const u8, server: net.Server, decider: Decider) !*Shims {
-        const self = try gpa.create(Shims);
+    pub fn destroy(self: *Shims) void {
+        self.gpa.destroy(self);
+    }
+};
+
+/// Serves a client of the UI protocol on the core's socket.
+pub const Ui = struct {
+    ctx: *anyopaque,
+    /// Serves the client until it ends. `first` is the line that it sent
+    /// first. Does not close `stream`.
+    serve: *const fn (
+        ctx: *anyopaque,
+        first: []const u8,
+        stream: net.Stream,
+        reader: *net.Stream.Reader,
+    ) Io.Cancelable!void,
+};
+
+/// The core's socket, `core.sock` in the runtime directory. A client whose
+/// first request is `sandbox_run` is a shim. Any other client is a UI.
+pub const Socket = struct {
+    gpa: Allocator,
+    io: Io,
+    server: net.Server,
+    /// Answers the shims. Null when no command has rules.
+    decider: ?Decider,
+    ui: ?Ui,
+    accepting: ?Io.Future(void) = null,
+    answering: Io.Group = .init,
+    stopped: bool = false,
+
+    /// Listens in the runtime directory `root` until `stop`.
+    pub fn listen(gpa: Allocator, io: Io, root: []const u8, decider: ?Decider, ui: ?Ui) !*Socket {
+        const path = try Io.Dir.path.join(gpa, &.{ root, socket_name });
+        defer gpa.free(path);
+        errdefer Io.Dir.cwd().deleteFile(io, path) catch {};
+        const address = try net.UnixAddress.init(path);
+        var server = try address.listen(io, .{});
+        errdefer server.deinit(io);
+        return serve(gpa, io, server, decider, ui);
+    }
+
+    fn serve(gpa: Allocator, io: Io, server: net.Server, decider: ?Decider, ui: ?Ui) !*Socket {
+        const self = try gpa.create(Socket);
         errdefer gpa.destroy(self);
-        self.* = .{ .gpa = gpa, .io = io, .bin = bin, .server = server, .decider = decider };
+        self.* = .{ .gpa = gpa, .io = io, .server = server, .decider = decider, .ui = ui };
         self.accepting = try io.concurrent(accept, .{self});
         return self;
     }
 
-    /// Stops listening and cancels in-flight checks. `decider` must remain valid
-    /// until `stop` returns. Leaves the socket file on disk. Idempotent.
-    pub fn stop(self: *Shims) void {
+    /// Stops listening, cancels in-flight checks and ends the UI clients.
+    /// `decider` and `ui` must remain valid until `stop` returns. Leaves
+    /// the socket file on disk. Idempotent.
+    pub fn stop(self: *Socket) void {
         if (self.stopped) return;
         self.stopped = true;
         if (self.accepting) |*task| task.cancel(self.io);
@@ -181,12 +235,12 @@ pub const Shims = struct {
         self.answering.cancel(self.io);
     }
 
-    pub fn destroy(self: *Shims) void {
+    pub fn destroy(self: *Socket) void {
         self.stop();
         self.gpa.destroy(self);
     }
 
-    fn accept(self: *Shims) void {
+    fn accept(self: *Socket) void {
         while (true) {
             const stream = self.server.accept(self.io) catch |err| switch (err) {
                 error.Canceled => return,
@@ -198,7 +252,7 @@ pub const Shims = struct {
         }
     }
 
-    fn answer(self: *Shims, stream: net.Stream) Io.Cancelable!void {
+    fn answer(self: *Socket, stream: net.Stream) Io.Cancelable!void {
         defer stream.close(self.io);
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
@@ -207,16 +261,20 @@ pub const Shims = struct {
         var reader = stream.reader(self.io, &in_buffer);
         const line = readLine(arena, &reader.interface) catch return;
         const request = wire.readRequest(arena, line) catch return;
+        if (request.method != .sandbox_run) if (self.ui) |ui| return ui.serve(ui.ctx, line, stream, &reader);
         var abandoned: Abandoned = .{};
         const outcome: protocol.Response.Outcome = switch (request.method) {
             .sandbox_run => |check| outcome: {
+                const decider = self.decider orelse break :outcome .{
+                    .err = .{ .code = .unsupported, .message = "no command of the core has rules" },
+                };
                 // Watch the socket so a confirmation dialog unblocks if the shim dies.
                 var watching = self.io.concurrent(
                     watch,
                     .{ self.io, &reader, &abandoned },
                 ) catch break :outcome .{ .err = .{ .code = .busy } };
                 defer watching.cancel(self.io);
-                break :outcome if (self.decider.decide(self.decider.ctx, arena, check, &abandoned)) |checked|
+                break :outcome if (decider.decide(decider.ctx, arena, check, &abandoned)) |checked|
                     .{ .result = .{ .sandbox_run = checked } }
                 else |_|
                     .{ .err = .{ .code = .busy } };
@@ -477,6 +535,25 @@ pub fn removeStale(gpa: Allocator, io: Io, parent: []const u8) void {
     }
     // ziglint-ignore: Z026
     for (names.items) |name| dir.deleteTree(io, name) catch {};
+}
+
+/// The socket of the live core whose session is `id`, among the runtime
+/// directories in `parent`. Null when no live core has the session.
+pub fn liveSocket(arena: Allocator, io: Io, parent: []const u8, id: []const u8) Allocator.Error!?[]const u8 {
+    var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return null;
+    defer dir.close(io);
+    var entries = dir.iterate();
+    while (entries.next(io) catch null) |entry| {
+        const pid = std.fmt.parseInt(std.posix.pid_t, entry.name, 10) catch continue;
+        if (!alive(pid)) continue;
+        var buffer: [64]u8 = undefined;
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.mem.print(&path_buffer, "{s}/{s}", .{ entry.name, session_name }) catch continue;
+        const found = dir.readFile(io, path, &buffer) catch continue;
+        if (!std.mem.eql(u8, found, id)) continue;
+        return try Io.Dir.path.join(arena, &.{ parent, entry.name, socket_name });
+    }
+    return null;
 }
 
 fn alive(pid: std.posix.pid_t) bool {
@@ -1023,8 +1100,9 @@ test "shim function entries decide each run dynamically" {
 /// checks and allows each with `env`.
 const TestCore = struct {
     tmp: testing.TmpDir,
-    shims: *Shims,
+    socket_set: *Socket,
     socket: []const u8,
+    ui: ?Ui = null,
     env: []const []const u8 = &.{},
     args: std.atomic.Value(usize) = .init(0),
     calls: std.atomic.Value(usize) = .init(0),
@@ -1032,25 +1110,23 @@ const TestCore = struct {
     wait: bool = false,
     abandoned: Io.Event = .unset,
 
-    fn init(self: *TestCore, arena: Allocator) !void {
-        self.* = .{ .tmp = testing.tmpDir(.{}), .shims = undefined, .socket = undefined };
+    fn init(self: *TestCore, arena: Allocator, ui: ?Ui) !void {
+        self.* = .{ .tmp = testing.tmpDir(.{}), .socket_set = undefined, .socket = undefined, .ui = ui };
         errdefer self.tmp.cleanup();
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         const root = try arena.dupe(u8, buffer[0..try self.tmp.dir.realPath(testing.io, &buffer)]);
         self.socket = try Io.Dir.path.join(arena, &.{ root, socket_name });
-        const runtime: Runtime = .{ .root = root, .launcher = "" };
-        self.shims = try Shims.create(
+        self.socket_set = try Socket.listen(
             testing.allocator,
             testing.io,
-            runtime,
-            try Io.Dir.path.join(arena, &.{ root, "bin" }),
-            &.{},
+            root,
             .{ .ctx = self, .decide = decide },
+            self.ui,
         );
     }
 
     fn deinit(self: *TestCore) void {
-        self.shims.destroy();
+        self.socket_set.destroy();
         self.tmp.cleanup();
         self.* = undefined;
     }
@@ -1109,7 +1185,7 @@ test "the socket of the core answers a line of up to 1 MiB and closes on a longe
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var core: TestCore = undefined;
-    try core.init(arena);
+    try core.init(arena, null);
     defer core.deinit();
 
     const large = (try sendRaw(arena, core.socket, try checkLine(arena, 200 * 1024))).?;
@@ -1121,6 +1197,81 @@ test "the socket of the core answers a line of up to 1 MiB and closes on a longe
 
     try testing.expectEqual(null, try sendRaw(arena, core.socket, try checkLine(arena, max_line)));
     try testing.expectEqual(1, core.calls.load(.acquire));
+}
+
+test "the socket gives a client that is not a shim to the UI with its first line" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const Echo = struct {
+        /// Answers with the first line and the next one.
+        fn serve(_: *anyopaque, first: []const u8, stream: net.Stream, reader: *net.Stream.Reader) Io.Cancelable!void {
+            var line: [64]u8 = undefined;
+            const next = reader.interface.takeDelimiterInclusive('\n') catch return;
+            const text = std.mem.print(&line, "{s} {s}", .{ first, next }) catch return;
+            var out_buffer: [64]u8 = undefined;
+            var writer = stream.writer(testing.io, &out_buffer);
+            writer.interface.writeAll(text) catch return;
+            writer.interface.flush() catch return;
+        }
+    };
+    var core: TestCore = undefined;
+    try core.init(arena, .{ .ctx = undefined, .serve = Echo.serve });
+    defer core.deinit();
+
+    const detach = "{\"id\":1,\"method\":\"detach\"}";
+    try testing.expectEqualStrings(
+        detach ++ " {\"id\":2,\"method\":\"stop\"}",
+        (try sendRaw(arena, core.socket, detach ++ "\n{\"id\":2,\"method\":\"stop\"}\n")).?,
+    );
+    const checked = (try sendRaw(arena, core.socket, try checkLine(arena, 1))).?;
+    try testing.expectEqual(
+        .allow,
+        (try wire.readMessage(arena, checked, .{ .of = checkOf })).response.outcome.result.sandbox_run.verdict,
+    );
+}
+
+test "a check on a socket without command rules is unsupported" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    const set = try Socket.listen(testing.allocator, io, root, null, null);
+    defer set.destroy();
+
+    const socket = try Io.Dir.path.join(arena, &.{ root, socket_name });
+    const answer = (try sendRaw(arena, socket, try checkLine(arena, 1))).?;
+    const outcome = (try wire.readMessage(arena, answer, .{ .of = checkOf })).response.outcome;
+    try testing.expectEqual(.unsupported, outcome.err.code);
+}
+
+test "a live core's socket is found by its session id" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const parent = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    const live = try arena.print("{d}", .{std.c.getpid()});
+    // No process has this id, since it is larger than any that the system gives.
+    const dead = "2147483646";
+    for ([_][]const u8{ live, dead }) |pid| {
+        try tmp.dir.createDir(io, pid, .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = try Io.Dir.path.join(arena, &.{ pid, session_name }), .data = pid });
+    }
+
+    try testing.expectEqualStrings(
+        try Io.Dir.path.join(arena, &.{ parent, live, socket_name }),
+        (try liveSocket(arena, io, parent, live)).?,
+    );
+    try testing.expectEqual(null, try liveSocket(arena, io, parent, dead));
+    try testing.expectEqual(null, try liveSocket(arena, io, parent, "other"));
 }
 
 test "a line from a shim is at most 1 MiB with its newline" {
@@ -1150,7 +1301,7 @@ test "a check whose shim ends or sends more is abandoned" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var core: TestCore = undefined;
-    try core.init(arena);
+    try core.init(arena, null);
     defer core.deinit();
     core.wait = true;
 
@@ -1197,7 +1348,7 @@ test "stop ends the checks that wait" {
     var waiter: Waiter = .{};
     const address = try net.IpAddress.parseIp4("127.0.0.1", 0);
     const server = try address.listen(io, .{});
-    const set = try Shims.serve(testing.allocator, io, "", server, .{ .ctx = &waiter, .decide = Waiter.decide });
+    const set = try Socket.serve(testing.allocator, io, server, .{ .ctx = &waiter, .decide = Waiter.decide }, null);
     defer set.destroy();
 
     const stream = try server.socket.address.connect(io, .{ .mode = .stream });

@@ -483,6 +483,8 @@ const SessionEnv = struct {
     /// The long output directory of the tree, which commands may read. In
     /// `arena`.
     spill: ?[]const u8 = null,
+    /// Where UIs find the core's session.
+    runtime: ?shims.Runtime = null,
     arena: std.heap.ArenaAllocator,
     built: std.ArrayList(*Built) = .empty,
 
@@ -604,11 +606,12 @@ const SessionEnv = struct {
     /// Lets the commands of every place read the tree's long output.
     fn changed(
         ctx: *anyopaque,
-        _: []const u8,
+        session_id: []const u8,
         new_cwd: []const u8,
         spill_path: ?[]const u8,
     ) anyerror!Core.SessionChange.Changed {
         const self: *SessionEnv = @ptrCast(@alignCast(ctx));
+        if (self.runtime) |runtime| try runtime.writeSession(self.io, session_id);
         var next_arena: std.heap.ArenaAllocator = .init(self.gpa);
         errdefer next_arena.deinit();
         const arena = next_arena.allocator();
@@ -926,21 +929,24 @@ pub fn coreArgs(
     return argsOf(arena, &.{ exe, "--stdio" }, args, id, selected);
 }
 
-/// The arguments of a UI that starts again and attaches to the core on
-/// `fd`. The core sends the UI its session and selection, so they are left
-/// out.
+/// The arguments of a UI that starts again and attaches to the core at
+/// `address`. The core sends the UI its session and selection, so they are
+/// left out.
 pub fn uiArgs(
     arena: std.mem.Allocator,
     exe: []const u8,
-    fd: std.Io.File.Handle,
+    address: Attach.Address,
     pid: ?std.process.Child.Id,
     args: []const []const u8,
 ) ![]const []const u8 {
-    const address = if (pid) |id|
-        try arena.print("fd://{d}?pid={d}", .{ fd, id })
-    else
-        try arena.print("fd://{d}", .{fd});
-    const start = .{ exe, "attach", address };
+    const text = switch (address) {
+        .fd => |fd| if (pid) |id|
+            try arena.print("fd://{d}?pid={d}", .{ fd, id })
+        else
+            try arena.print("fd://{d}", .{fd}),
+        .unix => |path| try arena.print("unix://{s}", .{path}),
+    };
+    const start = .{ exe, "attach", text };
     return (try kept(arena, &start, args, true, true)).items;
 }
 
@@ -1060,7 +1066,7 @@ pub fn main(init: std.process.Init) !void {
     const attach: ?Attach = if (attaches) attachArgs(arena, args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.MissingAddress => fail("jig attach needs an ADDRESS", .{}),
-        error.UnknownAddress => fail("jig attach requires fd://N with N >= 3", .{}),
+        error.UnknownAddress => fail("jig attach requires fd://N with N >= 3, or unix://PATH", .{}),
     } else null;
     var unknown: []const u8 = undefined;
     const flags = parseFlagsNaming(if (attach) |found| found.args else args, &unknown) catch |err| switch (err) {
@@ -1070,18 +1076,23 @@ pub fn main(init: std.process.Init) !void {
     if (attach != null and flags.stdio) {
         fail("jig attach cannot be used with --stdio", .{});
     }
+    const adopted: ?Adopted = if (attach) |found| .{
+        .connection = found.connect(io) catch |err| fail("jig attach: cannot connect to {s}: {t}", .{ args[2], err }),
+        .pid = found.pid,
+        .socket = if (found.address == .unix) found.address.unix else null,
+    } else null;
     // So that the processes that the UI starts do not get the connection.
     // std.Io.File cannot set that a file closes on exec; use std once it can.
-    if (attach) |found| {
+    if (adopted) |found| {
         const handle = found.connection.handle;
         if (std.c.fcntl(handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
-            fail("jig attach: fd://{d} is not open", .{handle});
+            fail("jig attach: {s} is not open", .{args[2]});
         }
         noSigpipe(handle);
     }
 
     if (!flags.stdio) {
-        const ended = try runUi(init, if (attach) |found| found.args else args, flags, attach);
+        const ended = try runUi(init, if (attach) |found| found.args else args, flags, adopted);
 
         if (ended.session_id.len > 0) {
             const stdout = std.Io.File.stdout();
@@ -1129,7 +1140,7 @@ pub fn main(init: std.process.Init) !void {
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
     // A runtime directory for this process ID is from an earlier program in
     // this process, which a restart replaced, or from a process that ended.
-    if (sandbox.supported) {
+    if (builtin.os.tag != .windows) {
         if (shims.rootPath(arena, io, init.environ_map)) |root| shims.removeRoot(io, root) else |_| {}
     }
 
@@ -1341,16 +1352,21 @@ pub fn main(init: std.process.Init) !void {
         );
     }
 
-    const runtime: ?shims.Runtime = if (sandbox.supported and settings.sandbox != null)
-        shims.Runtime.create(
-            gpa,
-            arena,
-            io,
-            init.environ_map,
-            exe,
-        ) catch |err| fail("cannot pin the sandbox launcher: {t}", .{err})
-    else
-        null;
+    const sandboxed = sandbox.supported and settings.sandbox != null;
+    const runtime: ?shims.Runtime = if (builtin.os.tag == .windows) null else shims.Runtime.create(
+        gpa,
+        arena,
+        io,
+        init.environ_map,
+        if (sandboxed) exe else null,
+    ) catch |err| runtime: {
+        if (sandboxed) fail("cannot pin the sandbox launcher: {t}", .{err});
+        try problems.append(arena, .{
+            .source = .sandbox,
+            .text = try arena.print("other UIs cannot connect: cannot make the runtime directory: {t}", .{err}),
+        });
+        break :runtime null;
+    };
     defer if (runtime) |staged| shims.removeRoot(io, staged.root);
     var shim_set: ?*shims.Shims = null;
     defer if (shim_set) |set| set.destroy();
@@ -1414,6 +1430,7 @@ pub fn main(init: std.process.Init) !void {
         .agent_settings = settings.agents,
         .fake = &fake,
         .spill = if (spill) |found| found.path else null,
+        .runtime = runtime,
         .arena = .init(gpa),
     };
     defer session_env.deinit();
@@ -1466,6 +1483,7 @@ pub fn main(init: std.process.Init) !void {
         .host = host,
         .bindings = &bindings,
         .shim_set = shim_set,
+        .runtime = runtime,
         .problems = problems.items,
         .events = events.items,
         .cwd = cwd,
@@ -1608,7 +1626,6 @@ fn sandboxFor(
             shim_set.* = set;
             policy.shims = set.bin;
             policy.blocked_exec = resolved.blocked_exec;
-            policy.hidden_sockets = try arena.dupe([]const u8, &.{dir});
         } else |err| {
             try problems.append(
                 arena,
@@ -1622,6 +1639,7 @@ fn sandboxFor(
             );
         }
     }
+    policy.hidden_sockets = try arena.dupe([]const u8, &.{staged.root});
     const profile = try policy.profile(arena);
     const watch = denials.Watch.start(gpa, io) catch |err| watch: {
         try problems.append(
@@ -1641,7 +1659,7 @@ fn sandboxFor(
         .cwd = inputs.cwd,
         .specs = base_specs,
         .places = places,
-        .launcher = staged.launcher,
+        .launcher = staged.launcher.?,
         .profile = profile,
         .watch = watch,
         .calls = calls,
@@ -2097,6 +2115,8 @@ const CoreSetup = struct {
     bindings: *actions.Bindings,
     /// The shims of the commands with command rules, when there are any.
     shim_set: ?*shims.Shims = null,
+    /// The core's runtime directory, where it listens for UIs and shims.
+    runtime: ?shims.Runtime = null,
     problems: []const Core.Problem,
     events: []const protocol.Notice,
     cwd: []const u8,
@@ -2224,8 +2244,20 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     defer if (refresh) |*task| task.cancel(io);
     // Stop auth commands first so any waiter in `Catalogs.run` wakes before `refresh.cancel`.
     defer if (options.auth_commands) |commands| commands.stop();
-    // Before the core stops, so that no check reaches a core that is gone.
-    defer if (options.shim_set) |set| set.stop();
+    var socket_ui: remote.SocketUi = .{ .core = core };
+    const socket: ?*shims.Socket = if (options.runtime) |runtime| socket: {
+        runtime.writeSession(io, core.tree.id) catch |err| core.sendNotice(
+            .err,
+            try init.arena.allocator().print("other UIs cannot find this core: {t}", .{err}),
+        );
+        const decider = if (options.shim_set) |set| set.decider else null;
+        break :socket shims.Socket.listen(init.gpa, io, runtime.root, decider, socket_ui.ui()) catch |err| {
+            core.sendNotice(.err, try init.arena.allocator().print("other UIs cannot connect: {t}", .{err}));
+            break :socket null;
+        };
+    } else null;
+    // Before the core stops, so that no check or UI reaches a core that is gone.
+    defer if (socket) |listening| listening.destroy();
 
     const link = try core.connect(end.sink(), end.hangup());
     defer link.close();
@@ -2252,7 +2284,7 @@ fn reportAuthFailure(ctx: *anyopaque, provider: []const u8, reason: []const u8) 
 /// session file. The core writes its problems to the log file of `flags`, or
 /// to a private log file of the TUI's own. Returns the active session ID and
 /// any failure reason. The terminal is free again on return.
-fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adopted: ?Attach) !Ending {
+fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adopted: ?Adopted) !Ending {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
@@ -2278,7 +2310,9 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
     try ui.open(init.environ_map);
     defer ui.close();
 
-    var connection = adopted;
+    var connection = adopted orelse try liveCore(arena, io, init.environ_map, flags.session);
+    // Where the core listens, when the UI connected to its socket.
+    var socket = if (connection) |found| found.socket else null;
     // The last core ended soon after it started, so a new one would likely end too.
     var rapid = false;
     while (true) {
@@ -2312,7 +2346,11 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                 .session_cwd = try sessionCwd(arena, ui.session),
             },
             .restart => {
-                const argv = try uiArgs(arena, exe, child.connection.handle, child.process.id, ui_args);
+                const address: Attach.Address = if (socket) |path|
+                    .{ .unix = path }
+                else
+                    .{ .fd = child.connection.handle };
+                const argv = try uiArgs(arena, exe, address, child.process.id, ui_args);
                 const next_cwd = try sessionCwd(arena, ui.session);
                 ui.close();
                 if (next_cwd.len > 0) {
@@ -2355,6 +2393,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                     };
                 }
                 rapid = soon;
+                socket = null;
                 // The new core goes on with the session, directory and selection
                 // of the one that ended.
                 core_cwd = if (session.cwd.len > 0) .{ .path = try arena.dupe(u8, session.cwd) } else .inherit;
@@ -2405,18 +2444,89 @@ fn logPath(
 }
 
 /// The arguments of `jig attach ADDRESS`.
-const Attach = struct {
-    connection: std.Io.File,
+pub const Attach = struct {
+    address: Address,
     /// The core's process ID. Null when the address does not name it.
     pid: ?u32 = null,
     /// The arguments without `attach ADDRESS`, which are those of `jig`.
     args: []const []const u8,
+
+    pub const Address = union(enum) {
+        /// An open connection that this process got from the one before.
+        fd: std.Io.File.Handle,
+        /// The absolute path of a core's socket.
+        unix: []const u8,
+    };
+
+    /// How long a UI waits for a core that restarts to listen again.
+    const listen_timeout_ms = 5000;
+
+    /// Connects to the core. Waits for a socket that a restarting core
+    /// makes again.
+    fn connect(self: Attach, io: std.Io) !std.Io.File {
+        const path = switch (self.address) {
+            .fd => |fd| return .{ .handle = fd, .flags = .{ .nonblocking = false } },
+            .unix => |path| path,
+        };
+        const address = try std.Io.net.UnixAddress.init(path);
+        const deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(listen_timeout_ms));
+        while (true) {
+            const stream = address.connect(io) catch |err| switch (err) {
+                error.FileNotFound, error.ConnectionRefused => {
+                    if (std.Io.Clock.awake.now(io).compare(.gt, deadline)) return err;
+                    try std.Io.sleep(io, .fromMilliseconds(20), .awake);
+                    continue;
+                },
+                else => return err,
+            };
+            return .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } };
+        }
+    }
+};
+
+/// A connection to the live core that has the session `session`, when
+/// there is one.
+fn liveCore(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    session: Flags.Session,
+) std.mem.Allocator.Error!?Adopted {
+    if (session != .id or builtin.os.tag == .windows) return null;
+    const root = shims.rootPath(arena, io, env) catch return null;
+    const path = try shims.liveSocket(arena, io, std.Io.Dir.path.dirname(root).?, session.id) orelse return null;
+    const attach: Attach = .{ .address = .{ .unix = path }, .args = &.{} };
+    const connection = attach.connect(io) catch return null;
+    if (std.c.fcntl(connection.handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
+        connection.close(io);
+        return null;
+    }
+    noSigpipe(connection.handle);
+    return .{ .connection = connection, .pid = null, .socket = path };
+}
+
+/// The core that a UI connected to before it started.
+const Adopted = struct {
+    connection: std.Io.File,
+    pid: ?u32,
+    /// The path of the core's socket, when the UI connected to it.
+    socket: ?[]const u8,
 };
 
 fn attachArgs(gpa: std.mem.Allocator, args: []const []const u8) !Attach {
     if (args.len < 3) return error.MissingAddress;
-    const scheme = "fd://";
     const address = args[2];
+    const rest = try gpa.alloc([]const u8, args.len - 2);
+    errdefer gpa.free(rest);
+    rest[0] = args[0];
+    @memcpy(rest[1..], args[3..]);
+    const unix = "unix://";
+    if (std.mem.startsWith(u8, address, unix)) {
+        const path = address[unix.len..];
+        if (!std.Io.Dir.path.isAbsolute(path)) return error.UnknownAddress;
+        return .{ .address = .{ .unix = path }, .args = rest };
+    }
+    const scheme = "fd://";
     if (!std.mem.startsWith(u8, address, scheme)) return error.UnknownAddress;
     const body = address[scheme.len..];
     const query_at = std.mem.findScalar(u8, body, '?');
@@ -2429,14 +2539,7 @@ fn attachArgs(gpa: std.mem.Allocator, args: []const []const u8) !Attach {
     } else null;
     // The standard streams are the terminal.
     if (fd < 3) return error.UnknownAddress;
-    const rest = try gpa.alloc([]const u8, args.len - 2);
-    rest[0] = args[0];
-    @memcpy(rest[1..], args[3..]);
-    return .{
-        .connection = .{ .handle = fd, .flags = .{ .nonblocking = false } },
-        .pid = pid,
-        .args = rest,
-    };
+    return .{ .address = .{ .fd = fd }, .pid = pid, .args = rest };
 }
 
 const Ending = struct {
@@ -2878,13 +2981,17 @@ test "-c is a short form of --continue" {
 test "jig attach takes the address of a core and the flags of jig" {
     const attach = try attachArgs(testing.allocator, &.{ "jig", "attach", "fd://3", "--no-init" });
     defer testing.allocator.free(attach.args);
-    try testing.expectEqual(3, attach.connection.handle);
+    try testing.expectEqual(3, attach.address.fd);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "jig", "--no-init" }), attach.args);
     try testing.expectEqual(null, attach.pid);
     const claimed = try attachArgs(testing.allocator, &.{ "jig", "attach", "fd://4?pid=77" });
     defer testing.allocator.free(claimed.args);
-    try testing.expectEqual(4, claimed.connection.handle);
+    try testing.expectEqual(4, claimed.address.fd);
     try testing.expectEqual(77, claimed.pid);
+    const socket = try attachArgs(testing.allocator, &.{ "jig", "attach", "unix:///tmp/core.sock" });
+    defer testing.allocator.free(socket.args);
+    try testing.expectEqualStrings("/tmp/core.sock", socket.address.unix);
+    try testing.expectEqual(null, socket.pid);
     try testing.expectError(error.MissingAddress, attachArgs(testing.allocator, &.{ "jig", "attach" }));
     for ([_][]const u8{
         "fd://",
@@ -2897,7 +3004,8 @@ test "jig attach takes the address of a core and the flags of jig" {
         "fd://3?pid=7?pid=8",
         "fd://3?uid=7",
         "/tmp/core.sock",
-        "unix:///tmp/core.sock",
+        "unix://",
+        "unix://core.sock",
         "localhost:7000",
         "tcp://localhost:7000",
     }) |address| {
@@ -3033,10 +3141,15 @@ test "initial core gets UI flags while restarted core resumes session and select
     try testing.expectEqualStrings("/bin/jig --stdio --no-session --session new", try std.mem.join(arena, " ", none));
 
     // A UI that starts again gets the session and the selection from its core.
-    const ui = try uiArgs(arena, "/bin/jig", 5, null, &args);
+    const ui = try uiArgs(arena, "/bin/jig", .{ .fd = 5 }, null, &args);
     try testing.expectEqualStrings("/bin/jig attach fd://5 --no-session", try std.mem.join(arena, " ", ui));
-    const owned = try uiArgs(arena, "/bin/jig", 5, 77, &args);
+    const owned = try uiArgs(arena, "/bin/jig", .{ .fd = 5 }, 77, &args);
     try testing.expectEqualStrings("/bin/jig attach fd://5?pid=77 --no-session", try std.mem.join(arena, " ", owned));
+    const socket = try uiArgs(arena, "/bin/jig", .{ .unix = "/run/core.sock" }, null, &args);
+    try testing.expectEqualStrings(
+        "/bin/jig attach unix:///run/core.sock --no-session",
+        try std.mem.join(arena, " ", socket),
+    );
 }
 
 const Loaded = struct {
@@ -3853,8 +3966,8 @@ test "sandbox seals launcher and checks command rules even without shims" {
             &shim_set,
         )).?;
         defer if (limits.watch) |watch| watch.stop();
-        try testing.expectEqualStrings(runtime.launcher, limits.launcher.?);
-        try testing.expect(!limits.policy.allows(.write, runtime.launcher));
+        try testing.expectEqualStrings(runtime.launcher.?, limits.launcher.?);
+        try testing.expect(!limits.policy.allows(.write, runtime.launcher.?));
         // Where the socket cannot be bound, the attempt shows as a notice.
         const unbound = for (problems.items) |problem| {
             if (std.mem.find(u8, problem.text, "cannot make their shims") != null) break true;
