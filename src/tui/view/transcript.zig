@@ -459,6 +459,10 @@ const Item = struct {
                 .style = theme.role(.err),
             });
         }
+        try segments.append(arena, .{
+            .text = if (group.open) " \u{25be}" else " \u{25b8}",
+            .style = theme.decoration,
+        });
         const mark: gutters.Mark = if (running)
             .{
                 .glyph = ui_spinner.frameAt(self.look.running.text, self.look.running.interval_ms, self.now_ms),
@@ -921,11 +925,12 @@ test "a closed group is one row that counts each tool in call order and the fail
     try testing.expectEqualSlices(u16, &.{ 1, 0, 0, 0, 0, 0 }, try heightsOf(arena, &transcript));
     const row = try surfaceOf(arena, &transcript, 0);
     try testing.expectEqualStrings(
-        "\u{2717} read \u{d7}3, edit \u{d7}2, bash \u{b7} 2 failed",
+        "\u{2717} read \u{d7}3, edit \u{d7}2, bash \u{b7} 2 failed \u{25b8}",
         try rowOf(arena, row, 0),
     );
     const failed = "\u{2717} read \u{d7}3, edit \u{d7}2, bash \u{b7} ".len - 5;
     try testing.expectEqual(theme.role(.err).fg, cellAt(row, @intCast(failed), 0).?.style.fg);
+    try testing.expectEqual(theme.decoration.fg, cellAt(row, 36, 0).?.style.fg);
 }
 
 test "a running call shows below a closed group only after 200 ms, while an open group shows it at once" {
@@ -983,6 +988,7 @@ test "an open group shows each call's row, and an open call shows its body" {
     transcript.toggleGroup(0);
     try testing.expectEqualSlices(u16, &.{ 2, 1 }, try heightsOf(arena, &transcript));
     const head = try surfaceOf(arena, &transcript, 0);
+    try testing.expectEqualStrings("\u{2713} read, bash \u{25be}", try rowOf(arena, head, 0));
     try testing.expect(std.mem.startsWith(u8, try rowOf(arena, head, 1), "  \u{2713} read  1"));
 
     transcript.toggleItem(1);
