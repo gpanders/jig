@@ -785,6 +785,7 @@ fn callContext(
         .agents = self.place.agents,
         .output = if (hidden) null else core.outputSender(),
         .nested = if (hidden or self.quiet) null else self.nestedReporter(),
+        .lua = core.lua,
         .spill = self.tree.spill,
         .metadata = run,
     };

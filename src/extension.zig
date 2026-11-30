@@ -541,6 +541,7 @@ pub const Host = struct {
         auth: []const auth.Source = &.{},
         compaction: compaction.Settings = .{},
         limits: agents.Limits = .{},
+        lua: tools.lua.Limits = .{},
         /// The MCP servers, sorted by name.
         mcp: []const mcp.Server = &.{},
     };
@@ -588,6 +589,8 @@ pub const Host = struct {
             c.lua_pushinteger(state, self.settings.limits.depth);
             c.lua_setfield(state, -2, "depth");
             c.lua_setfield(state, -2, "limits");
+            pushLuaLimits(state, self.settings.lua);
+            c.lua_setfield(state, -2, "lua");
             c.lua_createtable(state, 0, 0);
             c.lua_setfield(state, -2, "mcp");
             c.lua_settop(state, 0);
@@ -604,6 +607,20 @@ pub const Host = struct {
             if (settings.model) |model| setString(state, "model", model);
             if (settings.thinking) |level| setString(state, "thinking", @tagName(level));
             if (settings.prompt) |prompt| setString(state, "prompt", prompt);
+        }
+
+        fn pushLuaLimits(state: State, limits: tools.lua.Limits) void {
+            c.lua_createtable(state, 0, 5);
+            c.lua_pushnumber(state, limits.timeout);
+            c.lua_setfield(state, -2, "timeout");
+            c.lua_pushinteger(state, @intCast(limits.memory));
+            c.lua_setfield(state, -2, "memory");
+            c.lua_pushinteger(state, @intCast(limits.output_bytes));
+            c.lua_setfield(state, -2, "output_bytes");
+            c.lua_pushinteger(state, @intCast(limits.output_lines));
+            c.lua_setfield(state, -2, "output_lines");
+            c.lua_pushinteger(state, limits.calls);
+            c.lua_setfield(state, -2, "calls");
         }
 
         fn pushProviders(state: State, providers: []const config.ProviderEntry) void {
@@ -807,7 +824,7 @@ pub const Host = struct {
                         &.{}
                     else
                         readServers(state, self.arena, index),
-                    compaction.Settings, agents.Limits => field.* = switch (kind) {
+                    compaction.Settings, agents.Limits, tools.lua.Limits => field.* = switch (kind) {
                         c.LUA_TNIL => .{},
                         c.LUA_TTABLE => readAt(state, @TypeOf(field.*), self.arena, index, who),
                         else => lua.raise(state, who ++ " must be a table", .{}),
@@ -6586,6 +6603,26 @@ test "jig.compaction with a field that jig does not know gives a notice and the 
     const read = try t.host.readSettings(t.dir.arena(), .{});
     try testing.expectEqual(compaction.Settings{}, read.compaction);
     try testing.expectEqual(1, t.host.notices.items.len);
+}
+
+test "jig.lua reads code mode limit defaults and overrides" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.host.setSettings(.{});
+    try t.loadClean(
+        \\assert(jig.lua.timeout == 120)
+        \\assert(jig.lua.memory == 64 * 1024 * 1024)
+        \\assert(jig.lua.output_bytes == 50 * 1024)
+        \\assert(jig.lua.output_lines == 2000)
+        \\assert(jig.lua.calls == 200)
+        \\jig.lua.timeout = 30
+        \\jig.lua.calls = 50
+    );
+    const read = try t.host.readSettings(t.dir.arena(), .{});
+    try testing.expectEqual(@as(f64, 30), read.lua.timeout);
+    try testing.expectEqual(@as(u32, 50), read.lua.calls);
+    try testing.expectEqual(tools.lua.default_memory_limit, read.lua.memory);
 }
 
 test "jig.sandbox.commands gives each command its rules or a deny with a reason, sorted by name" {

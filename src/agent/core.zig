@@ -90,6 +90,7 @@ pub const Core = struct {
     restart: ?Restart,
     compaction: compaction.Settings,
     limits: agents.Limits,
+    lua: tools.lua.Limits,
     /// Where the workers send their messages for clients.
     out: ClientSink,
     /// Rings when `inbox` or `events` gets an item.
@@ -326,6 +327,7 @@ pub const Core = struct {
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
         limits: agents.Limits = .{},
+        lua: tools.lua.Limits = .{},
         retry: RetryPolicy = .{},
         /// How many bytes of messages wait for a client before it misses
         /// messages and gets the whole state again.
@@ -511,6 +513,7 @@ pub const Core = struct {
             .sessions = sessions,
             .compaction = options.compaction,
             .limits = options.limits,
+            .lua = options.lua,
             .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.doorbell, &self.inbox_buffer),
             .events = .init(&self.doorbell, &self.events_buffer),

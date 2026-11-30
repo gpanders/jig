@@ -1,6 +1,7 @@
 //! Runs a short Lua script in a fresh sandboxed VM per call.
 
 const std = @import("std");
+const Latch = @import("../Latch.zig");
 const lua = @import("../lua.zig");
 const tools = @import("../tools.zig");
 const schema = @import("schema.zig");
@@ -11,9 +12,32 @@ const Allocator = std.mem.Allocator;
 pub const default_memory_limit: usize = 64 * 1024 * 1024;
 pub const default_hook_instructions: c_int = 1_000;
 pub const default_timeout_ms: i64 = 120 * std.time.ms_per_s;
+pub const default_max_calls: u32 = 200;
 const max_table_depth: usize = 4;
 const max_nesting: u8 = 4;
 const max_concurrent_calls: usize = 16;
+
+/// Resource limits for one `lua` script execution.
+pub const Limits = struct {
+    /// Wall-clock limit per script, in seconds.
+    timeout: f64 = 120,
+    /// Memory cap for the throwaway Lua VM, in bytes.
+    memory: usize = default_memory_limit,
+    /// Maximum output bytes captured from `print`, `io.write`, and return values.
+    output_bytes: usize = tools.max_output_bytes,
+    /// Maximum output lines captured from `print`, `io.write`, and return values.
+    output_lines: usize = tools.max_output_lines,
+    /// Maximum nested tool calls allowed per script.
+    calls: u32 = default_max_calls,
+
+    pub fn timeoutMs(self: Limits) i64 {
+        if (!std.math.isFinite(self.timeout) or self.timeout <= 0) return 0;
+        const ms = self.timeout * @as(f64, @floatFromInt(std.time.ms_per_s));
+        const cap: f64 = @floatFromInt(std.math.maxInt(i64) / 2);
+        if (ms >= cap) return std.math.maxInt(i64) / 2;
+        return @intFromFloat(ms);
+    }
+};
 
 pub const definition = .{
     .name = "lua",
@@ -87,10 +111,17 @@ const ConcurrentSlot = struct {
 const Runner = struct {
     ctx: tools.Context,
     arena: Allocator,
+    limits: Limits,
     output: std.ArrayList(u8) = .empty,
+    total_bytes: usize = 0,
+    kept_lines: usize = 0,
+    truncated: bool = false,
+    line_capped: bool = false,
+    format_truncated: bool = false,
     nested: std.ArrayList(tools.NestedCall) = .empty,
     tool_names: []const []const u8 = &.{},
     call_seq: u32 = 0,
+    calls_made: u32 = 0,
 
     fn install(self: *Runner, vm: *lua.Vm) lua.Error!void {
         try vm.protect(Runner, installProtected, self);
@@ -238,6 +269,14 @@ const Runner = struct {
     }
 
     fn runToolCall(self: *Runner, name: []const u8, args_json: []const u8) Allocator.Error!tools.Result {
+        if (self.calls_made >= self.limits.calls) {
+            return tools.plainResult(
+                self.arena,
+                try self.arena.print("tool call limit reached ({d} calls per script)", .{self.limits.calls}),
+                true,
+            );
+        }
+        self.calls_made += 1;
         const child_id = try self.nextChildId();
         const outcome = try executeNestedCall(self.ctx, self.arena, child_id, name, args_json);
         if (outcome.nested) |nested| try self.nested.append(self.arena, nested);
@@ -252,12 +291,23 @@ const Runner = struct {
                 for (out[offset..]) |*slot| slot.* = tools.plainResult(self.arena, "interrupted", true);
                 break;
             }
-            const count = if (self.ctx.tools) |available| batchTogether(available, pending[offset..]) else 1;
+            if (self.calls_made >= self.limits.calls) {
+                const msg = try self.arena.print(
+                    "tool call limit reached ({d} calls per script)",
+                    .{self.limits.calls},
+                );
+                for (out[offset..]) |*slot| slot.* = tools.plainResult(self.arena, msg, true);
+                break;
+            }
+            const remaining: usize = @intCast(self.limits.calls - self.calls_made);
+            const raw_count = if (self.ctx.tools) |available| batchTogether(available, pending[offset..]) else 1;
+            const count = @min(raw_count, remaining);
             if (count == 1 or self.ctx.gpa == null) {
                 out[offset] = try self.runToolCall(pending[offset].name, pending[offset].args_json);
                 offset += 1;
                 continue;
             }
+            self.calls_made += @intCast(count);
             const gpa = self.ctx.gpa.?;
             const slots = try self.arena.alloc(ConcurrentSlot, count);
             for (slots, pending[offset .. offset + count]) |*slot, call| {
@@ -323,12 +373,80 @@ const Runner = struct {
     }
 
     fn append(self: *Runner, state: lua.State, bytes: []const u8) void {
-        self.output.appendSlice(self.arena, bytes) catch {
+        self.appendBounded(bytes) catch {
             _ = lua.c.lua_pushstring(state, "out of memory");
             _ = lua.c.lua_error(state);
         };
     }
+
+    fn appendBounded(self: *Runner, bytes: []const u8) Allocator.Error!void {
+        self.total_bytes += bytes.len;
+        if (self.truncated or bytes.len == 0) return;
+        if (self.line_capped) {
+            self.truncated = true;
+            return;
+        }
+
+        var slice = bytes;
+        if (self.limits.output_lines > 0) {
+            var pos: usize = 0;
+            while (pos < slice.len) : (pos += 1) {
+                if (slice[pos] == '\n') {
+                    self.kept_lines += 1;
+                    if (self.kept_lines >= self.limits.output_lines) {
+                        const end = pos + 1;
+                        self.line_capped = true;
+                        if (end < slice.len) self.truncated = true;
+                        slice = slice[0..end];
+                        break;
+                    }
+                }
+            }
+        }
+
+        const room = self.limits.output_bytes -| self.output.items.len;
+        if (slice.len > room) {
+            slice = utf8Prefix(slice, room);
+            self.line_capped = false;
+            self.truncated = true;
+        }
+        if (slice.len > 0) try self.output.appendSlice(self.arena, slice);
+    }
+
+    fn errorPrefix(self: *Runner) Allocator.Error![]const u8 {
+        if (self.total_bytes == 0 and !self.format_truncated) return "";
+        return self.finishOutput();
+    }
+
+    fn finishOutput(self: *Runner) Allocator.Error![]const u8 {
+        const omitted = self.total_bytes -| self.output.items.len;
+        if (!self.truncated and !self.format_truncated and omitted == 0) {
+            return if (self.output.items.len == 0) "(no output)" else self.output.items;
+        }
+        var out: std.ArrayList(u8) = .empty;
+        try out.appendSlice(self.arena, self.output.items);
+        if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') try out.append(self.arena, '\n');
+        if (self.line_capped) {
+            try out.print(
+                self.arena,
+                "[output truncated: kept first {d} lines, {d} bytes omitted]",
+                .{ self.limits.output_lines, omitted },
+            );
+        } else if (self.format_truncated) {
+            try out.appendSlice(self.arena, "[output truncated: output limit reached]");
+        } else {
+            try out.print(self.arena, "[output truncated: {d} bytes omitted]", .{omitted});
+        }
+        return out.items;
+    }
 };
+
+fn utf8Prefix(text: []const u8, limit: usize) []const u8 {
+    if (text.len <= limit) return text;
+    var end = limit;
+    while (end > 0 and (text[end] & 0xc0) == 0x80) : (end -= 1) {}
+    return text[0..end];
+}
 
 const NestedOutcome = struct {
     result: tools.Result,
@@ -573,22 +691,82 @@ fn pushToolResult(vm: *lua.Vm, payload: *PushResult) void {
     lua.c.lua_xmove(state, payload.thread, 3);
 }
 
+const Watchdog = struct {
+    io: std.Io,
+    parent_abort: *const Latch,
+    child_abort: *Latch,
+    done: *std.Io.Event,
+    timed_out: *std.atomic.Value(bool),
+    deadline: std.Io.Timestamp,
+
+    fn run(self: Watchdog) void {
+        while (true) {
+            const limit: std.Io.Timeout = .{ .deadline = .{ .raw = self.deadline, .clock = .awake } };
+            self.done.waitTimeout(self.io, limit) catch |err| switch (err) {
+                error.Canceled => break,
+                error.Timeout => {
+                    if (std.Io.Timestamp.now(self.io, .awake).durationTo(self.deadline).nanoseconds > 0) continue;
+                    self.timed_out.store(true, .release);
+                    self.child_abort.set(self.io);
+                    return;
+                },
+            };
+            break;
+        }
+        if (self.parent_abort.isSet()) {
+            self.child_abort.set(self.io);
+        }
+    }
+};
+
 pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
-    const vm = try lua.Vm.createSandboxed(
+    if (ctx.abort.isSet()) return .{ .text = "interrupted", .is_error = true };
+    const limits = ctx.lua;
+    const vm = lua.Vm.createSandboxed(
         ctx.gpa orelse arena,
         ctx.io,
-        default_memory_limit,
+        limits.memory,
         default_hook_instructions,
-    );
+    ) catch |err| switch (err) {
+        error.OutOfMemory => return .{ .text = "not enough memory", .is_error = true },
+    };
     defer vm.destroy();
 
+    const deadline = std.Io.Timestamp.now(ctx.io, .awake).addDuration(.fromMilliseconds(limits.timeoutMs()));
+    var child_abort: Latch = .{};
+    var done_event: std.Io.Event = .unset;
+    var timed_out: std.atomic.Value(bool) = .init(false);
+
+    var wake_watchdog: Latch.Listener = .{ .event = &done_event };
+    ctx.abort.listen(ctx.io, &wake_watchdog);
+    defer ctx.abort.unlisten(ctx.io, &wake_watchdog);
+    if (ctx.abort.isSet()) child_abort.set(ctx.io);
+
+    const watchdog: Watchdog = .{
+        .io = ctx.io,
+        .parent_abort = ctx.abort,
+        .child_abort = &child_abort,
+        .done = &done_event,
+        .timed_out = &timed_out,
+        .deadline = deadline,
+    };
+    var watch: ?std.Io.Future(void) = ctx.io.concurrent(Watchdog.run, .{watchdog}) catch null;
+    defer {
+        done_event.set(ctx.io);
+        if (watch) |*future| future.await(ctx.io);
+    }
+
+    var run_ctx = ctx;
+    if (watch != null) run_ctx.abort = &child_abort;
+    // Point `vm.abort` directly at `ctx.abort` so Esc interrupts `__gc` finalizers during `vm.destroy()`.
     vm.abort = ctx.abort;
-    vm.deadline = std.Io.Timestamp.now(ctx.io, .awake).addDuration(.fromMilliseconds(default_timeout_ms));
+    vm.deadline = deadline;
 
     var runner: Runner = .{
-        .ctx = ctx,
+        .ctx = run_ctx,
         .arena = arena,
-        .tool_names = try collectToolNames(arena, ctx),
+        .limits = limits,
+        .tool_names = try collectToolNames(arena, run_ctx),
     };
     runner.install(vm) catch {
         const msg = try arena.dupe(u8, lua.string(vm.main, -1) orelse "failed to initialize lua VM");
@@ -613,9 +791,20 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     while (true) {
         switch (vm.resumeRaw(thread, resume_args)) {
             .finished => |count| {
-                _ = try appendReturnValues(arena, thread.state, count, &runner.output, tools.max_output_bytes);
-                const text = if (runner.output.items.len == 0) "(no output)" else runner.output.items;
-                return .{ .text = text, .nested = runner.nested.items };
+                const ret_budget = limits.output_bytes -| runner.output.items.len +| 1;
+                var ret_buf: std.ArrayList(u8) = .empty;
+                const fmt_truncated = try appendReturnValues(arena, thread.state, count, &ret_buf, ret_budget);
+                if (ret_buf.items.len > 0) {
+                    if (runner.output.items.len > 0 and runner.output.items[runner.output.items.len - 1] != '\n') {
+                        try runner.appendBounded("\n");
+                    }
+                    try runner.appendBounded(ret_buf.items);
+                }
+                if (fmt_truncated) {
+                    runner.format_truncated = true;
+                    runner.truncated = true;
+                }
+                return .{ .text = try runner.finishOutput(), .nested = runner.nested.items };
             },
             .yielded => |yielded| {
                 const is_tool_call = yielded == 3 and
@@ -633,11 +822,15 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     lua.c.lua_settop(thread.state, -4);
 
                     const result = try runner.runToolCall(name, args_json);
+                    if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
+                        const text = try formatError(arena, try runner.errorPrefix(), reason, thread.state);
+                        return .{ .text = text, .is_error = true, .nested = runner.nested.items };
+                    }
                     var payload: PushResult = .{ .thread = thread.state, .arena = arena, .result = result };
                     vm.protect(PushResult, pushToolResult, &payload) catch {
                         const msg = try arena.dupe(u8, lua.string(vm.main, -1) orelse "lua error");
                         lua.c.lua_settop(vm.main, 0);
-                        const text = try formatError(arena, runner.output.items, msg, thread.state);
+                        const text = try formatError(arena, try runner.errorPrefix(), msg, thread.state);
                         return .{ .text = text, .is_error = true, .nested = runner.nested.items };
                     };
                     resume_args = 3;
@@ -646,37 +839,63 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     vm.protect(ReadBatch, readBatchProtected, &read_batch) catch {
                         const msg = try arena.dupe(u8, lua.string(vm.main, -1) orelse "lua error");
                         lua.c.lua_settop(vm.main, 0);
-                        const text = try formatError(arena, runner.output.items, msg, thread.state);
+                        const text = try formatError(arena, try runner.errorPrefix(), msg, thread.state);
                         return .{ .text = text, .is_error = true, .nested = runner.nested.items };
                     };
                     lua.c.lua_settop(thread.state, -2);
 
                     const results = try runner.runBatch(read_batch.calls);
+                    if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
+                        const text = try formatError(arena, try runner.errorPrefix(), reason, thread.state);
+                        return .{ .text = text, .is_error = true, .nested = runner.nested.items };
+                    }
                     var payload: PushBatch = .{ .thread = thread.state, .arena = arena, .results = results };
                     vm.protect(PushBatch, pushBatchResults, &payload) catch {
                         const msg = try arena.dupe(u8, lua.string(vm.main, -1) orelse "lua error");
                         lua.c.lua_settop(vm.main, 0);
-                        const text = try formatError(arena, runner.output.items, msg, thread.state);
+                        const text = try formatError(arena, try runner.errorPrefix(), msg, thread.state);
                         return .{ .text = text, .is_error = true, .nested = runner.nested.items };
                     };
                     resume_args = 1;
                 } else {
                     const text = try formatError(
                         arena,
-                        runner.output.items,
+                        try runner.errorPrefix(),
                         "cannot yield from top-level script",
                         thread.state,
                     );
                     return .{ .text = text, .is_error = true, .nested = runner.nested.items };
                 }
             },
-            .err => {
-                const msg = errorText(arena, thread.state) catch "lua error";
-                const text = try formatError(arena, runner.output.items, msg, thread.state);
+            .err => |status| {
+                const msg = if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason|
+                    reason
+                else if (status == lua.c.LUA_ERRMEM)
+                    "not enough memory"
+                else
+                    errorText(arena, thread.state) catch "lua error";
+                const text = try formatError(arena, try runner.errorPrefix(), msg, thread.state);
                 return .{ .text = text, .is_error = true, .nested = runner.nested.items };
             },
         }
     }
+}
+
+fn stopMessage(
+    parent_abort: *const Latch,
+    stopped: ?lua.Vm.Stop,
+    timed_out: *const std.atomic.Value(bool),
+    deadline: std.Io.Timestamp,
+    io: std.Io,
+) ?[]const u8 {
+    if (parent_abort.isSet()) return "interrupted";
+    if (timed_out.load(.acquire)) return "stopped: time limit";
+    if (stopped) |why| return switch (why) {
+        .interrupted => "interrupted",
+        .timed_out => "stopped: time limit",
+    };
+    if (std.Io.Timestamp.now(io, .awake).durationTo(deadline).nanoseconds <= 0) return "stopped: time limit";
+    return null;
 }
 
 fn formatScalar(arena: Allocator, state: lua.State, raw_index: c_int) Allocator.Error![]const u8 {
@@ -695,7 +914,6 @@ fn formatScalar(arena: Allocator, state: lua.State, raw_index: c_int) Allocator.
         },
     };
 }
-
 fn errorText(arena: Allocator, state: lua.State) Allocator.Error![]const u8 {
     if (lua.c.lua_gettop(state) == 0) return "lua error";
     return formatScalar(arena, state, -1);
@@ -1598,4 +1816,264 @@ test "lua tool parallel runs serial tools one at a time and same-tool concurrent
     try testing.expect(!result.is_error);
     try testing.expect(!serial.overlap.load(.acquire));
     try testing.expectEqualStrings("1,2:ok,ok", result.text);
+}
+
+test "lua tool stops an endless loop at the time limit and keeps prior output" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    var ctx = dir.context();
+    ctx.lua.timeout = 0.03;
+    const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\print("before loop")
+        \\local ok = pcall(function()
+        \\  while true do end
+        \\end)
+        \\print("after pcall", ok)
+        ,
+    }, .{});
+    const failed = dir.registry.call(ctx, dir.arena(), "lua", args);
+    try testing.expect(failed.is_error);
+    try testing.expect(std.mem.startsWith(u8, failed.text, "before loop\n"));
+    try testing.expect(std.mem.find(u8, failed.text, "stopped: time limit") != null);
+    try testing.expect(std.mem.find(u8, failed.text, "after pcall") == null);
+
+    // Subsequent calls continue working cleanly.
+    const next = dir.call("lua", .{ .script = "return 42" });
+    try testing.expect(!next.is_error);
+    try testing.expectEqualStrings("42", next.text);
+}
+
+test "lua tool enforces memory limit and reports not enough memory" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    var ctx = dir.context();
+    // Small cap so the test runs fast under std.testing.allocator.
+    ctx.lua.memory = 512 * 1024;
+    const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\local t = {}
+        \\local chunk = string.rep("x", 16384)
+        \\for i = 1, 1000 do
+        \\  t[i] = chunk .. tostring(i)
+        \\end
+        ,
+    }, .{});
+    const failed = dir.registry.call(ctx, dir.arena(), "lua", args);
+    try testing.expect(failed.is_error);
+    try testing.expect(std.mem.find(u8, failed.text, "not enough memory") != null);
+}
+
+test "lua tool caps printed output bytes and lines and stops capturing past the cap" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    var ctx = dir.context();
+    ctx.lua.output_bytes = 64;
+    ctx.lua.output_lines = 10;
+    const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\for i = 1, 200 do
+        \\  print("line-" .. i .. "-abcdefghij")
+        \\end
+        ,
+    }, .{});
+    const capped = dir.registry.call(ctx, dir.arena(), "lua", args);
+    try testing.expect(!capped.is_error);
+    try testing.expect(capped.text.len < 200);
+    try testing.expect(std.mem.find(u8, capped.text, "omitted") != null);
+
+    var line_ctx = dir.context();
+    line_ctx.lua.output_bytes = 4096;
+    line_ctx.lua.output_lines = 3;
+    const line_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\for i = 1, 3 do
+        \\  print("row " .. i)
+        \\end
+        \\io.write("row 4\n")
+        \\print()
+        ,
+    }, .{});
+    const line_capped = dir.registry.call(line_ctx, dir.arena(), "lua", line_args);
+    try testing.expect(!line_capped.is_error);
+    try testing.expect(std.mem.startsWith(u8, line_capped.text, "row 1\nrow 2\nrow 3\n"));
+    try testing.expect(std.mem.find(u8, line_capped.text, "row 4") == null);
+    try testing.expect(std.mem.find(u8, line_capped.text, "omitted") != null);
+
+    // A throwing __tostring on a thrown table does not panic the host.
+    const hostile = dir.call("lua", .{
+        .script =
+        \\error(setmetatable({}, { __tostring = function() error("bad tostring") end }))
+        ,
+    });
+    try testing.expect(hostile.is_error);
+    try testing.expect(std.mem.find(u8, hostile.text, "<table>") != null);
+}
+
+test "lua tool fails nested calls past the per-script call limit while letting the script finish" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const Counter = struct {
+        const Self = @This();
+        count: u32 = 0,
+        fn exec(tool: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            self.count += 1;
+            return tools.plainResult(arena, "ok", false);
+        }
+    };
+    var counter: Counter = .{};
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{
+        .name = "ping",
+        .description = "Counts calls.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .annotations = .{ .read_only = true },
+        .ctx = &counter,
+        .execute = Counter.exec,
+    });
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.tools = .{ .registry = &registry };
+    ctx.lua.calls = 3;
+
+    const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\for i = 1, 3 do
+        \\  local ok, err = tools.ping{}
+        \\  assert(ok == "ok" and err == nil)
+        \\end
+        \\local text, err = tools.ping{}
+        \\assert(text == nil, "call 4 must fail")
+        \\return err
+        ,
+    }, .{});
+    const result = registry.call(ctx, dir.arena(), "lua", args);
+    try testing.expect(!result.is_error);
+    try testing.expectEqual(@as(u32, 3), counter.count);
+    try testing.expect(std.mem.find(u8, result.text, "limit") != null);
+}
+
+test "lua tool stops a script waiting on a slow tool call when Esc aborts or timeout expires" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const Waiter = struct {
+        const Self = @This();
+        started: std.Io.Event = .unset,
+        aborted: std.atomic.Value(bool) = .init(false),
+
+        fn exec(tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            self.started.set(ctx.io);
+            if (ctx.abort.wait(ctx.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } })) {
+                self.aborted.store(true, .release);
+                return tools.plainResult(arena, "aborted", true);
+            }
+            return tools.plainResult(arena, "waited full timeout", false);
+        }
+    };
+
+    // Case 1: Esc sets ctx.abort while script waits on slow tool call.
+    var waiter: Waiter = .{};
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{
+        .name = "hang",
+        .description = "Waits for abort.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &waiter,
+        .execute = Waiter.exec,
+    });
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.tools = .{ .registry = &registry };
+
+    const Aborter = struct {
+        fn run(io: std.Io, started: *std.Io.Event, abort: *Latch) void {
+            started.wait(io) catch return;
+            abort.set(io);
+        }
+    };
+    var aborter = try testing.io.concurrent(Aborter.run, .{ testing.io, &waiter.started, &dir.abort });
+    defer aborter.cancel(testing.io);
+
+    const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\print("waiting")
+        \\tools.hang{}
+        \\print("unreachable")
+        ,
+    }, .{});
+    const interrupted = registry.call(ctx, dir.arena(), "lua", args);
+    aborter.await(testing.io);
+    try testing.expect(interrupted.is_error);
+    try testing.expect(waiter.aborted.load(.acquire));
+    try testing.expect(std.mem.startsWith(u8, interrupted.text, "waiting\n"));
+    try testing.expect(std.mem.find(u8, interrupted.text, "interrupted") != null);
+    try testing.expect(std.mem.find(u8, interrupted.text, "unreachable") == null);
+
+    // Case 2: Wall-clock timeout aborts a pending slow tool call.
+    dir.abort = .{};
+    var timed_waiter: Waiter = .{};
+    var timed_builder: Registry.Builder = try .init(dir.arena());
+    try timed_builder.register(.{
+        .name = "hang",
+        .description = "Waits for abort.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &timed_waiter,
+        .execute = Waiter.exec,
+    });
+    const timed_registry = timed_builder.registry();
+    var timed_ctx = dir.context();
+    timed_ctx.tools = .{ .registry = &timed_registry };
+    timed_ctx.lua.timeout = 0.03;
+
+    const timed = timed_registry.call(timed_ctx, dir.arena(), "lua", args);
+    try testing.expect(timed.is_error);
+    try testing.expect(timed_waiter.aborted.load(.acquire));
+    try testing.expect(std.mem.find(u8, timed.text, "stopped: time limit") != null);
+}
+
+test "lua tool bounds shared DAG return formatting and simultaneous byte+line truncation" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    var ctx = dir.context();
+    ctx.lua.output_bytes = 256;
+    const dag_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\local t = { "leaf-value-padding" }
+        \\for _ = 1, 4 do
+        \\  local next = {}
+        \\  for i = 1, 20 do next[i] = t end
+        \\  t = next
+        \\end
+        \\return t
+        ,
+    }, .{});
+    const dag = dir.registry.call(ctx, dir.arena(), "lua", dag_args);
+    try testing.expect(!dag.is_error);
+    try testing.expect(dag.text.len < 400);
+    try testing.expect(std.mem.find(u8, dag.text, "output truncated") != null);
+
+    var both_ctx = dir.context();
+    both_ctx.lua.output_lines = 2;
+    both_ctx.lua.output_bytes = 5;
+    const both_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script = "io.write('abcdef\\nghi\\n')",
+    }, .{});
+    const both = dir.registry.call(both_ctx, dir.arena(), "lua", both_args);
+    try testing.expect(!both.is_error);
+    try testing.expect(std.mem.startsWith(u8, both.text, "abcde\n"));
+    try testing.expect(std.mem.find(u8, both.text, "kept first") == null);
+    try testing.expect(std.mem.find(u8, both.text, "omitted") != null);
+
+    dir.abort.set(testing.io);
+    const aborted = try execute(dir.context(), dir.arena(), .{ .script = .{ .value = "return 'should not run'" } });
+    try testing.expect(aborted.is_error);
+    try testing.expectEqualStrings("interrupted", aborted.text);
 }

@@ -81,6 +81,8 @@ pub const Context = struct {
     /// Reports nested tool calls made inside a tool. Null when nested calls
     /// are not streamed to UIs.
     nested: ?Nested = null,
+    /// Resource limits for the `lua` code mode tool.
+    lua: lua.Limits = .{},
     /// Session, model and thinking metadata exposed to tool commands.
     metadata: Metadata = .{},
 
