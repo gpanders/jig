@@ -32,7 +32,7 @@ pub const extension = ".jsonl";
 /// call had one. The call may have run.
 pub const result_unknown = "result unknown: the core stopped";
 
-const Header = struct {
+pub const Header = struct {
     type: []const u8,
     version: u32,
     id: []const u8,
@@ -312,7 +312,7 @@ fn readLines(arena: Allocator, text: []const u8, damage: ?*Damage) ParseError!Fi
     };
 }
 
-fn checkHeader(header: Header) ParseError!void {
+pub fn checkHeader(header: Header) ParseError!void {
     if (!std.mem.eql(u8, header.type, "session")) {
         return error.Invalid;
     }
@@ -383,10 +383,10 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
         .user => |record| try appendOwned(gpa, &history, .{ .user = record.text }),
         .assistant => |record| {
             const calls = try arena.alloc(provider.ToolCall, record.calls.len);
-            for (calls, record.calls) |*call, saved| call.* = .{
-                .id = saved.id,
-                .name = saved.name,
-                .args_json = saved.args,
+            for (calls, record.calls) |*call, stored| call.* = .{
+                .id = stored.id,
+                .name = stored.name,
+                .args_json = stored.args,
             };
             try appendOwned(
                 gpa,
@@ -454,7 +454,7 @@ fn kindOf(arena: Allocator, line: []const u8) ParseError![]const u8 {
     return (try parseLine(struct { type: []const u8 }, arena, line)).type;
 }
 
-fn parseLine(comptime T: type, arena: Allocator, line: []const u8) ParseError!T {
+pub fn parseLine(comptime T: type, arena: Allocator, line: []const u8) ParseError!T {
     return std.json.parseFromSliceLeaky(T, arena, line, .{ .ignore_unknown_fields = true }) catch |err| switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         else => error.Invalid,
@@ -901,312 +901,15 @@ fn idAt(unix_seconds: i64, random: [4]u8) [id_len]u8 {
     return id;
 }
 
-/// The directory that holds the session directories of all projects.
-pub fn root(arena: Allocator, env: *const std.process.Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
-    if (env.get("XDG_STATE_HOME")) |state| if (state.len > 0) {
-        return Io.Dir.path.join(arena, &.{ state, "jig", "sessions" });
-    };
-    const home = env.get("HOME") orelse return error.NoHome;
-    return Io.Dir.path.join(arena, &.{ home, ".local", "state", "jig", "sessions" });
-}
-
-/// The name of the session directory of the project at this real path.
-pub fn dirName(real_path: []const u8) [16]u8 {
-    var digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
-    std.crypto.hash.sha2.Sha256.hash(real_path, &digest, .{});
-    return std.fmt.bytesToHex(digest[0..8].*, .lower);
-}
-
-/// Opens or creates the session directory for project `cwd` under `root_path`.
-/// Equivalent paths to the same directory share one session directory. Caller
-/// closes the returned handle.
-pub fn openDir(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
-    var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, cwd, &real_buffer)];
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const path = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, dirName(real) });
-    _ = try Io.Dir.cwd().createDirPathStatus(io, path, private_dir);
-    const dir = try Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
-    errdefer dir.close(io);
-    // So that a person can find the directory of a project.
-    try dir.writeFile(io, .{ .sub_path = "path", .data = real });
-    return dir;
-}
-
-/// Opens an existing project session directory under `root_path` without
-/// creating it. Works even if `cwd` has been deleted, resolving symlinks when
-/// present.
-pub fn openDirExisting(io: Io, root_path: []const u8, cwd: []const u8) !Io.Dir {
-    var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const direct = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, dirName(cwd) });
-    if (Io.Dir.cwd().openDir(io, direct, .{ .iterate = true })) |dir| return dir else |err| {
-        if (err != error.FileNotFound) return err;
-    }
-    var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, cwd, &real_buffer)];
-    const resolved = try std.mem.print(&path_buffer, "{s}{c}{s}", .{ root_path, Io.Dir.path.sep, dirName(real) });
-    return Io.Dir.cwd().openDir(io, resolved, .{ .iterate = true });
-}
-
-/// Metadata for one saved session returned by `list`.
-pub const Summary = struct {
-    id: []const u8,
-    cwd: []const u8,
-    /// Last modification time in Unix milliseconds.
-    mtime_ms: i64,
-    /// First user prompt, collapsed to a short single line.
-    preview: []const u8,
-    /// True if an exclusive lock is currently held on the file.
-    locked: bool,
-
-    pub fn deinit(self: Summary, gpa: Allocator) void {
-        gpa.free(self.id);
-        gpa.free(self.cwd);
-        gpa.free(self.preview);
-    }
-};
-
-pub fn freeSummaries(gpa: Allocator, summaries: []const Summary) void {
-    for (summaries) |item| item.deinit(gpa);
-    gpa.free(summaries);
-}
-
-const max_preview_bytes = 120;
-const max_preview_line = 64 * 1024;
-
-/// Lists non-empty saved sessions under `root_path`, newest first.
-/// When `cwd` is non-null, lists only that project's directory.
-/// Returns an empty slice when the target directory does not exist.
-pub fn list(gpa: Allocator, io: Io, root_path: []const u8, cwd: ?[]const u8) ![]Summary {
-    var results: std.ArrayList(Summary) = .empty;
-    errdefer {
-        for (results.items) |item| item.deinit(gpa);
-        results.deinit(gpa);
-    }
-    if (cwd) |project| {
-        const dir = openDirExisting(io, root_path, project) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => return try results.toOwnedSlice(gpa),
-            else => return err,
-        };
-        defer dir.close(io);
-        try scanDir(gpa, io, dir, &results);
-    } else {
-        const root_dir = Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true }) catch |err| switch (err) {
-            error.FileNotFound, error.NotDir => return try results.toOwnedSlice(gpa),
-            else => return err,
-        };
-        defer root_dir.close(io);
-        var entries = root_dir.iterate();
-        while (try entries.next(io)) |entry| {
-            if (entry.kind != .directory) continue;
-            const sub = root_dir.openDir(io, entry.name, .{ .iterate = true }) catch continue;
-            defer sub.close(io);
-            try scanDir(gpa, io, sub, &results);
-        }
-    }
-    std.mem.sort(Summary, results.items, {}, summaryNewer);
-    return try results.toOwnedSlice(gpa);
-}
-
-fn summaryNewer(_: void, a: Summary, b: Summary) bool {
-    if (a.mtime_ms != b.mtime_ms) return a.mtime_ms > b.mtime_ms;
-    return std.mem.order(u8, a.id, b.id) == .gt;
-}
-
-fn scanDir(gpa: Allocator, io: Io, dir: Io.Dir, results: *std.ArrayList(Summary)) !void {
-    var entries = dir.iterate();
-    while (try entries.next(io)) |entry| {
-        if (entry.name.len != id_len + extension.len or !std.mem.endsWith(u8, entry.name, extension)) {
-            continue;
-        }
-        const summary = (try summarizeFile(gpa, io, dir, entry.name)) orelse continue;
-        results.append(gpa, summary) catch |err| {
-            summary.deinit(gpa);
-            return err;
-        };
-    }
-}
-
-fn summarizeFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocator.Error!?Summary {
-    const stat = dir.statFile(io, name, .{}) catch return null;
-    const file = dir.openFile(io, name, .{ .mode = .read_only }) catch return null;
-    defer file.close(io);
-
-    var read_buf: [4096]u8 = undefined;
-    var reader = file.reader(io, &read_buf);
-    var line: Io.Writer.Allocating = .init(gpa);
-    defer line.deinit();
-
-    _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(max_header_len)) catch return null;
-    _ = reader.interface.takeByte() catch return null;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const header_line = try arena_state.allocator().dupe(u8, line.written());
-    const header = parseLine(Header, arena_state.allocator(), header_line) catch return null;
-    checkHeader(header) catch return null;
-    if (!std.mem.eql(u8, header.id, name[0..id_len])) return null;
-
-    var has_message = false;
-    var preview: []u8 = &.{};
-    errdefer gpa.free(preview);
-
-    const max_scan_lines = 100_000;
-    for (0..max_scan_lines) |_| {
-        line.clearRetainingCapacity();
-        const complete = blk: {
-            _ = reader.interface.streamDelimiterLimit(
-                &line.writer,
-                '\n',
-                .limited(max_preview_line),
-            ) catch |err| switch (err) {
-                error.StreamTooLong => break :blk false,
-                error.ReadFailed => break,
-                error.WriteFailed => return error.OutOfMemory,
-            };
-            break :blk true;
-        };
-        if (complete) {
-            _ = reader.interface.takeByte() catch break;
-        } else {
-            _ = reader.interface.discardDelimiterInclusive('\n') catch break;
-        }
-        const kind = kindPrefix(line.written()) orelse continue;
-        if (std.mem.eql(u8, kind, "user")) {
-            has_message = true;
-            if (complete) {
-                var msg_arena: std.heap.ArenaAllocator = .init(gpa);
-                defer msg_arena.deinit();
-                if (parseLine(struct { text: []const u8 }, msg_arena.allocator(), line.written())) |parsed| {
-                    preview = try formatPreview(gpa, parsed.text);
-                } else |_| {}
-            }
-            break;
-        }
-        if (std.mem.eql(u8, kind, "assistant")) {
-            has_message = true;
-        }
-    }
-
-    if (!has_message) {
-        gpa.free(preview);
-        return null;
-    }
-
-    const id_copy = try gpa.dupe(u8, header.id);
-    errdefer gpa.free(id_copy);
-    const cwd_copy = try gpa.dupe(u8, header.cwd);
-    errdefer gpa.free(cwd_copy);
-
-    return .{
-        .id = id_copy,
-        .cwd = cwd_copy,
-        .mtime_ms = @intCast(@divTrunc(stat.mtime.nanoseconds, std.time.ns_per_ms)),
-        .preview = preview,
-        .locked = isLocked(io, dir, name),
-    };
-}
-
-fn kindPrefix(line: []const u8) ?[]const u8 {
-    const start = "{\"type\":\"";
-    if (!std.mem.startsWith(u8, line, start)) return null;
-    const end = std.mem.findAnyPos(u8, line, start.len, "\"\\") orelse return null;
-    if (line[end] != '"') return null;
-    return line[start.len..end];
-}
-
-fn isLocked(io: Io, dir: Io.Dir, name: []const u8) bool {
-    const file = dir.openFile(io, name, .{ .lock = .shared, .lock_nonblocking = true }) catch |err| {
-        return err == error.WouldBlock;
-    };
-    file.close(io);
-    return false;
-}
-
-/// Collapses whitespace runs to single spaces, trims edges, and caps at
-/// `max_preview_bytes` on a UTF-8 codepoint boundary.
-fn formatPreview(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(gpa);
-    var in_space = false;
-    var index: usize = 0;
-    while (index < text.len) {
-        const byte = text[index];
-        if (std.ascii.isWhitespace(byte)) {
-            if (out.items.len > 0) in_space = true;
-            index += 1;
-            continue;
-        }
-        const seq_len: usize = std.unicode.utf8ByteSequenceLength(byte) catch 1;
-        const end = @min(index + seq_len, text.len);
-        const need = (if (in_space) @as(usize, 1) else 0) + (end - index);
-        if (out.items.len + need > max_preview_bytes) break;
-        if (in_space) {
-            try out.append(gpa, ' ');
-            in_space = false;
-        }
-        try out.appendSlice(gpa, text[index..end]);
-        index = end;
-    }
-    return try out.toOwnedSlice(gpa);
-}
-
-/// The id of the session in `dir` that was written to last, or null when
-/// `dir` has none. Skips a session with no record.
-pub fn lastUsed(gpa: Allocator, io: Io, dir: Io.Dir) !?[id_len]u8 {
-    var best: ?[id_len]u8 = null;
-    var best_time: i96 = undefined;
-    var entries = dir.iterate();
-    while (try entries.next(io)) |entry| {
-        if (entry.name.len != id_len + extension.len or !std.mem.endsWith(u8, entry.name, extension)) {
-            continue;
-        }
-        const id = entry.name[0..id_len];
-        const stat = try dir.statFile(io, entry.name, .{});
-        const time = stat.mtime.nanoseconds;
-        // Of two sessions with the same time, the one that started later.
-        if (best) |previous| {
-            if (time < best_time or (time == best_time and std.mem.order(u8, id, &previous) != .gt)) continue;
-        }
-        if (stat.size <= max_header_len and isEmpty(gpa, io, dir, entry.name)) continue;
-        best = id.*;
-        best_time = time;
-    }
-    return best;
-}
-
 /// The longest header that `Journal.create` writes: JSON escapes a byte of
 /// the cwd as at most 6 bytes.
-const max_header_len = ("{\"type\":\"session\",\"version\":4294967295,\"id\":\"\",\"cwd\":\"\"," ++
+pub const max_header_len = ("{\"type\":\"session\",\"version\":4294967295,\"id\":\"\",\"cwd\":\"\"," ++
     "\"time\":-9223372036854775808}\n").len +
     id_len + 6 * std.fs.max_path_bytes;
 
-/// Whether the session file holds only a valid header. A file that is in
-/// use, cannot be read, or is not valid is not empty, so that opening it
-/// reports the reason.
-fn isEmpty(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) bool {
-    const file = dir.openFile(io, name, .{ .lock = .shared, .lock_nonblocking = true }) catch return false;
-    defer file.close(io);
-    var buffer: [4096]u8 = undefined;
-    var reader = file.reader(io, &buffer);
-    const text = reader.interface.allocRemaining(gpa, .limited(max_header_len + 1)) catch return false;
-    defer gpa.free(text);
-    if (text.len == 0 or text.len > max_header_len or std.mem.findScalar(u8, text, '\n') != text.len - 1) return false;
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    checkHeader(parseLine(Header, arena.allocator(), text[0 .. text.len - 1]) catch return false) catch return false;
-    return true;
-}
-
 const testing = std.testing;
 const helpers = @import("testing.zig");
-
-/// Sets when the session file `id` was last written, in seconds since 1970.
-fn setModified(io: Io, dir: Io.Dir, id: []const u8, seconds: i64) !void {
-    var name_buffer: [id_len + extension.len]u8 = undefined;
-    const file = try dir.openFile(io, try fileName(&name_buffer, id), .{ .mode = .read_write });
-    defer file.close(io);
-    try file.setTimestamps(io, .{ .modify_timestamp = .{ .new = .fromNanoseconds(seconds * std.time.ns_per_s) } });
-}
+const session_dirs = @import("session_dirs.zig");
 
 const test_entries = [_]models.Entry{
     .{
@@ -1396,7 +1099,7 @@ test "a new session is private and allows only one writer" {
     const cwd = buffer[0..try tmp.dir.realPath(io, &buffer)];
     var root_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const session_root = try std.mem.print(&root_buffer, "{s}/sessions", .{cwd});
-    const dir = try openDir(io, session_root, cwd);
+    const dir = try session_dirs.openDir(io, session_root, cwd);
     defer dir.close(io);
     var first: Journal = undefined;
     var second: Journal = undefined;
@@ -1710,130 +1413,6 @@ test "a session id that could name another file is refused" {
     try testing.expectError(error.InvalidSessionId, journal.create(testing.io, tmp.dir, "short", "/work"));
 }
 
-test "the sessions are below XDG_STATE_HOME, or below the home directory" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    var env: std.process.Environ.Map = .init(testing.allocator);
-    defer env.deinit();
-    try testing.expectError(error.NoHome, root(arena, &env));
-    try env.put("HOME", "/home/me");
-    try testing.expectEqualStrings("/home/me/.local/state/jig/sessions", try root(arena, &env));
-    try env.put("XDG_STATE_HOME", "");
-    try testing.expectEqualStrings("/home/me/.local/state/jig/sessions", try root(arena, &env));
-    try env.put("XDG_STATE_HOME", "/state");
-    try testing.expectEqualStrings("/state/jig/sessions", try root(arena, &env));
-}
-
-test "equivalent cwd paths map to same session directory while distinct paths differ" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    try tmp.dir.createDirPath(io, "project");
-    try tmp.dir.createDirPath(io, "other");
-    try tmp.dir.symLink(io, "project", "link", .{});
-    const sessions = try Io.Dir.path.join(arena, &.{ base, "state" });
-    const project = try Io.Dir.path.join(arena, &.{ base, "project" });
-
-    var journal: Journal = undefined;
-    {
-        const dir = try openDir(io, sessions, project);
-        defer dir.close(io);
-        try testing.expectEqual(null, try lastUsed(testing.allocator, io, dir));
-        // Files written one after the other can have the same time, so each one gets its own.
-        for ([_][]const u8{
-            "20260102T030405-0123abcd",
-            "20260102T030406-00000000",
-            "20260101T235959-ffffffff",
-        }, 1..) |id, second| {
-            try journal.create(io, dir, id, project);
-            try journal.user("hi");
-            journal.close();
-            try setModified(io, dir, id, @intCast(second));
-        }
-    }
-    {
-        const dir = try openDir(io, sessions, try Io.Dir.path.join(arena, &.{ base, "link" }));
-        defer dir.close(io);
-        try testing.expectEqualStrings("20260101T235959-ffffffff", &(try lastUsed(testing.allocator, io, dir)).?);
-
-        // A session that was started earlier and used later is the one to go on with.
-        const loaded = try journal.open(testing.allocator, io, dir, "20260102T030405-0123abcd", null);
-        loaded.deinit(testing.allocator);
-        try journal.user("more");
-        journal.close();
-        try testing.expectEqualStrings("20260102T030405-0123abcd", &(try lastUsed(testing.allocator, io, dir)).?);
-    }
-    {
-        const dir = try openDir(io, sessions, try Io.Dir.path.join(arena, &.{ base, "other" }));
-        defer dir.close(io);
-        try testing.expectEqual(null, try lastUsed(testing.allocator, io, dir));
-
-        try journal.create(io, dir, "20260103T000000-00000000", project);
-        journal.close();
-        try testing.expectEqual(null, try lastUsed(testing.allocator, io, dir));
-        try journal.create(io, dir, "20260102T000000-00000000", project);
-        try journal.user("hi");
-        journal.close();
-        try setModified(io, dir, "20260102T000000-00000000", 1);
-        try setModified(io, dir, "20260103T000000-00000000", 3);
-        try testing.expectEqualStrings("20260102T000000-00000000", &(try lastUsed(testing.allocator, io, dir)).?);
-        const empty = try journal.open(testing.allocator, io, dir, "20260103T000000-00000000", null);
-        empty.deinit(testing.allocator);
-        journal.close();
-        try setModified(io, dir, "20260103T000000-00000000", 3);
-
-        // A damaged session is not skipped, so that opening it reports what is wrong.
-        const newer = "20260102T120000-00000000";
-        const long_cwd: [max_header_len]u8 = @splat('w');
-        const long_header = "{\"type\":\"session\",\"version\":1,\"id\":\"" ++ newer ++
-            "\",\"cwd\":\"/" ++ long_cwd ++ "\",\"time\":1}\n";
-        for ([_][]const u8{
-            "{\"type\":\"session\"}\nnot json\n",
-            "not json\n",
-            "{\"type\":\"session\",\"version\":2,\"id\":\"" ++ newer ++ "\",\"cwd\":\"/w\",\"time\":1}\n",
-            "{\"version\":1,\"id\":\"" ++ newer ++ "\",\"cwd\":\"/w\",\"time\":1}\n",
-            long_header,
-        }) |data| {
-            try dir.writeFile(io, .{ .sub_path = newer ++ extension, .data = data });
-            try setModified(io, dir, newer, 2);
-            try testing.expectEqualStrings(newer, &(try lastUsed(testing.allocator, io, dir)).?);
-            try dir.deleteFile(io, newer ++ extension);
-        }
-
-        // A header that a journal writes for the longest cwd is still only a header.
-        const escaped_cwd: [std.fs.max_path_bytes - 1]u8 = @splat(1);
-        try journal.create(io, dir, newer, &escaped_cwd);
-        journal.close();
-        try setModified(io, dir, newer, 2);
-        try testing.expectEqualStrings("20260102T000000-00000000", &(try lastUsed(testing.allocator, io, dir)).?);
-        try dir.deleteFile(io, newer ++ extension);
-
-        // A session that another core writes is not skipped, so that opening it reports that.
-        for ([_]bool{ false, true }) |has_record| {
-            var held: Journal = undefined;
-            try held.create(io, dir, newer, project);
-            defer dir.deleteFile(io, newer ++ extension) catch {};
-            defer held.close();
-            if (has_record) try held.user("hi");
-            try setModified(io, dir, newer, 2);
-            try testing.expectEqualStrings(newer, &(try lastUsed(testing.allocator, io, dir)).?);
-        }
-    }
-
-    const name = dirName(project);
-    try testing.expectEqualStrings(
-        project,
-        try tmp.dir.readFileAlloc(io, try Io.Dir.path.join(arena, &.{ "state", &name, "path" }), arena, .limited(4096)),
-    );
-}
-
 test "journal snapshot captures written records including UI display metadata" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1879,100 +1458,6 @@ test "journal snapshot captures written records including UI display metadata" {
     try journal.user("more");
     const again = try read(arena, try journal.snapshot(arena));
     try testing.expectEqual(6, again.path.len);
-}
-
-test "list scans cwd or all project dirs with previews, counts, lock state and sort order" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    try tmp.dir.createDirPath(io, "alpha");
-    try tmp.dir.createDirPath(io, "beta");
-    const state = try Io.Dir.path.join(arena, &.{ base, "state" });
-    const alpha = try Io.Dir.path.join(arena, &.{ base, "alpha" });
-    const beta = try Io.Dir.path.join(arena, &.{ base, "beta" });
-
-    // Missing root returns empty without creating anything.
-    const empty = try list(testing.allocator, io, state, alpha);
-    defer freeSummaries(testing.allocator, empty);
-    try testing.expectEqual(@as(usize, 0), empty.len);
-
-    const alpha_dir = try openDir(io, state, alpha);
-    defer alpha_dir.close(io);
-    const beta_dir = try openDir(io, state, beta);
-    defer beta_dir.close(io);
-
-    var j: Journal = undefined;
-    // Older alpha session with multi-line prompt and 3 messages (2 user, 1 assistant).
-    const a1 = "20260102T010000-00000001";
-    try j.create(io, alpha_dir, a1, alpha);
-    try j.user("  first\n\tline   here  ");
-    try j.assistant("fake", .{ .text = "ok", .tool_calls = &.{} }, &.{});
-    try j.user("second prompt");
-    j.close();
-    j.close(); // Idempotent close.
-    try setModified(io, alpha_dir, a1, 100);
-
-    // Empty alpha session should be skipped.
-    const a_empty = "20260102T050000-00000002";
-    try j.create(io, alpha_dir, a_empty, alpha);
-    j.close();
-    try setModified(io, alpha_dir, a_empty, 500);
-
-    // Locked alpha session (newer than a1).
-    const a2 = "20260102T020000-00000003";
-    var held: Journal = undefined;
-    try held.create(io, alpha_dir, a2, alpha);
-    defer held.close();
-    try held.user("active work");
-    try setModified(io, alpha_dir, a2, 200);
-
-    // Beta session (newest overall).
-    const b1 = "20260102T030000-00000004";
-    try j.create(io, beta_dir, b1, beta);
-    try j.user("beta task");
-    j.close();
-    try setModified(io, beta_dir, b1, 300);
-
-    // Corrupt file should be skipped quietly.
-    try alpha_dir.writeFile(io, .{ .sub_path = "20260102T040000-00000005" ++ extension, .data = "not json\n" });
-
-    // Cwd-only listing for alpha: a2 (mtime 200, locked), then a1 (mtime 100, unlocked).
-    const alpha_only = try list(testing.allocator, io, state, alpha);
-    defer freeSummaries(testing.allocator, alpha_only);
-    try testing.expectEqual(@as(usize, 2), alpha_only.len);
-    try testing.expectEqualStrings(a2, alpha_only[0].id);
-    try testing.expectEqualStrings(alpha, alpha_only[0].cwd);
-    try testing.expectEqualStrings("active work", alpha_only[0].preview);
-    try testing.expect(alpha_only[0].locked);
-    try testing.expectEqual(@as(i64, 200_000), alpha_only[0].mtime_ms);
-
-    try testing.expectEqualStrings(a1, alpha_only[1].id);
-    try testing.expectEqualStrings("first line here", alpha_only[1].preview);
-    try testing.expect(!alpha_only[1].locked);
-
-    // All-directories listing: b1 (300), a2 (200), a1 (100).
-    const all = try list(testing.allocator, io, state, null);
-    defer freeSummaries(testing.allocator, all);
-    try testing.expectEqual(@as(usize, 3), all.len);
-    try testing.expectEqualStrings(b1, all[0].id);
-    try testing.expectEqualStrings(beta, all[0].cwd);
-    try testing.expectEqualStrings(a2, all[1].id);
-    try testing.expectEqualStrings(a1, all[2].id);
-
-    // openDirExisting finds beta's session dir even after beta directory is removed.
-    try tmp.dir.deleteDir(io, "beta");
-    const found = try openDirExisting(io, state, beta);
-    defer found.close(io);
-    var reopen: Journal = undefined;
-    const loaded = try reopen.open(testing.allocator, io, found, b1, null);
-    defer loaded.deinit(testing.allocator);
-    defer reopen.close();
-    try testing.expectEqualStrings(b1, loaded.id);
 }
 
 test "a journal in memory holds its records until it is cleared" {

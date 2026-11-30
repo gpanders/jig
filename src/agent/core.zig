@@ -24,6 +24,7 @@ const ui_content = @import("../ui/content.zig");
 const ui_options = @import("../ui/options.zig");
 const keys = @import("../ui/keys.zig");
 const journal = @import("../journal.zig");
+const session_dirs = @import("../session_dirs.zig");
 const compaction = @import("../compaction.zig");
 const agents = @import("../agents.zig");
 const FileCache = @import("../FileCache.zig");
@@ -158,7 +159,7 @@ pub const Core = struct {
         sessions_listed: struct {
             reply: Loop.Reply,
             result: union(enum) {
-                ok: []journal.Summary,
+                ok: []session_dirs.Summary,
                 err: []const u8,
             },
         },
@@ -813,7 +814,7 @@ pub const Core = struct {
                 spawned.answered.set(self.io);
             },
             .sessions_listed => |listed| switch (listed.result) {
-                .ok => |list| journal.freeSummaries(self.gpa, list),
+                .ok => |list| session_dirs.freeSummaries(self.gpa, list),
                 .err => |msg| self.gpa.free(msg),
             },
             .dialog_close, .catalog, .models, .compacting => {},
@@ -4692,9 +4693,9 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
     const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
 
-    const work_dir = try journal.openDir(io, root_path, work);
+    const work_dir = try session_dirs.openDir(io, root_path, work);
     defer work_dir.close(io);
-    const other_dir = try journal.openDir(io, root_path, other);
+    const other_dir = try session_dirs.openDir(io, root_path, other);
     defer other_dir.close(io);
 
     // Pre-create one saved session in `work` and one in `other`.
@@ -4917,9 +4918,9 @@ test "a root and its subagent read the place of the root's directory" {
     const root_path = try std.Io.Dir.path.join(arena, &.{ base, "sessions" });
     const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
     const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
-    const work_dir = try journal.openDir(io, root_path, work);
+    const work_dir = try session_dirs.openDir(io, root_path, work);
     defer work_dir.close(io);
-    const other_dir = try journal.openDir(io, root_path, other);
+    const other_dir = try session_dirs.openDir(io, root_path, other);
     defer other_dir.close(io);
     const saved_id = "20260102T020000-bbbbbbbb";
     {
@@ -5050,7 +5051,7 @@ test "a tree runs on while another tree is shown, counts its own usage, and a sw
     try tmp.dir.createDirPath(io, "work");
     const root_path = try std.Io.Dir.path.join(arena, &.{ base, "sessions" });
     const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
-    const work_dir = try journal.openDir(io, root_path, work);
+    const work_dir = try session_dirs.openDir(io, root_path, work);
     defer work_dir.close(io);
     const saved_id = "20260102T010000-aaaaaaaa";
     {

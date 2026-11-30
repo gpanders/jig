@@ -26,6 +26,7 @@ const http_client = @import("http.zig");
 const providers = @import("providers.zig");
 const remote = @import("remote.zig");
 const journal = @import("journal.zig");
+const session_dirs = @import("session_dirs.zig");
 const sandbox = @import("sandbox.zig");
 const context = @import("context.zig");
 const skills = @import("skills.zig");
@@ -339,7 +340,7 @@ fn loadSettings(
     const docs_dir: ?[]const u8 = if (exe) |program| try docs.dir(arena, io, program) else null;
     try lua_host.setPaths(.{
         .config = config_dir,
-        .sessions = journal.root(arena, env) catch |err| switch (err) {
+        .sessions = session_dirs.root(arena, env) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.NoHome => null,
         },
@@ -1156,7 +1157,7 @@ pub fn main(init: std.process.Init) !void {
         try lua_host.setModuleDirs(if (modules_dir) |dir| &.{ dir, config_dir.? } else &.{config_dir.?});
         try lua_host.setPaths(.{
             .config = config_dir,
-            .sessions = journal.root(arena, init.environ_map) catch |err| switch (err) {
+            .sessions = session_dirs.root(arena, init.environ_map) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.NoHome => null,
             },
@@ -1206,7 +1207,7 @@ pub fn main(init: std.process.Init) !void {
     var session_id: []const u8 = "";
     var session_dir: ?std.Io.Dir = null;
     defer if (session_dir) |dir| dir.close(io);
-    const sessions_root: ?[]const u8 = journal.root(arena, init.environ_map) catch |err| switch (err) {
+    const sessions_root: ?[]const u8 = session_dirs.root(arena, init.environ_map) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.NoHome => if (flags.session != .none) fail(
             "cannot find the directory for sessions: {t}",
@@ -1215,7 +1216,7 @@ pub fn main(init: std.process.Init) !void {
     };
     if (flags.session != .none) {
         const root = sessions_root.?;
-        const dir = journal.openDir(
+        const dir = session_dirs.openDir(
             io,
             root,
             cwd,
@@ -1226,7 +1227,7 @@ pub fn main(init: std.process.Init) !void {
             .new => null,
             .id => |id| id,
             .last_used => id: {
-                const last = journal.lastUsed(
+                const last = session_dirs.lastUsed(
                     gpa,
                     io,
                     dir,
@@ -2642,6 +2643,7 @@ test {
     _ = @import("remote.zig");
     _ = @import("sandbox.zig");
     _ = @import("journal.zig");
+    _ = @import("session_dirs.zig");
     _ = @import("providers.zig");
     _ = @import("testing.zig");
     _ = @import("tools.zig");

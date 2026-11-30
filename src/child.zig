@@ -9,6 +9,7 @@ const sandbox = @import("sandbox.zig");
 const shims = @import("shims.zig");
 const remote = @import("remote.zig");
 const journal = @import("journal.zig");
+const session_dirs = @import("session_dirs.zig");
 const tools = @import("tools.zig");
 const extension = @import("extension.zig");
 const Request = protocol.Request;
@@ -1069,7 +1070,7 @@ test "a new core goes on with the session file of an earlier core" {
         try messages.waitForRunEnds(1);
     }
 
-    const dir = try journal.openDir(io, try Io.Dir.path.join(arena, &.{ state, "jig", "sessions" }), state);
+    const dir = try session_dirs.openDir(io, try Io.Dir.path.join(arena, &.{ state, "jig", "sessions" }), state);
     defer dir.close(io);
     const text = try dir.readFileAlloc(io, try arena.print("{s}.jsonl", .{id}), arena, .limited(1 << 20));
     const loaded = try journal.parse(testing.allocator, text);

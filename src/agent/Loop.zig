@@ -10,6 +10,7 @@ const content = @import("../ui/content.zig");
 const actions = @import("../ui/actions.zig");
 const dialogs = @import("../ui/dialog.zig");
 const journal = @import("../journal.zig");
+const session_dirs = @import("../session_dirs.zig");
 const tools = @import("../tools.zig");
 const compaction = @import("../compaction.zig");
 const Latch = @import("../Latch.zig");
@@ -2653,7 +2654,7 @@ fn listSessions(self: *Loop, reply: Reply, all: bool) void {
 fn listSessionsWorker(core: *Core, reply: Reply, root: []u8, cwd: ?[]u8) void {
     defer core.gpa.free(root);
     defer if (cwd) |path| core.gpa.free(path);
-    const list = journal.list(core.gpa, core.io, root, cwd) catch |err| {
+    const list = session_dirs.list(core.gpa, core.io, root, cwd) catch |err| {
         const msg = core.gpa.print("cannot list sessions: {t}", .{err}) catch core.gpa.dupe(u8, "") catch "";
         core.events.putUncancelable(core.io, .{ .sessions_listed = .{
             .reply = reply,
@@ -2700,7 +2701,7 @@ fn prepareNewSession(self: *Loop, err_buf: *[192]u8, err_msg: *[]const u8) !Prep
     var own_dir: ?std.Io.Dir = null;
     errdefer if (own_dir) |dir| dir.close(core.io);
     const dir: std.Io.Dir = if (core.sessions_root) |root| blk: {
-        const opened = journal.openDir(core.io, root, core.shown.root.place.cwd) catch |err| {
+        const opened = session_dirs.openDir(core.io, root, core.shown.root.place.cwd) catch |err| {
             err_msg.* = std.mem.print(
                 err_buf,
                 "cannot open sessions directory: {t}",
@@ -2781,7 +2782,7 @@ fn prepareSwitchSession(
     var own_dir: ?std.Io.Dir = null;
     errdefer if (own_dir) |dir| dir.close(core.io);
     const dir: std.Io.Dir = if (core.sessions_root) |root| blk: {
-        const opened = journal.openDirExisting(core.io, root, new_cwd) catch |err| {
+        const opened = session_dirs.openDirExisting(core.io, root, new_cwd) catch |err| {
             err_msg.* = switch (err) {
                 error.FileNotFound, error.NotDir => "session not found",
                 else => std.mem.print(
