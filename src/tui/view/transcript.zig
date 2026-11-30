@@ -423,7 +423,7 @@ const Item = struct {
 
     /// Whether a click on the item opens or closes it.
     fn opens(self: *const Item) bool {
-        return !self.one_line and openState(self.item()) != null;
+        return !self.one_line and (openState(self.item()) != null or self.place.children > 0);
     }
 
     fn hidden(self: *const Item) bool {
@@ -451,7 +451,10 @@ const Item = struct {
             call.* = self.*;
             call.index = index;
             call.separator = false;
-            call.place = .{ .depth = self.place.depth + 1 };
+            call.place = .{
+                .depth = self.place.depth + 1,
+                .children = if (index == self.index) self.place.children else self.transcript.directChildren(index),
+            };
             call.one_line = !group.open;
             if (call.one_line) call.memo = null;
             below = try call.draw(ctx);
@@ -547,6 +550,7 @@ const Item = struct {
             var key = keyOf(self.item(), text_width, memo.width_method, self.now_ms);
             key.separator = self.separator;
             key.depth = self.place.depth;
+            key.children = self.place.children;
             break :surface try self.withSpinner(
                 ctx.arena,
                 try memo.memoize(.{ .item = self.index }, key, ctx, text_width, self),
@@ -756,7 +760,13 @@ const Item = struct {
                             tool,
                             theme,
                             self.now_ms,
-                            .{ .rows = self.look.open_call_rows, .scope = scope, .place = place, .whole = self.whole },
+                            .{
+                                .rows = self.look.open_call_rows,
+                                .scope = scope,
+                                .place = place,
+                                .whole = self.whole,
+                                .children = self.place.children,
+                            },
                         ),
                     ),
                     self.place.depth,
@@ -1332,6 +1342,89 @@ test "scrolling an open call lays out its row again and not its body" {
     try testing.expectEqual(
         body.children.ptr,
         memo.entries.get(.{ .item = 0, .part = view_tool.body_part }).?.surface.children.ptr,
+    );
+}
+
+test "a memoized parent call redraws when nested calls arrive and keeps its count inside a group" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const gpa = testing.allocator;
+    var owned = transcripts.Transcript.init(gpa);
+    defer owned.deinit();
+    owned.setTools(.collapsed);
+    try owned.items.append(gpa, .{ .tool = .{
+        .id = try gpa.dupe(u8, "p"),
+        .name = try gpa.dupe(u8, "lua"),
+        .state = .ok,
+        .call = try .init(gpa, &.{.{ .text = "run()" }}),
+    } });
+    try owned.items.append(gpa, .{ .tool = .{
+        .id = try gpa.dupe(u8, "p/1"),
+        .parent = try gpa.dupe(u8, "p"),
+        .name = try gpa.dupe(u8, "read"),
+        .state = .ok,
+        .call = try .init(gpa, &.{.{ .text = "a.txt" }}),
+    } });
+
+    var memo: Memo = .init(gpa);
+    defer memo.deinit();
+    const first_places = try owned.places(arena);
+    const parent_one: Item = .{
+        .transcript = &owned,
+        .index = 0,
+        .separator = false,
+        .memo = &memo,
+        .place = first_places[0],
+    };
+    try testing.expect(parent_one.opens());
+    try testing.expectEqualStrings(
+        "\u{2713} lua  run() \u{25b8}  1 call",
+        std.mem.trimEnd(u8, try rowOf(arena, try parent_one.widget().draw(context(arena, 40)), 0), " "),
+    );
+
+    try owned.items.append(gpa, .{ .tool = .{
+        .id = try gpa.dupe(u8, "p/2"),
+        .parent = try gpa.dupe(u8, "p"),
+        .name = try gpa.dupe(u8, "read"),
+        .state = .ok,
+        .call = try .init(gpa, &.{.{ .text = "b.txt" }}),
+    } });
+    const second_places = try owned.places(arena);
+    const parent_two: Item = .{
+        .transcript = &owned,
+        .index = 0,
+        .separator = false,
+        .memo = &memo,
+        .place = second_places[0],
+    };
+    try testing.expectEqualStrings(
+        "\u{2713} lua  run() \u{25b8}  2 calls",
+        std.mem.trimEnd(u8, try rowOf(arena, try parent_two.widget().draw(context(arena, 40)), 0), " "),
+    );
+
+    // Inside an open coalesced group, the head parent call keeps its nested call count.
+    try owned.items.append(gpa, .{ .tool = .{
+        .id = try gpa.dupe(u8, "q"),
+        .name = try gpa.dupe(u8, "read"),
+        .state = .ok,
+        .call = try .init(gpa, &.{.{ .text = "c.txt" }}),
+    } });
+    owned.setTools(.coalesced);
+    owned.toggleGroup(0);
+    const group_places = try owned.places(arena);
+    const grouped: Item = .{
+        .transcript = &owned,
+        .index = 0,
+        .separator = false,
+        .place = group_places[0],
+    };
+    const surface = try grouped.widget().draw(context(arena, 40));
+    try testing.expectEqualStrings(
+        "  \u{2713} lua  run() \u{25b8}  2 calls",
+        std.mem.trimEnd(u8, try rowOf(arena, surface, 1), " "),
     );
 }
 

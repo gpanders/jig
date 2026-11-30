@@ -223,8 +223,9 @@ function toolCall(call) {
   const summary = el("summary");
   const mark = el("span", "mark", "○");
   const result = el("span", "result");
+  const count = el("span", "count");
   const actions = el("span", "row");
-  summary.append(mark, el("span", "name", call.name), renderBlock(call.summary), result, actions);
+  summary.append(mark, el("span", "name", call.name), renderBlock(call.summary), result, count, actions);
   const body = el("div", "body");
   const expanded = el("pre");
   expanded.append(renderBlock(call.expanded.text ? call.expanded : call.summary));
@@ -233,11 +234,18 @@ function toolCall(call) {
   body.append(expanded, output, children);
   node.append(summary, body);
   const tool = {
-    kind: "tool", call, state: "pending", group: null, time: 0,
-    node, summary, mark, result, actions, body, output, children, outputText: "",
+    kind: "tool", call, state: "pending", group: null, time: 0, childCount: 0,
+    node, summary, mark, result, count, actions, body, output, children, outputText: "",
   };
   tools.set(call.id, tool);
-  if (call.parent) return add(tool, tools.get(call.parent));
+  if (call.parent) {
+    const parent = tools.get(call.parent);
+    if (parent) {
+      parent.childCount += 1;
+      parent.count.textContent = `${parent.childCount} ${parent.childCount === 1 ? "call" : "calls"}`;
+    }
+    return add(tool, parent);
+  }
   run ??= { calls: [], group: null };
   run.calls.push(tool);
   if (run.calls.length === 2) run.group = group(run.calls[0]);

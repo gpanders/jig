@@ -63,6 +63,8 @@ pub const Place = struct {
     depth: u8 = 0,
     /// It takes no rows.
     hidden: bool = false,
+    /// Direct nested calls under this tool call.
+    children: u32 = 0,
     /// The group of calls that it heads. Null when it heads none.
     group: ?Group = null,
 };
@@ -214,8 +216,8 @@ pub const Transcript = struct {
         }
     }
 
-    /// Where a call goes: after the calls that its parent made so far, or
-    /// at the end.
+    /// Where a call goes: after the subtree of calls that its parent made so
+    /// far, or at the end.
     fn placeOf(self: *const Transcript, parent: ?[]const u8) usize {
         const items = self.items.items;
         const id = parent orelse return items.len;
@@ -227,12 +229,52 @@ pub const Transcript = struct {
                 else => {},
             }
         } else return items.len;
+        const start = index;
         index += 1;
         while (index < items.len) : (index += 1) switch (items[index]) {
-            .tool => |tool| if (tool.parent == null or !std.mem.eql(u8, tool.parent.?, id)) break,
+            .tool => |tool| {
+                const p = tool.parent orelse break;
+                if (!hasToolId(items[start..index], p)) break;
+            },
             else => break,
         };
         return index;
+    }
+
+    fn hasToolId(slice: []const Item, id: []const u8) bool {
+        var i = slice.len;
+        while (i > 0) {
+            i -= 1;
+            switch (slice[i]) {
+                .tool => |tool| if (std.mem.eql(u8, tool.id, id)) return true,
+                else => {},
+            }
+        }
+        return false;
+    }
+
+    /// Number of direct nested calls under the tool call at `index`.
+    pub fn directChildren(self: *const Transcript, index: usize) u32 {
+        const items = self.items.items;
+        if (index >= items.len) return 0;
+        const id = switch (items[index]) {
+            .tool => |tool| tool.id,
+            else => return 0,
+        };
+        var count: u32 = 0;
+        var next = index + 1;
+        while (next < items.len) : (next += 1) switch (items[next]) {
+            .tool => |tool| {
+                const p = tool.parent orelse break;
+                if (std.mem.eql(u8, p, id)) {
+                    count += 1;
+                } else if (!hasToolId(items[index..next], p)) {
+                    break;
+                }
+            },
+            else => break,
+        };
+        return count;
     }
 
     fn appendText(self: *Transcript, text: []const u8) void {
@@ -371,6 +413,7 @@ pub const Transcript = struct {
                 if (seen.get(parent)) |at| {
                     const above = &items[at].tool;
                     row.* = .{ .depth = rows[at].depth +| 1, .shown = rows[at].shown and above.open };
+                    out[at].children += 1;
                 }
                 place.* = .{ .depth = row.depth, .hidden = !row.shown };
             } else {
@@ -663,20 +706,27 @@ test "the calls of a subagent nest under the call that started it" {
     transcript.apply(try nestedCall(gpa, "a", null));
     transcript.apply(try nestedCall(gpa, "a/1", "a"));
     transcript.apply(try nestedCall(gpa, "a/1/x", "a/1"));
+    transcript.apply(try nestedCall(gpa, "a/2", "a"));
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "done") });
 
-    // a, a/1, a/1/x, done: the calls of a closed call do not show.
+    // a/2 goes after a/1's subtree, not between a/1 and a/1/x.
+    try testing.expectEqualStrings("a/1/x", transcript.items.items[2].tool.id);
+    try testing.expectEqualStrings("a/2", transcript.items.items[3].tool.id);
+
+    // a, a/1, a/1/x, a/2, done: the calls of a closed call do not show,
+    // and each parent records its direct nested call count.
     try testing.expectEqualSlices(Place, &.{
-        .{},
-        .{ .depth = 1, .hidden = true },
+        .{ .children = 2 },
+        .{ .depth = 1, .hidden = true, .children = 1 },
         .{ .depth = 2, .hidden = true },
+        .{ .depth = 1, .hidden = true },
         .{},
     }, try transcript.places(arena));
     transcript.toggleItem(0);
     transcript.toggleItem(1);
     try testing.expectEqualSlices(
         Place,
-        &.{ .{}, .{ .depth = 1 }, .{ .depth = 2 }, .{} },
+        &.{ .{ .children = 2 }, .{ .depth = 1, .children = 1 }, .{ .depth = 2 }, .{ .depth = 1 }, .{} },
         try transcript.places(arena),
     );
 }

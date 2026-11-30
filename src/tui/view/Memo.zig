@@ -37,6 +37,7 @@ pub const Key = struct {
     full: bool = false,
     separator: bool = false,
     depth: u8 = 0,
+    children: u32 = 0,
     state: transcripts.State = .ok,
     /// How many whole seconds a running call has run.
     seconds: ?i64 = null,

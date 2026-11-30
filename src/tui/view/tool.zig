@@ -47,7 +47,7 @@ pub fn widget(
     options: Options,
 ) std.mem.Allocator.Error!vxfw.Widget {
     const header = try arena.create(Header);
-    header.* = .{ .tool = tool, .theme = theme, .now_ms = now_ms };
+    header.* = .{ .tool = tool, .theme = theme, .now_ms = now_ms, .children = options.children };
     var body: std.ArrayList(vxfw.Widget) = .empty;
     if (tool.open) {
         const most = std.math.maxInt(u16) / Region.columns;
@@ -96,6 +96,8 @@ pub const Options = struct {
     place: ?Place = null,
     /// Shows all of the body, as wide as it is in a box.
     whole: bool = false,
+    /// Direct nested calls under this tool call.
+    children: u32 = 0,
 };
 
 /// Visible row slice of a boxed body: starting row offset and count.
@@ -548,6 +550,7 @@ const Header = struct {
     tool: *const transcripts.ToolResult,
     theme: *const Theme,
     now_ms: i64,
+    children: u32 = 0,
     /// Expand-all toggle icon for tall open bodies and whether all rows are shown.
     icon: ?struct { full: bool, place: ?Place } = null,
 
@@ -573,20 +576,31 @@ const Header = struct {
         var used: usize = 0;
         for (segments.items) |segment| used += ctx.stringWidth(segment.text);
 
-        const summary = if (tool.state == .running and tool.started_ms != null)
-            try arena.dupe(vaxis.Segment, &.{
-                .{
-                    .text = try ui_status.formatElapsed(arena, self.now_ms - tool.started_ms.?),
-                    .style = theme.role(.muted),
-                },
-            })
-        else
-            try segmentsOf(arena, try oneLine(arena, tool.summary), theme);
+        var summary_segments: std.ArrayList(vaxis.Segment) = .empty;
+        if (tool.state == .running and tool.started_ms != null) {
+            try summary_segments.append(arena, .{
+                .text = try ui_status.formatElapsed(arena, self.now_ms - tool.started_ms.?),
+                .style = theme.role(.muted),
+            });
+        } else {
+            try summary_segments.appendSlice(arena, try segmentsOf(arena, try oneLine(arena, tool.summary), theme));
+        }
+        if (self.children > 0) {
+            if (summary_segments.items.len > 0) {
+                try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
+            }
+            const label = if (self.children == 1)
+                "1 call"
+            else
+                try arena.print("{d} calls", .{self.children});
+            try summary_segments.append(arena, .{ .text = label, .style = theme.role(.muted) });
+        }
+        const summary = summary_segments.items;
         var summary_width: usize = 0;
         for (summary) |segment| summary_width += ctx.stringWidth(segment.text);
 
         const expander = expander: {
-            const segment: vaxis.Segment = if (expandable(tool))
+            const segment: vaxis.Segment = if (expandable(tool) or self.children > 0)
                 .{ .text = if (tool.open) " ▾" else " ▸", .style = theme.decoration }
             else
                 .{
@@ -1034,4 +1048,49 @@ test "a failed call shows the first line of its error while collapsed" {
     try testing.expectEqual(default_theme.failed.fg, cellAt(surface, 0, 0).?.style.fg);
     try testing.expectEqualStrings("  \u{2502} x: FileNotFound", try rowText(arena, surface, 1));
     try testing.expectEqual(default_theme.role(.err).fg, cellAt(surface, 4, 1).?.style.fg);
+}
+
+test "a parent call shows its nested call count and stays expandable even with empty bodies" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var parent = try TestTool.init(arena, .ok, "run()", &.{}, "", false);
+    parent.tool.name = "lua";
+    const single_w = try gutters.gutter(
+        arena,
+        mark(&parent.tool, &Look.default),
+        try widget(arena, &parent.tool, default_theme, 0, .{ .children = 1 }),
+    );
+    const single = try single_w.draw(
+        context(arena).withConstraints(.{ .width = 30, .height = 0 }, .{ .width = 30, .height = null }),
+    );
+    try testing.expectEqualStrings("\u{2713} lua  run() \u{25b8}  1 call", try rowText(arena, single, 0));
+
+    parent.tool.summary = try .init(arena, &.{.{ .text = "ok" }});
+    const summary_w = try gutters.gutter(
+        arena,
+        mark(&parent.tool, &Look.default),
+        try widget(arena, &parent.tool, default_theme, 0, .{ .children = 3 }),
+    );
+    const with_summary = try summary_w.draw(
+        context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
+    );
+    try testing.expectEqualStrings(
+        "\u{2713} lua  run() \u{25b8}  ok \u{b7} 3 calls",
+        try rowText(arena, with_summary, 0),
+    );
+
+    parent.tool.state = .running;
+    parent.tool.started_ms = 1000;
+    const running_w = try gutters.gutter(
+        arena,
+        mark(&parent.tool, &Look.default),
+        try widget(arena, &parent.tool, default_theme, 3500, .{ .children = 2 }),
+    );
+    const running = try running_w.draw(
+        context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
+    );
+    try testing.expectEqualStrings("  lua  run() \u{25b8}  2s \u{b7} 2 calls", try rowText(arena, running, 0));
 }
