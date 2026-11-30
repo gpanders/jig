@@ -540,6 +540,23 @@ test "an agent takes the fields that jig.agents sets over those of its file" {
     try testing.expectEqual(2, resolved.notices.len);
     try testing.expect(std.mem.find(u8, resolved.notices[0], "mute in /m.md") != null);
     try testing.expect(std.mem.find(u8, resolved.notices[1], "jig.agents.nameless") != null);
+
+    const from_file: Definition = .{
+        .name = "default",
+        .description = "Custom.",
+        .tools = &.{"read"},
+        .model = "a/b",
+        .thinking = .low,
+        .prompt = "Custom prompt.",
+        .path = "/default.md",
+    };
+    const untouched = try resolve(
+        arena,
+        .{ .definitions = &.{from_file}, .notices = &.{} },
+        &.{.{ .name = "default", .settings = .{} }},
+    );
+    try testing.expectEqual(0, untouched.notices.len);
+    try testing.expectEqualDeep(from_file, untouched.root);
 }
 
 test "an agent takes each field that it leaves unset from its parent" {

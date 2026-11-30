@@ -352,7 +352,7 @@ Jig provides one built-in agent named `default` with the base prompt and all ses
 
 The `agent` tool puts a short text before each task. The text tells the subagent that another agent started it and that the other agent sees only its last reply.
 
-`jig.agents` sets agents by name in `init.lua`. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field in `jig.agents` overrides that field in the agent's file or in the built-in agent. A `tools` list of only `+name` and `-name` entries changes the file's list instead. A name with no file adds an agent, which needs a `description`.
+`jig.agents` sets agents by name in `init.lua`. `jig.agents.default` starts as an empty table, so Lua can set fields on it directly or assign a new table. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field in `jig.agents` overrides that field in the agent's file or in the built-in agent. A `tools` list of only `+name` and `-name` entries changes the file's list instead. A name with no file adds an agent, which needs a `description`.
 
 ```lua
 jig.agents.default = { tools = { "read", "bash", "agent" } }

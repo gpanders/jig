@@ -258,7 +258,7 @@ jig.resources.skills = {}
 ---@field description? string When to use the agent. An agent other than `default` needs one, here or in its file.
 
 ---@class jig.Agents: { [string]: jig.Agent }
----@field default? jig.DefaultAgent The root agent and the `agent` tool's default.
+---@field default jig.DefaultAgent The root agent and the `agent` tool's default.
 
 ---Agents by name. A field here overrides that field in the agent's Markdown
 ---file or in the built-in agent. A name with no file adds an agent. An
@@ -266,7 +266,7 @@ jig.resources.skills = {}
 ---when the agent starts. The root agent has no parent and uses the session's
 ---values.
 ---@type jig.Agents
-jig.agents = {}
+jig.agents = { default = {} }
 
 ---@class jig.Limits
 ---@field subagents integer How many agents below the root run at once. An `agent` call past the limit fails.

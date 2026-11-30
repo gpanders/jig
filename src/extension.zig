@@ -538,7 +538,9 @@ pub const Host = struct {
             pushList(state, self.settings.resources.skills);
             c.lua_setfield(state, -2, "skills");
             c.lua_setfield(state, -2, "resources");
+            c.lua_createtable(state, 0, 1);
             c.lua_createtable(state, 0, 0);
+            c.lua_setfield(state, -2, "default");
             c.lua_setfield(state, -2, "agents");
             c.lua_createtable(state, 0, 0);
             c.lua_setfield(state, -2, "prompt");
@@ -5824,23 +5826,38 @@ test "jig.agents reads agents by name" {
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean(
-        \\assert(next(jig.agents) == nil)
+        \\local k = next(jig.agents)
+        \\assert(k == "default" and next(jig.agents, k) == nil)
+        \\assert(type(jig.agents.default) == "table" and next(jig.agents.default) == nil)
+        \\jig.agents.default.model = "local/default"
+        \\jig.agents.default.thinking = "medium"
         \\jig.agents.reviewer = { description = "Reviews.", tools = { "read" }, thinking = "high" }
         \\jig.agents.helper = { model = "local/qwen" }
         \\jig.agents.silent = { description = "Says nothing.", tools = {} }
     );
     const read = try t.host.readSettings(t.dir.arena(), .{});
     try testing.expectEqual(0, t.host.notices.items.len);
-    try testing.expectEqual(3, read.agents.len);
-    try testing.expectEqualStrings("helper", read.agents[0].name);
-    try testing.expectEqualStrings("local/qwen", read.agents[0].settings.model.?);
+    try testing.expectEqual(4, read.agents.len);
+    try testing.expectEqualStrings("default", read.agents[0].name);
+    try testing.expectEqualStrings("local/default", read.agents[0].settings.model.?);
+    try testing.expectEqual(models.Level.medium, read.agents[0].settings.thinking.?);
     try testing.expectEqual(null, read.agents[0].settings.tools);
-    try testing.expectEqual(0, read.agents[2].settings.tools.?.len);
-    const reviewer = read.agents[1];
+    try testing.expectEqualStrings("helper", read.agents[1].name);
+    try testing.expectEqualStrings("local/qwen", read.agents[1].settings.model.?);
+    try testing.expectEqual(null, read.agents[1].settings.tools);
+    try testing.expectEqual(0, read.agents[3].settings.tools.?.len);
+    const reviewer = read.agents[2];
     try testing.expectEqualStrings("reviewer", reviewer.name);
     try testing.expectEqualStrings("Reviews.", reviewer.settings.description.?);
     try testing.expectEqualStrings("read", reviewer.settings.tools.?[0]);
     try testing.expectEqual(models.Level.high, reviewer.settings.thinking.?);
+
+    try t.loadClean("jig.agents.default = { model = 'local/replaced' }");
+    const replaced = try t.host.readSettings(t.dir.arena(), .{});
+    try testing.expectEqual(0, t.host.notices.items.len);
+    try testing.expectEqualStrings("default", replaced.agents[0].name);
+    try testing.expectEqualStrings("local/replaced", replaced.agents[0].settings.model.?);
+    try testing.expectEqual(null, replaced.agents[0].settings.thinking);
 
     try t.loadClean("jig.agents.bad = { color = 1 }");
     _ = try t.host.readSettings(t.dir.arena(), .{});
