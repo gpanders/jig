@@ -5957,7 +5957,11 @@ test "a subagent with the agent tool starts a subagent above the depth limit" {
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    try harness.runAndWake("go");
+    try harness.run("go");
+    // A reply that came before the outer agent's next request would join it.
+    try harness.script.waitForCount(5);
+    harness.script.release();
+    try harness.log.waitForRunEnds(2);
     try testing.expectEqual(7, harness.script.count());
     const outer = harness.script.answered(2).?;
     try testing.expect(hasTool(outer.tools, "agent"));
@@ -8165,6 +8169,8 @@ test "a subagent interrupted during its run_start hooks ends its run" {
 
     try harness.submit("go");
     gate.entered.waitUncancelable(testing.io);
+    // A stop event that came before the root's next request would join it.
+    try harness.script.waitForCount(2);
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "s/1") }));
     gate.open.set(testing.io);
     try harness.log.waitFor(.agent_end, 1);
