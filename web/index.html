@@ -35,6 +35,15 @@
   .tool > summary .result { color: var(--muted); }
   .tool .body { padding: 4px 8px 8px; display: flex; flex-direction: column; gap: 6px; }
   .tool .children { margin-left: 12px; display: flex; flex-direction: column; gap: 4px; }
+  .group { border: 1px solid var(--line); border-radius: 6px; }
+  .group > summary { padding: 4px 8px; cursor: pointer; display: flex; flex-wrap: wrap; gap: 0 8px; align-items: baseline; }
+  .group .name { font-weight: 600; }
+  .group .current { flex-basis: 100%; padding-left: 20px; color: var(--muted); }
+  .group .current:empty, .group[open] .current { display: none; }
+  .group > .calls { padding: 4px 8px 8px 20px; display: flex; flex-direction: column; gap: 4px; }
+  .flat .group { border: 0; }
+  .flat .group > summary { display: none; }
+  .flat .group > .calls { padding: 0; gap: 8px; }
   .mark.running { color: var(--accent); }
   .mark.done { color: var(--added); }
   .mark.failed { color: var(--error); }
@@ -64,6 +73,7 @@
   <span id="session" class="muted"></span>
   <span class="grow"></span>
   <span id="usage" class="muted"></span>
+  <button id="tools" title="How tool calls show"></button>
   <button id="thinking" title="How thinking shows"></button>
   <button id="new-session">New session</button>
   <button id="list-sessions">Sessions</button>

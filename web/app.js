@@ -17,6 +17,7 @@ let queued = [];
 let items = [];
 let tools = new Map();
 let open = null;
+let run = null;
 let sessionsAll = false;
 
 const defaults = { thinking: "hidden", tools: "coalesced", divider: 900, timestamps: false };
@@ -106,6 +107,7 @@ function clearTranscript() {
   items = [];
   tools = new Map();
   open = null;
+  run = null;
   queued = [];
   renderQueue();
 }
@@ -117,6 +119,7 @@ function note(kind, text) {
 
 function user(text) {
   open = null;
+  run = null;
   add({ kind: "user", node: el("div", "item user", text) });
 }
 
@@ -133,6 +136,7 @@ function textItem(kind) {
 }
 
 function appendDelta(kind, text) {
+  if (kind === "assistant" || options.thinking !== "hidden") run = null;
   if (!open || open.kind !== kind) open = add(textItem(kind));
   open.text += text;
   follow(() => (open.body.textContent = open.text));
@@ -163,6 +167,7 @@ function discard(kind, count) {
 function toolCall(call) {
   open = null;
   const node = el("details", "tool");
+  node.open = options.tools === "expanded";
   const summary = el("summary");
   const mark = el("span", "mark", "○");
   const result = el("span", "result");
@@ -175,9 +180,71 @@ function toolCall(call) {
   const children = el("div", "children");
   body.append(expanded, output, children);
   node.append(summary, body);
-  const tool = { kind: "tool", node, mark, result, actions, body, output, children, outputText: "" };
+  const tool = {
+    kind: "tool", call, state: "pending", group: null,
+    node, mark, result, actions, body, output, children, outputText: "",
+  };
   tools.set(call.id, tool);
-  add(tool, call.parent ? tools.get(call.parent) : null);
+  if (call.parent) return add(tool, tools.get(call.parent));
+  run ??= { calls: [], group: null };
+  run.calls.push(tool);
+  if (run.calls.length === 2) run.group = group(run.calls[0]);
+  if (!run.group) return add(tool);
+  tool.group = run.group;
+  run.group.calls.push(tool);
+  follow(() => run.group.list.append(node));
+  renderGroup(run.group);
+}
+
+// The root's calls between two replies show as one row.
+function group(first) {
+  const node = el("details", "group");
+  node.open = options.tools !== "coalesced";
+  const mark = el("span", "mark");
+  const counts = el("span");
+  const current = el("span", "current");
+  const list = el("div", "calls");
+  const summary = el("summary");
+  summary.append(mark, counts, current);
+  node.append(summary, list);
+  first.node.before(node);
+  list.append(first.node);
+  const known = { kind: "group", node, mark, counts, current, list, calls: [first] };
+  first.group = known;
+  items.push(known);
+  return known;
+}
+
+function renderGroup(known) {
+  const counts = new Map();
+  let failed = 0;
+  let running = null;
+  for (const tool of known.calls) {
+    counts.set(tool.call.name, (counts.get(tool.call.name) ?? 0) + 1);
+    if (tool.state === "failed") failed++;
+    if (tool.state === "running") running ??= tool;
+  }
+  known.counts.replaceChildren();
+  [...counts].forEach(([name, calls], index) => {
+    if (index > 0) known.counts.append(", ");
+    known.counts.append(el("span", "name", name));
+    if (calls > 1) known.counts.append(` ×${calls}`);
+  });
+  if (failed) known.counts.append(" · ", el("span", "error", `${failed} failed`));
+  known.mark.textContent = running ? "●" : failed ? "✗" : "✓";
+  known.mark.className = `mark ${running ? "running" : failed ? "failed" : "done"}`;
+  known.current.replaceChildren();
+  if (running) known.current.append(el("span", "name", running.call.name), " ", renderBlock(running.call.summary));
+}
+
+const nextTools = { coalesced: "collapsed", collapsed: "expanded", expanded: "coalesced" };
+
+function setTools(display) {
+  options.tools = display;
+  $("transcript").classList.toggle("flat", display !== "coalesced");
+  $("tools").textContent = `Tools: ${display}`;
+  for (const node of $("transcript").querySelectorAll(".tool")) node.open = display === "expanded";
+  for (const node of $("transcript").querySelectorAll(".group")) node.open = display !== "coalesced";
 }
 
 function toolStart(start) {
@@ -185,6 +252,8 @@ function toolStart(start) {
   if (!tool) return;
   tool.mark.textContent = "●";
   tool.mark.className = "mark running";
+  tool.state = "running";
+  if (tool.group) renderGroup(tool.group);
   for (const action of start.actions) {
     const button = el("button", "", action.label);
     button.title = action.description || action.name;
@@ -208,6 +277,8 @@ function toolResult(result) {
   if (!tool) return;
   tool.mark.textContent = result.is_error ? "✗" : "✓";
   tool.mark.className = `mark ${result.is_error ? "failed" : "done"}`;
+  tool.state = result.is_error ? "failed" : "done";
+  if (tool.group) renderGroup(tool.group);
   tool.actions.replaceChildren();
   tool.result.replaceChildren(renderBlock(result.summary));
   tool.output.replaceChildren(renderBlock(result.expanded));
@@ -414,6 +485,7 @@ function attach() {
     if (!result) return;
     options = readOptions(result.options);
     setThinking(options.thinking);
+    setTools(options.tools);
     session = result.session;
     models = session.models;
     selection = { model: session.model, level: session.level };
@@ -460,6 +532,7 @@ $("prompt").addEventListener("keydown", (event) => {
 });
 $("model").onchange = (event) => request("set_model", { agent: session.id ?? "", model: event.target.value });
 $("level").onchange = (event) => request("set_thinking", { agent: session.id ?? "", level: event.target.value });
+$("tools").onclick = () => setTools(nextTools[options.tools]);
 $("thinking").onclick = () => setThinking(nextThinking[options.thinking]);
 $("new-session").onclick = () => request("new_session");
 $("list-sessions").onclick = listSessions;
