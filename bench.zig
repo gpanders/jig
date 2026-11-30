@@ -1,0 +1,55 @@
+//! Runs the benchmarks, the entry point of `zig build bench`. Each one prints a row: the CPU time of one iteration,
+//! then what it allocated.
+//!
+//! `zig build bench` runs every benchmark. `--filter text` runs the ones whose
+//! name holds `text`.
+
+const std = @import("std");
+
+const bench_harness = @import("bench/harness.zig");
+const workloads = @import("bench/workloads.zig");
+
+const Entry = struct {
+    name: []const u8,
+    run: *const fn (*bench_harness.Harness) anyerror!bench_harness.Result,
+};
+
+const entries = [_]Entry{
+    .{ .name = "journal.open 1 MB", .run = workloads.journalOpen1 },
+    .{ .name = "journal.open 8 MB", .run = workloads.journalOpen8 },
+    .{ .name = "journal.open 32 MB", .run = workloads.journalOpen32 },
+    .{ .name = "journal.read 8 MB", .run = workloads.journalRead8 },
+    .{ .name = "wire.encode 100 kB", .run = workloads.wireEncode },
+    .{ .name = "wire.decode 100 kB", .run = workloads.wireDecode },
+    .{ .name = "markdown.parse 2000 lines", .run = workloads.markdownParse },
+};
+
+pub fn main(init: std.process.Init) !void {
+    var buffer: [4096]u8 = undefined;
+    var stdout = std.Io.File.stdout().writerStreaming(init.io, &buffer);
+    const out = &stdout.interface;
+
+    const arena = init.arena.allocator();
+    const argv = try init.minimal.args.toSlice(arena);
+    var filter: []const u8 = "";
+    var index: usize = 1;
+    while (index < argv.len) : (index += 1) {
+        const arg = argv[index];
+        if (std.mem.eql(u8, arg, "--filter")) {
+            index += 1;
+            if (index == argv.len) return error.MissingFilter;
+            filter = argv[index];
+        } else {
+            return error.UnknownArgument;
+        }
+    }
+
+    var bench: bench_harness.Harness = .init(init.gpa, init.io);
+    try bench_harness.printHeader(out);
+    for (entries) |entry| {
+        if (filter.len > 0 and std.mem.find(u8, entry.name, filter) == null) continue;
+        const result = try entry.run(&bench);
+        try bench_harness.printRow(out, .{ .name = entry.name, .result = result });
+        try out.flush();
+    }
+}

@@ -8,6 +8,8 @@ zls = "0.17"
 build = "bs build"
 test = "bs build test"
 test-unit = "bs build test-unit"
+# bs builds a debug-mode binary, which measures the wrong thing.
+bench = "zig build bench"
 lint = "ziglint"
 
 [tasks.check]

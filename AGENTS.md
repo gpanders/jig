@@ -45,6 +45,12 @@ mise run check
 - Avoid fixed sleeps in tests. Wait on an `std.Io.Event` or poll the completion condition with a short interval and generous deadline. Make debounce and hold timers injectable so plumbing tests do not wait real wall time, while keeping a short timed test for the timer path.
 - Keep OOM and stress tests small. `std.testing.allocator` records a stack trace on every allocation, so use the smallest memory limit or input size that exercises the behavior.
 
+## Benchmarks
+
+- `mise run bench` runs every benchmark in `bench/`. Run some of them with `-Dfilter="<text>"`.
+- A benchmark is a release build unless you pass `-Doptimize` or `--release`. It prints the CPU time of one iteration and what one iteration allocated. The task uses `zig build` because `bs` builds a debug-mode binary.
+- Tests that bound memory use `CountingAllocator` (`src/CountingAllocator.zig`), as the tests named "holds at most" do.
+
 ## Concurrency
 
 - Give shared conversation state one writer. Route updates from other tasks through that owner.

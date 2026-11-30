@@ -145,6 +145,32 @@ pub fn build(b: *std.Build) void {
         addFileInputs(b, run_unit, dir);
     }
     unit_step.dependOn(&run_unit.step);
+
+    // A benchmark build is a release build unless the caller chose an
+    // optimization mode: a debug build measures the wrong thing.
+    const chose_mode = b.user_input_options.get("optimize") != null or b.graph.release_mode != .off;
+    const bench_optimize: std.builtin.Optimize = if (chose_mode) optimize else .fast;
+    const bench_module = b.createModule(.{
+        .root_source_file = b.path("bench.zig"),
+        .target = target,
+        .optimize = bench_optimize,
+        .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
+    });
+    for ([_]*std.Build.Module{ bench_module, test_module }) |module| {
+        module.addImport("build_options", build_options_mod);
+        module.addImport("lua_c", lua_c_mod);
+        module.linkLibrary(lua_library);
+        module.addImport("mbedtls_c", mbedtls_build.headers);
+        module.linkLibrary(mbedtls_build.library);
+    }
+    const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = bench_module });
+    const run_bench = b.addRunArtifact(bench_exe);
+    run_bench.setCwd(b.path("."));
+    if (b.option([]const u8, "filter", "Run only the benchmarks whose name holds this text")) |filter| {
+        run_bench.addArgs(&.{ "--filter", filter });
+    }
+    run_bench.addPassthruArgs();
+    b.step("bench", "Run the benchmarks").dependOn(&run_bench.step);
 }
 
 /// Registers every file under `dir` as a `run` input and marks each directory
