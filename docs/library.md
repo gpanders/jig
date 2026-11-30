@@ -5,6 +5,7 @@ Extensions get files, paths, commands and hashes from tables under `jig`. Each f
 ## Paths and errors
 
 - A relative path starts at the directory where Jig started. This directory does not change while Jig runs.
+- For paths that start at an agent's working directory, use `ctx.fs` and `ctx.exec` (see [Callback context](tools-and-hooks.md#callback-context)). They have the same functions and options as `jig.fs` and `jig.exec`.
 - I/O and command failures return `nil` and an error such as `"notes.txt: file not found"` instead of raising. Invalid argument types or values raise. `jig.fs.lines` also raises during iteration if a line exceeds 64 MiB or reading fails. `jig.crypto.randomuuid` and `jig.crypto.randombytes` raise if the system random source fails.
 - The library runs outside the sandbox. The sandbox limits the agent, not user extensions.
 - `loadfile` and `dofile` resolve relative paths against the same directory, enforce the 64 MiB read limit, require a non-empty path (never reading standard input), and accept text chunks only (mode `"t"`).
@@ -72,7 +73,7 @@ jig.exec({ "/bin/sh", "-c", "ls | wc -l" })
 - `argv` is the program and its arguments. Jig does not use a shell. To run a shell command, run the shell.
 - The result is `{ ok, code, signal, timed_out, stdout, stderr }`. `ok` is true when the command exits with code 0 and does not time out.
 - A command ended by a signal sets `signal` to the signal's name, such as `"SIGKILL"`, and sets `code` to -1.
-- `cwd` is relative to Jig's working directory. The command runs there when `cwd` is omitted.
+- A relative `cwd` starts at the directory where Jig started. The command runs there when `cwd` is omitted.
 - `env` changes Jig's environment for the command. Set a key to `false` to unset it. `clear_env = true` starts from an empty environment.
 - `stdin` is written to standard input. Standard input is empty when omitted.
 - `stdout = false` or `stderr = false` discards that output.

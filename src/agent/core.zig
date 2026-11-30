@@ -575,6 +575,13 @@ pub const Core = struct {
         };
     }
 
+    /// A copy of the root agent's working directory, from any task.
+    pub fn rootCwd(self: *Core, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        return arena.dupe(u8, self.tree.root.place.cwd);
+    }
+
     pub const Chosen = struct { entry: *const models.Entry, name: []const u8, selection: Selection };
 
     /// The selection of `session`, from any task.

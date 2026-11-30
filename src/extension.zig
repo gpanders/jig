@@ -260,7 +260,7 @@ pub const Host = struct {
     /// Reads or updates the active model and thinking level. Safe from any task.
     pub const Selector = struct {
         ctx: *anyopaque,
-        get: *const fn (ctx: *anyopaque) Current,
+        get: *const fn (ctx: *anyopaque, arena: Allocator) Current,
         /// Selects for the agent with the id `agent`.
         set: *const fn (ctx: *anyopaque, agent: []const u8, model: ?[]const u8, level: ?models.Level) Error!void,
 
@@ -269,6 +269,8 @@ pub const Host = struct {
             model: []const u8,
             level: models.Level,
             reasons: bool = true,
+            /// The root agent's working directory, in the arena. Empty when unknown.
+            cwd: []const u8 = "",
         };
 
         pub const Error = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
@@ -334,7 +336,7 @@ pub const Host = struct {
 
     /// The root session's selection. Empty before a session runs.
     fn current(self: *const Host) Selector.Current {
-        if (self.selector) |selector| return selector.get(selector.ctx);
+        if (self.selector) |selector| return selector.get(selector.ctx, @constCast(self).jobArena());
         return .{ .model = "", .level = models.default_level, .reasons = false };
     }
 
@@ -452,6 +454,11 @@ pub const Host = struct {
         c.lua_setfield(state, -2, "__newindex");
         _ = c.lua_setmetatable(state, -2);
         c.lua_setglobal(state, "jig");
+        c.lua_createtable(state, 0, 1);
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, ctxIndex, 1);
+        c.lua_setfield(state, -2, "__index");
+        c.lua_setfield(state, c.LUA_REGISTRYINDEX, ctx_meta);
     }
 
     /// Where jig keeps things, for `jig.paths`. A place that is null is nil.
@@ -2168,11 +2175,50 @@ fn renderBase(ctx: tools.RenderContext) tools.Context.Metadata {
     return .{ .cwd = if (ctx.cwd.len > 0) ctx.cwd else null, .session = ctx.session };
 }
 
+const ctx_meta = "jig.ctx";
+
+/// `ctx.fs` and `ctx.exec`, made on first use, which start at `ctx.cwd`.
+fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    if (c.lua_type(state, 2) != c.LUA_TSTRING) return 0;
+    const key = lua.string(state, 2).?;
+    const is_fs = std.mem.eql(u8, key, "fs");
+    if (!is_fs and !std.mem.eql(u8, key, "exec")) return 0;
+    lua.pushString(state, "cwd");
+    if (c.lua_rawget(state, 1) != c.LUA_TSTRING) return 0;
+    const cwd = c.lua_gettop(state);
+    const host = Host.of(state);
+    if (is_fs) {
+        c.lua_createtable(state, 0, library.fs_functions.len);
+        inline for (library.fs_functions) |entry| {
+            c.lua_pushlightuserdata(state, host);
+            c.lua_pushvalue(state, cwd);
+            c.lua_pushcclosure(state, entry[1], 2);
+            c.lua_setfield(state, -2, entry[0]);
+        }
+    } else {
+        c.lua_pushlightuserdata(state, host);
+        c.lua_pushvalue(state, cwd);
+        c.lua_pushcclosure(state, library.exec, 2);
+    }
+    c.lua_pushvalue(state, 2);
+    c.lua_pushvalue(state, -2);
+    c.lua_rawset(state, 1);
+    return 1;
+}
+
 /// Pushes the common hook context to the top of the stack.
 fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: c_int) void {
     c.lua_createtable(state, 0, 7 + more);
+    _ = c.lua_getfield(state, c.LUA_REGISTRYINDEX, ctx_meta);
+    _ = c.lua_setmetatable(state, -2);
     pushNow(state, @intCast(@divTrunc(Io.Clock.real.now(host.io).nanoseconds, std.time.ns_per_ms)));
-    setString(state, "cwd", run.cwd orelse host.cwd);
+    var current: ?Host.Selector.Current = null;
+    const cwd = run.cwd orelse cwd: {
+        current = host.current();
+        break :cwd if (current.?.cwd.len > 0) current.?.cwd else host.cwd;
+    };
+    setString(state, "cwd", cwd);
     const session = run.session orelse "";
     if (session.len > 0) setString(state, "session", session);
     c.lua_pushlightuserdata(state, @constCast(host));
@@ -2191,13 +2237,13 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
         return;
     }
 
-    const current = host.current();
-    if (current.model.len > 0) {
-        setString(state, "model", current.model);
+    const now = current orelse host.current();
+    if (now.model.len > 0) {
+        setString(state, "model", now.model);
     }
 
-    if (current.reasons) {
-        setString(state, "thinking", @tagName(current.level));
+    if (now.reasons) {
+        setString(state, "thinking", @tagName(now.level));
     }
 }
 
@@ -5632,7 +5678,7 @@ test "ctx.select selects for the agent of the ctx" {
 
         const Self = @This();
 
-        fn get(_: *anyopaque) Host.Selector.Current {
+        fn get(_: *anyopaque, _: Allocator) Host.Selector.Current {
             return .{ .model = "cloud/big", .level = .medium };
         }
 
@@ -6379,7 +6425,7 @@ test "callbacks receive context with time, cwd, session and model" {
     defer t.deinit();
     t.host.cwd = "/start";
     const Chooser = struct {
-        fn get(_: *anyopaque) Host.Selector.Current {
+        fn get(_: *anyopaque, _: Allocator) Host.Selector.Current {
             return .{ .model = "cloud/big", .level = .high, .reasons = true };
         }
         fn set(_: *anyopaque, _: []const u8, _: ?[]const u8, _: ?models.Level) Host.Selector.Error!void {}
@@ -6421,6 +6467,44 @@ test "callbacks receive context with time, cwd, session and model" {
         \\end
         \\assert(seen.renderresult == "/work s1 true cloud/big high", tostring(seen.renderresult))
     , "=test");
+}
+
+test "ctx.fs and ctx.exec start at ctx.cwd while jig.fs starts at the core's directory" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    t.host.cwd = t.dir.root;
+    const arena = t.dir.arena();
+    const Root = struct {
+        const Self = @This();
+        cwd: []const u8,
+        fn get(ctx: *anyopaque, _: Allocator) Host.Selector.Current {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return .{ .model = "", .level = .high, .reasons = false, .cwd = self.cwd };
+        }
+        fn set(_: *anyopaque, _: []const u8, _: ?[]const u8, _: ?models.Level) Host.Selector.Error!void {}
+    };
+    var root: Root = .{ .cwd = try Io.Dir.path.join(arena, &.{ t.dir.root, "root" }) };
+    t.host.selector = .{ .ctx = &root, .get = Root.get, .set = Root.set };
+    try t.loadClean(
+        \\for _, name in ipairs({ "agent", "root" }) do
+        \\  assert(jig.fs.mkdir(name))
+        \\  assert(jig.fs.write(name .. "/x", name))
+        \\end
+        \\assert(jig.fs.write("x", "core"))
+        \\jig.tool { name = "look", execute = function(ctx)
+        \\  local dir = ctx.exec({ "pwd" }).stdout:match("([^/]*)\n$")
+        \\  return table.concat({ ctx.fs.read("x"), jig.fs.read("x"), dir }, " ")
+        \\end }
+        \\jig.action { name = "look", label = "Look", execute = function(ctx)
+        \\  seen = ctx.fs.read("x") .. " " .. ctx.cwd:match("[^/]*$")
+        \\end }
+    );
+    t.dir.metadata = .{ .cwd = try Io.Dir.path.join(arena, &.{ t.dir.root, "agent" }) };
+    try testing.expectEqualStrings("agent core agent", t.call("look", "{}").text);
+    const caller = t.host.caller();
+    try callAction(&t, caller.lookup.?(caller.ctx, "look").?, "");
+    try t.loadClean("assert(seen == 'root root', seen)");
 }
 
 test "ctx.agent is a copy of the agent of the call" {

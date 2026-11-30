@@ -455,10 +455,15 @@ fn credentialsFor(
     return .{ .credentials = credentials, .notice = notice };
 }
 
-fn currentOf(ctx: *anyopaque) extension.Host.Selector.Current {
+fn currentOf(ctx: *anyopaque, arena: std.mem.Allocator) extension.Host.Selector.Current {
     const core: *Core = @ptrCast(@alignCast(ctx));
     const selected = core.current();
-    return .{ .model = selected.model, .level = selected.level, .reasons = selected.reasons };
+    return .{
+        .model = selected.model,
+        .level = selected.level,
+        .reasons = selected.reasons,
+        .cwd = core.rootCwd(arena) catch "",
+    };
 }
 
 const SessionEnv = struct {

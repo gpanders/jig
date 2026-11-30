@@ -76,7 +76,9 @@ Callbacks invoked by Jig receive a context table `ctx` as their first argument (
 | Field | Available in | Description |
 | --- | --- | --- |
 | `ctx.now` | All callbacks | Current Unix time in seconds (with fraction). |
-| `ctx.cwd` | All callbacks | Working directory of the agent that runs. Outside a run, the directory where jig started. |
+| `ctx.cwd` | All callbacks | Working directory of the agent that runs. Outside a run, the root agent's working directory. |
+| `ctx.fs` | All callbacks | The functions of `jig.fs`. A relative path starts at `ctx.cwd`. `jig.fs.path` is only on `jig.fs`. |
+| `ctx.exec(argv, options)` | All callbacks | `jig.exec`, which runs in `ctx.cwd` by default. A relative `cwd` option starts at `ctx.cwd`. |
 | `ctx.session` | All callbacks | Session ID of the agent that runs. `nil` outside a run or with `--no-session`. |
 | `ctx.model` | All callbacks | Active model as `provider/name`. Subagents report their own model. Outside a run, reports the selected model. |
 | `ctx.thinking` | All callbacks | Active thinking level for `ctx.model`, or `nil` if the model does not support thinking. |

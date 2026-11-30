@@ -85,13 +85,19 @@ fn checkStrings(state: State, arena: std.mem.Allocator, first: c_int) [][]const 
 const Dir = std.Io.Dir;
 const Permissions = std.Io.File.Permissions;
 
-/// `path` from the working directory of the session.
+/// The directory where relative paths start: the second upvalue when the
+/// function has one, such as a function of `ctx.fs`, or else the core's.
+fn baseOf(state: State) []const u8 {
+    const at = c.lua_upvalueindex(2);
+    return if (c.lua_type(state, at) == c.LUA_TSTRING) lua.string(state, at).? else Host.of(state).cwd;
+}
+
 fn fromCwd(state: State, path: []const u8) []const u8 {
-    const host = Host.of(state);
-    if (path.len == 0 or Dir.path.isAbsolute(path) or host.cwd.len == 0) {
+    const base = baseOf(state);
+    if (path.len == 0 or Dir.path.isAbsolute(path) or base.len == 0) {
         return path;
     }
-    return Dir.path.join(host.jobArena(), &.{ host.cwd, path }) catch outOfMemory(state);
+    return Dir.path.join(Host.of(state).jobArena(), &.{ base, path }) catch outOfMemory(state);
 }
 
 /// Returns `nil, "<subject>: <reason>"`, where the reason is the name of `err` in words.
@@ -691,7 +697,7 @@ pub fn exec(state_or_null: ?State) callconv(.c) c_int {
     warnUnknownOptions(state, 2);
     const cwd_at = option(state, 2, "cwd");
     const cwd = if (c.lua_type(state, cwd_at) <= c.LUA_TNIL)
-        host.cwd
+        arena.dupe(u8, baseOf(state)) catch outOfMemory(state)
     else
         arena.dupe(u8, fromCwd(state, checkString(state, cwd_at))) catch outOfMemory(state);
     c.lua_settop(state, cwd_at - 1);
