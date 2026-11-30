@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const vaxis = @import("vaxis");
 
 const Core = @import("agent/core.zig").Core;
+const Place = @import("agent/Place.zig");
 const Connection = @import("agent/connection.zig").Connection;
 const actions = @import("ui/actions.zig");
 const ui_status = @import("ui/status.zig");
@@ -463,22 +464,32 @@ const SessionEnv = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     environ: *const std.process.Environ.Map,
-    host: ?*extension.Host,
     limits: ?*sandbox.Sandbox,
     policies: ?*shims.Policies,
+    /// The prompt of the place where jig starts. The places that `build`
+    /// makes copy it.
     prompt_source: *system_prompt.Source,
-    agent_kinds: *tools.agent.Agents,
     skill_specs: []const []const u8,
     /// Where agent files are, highest priority first.
     agent_dirs: []const []const u8,
     /// The agents that `init.lua` set.
     agent_settings: []const agents.Named,
     fake: *providers.fake.Fake,
+    /// The process working directory, in `arena`.
+    cwd: []const u8,
     arena: std.heap.ArenaAllocator,
-    agents_arena: std.heap.ArenaAllocator,
+    built: std.ArrayList(*Built) = .empty,
+
+    const Built = struct {
+        place: Place,
+        source: system_prompt.Source,
+        kinds: tools.agent.Agents,
+        arena: std.heap.ArenaAllocator,
+    };
 
     fn deinit(self: *SessionEnv) void {
-        self.agents_arena.deinit();
+        std.debug.assert(self.built.items.len == 0);
+        self.built.deinit(self.gpa);
         self.arena.deinit();
         self.* = undefined;
     }
@@ -487,12 +498,68 @@ const SessionEnv = struct {
         return .{ .ctx = self, .changed = changed };
     }
 
+    fn builder(self: *SessionEnv) Place.Builder {
+        return .{ .ctx = self, .build = build, .free = free };
+    }
+
     fn dupeStrings(arena: std.mem.Allocator, list: []const []const u8) ![]const []const u8 {
         const out = try arena.alloc([]const u8, list.len);
         for (list, out) |item, *dst| dst.* = try arena.dupe(u8, item);
         return out;
     }
 
+    /// Reads the skills and agents of `cwd`.
+    fn build(ctx: *anyopaque, cwd: []const u8) anyerror!*Place {
+        const self: *SessionEnv = @ptrCast(@alignCast(ctx));
+        try self.built.ensureUnusedCapacity(self.gpa, 1);
+        const built = try self.gpa.create(Built);
+        errdefer self.gpa.destroy(built);
+        built.arena = .init(self.gpa);
+        errdefer built.arena.deinit();
+        const arena = built.arena.allocator();
+
+        const owned_cwd = try arena.dupe(u8, cwd);
+        var read: std.EnumSet(Core.Problem.Source) = .empty;
+        var problems: std.ArrayList(Core.Problem) = .empty;
+        const found = try findAgents(arena, self.io, self.environ, owned_cwd, self.agent_dirs, self.agent_settings);
+        read.insert(.agents);
+        for (found.notices) |text| try problems.append(arena, .{ .source = .agents, .text = text });
+        const skill_dirs = try resources.expand(arena, self.environ, owned_cwd, self.skill_specs);
+        const skill_found = try skills.find(arena, self.io, self.prompt_source.skill_cache, skill_dirs);
+        read.insert(.skills);
+        for (skill_found.notices) |text| try problems.append(arena, .{ .source = .skills, .text = text });
+
+        built.source = self.prompt_source.*;
+        built.source.cwd = owned_cwd;
+        built.source.skills = skill_dirs;
+        built.source.agents = try agents.section(arena, found.definitions);
+        built.source.sandbox = try arena.dupe(u8, self.prompt_source.sandbox);
+        built.kinds = .{ .definitions = found.definitions, .root_agent = found.root };
+        const root = found.root;
+        built.place = .{
+            .cwd = owned_cwd,
+            .prompt = &built.source,
+            .agents = &built.kinds,
+            .read = read,
+            .problems = problems.items,
+            .model = root.model,
+            .level = root.thinking,
+        };
+        self.built.appendAssumeCapacity(built);
+        return &built.place;
+    }
+
+    fn free(ctx: *anyopaque, place: *Place) void {
+        const self: *SessionEnv = @ptrCast(@alignCast(ctx));
+        const built: *Built = @fieldParentPtr("place", place);
+        const index = std.mem.findScalar(*Built, self.built.items, built).?;
+        _ = self.built.swapRemove(index);
+        built.arena.deinit();
+        self.gpa.destroy(built);
+    }
+
+    /// Points the process-wide sandbox, shims and working directory at
+    /// `new_cwd`.
     fn changed(
         ctx: *anyopaque,
         _: []const u8,
@@ -500,41 +567,14 @@ const SessionEnv = struct {
         spill_path: ?[]const u8,
     ) anyerror!Core.SessionChange.Changed {
         const self: *SessionEnv = @ptrCast(@alignCast(ctx));
-        const cwd_changed = new_cwd.len > 0 and !std.mem.eql(u8, new_cwd, self.prompt_source.cwd);
+        const cwd_changed = new_cwd.len > 0 and !std.mem.eql(u8, new_cwd, self.cwd);
         var next_arena: std.heap.ArenaAllocator = .init(self.gpa);
         errdefer next_arena.deinit();
         const arena = next_arena.allocator();
 
-        const owned_cwd = try arena.dupe(u8, if (new_cwd.len > 0) new_cwd else self.prompt_source.cwd);
-        const owned_skills = if (cwd_changed)
-            try resources.expand(arena, self.environ, owned_cwd, self.skill_specs)
-        else
-            try dupeStrings(arena, self.prompt_source.skills);
+        const owned_cwd = try arena.dupe(u8, if (new_cwd.len > 0) new_cwd else self.cwd);
         var read: std.EnumSet(Core.Problem.Source) = .empty;
         var problems: std.ArrayList(Core.Problem) = .empty;
-
-        var next_agents_arena: ?std.heap.ArenaAllocator = null;
-        errdefer if (next_agents_arena) |*a| a.deinit();
-        var next_agents_text: []const u8 = "";
-        var next_agents: ?agents.Found = null;
-        if (cwd_changed) {
-            next_agents_arena = .init(self.gpa);
-            const agents_alloc = next_agents_arena.?.allocator();
-            const found = try findAgents(
-                agents_alloc,
-                self.io,
-                self.environ,
-                owned_cwd,
-                self.agent_dirs,
-                self.agent_settings,
-            );
-            next_agents_text = try agents.section(arena, found.definitions);
-            next_agents = found;
-            read.insert(.agents);
-            for (found.notices) |text| try problems.append(arena, .{ .source = .agents, .text = text });
-        } else {
-            next_agents_text = try arena.dupe(u8, self.prompt_source.agents);
-        }
 
         var next_policy: ?sandbox.Policy = null;
         var next_places: sandbox.Places = undefined;
@@ -564,12 +604,6 @@ const SessionEnv = struct {
         };
 
         if (cwd_changed) {
-            const found = try skills.find(arena, self.io, self.prompt_source.skill_cache, owned_skills);
-            read.insert(.skills);
-            for (found.notices) |text| try problems.append(arena, .{ .source = .skills, .text = text });
-        }
-
-        if (cwd_changed) {
             const dir = try std.Io.Dir.cwd().openDir(self.io, owned_cwd, .{});
             defer dir.close(self.io);
             try std.process.setCurrentDir(self.io, dir);
@@ -583,25 +617,18 @@ const SessionEnv = struct {
             if (self.policies) |policies| {
                 policies.update(next_places, policy);
             }
+            // The sandbox is the same for every place until each place has one.
             self.prompt_source.sandbox = next_sandbox_desc;
+            for (self.built.items) |built| {
+                built.source.sandbox = try built.arena.allocator().dupe(u8, next_sandbox_desc);
+            }
         };
-        self.prompt_source.cwd = owned_cwd;
-        self.prompt_source.skills = owned_skills;
-        self.prompt_source.agents = next_agents_text;
-        if (next_agents) |found| {
-            self.agent_kinds.definitions = found.definitions;
-            self.agent_kinds.root_agent = found.root;
-        }
         self.fake.cwd = owned_cwd;
+        self.cwd = owned_cwd;
 
-        if (next_agents_arena) |next| {
-            self.agents_arena.deinit();
-            self.agents_arena = next;
-        }
         self.arena.deinit();
         self.arena = next_arena;
-        const root = if (next_agents) |found| found.root else return .{ .read = read, .problems = problems.items };
-        return .{ .read = read, .problems = problems.items, .model = root.model, .level = root.thinking };
+        return .{ .read = read, .problems = problems.items };
     }
 };
 
@@ -1361,17 +1388,15 @@ pub fn main(init: std.process.Init) !void {
         .gpa = gpa,
         .io = io,
         .environ = init.environ_map,
-        .host = host,
         .limits = if (limits) |*found| found else null,
         .policies = if (shim_set) |set| @ptrCast(@alignCast(set.decider.ctx)) else null,
         .prompt_source = &prompt_source,
-        .agent_kinds = &agent_kinds,
         .skill_specs = settings.resources.skills,
         .agent_dirs = agent_dirs,
         .agent_settings = settings.agents,
         .fake = &fake,
+        .cwd = cwd,
         .arena = .init(gpa),
-        .agents_arena = .init(gpa),
     };
     defer session_env.deinit();
     var table: std.ArrayList(Core.NamedProvider) = .empty;
@@ -1424,6 +1449,7 @@ pub fn main(init: std.process.Init) !void {
         .sessions_root = sessions_root,
         .session_id = session_id,
         .on_session = session_env.hook(),
+        .places = session_env.builder(),
         .journal = session_file,
         .history = if (earlier) |earlier_session| earlier_session.history else &.{},
         .used = if (earlier) |earlier_session| earlier_session.used else .{},
@@ -2031,6 +2057,7 @@ const CoreSetup = struct {
     sessions_root: ?[]const u8 = null,
     session_id: []const u8,
     on_session: ?Core.SessionChange = null,
+    places: ?Place.Builder = null,
     journal: ?*journal.Journal,
     history: []Message,
     used: models.Used,
@@ -2070,6 +2097,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .sessions_root = options.sessions_root,
         .session_id = options.session_id,
         .on_session = options.on_session,
+        .places = options.places,
         .journal = options.journal,
         .session_dir = options.session_dir,
         .spill = options.spill,
@@ -3660,20 +3688,10 @@ test "loadSettings writes init.lua errors" {
     try testing.expectEqualStrings("init.lua:2: stop here\n", err.written());
 }
 
-test "a session change to another directory gives its problems and the default agent's model" {
+test "a place has the problems, skills, agents and default model of its directory" {
     var temp = try tools.TestDir.init();
     defer temp.deinit();
     const io = testing.io;
-    var orig_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const orig_cwd = orig_buf[0..try std.Io.Dir.cwd().realPath(io, &orig_buf)];
-    defer {
-        if (std.Io.Dir.cwd().openDir(io, orig_cwd, .{})) |dir| {
-            defer dir.close(io);
-            // ziglint-ignore: Z026
-            std.process.setCurrentDir(io, dir) catch {};
-        } else |_| {}
-    }
-
     const dir_a = try std.Io.Dir.path.join(temp.arena(), &.{ temp.root, "proj_a" });
     const dir_b = try std.Io.Dir.path.join(temp.arena(), &.{ temp.root, "proj_b" });
     try temp.tmp.dir.createDirPath(io, "proj_a");
@@ -3687,6 +3705,13 @@ test "a session change to another directory gives its problems and the default a
         \\---
     );
     _ = try temp.write("proj_b/.jig/agents/bare.md", "Help out.");
+    _ = try temp.write("proj_b/.jig/agents/helper.md",
+        \\---
+        \\name: helper
+        \\description: Helper subagent
+        \\---
+        \\Help out.
+    );
     const skill = "---\nname: zig\ndescription: Zig.\n---\n";
     _ = try temp.write("proj_b/.jig/skills/zig/SKILL.md", skill);
     _ = try temp.write("proj_b/.agents/skills/zig/SKILL.md", skill);
@@ -3702,108 +3727,41 @@ test "a session change to another directory gives its problems and the default a
         .context_cache = &context_cache,
         .skill_cache = &skill_cache,
     };
-    var agent_kinds: tools.agent.Agents = .{ .definitions = &.{} };
     var fake: providers.fake.Fake = .{ .io = io, .cwd = dir_a };
     var session_env: SessionEnv = .{
         .gpa = testing.allocator,
         .io = io,
         .environ = &env_map,
-        .host = null,
         .limits = null,
         .policies = null,
         .prompt_source = &prompt_source,
-        .agent_kinds = &agent_kinds,
         .skill_specs = &.{ ".jig/skills", ".agents/skills" },
         .agent_dirs = &.{".jig/agents"},
         .agent_settings = &.{},
         .fake = &fake,
-        .arena = .init(testing.allocator),
-        .agents_arena = .init(testing.allocator),
-    };
-    defer session_env.deinit();
-
-    const moved = try SessionEnv.changed(&session_env, "s1", dir_b, null);
-    try testing.expect(moved.read.eql(.initMany(&.{ .agents, .skills })));
-    try testing.expectEqual(2, moved.problems.len);
-    try testing.expectEqual(.agents, moved.problems[0].source);
-    try testing.expect(std.mem.find(u8, moved.problems[0].text, "bare") != null);
-    try testing.expectEqual(.skills, moved.problems[1].source);
-    try testing.expect(std.mem.startsWith(u8, moved.problems[1].text, "the skill zig is in more than one place"));
-    try testing.expectEqualStrings("fake/narrow", moved.model.?);
-    try testing.expectEqual(.low, moved.level.?);
-
-    const stayed = try SessionEnv.changed(&session_env, "s2", dir_b, null);
-    try testing.expect(stayed.read.eql(.empty));
-    try testing.expectEqual(0, stayed.problems.len);
-    try testing.expectEqual(null, stayed.model);
-}
-
-test "SessionEnv keeps subagent definitions alive across a second same-cwd session switch" {
-    var temp = try tools.TestDir.init();
-    defer temp.deinit();
-    const io = testing.io;
-    var orig_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const orig_cwd = orig_buf[0..try std.Io.Dir.cwd().realPath(io, &orig_buf)];
-    defer {
-        if (std.Io.Dir.cwd().openDir(io, orig_cwd, .{})) |dir| {
-            defer dir.close(io);
-            // ziglint-ignore: Z026
-            std.process.setCurrentDir(io, dir) catch {};
-        } else |_| {}
-    }
-
-    const dir_a = try std.Io.Dir.path.join(temp.arena(), &.{ temp.root, "proj_a" });
-    const dir_b = try std.Io.Dir.path.join(temp.arena(), &.{ temp.root, "proj_b" });
-    try temp.tmp.dir.createDirPath(io, "proj_a");
-    try temp.tmp.dir.createDirPath(io, "proj_b/.jig/agents");
-    _ = try temp.write("proj_b/.jig/agents/helper.md",
-        \\---
-        \\name: helper
-        \\description: Helper subagent
-        \\---
-        \\Help out.
-    );
-
-    var env_map: std.process.Environ.Map = .init(temp.arena());
-    var context_cache: FileCache = .{ .gpa = testing.allocator };
-    defer context_cache.deinit();
-    var skill_cache: FileCache = .{ .gpa = testing.allocator };
-    defer skill_cache.deinit();
-    var prompt_source: system_prompt.Source = .{
-        .io = io,
         .cwd = dir_a,
-        .context_cache = &context_cache,
-        .skill_cache = &skill_cache,
-    };
-    var agent_kinds: tools.agent.Agents = .{ .definitions = &.{} };
-    var fake: providers.fake.Fake = .{ .io = io, .cwd = dir_a };
-    var session_env: SessionEnv = .{
-        .gpa = testing.allocator,
-        .io = io,
-        .environ = &env_map,
-        .host = null,
-        .limits = null,
-        .policies = null,
-        .prompt_source = &prompt_source,
-        .agent_kinds = &agent_kinds,
-        .skill_specs = &.{},
-        .agent_dirs = &.{".jig/agents"},
-        .agent_settings = &.{},
-        .fake = &fake,
         .arena = .init(testing.allocator),
-        .agents_arena = .init(testing.allocator),
     };
     defer session_env.deinit();
+    const places = session_env.builder();
 
-    _ = try SessionEnv.changed(&session_env, "s1", dir_b, null);
-    const first_helper = for (agent_kinds.definitions) |def| {
-        if (std.mem.eql(u8, def.name, "helper")) break def;
-    } else return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("Helper subagent", first_helper.description);
+    const b = try places.build(places.ctx, dir_b);
+    defer places.free(places.ctx, b);
+    try testing.expectEqualStrings(dir_b, b.cwd);
+    try testing.expectEqualStrings(dir_b, b.prompt.?.cwd);
+    try testing.expect(b.read.eql(.initMany(&.{ .agents, .skills })));
+    try testing.expectEqual(2, b.problems.len);
+    try testing.expectEqual(.agents, b.problems[0].source);
+    try testing.expect(std.mem.find(u8, b.problems[0].text, "bare") != null);
+    try testing.expectEqual(.skills, b.problems[1].source);
+    try testing.expect(std.mem.startsWith(u8, b.problems[1].text, "the skill zig is in more than one place"));
+    try testing.expectEqualStrings("fake/narrow", b.model.?);
+    try testing.expectEqual(.low, b.level.?);
+    try testing.expectEqualStrings("Helper subagent", b.agents.?.find("helper").?.description);
 
-    _ = try SessionEnv.changed(&session_env, "s2", dir_b, null);
-    const second_helper = for (agent_kinds.definitions) |def| {
-        if (std.mem.eql(u8, def.name, "helper")) break def;
-    } else return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("Helper subagent", second_helper.description);
+    const a = try places.build(places.ctx, dir_a);
+    defer places.free(places.ctx, a);
+    try testing.expectEqual(0, a.problems.len);
+    try testing.expectEqual(null, a.agents.?.find("helper"));
+    try testing.expectEqual(null, a.model);
 }

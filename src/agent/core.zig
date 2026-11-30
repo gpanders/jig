@@ -27,6 +27,7 @@ const journal = @import("../journal.zig");
 const compaction = @import("../compaction.zig");
 const agents = @import("../agents.zig");
 const FileCache = @import("../FileCache.zig");
+const Place = @import("Place.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
 pub const ClientSink = protocol.Sink(protocol.Message, .blocking);
@@ -52,9 +53,13 @@ pub const Core = struct {
     jobs: ?*Jobs,
     providers: []const NamedProvider,
     base_prompt: []const u8,
-    prompt: ?*const system_prompt.Source,
     registry: *const Registry,
-    agents: ?*const tools.agent.Agents,
+    /// The place of the directory where the core starts.
+    first_place: Place,
+    /// The places that `place_builder` made.
+    places: std.ArrayList(*Place) = .empty,
+    places_lock: std.Io.Mutex = .init,
+    place_builder: ?Place.Builder,
     problems: []const Problem,
     startup_events: []const Notice,
     /// The loop changes it, `full_names` and the selections of `sessions`
@@ -265,6 +270,10 @@ pub const Core = struct {
         /// The agents that sessions run. Null runs the built-in agent alone.
         /// Must outlive the core.
         agents: ?*const tools.agent.Agents = null,
+        /// Makes the places of directories other than `cwd`, whose place
+        /// holds `prompt` and `agents`. Null gives every directory the
+        /// place of `cwd`.
+        places: ?Place.Builder = null,
         /// The models a UI can select. Must outlive the core.
         models: []const models.Entry,
         /// The index in `models` of the model to start with. Its provider
@@ -387,10 +396,6 @@ pub const Core = struct {
             /// The problems of the sources in `read`, which replace their
             /// earlier problems. Valid until the next change.
             problems: []const Problem = &.{},
-            /// The default agent's model and level in the new directory,
-            /// for a session that has no selection.
-            model: ?[]const u8 = null,
-            level: ?models.Level = null,
         };
     };
 
@@ -469,6 +474,8 @@ pub const Core = struct {
         errdefer gpa.free(sid);
         const owned_cwd = try gpa.dupe(u8, options.cwd);
         errdefer gpa.free(owned_cwd);
+        const place_cwd = try gpa.dupe(u8, options.cwd);
+        errdefer gpa.free(place_cwd);
         var sessions: std.ArrayList(*Session) = try .initCapacity(gpa, 1);
         errdefer sessions.deinit(gpa);
         self.* = .{
@@ -481,9 +488,14 @@ pub const Core = struct {
             .problems = options.problems,
             .startup_events = options.events,
             .base_prompt = options.base_prompt,
-            .prompt = options.prompt,
             .registry = options.registry,
-            .agents = options.agents,
+            .first_place = .{
+                .cwd = place_cwd,
+                .prompt = options.prompt,
+                .agents = options.agents,
+                .users = 1,
+            },
+            .place_builder = options.places,
             .models = options.models,
             .full_names = full_names,
             .own_names = full_names,
@@ -497,6 +509,7 @@ pub const Core = struct {
             .root = .{
                 .core = self,
                 .id = sid,
+                .place = &self.first_place,
                 .history = .fromOwnedSlice(options.history),
                 .session_file = options.journal,
                 .seen = .init(gpa, owned_cwd),
@@ -640,6 +653,56 @@ pub const Core = struct {
 
     /// The session of the agent with the id `agent`. The caller holds
     /// `status_lock`.
+    /// The place of `cwd`, with one more user. `leave` drops the user.
+    pub fn placeFor(self: *Core, cwd: []const u8) !*Place {
+        self.places_lock.lockUncancelable(self.io);
+        defer self.places_lock.unlock(self.io);
+        const found = for (self.places.items) |place| {
+            if (std.mem.eql(u8, place.cwd, cwd)) break place;
+        } else if (self.place_builder == null or std.mem.eql(u8, self.first_place.cwd, cwd))
+            &self.first_place
+        else blk: {
+            const builder = self.place_builder.?;
+            try self.places.ensureUnusedCapacity(self.gpa, 1);
+            const made = try builder.build(builder.ctx, cwd);
+            self.places.appendAssumeCapacity(made);
+            break :blk made;
+        };
+        found.users += 1;
+        return found;
+    }
+
+    /// Adds a user to `place`, which has one already.
+    pub fn enter(self: *Core, place: *Place) void {
+        self.places_lock.lockUncancelable(self.io);
+        defer self.places_lock.unlock(self.io);
+        std.debug.assert(place.users > 0);
+        place.users += 1;
+    }
+
+    /// Drops a user of `place` and frees it when it has none.
+    pub fn leave(self: *Core, place: *Place) void {
+        self.places_lock.lockUncancelable(self.io);
+        defer self.places_lock.unlock(self.io);
+        std.debug.assert(place.users > 0);
+        place.users -= 1;
+        if (place.users > 0 or place == &self.first_place) return;
+        const index = std.mem.findScalar(*Place, self.places.items, place).?;
+        _ = self.places.swapRemove(index);
+        const builder = self.place_builder.?;
+        builder.free(builder.ctx, place);
+    }
+
+    /// The place of the session of `agent`, with one more user. Null when
+    /// no such session runs.
+    fn placeOf(self: *Core, agent: []const u8) ?*Place {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return null;
+        self.enter(session.place);
+        return session.place;
+    }
+
     pub fn sessionWith(self: *Core, agent: []const u8) ?*Session {
         const id = Session.bareId(agent);
         for (self.sessions.items) |session| {
@@ -768,6 +831,9 @@ pub const Core = struct {
         if (self.vars) |vars| vars.changed = null;
         actions.freeList(self.gpa, self.available);
         self.root.deinit();
+        std.debug.assert(self.places.items.len == 0);
+        self.places.deinit(self.gpa);
+        self.gpa.free(self.first_place.cwd);
         self.sessions.deinit(self.gpa);
         self.releaseOwnSession();
         self.gpa.free(self.session_id);
@@ -1250,7 +1316,10 @@ pub const Core = struct {
     ) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const out_of_memory = "the subagent ran out of memory";
-        var above = (parent.agent orelse if (self.agents) |set| set.root() else &agents.default).*;
+        const place = self.placeOf(parent.agent_id orelse self.session_id) orelse
+            return tools.plainResult(arena, "not run: the agent does not run any more", true);
+        defer self.leave(place);
+        var above = (parent.agent orelse if (place.agents) |set| set.root() else &agents.default).*;
         if (parent.model) |name| above.model = name;
         if (parent.thinking) |text| above.thinking = std.meta.stringToEnum(models.Level, text) orelse above.thinking;
         const inherited = agents.inherit(arena, definition.*, above) catch
@@ -1270,6 +1339,7 @@ pub const Core = struct {
             .title = title,
             .agent = inherited,
             .selection = selection,
+            .place = place,
             .task = task,
         }) catch return tools.plainResult(arena, out_of_memory, true);
         // The loop can free a started session as soon as it answers.
@@ -4817,13 +4887,24 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
             @memcpy(self.last[0..self.len], id[0..self.len]);
             self.cwd_len = @min(cwd.len, self.cwd.len);
             @memcpy(self.cwd[0..self.cwd_len], cwd[0..self.cwd_len]);
-            if (std.mem.endsWith(u8, cwd, "work")) return .{ .model = "fake/missing" };
-            return .{
+            return .{};
+        }
+
+        fn build(_: *anyopaque, cwd: []const u8) anyerror!*Place {
+            const place = try testing.allocator.create(Place);
+            place.* = .{
+                .cwd = try testing.allocator.dupe(u8, cwd),
                 .read = .initOne(.agents),
                 .problems = &.{.{ .source = .agents, .text = "an agent in other is broken" }},
                 .model = "fake/narrow",
                 .level = .low,
             };
+            return place;
+        }
+
+        fn free(_: *anyopaque, place: *Place) void {
+            testing.allocator.free(place.cwd);
+            testing.allocator.destroy(place);
         }
     };
     var tracker: Tracker = .{};
@@ -4835,6 +4916,7 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     options.journal = initial_journal;
     options.session_dir = work_dir;
     options.on_session = .{ .ctx = &tracker, .changed = Tracker.changed };
+    options.places = .{ .ctx = &tracker, .build = Tracker.build, .free = Tracker.free };
     options.models = &choices;
 
     var harness: Harness = undefined;
@@ -4907,7 +4989,6 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
             if (ev == .user_message and std.mem.eql(u8, ev.user_message, "saved work question")) saw_replayed = true;
         }
         try testing.expect(saw_replayed);
-        try expectNotice(&harness, "the model fake/missing of the default agent is not known");
     }
 
     // Switching to a session in another directory updates cwd and notifies tracker and UI.
@@ -4965,6 +5046,146 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     const last_req = harness.request(harness.script.requests.items.len - 1);
     try testing.expectEqual(@as(usize, 1), last_req.messages.len);
     try testing.expectEqualStrings("fresh prompt", last_req.messages[0].user);
+}
+
+test "a root and its subagent read the place of the root's directory" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "other");
+    const root_path = try std.Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
+    const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
+    const work_dir = try journal.openDir(io, root_path, work);
+    defer work_dir.close(io);
+    const other_dir = try journal.openDir(io, root_path, other);
+    defer other_dir.close(io);
+    const saved_id = "20260102T020000-bbbbbbbb";
+    {
+        var j: journal.Journal = undefined;
+        try j.create(io, other_dir, saved_id, other);
+        j.close();
+    }
+    const first_id = "20260102T040000-dddddddd";
+    const first_journal = try testing.allocator.create(journal.Journal);
+    try first_journal.create(io, work_dir, first_id, work);
+
+    var context_cache: FileCache = .{ .gpa = testing.allocator };
+    defer context_cache.deinit();
+    var skill_cache: FileCache = .{ .gpa = testing.allocator };
+    defer skill_cache.deinit();
+    const Places = struct {
+        const Self = @This();
+        context_cache: *FileCache,
+        skill_cache: *FileCache,
+        place: Place = undefined,
+        source: system_prompt.Source = undefined,
+        kinds: tools.agent.Agents = undefined,
+        built: u32 = 0,
+        freed: u32 = 0,
+        const helpers_of_other: []const agents.Definition = &.{
+            agents.default,
+            .{ .name = "helper", .description = "Helps.", .prompt = "Helper of other." },
+        };
+
+        fn build(ctx: *anyopaque, cwd: []const u8) anyerror!*Place {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.built += 1;
+            self.source = .{
+                .io = testing.io,
+                .cwd = cwd,
+                .context_cache = self.context_cache,
+                .skill_cache = self.skill_cache,
+            };
+            self.kinds = .{
+                .definitions = helpers_of_other,
+                .root_agent = .{ .name = "default", .description = "", .prompt = "Root of other." },
+            };
+            self.place = .{ .cwd = cwd, .prompt = &self.source, .agents = &self.kinds };
+            return &self.place;
+        }
+
+        fn free(ctx: *anyopaque, _: *Place) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.freed += 1;
+        }
+    };
+    var places: Places = .{ .context_cache = &context_cache, .skill_cache = &skill_cache };
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    const work_source: system_prompt.Source = .{
+        .io = io,
+        .cwd = work,
+        .context_cache = &context_cache,
+        .skill_cache = &skill_cache,
+    };
+
+    var options = testOptions(&.{});
+    options.cwd = work;
+    options.sessions_root = root_path;
+    options.session_id = first_id;
+    options.journal = first_journal;
+    options.session_dir = work_dir;
+    options.registry = &registry;
+    options.prompt = &work_source;
+    options.agents = &kinds;
+    options.places = .{ .ctx = &places, .build = Places.build, .free = Places.free };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"here"}, .prompt = "in work" },
+        .{
+            .calls = &.{
+                toolCall("call-1", "agent", "{\"description\":\"help\",\"prompt\":\"help\",\"agent\":\"helper\"}"),
+            },
+            .finish = .tool_calls,
+            .prompt = "in other",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "in other" },
+        .{ .text = &.{"helped"}, .prompt = "help" },
+        .{ .text = &.{"done"}, .prompt = "in other" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("in work");
+    try testing.expect(std.mem.find(u8, harness.script.answered(0).?.system, work) != null);
+
+    const resp = try harness.call(.{ .switch_session = .{
+        .id = try testing.allocator.dupe(u8, saved_id),
+        .cwd = try testing.allocator.dupe(u8, other),
+    } });
+    try testing.expectEqual(
+        std.meta.Tag(protocol.Response.Result).switch_session,
+        std.meta.activeTag(resp.outcome.result),
+    );
+    try testing.expectEqual(1, places.built);
+    try harness.runAndWake("in other");
+    try harness.log.waitForRunEnds(3);
+
+    const root = harness.script.answered(1).?.system;
+    try testing.expect(std.mem.find(u8, root, other) != null);
+    try testing.expect(std.mem.find(u8, root, "Root of other.") != null);
+    const helper = harness.script.answered(3).?.system;
+    try testing.expect(std.mem.find(u8, helper, other) != null);
+    try testing.expect(std.mem.find(u8, helper, "Helper of other.") != null);
+    try testing.expectEqual(0, places.freed);
+
+    const back = try harness.call(.{ .switch_session = .{
+        .id = try testing.allocator.dupe(u8, first_id),
+        .cwd = try testing.allocator.dupe(u8, work),
+    } });
+    try testing.expectEqual(
+        std.meta.Tag(protocol.Response.Result).switch_session,
+        std.meta.activeTag(back.outcome.result),
+    );
+    try testing.expectEqual(1, places.freed);
 }
 
 test "an unrecorded root has a session id, and new_session makes a root with another" {

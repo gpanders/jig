@@ -104,7 +104,7 @@ fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, a
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return tools.plainResult(arena, "invalid arguments for agent: it needs a description and a prompt", true);
     const name = if (args.agent) |agent| agent.value else default.name;
-    const definition = self.find(name) orelse {
+    const definition = (ctx.agents orelse self).find(name) orelse {
         const text = arena.print("there is no agent named {s}", .{name}) catch "there is no agent of that name";
         return tools.plainResult(arena, text, true);
     };

@@ -25,6 +25,7 @@ const Outbox = @import("Outbox.zig");
 const connection = @import("connection.zig");
 const Peer = connection.Peer;
 const Session = @import("Session.zig");
+const Place = @import("Place.zig");
 const Run = @import("Run.zig");
 
 const Loop = @This();
@@ -2789,14 +2790,18 @@ fn newSession(self: *Loop, reply: Reply) void {
         const new_id = core.gpa.dupe(u8, &id_buf) catch {
             return self.failMessage(reply, .session_failed, "out of memory");
         };
+        const place = core.placeFor(core.cwd) catch |err| {
+            core.gpa.free(new_id);
+            return self.failMessage(reply, .session_failed, @errorName(err));
+        };
         self.useSessionId(new_id);
         const changed: Core.SessionChange.Changed = if (core.on_session) |hook|
             hook.changed(hook.ctx, "", core.cwd, null) catch .{}
         else
             .{};
         if (core.root.session_file) |session_file| session_file.clear();
-        self.resetSession(&.{}, core.root.session_file, 0, .{}, null);
-        self.finishSessionSwitch(null, null, changed);
+        self.resetSession(place, &.{}, core.root.session_file, 0, .{}, null);
+        self.finishSessionSwitch(null, null, changed, place);
         return self.answer(reply, .new_session);
     }
 
@@ -2817,8 +2822,12 @@ fn newSession(self: *Loop, reply: Reply) void {
             return self.failMessage(reply, .session_failed, msg);
         };
     }
-    self.commitSession(prepared, &.{}, 0, .{}, null);
-    self.finishSessionSwitch(null, null, changed);
+    const place = core.placeFor(prepared.cwd) catch |err| {
+        prepared.deinit(core.gpa, core.io);
+        return self.failMessage(reply, .session_failed, @errorName(err));
+    };
+    self.commitSession(prepared, place, &.{}, 0, .{}, null);
+    self.finishSessionSwitch(null, null, changed, place);
     self.answer(reply, .new_session);
 }
 
@@ -2849,12 +2858,21 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
             return self.failMessage(reply, .session_failed, msg);
         };
     }
+    const place = core.placeFor(prepared.cwd) catch |err| {
+        prepared.deinit(gpa, core.io);
+        const msg = std.mem.print(
+            &err_buf,
+            "cannot switch to directory {s}: {t}",
+            .{ prepared.cwd, err },
+        ) catch "cannot switch directory";
+        return self.failMessage(reply, .session_failed, msg);
+    };
     const loaded = prepared.loaded.?;
 
     // Ownership of `loaded.history` and `loaded.used` transfers to the core.
     gpa.free(loaded.id);
     const context_tokens: u64 = if (loaded.last_request) |last| last.usage.total() else 0;
-    self.commitSession(prepared, loaded.history, context_tokens, loaded.used, loaded.last_request);
+    self.commitSession(prepared, place, loaded.history, context_tokens, loaded.used, loaded.last_request);
     if (loaded.last_request) |last| gpa.free(last.model);
 
     var unknown: ?[]const u8 = null;
@@ -2863,10 +2881,10 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
     const now = self.selection();
     const wanted: ?struct { model: []const u8, level: models.Level } = if (loaded.selection) |saved|
         .{ .model = saved.model, .level = saved.level }
-    else if (changed.model != null or (changed.level != null and !now.isNone()))
+    else if (place.model != null or (place.level != null and !now.isNone()))
         .{
-            .model = changed.model orelse core.full_names[now.model],
-            .level = changed.level orelse now.wanted,
+            .model = place.model orelse core.full_names[now.model],
+            .level = place.level orelse now.wanted,
         }
     else
         null;
@@ -2892,13 +2910,14 @@ fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const 
         }
     }
 
-    self.finishSessionSwitch(new_selection, unknown, changed);
+    self.finishSessionSwitch(new_selection, unknown, changed, place);
     self.answer(reply, .switch_session);
 }
 
 fn commitSession(
     self: *Loop,
     prepared: PreparedSession,
+    place: *Place,
     history: []provider.Message,
     context_tokens: u64,
     used: models.Used,
@@ -2915,7 +2934,7 @@ fn commitSession(
     gpa.free(core.cwd);
     core.cwd = prepared.cwd;
     core.next_agent.store(1, .monotonic);
-    self.resetSession(history, prepared.journal, context_tokens, used, last_request);
+    self.resetSession(place, history, prepared.journal, context_tokens, used, last_request);
 }
 
 /// Makes `id` the session id, which a new root takes. Takes ownership of `id`.
@@ -2927,9 +2946,11 @@ fn useSessionId(self: *Loop, id: []const u8) void {
     core.session_id = id;
 }
 
-/// Puts a new root with the core's session id in the place of the idle root.
+/// Puts a new root with the core's session id in the place of the idle
+/// root. Takes a user of `place`.
 fn resetSession(
     self: *Loop,
+    place: *Place,
     history: []provider.Message,
     session_file: ?*journal.Journal,
     context_tokens: u64,
@@ -2953,8 +2974,9 @@ fn resetSession(
             .history = .fromOwnedSlice(history),
             .context_tokens = context_tokens,
             .selection = kept,
-            .seen = .init(gpa, core.cwd),
+            .seen = .init(gpa, place.cwd),
             .memory = .init(gpa),
+            .place = place,
         };
         root.useFile(session_file);
         root_agent.id = root.id;
@@ -2974,11 +2996,15 @@ fn finishSessionSwitch(
     selection_changed: ?Core.Selection,
     unknown: ?[]const u8,
     changed: Core.SessionChange.Changed,
+    place: *const Place,
 ) void {
-    self.problems.replace(self.core.gpa, changed.read, changed.problems) catch self.sendNotice(.err, "out of memory");
+    const gpa = self.core.gpa;
+    self.problems.replace(gpa, changed.read, changed.problems) catch self.sendNotice(.err, "out of memory");
+    self.problems.replace(gpa, place.read, place.problems) catch self.sendNotice(.err, "out of memory");
     self.sendSession();
     if (self.clients.uis.items.len > 0) {
         for (changed.problems) |problem| self.sendNotice(problem.kind, problem.text);
+        for (place.problems) |problem| self.sendNotice(problem.kind, problem.text);
     }
     if (selection_changed) |picked| self.announce(self.core.session_id, picked);
     self.clients.endAllSubscriptions(self.core.gpa);

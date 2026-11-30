@@ -20,6 +20,7 @@ const Notice = protocol.Notice;
 const Message = provider.Message;
 const ToolCall = provider.ToolCall;
 const Core = @import("core.zig").Core;
+const Place = @import("Place.zig");
 const Run = @import("Run.zig");
 const Latch = @import("../Latch.zig");
 const Registry = @import("../registry.zig").Registry;
@@ -80,6 +81,8 @@ run_context: ?RunContext = null,
 batch: ?Batch = null,
 /// Memory that lasts as long as the session, such as its agent and `id`.
 memory: std.heap.ArenaAllocator,
+/// The place of the session's working directory, which the session uses.
+place: *Place,
 
 pub const Options = struct {
     /// The id of the agent whose call starts the session. Null when the
@@ -93,6 +96,8 @@ pub const Options = struct {
     title: []const u8,
     agent: agents.Definition,
     selection: Core.Selection,
+    /// The place of the caller's session.
+    place: *Place,
     /// The first prompt.
     task: []const u8,
 };
@@ -103,14 +108,16 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
     const gpa = core.gpa;
     const self = try gpa.create(Session);
     errdefer gpa.destroy(self);
+    core.enter(options.place);
     self.* = .{
         .core = core,
         .id = "",
         .selection = options.selection,
         .depth = options.depth,
         .quiet = options.quiet,
-        .seen = .init(gpa, core.cwd),
+        .seen = .init(gpa, options.place.cwd),
         .memory = .init(gpa),
+        .place = options.place,
     };
     errdefer self.deinit();
     const memory = self.memory.allocator();
@@ -150,6 +157,7 @@ pub fn deinit(self: *Session) void {
     self.seen.deinit();
     self.useFile(null);
     self.memory.deinit();
+    self.core.leave(self.place);
     self.* = undefined;
 }
 
@@ -184,7 +192,7 @@ fn record(self: *Session) u32 {
         return id;
     };
     for (0..max_taken_ids) |_| {
-        file.createAgent(core.io, dir, core.session_id, id, core.cwd) catch |err| switch (err) {
+        file.createAgent(core.io, dir, core.session_id, id, self.place.cwd) catch |err| switch (err) {
             error.PathAlreadyExists => {
                 id = core.next_agent.fetchAdd(1, .monotonic);
                 continue;
@@ -243,7 +251,7 @@ fn metadataWith(self: *const Session, model: ?Core.Writer) tools.Context.Metadat
     const core = self.core;
     var run: tools.Context.Metadata = .{
         .session = if (core.recorded()) core.session_id else null,
-        .cwd = core.cwd,
+        .cwd = self.place.cwd,
         .agent = self.agentDefinition(),
         .agent_id = self.agentId(),
         .parent = self.parentId(),
@@ -328,7 +336,7 @@ pub fn addPrompts(self: *Session, prompts: []const []const u8) !void {
 
 fn agentDefinition(self: *const Session) *const agents.Definition {
     if (self.agent) |agent| return agent;
-    const set = self.core.agents orelse return &agents.default;
+    const set = self.place.agents orelse return &agents.default;
     return set.root();
 }
 
@@ -356,7 +364,7 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
     const core = self.core;
     const own = self.agentDefinition().prompt;
     const base = if (own.len > 0) own else core.base_prompt;
-    const sections = if (core.prompt) |source|
+    const sections = if (self.place.prompt) |source|
         try source.sections(arena, base, self.mayUse(tools.agent.tool_name))
     else
         try arena.dupe(
@@ -715,6 +723,7 @@ fn callContext(
         .depth = self.depth,
         .tools = .{ .registry = core.registry, .ctx = self, .allows = allows },
         .seen = &self.seen,
+        .agents = self.place.agents,
         .output = if (hidden) null else core.outputSender(),
         .spill = core.spill,
         .metadata = run,
@@ -1338,7 +1347,7 @@ pub const Stream = struct {
         defer span.end();
         const core = session.core;
         const ctx: tools.RenderContext = .{
-            .cwd = core.cwd,
+            .cwd = session.place.cwd,
             .session = if (core.recorded()) core.session_id else null,
             .tools = .{ .registry = core.registry, .ctx = session, .allows = Session.allows },
         };
@@ -1405,6 +1414,7 @@ test "onState replaces an earlier state without leaking it" {
         .seen = .init(testing.allocator, ""),
         .selection = undefined,
         .memory = undefined,
+        .place = undefined,
     };
     defer session.seen.deinit();
     var stream: Stream = .{
