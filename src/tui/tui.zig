@@ -3259,6 +3259,7 @@ test "Stop agent lists the running subagents and interrupts the chosen one" {
     try harness.apply(.{ .agent_start = .{
         .id = try dupe("a"),
         .call = try dupe("x"),
+        .parent = try dupe("s"),
         .name = try dupe("default"),
         .title = try dupe("look"),
     } });
@@ -3272,6 +3273,7 @@ test "Stop agent lists the running subagents and interrupts the chosen one" {
     try harness.apply(.{ .agent_start = .{
         .id = try dupe("c"),
         .call = try dupe("z"),
+        .parent = try dupe("s"),
         .name = try dupe("default"),
         .title = try dupe("gone"),
     } });

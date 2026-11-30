@@ -51,9 +51,11 @@ agent: ?*const agents.Definition = null,
 selection: Core.Selection,
 /// Ends the session's run.
 abort: Latch = .{},
-/// The agent's id, unique in the tree. Null for the root, whose id is the
-/// session's id.
-id: ?[]const u8 = null,
+/// The agent's protocol id, `<session id>/<number>`, or the session id for
+/// the root. Set when the session is made and never changed.
+id: []const u8,
+/// The agent's number in its session, which its model sees. 0 for the root.
+number: u32 = 0,
 /// The id of the agent whose call started this one. Null for the root and
 /// for an agent that the root started.
 caller: ?[]const u8 = null,
@@ -103,6 +105,7 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
     errdefer gpa.destroy(self);
     self.* = .{
         .core = core,
+        .id = "",
         .selection = options.selection,
         .depth = options.depth,
         .quiet = options.quiet,
@@ -161,12 +164,12 @@ pub fn useFile(self: *Session, file: ?*journal.Journal) void {
     self.unrecorded = false;
 }
 
-/// Gives the subagent the next free id and records its session in a new
-/// file under that id. It skips ids whose files exist, such as those of a
-/// resumed session's subagents.
+/// Gives the subagent the next free number and records its session in a
+/// new file under that number. It skips numbers whose files exist, such as
+/// those of a resumed session's subagents.
 fn assignId(self: *Session) error{OutOfMemory}!void {
-    const id = self.record();
-    self.id = try self.memory.allocator().print("{d}", .{id});
+    self.number = self.record();
+    self.id = try self.memory.allocator().print("{s}/{d}", .{ self.core.session_id, self.number });
 }
 
 /// Takes the next id and records the session in a file under it when the
@@ -206,12 +209,21 @@ fn recorder(self: *const Session) ?*journal.Journal {
 
 /// Whether the session's agent is the root of its tree.
 pub fn isRoot(self: *const Session) bool {
-    return self.id == null;
+    return self.depth == 0;
 }
 
-/// The id of the session's agent. The root's id is the session's id.
+/// The protocol id of the session's agent.
 pub fn agentId(self: *const Session) []const u8 {
-    return self.id orelse self.core.session_id;
+    return self.id;
+}
+
+/// `id` in the form that agents hold. `<session id>/0` names the root,
+/// whose id is the bare session id.
+pub fn bareId(id: []const u8) []const u8 {
+    if (!std.mem.endsWith(u8, id, "/0")) return id;
+    const root = id[0 .. id.len - "/0".len];
+    if (root.len == 0 or std.mem.findScalar(u8, root, '/') != null) return id;
+    return root;
 }
 
 /// The id of the agent that started this one. Null for the root.
@@ -230,7 +242,7 @@ pub fn metadata(self: *Session) tools.Context.Metadata {
 fn metadataWith(self: *const Session, model: ?Core.Writer) tools.Context.Metadata {
     const core = self.core;
     var run: tools.Context.Metadata = .{
-        .session = if (core.session_id.len > 0) core.session_id else null,
+        .session = if (core.recorded()) core.session_id else null,
         .agent = self.agentDefinition(),
         .agent_id = self.agentId(),
         .parent = self.parentId(),
@@ -520,7 +532,7 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
             .tools = ctx.prompt.tools,
             .model = now.entry,
             .level = now.selection.level,
-            .session_id = core.affinityId(),
+            .session_id = core.session_id,
         },
         stream.sink(),
         &self.abort,
@@ -687,7 +699,7 @@ fn callContext(
     const core = self.core;
     const run = self.metadata();
     const hidden = self.hides(batch.stream, call.id);
-    const scoped_id = if (self.id) |id| try arena.print("{s}/{s}", .{ id, call.id }) else call.id;
+    const scoped_id = if (self.isRoot()) call.id else try arena.print("{s}/{s}", .{ self.id, call.id });
     return .{
         .io = core.io,
         .environ = core.environ,
@@ -910,8 +922,8 @@ fn noteChanges(self: *Session, arena: std.mem.Allocator, result: tools.Result) !
 /// the agent's id as prefix, so that two sessions cannot produce the same id.
 pub fn wireId(self: *const Session, call_id: []const u8) ![]u8 {
     const gpa = self.core.gpa;
-    const id = self.id orelse return gpa.dupe(u8, call_id);
-    return gpa.print("{s}/{s}", .{ id, call_id });
+    if (self.isRoot()) return gpa.dupe(u8, call_id);
+    return gpa.print("{s}/{s}", .{ self.id, call_id });
 }
 
 /// Tells clients that a tool call has started along with its actions.
@@ -1016,7 +1028,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
                 .tools = prompt.tools,
                 .model = writer.entry,
                 .level = writer.level,
-                .session_id = core.affinityId(),
+                .session_id = core.session_id,
             },
             summary.sink(),
             &self.abort,
@@ -1387,6 +1399,7 @@ test "onState replaces an earlier state without leaking it" {
     fake_agent.gpa = testing.allocator;
     var session: Session = .{
         .core = &fake_agent,
+        .id = "",
         .seen = .init(testing.allocator, ""),
         .selection = undefined,
         .memory = undefined,

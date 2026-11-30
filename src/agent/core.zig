@@ -71,10 +71,9 @@ pub const Core = struct {
     cwd: []const u8,
     /// Root directory holding per-project session subdirectories. Null when unavailable.
     sessions_root: ?[]const u8,
-    /// Active session ID, owned by `gpa`. Empty when unrecorded.
+    /// The root agent's id, owned by `gpa`. A session file has this name
+    /// when the session is recorded.
     session_id: []const u8,
-    /// Random affinity ID used for `session_header` when `session_id` is empty.
-    affinity: [32]u8,
     /// Where the files of subagents go. Null when the session is not recorded.
     session_dir: ?std.Io.Dir,
     /// The id that the next subagent gets, unless a file holds it.
@@ -278,7 +277,7 @@ pub const Core = struct {
         cwd: []const u8,
         /// Root directory holding per-project session subdirectories. Must outlive the core.
         sessions_root: ?[]const u8 = null,
-        /// The id of the session, for a UI. Copied by `init`.
+        /// The root agent's id. Empty for a new id. Copied by `init`.
         session_id: []const u8 = "",
         /// Called when the active session ID changes in-process.
         on_session: ?SessionChange = null,
@@ -465,14 +464,13 @@ pub const Core = struct {
         errdefer gpa.destroy(self);
         var used = try models.cloneUsed(gpa, options.used);
         errdefer models.freeUsed(gpa, &used);
-        const sid = try gpa.dupe(u8, options.session_id);
+        const new_id = journal.newId(io);
+        const sid = try gpa.dupe(u8, if (options.session_id.len > 0) options.session_id else &new_id);
         errdefer gpa.free(sid);
         const owned_cwd = try gpa.dupe(u8, options.cwd);
         errdefer gpa.free(owned_cwd);
         var sessions: std.ArrayList(*Session) = try .initCapacity(gpa, 1);
         errdefer sessions.deinit(gpa);
-        var random_bytes: [16]u8 = undefined;
-        io.random(&random_bytes);
         self.* = .{
             .gpa = gpa,
             .io = io,
@@ -492,13 +490,13 @@ pub const Core = struct {
             .cwd = owned_cwd,
             .sessions_root = options.sessions_root,
             .session_id = sid,
-            .affinity = std.fmt.bytesToHex(random_bytes, .lower),
             .session_dir = options.session_dir,
             .spill = options.spill,
             .on_session = options.on_session,
             .restart = options.restart,
             .root = .{
                 .core = self,
+                .id = sid,
                 .history = .fromOwnedSlice(options.history),
                 .session_file = options.journal,
                 .seen = .init(gpa, owned_cwd),
@@ -601,10 +599,16 @@ pub const Core = struct {
     /// Selects `model`, `level` or both for the agent with the id `agent`
     /// from any task. Its next request uses them, and the attached UIs
     /// learn of them. Clamps `level` to the nearest level supported by the
-    /// model.
+    /// model. An empty `agent` names the root.
     pub fn choose(self: *Core, agent: []const u8, model: ?[]const u8, level: ?models.Level) ChooseError!void {
-        _ = try self.pick(agent, model, level);
-        const id = self.gpa.dupe(u8, agent) catch return;
+        const id = id: {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            const found = if (agent.len == 0) &self.root else self.sessionWith(agent);
+            const session = found orelse return error.UnknownAgent;
+            _ = try self.pickFor(session, model, level);
+            break :id self.gpa.dupe(u8, session.agentId()) catch return;
+        };
         self.events.putUncancelable(self.io, .{ .chosen = id }) catch unreachable;
     }
 
@@ -614,6 +618,11 @@ pub const Core = struct {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
         const session = self.sessionWith(agent) orelse return error.UnknownAgent;
+        return self.pickFor(session, model, level);
+    }
+
+    /// The caller holds `status_lock`.
+    fn pickFor(self: *Core, session: *Session, model: ?[]const u8, level: ?models.Level) ChooseError!Selection {
         var selected = session.selection;
         if (model) |name| {
             const index = models.indexOf(self.models, name) orelse
@@ -632,8 +641,9 @@ pub const Core = struct {
     /// The session of the agent with the id `agent`. The caller holds
     /// `status_lock`.
     pub fn sessionWith(self: *Core, agent: []const u8) ?*Session {
+        const id = Session.bareId(agent);
         for (self.sessions.items) |session| {
-            if (std.mem.eql(u8, session.agentId(), agent)) return session;
+            if (std.mem.eql(u8, session.agentId(), id)) return session;
         }
         return null;
     }
@@ -792,9 +802,9 @@ pub const Core = struct {
         }
     }
 
-    /// Session affinity identifier for provider `session_header`.
-    pub fn affinityId(self: *const Core) []const u8 {
-        return if (self.session_id.len > 0) self.session_id else &self.affinity;
+    /// Whether the session is written to disk.
+    pub fn recorded(self: *const Core) bool {
+        return self.session_dir != null;
     }
 
     /// Replaces cumulative usage and last-request state under `usage_lock`.
@@ -1263,18 +1273,15 @@ pub const Core = struct {
             .task = task,
         }) catch return tools.plainResult(arena, out_of_memory, true);
         // The loop can free a started session as soon as it answers.
-        const id = arena.dupe(u8, session.id.?) catch {
-            session.destroy();
-            return tools.plainResult(arena, out_of_memory, true);
-        };
+        const number = session.number;
         var spawned: Spawn = .{ .session = session };
         self.events.putUncancelable(self.io, .{ .spawn = &spawned }) catch unreachable;
         spawned.answered.waitUncancelable(self.io);
         if (spawned.outcome != .started) session.destroy();
         return switch (spawned.outcome) {
             .started => tools.plainResult(arena, arena.print(
-                "[started agent {s} in the background; its reply comes as an event when it ends]",
-                .{id},
+                "[started agent {d} in the background; its reply comes as an event when it ends]",
+                .{number},
             ) catch "[started the agent in the background]", false),
             .out_of_memory => tools.plainResult(arena, out_of_memory, true),
             .stopping => tools.plainResult(arena, "not run: jig is stopping", true),
@@ -1500,6 +1507,7 @@ fn testOptions(providers: []const Core.NamedProvider) Core.Options {
         .models = (&test_model)[0..1],
         .model = 0,
         .cwd = "/work",
+        .session_id = "s",
         .retry = .{ .base_delay_ms = 0, .jitter = false },
     };
 }
@@ -3133,7 +3141,7 @@ test "a new session ends the subscription to the old root agent" {
         .replay_start => return error.TestUnexpectedResult,
         else => {},
     };
-    try testing.expectEqualStrings("", ended.?);
+    try testing.expectEqualStrings("s", ended.?);
 }
 
 test "a session without a file replays its conversation until a new session starts" {
@@ -3765,6 +3773,9 @@ test "tool call metadata includes session, model, level and agent" {
     options.models = &choices;
     options.level = .high;
     options.session_id = session_id;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    options.session_dir = tmp.dir;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{ .calls = &.{toolCall("call-1", "about", "{}")}, .finish = .tool_calls },
@@ -3800,6 +3811,9 @@ test "a subagent's calls name its id and the agent that started it" {
     var options = testOptions(&.{});
     options.registry = &registry;
     options.session_id = session_id;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    options.session_dir = tmp.dir;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
@@ -3819,7 +3833,10 @@ test "a subagent's calls name its id and the agent that started it" {
 
     const messages = harness.script.answered(3).?.messages;
     const text = messages[messages.len - 1].tool_result.text;
-    try testing.expect(std.mem.endsWith(u8, text, " default 1 " ++ session_id));
+    try testing.expectEqualStrings(
+        session_id ++ " fake/model none default " ++ session_id ++ "/1 " ++ session_id,
+        text,
+    );
 }
 
 fn whereTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
@@ -3873,7 +3890,7 @@ test "the calls of the session and of its subagents keep long output in the dire
         for (harness.log.events.items) |event| if (event == .tool_output) {
             try output_ids.append(arena, event.tool_output.call_id);
         };
-        try testing.expectEqualDeep(@as([]const []const u8, &.{ "call-1", "1/sub-1" }), output_ids.items);
+        try testing.expectEqualDeep(@as([]const []const u8, &.{ "call-1", "s/1/sub-1" }), output_ids.items);
     }
 }
 
@@ -4953,22 +4970,27 @@ test "list_sessions, new_session and switch_session manage sessions in-process" 
     try testing.expectEqualStrings("fresh prompt", last_req.messages[0].user);
 }
 
-test "new_session in unrecorded mode clears history and rotates affinity" {
+test "an unrecorded root has a session id, and new_session makes a root with another" {
+    var options = testOptions(&.{});
+    options.session_id = "";
     var harness: Harness = undefined;
-    try harness.init(&.{
+    try harness.initOptions(&.{
         .{ .text = &.{"one"} },
         .{ .text = &.{"two"} },
-    });
+    }, options);
     defer harness.deinit();
 
-    const first_affinity = try testing.allocator.dupe(u8, harness.core.affinityId());
-    defer testing.allocator.free(first_affinity);
+    const first = try testing.allocator.dupe(u8, harness.core.session_id);
+    defer testing.allocator.free(first);
+    try testing.expectEqual(journal.id_len, first.len);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "hello") }));
     try harness.log.waitForRunEnds(1);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
-    try testing.expect(!std.mem.eql(u8, first_affinity, harness.core.affinityId()));
+    try testing.expectEqual(journal.id_len, harness.core.session_id.len);
+    try testing.expect(!std.mem.eql(u8, first, harness.core.session_id));
+    try testing.expectEqualStrings(harness.core.session_id, harness.core.root.id);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .submit = try testing.allocator.dupe(u8, "again") }));
     try harness.log.waitForRunEnds(2);
@@ -5761,7 +5783,7 @@ test "a subagent at the depth limit runs in a fresh context without the agent to
     };
     try testing.expectEqualStrings("waitingdone", replies.items);
     std.mem.sort([]const u8, shown.items, {}, lessThanText);
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "1/sub-1", "1/sub-2", "call-1" }), shown.items);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "call-1", "s/1/sub-1", "s/1/sub-2" }), shown.items);
 }
 
 fn lessThanText(_: void, a: []const u8, b: []const u8) bool {
@@ -5856,7 +5878,7 @@ test "a choice for a subagent changes only that subagent's model" {
     const Pick = struct {
         var core: *Core = undefined;
         fn execute(_: *const tools.Tool, _: tools.Context, _: std.mem.Allocator, _: []const u8) tools.Result {
-            core.choose("1", "plain", null) catch unreachable;
+            core.choose("s/1", "plain", null) catch unreachable;
             return .{ .text = "picked" };
         }
     };
@@ -6235,8 +6257,8 @@ test "a nested subagent's reply goes to the agent that started it, whatever its 
         else => {},
     };
     try testing.expectEqualDeep(&[_]protocol.Agent{
-        .{ .id = "1", .call = "a", .name = "default", .title = "outer" },
-        .{ .id = "2", .parent = "1", .call = "1/p/q", .name = "default", .title = "inner" },
+        .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "outer" },
+        .{ .id = "s/2", .parent = "s/1", .call = "s/1/p/q", .name = "default", .title = "inner" },
     }, started.items);
     const middle = harness.script.answered(5).?.messages;
     try testing.expectEqualStrings("agent 2 ended with this reply:\n\ndeep", middle[middle.len - 1].event.text);
@@ -6514,11 +6536,11 @@ test "each agent holds the state of its own run" {
         try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
     } else return error.Timeout;
 
-    var child = harness.inspect("1");
+    var child = harness.inspect("s/1");
     for (0..10_000) |_| {
         if (child.streamed().len > 0) break;
         try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
-        child = harness.inspect("1");
+        child = harness.inspect("s/1");
     } else return error.Timeout;
     try testing.expect(child.running);
     try testing.expect(child.started);
@@ -6532,7 +6554,7 @@ test "each agent holds the state of its own run" {
 }
 
 test "an interrupt ends the run of any agent and leaves the agents below it running" {
-    for ([_]?[]const u8{ null, "1" }) |target| {
+    for ([_]?[]const u8{ null, "s/1" }) |target| {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
         defer arena_state.deinit();
         var kinds: tools.agent.Agents = .{};
@@ -6619,8 +6641,8 @@ test "UIs learn when an agent joins and leaves the tree" {
     try second.waitFor(.response, 1);
     const listed = second.events.items[0].response.outcome.result.attach.agents;
     try testing.expectEqualDeep(&[_]protocol.Agent{
-        .{ .id = "1", .call = "a", .name = "default", .title = "look around" },
-        .{ .id = "2", .parent = "1", .call = "1/b", .name = "default", .title = "dig" },
+        .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "look around" },
+        .{ .id = "s/2", .parent = "s/1", .call = "s/1/b", .name = "default", .title = "dig" },
     }, listed);
     harness.script.release();
     try harness.log.waitForRunEnds(2);
@@ -6631,10 +6653,10 @@ test "UIs learn when an agent joins and leaves the tree" {
         else => {},
     };
     try testing.expectEqualDeep(&[_]protocol.Message{
-        .{ .agent_start = .{ .id = "1", .call = "a", .name = "default", .title = "look around" } },
-        .{ .agent_start = .{ .id = "2", .parent = "1", .call = "1/b", .name = "default", .title = "dig" } },
-        .{ .agent_end = "2" },
-        .{ .agent_end = "1" },
+        .{ .agent_start = .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "look around" } },
+        .{ .agent_start = .{ .id = "s/2", .parent = "s/1", .call = "s/1/b", .name = "default", .title = "dig" } },
+        .{ .agent_end = "s/2" },
+        .{ .agent_end = "s/1" },
     }, changes.items);
     try second.waitFor(.agent_end, 2);
     for (second.events.items) |event| try testing.expect(event != .agent_start);
@@ -7642,6 +7664,31 @@ test "a selection for an agent that does not run fails" {
     );
 }
 
+test "a session id names its root with or without /0" {
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.initModels(&.{}, &choices, .high);
+    defer harness.deinit();
+
+    for ([_][]const u8{ "s", "s/0" }, [_]models.Level{ .off, .low }) |id, level| {
+        const agent = try testing.allocator.dupe(u8, id);
+        try testing.expectEqual(.ok, try harness.roundTrip(.{ .set_thinking = .{ .agent = agent, .level = level } }));
+        try expectSelection(&harness, "fake/wide", level);
+    }
+    for ([_][]const u8{ "s/1", "s/", "t/0", "/0" }) |id| {
+        const agent = try testing.allocator.dupe(u8, id);
+        try testing.expectEqual(
+            .unknown_agent,
+            try harness.roundTrip(.{ .set_thinking = .{ .agent = agent, .level = .low } }),
+        );
+    }
+
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.sendFrom(second.sink(), .{ .subscribe = try testing.allocator.dupe(u8, "s/0") });
+    try second.waitFor(.replay_end, 1);
+}
+
 test "set_thinking selects the level, or the nearest one that the model supports" {
     var harness: Harness = undefined;
     try harness.initModels(&.{}, &choices, .high);
@@ -8061,8 +8108,8 @@ test "the run hooks fire for each agent's run and name its agent" {
 
     try harness.runAndWake("go");
 
-    try testing.expectEqual(1, runs.count("start 1;"));
-    try testing.expectEqual(1, runs.count("end 1;"));
+    try testing.expectEqual(1, runs.count("start s/1;"));
+    try testing.expectEqual(1, runs.count("end s/1;"));
     const root = harness.core.session_id;
     try testing.expectEqual(2, runs.count(try arena.print("start {s};", .{root})));
     try testing.expectEqual(2, runs.count(try arena.print("end {s};", .{root})));
@@ -8073,7 +8120,7 @@ test "a before_run_end hook continues a subagent's run" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    var runs: AgentRuns = .{ .again = "1" };
+    var runs: AgentRuns = .{ .again = "s/1" };
     const registry = try agentRunsRegistry(arena, &kinds, &runs);
     var options = testOptions(&.{});
     options.registry = &registry;
@@ -8098,8 +8145,8 @@ test "a before_run_end hook continues a subagent's run" {
     try testing.expectEqualStrings("check again", again[again.len - 1].user);
     const back = harness.script.answered(4).?.messages;
     try testing.expectEqualStrings("agent 1 ended with this reply:\n\nx is still here", back[back.len - 1].event.text);
-    try testing.expectEqual(1, runs.count("start 1;"));
-    try testing.expectEqual(1, runs.count("end 1;"));
+    try testing.expectEqual(1, runs.count("start s/1;"));
+    try testing.expectEqual(1, runs.count("end s/1;"));
 }
 
 /// A `run_start` hook that holds each subagent's run until `open` is set.
@@ -8142,7 +8189,7 @@ test "a subagent interrupted during its run_start hooks ends its run" {
 
     try harness.submit("go");
     gate.entered.waitUncancelable(testing.io);
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "1") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "s/1") }));
     gate.open.set(testing.io);
     try harness.log.waitFor(.agent_end, 1);
     harness.script.release();
@@ -8328,7 +8375,7 @@ test "before_run_end hooks continue any agent's run a limited number of times in
     const Case = struct { agent: ?[]const u8, steps: []const Scripted.Step };
     const cases = [_]Case{
         .{ .agent = null, .steps = &goes },
-        .{ .agent = "1", .steps = &(.{call} ++ looks ++ waits) },
+        .{ .agent = "s/1", .steps = &(.{call} ++ looks ++ waits) },
     };
     for (cases) |case| {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -8386,7 +8433,7 @@ test "a new run of any agent resets how often before_run_end hooks continued it"
         // A background job ending wakes the root.
         .{ .agent = null, .steps = &goes },
         // Agent 2's reply wakes agent 1.
-        .{ .agent = "1", .steps = &(tree ++ looks ++ .{done}) },
+        .{ .agent = "s/1", .steps = &(tree ++ looks ++ .{done}) },
     };
     for (cases) |case| {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);

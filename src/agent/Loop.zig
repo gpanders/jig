@@ -522,8 +522,8 @@ pub const Agent = struct {
     /// Null while a worker holds the session.
     session: ?*Session,
     run: ?Run = null,
-    /// Its id, as `Session.id` holds it. Empty for the root.
-    id: []const u8 = "",
+    /// Its id, as `Session.id` holds it.
+    id: []const u8,
     /// The wire id of the call that started it. Empty for the root.
     call: []const u8 = "",
     /// The name of its definition. Empty for the root.
@@ -568,7 +568,7 @@ pub const Agent = struct {
         const parent = self.parent.?;
         return .{
             .id = self.id,
-            .parent = if (parent.parent == null) null else parent.id,
+            .parent = parent.id,
             .call = self.call,
             .name = self.name,
             .title = self.title,
@@ -759,7 +759,12 @@ const Dialogs = struct {
 
 pub fn main(core: *Core, root: *Session) void {
     var buffer: [Core.max_queued][]const u8 = undefined;
-    var root_agent: Agent = .{ .session = root, .abort = &root.abort, .queued = .initBuffer(&buffer) };
+    var root_agent: Agent = .{
+        .session = root,
+        .id = root.id,
+        .abort = &root.abort,
+        .queued = .initBuffer(&buffer),
+    };
     var self: Loop = .{
         .core = core,
         .problems = .{ .items = core.problems },
@@ -896,7 +901,7 @@ pub fn main(core: *Core, root: *Session) void {
                 self.workers.ended();
                 switch (listed.result) {
                     .ok => |list| {
-                        if (core.session_id.len > 0) {
+                        if (core.recorded()) {
                             for (list) |*entry| {
                                 if (std.mem.eql(u8, entry.id, core.session_id)) entry.locked = false;
                             }
@@ -1381,18 +1386,20 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         },
         .detach => self.detach(reply),
         .subscribe => |id| {
-            if (!std.mem.eql(u8, id, self.core.session_id)) {
-                self.core.gpa.free(id);
-                return self.fail(reply, .unknown_agent);
-            }
-            self.clients.unsubscribe(self.core.gpa, reply.to.serial);
-            self.clients.subscribe(self.core.gpa, reply.to, id) catch return self.fail(reply, .busy);
+            const gpa = self.core.gpa;
+            const root = self.agents.root();
+            const found = self.agentWith(id);
+            gpa.free(id);
+            if (found != root) return self.fail(reply, .unknown_agent);
+            const kept = gpa.dupe(u8, root.id) catch return self.fail(reply, .busy);
+            self.clients.unsubscribe(gpa, reply.to.serial);
+            self.clients.subscribe(gpa, reply.to, kept) catch return self.fail(reply, .busy);
             self.answer(reply, .subscribe);
             self.replayTo(reply.to);
         },
         .unsubscribe => |id| {
             defer self.core.gpa.free(id);
-            if (!std.mem.eql(u8, id, self.core.session_id)) return self.fail(reply, .unknown_agent);
+            if (self.agentWith(id) != self.agents.root()) return self.fail(reply, .unknown_agent);
             self.clients.unsubscribe(self.core.gpa, reply.to.serial);
             self.answer(reply, .unsubscribe);
         },
@@ -1467,7 +1474,8 @@ fn restart(self: *Loop) void {
     }
     const current = self.selection();
     const model = if (current.isNone()) null else self.core.full_names[current.model];
-    const err = replace.run(replace.ctx, self.core.session_id, model, current.wanted);
+    const kept = if (self.core.recorded()) self.core.session_id else "";
+    const err = replace.run(replace.ctx, kept, model, current.wanted);
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
 }
 
@@ -1564,7 +1572,7 @@ fn pick(
         error.UnknownModel, error.AmbiguousModel, error.ProviderUnavailable => .unknown_model,
         error.NoModel => .no_model,
     });
-    self.announce(agent, selected);
+    self.announce(Session.bareId(agent), selected);
     self.answer(reply, .done(method));
 }
 
@@ -1919,7 +1927,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     if (self.agents.all().len - 1 >= core.limits.subagents) return answerSpawn(core, spawn, .full);
     const session = spawn.session;
     const child = core.gpa.create(Agent) catch return answerSpawn(core, spawn, .out_of_memory);
-    const id = session.id.?;
+    const id = session.id;
     const parent = if (session.caller) |caller| self.agentWith(caller).? else self.agents.root();
     child.* = .{
         .session = session,
@@ -1959,9 +1967,9 @@ fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) voi
 
 /// The agent with the id `id`.
 fn agentWith(self: *Loop, id: []const u8) ?*Agent {
-    if (std.mem.eql(u8, id, self.core.root.agentId())) return self.agents.root();
-    for (self.agents.all()[1..]) |agent| {
-        if (std.mem.eql(u8, agent.id, id)) return agent;
+    const bare = Session.bareId(id);
+    for (self.agents.all()) |agent| {
+        if (std.mem.eql(u8, agent.id, bare)) return agent;
     }
     return null;
 }
@@ -2042,11 +2050,11 @@ fn replyEvent(gpa: Allocator, agent: *const Agent) Allocator.Error!provider.Even
         "the subagent was stopped"
     else
         session.problem.items;
-    const id = session.id.?;
+    const number = session.number;
     const said = if (reply.len > 0)
-        try gpa.print("agent {s} ended with this reply:\n\n{s}", .{ id, reply })
+        try gpa.print("agent {d} ended with this reply:\n\n{s}", .{ number, reply })
     else
-        try gpa.print("agent {s} ended with no reply", .{id});
+        try gpa.print("agent {d} ended with no reply", .{number});
     defer gpa.free(said);
     const text = if (ending.len > 0) try gpa.print("{s}\n\n[{s}]", .{ said, ending }) else try gpa.dupe(u8, said);
     errdefer gpa.free(text);
@@ -2764,9 +2772,11 @@ fn newSession(self: *Loop, reply: Reply) void {
 
     const keeps_file = if (core.root.session_file) |session_file| session_file.memory == null else false;
     if (!keeps_file and core.session_dir == null) {
-        var random_bytes: [16]u8 = undefined;
-        core.io.random(&random_bytes);
-        core.affinity = std.fmt.bytesToHex(random_bytes, .lower);
+        const id_buf = journal.newId(core.io);
+        const new_id = core.gpa.dupe(u8, &id_buf) catch {
+            return self.failMessage(reply, .session_failed, "out of memory");
+        };
+        self.useSessionId(new_id);
         const changed: Core.SessionChange.Changed = if (core.on_session) |hook|
             hook.changed(hook.ctx, "", core.cwd, null) catch .{}
         else
@@ -2888,18 +2898,23 @@ fn commitSession(
     core.session_dir = prepared.dir;
     core.own_spill = prepared.spill;
     core.spill = prepared.spill;
-    {
-        core.status_lock.lockUncancelable(core.io);
-        defer core.status_lock.unlock(core.io);
-        gpa.free(core.session_id);
-        core.session_id = prepared.id;
-    }
+    self.useSessionId(prepared.id);
     gpa.free(core.cwd);
     core.cwd = prepared.cwd;
     core.next_agent.store(1, .monotonic);
     self.resetSession(history, prepared.journal, context_tokens, used, last_request);
 }
 
+/// Makes `id` the session id, which a new root takes. Takes ownership of `id`.
+fn useSessionId(self: *Loop, id: []const u8) void {
+    const core = self.core;
+    core.status_lock.lockUncancelable(core.io);
+    defer core.status_lock.unlock(core.io);
+    core.gpa.free(core.session_id);
+    core.session_id = id;
+}
+
+/// Puts a new root with the core's session id in the place of the idle root.
 fn resetSession(
     self: *Loop,
     history: []provider.Message,
@@ -2910,16 +2925,27 @@ fn resetSession(
 ) void {
     const core = self.core;
     const gpa = core.gpa;
-    const root = self.agents.root().session.?;
-    for (root.history.items) |message| message.deinit(gpa);
-    root.history.deinit(gpa);
-    root.history = .fromOwnedSlice(history);
-    root.useFile(session_file);
-    root.journaled = null;
-    root.context_tokens = context_tokens;
-    root.seen.deinit();
-    root.seen = .init(gpa, core.cwd);
-    root.problem.clearRetainingCapacity();
+    const root_agent = self.agents.root();
+    const root = root_agent.session.?;
+    assert(root_agent.run == null);
+    {
+        core.status_lock.lockUncancelable(core.io);
+        defer core.status_lock.unlock(core.io);
+        const kept = root.selection;
+        if (root.session_file == session_file) root.session_file = null;
+        root.deinit();
+        root.* = .{
+            .core = core,
+            .id = core.session_id,
+            .history = .fromOwnedSlice(history),
+            .context_tokens = context_tokens,
+            .selection = kept,
+            .seen = .init(gpa, core.cwd),
+            .memory = .init(gpa),
+        };
+        root.useFile(session_file);
+        root_agent.id = root.id;
+    }
     core.resetUsage(used, last_request);
 
     const root_events = &self.agents.root().events;
@@ -2981,7 +3007,7 @@ const testing = std.testing;
 var test_abort: Latch = .{};
 
 test "the root takes no heap memory" {
-    var root_agent: Agent = .{ .session = null, .abort = &test_abort };
+    var root_agent: Agent = .{ .session = null, .id = "", .abort = &test_abort };
     var agents: Agents = undefined;
     agents.init(testing.failing_allocator, &root_agent);
     defer agents.deinit();
@@ -2989,7 +3015,7 @@ test "the root takes no heap memory" {
 }
 
 test "the root stays first when subagents are removed" {
-    var nodes: [20]Agent = @splat(.{ .session = null, .abort = &test_abort });
+    var nodes: [20]Agent = @splat(.{ .session = null, .id = "", .abort = &test_abort });
     var agents: Agents = undefined;
     agents.init(testing.allocator, &nodes[0]);
     defer agents.deinit();
@@ -3004,7 +3030,7 @@ test "the root stays first when subagents are removed" {
 }
 
 test "a full inline list reports running out of memory" {
-    var nodes: [9]Agent = @splat(.{ .session = null, .abort = &test_abort });
+    var nodes: [9]Agent = @splat(.{ .session = null, .id = "", .abort = &test_abort });
     var agents: Agents = undefined;
     agents.init(testing.failing_allocator, &nodes[0]);
     defer agents.deinit();

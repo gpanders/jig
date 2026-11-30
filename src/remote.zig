@@ -773,9 +773,11 @@ test "after a restart that the core refuses, the core's end reads on" {
 
     const core = link.client_end.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try messages.waitFor(.response, 1);
+    const root = try testing.allocator.dupe(u8, messages.events.items[0].response.outcome.result.attach.session.id);
     try testing.expect(core.send(.{ .id = 1, .method = .restart }));
     try messages.waitFor(.response, 2);
-    try testing.expect(core.send(.{ .id = 2, .method = .{ .interrupt = try testing.allocator.dupe(u8, "") } }));
+    try testing.expect(core.send(.{ .id = 2, .method = .{ .interrupt = root } }));
     try messages.waitFor(.response, 3);
 
     var responses: std.ArrayList(protocol.Response) = .empty;
@@ -874,10 +876,11 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     const core = link.client_end.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
-    try testing.expectEqualStrings("fake/model", messages.events.items[0].response.outcome.result.attach.session.model);
+    const session = messages.events.items[0].response.outcome.result.attach.session;
+    try testing.expectEqualStrings("fake/model", session.model);
     try testing.expect(
         core.send(
-            .{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, "") } },
+            .{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, session.id) } },
         ),
     );
 

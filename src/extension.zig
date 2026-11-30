@@ -7395,6 +7395,7 @@ test "Lua tool and hook participate in an agent run" {
         .models = (&model)[0..1],
         .model = 0,
         .cwd = "/work",
+        .session_id = "s",
     });
     defer core.deinit();
     t.host.sink = core.notifier();
@@ -7406,7 +7407,7 @@ test "Lua tool and hook participate in an agent run" {
     try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
         link.requests().send(
-            .{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, "") } },
+            .{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, "s") } },
         ),
     );
     try testing.expect(

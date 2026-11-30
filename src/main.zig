@@ -2152,6 +2152,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
+    const saved = flags.session != .none;
 
     // A TUI that started again keeps the log of the TUI before it.
     const own_log = if (flags.log_file == null) logPath(gpa, arena, io, init.environ_map, adopted == null) else null;
@@ -2188,7 +2189,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
         connection = null;
         const outcome = ui.run(child.sink()) catch |err| switch (err) {
             error.IncompatibleCore => return .{
-                .session_id = try sessionId(arena, ui.session),
+                .session_id = try sessionId(arena, ui.session, saved),
                 .session_cwd = try sessionCwd(arena, ui.session),
                 .failure = try stopReason(
                     arena,
@@ -2203,7 +2204,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
         const output = ui.end_reason orelse "";
         switch (outcome) {
             .quit => return .{
-                .session_id = try sessionId(arena, ui.session),
+                .session_id = try sessionId(arena, ui.session, saved),
                 .session_cwd = try sessionCwd(arena, ui.session),
             },
             .restart => {
@@ -2220,7 +2221,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                 const err = replaceUi(io, argv, child.connection);
                 const what = try arena.print("cannot restart the TUI: {t}", .{err});
                 return .{
-                    .session_id = try sessionId(arena, ui.session),
+                    .session_id = try sessionId(arena, ui.session, saved),
                     .session_cwd = next_cwd,
                     .failure = try stopReason(arena, what, "", ui.editor.slice()),
                 };
@@ -2228,7 +2229,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
             .core_ended => {
                 const session = ui.session.?;
                 // A new core would not have the conversation.
-                if (session.id.len == 0) {
+                if (!saved or session.id.len == 0) {
                     return .{ .failure = try stopReason(
                         arena,
                         "the core stopped, and the session was not saved",
@@ -2259,7 +2260,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                 });
             },
             .core_failed => return .{
-                .session_id = try sessionId(arena, ui.session),
+                .session_id = try sessionId(arena, ui.session, saved),
                 .session_cwd = try sessionCwd(arena, ui.session),
                 .failure = try stopReason(arena, "the core did not start", output, ui.editor.slice()),
             },
@@ -2336,7 +2337,9 @@ const Ending = struct {
     failure: ?[]const u8 = null,
 };
 
-fn sessionId(arena: std.mem.Allocator, session: ?protocol.Session) std.mem.Allocator.Error![]const u8 {
+/// The id of the session to continue. Empty when it was not saved.
+fn sessionId(arena: std.mem.Allocator, session: ?protocol.Session, saved: bool) std.mem.Allocator.Error![]const u8 {
+    if (!saved) return "";
     const active = session orelse return "";
     return arena.dupe(u8, active.id);
 }

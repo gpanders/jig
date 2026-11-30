@@ -166,7 +166,8 @@ pub const Checked = struct {
 };
 
 pub const Session = struct {
-    /// The id of the session file. Empty when the core keeps none.
+    /// The session id, which is the root agent's id. A recorded session's
+    /// file has this name.
     id: []const u8 = "",
     /// `provider/name`. Empty until a model can be used; a `selection`
     /// arrives when one is.
@@ -205,10 +206,11 @@ pub const Session = struct {
 
 /// An agent that another agent in the tree started.
 pub const Agent = struct {
-    /// Unique among the agents of the tree.
+    /// `<session id>/<number>`. A bare session id names the session's root,
+    /// as does `<session id>/0`.
     id: []const u8,
-    /// The agent that started it. Null when the root started it.
-    parent: ?[]const u8 = null,
+    /// The id of the agent that started it.
+    parent: []const u8,
     /// The call that started it. A call's `parent` names it.
     call: []const u8,
     /// The name of its definition.
@@ -218,7 +220,7 @@ pub const Agent = struct {
 
     pub fn deinit(self: Agent, gpa: std.mem.Allocator) void {
         gpa.free(self.id);
-        if (self.parent) |parent| gpa.free(parent);
+        gpa.free(self.parent);
         gpa.free(self.call);
         gpa.free(self.name);
         gpa.free(self.title);
@@ -416,7 +418,6 @@ pub const Message = union(enum) {
     /// Something happened outside the conversation. The model gets it as an event, not as a prompt.
     event: struct { source: []const u8, text: []const u8 },
     /// The active session ID and working directory changed (after `new_session` or `switch_session`).
-    /// `id` is empty when the session is unrecorded.
     session: struct { id: []const u8, cwd: []const u8 },
     /// The model or the reasoning level changed. Requests that already
     /// run keep the selection they started with. Arrives before the
