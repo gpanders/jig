@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
+const Latch = @import("Latch.zig");
 const oauth = @import("oauth.zig");
 const config = @import("config.zig");
 
@@ -263,7 +264,7 @@ pub const Pending = struct {
     provider: []const u8,
     line: []const u8,
     arena: std.heap.ArenaAllocator,
-    done: Io.Event = .unset,
+    done: Latch = .{},
     result: Result = .{ .problem = "its auth command was stopped" },
 
     pub const Result = union(enum) {
@@ -273,8 +274,26 @@ pub const Pending = struct {
 
     /// Waits until the command finishes and returns its token or failure reason.
     pub fn wait(self: *Pending, io: Io) Io.Cancelable!Result {
-        try self.done.wait(io);
+        try self.done.event.wait(io);
         return self.result;
+    }
+
+    /// Waits until the command finishes or `abort` is set.
+    pub fn waitOrAbort(self: *const Pending, io: Io, abort: *const Latch) error{Aborted}!Result {
+        if (self.done.isSet()) return self.result;
+        if (abort.isSet()) return error.Aborted;
+        var woke: Io.Event = .unset;
+        var on_done: Latch.Listener = .{ .event = &woke };
+        var on_abort: Latch.Listener = .{ .event = &woke };
+        self.done.listen(io, &on_done);
+        defer self.done.unlisten(io, &on_done);
+        abort.listen(io, &on_abort);
+        defer abort.unlisten(io, &on_abort);
+        while (!self.done.isSet() and !abort.isSet()) {
+            woke.wait(io) catch return error.Aborted;
+        }
+        if (self.done.isSet()) return self.result;
+        return error.Aborted;
     }
 
     /// Sets the result and wakes waiters.
@@ -609,12 +628,15 @@ fn runCommand(
     const done = try select.await();
 
     const result = switch (done) {
-        .late => return problem(
-            arena,
-            provider,
-            "its auth command did not end within {d} seconds",
-            .{@as(f64, @floatFromInt(options.timeout.toMilliseconds())) / 1000},
-        ),
+        .late => |slept| {
+            slept catch return error.Canceled;
+            return problem(
+                arena,
+                provider,
+                "its auth command did not end within {d} seconds",
+                .{@as(f64, @floatFromInt(options.timeout.toMilliseconds())) / 1000},
+            );
+        },
         .ran => |ran| ran catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.Canceled => return error.Canceled,

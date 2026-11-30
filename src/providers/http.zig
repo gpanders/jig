@@ -169,7 +169,7 @@ pub const Http = struct {
             if (!self.given(header.name)) try headers.append(self.gpa, header);
         }
         const resolved_token: ?[]const u8 = if (self.options.pending_token) |pending| blk: {
-            const outcome = pending.wait(self.io) catch return error.Aborted;
+            const outcome = try pending.waitOrAbort(self.io, abort);
             switch (outcome) {
                 .token => |tok| break :blk tok,
                 .problem => |reason| {

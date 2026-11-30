@@ -2196,7 +2196,6 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     // Before the core stops, so that no server sends to a core that is gone.
     defer if (options.servers) |servers| servers.stop();
     if (options.auth_commands) |commands| commands.start(authFailure(core));
-    defer if (options.auth_commands) |commands| commands.stop();
     var refresh: ?std.Io.Future(
         void,
     ) = if (options.catalogs) |catalogs| io.concurrent(Catalogs.run, .{ catalogs, core }) catch |err| no: {
@@ -2204,6 +2203,8 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         break :no null;
     } else null;
     defer if (refresh) |*task| task.cancel(io);
+    // Stop auth commands first so any waiter in `Catalogs.run` wakes before `refresh.cancel`.
+    defer if (options.auth_commands) |commands| commands.stop();
     // Before the core stops, so that no check reaches a core that is gone.
     defer if (options.shim_set) |set| set.stop();
 
@@ -3405,12 +3406,19 @@ test "catalog refresh waits for async auth command and clears pending wait on au
             .cwd = "/work",
         });
         defer core.deinit();
+        var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
+        defer log.deinit();
         try core.start();
         defer core.stop();
+        const link = try core.connect(log.sink(), null);
+        defer link.close();
+        _ = link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } });
+        try log.waitFor(.response, 1);
         commands.start(authFailure(core));
         defer commands.stop();
 
         catalogs.run(core);
+        try log.waitFor(.models, 1);
         const received = try server.received();
         try testing.expect(std.mem.find(u8, received, "\r\nauthorization: Bearer cmd-secret\r\n") != null);
         try core.choose("", "mock/m1", null);
