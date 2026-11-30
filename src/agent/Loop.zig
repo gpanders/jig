@@ -1178,6 +1178,7 @@ fn keep(self: *Loop, agent: *Agent, message: protocol.Message) void {
         .thinking_delta => |delta| streaming.thinking.appendSlice(gpa, delta) catch return,
         .text_delta => |delta| streaming.text.appendSlice(gpa, delta) catch return,
         .tool_call => |call| {
+            if (call.parent != null) return;
             const copy: protocol.Message = .{ .tool_call = wire.own(@TypeOf(call), gpa, call) catch return };
             streaming.calls.append(gpa, copy) catch copy.deinit(gpa);
         },
@@ -1756,6 +1757,25 @@ fn replayRecords(self: *Loop, arena: Allocator, file: Journal.File) !void {
                 .expanded = result.expanded,
                 .time = result.time,
             }) });
+        },
+        .nested_call => |nested| switch (nested.shown) {
+            .nothing => {},
+            .view => |view| {
+                self.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
+                    .id = nested.call_id,
+                    .parent = nested.parent_call_id,
+                    .name = view.name orelse nested.name,
+                    .summary = view.summary,
+                    .expanded = view.expanded,
+                }) });
+                self.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
+                    .call_id = nested.call_id,
+                    .is_error = nested.is_error,
+                    .summary = nested.summary,
+                    .expanded = nested.expanded,
+                    .time = nested.time,
+                }) });
+            },
         },
         .event => |event| self.send(
             .{

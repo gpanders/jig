@@ -192,6 +192,7 @@ pub const Registry = struct {
             const definition: tools.Definition = .{
                 .description = tool.description,
                 .parameters_json = tool.parameters_json,
+                .visibility = tool.visibility,
             };
             set.putAssumeCapacity(tool.name, definition);
         }

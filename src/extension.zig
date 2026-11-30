@@ -1957,6 +1957,14 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         break :offered list;
     };
     const read_only = boolField(state, 1, who, "read_only");
+    const visibility: tools.Visibility = blk: {
+        const raw = stringField(state, arena, 1, who, "visibility", false) orelse break :blk .both;
+        break :blk std.meta.stringToEnum(tools.Visibility, raw) orelse lua.raise(
+            state,
+            "{s}: visibility must be one of both, direct, codemode, deferred",
+            .{who},
+        );
+    };
     const kept = arena.create(LuaTool) catch outOfMemory(state);
     kept.* = .{
         .host = host,
@@ -1971,6 +1979,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .prompt = guidelines,
         .actions = offered,
         .annotations = .{ .read_only = read_only },
+        .visibility = visibility,
         .ctx = kept,
         .execute = runTool,
         .render_call = showCall,
@@ -2585,7 +2594,7 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
         return 1;
     };
     const parameters = jsonOrNull(state, host.jobArena(), described.parameters_json);
-    c.lua_createtable(state, 0, 7);
+    c.lua_createtable(state, 0, 8);
     setString(state, "name", described.name);
     setString(state, "description", described.description);
     pushList(state, described.prompt);
@@ -2602,6 +2611,7 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     c.lua_setfield(state, -2, "parameters");
     c.lua_pushboolean(state, @intFromBool(described.isReadOnly()));
     c.lua_setfield(state, -2, "read_only");
+    setString(state, "visibility", @tagName(described.visibility));
     pushAnnotations(state, described.annotations);
     c.lua_setfield(state, -2, "annotations");
     return 1;
@@ -4057,8 +4067,10 @@ const HookRun = struct {
         const text = lua.string(state, -1).?;
         const is_error = c.lua_getfield(state, 1, "is_error") == c.LUA_TBOOLEAN and c.lua_toboolean(state, -1) != 0;
         if (!std.mem.eql(u8, text, result.text)) {
+            const nested = result.nested;
             // Reset summary, details, and images so the UI matches the modified text.
             result.* = tools.plainResult(self.arena, self.dupe(state, text), is_error);
+            result.nested = nested;
         } else {
             result.is_error = is_error;
         }
@@ -5176,9 +5188,11 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\assert(bash.actions[1].name == "stop" and bash.actions[2].label == "Run in background")
         \\assert(bash.read_only == false and next(bash.annotations) == nil)
         \\assert(jig.tools.read.read_only == true and jig.tools.read.annotations.read_only == true)
+        \\assert(jig.tools.read.visibility == "both" and jig.tools.cd.visibility == "direct")
+        \\assert(jig.tools.lua.visibility == "direct")
         \\assert(jig.tools.read.annotations ~= jig.tools.read.annotations)
-        \\jig.tool { name = "lookup", read_only = true, execute = function() return "ok" end }
-        \\assert(jig.tools.lookup.read_only == true and jig.tools.lookup.annotations.read_only == true)
+        \\jig.tool { name = "lookup", read_only = true, visibility = "codemode", execute = function() return "ok" end }
+        \\assert(jig.tools.lookup.read_only == true and jig.tools.lookup.visibility == "codemode")
         \\jig.tool { name = "plain", execute = function() return "ok" end }
         \\assert(jig.tools.plain.read_only == false and next(jig.tools.plain.annotations) == nil)
         \\jig.tool { name = "bash", description = bash.description, prompt = bash.prompt, parameters = parameters,

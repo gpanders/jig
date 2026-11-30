@@ -396,8 +396,21 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
         .{ .sections = sections, .tools = try self.toolSet(arena), .run = run },
         core.notifier(),
     );
-    const system = try system_prompt.render(arena, try system_prompt.withTools(arena, shown.sections, shown.tools));
-    return .{ .system = system, .tools = shown.tools };
+    var direct: tools.Set = .empty;
+    try direct.ensureTotalCapacity(arena, shown.tools.count());
+    for (shown.tools.keys(), shown.tools.values()) |name, definition| {
+        if (definition.visibility.inDirect()) direct.putAssumeCapacity(name, definition);
+    }
+    const has_lua = direct.contains(tools.lua.definition.name);
+    var prompted: tools.Set = .empty;
+    try prompted.ensureTotalCapacity(arena, shown.tools.count());
+    for (shown.tools.keys(), shown.tools.values()) |name, definition| {
+        if (definition.visibility.inDirect() or (has_lua and definition.visibility.inCodeMode())) {
+            prompted.putAssumeCapacity(name, definition);
+        }
+    }
+    const system = try system_prompt.render(arena, try system_prompt.withTools(arena, shown.sections, prompted));
+    return .{ .system = system, .tools = direct, .offered = shown.tools };
 }
 
 /// One run's model check, prompt, reply and compaction. `execute` reads and
@@ -423,7 +436,10 @@ pub const RunContext = struct {
 /// The system prompt and the tools of a request.
 pub const Prompt = struct {
     system: []const u8 = "",
+    /// Direct tools sent to the model provider (`visibility.inDirect()`).
     tools: tools.Set = .empty,
+    /// All tools surviving `before_request` hooks, including codemode-only tools.
+    offered: tools.Set = .empty,
 };
 
 pub const Summarized = struct {
@@ -764,10 +780,11 @@ fn callContext(
         .call_id = scoped_id,
         .hidden = hidden,
         .depth = self.depth,
-        .tools = .{ .registry = core.registry, .ctx = self, .allows = allows },
+        .tools = .{ .registry = core.registry, .ctx = batch, .allows = batchAllows },
         .seen = &self.seen,
         .agents = self.place.agents,
         .output = if (hidden) null else core.outputSender(),
+        .nested = if (hidden or self.quiet) null else self.nestedReporter(),
         .spill = self.tree.spill,
         .metadata = run,
     };
@@ -854,11 +871,136 @@ pub fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
     return self.mayUse(name);
 }
 
+fn batchAllows(ctx: ?*const anyopaque, name: []const u8) bool {
+    const batch: *const Batch = @ptrCast(@alignCast(ctx.?));
+    return batch.session.mayUse(name) and batch.offered.contains(name);
+}
+
+fn nestedReporter(self: *Session) tools.Nested {
+    return .{
+        .ctx = self,
+        .on_call = nestedOnCall,
+        .on_start = nestedOnStart,
+        .on_result = nestedOnResult,
+    };
+}
+
+fn nestedOnCall(
+    raw: *anyopaque,
+    call_id: []const u8,
+    parent_call_id: []const u8,
+    name: []const u8,
+    rendered: tools.RenderedCall,
+) void {
+    const self: *const Session = @ptrCast(@alignCast(raw));
+    const message = buildNestedCall(self.core.gpa, call_id, parent_call_id, name, rendered) catch return;
+    self.send(message);
+}
+
+fn buildNestedCall(
+    gpa: std.mem.Allocator,
+    call_id: []const u8,
+    parent_call_id: []const u8,
+    name: []const u8,
+    rendered: tools.RenderedCall,
+) std.mem.Allocator.Error!protocol.Message {
+    const id = try gpa.dupe(u8, call_id);
+    errdefer gpa.free(id);
+    const parent = try gpa.dupe(u8, parent_call_id);
+    errdefer gpa.free(parent);
+    const display = try gpa.dupe(u8, rendered.name orelse name);
+    errdefer gpa.free(display);
+    const summary: Block = try .init(gpa, rendered.summary);
+    errdefer summary.deinit(gpa);
+    const expanded: Block = try .init(gpa, rendered.expanded);
+    return .{ .tool_call = .{
+        .id = id,
+        .parent = parent,
+        .name = display,
+        .summary = summary,
+        .expanded = expanded,
+    } };
+}
+
+fn nestedOnStart(
+    raw: *anyopaque,
+    call_id: []const u8,
+    started_ms: i64,
+    call_actions: []const tools.Action,
+) void {
+    const self: *const Session = @ptrCast(@alignCast(raw));
+    const message = buildNestedStart(self.core.gpa, call_id, started_ms, call_actions) catch return;
+    self.send(message);
+}
+
+fn buildNestedStart(
+    gpa: std.mem.Allocator,
+    call_id: []const u8,
+    started_ms: i64,
+    call_actions: []const tools.Action,
+) std.mem.Allocator.Error!protocol.Message {
+    const id = try gpa.dupe(u8, call_id);
+    errdefer gpa.free(id);
+    const list = try gpa.alloc(protocol.Action, call_actions.len);
+    var filled: usize = 0;
+    errdefer {
+        for (list[0..filled]) |item| {
+            gpa.free(item.name);
+            gpa.free(item.label);
+        }
+        gpa.free(list);
+    }
+    for (call_actions, 0..) |action, index| {
+        const name = try gpa.dupe(u8, action.name);
+        errdefer gpa.free(name);
+        const label = try gpa.dupe(u8, action.label);
+        list[index] = .{ .name = name, .label = label };
+        filled = index + 1;
+    }
+    return .{ .tool_start = .{
+        .call_id = id,
+        .started_ms = started_ms,
+        .actions = list,
+    } };
+}
+
+fn nestedOnResult(
+    raw: *anyopaque,
+    call_id: []const u8,
+    result: tools.Result,
+    time: i64,
+) void {
+    const self: *const Session = @ptrCast(@alignCast(raw));
+    const message = buildNestedResult(self.core.gpa, call_id, result, time) catch return;
+    self.send(message);
+}
+
+fn buildNestedResult(
+    gpa: std.mem.Allocator,
+    call_id: []const u8,
+    result: tools.Result,
+    time: i64,
+) std.mem.Allocator.Error!protocol.Message {
+    const id = try gpa.dupe(u8, call_id);
+    errdefer gpa.free(id);
+    const summary: Block = try .init(gpa, result.summary);
+    errdefer summary.deinit(gpa);
+    const expanded: Block = try .init(gpa, result.expanded);
+    return .{ .tool_result = .{
+        .call_id = id,
+        .is_error = result.is_error,
+        .summary = summary,
+        .expanded = expanded,
+        .time = time,
+    } };
+}
+
 /// Concurrent tool calls from one reply and their results. A worker runs
 /// each step for every call. The loop records the results in order.
 pub const Batch = struct {
     session: *Session,
     tools: tools.Set,
+    offered: tools.Set,
     stream: *const Stream,
     calls: []const ToolCall,
     results: []Outcome,
@@ -898,6 +1040,7 @@ pub const Batch = struct {
         return .{
             .session = session,
             .tools = ctx.prompt.tools,
+            .offered = ctx.prompt.offered,
             .stream = stream,
             .calls = calls,
             .results = results,
@@ -1320,6 +1463,15 @@ fn dropShown(self: *Session, stream: *const Stream) void {
     }
 }
 
+/// Removes this subagent's wire-id prefix so journal records match raw call ids.
+fn unscopeId(self: *const Session, id: []const u8) []const u8 {
+    if (self.isRoot()) return id;
+    if (std.mem.startsWith(u8, id, self.id) and id.len > self.id.len and id[self.id.len] == '/') {
+        return id[self.id.len + 1 ..];
+    }
+    return id;
+}
+
 /// Records the tool result and tells clients. `text` is sent to the model.
 fn showResult(
     self: *Session,
@@ -1334,10 +1486,41 @@ fn showResult(
     const summary: Block = try .init(gpa, result.summary);
     errdefer summary.deinit(gpa);
     const expanded: Block = try .init(gpa, result.expanded);
+    errdefer expanded.deinit(gpa);
     const time = self.clock();
-    if (self.recorder()) |journal| self.keep(
-        journal.toolResult(call_id, result.is_error, text, result.images, summary, expanded, time),
-    );
+    if (self.recorder()) |journal| {
+        for (result.nested) |nested| {
+            const call_summary: Block = try .init(gpa, nested.call_summary);
+            defer call_summary.deinit(gpa);
+            const call_expanded: Block = try .init(gpa, nested.call_expanded);
+            defer call_expanded.deinit(gpa);
+            const shown: Journal.Assistant.Shown = if (nested.hidden)
+                .nothing
+            else
+                .{ .view = .{
+                    .name = nested.display_name,
+                    .summary = call_summary,
+                    .expanded = call_expanded,
+                } };
+            const nested_summary: Block = try .init(gpa, nested.result_summary);
+            defer nested_summary.deinit(gpa);
+            const nested_expanded: Block = try .init(gpa, nested.result_expanded);
+            defer nested_expanded.deinit(gpa);
+            self.keep(journal.nestedCall(
+                self.unscopeId(nested.call_id),
+                self.unscopeId(nested.parent_call_id),
+                nested.name,
+                shown,
+                nested.is_error,
+                nested_summary,
+                nested_expanded,
+                nested.time,
+            ));
+        }
+        self.keep(
+            journal.toolResult(call_id, result.is_error, text, result.images, summary, expanded, time),
+        );
+    }
     const message: protocol.Message = .{
         .tool_result = .{
             .call_id = id,

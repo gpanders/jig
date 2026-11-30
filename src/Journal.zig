@@ -258,11 +258,28 @@ pub const Compaction = struct {
     elapsed_ms: ?u64 = null,
 };
 
+/// A nested tool call made inside a parent tool. Stored for UI replay only
+/// and omitted from model history.
+pub const NestedCall = struct {
+    type: []const u8 = "nested_call",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    call_id: []const u8,
+    parent_call_id: []const u8,
+    name: []const u8,
+    shown: Assistant.Shown,
+    is_error: bool,
+    summary: content.Block = .{},
+    expanded: content.Block = .{},
+};
+
 pub const Record = union(enum) {
     user: User,
     event: Event,
     assistant: Assistant,
     tool_result: ToolResult,
+    nested_call: NestedCall,
     selection: Selection,
     usage: Usage,
     compaction: Compaction,
@@ -375,7 +392,7 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
     var calls: []const Assistant.Call = &.{};
     var first = path.len;
     while (first > 0) : (first -= 1) switch (path[first - 1]) {
-        .tool_result, .usage, .selection, .cwd => {},
+        .tool_result, .nested_call, .usage, .selection, .cwd => {},
         .assistant => |record| {
             calls = record.calls;
             break;
@@ -458,7 +475,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
         .compaction => |record| try compact(gpa, &history, record),
         .selection => |record| chosen = record,
         .cwd => |record| moved = record,
-        .usage => {},
+        .usage, .nested_call => {},
     };
 
     const complete = history.items.len;
@@ -885,6 +902,31 @@ pub fn toolResult(
         .is_error = is_error,
         .text = text,
         .images = images,
+        .summary = summary,
+        .expanded = expanded,
+    });
+}
+
+pub fn nestedCall(
+    self: *Journal,
+    call_id: []const u8,
+    parent_call_id: []const u8,
+    name: []const u8,
+    shown: Assistant.Shown,
+    is_error: bool,
+    summary: content.Block,
+    expanded: content.Block,
+    time: i64,
+) Error!void {
+    return self.appendRecord(NestedCall{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = time,
+        .call_id = call_id,
+        .parent_call_id = parent_call_id,
+        .name = name,
+        .shown = shown,
+        .is_error = is_error,
         .summary = summary,
         .expanded = expanded,
     });
@@ -1664,4 +1706,52 @@ test "a journal in memory holds its records until it is cleared" {
 
     journal.clear();
     try testing.expectEqual(0, (try read(arena, try journal.snapshot(arena))).path.len);
+}
+
+test "nested_call records round-trip and do not affect model history or result order" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal: Journal = undefined;
+    const sid = newId(testing.io);
+    try journal.create(testing.io, tmp.dir, &sid, "/work");
+    defer journal.close();
+
+    try journal.user("go", 1);
+    try journal.assistant("fake/m", .{
+        .text = "",
+        .thinking = "",
+        .tool_calls = &.{helpers.toolCall("call-lua", "lua", "{\"script\":\"return 1\"}")},
+    }, &.{
+        .{ .view = .{ .summary = .{ .text = "return 1" } } },
+    }, 2);
+    try journal.nestedCall(
+        "call-lua/1",
+        "call-lua",
+        "read",
+        .{ .view = .{ .summary = .{ .text = "a.txt" } } },
+        false,
+        .{ .text = "1 line" },
+        .{ .text = "1│ hi" },
+        3,
+    );
+    try journal.toolResult("call-lua", false, "hi", &.{}, .{}, .{ .text = "hi" }, 4);
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const bytes = try journal.snapshot(arena);
+    const file = try read(arena, bytes);
+    try testing.expectEqual(4, file.path.len);
+    const nested = file.path[2].nested_call;
+    try testing.expectEqualStrings("call-lua/1", nested.call_id);
+    try testing.expectEqualStrings("call-lua", nested.parent_call_id);
+    try testing.expectEqualStrings("read", nested.name);
+    try testing.expectEqualStrings("a.txt", nested.shown.view.summary.text);
+    try testing.expectEqualStrings("1 line", nested.summary.text);
+    try testing.expectEqualStrings("1│ hi", nested.expanded.text);
+
+    var loaded = try parse(testing.allocator, bytes);
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqual(3, loaded.history.len);
+    try testing.expectEqualStrings("call-lua", loaded.history[2].tool_result.call_id);
 }

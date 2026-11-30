@@ -2934,6 +2934,160 @@ test "an attach that asks for a replay gets the conversation of the session agai
     try testing.expectEqual(30, usage.context_tokens);
 }
 
+test "lua tool nested calls emit parent tool_call events, replay from journal, and stay out of model history" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const file_path = try dir.write("hello.txt", "from nested read\n");
+    const script = try arena.print(
+        \\local text, err = tools.read{{ path = "{s}" }}
+        \\assert(err == nil, tostring(err))
+        \\print(text:match("^[^\n]+"))
+    , .{file_path});
+    const lua_args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, session_id, dir.root);
+    var options = testOptions(&.{});
+    options.journal = journal;
+    options.registry = &dir.registry;
+    options.cwd = dir.root;
+
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-lua", "lua", lua_args)}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+    harness.log.collect();
+
+    var saw_nested_call = false;
+    var saw_nested_start = false;
+    var saw_nested_result = false;
+    for (harness.log.events.items) |event| switch (event) {
+        .tool_call => |call| if (std.mem.eql(u8, call.id, "call-lua/1")) {
+            saw_nested_call = true;
+            try testing.expectEqualStrings("call-lua", call.parent.?);
+            try testing.expectEqualStrings("read", call.name);
+        },
+        .tool_start => |start| if (std.mem.eql(u8, start.call_id, "call-lua/1")) {
+            saw_nested_start = true;
+        },
+        .tool_result => |result| if (std.mem.eql(u8, result.call_id, "call-lua/1")) {
+            saw_nested_result = true;
+            try testing.expect(!result.is_error);
+        },
+        else => {},
+    };
+    try testing.expect(saw_nested_call);
+    try testing.expect(saw_nested_start);
+    try testing.expect(saw_nested_result);
+
+    const next_messages = harness.request(1).messages;
+    try testing.expectEqual(@as(usize, 3), next_messages.len);
+    try testing.expectEqualStrings("call-lua", next_messages[2].tool_result.call_id);
+    try testing.expectEqualStrings("1│ from nested read\n", next_messages[2].tool_result.text);
+
+    try harness.send(.detach);
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try harness.subscribeFrom(second.sink());
+    try second.waitFor(.replay_end, 1);
+
+    var replayed_call = false;
+    var replayed_result = false;
+    for (second.events.items) |event| switch (event) {
+        .tool_call => |call| if (std.mem.eql(u8, call.id, "call-lua/1")) {
+            replayed_call = true;
+            try testing.expectEqualStrings("call-lua", call.parent.?);
+            try testing.expectEqualStrings("read", call.name);
+        },
+        .tool_result => |result| if (std.mem.eql(u8, result.call_id, "call-lua/1")) {
+            replayed_result = true;
+            try testing.expect(!result.is_error);
+        },
+        else => {},
+    };
+    try testing.expect(replayed_call);
+    try testing.expect(replayed_result);
+}
+
+test "tool visibility filters direct tools and before_request hides removed tools from lua" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Hooks = struct {
+        fn run(_: *const tools.Tool, _: tools.Context, a: std.mem.Allocator, _: []const u8) tools.Result {
+            return tools.plainResult(a, "from-codemode", false);
+        }
+        fn removeBash(_: ?*anyopaque, _: std.mem.Allocator, event: *Prompt, _: *Diagnostics) anyerror!void {
+            _ = event.tools.orderedRemove("bash");
+        }
+    };
+
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "cm_tool",
+        .description = "Only inside lua.",
+        .parameters_json = "{}",
+        .visibility = .codemode,
+        .execute = Hooks.run,
+    });
+    try builder.register(.{
+        .name = "deferred_tool",
+        .description = "Hidden until discovered.",
+        .parameters_json = "{}",
+        .visibility = .deferred,
+        .execute = Hooks.run,
+    });
+    try builder.hook(.{ .name = "drop-bash", .before_request = Hooks.removeBash });
+    const registry = builder.registry();
+
+    const lua_args = try std.json.Stringify.valueAlloc(arena, .{
+        .script =
+        \\assert(tools.bash == nil)
+        \\assert(tools.cd == nil)
+        \\assert(tools.deferred_tool == nil)
+        \\local text, err = tools.cm_tool{}
+        \\assert(err == nil, tostring(err))
+        \\return text
+        ,
+    }, .{});
+
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{
+            toolCall("call-direct-cm", "cm_tool", "{}"),
+            toolCall("call-lua", "lua", lua_args),
+        }, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+    const first_tools = harness.request(0).tools;
+    for (first_tools) |name| {
+        try testing.expect(!std.mem.eql(u8, name, "cm_tool"));
+        try testing.expect(!std.mem.eql(u8, name, "deferred_tool"));
+        try testing.expect(!std.mem.eql(u8, name, "bash"));
+    }
+    const messages = harness.request(1).messages;
+    try testing.expect(std.mem.find(u8, messages[2].tool_result.text, "not") != null);
+    try testing.expectEqualStrings("from-codemode", messages[3].tool_result.text);
+}
+
 test "a UI gets the transcript of an agent only while it subscribes, after a replay" {
     const journal = try testing.allocator.create(Journal);
     try journal.createMemory(testing.allocator, testing.io, "/work");

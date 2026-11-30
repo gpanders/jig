@@ -78,6 +78,9 @@ pub const Context = struct {
     output: ?Output = null,
     /// Where a call can keep all of a long output. Null when it cannot.
     spill: ?Spill = null,
+    /// Reports nested tool calls made inside a tool. Null when nested calls
+    /// are not streamed to UIs.
+    nested: ?Nested = null,
     /// Session, model and thinking metadata exposed to tool commands.
     metadata: Metadata = .{},
 
@@ -184,6 +187,46 @@ pub const Image = struct {
     data: []const u8,
 };
 
+/// One completed nested call made by a tool, recorded in the session journal
+/// for UI replay without entering the model's history.
+pub const NestedCall = struct {
+    call_id: []const u8,
+    parent_call_id: []const u8,
+    name: []const u8,
+    display_name: ?[]const u8 = null,
+    call_summary: content.Content = &.{},
+    call_expanded: content.Content = &.{},
+    hidden: bool = false,
+    is_error: bool = false,
+    result_summary: content.Content = &.{},
+    result_expanded: content.Content = &.{},
+    time: i64 = 0,
+};
+
+/// Reports nested tool call lifecycle events to the UI while a parent tool runs.
+pub const Nested = struct {
+    ctx: *anyopaque,
+    on_call: *const fn (
+        ctx: *anyopaque,
+        call_id: []const u8,
+        parent_call_id: []const u8,
+        name: []const u8,
+        rendered: RenderedCall,
+    ) void,
+    on_start: *const fn (
+        ctx: *anyopaque,
+        call_id: []const u8,
+        started_ms: i64,
+        actions: []const Action,
+    ) void,
+    on_result: *const fn (
+        ctx: *anyopaque,
+        call_id: []const u8,
+        result: Result,
+        time: i64,
+    ) void,
+};
+
 pub const Result = struct {
     text: []const u8,
     /// Images sent after `text` to vision-capable models.
@@ -192,6 +235,8 @@ pub const Result = struct {
     details_json: []const u8 = "",
     summary: content.Content = &.{},
     expanded: content.Content = &.{},
+    /// Nested tool calls made while this call ran, kept in the journal for UI replay.
+    nested: []const NestedCall = &.{},
 };
 
 /// UI display of a tool call. `summary` is the collapsed line after the tool
@@ -231,11 +276,32 @@ pub const RenderContext = struct {
     }
 };
 
+/// Controls where a tool is offered to the model.
+pub const Visibility = enum {
+    /// Offered directly to the model and exposed inside code mode.
+    both,
+    /// Offered directly to the model only; unavailable inside code mode.
+    direct,
+    /// Exposed inside code mode only; omitted from direct tool calls.
+    codemode,
+    /// Omitted from both direct tool calls and code mode until discovered.
+    deferred,
+
+    pub fn inDirect(self: Visibility) bool {
+        return self == .both or self == .direct;
+    }
+
+    pub fn inCodeMode(self: Visibility) bool {
+        return self == .both or self == .codemode;
+    }
+};
+
 pub const Definition = struct {
     description: []const u8,
     parameters_json: []const u8,
     /// Guidelines added to the system prompt when this tool is offered.
     prompt: []const []const u8 = &.{},
+    visibility: Visibility = .both,
 };
 
 pub const Set = std.array_hash_map.String(Definition);
@@ -290,6 +356,8 @@ pub const Tool = struct {
     annotations: Annotations = .{},
     /// Whether consecutive calls may run concurrently even when not read-only.
     concurrent: bool = false,
+    /// Where this tool is offered to the model.
+    visibility: Visibility = .both,
     /// The tool that this one took the place of. A registry sets it.
     previous: ?*const Tool = null,
 
@@ -314,7 +382,12 @@ pub const Tool = struct {
     }
 
     pub fn definition(self: *const Tool) Definition {
-        return .{ .description = self.description, .parameters_json = self.parameters_json, .prompt = self.prompt };
+        return .{
+            .description = self.description,
+            .parameters_json = self.parameters_json,
+            .prompt = self.prompt,
+            .visibility = self.visibility,
+        };
     }
 };
 
@@ -333,6 +406,10 @@ fn Builtin(comptime module: type) type {
                 module.definition.annotations
             else
                 .{},
+            .visibility = if (@hasField(@TypeOf(module.definition), "visibility"))
+                module.definition.visibility
+            else
+                .both,
             .execute = run,
             .render_call = show,
             .render_result = showResult,
@@ -436,6 +513,17 @@ fn executeTool(
         return fail(arena, "{s}: {s}", .{ tool.name, @errorName(err) });
     };
 
+    const is_error = if (@hasField(@TypeOf(output), "is_error")) output.is_error else false;
+    const nested = if (@hasField(@TypeOf(output), "nested")) output.nested else &.{};
+    if (is_error) {
+        return .{
+            .text = output.text,
+            .is_error = true,
+            .expanded = content.text(arena, output.text) catch &.{},
+            .nested = nested,
+        };
+    }
+
     // Details and content only reach Lua and the UI, so running out of memory leaves them out.
     const data = module.resultData(arena, output) catch null;
     const details_json = if (data) |found|
@@ -452,6 +540,7 @@ fn executeTool(
         .details_json = details_json,
         .summary = shown.summary,
         .expanded = shown.expanded,
+        .nested = nested,
     };
 }
 
@@ -779,6 +868,7 @@ pub const TestDir = struct {
             .output = self.output,
             .spill = self.spill,
             .call_id = self.call_id,
+            .tools = .{ .registry = &self.registry },
             .metadata = self.metadata,
         };
     }

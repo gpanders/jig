@@ -12,6 +12,7 @@ pub const default_memory_limit: usize = 64 * 1024 * 1024;
 pub const default_hook_instructions: c_int = 1_000;
 pub const default_timeout_ms: i64 = 120 * std.time.ms_per_s;
 const max_table_depth: usize = 4;
+const max_nesting: u8 = 4;
 
 pub const definition = .{
     .name = "lua",
@@ -20,6 +21,7 @@ pub const definition = .{
         "Use lua to run a short script when combining or filtering several steps in one turn.",
         "Print the output you want returned.",
     },
+    .visibility = .direct,
     .Args = Args,
     .execute = execute,
 };
@@ -30,6 +32,8 @@ pub const Args = struct {
 
 pub const Output = struct {
     text: []const u8,
+    is_error: bool = false,
+    nested: []const tools.NestedCall = &.{},
 };
 
 pub const Data = struct {};
@@ -61,9 +65,15 @@ fn firstLine(script: []const u8) []const u8 {
     return "";
 }
 
+var tool_call_tag: u8 = 0;
+
 const Runner = struct {
+    ctx: tools.Context,
     arena: Allocator,
     output: std.ArrayList(u8) = .empty,
+    nested: std.ArrayList(tools.NestedCall) = .empty,
+    tool_names: []const []const u8 = &.{},
+    call_seq: u32 = 0,
 
     fn install(self: *Runner, vm: *lua.Vm) lua.Error!void {
         try vm.protect(Runner, installProtected, self);
@@ -80,10 +90,130 @@ const Runner = struct {
         lua.c.lua_pushcclosure(state, luaIoWrite, 1);
         lua.c.lua_setfield(state, -2, "write");
         lua.c.lua_setglobal(state, "io");
+
+        lua.c.lua_createtable(state, 0, @intCast(self.tool_names.len));
+        for (self.tool_names) |name| {
+            lua.pushString(state, name);
+            lua.c.lua_pushlightuserdata(state, self);
+            lua.pushString(state, name);
+            lua.c.lua_pushcclosure(state, luaToolCall, 2);
+            lua.c.lua_rawset(state, -3);
+        }
+        lua.c.lua_setglobal(state, "tools");
     }
 
     fn fromUpvalue(state: lua.State) *Runner {
         return @ptrCast(@alignCast(lua.c.lua_touserdata(state, lua.c.lua_upvalueindex(1)).?));
+    }
+
+    fn luaToolCall(raw: ?lua.State) callconv(.c) c_int {
+        const state = raw.?;
+        if (lua.c.lua_isyieldable(state) == 0) {
+            return lua.raise(state, "tool calls cannot run inside a C callback such as table.sort", .{});
+        }
+        const self = fromUpvalue(state);
+        const name = lua.string(state, lua.c.lua_upvalueindex(2)) orelse "";
+        const args_json = encodeArgs(state, self.arena);
+        lua.c.lua_settop(state, 0);
+        lua.c.lua_pushlightuserdata(state, &tool_call_tag);
+        lua.pushString(state, name);
+        lua.pushString(state, args_json);
+        return lua.c.lua_yieldk(state, 3, 0, afterToolYield);
+    }
+
+    fn afterToolYield(raw: ?lua.State, _: c_int, _: lua.c.lua_KContext) callconv(.c) c_int {
+        return lua.c.lua_gettop(raw.?);
+    }
+
+    fn encodeArgs(state: lua.State, arena: Allocator) []const u8 {
+        if (lua.c.lua_gettop(state) < 1 or lua.c.lua_type(state, 1) == lua.c.LUA_TNIL) return "{}";
+        var buffer: std.Io.Writer.Allocating = .init(arena);
+        var encoder: lua.Encoder = .init(&buffer.writer);
+        encoder.write(state, 1) catch |err| switch (err) {
+            error.WriteFailed => lua.raise(state, "out of memory", .{}),
+            error.Unsupported => lua.raise(state, "{s}", .{encoder.problem}),
+        };
+        return buffer.written();
+    }
+
+    fn runToolCall(self: *Runner, name: []const u8, args_json: []const u8) Allocator.Error!tools.Result {
+        const available = self.ctx.tools orelse return tools.plainResult(
+            self.arena,
+            "tool calls are not available here",
+            true,
+        );
+        if (available.depth >= max_nesting) {
+            return tools.plainResult(self.arena, "not run: tool call nesting limit reached", true);
+        }
+        const registered = available.registry.find(name);
+        if (registered) |tool| {
+            if (!tool.visibility.inCodeMode()) {
+                return tools.plainResult(self.arena, "not run: tool is not available in lua", true);
+            }
+        }
+        self.call_seq += 1;
+        const child_id = if (self.ctx.call_id.len > 0)
+            try self.arena.print("{s}/{d}", .{ self.ctx.call_id, self.call_seq })
+        else
+            try self.arena.print("{d}", .{self.call_seq});
+
+        const found = available.find(name);
+        const render_ctx: tools.RenderContext = .{
+            .cwd = self.ctx.metadata.cwd orelse "",
+            .session = self.ctx.metadata.session,
+            .tools = available,
+        };
+        const rendered = try available.registry.renderCall(self.arena, render_ctx, name, args_json);
+        const hidden = self.ctx.hidden or rendered == null;
+        if (!hidden) {
+            if (self.ctx.nested) |nested| {
+                nested.on_call(nested.ctx, child_id, self.ctx.call_id, name, rendered.?);
+                const started_ms = std.Io.Clock.real.now(self.ctx.io).toMilliseconds();
+                nested.on_start(nested.ctx, child_id, started_ms, &.{});
+            }
+        }
+
+        var child_ctx = self.ctx;
+        child_ctx.call_id = child_id;
+        child_ctx.hidden = hidden;
+        child_ctx.actions = null;
+        child_ctx.tools = .{
+            .registry = available.registry,
+            .ctx = available.ctx,
+            .allows = available.allows,
+            .depth = available.depth +| 1,
+        };
+
+        const result = if (found == null and registered != null)
+            tools.plainResult(self.arena, "not run: this agent cannot use the tool", true)
+        else
+            available.registry.call(child_ctx, self.arena, name, args_json);
+
+        const finished_ms = std.Io.Clock.real.now(self.ctx.io).toMilliseconds();
+        if (!hidden) {
+            if (self.ctx.nested) |nested| {
+                nested.on_result(nested.ctx, child_id, result, finished_ms);
+            }
+        }
+
+        const display_name = if (rendered) |shown|
+            if (shown.name) |custom| if (!std.mem.eql(u8, custom, name)) custom else null else null
+        else
+            null;
+        try self.nested.append(self.arena, .{
+            .call_id = child_id,
+            .parent_call_id = self.ctx.call_id,
+            .name = name,
+            .display_name = display_name,
+            .call_summary = if (rendered) |shown| shown.summary else &.{},
+            .call_expanded = if (rendered) |shown| shown.expanded else &.{},
+            .hidden = hidden,
+            .is_error = result.is_error,
+            .result_summary = result.summary,
+            .result_expanded = result.expanded,
+            .time = finished_ms,
+        });
+        return result;
     }
 
     fn luaPrint(raw: ?lua.State) callconv(.c) c_int {
@@ -124,9 +254,38 @@ const Runner = struct {
     }
 };
 
-fn fail(ctx: tools.Context, message: []const u8) error{ScriptFailed} {
-    if (ctx.detail) |slot| slot.* = message;
-    return error.ScriptFailed;
+fn collectToolNames(arena: Allocator, ctx: tools.Context) Allocator.Error![]const []const u8 {
+    const available = ctx.tools orelse return &.{};
+    const defs = try available.registry.definitions(arena);
+    var names: std.ArrayList([]const u8) = .empty;
+    for (defs.keys()) |name| {
+        const tool = available.find(name) orelse continue;
+        if (!tool.visibility.inCodeMode()) continue;
+        try names.append(arena, name);
+    }
+    return names.items;
+}
+
+const PushResult = struct {
+    thread: lua.State,
+    arena: Allocator,
+    result: tools.Result,
+};
+
+fn pushToolResult(vm: *lua.Vm, payload: *PushResult) void {
+    const state = vm.state;
+    const result = payload.result;
+    if (lua.c.lua_checkstack(state, 4) == 0) lua.raise(state, "not enough stack space", .{});
+    if (lua.c.lua_checkstack(payload.thread, 3) == 0) lua.raise(state, "not enough stack space", .{});
+    const details: std.json.Value = if (result.details_json.len == 0)
+        .null
+    else
+        std.json.parseFromSliceLeaky(std.json.Value, payload.arena, result.details_json, .{}) catch .null;
+    if (result.is_error) lua.c.lua_pushnil(state);
+    lua.pushString(state, result.text);
+    if (!result.is_error) lua.c.lua_pushnil(state);
+    lua.pushJson(state, details);
+    lua.c.lua_xmove(state, payload.thread, 3);
 }
 
 pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
@@ -141,40 +300,73 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     vm.abort = ctx.abort;
     vm.deadline = std.Io.Timestamp.now(ctx.io, .awake).addDuration(.fromMilliseconds(default_timeout_ms));
 
-    var runner: Runner = .{ .arena = arena };
+    var runner: Runner = .{
+        .ctx = ctx,
+        .arena = arena,
+        .tool_names = try collectToolNames(arena, ctx),
+    };
     runner.install(vm) catch {
         const msg = try arena.dupe(u8, lua.string(vm.main, -1) orelse "failed to initialize lua VM");
         lua.c.lua_settop(vm.main, 0);
-        return fail(ctx, msg);
+        return .{ .text = msg, .is_error = true };
     };
 
     const thread = vm.newThread() catch {
         const msg = try arena.dupe(u8, lua.string(vm.main, -1) orelse "failed to start script coroutine");
         lua.c.lua_settop(vm.main, 0);
-        return fail(ctx, msg);
+        return .{ .text = msg, .is_error = true };
     };
     defer vm.release(thread);
 
     const script = args.script.value;
     if (lua.c.luaL_loadbufferx(thread.state, script.ptr, script.len, "=script", "t") != lua.c.LUA_OK) {
         const msg = try arena.dupe(u8, lua.string(thread.state, -1) orelse "syntax error");
-        return fail(ctx, msg);
+        return .{ .text = msg, .is_error = true };
     }
 
-    switch (vm.resumeRaw(thread, 0)) {
-        .finished => |count| {
-            _ = try appendReturnValues(arena, thread.state, count, &runner.output, tools.max_output_bytes);
-            if (runner.output.items.len == 0) return .{ .text = "(no output)" };
-            return .{ .text = runner.output.items };
-        },
-        .yielded => return fail(
-            ctx,
-            try formatError(arena, runner.output.items, "cannot yield from top-level script", thread.state),
-        ),
-        .err => {
-            const msg = errorText(arena, thread.state) catch "lua error";
-            return fail(ctx, try formatError(arena, runner.output.items, msg, thread.state));
-        },
+    var resume_args: c_int = 0;
+    while (true) {
+        switch (vm.resumeRaw(thread, resume_args)) {
+            .finished => |count| {
+                _ = try appendReturnValues(arena, thread.state, count, &runner.output, tools.max_output_bytes);
+                const text = if (runner.output.items.len == 0) "(no output)" else runner.output.items;
+                return .{ .text = text, .nested = runner.nested.items };
+            },
+            .yielded => |yielded| {
+                const is_tool_call = yielded == 3 and
+                    lua.c.lua_type(thread.state, -3) == lua.c.LUA_TLIGHTUSERDATA and
+                    lua.c.lua_touserdata(thread.state, -3) == @as(*anyopaque, &tool_call_tag) and
+                    lua.c.lua_type(thread.state, -2) == lua.c.LUA_TSTRING and
+                    lua.c.lua_type(thread.state, -1) == lua.c.LUA_TSTRING;
+                if (!is_tool_call) {
+                    const text = try formatError(
+                        arena,
+                        runner.output.items,
+                        "cannot yield from top-level script",
+                        thread.state,
+                    );
+                    return .{ .text = text, .is_error = true, .nested = runner.nested.items };
+                }
+                const name = try arena.dupe(u8, lua.string(thread.state, -2).?);
+                const args_json = try arena.dupe(u8, lua.string(thread.state, -1).?);
+                lua.c.lua_settop(thread.state, -4);
+
+                const result = try runner.runToolCall(name, args_json);
+                var payload: PushResult = .{ .thread = thread.state, .arena = arena, .result = result };
+                vm.protect(PushResult, pushToolResult, &payload) catch {
+                    const msg = try arena.dupe(u8, lua.string(vm.main, -1) orelse "lua error");
+                    lua.c.lua_settop(vm.main, 0);
+                    const text = try formatError(arena, runner.output.items, msg, thread.state);
+                    return .{ .text = text, .is_error = true, .nested = runner.nested.items };
+                };
+                resume_args = 3;
+            },
+            .err => {
+                const msg = errorText(arena, thread.state) catch "lua error";
+                const text = try formatError(arena, runner.output.items, msg, thread.state);
+                return .{ .text = text, .is_error = true, .nested = runner.nested.items };
+            },
+        }
     }
 }
 
@@ -524,6 +716,9 @@ fn isLuaIdentifier(text: []const u8) bool {
 }
 
 const testing = std.testing;
+const registry_mod = @import("../registry.zig");
+const Registry = registry_mod.Registry;
+const sandbox = @import("../sandbox.zig");
 
 test "lua tool captures print and io.write output" {
     var dir = try tools.TestDir.init();
@@ -700,4 +895,188 @@ test "lua tool reports syntax error with line number and marks error" {
     });
     try testing.expect(bad.is_error);
     try testing.expect(std.mem.find(u8, bad.text, "script:2:") != null);
+}
+
+test "lua tool calls agent tools, supports pcall and non-identifier names, and excludes lua" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.write("sample.txt", "first line\nsecond line\n");
+
+    const DashTool = struct {
+        fn exec(_: *const tools.Tool, _: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
+            var result = tools.plainResult(arena, arena.print("dash:{s}", .{args_json}) catch "", false);
+            result.details_json = "{\"ok\":true}";
+            return result;
+        }
+    };
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{
+        .name = "dash-tool",
+        .description = "Tool with hyphen.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .execute = DashTool.exec,
+    });
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.tools = .{ .registry = &registry };
+
+    const script = try dir.arena().print(
+        \\assert(tools.lua == nil, "lua must not be exposed")
+        \\local text, err, details = tools.read{{ path = "{s}", limit = 1 }}
+        \\assert(err == nil, tostring(err))
+        \\assert(type(details) == "table", "expected details table")
+        \\print(text:match("^[^\n]+"))
+        \\local ok, dtext, derr, ddet = pcall(function()
+        \\  return tools["dash-tool"]{{ n = 3 }}
+        \\end)
+        \\assert(ok and derr == nil and ddet.ok == true)
+        \\print(dtext)
+    , .{path});
+    const args = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script }, .{});
+    const result = registry.call(ctx, dir.arena(), "lua", args);
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("1│ first line\ndash:{\"n\":3}\n", result.text);
+}
+
+test "lua tool runs nested calls through tool_call and tool_result hooks" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.write("note.txt", "hello\n");
+
+    const Hooks = struct {
+        fn check(_: ?*anyopaque, arena: Allocator, made: registry_mod.Call) !?[]const u8 {
+            if (std.mem.eql(u8, made.name, "write")) return try arena.dupe(u8, "blocked by policy");
+            return null;
+        }
+
+        fn change(
+            _: ?*anyopaque,
+            arena: Allocator,
+            made: registry_mod.Call,
+            result: *tools.Result,
+        ) !void {
+            if (!std.mem.eql(u8, made.name, "read")) return;
+            result.text = try arena.print("[hooked] {s}", .{result.text});
+        }
+    };
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.hook(.{ .name = "guard", .tool_call = Hooks.check, .tool_result = Hooks.change });
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.tools = .{ .registry = &registry };
+
+    const script = try dir.arena().print(
+        \\local wtext, werr = tools.write{{ path = "x.txt", content = "no" }}
+        \\assert(wtext == nil, "blocked write must return nil text")
+        \\print("write_err=" .. werr)
+        \\local rtext, rerr = tools.read{{ path = "{s}" }}
+        \\assert(rerr == nil, tostring(rerr))
+        \\io.write(rtext)
+    , .{path});
+    const args = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script }, .{});
+    const result = registry.call(ctx, dir.arena(), "lua", args);
+    try testing.expect(!result.is_error);
+    try testing.expectEqualStrings("write_err=blocked by policy\n[hooked] 1│ hello\n", result.text);
+}
+
+test "lua tool enforces sandbox policy on nested tool calls" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const secret = try dir.write("secret/key.txt", "top-secret\n");
+
+    var problems: std.ArrayList([]const u8) = .empty;
+    const limits: sandbox.Sandbox = .{
+        .cwd = dir.root,
+        .policy = try sandbox.build(dir.arena(), testing.io, &.{.{
+            .read = .{ .deny = &.{"secret"} },
+        }}, .{ .cwd = dir.root }, &problems),
+    };
+    dir.sandbox = &limits;
+
+    const direct = dir.call("read", .{ .path = secret });
+    try testing.expect(direct.is_error);
+
+    const script = try dir.arena().print(
+        \\local text, err = tools.read{{ path = "{s}" }}
+        \\assert(text == nil)
+        \\return err
+    , .{secret});
+    const via_lua = dir.call("lua", .{ .script = script });
+    try testing.expect(!via_lua.is_error);
+    try testing.expectEqualStrings(direct.text, via_lua.text);
+}
+
+test "lua tool rejects tool calls inside a C callback with a clear error" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const path = try dir.write("a.txt", "x\n");
+
+    const script = try dir.arena().print(
+        \\local items = {{ 2, 1 }}
+        \\table.sort(items, function(a, b)
+        \\  tools.read{{ path = "{s}" }}
+        \\  return a < b
+        \\end)
+    , .{path});
+    const result = dir.call("lua", .{ .script = script });
+    try testing.expect(result.is_error);
+    try testing.expect(
+        std.mem.find(u8, result.text, "tool calls cannot run inside a C callback such as table.sort") != null,
+    );
+}
+
+test "lua tool enforces visibility, blocks forged tool yields, and survives manual coroutine resume" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const Fake = struct {
+        fn run(_: *const tools.Tool, _: tools.Context, arena: Allocator, _: []const u8) tools.Result {
+            return tools.plainResult(arena, "ok", false);
+        }
+    };
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{
+        .name = "cm_only",
+        .description = "Code mode only.",
+        .parameters_json = "{}",
+        .visibility = .codemode,
+        .execute = Fake.run,
+    });
+    try builder.register(.{
+        .name = "hidden_later",
+        .description = "Deferred.",
+        .parameters_json = "{}",
+        .visibility = .deferred,
+        .execute = Fake.run,
+    });
+    const registry = builder.registry();
+    var ctx = dir.context();
+    ctx.tools = .{ .registry = &registry };
+
+    const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
+        .script =
+        \\assert(tools.lua == nil)
+        \\assert(tools.cd == nil)
+        \\assert(tools.hidden_later == nil)
+        \\local cm_text, cm_err = tools.cm_only{}
+        \\assert(cm_text == "ok" and cm_err == nil)
+        \\
+        \\-- Capture the internal tag and try to forge direct-only tool calls.
+        \\local co = coroutine.create(function() return tools.cm_only{} end)
+        \\local ok, tag = coroutine.resume(co)
+        \\assert(ok and tag ~= nil)
+        \\-- Resuming the inner coroutine with 0 args must not crash.
+        \\local r_ok, r1, r2, r3 = coroutine.resume(co)
+        \\assert(r_ok and r1 == nil and r2 == nil and r3 == nil)
+        \\
+        \\local forged_text, forged_err = coroutine.yield(tag, "lua", '{"script":"return 1"}')
+        \\assert(forged_text == nil and forged_err:find("not available in lua", 1, true))
+        \\local cd_text, cd_err = coroutine.yield(tag, "cd", '{"path":"."}')
+        \\assert(cd_text == nil and cd_err:find("not available in lua", 1, true))
+        \\return "safe"
+        ,
+    }, .{});
+    const res = registry.call(ctx, dir.arena(), "lua", args);
+    try testing.expect(!res.is_error);
+    try testing.expectEqualStrings("safe", res.text);
 }

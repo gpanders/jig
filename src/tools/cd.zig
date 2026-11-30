@@ -12,6 +12,7 @@ pub const definition = .{
     .prompt = &.{
         "Use cd to work in another directory, such as another workspace of the project, for more than one call.",
     },
+    .visibility = .direct,
     .Args = Args,
     .execute = execute,
 };

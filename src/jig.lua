@@ -42,6 +42,8 @@ jig = {}
 ---@field rendercall fun(args: table?): jig.Segment?, jig.Segment? Returns the summary and body for `args` (as span lists for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `rendercall`, returns the raw arguments.
 ---@field renderresult fun(result: { text: string, details: any? }): jig.Segment?, jig.Segment? Returns the summary and body for `result` (as span lists for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `renderresult`, returns nil and the result text.
 
+---@alias jig.ToolVisibility "both"|"direct"|"codemode"|"deferred"
+
 ---@class jig.Tool
 ---@field name string Tool name. Reusing an existing name replaces that tool.
 ---@field description? string Tool description sent to the model.
@@ -49,6 +51,7 @@ jig = {}
 ---@field parameters? table JSON Schema object for tool arguments.
 ---@field actions? jig.ToolAction[] Interactive actions available while the call runs (keys and hints). Using the replaced tool's name forwards its actions in the same order when invoked via `ctx.tools`.
 ---@field read_only? boolean Whether this tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: false.
+---@field visibility? jig.ToolVisibility Where the tool is offered: `"both"` (default), `"direct"` (model only), `"codemode"` (inside `lua` only), or `"deferred"` (hidden until discovered).
 ---@field execute fun(ctx: jig.ToolContext, args: table): string?, string?, any? Returns output text for the model, an optional failure message (sent instead of text), and optional UI-only details (any `jig.json.encode`-able value). Raising an error produces a failed result with a traceback.
 ---@field rendercall? fun(ctx: jig.RenderContext, args: table): jig.Segment?, jig.Segment? Formats a tool call for UIs. Returns a one-line summary of the call and a body. Returning nil for the summary hides the call, its result and any subagent calls it starts. Replacement tools inherit the replaced tool's `rendercall` if omitted; other tools show raw arguments.
 ---@field renderresult? fun(ctx: jig.RenderContext, result: { text: string, details: any? }): jig.Segment?, jig.Segment? Formats a tool result for UIs. Returns a one-line summary of the result and a body. A plain string summary uses the muted role. Runs even when `execute` returns `nil, err`, so check `result.details` before indexing it. If omitted on a replacement tool, inherits the replaced tool's `renderresult`. Otherwise, the body is the result text.
@@ -512,6 +515,7 @@ jig.project = {}
 ---@field parameters table The JSON schema of the arguments.
 ---@field actions jig.ToolAction[]
 ---@field read_only boolean Whether the tool is marked read-only.
+---@field visibility jig.ToolVisibility Where the tool is offered (`"both"`, `"direct"`, `"codemode"`, or `"deferred"`).
 ---@field annotations jig.ToolAnnotations Semantic hints about the tool's effects.
 
 ---@class jig.ToolAction
