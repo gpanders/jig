@@ -4734,6 +4734,13 @@ fn hasNotice(harness: *Harness, prefix: []const u8) bool {
     return false;
 }
 
+fn hasCompaction(harness: *Harness) bool {
+    for (harness.log.events.items) |event| {
+        if (event == .compaction and event.compaction.elapsed_ms != null) return true;
+    }
+    return false;
+}
+
 test "auto-compaction summarizes history above the token limit before the next request" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{
@@ -4758,7 +4765,7 @@ test "auto-compaction summarizes history above the token limit before the next r
     );
     try testing.expect(std.mem.startsWith(u8, asked.messages[2].user, compaction.default_prompt));
     try expectMessages(&.{ .{ .summary = "the summary" }, .{ .user = "second" } }, harness.request(2).messages);
-    try testing.expect(hasNotice(&harness, "compacted 1k to 1k tokens"));
+    try testing.expect(hasCompaction(&harness));
     // The summary is no reply: its text never goes to clients.
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -4837,7 +4844,7 @@ test "a request that the provider refused for its size compacts once and goes ag
     try harness.run("first");
     try harness.run("second");
     try testing.expect(!hasNotice(&harness, "HTTP 400: prompt is too long"));
-    try testing.expect(hasNotice(&harness, "compacted"));
+    try testing.expect(hasCompaction(&harness));
     try expectMessages(&.{ .{ .summary = "the summary" }, .{ .user = "second" } }, harness.request(3).messages);
 }
 
@@ -10294,10 +10301,8 @@ test "compaction retries transient provider failures" {
     } }));
     try harness.log.waitForRunEnds(3);
     try testing.expectEqual(@as(usize, 4), harness.script.count());
-    try testing.expectEqual(@as(usize, 1), harness.log.count(.notice));
-    for (harness.log.events.items) |ev| {
-        if (ev == .notice) try testing.expectEqual(Notice.Kind.info, ev.notice.kind);
-    }
+    try testing.expectEqual(@as(usize, 0), harness.log.count(.notice));
+    try testing.expectEqual(@as(usize, 1), harness.log.count(.compaction));
 }
 
 test "after an interrupt, an event waits for the next prompt and comes before it" {

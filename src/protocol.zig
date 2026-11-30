@@ -60,6 +60,13 @@ pub const Notice = struct {
     pub const Kind = enum { err, interrupted, info };
 };
 
+/// Conversation history was compacted.
+pub const Compaction = struct {
+    tokens_before: u64,
+    tokens_after: u64,
+    elapsed_ms: ?u64 = null,
+};
+
 pub const Block = ui_content.Block;
 pub const Content = ui_content.Content;
 pub const Usage = provider.Usage;
@@ -430,6 +437,8 @@ pub const Message = union(enum) {
     /// recorded the result, in Unix milliseconds.
     tool_result: struct { call_id: []const u8, is_error: bool, summary: Block, expanded: Block, time: i64 },
     notice: Notice,
+    /// Conversation history was compacted.
+    compaction: Compaction,
     /// Something happened outside the conversation. The model gets it as an event, not as a prompt.
     event: struct { source: []const u8, text: []const u8 },
     /// The active session ID or the root agent's working directory changed:
@@ -556,7 +565,7 @@ pub const Message = union(enum) {
                 for (costs.map.keys()) |name| gpa.free(name);
                 costs.map.deinit(gpa);
             },
-            .replay_start, .replay_end, .resync, .stream_discard => {},
+            .replay_start, .replay_end, .resync, .stream_discard, .compaction => {},
         }
     }
 };

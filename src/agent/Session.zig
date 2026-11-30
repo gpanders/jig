@@ -433,6 +433,8 @@ pub const Summarized = struct {
     text: ?[]const u8 = null,
     /// The number of oldest messages to replace.
     at: u32,
+    /// Duration of the compaction call in milliseconds.
+    elapsed_ms: u64 = 0,
 };
 
 /// Frees the data of the run in progress.
@@ -1135,6 +1137,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     defer if (shows) {
         core.events.putUncancelable(core.io, .{ .compacting = false }) catch unreachable;
     };
+    const started = std.Io.Timestamp.now(core.io, .awake);
     var summary: Summary = .{ .gpa = gpa };
     defer summary.deinit();
     var total_usage: ?provider.Usage = null;
@@ -1180,9 +1183,11 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
         }
     }
 
+    const elapsed = started.durationTo(std.Io.Timestamp.now(core.io, .awake)).toMilliseconds();
+    const elapsed_ms: u64 = @intCast(@max(0, elapsed));
     const text = std.mem.trim(u8, summary.text.items, &std.ascii.whitespace);
     const ok = if (reply) |_| !summary.out_of_memory and text.len > 0 and !self.abort.isSet() else |_| false;
-    ctx.summary = .{ .writer = writer, .usage = total_usage, .at = @intCast(at) };
+    ctx.summary = .{ .writer = writer, .usage = total_usage, .at = @intCast(at), .elapsed_ms = elapsed_ms };
     if (ok) {
         ctx.summary.?.text = try gpa.dupe(u8, text);
         return true;
@@ -1223,11 +1228,23 @@ fn keepSummary(self: *Session, ctx: *RunContext) void {
     for (self.history.items[0..summarized.at]) |message| message.deinit(gpa);
     self.history.replaceRangeAssumeCapacity(0, summarized.at, &.{.{ .summary = text }});
     if (self.recorder()) |journal| {
-        self.keep(journal.compaction(text, self.history.items.len - 1, before, after, summarized.writer.name));
+        self.keep(journal.compaction(
+            text,
+            self.history.items.len - 1,
+            before,
+            after,
+            summarized.writer.name,
+            summarized.elapsed_ms,
+        ));
     }
     self.context_tokens = after;
-    var buffer: [64]u8 = undefined;
-    self.notify(.info, compaction.describe(&buffer, before, after));
+    if (self.isRoot()) {
+        self.send(.{ .compaction = .{
+            .tokens_before = before,
+            .tokens_after = after,
+            .elapsed_ms = summarized.elapsed_ms,
+        } });
+    }
 }
 
 fn skipRemaining(self: *Session, stream: *const Stream, index: u32) !void {

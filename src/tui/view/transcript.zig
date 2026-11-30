@@ -8,6 +8,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const transcripts = @import("../transcript.zig");
+const protocol = @import("../../protocol.zig");
 const Memo = @import("Memo.zig");
 const trace = @import("../../trace.zig");
 const view_tool = @import("tool.zig");
@@ -132,7 +133,7 @@ fn timeOf(item: transcripts.Transcript.Item) ?i64 {
         .assistant => |reply| reply.time,
         .thinking => |thinking| thinking.time,
         .tool => |tool| tool.ended_ms orelse tool.started_ms orelse 0,
-        .notice, .event => 0,
+        .notice, .compaction, .event => 0,
     };
     return if (time > 0) time else null;
 }
@@ -153,6 +154,14 @@ fn keyOf(
             key.open = thinking.open;
         },
         .notice => |notice| key.texts[0] = notice.text,
+        .compaction => |done| {
+            var hasher = std.hash.Wyhash.init(0);
+            std.hash.autoHash(&hasher, done.tokens_before);
+            std.hash.autoHash(&hasher, done.tokens_after);
+            std.hash.autoHash(&hasher, done.elapsed_ms != null);
+            std.hash.autoHash(&hasher, done.elapsed_ms orelse 0);
+            key.revision = @truncate(hasher.final());
+        },
         .event => |event| key.texts = .{ event.source, event.text, "" },
         .tool => |tool| {
             key.texts = .{
@@ -253,6 +262,7 @@ pub const Heights = struct {
             .assistant => |reply| .{ reply.text.items, true },
             .thinking => |thinking| .{ thinking.text.items, thinking.open },
             .notice => |notice| .{ notice.text, true },
+            .compaction => .{ "", true },
             .event => |event| .{ event.text, true },
             .tool => |tool| .{ if (tool.streams()) tool.output.items else tool.expanded.text, tool.open },
         };
@@ -280,6 +290,59 @@ pub fn openState(item: transcripts.Transcript.Item) ?bool {
         .thinking => |thinking| thinking.open,
         else => null,
     };
+}
+
+/// A full-width horizontal rule with a centered label.
+const Rule = struct {
+    text: []const u8,
+
+    fn widget(self: *const Rule) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = draw };
+    }
+
+    fn draw(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *const Rule = @ptrCast(@alignCast(ptr));
+        const width = ctx.max.width orelse 0;
+        const label = try ctx.arena.print(" {s} ", .{self.text});
+        return drawRule(ctx.arena, self.widget(), width, label);
+    }
+};
+
+fn drawRule(
+    arena: std.mem.Allocator,
+    widget: vxfw.Widget,
+    width: u16,
+    label: []const u8,
+) std.mem.Allocator.Error!vxfw.Surface {
+    const rule = try vxfw.Surface.init(arena, widget, .{ .width = width, .height = 1 });
+    const style = theme.role(.muted);
+    const lead = (width -| label.len) / 2;
+    for (0..width) |col| {
+        const at = col -| lead;
+        const grapheme = if (col >= lead and at < label.len) label[at..][0..1] else "\u{2500}";
+        rule.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = grapheme, .width = 1 }, .style = style });
+    }
+    return rule;
+}
+
+fn formatCompaction(arena: std.mem.Allocator, done: protocol.Compaction) std.mem.Allocator.Error![]const u8 {
+    const before = (done.tokens_before + 500) / 1000;
+    const after = (done.tokens_after + 500) / 1000;
+    const ms = done.elapsed_ms orelse return arena.print("Compacted from {d}k to {d}k tokens", .{ before, after });
+    const seconds = ms / std.time.ms_per_s;
+    if (seconds < 60) {
+        return arena.print("Compacted from {d}k to {d}k tokens in {d}s", .{ before, after, seconds });
+    }
+    if (seconds < 3600) {
+        return arena.print(
+            "Compacted from {d}k to {d}k tokens in {d}m {d:0>2}s",
+            .{ before, after, seconds / 60, seconds % 60 },
+        );
+    }
+    return arena.print(
+        "Compacted from {d}k to {d}k tokens in {d}h {d:0>2}m",
+        .{ before, after, seconds / 3600, seconds % 3600 / 60 },
+    );
 }
 
 /// One item, with the blank row that separates it from the item above. It holds
@@ -501,7 +564,7 @@ const Item = struct {
             .user => |prompt| prompt.time,
             .assistant => |reply| reply.time,
             .tool => |tool| tool.started_ms orelse tool.ended_ms orelse 0,
-            .thinking, .notice, .event => 0,
+            .thinking, .notice, .compaction, .event => 0,
         };
         return if (time > 0) time else null;
     }
@@ -566,14 +629,7 @@ const Item = struct {
                 })
             else
                 try arena.print(" {d:0>2}:{d:0>2} ", .{ time.hour, time.minute });
-            const rule = try vxfw.Surface.init(arena, self.widget(), .{ .width = width, .height = 1 });
-            const style = theme.role(.muted);
-            const lead = (width -| label.len) / 2;
-            for (0..width) |col| {
-                const at = col -| lead;
-                const grapheme = if (col >= lead and at < label.len) label[at..][0..1] else "\u{2500}";
-                rule.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = grapheme, .width = 1 }, .style = style });
-            }
+            const rule = try drawRule(arena, self.widget(), width, label);
             children[1] = .{ .origin = .{ .row = 1, .col = 0 }, .surface = rule };
         }
         return .{
@@ -659,6 +715,11 @@ const Item = struct {
                 else
                     try textWidget(arena, "Thinking...", theme.thinking, true);
                 return try gutters.gutter(arena, null, body);
+            },
+            .compaction => |done| {
+                const rule = try arena.create(Rule);
+                rule.* = .{ .text = try formatCompaction(arena, done) };
+                return rule.widget();
             },
             .notice => |notice| {
                 const style: vaxis.Style = switch (notice.kind) {
@@ -1531,6 +1592,46 @@ test "a notice that only informs is dim" {
     const cell = cellAt(try item.widget().draw(context(arena, 10)), 2, 0).?;
     try testing.expect(cell.style.dim);
     try testing.expectEqual(vaxis.Color.default, cell.style.fg);
+}
+
+test "a compaction item renders as a centered horizontal rule with elapsed time" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    try owned.items.append(testing.allocator, .{
+        .compaction = .{
+            .tokens_before = 384_000,
+            .tokens_after = 180_000,
+            .elapsed_ms = (3 * 60 + 14) * std.time.ms_per_s,
+        },
+    });
+    const item: Item = .{ .transcript = &owned, .index = 0, .separator = false };
+    const surface = try item.widget().draw(context(arena, 52));
+    try testing.expectEqual(1, surface.size.height);
+    try testing.expectEqualStrings(
+        "\u{2500}\u{2500}\u{2500} Compacted from 384k to 180k tokens in 3m 14s \u{2500}\u{2500}\u{2500}",
+        std.mem.trimEnd(u8, try rowOf(arena, surface, 0), " "),
+    );
+    try testing.expectEqualStrings(
+        "Compacted from 182k to 9k tokens in 8s",
+        try formatCompaction(arena, .{ .tokens_before = 182_000, .tokens_after = 9_000, .elapsed_ms = 8_400 }),
+    );
+    try testing.expectEqualStrings(
+        "Compacted from 182k to 9k tokens in 1h 05m",
+        try formatCompaction(arena, .{
+            .tokens_before = 182_000,
+            .tokens_after = 9_000,
+            .elapsed_ms = (3600 + 5 * 60) * std.time.ms_per_s,
+        }),
+    );
+    try testing.expectEqualStrings(
+        "Compacted from 384k to 180k tokens",
+        try formatCompaction(arena, .{ .tokens_before = 384_000, .tokens_after = 180_000, .elapsed_ms = null }),
+    );
 }
 
 test "a notice wraps across lines and links URLs with OSC 8" {

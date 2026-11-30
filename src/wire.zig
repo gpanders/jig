@@ -625,6 +625,8 @@ test "every message is one line and reads back as the same message" {
         .{ .notice = .{ .kind = .err, .text = tricky } },
         .{ .notice = .{ .kind = .interrupted, .text = "interrupted" } },
         .{ .notice = .{ .kind = .info, .text = "kimi" } },
+        .{ .compaction = .{ .tokens_before = 384_000, .tokens_after = 180_000, .elapsed_ms = 194_000 } },
+        .{ .compaction = .{ .tokens_before = 384_000, .tokens_after = 180_000, .elapsed_ms = null } },
         .{ .session = .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir" } },
         .{ .session = .{ .id = "", .cwd = "/" } },
         .{ .selection = .{ .agent = "20260102T030405-0123abcd", .model = "kimi", .level = .off } },

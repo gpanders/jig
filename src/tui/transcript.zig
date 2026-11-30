@@ -188,6 +188,7 @@ pub const Transcript = struct {
             },
             .event => |happened| self.addAside(.{ .event = .{ .source = happened.source, .text = happened.text } }),
             .notice => |notice| self.addAside(.{ .notice = notice }),
+            .compaction => |done| self.addAside(.{ .compaction = done }),
             .response,
             .session,
             .selection,
@@ -287,7 +288,7 @@ pub const Transcript = struct {
                         _ = self.items.orderedRemove(i);
                     }
                 },
-                .notice, .event => continue,
+                .notice, .compaction, .event => continue,
                 else => break,
             }
         }
@@ -404,7 +405,7 @@ pub const Transcript = struct {
                 },
                 .notice, .event => {},
                 .thinking => if (self.thinking != .hidden) break,
-                .user, .assistant => break,
+                .user, .assistant, .compaction => break,
             };
             if (last > index) out[index].group = .{ .last = last, .open = head.group_open };
             index = last;
@@ -434,7 +435,7 @@ pub const Transcript = struct {
                 },
                 .notice, .event => {},
                 .thinking => if (self.thinking != .hidden) break,
-                .user, .assistant => break,
+                .user, .assistant, .compaction => break,
             };
             if (last > index and !head.group_open) {
                 var shown = false;
@@ -515,6 +516,7 @@ pub const Transcript = struct {
         thinking: Thinking,
         tool: ToolResult,
         notice: protocol.Notice,
+        compaction: protocol.Compaction,
         /// Something that happened outside the conversation. The model gets it as an event.
         event: struct { source: []const u8, text: []const u8 },
 
@@ -535,6 +537,7 @@ pub const Transcript = struct {
                     gpa.free(tool.output.allocatedSlice());
                 },
                 .notice => |notice| gpa.free(notice.text),
+                .compaction => {},
                 .event => |event| {
                     gpa.free(event.source);
                     gpa.free(event.text);

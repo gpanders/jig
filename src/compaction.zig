@@ -107,20 +107,6 @@ pub fn request(arena: std.mem.Allocator, settings: Settings, extra: []const u8) 
     return arena.print("{s}\n\nAlso: {s}", .{ prompt, extra });
 }
 
-/// The line that tells the user that a conversation was compacted, such as
-/// `compacted 182k to 9k tokens`.
-pub fn describe(buffer: []u8, before: u64, after: u64) []const u8 {
-    return std.mem.print(
-        buffer,
-        "compacted {d}k to {d}k tokens",
-        .{ thousands(before), thousands(after) },
-    ) catch "compacted";
-}
-
-fn thousands(tokens: u64) u64 {
-    return (tokens + 500) / 1000;
-}
-
 /// Prefix inserted before a compaction summary in conversation history.
 pub const summary_intro = "The conversation before this point was compacted. This is its summary:\n\n";
 

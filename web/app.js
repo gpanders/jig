@@ -122,6 +122,19 @@ function note(kind, text) {
   add({ kind: "notice", node: el("div", `item notice ${kind}`, text) });
 }
 
+function formatCompaction(done) {
+  const k = (n) => Math.floor((n + 500) / 1000);
+  const base = `Compacted from ${k(done.tokens_before)}k to ${k(done.tokens_after)}k tokens`;
+  if (done.elapsed_ms == null) return base;
+  const s = Math.floor(done.elapsed_ms / 1000);
+  const elapsed = s < 60
+    ? `${s}s`
+    : s < 3600
+      ? `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`
+      : `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, "0")}m`;
+  return `${base} in ${elapsed}`;
+}
+
 function clock(time, withDate) {
   const date = new Date(time);
   const pad = (number) => String(number).padStart(2, "0");
@@ -529,6 +542,11 @@ function handle(message) {
     case "tool_output": toolOutput(params); break;
     case "tool_result": toolResult(params); break;
     case "notice": note(params.kind, params.text); break;
+    case "compaction":
+      open = null;
+      run = null;
+      add({ kind: "divider", node: el("div", "divider", formatCompaction(params)) });
+      break;
     case "event":
       open = null;
       add({ kind: "event", node: el("div", "item event", `${params.source}: ${params.text}`) });

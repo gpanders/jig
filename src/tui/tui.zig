@@ -1039,6 +1039,7 @@ pub const Tui = struct {
                     .tool_output,
                     .tool_result,
                     .event,
+                    .compaction,
                     => {
                         self.view.last = null;
                         self.transcript.apply(update);

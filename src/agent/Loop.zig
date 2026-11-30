@@ -12,7 +12,6 @@ const dialogs = @import("../ui/dialog.zig");
 const Journal = @import("../Journal.zig");
 const session_dirs = @import("../session_dirs.zig");
 const tools = @import("../tools.zig");
-const compaction = @import("../compaction.zig");
 const Latch = @import("../Latch.zig");
 const DirectoryChange = @import("../registry.zig").DirectoryChange;
 const wire = @import("../wire.zig");
@@ -338,6 +337,7 @@ const Clients = struct {
             .tool_output,
             .tool_result,
             .event,
+            .compaction,
             => true,
             else => false,
         };
@@ -1766,10 +1766,11 @@ fn replayRecords(self: *Loop, arena: Allocator, file: Journal.File) !void {
                 ),
             },
         ),
-        .compaction => |done| {
-            var buffer: [64]u8 = undefined;
-            self.sendNotice(.info, compaction.describe(&buffer, done.tokens_before, done.tokens_after));
-        },
+        .compaction => |done| self.send(.{ .compaction = .{
+            .tokens_before = done.tokens_before,
+            .tokens_after = done.tokens_after,
+            .elapsed_ms = done.elapsed_ms,
+        } }),
         .selection, .usage, .cwd => {},
     };
 }

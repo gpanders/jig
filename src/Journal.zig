@@ -254,6 +254,8 @@ pub const Compaction = struct {
     tokens_after: u64,
     /// The full name of the model that wrote the summary.
     model: []const u8,
+    /// Duration of compaction in milliseconds, when recorded.
+    elapsed_ms: ?u64 = null,
 };
 
 pub const Record = union(enum) {
@@ -917,6 +919,7 @@ pub fn compaction(
     tokens_before: u64,
     tokens_after: u64,
     model: []const u8,
+    elapsed_ms: ?u64,
 ) Error!void {
     return self.appendRecord(Compaction{
         .id = self.next_id,
@@ -927,6 +930,7 @@ pub fn compaction(
         .tokens_before = tokens_before,
         .tokens_after = tokens_after,
         .model = model,
+        .elapsed_ms = elapsed_ms,
     });
 }
 
@@ -1200,7 +1204,7 @@ test "compaction replaces earlier messages with summary and subsequent ones repl
     try journal.user("one", 0);
     try journal.assistant("fake", .{ .text = "first", .tool_calls = &.{} }, &.{}, 0);
     try journal.user("two", 0);
-    try journal.compaction("about one", 1, 900, 30, "p/m");
+    try journal.compaction("about one", 1, 900, 30, "p/m", 12_000);
     try journal.assistant("fake", .{ .text = "second", .tool_calls = &.{} }, &.{}, 0);
     {
         const text = try readSession(tmp.dir, testing.allocator);
@@ -1213,7 +1217,7 @@ test "compaction replaces earlier messages with summary and subsequent ones repl
             .{ .assistant = .{ .text = "second", .tool_calls = &.{} } },
         }, loaded.history);
     }
-    try journal.compaction("about all", 0, 400, 10, "p/m");
+    try journal.compaction("about all", 0, 400, 10, "p/m", null);
     journal.close();
 
     const text = try readSession(tmp.dir, testing.allocator);
