@@ -1459,17 +1459,17 @@ test "journal snapshot captures written records including UI display metadata" {
 }
 
 test "a journal in memory holds its records until it is cleared" {
-    var session_file: Journal = undefined;
-    try session_file.createMemory(testing.allocator, testing.io, "/work");
-    defer session_file.close();
-    try session_file.user("hi");
+    var journal: Journal = undefined;
+    try journal.createMemory(testing.allocator, testing.io, "/work");
+    defer journal.close();
+    try journal.user("hi");
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file = try read(arena, try session_file.snapshot(arena));
+    const file = try read(arena, try journal.snapshot(arena));
     try testing.expectEqual(1, file.path.len);
     try testing.expectEqualStrings("hi", file.path[0].user.text);
 
-    session_file.clear();
-    try testing.expectEqual(0, (try read(arena, try session_file.snapshot(arena))).path.len);
+    journal.clear();
+    try testing.expectEqual(0, (try read(arena, try journal.snapshot(arena))).path.len);
 }

@@ -1201,7 +1201,7 @@ pub fn main(init: std.process.Init) !void {
     };
     for (loaded.notices) |text| try problems.append(arena, .{ .source = .config, .text = text });
 
-    const session_file = try gpa.create(Journal);
+    const journal = try gpa.create(Journal);
     var earlier: ?Journal.Loaded = null;
     var new_id: [Journal.id_len]u8 = undefined;
     var session_id: []const u8 = "";
@@ -1238,7 +1238,7 @@ pub fn main(init: std.process.Init) !void {
         };
         if (wanted) |id| {
             var damage: Journal.Damage = .{};
-            earlier = session_file.open(gpa, io, dir, id, &damage) catch |err| switch (err) {
+            earlier = journal.open(gpa, io, dir, id, &damage) catch |err| switch (err) {
                 error.WouldBlock => fail("session {s} is already in use", .{id}),
                 error.Invalid, error.UnsupportedVersion => {
                     const name = try arena.print("{s}{s}", .{ id, Journal.extension });
@@ -1259,18 +1259,18 @@ pub fn main(init: std.process.Init) !void {
             session_id = try arena.dupe(u8, id);
         } else {
             new_id = Journal.newId(io);
-            session_file.create(io, dir, &new_id, cwd) catch |err| fail("cannot start a session file: {t}", .{err});
+            journal.create(io, dir, &new_id, cwd) catch |err| fail("cannot start a session file: {t}", .{err});
             session_id = &new_id;
         }
     }
     if (flags.session == .none) {
-        session_file.createMemory(gpa, io, cwd) catch fail("cannot start the session in memory", .{});
+        journal.createMemory(gpa, io, cwd) catch fail("cannot start the session in memory", .{});
     }
     // The core takes ownership of the file in `runCore`.
     var file_kept = true;
     defer if (file_kept) {
-        session_file.close();
-        gpa.destroy(session_file);
+        journal.close();
+        gpa.destroy(journal);
     };
     const spill = if (session_dir) |dir| spillFor(arena, io, dir, session_id) catch |err|
         fail("cannot find the directory for sessions: {t}", .{err}) else null;
@@ -1451,7 +1451,7 @@ pub fn main(init: std.process.Init) !void {
         .session_id = session_id,
         .on_session = session_env.hook(),
         .places = session_env.builder(),
-        .journal = session_file,
+        .journal = journal,
         .history = if (earlier) |earlier_session| earlier_session.history else &.{},
         .used = if (earlier) |earlier_session| earlier_session.used else .{},
         .last_request = if (earlier) |earlier_session| earlier_session.last_request else null,
@@ -3483,9 +3483,9 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
         .cwd = dir.root,
     };
 
-    const session_file = try testing.allocator.create(Journal);
-    try session_file.create(testing.io, state.dir, id, dir.root);
-    options.journal = session_file;
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, state.dir, id, dir.root);
+    options.journal = journal;
     const before = before: {
         const core = try Core.init(testing.allocator, testing.io, options);
         defer core.deinit();

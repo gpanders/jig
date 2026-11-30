@@ -2841,7 +2841,7 @@ fn newSession(self: *Loop, reply: Reply) void {
     const core = self.core;
     if (!self.canSwitchSession()) return self.fail(reply, .busy);
 
-    const keeps_file = if (core.shown.root.session_file) |session_file| session_file.memory == null else false;
+    const keeps_file = if (core.shown.root.journal) |journal| journal.memory == null else false;
     if (!keeps_file and core.shown.session_dir == null) {
         const id_buf = Journal.newId(core.io);
         const new_id = core.gpa.dupe(u8, &id_buf) catch {
@@ -3110,7 +3110,7 @@ fn showTree(self: *Loop, tree: *Tree) void {
 /// A new journal in memory, when the shown root keeps its journal in
 /// memory.
 fn memoryFile(self: *Loop, cwd: []const u8) !?*Journal {
-    const old = self.core.shown.root.session_file orelse return null;
+    const old = self.core.shown.root.journal orelse return null;
     if (old.memory == null) return null;
     const gpa = self.core.gpa;
     const file = try gpa.create(Journal);
