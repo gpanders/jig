@@ -3,7 +3,7 @@
 
 Usage: serve.py [--port PORT] [--jig PATH] [-- CORE ARGS...]
 
-The core runs as `jig --stdio CORE ARGS...`. Core messages go to the browser
+The core runs as `jig serve --stdio CORE ARGS...`. Core messages go to the browser
 as server-sent events on /events. Requests come back as POSTs to /rpc. One
 browser connection is the UI at a time. A new one takes the place of the old
 one, and the proxy detaches a UI whose connection closes.
@@ -215,7 +215,7 @@ def main():
     parser.add_argument("core_args", nargs="*")
     args = parser.parse_args()
 
-    bridge = Bridge([args.jig, "--stdio", *args.core_args])
+    bridge = Bridge([args.jig, "serve", "--stdio", *args.core_args])
     token = secrets.token_urlsafe(16)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), None)
     port = server.server_address[1]

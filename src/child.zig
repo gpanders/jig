@@ -662,7 +662,7 @@ fn builtJig() ![:0]const u8 {
     return helpers.builtJig(testing.allocator);
 }
 
-test "the built jig with --stdio is a core that answers a prompt and ends on stop" {
+test "the built jig serve --stdio is a core that answers a prompt and ends on stop" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var tmp = testing.tmpDir(.{});
@@ -678,7 +678,7 @@ test "the built jig with --stdio is a core that answers a prompt and ends on sto
     const child = try Child.start(
         testing.allocator,
         testing.io,
-        &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" },
+        &.{ exe, "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -792,7 +792,7 @@ test "a second client finds a core by its session and gets its transcript throug
     const child = try Child.start(
         testing.allocator,
         io,
-        &.{ exe, "--stdio", "--no-init", "--model", "fake" },
+        &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -835,7 +835,7 @@ test "a core spawned with a client runs for a UI on its socket after that client
     const child = try Child.start(
         testing.allocator,
         testing.io,
-        &.{ exe, "--stdio", "--no-init", "--model", "fake" },
+        &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -960,7 +960,7 @@ test "a core that cannot start reports why" {
     const child = try Child.start(
         testing.allocator,
         testing.io,
-        &.{ exe, "--stdio", "--no-init", "--session", "nope" },
+        &.{ exe, "serve", "--stdio", "--no-init", "--session", "nope" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -972,7 +972,7 @@ test "a core that cannot start reports why" {
     try testing.expect(std.mem.startsWith(u8, try ending.wait(), "cannot continue session nope"));
 }
 
-test "the built jig with --log-file writes its problems to the file, but not a bad flag" {
+test "the built jig with --log-file writes its problems to the file, but not a bad flag or --stdio without serve" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
@@ -983,7 +983,7 @@ test "the built jig with --log-file writes its problems to the file, but not a b
     defer testing.allocator.free(exe);
 
     const failed = try std.process.run(arena, testing.io, .{
-        .argv = &.{ exe, "--stdio", "--no-init", "--log-file", "core.log", "--session", "nope" },
+        .argv = &.{ exe, "serve", "--stdio", "--no-init", "--log-file", "core.log", "--session", "nope" },
         .cwd = .{ .dir = tmp.dir },
         .environ_map = &environ,
     });
@@ -993,11 +993,19 @@ test "the built jig with --log-file writes its problems to the file, but not a b
     try testing.expect(std.mem.startsWith(u8, log, "cannot continue session nope"));
 
     const bad = try std.process.run(arena, testing.io, .{
-        .argv = &.{ exe, "--stdio", "--log-file", "other.log", "--bogus" },
+        .argv = &.{ exe, "serve", "--stdio", "--log-file", "other.log", "--bogus" },
         .cwd = .{ .dir = tmp.dir },
         .environ_map = &environ,
     });
     try testing.expect(std.mem.startsWith(u8, bad.stderr, "unknown argument: --bogus"));
+
+    const outside = try std.process.run(arena, testing.io, .{
+        .argv = &.{ exe, "--stdio", "--no-init" },
+        .cwd = .{ .dir = tmp.dir },
+        .environ_map = &environ,
+    });
+    try testing.expectEqual(std.process.Child.Term{ .exited = 1 }, outside.term);
+    try testing.expect(std.mem.startsWith(u8, outside.stderr, "--stdio works only with jig serve"));
 }
 
 test "the built jig ends when the client hangs up" {
@@ -1016,7 +1024,7 @@ test "the built jig ends when the client hangs up" {
     const child = try Child.start(
         testing.allocator,
         testing.io,
-        &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" },
+        &.{ exe, "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -1046,7 +1054,7 @@ test "adopted core answers requests and stop reaps its PID" {
     var ours_owned = true;
     defer if (ours_owned) ours.close(testing.io);
     var process = std.process.spawn(testing.io, .{
-        .argv = &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" },
+        .argv = &.{ exe, "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" },
         .cwd = .{ .dir = tmp.dir },
         .environ_map = &environ,
         .stdin = .{ .file = theirs },
@@ -1093,7 +1101,7 @@ test "a core that writes its problems to a log file reports them when it ends" {
     const child = try Child.start(
         testing.allocator,
         testing.io,
-        &.{ exe, "--stdio", "--no-init", "--session", "nope", "--log-file", log },
+        &.{ exe, "serve", "--stdio", "--no-init", "--session", "nope", "--log-file", log },
         .{ .dir = tmp.dir },
         &environ,
         log,
@@ -1126,7 +1134,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
     const child = try Child.start(
         testing.allocator,
         testing.io,
-        &.{ exe, "--stdio", "--no-session", "--model", "hosted/big" },
+        &.{ exe, "serve", "--stdio", "--no-session", "--model", "hosted/big" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -1253,8 +1261,8 @@ test "a new core goes on with the session file of an earlier core" {
 
     var id: []const u8 = "";
     for ([_][]const []const u8{
-        &.{ exe, "--stdio", "--no-init", "--model", "fake" },
-        &.{ exe, "--stdio", "--no-init", "--continue" },
+        &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
+        &.{ exe, "serve", "--stdio", "--no-init", "--continue" },
     }) |argv| {
         var messages: Messages = .{ .skip = helpers.isState };
         defer messages.deinit();
@@ -1321,7 +1329,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     const child = try Child.start(
         testing.allocator,
         io,
-        &.{ exe, "--stdio", "--no-init", "--model", "fake" },
+        &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -1391,7 +1399,7 @@ test "built jig reports unusable provider while working with another" {
     const child = try Child.start(
         testing.allocator,
         testing.io,
-        &.{ exe, "--stdio", "--no-session", "--model", "fake" },
+        &.{ exe, "serve", "--stdio", "--no-session", "--model", "fake" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -1433,8 +1441,8 @@ test "a core that restarts before the first prompt keeps the model that it start
     const sessions_root = try Io.Dir.path.join(arena, &.{ state, "jig", "sessions" });
 
     for ([_][]const []const u8{
-        &.{ exe, "--stdio", "--no-init", "--model", "fake", "--thinking", "low" },
-        &.{ exe, "--stdio", "--no-init", "--model", "fake", "--no-session" },
+        &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake", "--thinking", "low" },
+        &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake", "--no-session" },
     }, 0..) |argv, case| {
         var messages: Messages = .{ .skip = helpers.isState };
         defer messages.deinit();
@@ -1520,7 +1528,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
     const child = try Child.start(
         testing.allocator,
         io,
-        &.{ exe, "--stdio", "--no-session" },
+        &.{ exe, "serve", "--stdio", "--no-session" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -1590,7 +1598,7 @@ test "built jig --no-init skips init.lua" {
     const child = try Child.start(
         testing.allocator,
         io,
-        &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" },
+        &.{ exe, "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -1638,7 +1646,7 @@ test "the built jig freezes Lua tool and hook registration after init" {
     const child = try Child.start(
         testing.allocator,
         io,
-        &.{ exe, "--stdio", "--no-session", "--model", "fake" },
+        &.{ exe, "serve", "--stdio", "--no-session", "--model", "fake" },
         .{ .dir = dir },
         &environ,
         null,
@@ -1684,8 +1692,11 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
     const environ = try testEnviron(arena, tmp.dir);
 
     for ([_]struct { []const []const u8, []const u8 }{
-        .{ &.{ exe, "--stdio", "--no-session", "--no-init", "--model", "fake" }, "{\"footer\":[[\"default\"]]}" },
-        .{ &.{ exe, "--stdio", "--no-session" }, "{\"footer\":[[\"default changed\"]]}" },
+        .{
+            &.{ exe, "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" },
+            "{\"footer\":[[\"default\"]]}",
+        },
+        .{ &.{ exe, "serve", "--stdio", "--no-session" }, "{\"footer\":[[\"default changed\"]]}" },
     }) |case| {
         var messages: Messages = .{};
         defer messages.deinit();
@@ -1755,7 +1766,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const child = try Child.start(
         testing.allocator,
         io,
-        &.{ exe, "--stdio", "--model", "fake" },
+        &.{ exe, "serve", "--stdio", "--model", "fake" },
         .{ .dir = dir },
         &environ,
         null,
@@ -1829,7 +1840,7 @@ test "the built jig refuses to start a sandbox without a pinned launcher" {
     _ = try temp.write(blocked, "cannot create the runtime directory here");
     const environ = try testEnviron(arena, dir);
     const result = try std.process.run(arena, io, .{
-        .argv = &.{ exe, "--stdio", "--no-session", "--model", "fake" },
+        .argv = &.{ exe, "serve", "--stdio", "--no-session", "--model", "fake" },
         .cwd = .{ .dir = dir },
         .environ_map = &environ,
     });
@@ -1875,7 +1886,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     const child = try Child.start(
         testing.allocator,
         io,
-        &.{ exe, "--stdio", "--no-session" },
+        &.{ exe, "serve", "--stdio", "--no-session" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -1958,7 +1969,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     const child = try Child.start(
         testing.allocator,
         io,
-        &.{ exe, "--stdio", "--no-session" },
+        &.{ exe, "serve", "--stdio", "--no-session" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -2093,7 +2104,7 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
     const child = try Child.start(
         testing.allocator,
         io,
-        &.{ exe, "--stdio", "--no-session" },
+        &.{ exe, "serve", "--stdio", "--no-session" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -2152,7 +2163,7 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     const child = try Child.start(
         testing.allocator,
         io,
-        &.{ exe, "--stdio", "--no-session" },
+        &.{ exe, "serve", "--stdio", "--no-session" },
         .{ .dir = tmp.dir },
         &environ,
         null,
@@ -2236,7 +2247,7 @@ test "built jig includes context files and skills in prompt and warns on duplica
     const child = try Child.start(
         testing.allocator,
         io,
-        &.{ exe, "--stdio", "--no-session" },
+        &.{ exe, "serve", "--stdio", "--no-session" },
         .{ .dir = tmp.dir },
         &environ,
         null,

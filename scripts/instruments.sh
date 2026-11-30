@@ -3,7 +3,7 @@
 #
 #   scripts/instruments.sh [session-id] [options]
 #
-# The core runs with --stdio and receives an attach, a subscribe and a stop
+# The core runs as jig serve --stdio and receives an attach, a subscribe and a stop
 # request on its standard input, so the trace covers startup, opening the
 # session and the replay, and ends when the core exits. Without a session id
 # the core starts without a session file.
@@ -92,7 +92,7 @@ cd "$cwd"
 if ! xcrun xctrace record --template 'Time Profiler' --launch \
     --output "$output" --time-limit "${time_limit}s" \
     --target-stdin "$fifo" --no-prompt \
-    -- "$bin" --stdio --no-init "$@" > /dev/null; then
+    -- "$bin" serve --stdio --no-init "$@" > /dev/null; then
     echo "xctrace failed; its output was hidden. Run it by hand to see why." >&2
     exit 1
 fi

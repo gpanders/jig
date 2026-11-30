@@ -8,7 +8,7 @@ A reference UI for jig in a browser. It uses only the protocol, so it shows wher
 mise run web -- --model fake --no-session
 ```
 
-`serve.py` starts `jig --stdio` with the arguments after `--` and prints a URL with a token. Open the URL. The server listens only on `127.0.0.1`.
+`serve.py` starts `jig serve --stdio` with the arguments after `--` and prints a URL with a token. Open the URL. The server listens only on `127.0.0.1`.
 
 - `--port PORT` sets the port (default `7419`, `0` picks a free port).
 - `--jig PATH` sets the jig binary. The default is `$JIG`, then `zig-out/bin/jig`, then `jig` on `PATH`.

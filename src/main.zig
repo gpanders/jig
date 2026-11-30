@@ -926,7 +926,7 @@ pub fn coreArgs(
     id: []const u8,
     selected: ?Selected,
 ) ![]const []const u8 {
-    return argsOf(arena, &.{ exe, "--stdio" }, args, id, selected);
+    return argsOf(arena, &.{ exe, "serve", "--stdio" }, args, id, selected);
 }
 
 /// The arguments of a UI that starts again and attaches to the core at
@@ -1068,20 +1068,15 @@ pub fn main(init: std.process.Init) !void {
         error.MissingAddress => fail("jig attach needs an ADDRESS", .{}),
         error.UnknownAddress => fail("jig attach requires fd://N with N >= 3, or unix://PATH", .{}),
     } else null;
-    // A core that starts without a client runs until a stop.
     const serves = args.len > 1 and std.mem.eql(u8, args[1], "serve");
     const own_args = if (serves) try std.mem.concat(arena, []const u8, &.{ args[0..1], args[2..] }) else args;
     var unknown: []const u8 = undefined;
-    var flags = parseFlagsNaming(if (attach) |found| found.args else own_args, &unknown) catch |err| switch (err) {
+    const flags = parseFlagsNaming(if (attach) |found| found.args else own_args, &unknown) catch |err| switch (err) {
         error.UnknownArgument => fail("unknown argument: {s}", .{unknown}),
         else => fail("{s}", .{explain(err)}),
     };
-    if (attach != null and flags.stdio) {
-        fail("jig attach cannot be used with --stdio", .{});
-    }
-    if (serves) {
-        if (flags.stdio) fail("jig serve cannot be used with --stdio", .{});
-        flags.stdio = true;
+    if (flags.stdio and !serves) {
+        fail("--stdio works only with jig serve", .{});
     }
     const adopted: ?Adopted = if (attach) |found| .{
         .connection = found.connect(io) catch |err| fail("jig attach: cannot connect to {s}: {t}", .{ args[2], err }),
@@ -1098,7 +1093,7 @@ pub fn main(init: std.process.Init) !void {
         noSigpipe(handle);
     }
 
-    if (!flags.stdio) {
+    if (!serves) {
         const ended = try runUi(init, if (attach) |found| found.args else args, flags, adopted);
 
         if (ended.session_id.len > 0) {
@@ -1423,7 +1418,7 @@ pub fn main(init: std.process.Init) !void {
     };
     agent_kinds.definitions = found_agents.definitions;
     agent_kinds.root_agent = found_agents.root;
-    var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = own_args, .serves = serves };
+    var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = own_args, .stdio = flags.stdio };
 
     var fake: providers.fake.Fake = .{ .io = io, .cwd = cwd };
     var session_env: SessionEnv = .{
@@ -1491,7 +1486,7 @@ pub fn main(init: std.process.Init) !void {
         .bindings = &bindings,
         .shim_set = shim_set,
         .runtime = runtime,
-        .serves = serves,
+        .stdio = flags.stdio,
         .problems = problems.items,
         .events = events.items,
         .cwd = cwd,
@@ -1772,8 +1767,8 @@ const Replacer = struct {
     args: []const []const u8,
     /// Reads on when the restart fails.
     end: ?*remote.CoreEnd = null,
-    /// The core started without a client.
-    serves: bool = false,
+    /// The core has a client on standard input and output.
+    stdio: bool = false,
 
     fn hook(self: *Replacer) Core.Restart {
         return .{ .ctx = self, .run = run, .cancel = cancel };
@@ -1788,10 +1783,10 @@ const Replacer = struct {
         const self: *Replacer = @ptrCast(@alignCast(ctx));
         defer if (self.end) |end| end.readOn();
         const selected: ?Selected = if (model) |name| .{ .model = name, .level = level } else null;
-        const argv = if (self.serves)
-            try argsOf(self.arena, &.{ self.exe, "serve" }, self.args, session_id, selected)
+        const argv = if (self.stdio)
+            try coreArgs(self.arena, self.exe, self.args, session_id, selected)
         else
-            try coreArgs(self.arena, self.exe, self.args, session_id, selected);
+            try argsOf(self.arena, &.{ self.exe, "serve" }, self.args, session_id, selected);
         return std.process.replace(self.io, .{ .argv = argv });
     }
 };
@@ -2130,8 +2125,9 @@ const CoreSetup = struct {
     shim_set: ?*shims.Shims = null,
     /// The core's runtime directory, where it listens for UIs and shims.
     runtime: ?shims.Runtime = null,
-    /// The core started without a client, so it runs until a stop.
-    serves: bool = false,
+    /// The core has a client on standard input and output, so it ends once
+    /// no client is connected. Without one it runs until a stop.
+    stdio: bool = false,
     problems: []const Core.Problem,
     events: []const protocol.Notice,
     cwd: []const u8,
@@ -2200,7 +2196,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .caller = if (options.host) |host| host.caller() else null,
         .compaction = options.compaction,
         .limits = options.limits,
-        .ends_alone = !options.serves,
+        .ends_alone = options.stdio,
     });
     defer core.deinit();
     if (options.root_cwd) |cwd| core.tree.root.restoreCwd(cwd) catch |err| {
@@ -2239,7 +2235,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     var out = std.Io.File.stdout().writerStreaming(io, &out_buffer);
     var log = std.Io.File.stderr().writerStreaming(io, &log_buffer);
     var end: remote.CoreEnd = .{ .gpa = init.gpa, .io = io, .out = &out.interface, .log = &log.interface };
-    if (!options.serves) {
+    if (options.stdio) {
         options.replacer.end = &end;
         core.on_ending = end.hangup();
     }
@@ -2278,7 +2274,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     // Before the core stops, so that no check or UI reaches a core that is gone.
     defer if (socket) |listening| listening.destroy();
 
-    if (options.serves) {
+    if (!options.stdio) {
         if (socket == null) return error.NoSocket;
         core.ending.waitUncancelable(io);
         return;
@@ -3127,7 +3123,7 @@ test "initial core gets UI flags while restarted core resumes session and select
 
     const first = try coreArgs(arena, "/bin/jig", &args, "", null);
     try testing.expectEqualStrings(
-        "/bin/jig --stdio --model fake --continue --thinking high --session old --no-session",
+        "/bin/jig serve --stdio --model fake --continue --thinking high --session old --no-session",
         try std.mem.join(arena, " ", first),
     );
 
@@ -3140,14 +3136,14 @@ test "initial core gets UI flags while restarted core resumes session and select
         .{ .model = "kimi", .level = .low },
     );
     try testing.expectEqualStrings(
-        "/bin/jig --stdio --session new --model kimi --thinking low",
+        "/bin/jig serve --stdio --session new --model kimi --thinking low",
         try std.mem.join(arena, " ", from_core),
     );
 
     // A model that does not reason has no level to pass on.
     const next = try coreArgs(arena, "/bin/jig", &args, "new", .{ .model = "plain", .level = null });
     try testing.expectEqualStrings(
-        "/bin/jig --stdio --no-session --session new --model plain",
+        "/bin/jig serve --stdio --no-session --session new --model plain",
         try std.mem.join(arena, " ", next),
     );
 
@@ -3160,14 +3156,17 @@ test "initial core gets UI flags while restarted core resumes session and select
         .{ .model = "kimi", .level = .max },
     );
     try testing.expectEqualStrings(
-        "/bin/jig --stdio --no-session -c --model kimi --thinking max",
+        "/bin/jig serve --stdio --no-session -c --model kimi --thinking max",
         try std.mem.join(arena, " ", no_session),
     );
 
     // A UI that starts again goes on in the same way, as a UI.
     // Without a model that can be used, there is none to pass on.
     const none = try coreArgs(arena, "/bin/jig", &args, "new", .{ .model = "", .level = null });
-    try testing.expectEqualStrings("/bin/jig --stdio --no-session --session new", try std.mem.join(arena, " ", none));
+    try testing.expectEqualStrings(
+        "/bin/jig serve --stdio --no-session --session new",
+        try std.mem.join(arena, " ", none),
+    );
 
     // A UI that starts again gets the session and the selection from its core.
     const ui = try uiArgs(arena, "/bin/jig", .{ .fd = 5 }, null, &args);
