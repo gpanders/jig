@@ -111,6 +111,30 @@ pub const Vm = struct {
         yielded,
     };
 
+    pub const RawResumed = union(enum) {
+        /// Number of return values left on top of the thread stack.
+        finished: c_int,
+        /// Number of values yielded on top of the thread stack.
+        yielded: c_int,
+        /// Lua error status code; error object and call stack stay on `thread`.
+        err: c_int,
+    };
+
+    /// Starts or resumes `thread` with `args` values on top of its stack
+    /// without discarding yielded values or building a traceback on error.
+    pub fn resumeRaw(self: *Vm, thread: Thread, args: c_int) RawResumed {
+        const span = trace.begin("lua.resume");
+        defer span.end();
+        std.debug.assert(self.state == self.main);
+        self.state = thread.state;
+        defer self.state = self.main;
+        var results: c_int = 0;
+        const status = c.lua_resume(thread.state, self.main, args, &results);
+        if (status == c.LUA_OK) return .{ .finished = results };
+        if (status == c.LUA_YIELD) return .{ .yielded = results };
+        return .{ .err = status };
+    }
+
     /// Starts or resumes `thread` with `args` values on top of its stack.
     /// On error, pushes the error message and traceback onto `main`; the
     /// thread cannot be resumed again.
