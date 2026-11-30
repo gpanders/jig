@@ -10,6 +10,7 @@
 //! 2. The underlying TLS error from `std.http.Client.connect` in place of
 //!    `error.TlsInitializationFailed`.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const tls = @import("tls.zig");
 
@@ -30,6 +31,10 @@ const read_buffer_len: usize = 16 * 1024;
 const write_buffer_len: usize = 4 * 1024;
 const informational_responses_max: u8 = 8;
 const max_idle_connections: u32 = 32;
+const keepalive_idle_s: c_int = 15;
+const keepalive_interval_s: c_int = 5;
+const keepalive_count: c_int = 3;
+const retransmit_timeout_s: c_int = 30;
 
 const StreamError = Io.net.Stream.Reader.Error || Io.net.Stream.Writer.Error;
 
@@ -162,6 +167,7 @@ pub const Client = struct {
         const trust: ?*const tls.TrustStore = if (protocol == .tls) try self.ensureTrustStore() else null;
         var stream = try host_name.connect(self.io, port, .{ .mode = .stream });
         errdefer stream.close(self.io);
+        configureTcpSocket(stream.socket.handle);
 
         const conn: *Connection = switch (protocol) {
             .plain => try PlainConn.create(self, host_name, port, stream),
@@ -210,6 +216,31 @@ pub const Client = struct {
         self.free_len += 1;
     }
 };
+
+fn setSockOptInt(fd: std.c.fd_t, level: i32, optname: u32, value: c_int) void {
+    _ = std.c.setsockopt(fd, level, optname, &value, @sizeOf(c_int));
+}
+
+/// Enables TCP keepalives and caps outbound retransmit stalls on `fd`.
+fn configureTcpSocket(fd: std.c.fd_t) void {
+    setSockOptInt(fd, std.c.SOL.SOCKET, std.c.SO.KEEPALIVE, 1);
+    if (builtin.os.tag.isDarwin()) {
+        setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPALIVE, keepalive_idle_s);
+        setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPINTVL, keepalive_interval_s);
+        setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPCNT, keepalive_count);
+        setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.RXT_CONNDROPTIME, retransmit_timeout_s);
+    } else if (builtin.os.tag == .linux) {
+        setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPIDLE, keepalive_idle_s);
+        setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPINTVL, keepalive_interval_s);
+        setSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPCNT, keepalive_count);
+        setSockOptInt(
+            fd,
+            std.c.IPPROTO.TCP,
+            std.c.TCP.USER_TIMEOUT,
+            retransmit_timeout_s * std.time.ms_per_s,
+        );
+    }
+}
 
 pub const Connection = struct {
     client: *Client,
@@ -1197,5 +1228,67 @@ test "http.Client reuses HTTPS keep-alive connections and rejects truncated clos
         );
         try testing.expectEqual(error.TlsConnectionTruncated, req.connection.?.cause(error.ReadFailed));
     }
+    try task.await(io);
+}
+
+fn getSockOptInt(fd: std.c.fd_t, level: i32, optname: u32) !c_int {
+    var value: c_int = 0;
+    var len: std.c.socklen_t = @sizeOf(c_int);
+    if (std.c.getsockopt(fd, level, optname, &value, &len) != 0) return error.Unexpected;
+    return value;
+}
+
+test "http.Client sets TCP keepalive and outbound retransmit timeout on connections" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const Server = struct {
+        fn run(l: *Io.net.Server, io_arg: Io) !void {
+            var conn = try l.accept(io_arg);
+            defer conn.close(io_arg);
+            var r_buf: [512]u8 = undefined;
+            var sr = conn.reader(io_arg, &r_buf);
+            _ = try sr.interface.discardDelimiterInclusive('\n');
+            var w_buf: [256]u8 = undefined;
+            var sw = conn.writer(io_arg, &w_buf);
+            try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+            try sw.interface.flush();
+        }
+    };
+
+    var task = try io.concurrent(Server.run, .{ &listener, io });
+    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+
+    var client: Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/", .{port});
+    var req = try client.request(.GET, try Uri.parse(url), .{});
+    defer req.deinit();
+
+    const fd = req.connection.?.stream_reader.stream.socket.handle;
+    try testing.expect((try getSockOptInt(fd, std.c.SOL.SOCKET, std.c.SO.KEEPALIVE)) != 0);
+    if (builtin.os.tag.isDarwin()) {
+        try testing.expectEqual(@as(c_int, 15), try getSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPALIVE));
+        try testing.expectEqual(@as(c_int, 5), try getSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPINTVL));
+        try testing.expectEqual(@as(c_int, 3), try getSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPCNT));
+        try testing.expectEqual(@as(c_int, 30), try getSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.RXT_CONNDROPTIME));
+    } else if (builtin.os.tag == .linux) {
+        try testing.expectEqual(@as(c_int, 15), try getSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPIDLE));
+        try testing.expectEqual(@as(c_int, 5), try getSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPINTVL));
+        try testing.expectEqual(@as(c_int, 3), try getSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.KEEPCNT));
+        try testing.expectEqual(@as(c_int, 30_000), try getSockOptInt(fd, std.c.IPPROTO.TCP, std.c.TCP.USER_TIMEOUT));
+    }
+
+    try req.sendBodiless();
+    var resp = try req.receiveHead();
+    var transfer: [64]u8 = undefined;
+    const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
+    defer testing.allocator.free(body);
+    try testing.expectEqualStrings("ok", body);
     try task.await(io);
 }
