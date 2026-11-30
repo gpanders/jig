@@ -22,6 +22,11 @@ const entries = [_]Entry{
     .{ .name = "wire.encode 100 kB", .run = workloads.wireEncode },
     .{ .name = "wire.decode 100 kB", .run = workloads.wireDecode },
     .{ .name = "markdown.parse 2000 lines", .run = workloads.markdownParse },
+    .{ .name = "sse.chat_completions 43 kB", .run = workloads.sseChatCompletions },
+    .{ .name = "sse.anthropic tools 1.6 kB", .run = workloads.sseAnthropic },
+    .{ .name = "request.encode 30 messages", .run = workloads.requestEncode },
+    .{ .name = "tools.definitions", .run = workloads.toolDefinitions },
+    .{ .name = "prompt.render", .run = workloads.promptRender },
 };
 
 pub fn main(init: std.process.Init) !void {

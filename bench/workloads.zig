@@ -3,9 +3,16 @@
 const std = @import("std");
 
 const harness = @import("harness.zig");
+const http = @import("../src/providers/http.zig");
+const chat_completions = @import("../src/providers/chat_completions.zig");
+const anthropic_messages = @import("../src/providers/anthropic_messages.zig");
 const journal = @import("../src/journal.zig");
 const markdown = @import("../src/tui/markdown.zig");
+const models = @import("../src/models.zig");
+const prompt = @import("../src/prompt.zig");
 const protocol = @import("../src/protocol.zig");
+const provider = @import("../src/provider.zig");
+const tools = @import("../src/tools.zig");
 const wire = @import("../src/wire.zig");
 
 const Harness = harness.Harness;
@@ -24,6 +31,14 @@ const file_limit = 1 << 30;
 const result_bytes = 100 * 1024;
 /// How many lines the markdown fixture holds.
 const markdown_lines = 2000;
+/// The system prompt of the request fixture, in bytes.
+const system_bytes = 8 * 1024;
+/// How many tools the request fixture offers.
+const tool_count = 10;
+/// How many messages the request fixture holds.
+const message_count = 30;
+/// A message of the request fixture, in bytes.
+const message_bytes = 512;
 
 pub fn journalOpen1(h: *Harness) !Result {
     return journalOpen(h, 1 << 20);
@@ -176,6 +191,155 @@ fn parseRun(ctx: *Parse) !void {
     defer arena_state.deinit();
     const document = try markdown.parse(arena_state.allocator(), ctx.text, .{});
     std.mem.doNotOptimizeAway(document.blocks.len);
+}
+
+pub fn sseChatCompletions(h: *Harness) !Result {
+    return sseParse(h, chat_completions.Parser, @embedFile("../src/providers/testdata/model_b_reasoning.sse"));
+}
+
+pub fn sseAnthropic(h: *Harness) !Result {
+    return sseParse(h, anthropic_messages.Parser, @embedFile("../src/providers/testdata/anthropic_tools.sse"));
+}
+
+fn sseParse(h: *Harness, comptime Parser: type, events: []const u8) !Result {
+    const Sse = struct {
+        h: *Harness,
+        events: []const u8,
+
+        const Self = @This();
+
+        fn run(self: *Self) !void {
+            var diagnostics: provider.Diagnostics = .{};
+            var parser: Parser = .init(self.h.allocator(), &diagnostics);
+            defer parser.deinit();
+            var recorder: http.Recorder = .{ .gpa = self.h.allocator() };
+            defer recorder.deinit();
+            try http.feed(self.h.allocator(), &parser, recorder.sink(), self.events);
+            std.mem.doNotOptimizeAway(recorder.text.items.len);
+        }
+    };
+    var ctx: Sse = .{ .h = h, .events = events };
+    return h.measure(&ctx, Sse.run);
+}
+
+/// Encodes the body of one request: a long system prompt, a history of
+/// messages and every tool schema.
+pub fn requestEncode(h: *Harness) !Result {
+    var fixture_state: std.heap.ArenaAllocator = .init(h.setup);
+    defer fixture_state.deinit();
+    const fixture = fixture_state.allocator();
+
+    const system = try fixture.alloc(u8, system_bytes);
+    @memset(system, 's');
+    const text = try fixture.alloc(u8, message_bytes);
+    @memset(text, 'm');
+    const schema = try fixture.dupe(u8, "{\"type\":\"object\",\"properties\":{\"path\":{\"type\":\"string\"}}}");
+
+    var offered: tools.Set = .empty;
+    try offered.ensureTotalCapacity(fixture, tool_count);
+    for (0..tool_count) |index| {
+        const name = try fixture.print("tool_{d}", .{index});
+        offered.putAssumeCapacity(name, .{ .description = text, .parameters_json = schema });
+    }
+
+    const messages = try fixture.alloc(provider.Message, message_count);
+    for (messages, 0..) |*message, index| {
+        message.* = if (index % 2 == 0)
+            .{ .user = text }
+        else
+            .{ .assistant = .{ .text = text, .tool_calls = &.{} } };
+    }
+
+    const entry: models.Entry = .{ .name = "bench", .id = "bench", .provider = "bench", .max_output = 16384 };
+    const buffer = try h.setup.alloc(u8, 128 * 1024);
+    defer h.setup.free(buffer);
+    var ctx: Request = .{
+        .request = .{
+            .system = system,
+            .messages = messages,
+            .tools = offered,
+            .model = &entry,
+        },
+        .buffer = buffer,
+    };
+    return h.measure(&ctx, requestRun);
+}
+
+const Request = struct {
+    request: provider.Request,
+    buffer: []u8,
+};
+
+fn requestRun(ctx: *Request) !void {
+    var discarding = std.Io.Writer.Discarding.init(ctx.buffer);
+    try chat_completions.writeBody(&discarding.writer, ctx.request);
+    std.mem.doNotOptimizeAway(discarding.fullCount());
+}
+
+/// Builds the definition of every built-in tool, as each request does.
+pub fn toolDefinitions(h: *Harness) !Result {
+    const Definitions = struct {
+        h: *Harness,
+
+        const Self = @This();
+
+        fn run(self: *Self) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(self.h.allocator());
+            defer arena_state.deinit();
+            const set = try tools.definitionsOf(arena_state.allocator(), &tools.builtin);
+            std.mem.doNotOptimizeAway(set.count());
+        }
+    };
+    var ctx: Definitions = .{ .h = h };
+    return h.measure(&ctx, Definitions.run);
+}
+
+/// Renders the system prompt of one request: the sections, the tool guides and
+/// the text.
+pub fn promptRender(h: *Harness) !Result {
+    var fixture_state: std.heap.ArenaAllocator = .init(h.setup);
+    defer fixture_state.deinit();
+    const fixture = fixture_state.allocator();
+
+    const line = try fixture.alloc(u8, 256);
+    @memset(line, 'l');
+    var sections: std.ArrayList(prompt.Section) = .empty;
+    for ([_][]const u8{ "agents", "context", "directory", "docs", "sandbox", "skills" }) |name| {
+        const lines = try fixture.alloc([]const u8, 8);
+        for (lines) |*item| item.* = line;
+        try sections.append(fixture, .{ .name = name, .lines = lines });
+    }
+    const base_lines = try fixture.alloc([]const u8, 32);
+    for (base_lines) |*item| item.* = line;
+    const top: prompt.Section = .{ .name = "jig", .lines = base_lines, .sections = sections.items };
+
+    var offered: tools.Set = .empty;
+    try offered.ensureTotalCapacity(fixture, 10);
+    for (0..10) |index| {
+        const name = try fixture.print("tool_{d}", .{index});
+        const guides = try fixture.alloc([]const u8, 3);
+        for (guides) |*item| item.* = "Prefer the smallest change.";
+        offered.putAssumeCapacity(name, .{ .description = "a tool", .parameters_json = "{}", .prompt = guides });
+    }
+
+    const Render = struct {
+        h: *Harness,
+        sections: []const prompt.Section,
+        offered: tools.Set,
+
+        const Self = @This();
+
+        fn run(self: *Self) !void {
+            var arena_state: std.heap.ArenaAllocator = .init(self.h.allocator());
+            defer arena_state.deinit();
+            const arena = arena_state.allocator();
+            const with_tools = try prompt.withTools(arena, self.sections, self.offered);
+            const text = try prompt.render(arena, with_tools);
+            std.mem.doNotOptimizeAway(text.len);
+        }
+    };
+    var ctx: Render = .{ .h = h, .sections = &.{top}, .offered = offered };
+    return h.measure(&ctx, Render.run);
 }
 
 /// Writes a session of at least `bytes` bytes into `dir`.
