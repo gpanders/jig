@@ -114,6 +114,8 @@ pub const Host = struct {
     read_limit: usize = library.max_read,
     abort: ?*const Latch = null,
     tool_registry: ?*const registry.Registry = null,
+    /// Optional clock override in Unix milliseconds (used by tests).
+    now_ms: ?*const std.atomic.Value(i64) = null,
     /// Hash of the last UI option function error, or 0 after all functions succeed.
     const Running = struct {
         ctx: tools.Context,
@@ -2302,7 +2304,11 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     c.lua_createtable(state, 0, 8 + more);
     _ = c.lua_getfield(state, c.LUA_REGISTRYINDEX, ctx_meta);
     _ = c.lua_setmetatable(state, -2);
-    pushNow(state, @intCast(@divTrunc(Io.Clock.real.now(host.io).nanoseconds, std.time.ns_per_ms)));
+    const now_ms: i64 = if (host.now_ms) |clock|
+        clock.load(.monotonic)
+    else
+        @intCast(@divTrunc(Io.Clock.real.now(host.io).nanoseconds, std.time.ns_per_ms));
+    pushNow(state, now_ms);
     var current: ?Host.Selector.Current = null;
     const cwd = run.cwd orelse cwd: {
         current = host.current();
@@ -9395,4 +9401,285 @@ test "before_request event.events appends ephemeral events to one request withou
         \\assert(saw_from_first == "2:hook:nudge", tostring(saw_from_first))
         \\assert(events_in_history == 0, tostring(events_in_history))
     , "=test");
+}
+
+test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, text reset, subagents, and toggle" {
+    const Reader = struct {
+        fn read(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            at: ?u32,
+            context: bool,
+        ) Host.History.Error!?[]const Journal.Snapshot {
+            const c_ptr: *Core = @ptrCast(@alignCast(ctx));
+            return c_ptr.readHistory(arena, agent, at, context);
+        }
+    };
+
+    const hasProgress = struct {
+        fn check(messages: []const provider.Message) bool {
+            for (messages) |msg| switch (msg) {
+                .event => |ev| if (std.mem.eql(u8, ev.source, "progress")) return true,
+                else => {},
+            };
+            return false;
+        }
+    }.check;
+
+    // 1) Call threshold, thinking does not reset, fires once, text resets and fires again, clean UI/tool results.
+    {
+        var t: TestHost = undefined;
+        try t.init(.{});
+        defer t.deinit();
+        try t.host.setModuleDirs(&.{"examples"});
+        try t.loadClean(
+            \\local progress = require("hooks.progress")
+            \\progress.calls = 2
+            \\progress.minutes = false
+            \\jig.tool { name = "step", execute = function() return "ok" end }
+        );
+        const made = t.builder.registry();
+        var script: helpers.Scripted = .init(&.{
+            // Req 1: thinking only + 1 call -> quiet_calls becomes 1 (below 2).
+            .{ .thinking = &.{"hmm"}, .calls = &.{helpers.toolCall("c1", "step", "{}")}, .finish = .tool_calls },
+            // Req 2: silent + 1 call -> quiet_calls becomes 2 -> Req 3 gets nudge.
+            .{ .calls = &.{helpers.toolCall("c2", "step", "{}")}, .finish = .tool_calls },
+            // Req 3 (nudged): still silent + 1 call -> already nudged, Req 4 gets no repeat.
+            .{ .calls = &.{helpers.toolCall("c3", "step", "{}")}, .finish = .tool_calls },
+            // Req 4: assistant text + 1 call -> resets quiet_calls to 1 and re-arms nudge.
+            .{ .text = &.{"halfway"}, .calls = &.{helpers.toolCall("c4", "step", "{}")}, .finish = .tool_calls },
+            // Req 5: silent + 1 call -> quiet_calls becomes 2 -> Req 6 gets nudge again.
+            .{ .calls = &.{helpers.toolCall("c5", "step", "{}")}, .finish = .tool_calls },
+            // Req 6 (nudged again): finish.
+            .{ .text = &.{"done"} },
+        });
+        defer script.deinit();
+        var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
+        defer log.deinit();
+        const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
+        var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+        defer bindings.deinit();
+        const sid = "20260102T030405-0123abcd";
+        const core = try Core.init(testing.allocator, testing.io, .{
+            .environ = .empty,
+            .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+            .bindings = &bindings,
+            .base_prompt = "system",
+            .registry = &made,
+            .models = (&model)[0..1],
+            .model = 0,
+            .cwd = "/work",
+            .session_id = sid,
+        });
+        defer core.deinit();
+        t.host.sink = core.notifier();
+        t.host.abort = &core.tree.root.abort;
+        t.host.history = .{ .ctx = core, .read = Reader.read };
+        try core.start();
+        const link = try core.connect(log.sink(), null);
+        defer link.close();
+        try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try testing.expect(
+            link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+        );
+        try testing.expect(link.requests().send(.{
+            .id = 2,
+            .method = .{ .submit = .{
+                .agent = try testing.allocator.dupe(u8, sid),
+                .text = try testing.allocator.dupe(u8, "go"),
+            } },
+        }));
+        try log.waitForRunEnds(1);
+
+        try testing.expectEqual(6, script.requests.items.len);
+        try testing.expect(!hasProgress(script.requests.items[0].messages));
+        try testing.expect(!hasProgress(script.requests.items[1].messages));
+        try testing.expect(hasProgress(script.requests.items[2].messages));
+        try testing.expect(!hasProgress(script.requests.items[3].messages));
+        try testing.expect(!hasProgress(script.requests.items[4].messages));
+        try testing.expect(hasProgress(script.requests.items[5].messages));
+        // Tool result text was not mutated, and UI received no event messages.
+        const req3 = script.requests.items[2].messages;
+        try testing.expectEqualStrings("ok", req3[req3.len - 2].tool_result.text);
+        for (log.events.items) |msg| try testing.expect(msg != .event);
+    }
+
+    // 2) Time threshold with stubbed fractional ctx.now and disabled toggle.
+    {
+        var clock: std.atomic.Value(i64) = .init(1_000_250);
+        const WaitTool = struct {
+            fn run(base: *const tools.Tool, _: tools.Context, _: Allocator, _: []const u8) tools.Result {
+                const ptr: *std.atomic.Value(i64) = @ptrCast(@alignCast(base.ctx.?));
+                _ = ptr.fetchAdd(200_500, .monotonic);
+                return .{ .text = "waited" };
+            }
+        };
+        var t: TestHost = undefined;
+        try t.init(.{});
+        defer t.deinit();
+        t.host.now_ms = &clock;
+        try t.host.setModuleDirs(&.{"examples"});
+        try t.builder.register(.{
+            .name = "wait_step",
+            .description = "advances the clock",
+            .parameters_json = "{}",
+            .ctx = &clock,
+            .execute = WaitTool.run,
+        });
+        try t.loadClean(
+            \\progress = require("hooks.progress")
+            \\progress.calls = 99
+            \\progress.minutes = 3
+        );
+        const made = t.builder.registry();
+        var script: helpers.Scripted = .init(&.{
+            // Run 1 (enabled): 1 call advances clock by 200s (>= 180s) -> Req 2 nudged.
+            .{ .calls = &.{helpers.toolCall("t1", "wait_step", "{}")}, .finish = .tool_calls },
+            .{ .text = &.{"done 1"} },
+            // Run 2 (disabled): same clock jump -> Req 4 NOT nudged.
+            .{ .calls = &.{helpers.toolCall("t2", "wait_step", "{}")}, .finish = .tool_calls },
+            .{ .text = &.{"done 2"} },
+        });
+        defer script.deinit();
+        var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
+        defer log.deinit();
+        const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
+        var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+        defer bindings.deinit();
+        const sid = "20260102T030405-0123abce";
+        const core = try Core.init(testing.allocator, testing.io, .{
+            .environ = .empty,
+            .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+            .bindings = &bindings,
+            .base_prompt = "system",
+            .registry = &made,
+            .models = (&model)[0..1],
+            .model = 0,
+            .cwd = "/work",
+            .session_id = sid,
+        });
+        defer core.deinit();
+        t.host.sink = core.notifier();
+        t.host.abort = &core.tree.root.abort;
+        t.host.history = .{ .ctx = core, .read = Reader.read };
+        try core.start();
+        const link = try core.connect(log.sink(), null);
+        defer link.close();
+        try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try testing.expect(
+            link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+        );
+        try testing.expect(link.requests().send(.{
+            .id = 2,
+            .method = .{ .submit = .{
+                .agent = try testing.allocator.dupe(u8, sid),
+                .text = try testing.allocator.dupe(u8, "first"),
+            } },
+        }));
+        try log.waitForRunEnds(1);
+
+        try t.host.vm.run("progress.enabled = false", "=test");
+        try testing.expect(link.requests().send(.{
+            .id = 3,
+            .method = .{ .submit = .{
+                .agent = try testing.allocator.dupe(u8, sid),
+                .text = try testing.allocator.dupe(u8, "second"),
+            } },
+        }));
+        try log.waitForRunEnds(2);
+
+        try testing.expectEqual(4, script.requests.items.len);
+        try testing.expect(!hasProgress(script.requests.items[0].messages));
+        try testing.expect(hasProgress(script.requests.items[1].messages));
+        try testing.expect(!hasProgress(script.requests.items[2].messages));
+        try testing.expect(!hasProgress(script.requests.items[3].messages));
+    }
+
+    // 3) Subagents: skipped by default, nudged when subagents = true.
+    for ([_]bool{ false, true }) |allow_sub| {
+        var t: TestHost = undefined;
+        try t.init(.{});
+        defer t.deinit();
+        try t.host.setModuleDirs(&.{"examples"});
+        try t.loadClean(
+            \\progress = require("hooks.progress")
+            \\progress.calls = 1
+            \\progress.minutes = false
+            \\jig.tool { name = "step", execute = function() return "ok" end }
+        );
+        if (allow_sub) try t.host.vm.run("progress.subagents = true", "=test");
+        var kinds: tools.agent.Agents = .{ .definitions = &.{agents.default} };
+        try t.builder.register(kinds.tool());
+        const made = t.builder.registry();
+        var script: helpers.Scripted = .init(&.{
+            .{
+                .calls = &.{helpers.toolCall("a1", "agent", "{\"description\":\"sub\",\"prompt\":\"sub work\"}")},
+                .finish = .tool_calls,
+                .prompt = "root prompt",
+            },
+            .{ .text = &.{"waiting"}, .prompt = "root prompt" },
+            .{
+                .calls = &.{helpers.toolCall("s1", "step", "{}")},
+                .finish = .tool_calls,
+                .hold = true,
+                .prompt = "sub work",
+            },
+            .{ .text = &.{"sub done"}, .prompt = "sub work" },
+            .{ .text = &.{"root done"}, .prompt = "root prompt" },
+        });
+        defer script.deinit();
+        var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
+        defer log.deinit();
+        const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
+        var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+        defer bindings.deinit();
+        const sid = "20260102T030405-0123abcf";
+        const core = try Core.init(testing.allocator, testing.io, .{
+            .environ = .empty,
+            .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+            .bindings = &bindings,
+            .base_prompt = "system",
+            .registry = &made,
+            .models = (&model)[0..1],
+            .model = 0,
+            .cwd = "/work",
+            .session_id = sid,
+            .agents = &kinds,
+        });
+        defer core.deinit();
+        kinds.spawner = core.spawner();
+        t.host.sink = core.notifier();
+        t.host.abort = &core.tree.root.abort;
+        t.host.history = .{ .ctx = core, .read = Reader.read };
+        try core.start();
+        const link = try core.connect(log.sink(), null);
+        defer link.close();
+        try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try testing.expect(
+            link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+        );
+        try testing.expect(link.requests().send(.{
+            .id = 2,
+            .method = .{ .submit = .{
+                .agent = try testing.allocator.dupe(u8, sid),
+                .text = try testing.allocator.dupe(u8, "root prompt"),
+            } },
+        }));
+        try log.waitForRunEnds(1);
+        script.release();
+        try log.waitForRunEnds(2);
+
+        // Find the subagent's second request (the one with tool_result "ok" after "sub work").
+        var sub_second: ?[]const provider.Message = null;
+        for (script.requests.items) |req| {
+            if (req.messages.len >= 3 and req.messages[0] == .user and
+                std.mem.find(u8, req.messages[0].user, "sub work") != null)
+            {
+                sub_second = req.messages;
+            }
+        }
+        try testing.expect(sub_second != null);
+        try testing.expectEqual(allow_sub, hasProgress(sub_second.?));
+    }
 }
