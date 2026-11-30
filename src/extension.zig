@@ -2104,7 +2104,7 @@ const ToolRun = struct {
                 };
                 if (renderWithin(host.vm, ResultShow, ResultShow.body, &show)) {
                     result.summary = show.shown.summary;
-                    result.expanded = show.shown.expanded;
+                    result.body = show.shown.body;
                 } else |_| host.showLine(
                     .err,
                     renderFailure(arena, self.tool.name, "renderresult", host.vm.takeMessage()),
@@ -2114,10 +2114,11 @@ const ToolRun = struct {
                 const render = found.render_result.?;
                 const shown = render(found, arena, text, details_json) catch tools.RenderedResult{};
                 result.summary = shown.summary;
-                result.expanded = shown.expanded;
+                result.body = shown.body;
             },
             .none => {},
         }
+        result.body = tools.withImages(arena, result.body, result.images, text) catch result.body;
         return result;
     }
 };
@@ -2169,10 +2170,63 @@ const ResultShow = struct {
         const who = "renderresult";
         self.shown = .{
             .summary = returnedContent(state, self.arena, -2, who, .muted) orelse &.{},
-            .expanded = returnedContent(state, self.arena, -1, who, .normal) orelse &.{},
+            .body = returnedBody(state, self.arena, -1, who, if (self.text.len > 0) self.text else null),
         };
     }
 };
+
+/// Reads the body returned by a render function at `index`: nil, a text
+/// segment (string or spans), or a list of `{ title?, bundle }` parts.
+fn returnedBody(
+    state: State,
+    arena: Allocator,
+    index: c_int,
+    comptime who: []const u8, // ziglint-ignore: Z023
+    plain_fallback: ?[]const u8,
+) tools.content.Body {
+    const abs = c.lua_absindex(state, index);
+    switch (c.lua_type(state, abs)) {
+        c.LUA_TNIL => return &.{},
+        c.LUA_TSTRING, c.LUA_TNUMBER => {
+            const text = arena.dupe(u8, lua.string(state, abs).?) catch outOfMemory(state);
+            return tools.content.plainBody(arena, text) catch outOfMemory(state);
+        },
+        c.LUA_TTABLE => {
+            if (isPartList(state, abs)) {
+                const encoded = encode(state, arena, abs, who);
+                return std.json.parseFromSliceLeaky(
+                    tools.content.Body,
+                    arena,
+                    encoded,
+                    .{ .ignore_unknown_fields = true },
+                ) catch |err| switch (err) {
+                    error.OutOfMemory => outOfMemory(state),
+                    else => lua.raise(state, who ++ " returned an invalid body part list", .{}),
+                };
+            }
+            const spans = readTextSegment(state, arena, abs, who);
+            return tools.content.segmentsBody(arena, spans, plain_fallback) catch outOfMemory(state);
+        },
+        else => lua.raise(state, who ++ " must return text, body parts, or nil", .{}),
+    }
+}
+
+fn isPartList(state: State, abs: c_int) bool {
+    if (c.lua_rawgeti(state, abs, 1) != c.LUA_TTABLE) {
+        c.lua_pop(state, 1);
+        return false;
+    }
+    const is_parts = c.lua_getfield(state, -1, "bundle") == c.LUA_TTABLE;
+    c.lua_pop(state, 2);
+    return is_parts;
+}
+
+fn pushBody(state: State, arena: Allocator, body: tools.content.Body) void {
+    if (body.len == 0) return c.lua_pushnil(state);
+    const encoded = std.json.Stringify.valueAlloc(arena, body, .{}) catch outOfMemory(state);
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, encoded, .{}) catch outOfMemory(state);
+    lua.pushJson(state, parsed);
+}
 
 /// A copy of the text that a render function returned at `index`: a string
 /// in `role`, a span or a list of spans. Null for nil; raises for another type.
@@ -2882,7 +2936,7 @@ fn renderToolCall(state_or_null: ?State) callconv(.c) c_int {
                 args,
             ) catch outOfMemory(state)) orelse return 0;
             pushContent(state, shown.summary);
-            pushShown(state, shown.expanded);
+            pushBody(state, arena, shown.body);
             return 2;
         },
         .none => {
@@ -2924,13 +2978,13 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
             ) <= c.LUA_TNIL) "" else encode(state, arena, -1, who);
             const shown = found.render_result.?(found, arena, text, details) catch outOfMemory(state);
             pushShown(state, shown.summary);
-            pushShown(state, shown.expanded);
+            pushBody(state, arena, shown.body);
             return 2;
         },
         .none => {
             const text = stringField(state, arena, 1, who ++ ": result", "text", true).?;
             c.lua_pushnil(state);
-            pushShown(state, tools.content.text(arena, text) catch outOfMemory(state));
+            pushBody(state, arena, tools.content.plainBody(arena, text) catch outOfMemory(state));
             return 2;
         },
     }
@@ -3104,7 +3158,7 @@ const CallShow = struct {
         const summary = returnedContent(state, self.arena, -2, who, .normal) orelse return;
         self.shown = .{
             .summary = summary,
-            .expanded = returnedContent(state, self.arena, -1, who, .normal) orelse &.{},
+            .body = returnedBody(state, self.arena, -1, who, null),
         };
     }
 };
@@ -5124,7 +5178,7 @@ test "Lua tool exposes schema, receives table args and returns text" {
     const result = t.call("greet", "{\"who\":\"you\",\"list\":[1,2,3]}");
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("hello you 3", result.text);
-    try testing.expectEqualStrings("hello you 3", result.expanded[0].text);
+    try testing.expectEqualStrings("hello you 3", result.body[0].bundle.plain().?);
     // A tool that returns nothing produces an empty text.
     try testing.expectEqualStrings("", t.call("quiet", "{}").text);
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
@@ -5166,7 +5220,7 @@ test "execute error returns traceback and leaves VM usable" {
     try testing.expect(failed.is_error);
     try testing.expectStringStartsWith(failed.text, "init.lua:4: it broke\nstack traceback:");
     // A UI shows the whole error once the call is open.
-    try testing.expectEqualStrings(failed.text, failed.expanded[0].text);
+    try testing.expectEqualStrings(failed.text, failed.body[0].bundle.plain().?);
     try testing.expectEqualStrings("call 2", t.call("flaky", "{}").text);
     try testing.expect(t.call("flaky", "not json").is_error);
     try testing.expectEqualStrings("call 3", t.call("flaky", "{}").text);
@@ -5343,7 +5397,8 @@ test "replacement Lua tool inherits renderers from replaced tool" {
     try testing.expectEqualStrings("1 line", try tools.content.plain(arena, replaced.summary));
     try testing.expectEqualStrings("1│ HELLO\n", replaced.text);
     // The view shows the lines of the file, from the data of the read.
-    try testing.expectEqualStrings("1  hello\n", try tools.content.plain(arena, replaced.expanded));
+    try testing.expectEqualStrings("hello", replaced.body[0].bundle.code().?.lines[0].text);
+    try testing.expectEqual(@as(?u32, 1), replaced.body[0].bundle.code().?.lines[0].number);
     const made = t.builder.registry();
     const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "read", args)).?;
     try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
@@ -5389,8 +5444,8 @@ test "ctx.tools exposes tool renderers as functions returning spans" {
     try testing.expectEqualStrings("1 line via look", try tools.content.plain(arena, result.summary));
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
     try testing.expectEqual(tools.content.Role.accent, result.summary[1].style.role);
-    try testing.expectEqualStrings("1  hello\n", try tools.content.plain(arena, result.expanded));
-    try testing.expect(result.expanded[0].style.prefix);
+    try testing.expectEqualStrings("hello", result.body[0].bundle.code().?.lines[0].text);
+    try testing.expectEqual(@as(?u32, 1), result.body[0].bundle.code().?.lines[0].number);
     const made = t.builder.registry();
     const call = (try made.renderCall(arena, .{ .cwd = t.dir.root }, "look", args)).?;
     try testing.expectEqualStrings("look a.txt", try tools.content.plain(arena, call.summary));
@@ -5426,8 +5481,8 @@ test "ctx.tools own name renders as replaced tool and defaults to raw without re
         \\  execute = function(ctx, args) return ctx.tools.read.execute(args) end,
         \\  rendercall = function(ctx, args) return join("[", ctx.tools.read.rendercall(args), "]") end,
         \\  renderresult = function(ctx, result)
-        \\    local _, text = ctx.tools.plain.renderresult({ text = "raw" })
-        \\    return join(ctx.tools.read.renderresult(result), " ", text)
+        \\    local _, body = ctx.tools.plain.renderresult({ text = "raw" })
+        \\    return join(ctx.tools.read.renderresult(result), " ", body[1].bundle["text/plain"])
         \\  end,
         \\}
     );
@@ -5697,30 +5752,30 @@ test "rendercall and renderresult customize collapsed, open, nil and default too
     const arena = t.dir.arena();
     const shown = (try made.renderCall(arena, .{ .cwd = "/work" }, "fetch", "{\"url\":\"https://example.com\"}")).?;
     try testing.expectEqualStrings("https://example.com from /work", shown.summary[0].text);
-    try testing.expectEqual(@as(usize, 0), shown.expanded.len);
+    try testing.expectEqual(@as(usize, 0), shown.body.len);
     try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "plain", "{}")).?.summary[0].text);
     const both = (try made.renderCall(arena, .{}, "both", "{\"q\":\"1\"}")).?;
     try testing.expectEqualStrings("a query", both.summary[0].text);
-    try testing.expectEqualStrings("SELECT 1", both.expanded[0].text);
+    try testing.expectEqualStrings("SELECT 1", both.body[0].bundle.plain().?);
     try testing.expectEqual(null, try made.renderCall(arena, .{}, "quiet", "{}"));
 
     const result = t.call("fetch", "{}");
     try testing.expectEqualStrings("line 1\nline 2", result.text);
     try testing.expectEqualStrings("2 lines", result.summary[0].text);
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
-    try testing.expectEqualStrings("all: line 1\nline 2", result.expanded[0].text);
+    try testing.expectEqualStrings("all: line 1\nline 2", result.body[0].bundle.plain().?);
     try testing.expectEqualStrings("{\"lines\":2}", result.details_json);
     const plain = t.call("plain", "{}");
     try testing.expectEqualStrings("", plain.details_json);
     try testing.expectEqual(0, plain.summary.len);
-    try testing.expectEqualStrings("a\nb", plain.expanded[0].text);
+    try testing.expectEqualStrings("a\nb", plain.body[0].bundle.plain().?);
     const short = t.call("short", "{}");
     try testing.expectEqualStrings("1 line", short.summary[0].text);
-    try testing.expectEqual(0, short.expanded.len);
+    try testing.expectEqual(0, short.body.len);
     const quiet = t.call("quiet", "{}");
     try testing.expectEqualStrings("y", quiet.text);
     try testing.expectEqual(0, quiet.summary.len);
-    try testing.expectEqual(0, quiet.expanded.len);
+    try testing.expectEqual(0, quiet.body.len);
     try testing.expectEqual(0, t.host.notices.items.len);
 }
 
@@ -5747,13 +5802,13 @@ test "a render function that fails shows as a tool without one, with a notice" {
     const broken = t.call("broken", "{}");
     try testing.expect(!broken.is_error);
     try testing.expectEqual(0, broken.summary.len);
-    try testing.expectEqualStrings("ok", broken.expanded[0].text);
+    try testing.expectEqualStrings("ok", broken.body[0].bundle.plain().?);
     try testing.expectStringStartsWith(t.lastNotice(), "the tool broken failed in renderresult: ");
     try testing.expectStringEndsWith(t.lastNotice(), "no result");
 
     try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "odd", "{}")).?.summary[0].text);
     try testing.expectStringStartsWith(t.lastNotice(), "the tool odd failed in rendercall: ");
-    try testing.expectEqualStrings("ok", t.call("odd", "{}").expanded[0].text);
+    try testing.expectEqualStrings("ok", t.call("odd", "{}").body[0].bundle.plain().?);
     try testing.expectStringStartsWith(t.lastNotice(), "the tool odd failed in renderresult: ");
     try testing.expectEqualStrings("{}", (try made.renderCall(arena, .{}, "styled", "{}")).?.summary[0].text);
     try testing.expectStringEndsWith(t.lastNotice(), "a span has an unknown attribute blink");
@@ -5777,7 +5832,7 @@ test "a render function that fails shows as a tool without one, with a notice" {
     defer late.cancel(testing.io);
     const endless = t.call("endless", "{}");
     try testing.expect(!endless.is_error);
-    try testing.expectEqualStrings("ok", endless.expanded[0].text);
+    try testing.expectEqualStrings("ok", endless.body[0].bundle.plain().?);
     try testing.expectStringEndsWith(t.lastNotice(), "timed out");
 }
 
@@ -5995,7 +6050,7 @@ test "Lua hooks handle request, tool_call, tool_result, run_start, before_run_en
 
     const loud = t.call("shout", "{\"text\":\"hi\"}");
     try testing.expectEqualStrings("HI", loud.text);
-    try testing.expectEqualStrings("HI", loud.expanded[0].text);
+    try testing.expectEqualStrings("HI", loud.body[0].bundle.plain().?);
     const handled = t.call("nope", "{}");
     try testing.expect(!handled.is_error);
     try testing.expectEqualStrings("handled", handled.text);
@@ -7394,7 +7449,7 @@ test "example extensions load and run their tools and hooks" {
     try testing.expectEqualStrings("[x] 1 write the docs\n[ ] 2 ship it", listed.text);
     try testing.expectEqualStrings("1 open", listed.summary[0].text);
     try testing.expectEqualStrings("{\"open\":1}", listed.details_json);
-    try testing.expectEqualStrings(listed.text, listed.expanded[0].text);
+    try testing.expectEqualStrings(listed.text, listed.body[0].bundle.plain().?);
     try testing.expectEqualStrings(
         "add: ship it",
         (try made.renderCall(arena, .{}, "todo", "{\"action\":\"add\",\"text\":\"ship it\"}")).?.summary[0].text,
@@ -7431,7 +7486,7 @@ test "example extensions load and run their tools and hooks" {
         "{\"command\":\"ls\",\"description\":\"List files\"}",
     )).?;
     try testing.expectEqualStrings("List files", try tools.content.plain(arena, described.summary));
-    try testing.expectEqualStrings("$ ls", try tools.content.plain(arena, described.expanded));
+    try testing.expectEqualStrings("$ ls", described.body[0].bundle.segments().?.text);
     try testing.expectEqualStrings(
         "ls",
         try tools.content.plain(arena, (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\"}")).?.summary),

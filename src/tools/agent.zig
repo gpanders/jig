@@ -135,7 +135,7 @@ fn render(
     const name = if (args.agent) |agent| agent.value else default.name;
     return .{
         .summary = try tools.content.text(arena, try arena.print("{s}: {s}", .{ name, args.description.value })),
-        .expanded = try tools.content.text(arena, args.prompt.value),
+        .body = try tools.content.plainBody(arena, args.prompt.value),
     };
 }
 const testing = std.testing;

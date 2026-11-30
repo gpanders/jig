@@ -374,8 +374,10 @@ test "read cuts a line longer than the output cap at a character boundary" {
     const note = "\n[line 2 was cut; continue with offset=3]\n";
     try testing.expectStringEndsWith(result.text, note);
     try testing.expect(std.unicode.utf8ValidateSlice(result.text[0 .. result.text.len - note.len]));
-    // The open view puts the note on a separate line.
-    try testing.expectStringEndsWith(try tools.content.plain(dir.arena(), result.expanded), "\u{e9}" ++ note);
+    // The open view puts the note in a separate muted part after the code part.
+    try testing.expectEqual(@as(usize, 2), result.body.len);
+    try testing.expectStringEndsWith(result.body[0].bundle.code().?.lines[0].text, "\u{e9}");
+    try testing.expectEqualStrings(std.mem.trim(u8, note, "\n"), result.body[1].bundle.plain().?);
 }
 
 test "read cuts a last line without a line to continue from" {
@@ -532,15 +534,16 @@ test "read shows line numbers aligned and muted once expanded" {
 
     const result = dir.call("read", .{ .path = path, .offset = @as(u32, 9), .limit = @as(u32, 2) });
     try testing.expectEqualStrings("9│ i\n10│ j\n[continue with offset=11]\n", result.text);
-    try testing.expectEqualStrings(
-        " 9  i\n10  j\n[continue with offset=11]\n",
-        try tools.content.plain(dir.arena(), result.expanded),
-    );
-    try testing.expectEqualStrings(" 9  ", result.expanded[0].text);
-    try testing.expectEqual(tools.content.Role.muted, result.expanded[0].style.role);
-    try testing.expectEqualStrings("i\n", result.expanded[1].text);
-    try testing.expectEqual(tools.content.Role.normal, result.expanded[1].style.role);
-    try testing.expectEqual(tools.content.Role.muted, result.expanded[result.expanded.len - 1].style.role);
+    try testing.expectEqual(@as(usize, 2), result.body.len);
+    const code = result.body[0].bundle.code().?;
+    try testing.expectEqual(@as(usize, 2), code.lines.len);
+    try testing.expectEqual(@as(?u32, 9), code.lines[0].number);
+    try testing.expectEqualStrings("i", code.lines[0].text);
+    try testing.expectEqual(@as(?u32, 10), code.lines[1].number);
+    try testing.expectEqualStrings("j", code.lines[1].text);
+    const note_seg = result.body[1].bundle.segments().?;
+    try testing.expectEqualStrings("[continue with offset=11]", note_seg.text);
+    try testing.expectEqual(tools.content.Role.muted, note_seg.runs[0].style.role);
 }
 
 /// The path and the lines asked for. A skill's SKILL.md shows as the skill.
@@ -579,20 +582,23 @@ pub fn renderResult(
         const about = try arena.print("{s}, {s}", .{ media_type, try tools.sizeText(arena, data.bytes orelse 0) });
         return .{ .summary = try tools.content.role(arena, about, .muted) };
     }
-    const lines_read = data.content orelse return .{ .expanded = try tools.content.text(arena, text) };
+    const lines_read = data.content orelse return .{ .body = try tools.content.plainBody(arena, text) };
     const first = data.offset orelse 1;
     const last = data.last orelse 0;
-    if (last < first -| 1) return .{ .expanded = try tools.content.text(arena, text) };
+    if (last < first -| 1) return .{ .body = try tools.content.plainBody(arena, text) };
     const lines = if (last < first) 0 else (last - first) +| 1;
-    var spans: std.ArrayList(tools.content.Span) = .empty;
-    try tools.appendNumberedLines(arena, &spans, lines_read, first);
+    var parts: std.ArrayList(tools.content.Part) = .empty;
+    if (lines_read.len > 0) {
+        const code_lines = try tools.content.codeLines(arena, lines_read, @intCast(first));
+        try parts.append(arena, try tools.content.codePart(arena, .{ .lines = code_lines }, lines_read));
+    }
     // Every line of the file starts with its number, so a line that starts with `[` is the note.
     const tail = std.mem.trimEnd(u8, text, "\n");
     const note_start = if (std.mem.findScalarLast(u8, tail, '\n')) |newline| newline + 1 else 0;
     if (std.mem.startsWith(u8, text[note_start..], "[")) {
-        const gap = lines_read.len > 0 and lines_read[lines_read.len - 1] != '\n';
-        const note = if (gap) try std.mem.concat(arena, u8, &.{ "\n", text[note_start..] }) else text[note_start..];
-        try spans.append(arena, .{ .text = note, .style = .{ .role = .muted } });
+        const note = std.mem.trimEnd(u8, text[note_start..], "\n");
+        const muted = try tools.content.role(arena, note, .muted);
+        if (try tools.content.segmentsPart(arena, muted, note)) |part| try parts.append(arena, part);
     }
     return .{
         .summary = try tools.content.role(
@@ -600,6 +606,6 @@ pub fn renderResult(
             try arena.print("{d} line{s}", .{ lines, if (lines == 1) "" else "s" }),
             .muted,
         ),
-        .expanded = spans.items,
+        .body = parts.items,
     };
 }

@@ -819,7 +819,7 @@ test "failing tool_call hook blocks call while failing tool_result withholds res
     try testing.expect(withheld.is_error);
     // Neither the raw result nor what the hook left half done gets out, and the tool ran once.
     try testing.expectEqualStrings("the result is withheld: the hook redact failed in tool_result", withheld.text);
-    try testing.expectEqualStrings(withheld.text, withheld.expanded[0].text);
+    try testing.expectEqualStrings(withheld.text, withheld.body[0].bundle.plain().?);
     try testing.expectEqual(1, counted.ran);
 
     // The detail of the error can hold the arguments or the result, so the notice leaves it out.

@@ -197,11 +197,11 @@ pub const NestedCall = struct {
     name: []const u8,
     display_name: ?[]const u8 = null,
     call_summary: content.Content = &.{},
-    call_expanded: content.Content = &.{},
+    call_body: content.Body = &.{},
     hidden: bool = false,
     is_error: bool = false,
     result_summary: content.Content = &.{},
-    result_expanded: content.Content = &.{},
+    result_body: content.Body = &.{},
     time: i64 = 0,
 };
 
@@ -236,26 +236,26 @@ pub const Result = struct {
     is_error: bool = false,
     details_json: []const u8 = "",
     summary: content.Content = &.{},
-    expanded: content.Content = &.{},
+    body: content.Body = &.{},
     /// Nested tool calls made while this call ran, kept in the journal for UI replay.
     nested: []const NestedCall = &.{},
 };
 
 /// UI display of a tool call. `summary` is the collapsed line after the tool
-/// name; `expanded` appears above the result when open (falls back to
-/// `summary` if empty).
+/// name; `body` holds MIME-bundled parts shown above the result when open
+/// (falls back to `summary` if empty).
 pub const RenderedCall = struct {
     /// Display title overriding the tool name. Null uses the tool name.
     name: ?[]const u8 = null,
     summary: content.Content,
-    expanded: content.Content = &.{},
+    body: content.Body = &.{},
 };
 
 /// UI display of a tool result. `summary` is the collapsed one-line note;
-/// `expanded` is the body shown when open.
+/// `body` holds MIME-bundled parts shown when open.
 pub const RenderedResult = struct {
     summary: content.Content = &.{},
-    expanded: content.Content = &.{},
+    body: content.Body = &.{},
 };
 
 /// Context passed to tool renderers alongside the call arguments.
@@ -457,7 +457,7 @@ fn Builtin(comptime module: type) type {
                 .{ .ignore_unknown_fields = true },
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                else => return .{ .expanded = try content.text(arena, text) },
+                else => return .{ .body = try content.plainBody(arena, text) },
             };
             return module.renderResult(arena, text, data);
         }
@@ -526,7 +526,7 @@ fn executeTool(
         return .{
             .text = output.text,
             .is_error = true,
-            .expanded = content.text(arena, output.text) catch &.{},
+            .body = content.plainBody(arena, output.text) catch &.{},
             .nested = nested,
         };
     }
@@ -541,12 +541,14 @@ fn executeTool(
         module.renderResult(arena, output.text, found) catch .{}
     else
         .{};
+    const images = if (@hasField(@TypeOf(output), "images")) output.images else &.{};
+    const body = withImages(arena, shown.body, images, output.text) catch shown.body;
     return .{
         .text = output.text,
-        .images = if (@hasField(@TypeOf(output), "images")) output.images else &.{},
+        .images = images,
         .details_json = details_json,
         .summary = shown.summary,
-        .expanded = shown.expanded,
+        .body = body,
         .nested = nested,
     };
 }
@@ -660,32 +662,27 @@ pub fn plainResult(arena: Allocator, text: []const u8, is_error: bool) Result {
     return .{
         .text = text,
         .is_error = is_error,
-        .expanded = content.text(arena, text) catch &.{},
+        .body = content.plainBody(arena, text) catch &.{},
     };
 }
 
-/// Appends `text` to `out` as lines behind a muted prefix with their
-/// numbers from `first`, right-aligned to the widest number.
-pub fn appendNumberedLines(
+/// Appends image parts for `images` onto `body`. When `body` is empty and
+/// `text` is non-empty, the first image part carries `text` as `text/plain`;
+/// when `text` is empty, image parts get no caption.
+pub fn withImages(
     arena: Allocator,
-    out: *std.ArrayList(content.Span),
+    body: content.Body,
+    images: []const Image,
     text: []const u8,
-    first: usize,
-) Allocator.Error!void {
-    const count = std.mem.countScalar(u8, text, '\n') + @intFromBool(text.len > 0 and text[text.len - 1] != '\n');
-    const width = std.fmt.count("{d}", .{first +| count -| 1});
-    try out.ensureUnusedCapacity(arena, 2 * count);
-    var rest = text;
-    var number = first;
-    while (rest.len > 0) : (number += 1) {
-        const end = if (std.mem.findScalar(u8, rest, '\n')) |newline| newline + 1 else rest.len;
-        out.appendAssumeCapacity(.{
-            .text = try arena.print("{d: >[1]}  ", .{ number, width }),
-            .style = .{ .role = .muted, .prefix = true },
-        });
-        out.appendAssumeCapacity(.{ .text = rest[0..end] });
-        rest = rest[end..];
+) Allocator.Error!content.Body {
+    if (images.len == 0) return body;
+    var parts: std.ArrayList(content.Part) = try .initCapacity(arena, body.len + images.len);
+    parts.appendSliceAssumeCapacity(body);
+    for (images, 0..) |img, index| {
+        const caption = if (body.len == 0 and index == 0 and text.len > 0) text else null;
+        parts.appendAssumeCapacity(try content.imagePart(arena, img.media_type, img.data, caption));
     }
+    return parts.items;
 }
 
 /// Atomic file replacement or creation. A failed write leaves the original
@@ -882,22 +879,6 @@ pub const TestDir = struct {
 };
 
 const testing = std.testing;
-
-test "numbered lines are aligned behind a muted prefix" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var spans: std.ArrayList(content.Span) = .empty;
-    try appendNumberedLines(arena, &spans, "i\nj\nk", 9);
-    try testing.expectEqualStrings(" 9  i\n10  j\n11  k", try content.plain(arena, spans.items));
-    try testing.expectEqual(@as(usize, 6), spans.items.len);
-    for (spans.items, 0..) |span, index| {
-        try testing.expectEqual(index % 2 == 0, span.style.prefix);
-        try testing.expectEqual(if (index % 2 == 0) content.Role.muted else content.Role.normal, span.style.role);
-    }
-    try appendNumberedLines(arena, &spans, "", 1);
-    try testing.expectEqual(@as(usize, 6), spans.items.len);
-}
 
 test "the read schema matches its expected JSON" {
     try testing.expectEqualStrings(
@@ -1308,11 +1289,12 @@ test "bash call renders command collapsed and bold after $ when open" {
     }) |args| {
         const call = (try registry.renderCall(arena, .{ .cwd = "/work" }, "bash", args)).?;
         try testing.expectEqualStrings("ls  in sub", try content.plain(arena, call.summary));
-        try testing.expectEqualStrings("$ ls  in sub", try content.plain(arena, call.expanded));
-        try testing.expect(!call.expanded[0].style.bold);
-        try testing.expectEqualStrings("ls", call.expanded[1].text);
-        try testing.expect(call.expanded[1].style.bold);
-        try testing.expectEqual(content.Role.muted, call.expanded[2].style.role);
+        const seg = call.body[0].bundle.segments().?;
+        try testing.expectEqualStrings("$ ls  in sub", seg.text);
+        try testing.expect(!seg.runs[0].style.bold);
+        try testing.expectEqualStrings("ls", seg.slice(seg.runs[1]));
+        try testing.expect(seg.runs[1].style.bold);
+        try testing.expectEqual(content.Role.muted, seg.runs[2].style.role);
     }
 }
 
@@ -1324,7 +1306,7 @@ test "a failed call has no summary and shows the whole error expanded" {
     const result = fail(arena, "{s}", .{"first\nsecond"});
     try testing.expect(result.is_error);
     try testing.expectEqual(0, result.summary.len);
-    try testing.expectEqualStrings("first\nsecond", try content.plain(arena, result.expanded));
+    try testing.expectEqualStrings("first\nsecond", try content.bodyPlain(arena, result.body));
 }
 
 test "each tool's call line sums up its arguments" {

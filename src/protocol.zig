@@ -8,7 +8,7 @@ const tools = @import("tools.zig");
 const provider = @import("provider.zig");
 const dialogs = @import("ui/dialog.zig");
 const actions = @import("ui/actions.zig");
-const ui_content = @import("ui/content.zig");
+pub const ui_content = @import("ui/content.zig");
 const session_dirs = @import("session_dirs.zig");
 
 /// Picked by the client. The response to a request carries the same id.
@@ -69,6 +69,9 @@ pub const Compaction = struct {
 
 pub const Block = ui_content.Block;
 pub const Content = ui_content.Content;
+pub const Part = ui_content.Part;
+pub const Body = ui_content.Body;
+pub const Bundle = ui_content.Bundle;
 pub const Usage = provider.Usage;
 pub const Used = models.Used;
 
@@ -420,8 +423,8 @@ pub const Message = union(enum) {
         name: []const u8,
         /// One short line after the name of the tool.
         summary: Block,
-        /// Expanded call view. If empty, the open call displays `summary`.
-        expanded: Block = .{},
+        /// Expanded call view as MIME-bundled parts. If empty, the open call displays `summary`.
+        body: Body = &.{},
     },
     /// A call started to run. `started_ms` is the wall-clock time, in
     /// Unix milliseconds. `actions` are the actions of the call, named
@@ -433,9 +436,9 @@ pub const Message = union(enum) {
     /// holds the end of the output of each running call in one message.
     tool_output: struct { call_id: []const u8, text: []const u8 },
     /// Completed tool call. `summary` is the collapsed one-line label;
-    /// `expanded` is the body shown when open. `time` is when the session
-    /// recorded the result, in Unix milliseconds.
-    tool_result: struct { call_id: []const u8, is_error: bool, summary: Block, expanded: Block, time: i64 },
+    /// `body` holds the MIME-bundled parts shown when open. `time` is when the
+    /// session recorded the result, in Unix milliseconds.
+    tool_result: struct { call_id: []const u8, is_error: bool, summary: Block, body: Body = &.{}, time: i64 },
     notice: Notice,
     /// Conversation history was compacted.
     compaction: Compaction,
@@ -508,7 +511,7 @@ pub const Message = union(enum) {
                 if (call.parent) |parent| gpa.free(parent);
                 gpa.free(call.name);
                 call.summary.deinit(gpa);
-                call.expanded.deinit(gpa);
+                ui_content.deinitBody(gpa, call.body);
             },
             .tool_start => |start| {
                 gpa.free(start.call_id);
@@ -525,7 +528,7 @@ pub const Message = union(enum) {
             .tool_result => |result| {
                 gpa.free(result.call_id);
                 result.summary.deinit(gpa);
-                result.expanded.deinit(gpa);
+                ui_content.deinitBody(gpa, result.body);
             },
             .notice => |notice| gpa.free(notice.text),
             .event => |event| {
@@ -593,13 +596,15 @@ pub const Request = struct {
         /// `version` is the sender's protocol version. `name` names the UI.
         /// `options` holds the UI's default options, modified by
         /// `ui_attach` hooks. `actions` lists UI-handled actions and their
-        /// default keys, bound as `name:action`.
+        /// default keys, bound as `name:action`. `accept` lists MIME types
+        /// the UI understands in tool bodies (`text/plain` is always included).
         /// The request owns its strings and slices.
         attach: struct {
             version: u32 = version,
             name: []const u8 = "",
             options: Json = .{},
             actions: []const UiAction = &.{},
+            accept: []const []const u8 = &.{},
         },
         /// When the sender is attached, the response is the last message
         /// the core sends to it.
@@ -698,6 +703,8 @@ pub const Request = struct {
                 gpa.free(attach.name);
                 gpa.free(attach.options.text);
                 actions.freeUiActions(gpa, attach.actions);
+                for (attach.accept) |mime| gpa.free(mime);
+                gpa.free(attach.accept);
             },
             .detach,
             .restart,

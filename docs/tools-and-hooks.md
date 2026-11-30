@@ -95,7 +95,7 @@ Callbacks invoked by Jig receive a context table `ctx` as their first argument (
 
 `renderresult(ctx, result)` receives `{ text, details }` and returns `summary, body` for the result. A plain string `summary` uses the `muted` role.
 
-Each return value may be `nil`, a string, a number, a span, or a list of spans (see [User interface](ui.md#styled-text)).
+Each return value may be `nil`, a string, a number, a span, or a list of spans (see [User interface](ui.md#styled-text)). `body` may also be a list of MIME-bundled parts `{ { title = ..., bundle = { ["text/plain"] = ... } } }`.
 
 ```lua
 rendercall = function(_, args)
@@ -141,7 +141,7 @@ Jig tracks text files read with `read` or modified with `write` or `edit` (inclu
 
 - `ctx.tools[name].execute(args?)` runs the tool and returns `text, err, details` without raising. Wrap it in `assert(...)` if you want failures to raise. The call runs through hooks and is hidden in the UI. Maximum nesting depth is 16. Calling `execute` from a render function or after the tool call ends raises an error.
 - If a tool returns the unmodified result of its last `ctx.tools` call (such as `return ctx.tools.read.execute(args)`), any images from that result are forwarded.
-- `ctx.tools[name].rendercall(args?)` and `ctx.tools[name].renderresult({ text = text, details = details })` return the tool's formatted call or result (lists of spans for built-in tools, or the underlying function's return values for Lua tools).
+- `ctx.tools[name].rendercall(args?)` and `ctx.tools[name].renderresult({ text = text, details = details })` return the tool's formatted call or result (a span list for `summary` and a MIME-bundled part list for `body` on built-in tools, or the underlying function's return values for Lua tools).
 
 ## Replace a built-in tool
 

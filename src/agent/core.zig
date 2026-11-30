@@ -2894,7 +2894,7 @@ const Counting = struct {
         return .{
             .name = "Counted",
             .summary = try tools.content.text(arena, try arena.print("render {d}", .{renders})),
-            .expanded = try tools.content.text(arena, "details"),
+            .body = try tools.content.plainBody(arena, "details"),
         };
     }
 };
@@ -3828,7 +3828,7 @@ test "a replay gives each prompt, reply and result the time in its record" {
     try journal.create(testing.io, tmp.dir, session_id, "/work");
     _ = try journal.user("go", 10);
     _ = try journal.assistant("fake", .{ .text = "", .tool_calls = &.{toolCall("call-1", "nope", "{}")} }, &.{}, 20);
-    _ = try journal.toolResult("call-1", false, "ok", &.{}, .{}, .{}, 30);
+    _ = try journal.toolResult("call-1", false, "ok", &.{}, .{}, &.{}, 30);
     _ = try journal.assistant("fake", .{ .text = "done", .tool_calls = &.{} }, &.{}, 40);
 
     var options = testOptions(&.{});
@@ -6737,7 +6737,10 @@ test "an interrupt during the tool_call hooks answers the call without running i
         &.{ .response, .status, .prompt_start, .reply_start, .tool_call, .response, .tool_result, .notice, .status },
         try harness.log.tags(arena),
     );
-    try testing.expectEqualStrings("not run: aborted by user", harness.log.events.items[6].tool_result.expanded.text);
+    try testing.expectEqualStrings(
+        "not run: aborted by user",
+        harness.log.events.items[6].tool_result.body[0].bundle.plain().?,
+    );
     try testing.expectEqual(0, held.changed);
 }
 
@@ -6936,7 +6939,8 @@ test "a result tells the model which files that it read changed or are gone sinc
 
     for (harness.log.events.items) |event| {
         if (event == .tool_result) try testing.expect(
-            std.mem.find(u8, event.tool_result.expanded.text, "changed since") == null,
+            event.tool_result.body.len == 0 or
+                std.mem.find(u8, event.tool_result.body[0].bundle.plain() orelse "", "changed since") == null,
         );
     }
 }
@@ -7976,10 +7980,10 @@ test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {
 
     try harness.run("go");
 
-    const shown = harness.log.events.items[6].tool_result.expanded.text;
+    const shown = harness.log.events.items[6].tool_result.body[0].bundle.plain().?;
     const sent = harness.request(1).messages[2].tool_result.text;
     try testing.expect(std.unicode.utf8ValidateSlice(shown));
-    try testing.expect(std.mem.find(u8, shown, "1  caf\u{fffd}\n") != null);
+    try testing.expect(std.mem.find(u8, shown, "caf\u{fffd}\n") != null);
     try testing.expect(std.unicode.utf8ValidateSlice(sent));
     try testing.expect(std.mem.find(u8, sent, "1│ caf\u{fffd}\n") != null);
 }
@@ -8168,7 +8172,7 @@ test "a reply cut off by the length limit answers its calls without running them
     try testing.expectError(error.FileNotFound, dir.read("out.txt"));
     const result = harness.log.events.items[5].tool_result;
     try testing.expect(result.is_error);
-    try testing.expect(std.mem.find(u8, result.expanded.text, "truncated") != null);
+    try testing.expect(std.mem.find(u8, result.body[0].bundle.plain().?, "truncated") != null);
     const messages = harness.request(1).messages;
     try testing.expectEqual(@as(usize, 3), messages.len);
     try testing.expectEqualStrings("call-1", messages[2].tool_result.call_id);
@@ -8219,7 +8223,7 @@ test "a reply stopped by the content filter ends with a notice and answers its c
     try testing.expectError(error.FileNotFound, dir.read("out.txt"));
     const result = harness.log.events.items[6].tool_result;
     try testing.expect(result.is_error);
-    try testing.expectEqualStrings("not run: the reply ended early", result.expanded.text);
+    try testing.expectEqualStrings("not run: the reply ended early", result.body[0].bundle.plain().?);
     const notice = harness.log.events.items[7].notice;
     try testing.expectEqual(Notice.Kind.err, notice.kind);
     try testing.expectEqualStrings("the provider's content filter stopped the reply", notice.text);
@@ -8438,11 +8442,11 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
     try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[11].notice.kind);
     const first = harness.log.events.items[9].tool_result;
     try testing.expect(!first.is_error);
-    try testing.expectEqualStrings("partial\n", first.expanded.text);
+    try testing.expectStringStartsWith(first.body[0].bundle.plain().?, "partial\n");
     try testing.expectStringStartsWith(first.summary.text, "aborted after ");
     const second = harness.log.events.items[10].tool_result;
     try testing.expect(second.is_error);
-    try testing.expectEqualStrings("not run: aborted by user", second.expanded.text);
+    try testing.expectEqualStrings("not run: aborted by user", second.body[0].bundle.plain().?);
 
     try harness.run("next");
     const messages = harness.request(1).messages;
@@ -10782,4 +10786,183 @@ test "a closed queue refuses puts and keeps its items" {
     try testing.expectError(error.Closed, requests.tryPut(io, 2));
     try testing.expectEqual(1, requests.take(io));
     try testing.expectEqual(null, requests.take(io));
+}
+
+test "attach accept lists filter tool bodies per connection on live messages and replays" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "a.txt", .data = "hello\nworld\n" });
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "pic.png", .data = "\x89PNG\r\n\x1a\n" });
+    const root_path = try tmp.dir.realPathFileAlloc(testing.io, ".", arena);
+    const txt_path = try std.Io.Dir.path.join(arena, &.{ root_path, "a.txt" });
+    const png_path = try std.Io.Dir.path.join(arena, &.{ root_path, "pic.png" });
+
+    const Shot = struct {
+        fn run(_: *const tools.Tool, _: tools.Context, a: std.mem.Allocator, _: []const u8) tools.Result {
+            const imgs = a.dupe(tools.Image, &.{.{ .media_type = "image/png", .data = "AAAA" }}) catch return .{
+                .text = "",
+            };
+            const body = tools.withImages(a, &.{}, imgs, "") catch &.{};
+            return .{ .text = "", .images = imgs, .body = body };
+        }
+    };
+
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, session_id, root_path);
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "shot",
+        .description = "image without model text",
+        .parameters_json = "{}",
+        .execute = Shot.run,
+    });
+    const registry = builder.registry();
+
+    const read_txt_args = try std.json.Stringify.valueAlloc(arena, .{ .path = txt_path }, .{});
+    const read_png_args = try std.json.Stringify.valueAlloc(arena, .{ .path = png_path }, .{});
+    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
+    defer bindings.deinit();
+    var options = testOptions(&.{});
+    options.bindings = &bindings;
+    options.cwd = root_path;
+    options.journal = journal;
+    options.registry = &registry;
+
+    var script: Scripted = .init(&.{
+        .{
+            .calls = &.{
+                toolCall("c-txt", "read", read_txt_args),
+                toolCall("c-shot", "shot", "{}"),
+                toolCall("c-png", "read", read_png_args),
+            },
+            .finish = .tool_calls,
+        },
+        .{ .text = &.{"done"} },
+    });
+    defer script.deinit();
+    options.providers = &.{.{ .name = "fake", .provider = script.asProvider() }};
+
+    const core = try Core.init(testing.allocator, testing.io, options);
+    defer core.deinit();
+    try core.start();
+
+    // UI A accepts code and images; UI B accepts nothing; Client C subscribes without attaching.
+    var log_a: EventLog = .{ .skip = helpers.isState };
+    defer log_a.deinit();
+    var log_b: EventLog = .{ .skip = helpers.isState };
+    defer log_b.deinit();
+    var log_c: EventLog = .{ .skip = helpers.isState };
+    defer log_c.deinit();
+
+    const link_a = try core.connect(log_a.sink(), null);
+    defer link_a.close();
+    const link_b = try core.connect(log_b.sink(), null);
+    defer link_b.close();
+    const link_c = try core.connect(log_c.sink(), null);
+    defer link_c.close();
+
+    const accept_a = try testing.allocator.alloc([]const u8, 2);
+    accept_a[0] = try testing.allocator.dupe(u8, tools.content.mime_code);
+    accept_a[1] = try testing.allocator.dupe(u8, "image/*");
+    try testing.expect(link_a.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = accept_a } } }));
+    try testing.expect(
+        link_a.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.tree.id) } }),
+    );
+    try log_a.waitFor(.replay_end, 1);
+
+    try testing.expect(link_b.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(
+        link_b.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.tree.id) } }),
+    );
+    try log_b.waitFor(.replay_end, 1);
+
+    try testing.expect(
+        link_c.requests().send(.{ .id = 0, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.tree.id) } }),
+    );
+    try log_c.waitFor(.replay_end, 1);
+
+    try testing.expect(link_a.requests().send(.{
+        .id = 2,
+        .method = .{ .submit = .{
+            .agent = try testing.allocator.dupe(u8, core.tree.id),
+            .text = try testing.allocator.dupe(u8, "go"),
+        } },
+    }));
+    try log_a.waitForRunEnds(1);
+    try log_b.waitFor(.tool_result, 3);
+    try log_c.waitFor(.tool_result, 3);
+    log_a.collect();
+    log_b.collect();
+    log_c.collect();
+
+    const checkEvents = struct {
+        fn find(events: []const protocol.Message, call_id: []const u8) ?@FieldType(protocol.Message, "tool_result") {
+            for (events) |ev| switch (ev) {
+                .tool_result => |res| if (std.mem.eql(u8, res.call_id, call_id)) return res,
+                else => {},
+            };
+            return null;
+        }
+    }.find;
+
+    // Live UI A: gets code for text read, uncaptioned image for shot, image + plain for png read.
+    const a_txt = checkEvents(log_a.events.items, "c-txt").?;
+    try testing.expect(a_txt.body[0].bundle.code() != null);
+    try testing.expectEqualStrings("hello", a_txt.body[0].bundle.code().?.lines[0].text);
+    const a_shot = checkEvents(log_a.events.items, "c-shot").?;
+    try testing.expectEqual(@as(usize, 1), a_shot.body.len);
+    try testing.expectEqual(null, a_shot.body[0].bundle.plain());
+    try testing.expectEqualStrings("AAAA", a_shot.body[0].bundle.get("image/png").?.text);
+    const a_png = checkEvents(log_a.events.items, "c-png").?;
+    try testing.expect(a_png.body[0].bundle.plain() != null);
+    try testing.expect(a_png.body[0].bundle.get("image/png") != null);
+
+    // Live UI B (empty accept) and unattached Client C: get text/plain only, and empty body for uncaptioned image.
+    for ([_][]const protocol.Message{ log_b.events.items, log_c.events.items }) |events| {
+        const txt = checkEvents(events, "c-txt").?;
+        try testing.expectEqual(null, txt.body[0].bundle.code());
+        try testing.expectEqualStrings("hello\nworld\n", txt.body[0].bundle.plain().?);
+        const shot = checkEvents(events, "c-shot").?;
+        try testing.expectEqual(@as(usize, 0), shot.body.len);
+        const png = checkEvents(events, "c-png").?;
+        try testing.expectEqual(null, png.body[0].bundle.get("image/png"));
+        try testing.expect(png.body[0].bundle.plain() != null);
+    }
+
+    // Replay to a new UI accepting code + image/* preserves code bundles and image bytes from the journal.
+    var replay_a: EventLog = .{ .skip = helpers.isState };
+    defer replay_a.deinit();
+    const link_ra = try core.connect(replay_a.sink(), null);
+    defer link_ra.close();
+    const accept_ra = try testing.allocator.alloc([]const u8, 2);
+    accept_ra[0] = try testing.allocator.dupe(u8, tools.content.mime_code);
+    accept_ra[1] = try testing.allocator.dupe(u8, "image/*");
+    try testing.expect(link_ra.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = accept_ra } } }));
+    try testing.expect(
+        link_ra.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.tree.id) } }),
+    );
+    try replay_a.waitFor(.replay_end, 1);
+    replay_a.collect();
+    try testing.expect(checkEvents(replay_a.events.items, "c-txt").?.body[0].bundle.code() != null);
+    try testing.expectEqualStrings(
+        "AAAA",
+        checkEvents(replay_a.events.items, "c-shot").?.body[0].bundle.get("image/png").?.text,
+    );
+    try testing.expect(checkEvents(replay_a.events.items, "c-png").?.body[0].bundle.get("image/png") != null);
+
+    // Replay to an unattached subscriber delivers text/plain only.
+    var replay_c: EventLog = .{ .skip = helpers.isState };
+    defer replay_c.deinit();
+    const link_rc = try core.connect(replay_c.sink(), null);
+    defer link_rc.close();
+    try testing.expect(
+        link_rc.requests().send(.{ .id = 0, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.tree.id) } }),
+    );
+    try replay_c.waitFor(.replay_end, 1);
+    replay_c.collect();
+    try testing.expectEqual(null, checkEvents(replay_c.events.items, "c-txt").?.body[0].bundle.code());
+    try testing.expectEqual(@as(usize, 0), checkEvents(replay_c.events.items, "c-shot").?.body.len);
 }

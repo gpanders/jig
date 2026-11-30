@@ -320,7 +320,7 @@ fn numbered(arena: std.mem.Allocator, count: usize) ![]const u8 {
 /// The header rows of the hunks that `result` shows.
 fn headers(arena: std.mem.Allocator, result: tools.Result) ![]const []const u8 {
     var out: std.ArrayList([]const u8) = .empty;
-    var rows = std.mem.splitScalar(u8, try tools.content.plain(arena, result.expanded), '\n');
+    var rows = std.mem.splitScalar(u8, result.body[0].bundle.diff().?, '\n');
     while (rows.next()) |row| if (std.mem.startsWith(u8, row, "@@")) try out.append(arena, row);
     return out.items;
 }
@@ -346,21 +346,10 @@ test "the edit result counts the changed lines and shows them in a hunk with thr
         result.details_json,
     );
     try testing.expectEqualStrings(
-        "@@ -7,7 +7,7 @@\n 7   l7\n 8   l8\n 9   l9\n10 - l10\n10 + L10\n11   l11\n12   l12\n13   l13",
-        try tools.content.plain(arena, result.expanded),
+        "@@ -7,7 +7,7 @@\n l7\n l8\n l9\n-l10\n+L10\n l11\n l12\n l13",
+        result.body[0].bundle.diff().?,
     );
-    var roles: std.ArrayList(tools.content.Role) = .empty;
-    var prefix: std.ArrayList(u8) = .empty;
-    for (result.expanded) |span| {
-        if (span.style.prefix) {
-            try prefix.appendSlice(arena, span.text);
-        } else if (span.style.role != .normal) {
-            try roles.append(arena, span.style.role);
-        }
-    }
-    // The part that changed is bold: `l` and `L`.
-    try testing.expectEqualSlices(tools.content.Role, &.{ .muted, .removed, .removed, .added, .added }, roles.items);
-    try testing.expectEqualStrings(" 7    8    9   10 - 10 + 11   12   13   ", prefix.items);
+    try testing.expectEqualStrings(result.text, result.body[0].bundle.plain().?);
 }
 
 test "nearby edits share a hunk while distant edits get separate hunks" {
@@ -381,7 +370,7 @@ test "nearby edits share a hunk while distant edits get separate hunks" {
         @as([]const []const u8, &.{ "@@ -2,11 +2,12 @@", "@@ -27,7 +28,7 @@" }),
         try headers(arena, result),
     );
-    try testing.expect(std.mem.find(u8, try tools.content.plain(arena, result.expanded), "\n\n@@ -27") != null);
+    try testing.expect(std.mem.find(u8, result.body[0].bundle.diff().?, "\n\n@@ -27") != null);
 }
 
 test "an edit at an end of the file has less context" {
@@ -397,7 +386,7 @@ test "an edit at an end of the file has less context" {
         @as([]const []const u8, &.{ "@@ -1,4 +1,4 @@", "@@ -7,4 +7,4 @@" }),
         try headers(arena, result),
     );
-    try testing.expectStringEndsWith(try tools.content.plain(arena, result.expanded), "\n10 - l10\n10 + y");
+    try testing.expectStringEndsWith(result.body[0].bundle.diff().?, "\n-l10\n+y");
 }
 
 test "an edit whose old text holds the lines around one change shows only that change" {
@@ -410,50 +399,9 @@ test "an edit whose old text holds the lines around one change shows only that c
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("+1/-1", try tools.content.plain(arena, result.summary));
     try testing.expectEqualStrings(
-        "@@ -1,5 +1,5 @@\n1   a\n2   b\n3 - c\n3 + C\n4   d\n5   e",
-        try tools.content.plain(arena, result.expanded),
+        "@@ -1,5 +1,5 @@\n a\n b\n-c\n+C\n d\n e",
+        result.body[0].bundle.diff().?,
     );
-}
-
-/// The text of the bold spans of `result`.
-fn boldTexts(arena: std.mem.Allocator, result: tools.Result) ![]const []const u8 {
-    var out: std.ArrayList([]const u8) = .empty;
-    for (result.expanded) |span| if (span.style.bold) try out.append(arena, span.text);
-    return out.items;
-}
-
-test "a changed line shows the part that changed in bold, when it pairs with one added line" {
-    var dir = try tools.TestDir.init();
-    defer dir.deinit();
-    const arena = dir.arena();
-    const path = try dir.write("f.txt", "a big dog\nx\n");
-
-    const paired = dir.call("edit", .{ .path = path, .edits = &.{.{ .old = "big", .new = "red" }} });
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "big", "red" }), try boldTexts(arena, paired));
-    try testing.expectEqualStrings(
-        "@@ -1,2 +1,2 @@\n1 - a big dog\n1 + a red dog\n2   x",
-        try tools.content.plain(arena, paired.expanded),
-    );
-
-    const unpaired = dir.call(
-        "edit",
-        .{ .path = path, .edits = &.{.{ .old = "a red dog", .new = "a tan dog\nmore" }} },
-    );
-    try testing.expectEqual(@as(usize, 0), (try boldTexts(arena, unpaired)).len);
-
-    // Multi-byte UTF-8 pairs sharing lead or continuation bytes stay valid UTF-8.
-    const utf8 = try dir.write("u.txt", "café a→b\nfoo\nbar\n");
-    const u_res = dir.call("edit", .{ .path = utf8, .edits = &.{.{ .old = "café a→b", .new = "cafè a⇒b" }} });
-    for (u_res.expanded) |span| try testing.expect(std.unicode.utf8ValidateSlice(span.text));
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "é a→", "è a⇒" }), try boldTexts(arena, u_res));
-
-    // Equal-length multi-line paired run highlights each pair.
-    const multi = dir.call("edit", .{ .path = utf8, .edits = &.{.{ .old = "foo\nbar", .new = "fXo\nbYr" }} });
-    try testing.expectEqualDeep(@as([]const []const u8, &.{ "o", "a", "X", "Y" }), try boldTexts(arena, multi));
-
-    // Pure mid-line insertion highlights the inserted text on the added line only.
-    const ins = dir.call("edit", .{ .path = utf8, .edits = &.{.{ .old = "fXo", .new = "fXXo" }} });
-    try testing.expectEqualDeep(@as([]const []const u8, &.{"X"}), try boldTexts(arena, ins));
 }
 
 test "deleting a line's trailing newline merges with the next line in the hunk and updates line numbers" {
@@ -472,8 +420,8 @@ test "deleting a line's trailing newline merges with the next line in the hunk a
     try testing.expect(!merged.is_error);
     try testing.expectEqualStrings("ab\nc\nd\ne\nf\ng\nh\ni\nJ\n", try dir.read("m.txt"));
     try testing.expectEqualStrings("+2/-3", try tools.content.plain(arena, merged.summary));
-    const shown = try tools.content.plain(arena, merged.expanded);
-    try testing.expect(std.mem.find(u8, shown, "@@ -1,5 +1,4 @@\n 1 - a\n 2 - b\n 1 + ab\n") != null);
+    const shown = merged.body[0].bundle.diff().?;
+    try testing.expect(std.mem.find(u8, shown, "@@ -1,5 +1,4 @@\n-a\n-b\n+ab\n") != null);
     try testing.expect(std.mem.find(u8, shown, "@@ -7,4 +6,4 @@\n") != null);
 
     const partial = try dir.write("p.txt", "foo\nbar\n");
@@ -481,8 +429,8 @@ test "deleting a line's trailing newline merges with the next line in the hunk a
     try testing.expectEqualStrings("fobar\n", try dir.read("p.txt"));
     try testing.expectEqualStrings("+1/-2", try tools.content.plain(arena, joined.summary));
     try testing.expectEqualStrings(
-        "@@ -1,2 +1,1 @@\n1 - foo\n2 - bar\n1 + fobar",
-        try tools.content.plain(arena, joined.expanded),
+        "@@ -1,2 +1,1 @@\n-foo\n-bar\n+fobar",
+        joined.body[0].bundle.diff().?,
     );
 }
 
@@ -557,109 +505,41 @@ pub fn renderCall(
     return tools.content.text(arena, ctx.path(args.path.value));
 }
 
-/// Renders added/removed counts for the summary and line-numbered hunks when
-/// expanded.
-pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem.Allocator.Error!tools.RenderedResult {
-    var last_line: usize = 0;
-    for (data.hunks) |hunk| {
-        last_line = @max(last_line, hunk.old_start + hunk.old_lines -| 1, hunk.new_start + hunk.new_lines -| 1);
-    }
-    const width = std.fmt.count("{d}", .{last_line});
-    var spans: std.ArrayList(tools.content.Span) = .empty;
+/// Renders added/removed counts for the summary and unified diff hunks as
+/// `text/x-diff` for the body.
+pub fn renderResult(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    data: Data,
+) std.mem.Allocator.Error!tools.RenderedResult {
+    var diff: std.ArrayList(u8) = .empty;
     for (data.hunks, 0..) |hunk, index| {
-        if (index > 0) try spans.append(arena, .{ .text = "\n\n" });
-        const header = try arena.print(
+        if (index > 0) try diff.appendSlice(arena, "\n\n");
+        try diff.print(
+            arena,
             "@@ -{d},{d} +{d},{d} @@",
             .{ hunk.old_start, hunk.old_lines, hunk.new_start, hunk.new_lines },
         );
-        try spans.append(arena, .{ .text = header, .style = .{ .role = .muted } });
-        const partners = try partnersOf(arena, hunk.lines);
-        var old_number = hunk.old_start;
-        var new_number = hunk.new_start;
-        for (hunk.lines, partners) |line, partner| {
+        for (hunk.lines) |line| {
             if (line.len == 0) continue;
-            const role: tools.content.Role, const number = switch (line[0]) {
-                '-' => .{ .removed, old_number },
-                '+' => .{ .added, new_number },
-                else => .{ .normal, new_number },
-            };
-            old_number += @intFromBool(line[0] != '+');
-            new_number += @intFromBool(line[0] != '-');
-            try spans.appendSlice(arena, &.{
-                .{ .text = "\n" },
-                .{
-                    .text = try arena.print("{d: >[1]} ", .{ number, width }),
-                    .style = .{ .role = .muted, .prefix = true },
-                },
-                .{ .text = try arena.print("{c} ", .{line[0]}), .style = .{ .role = role, .prefix = true } },
-            });
-            const text = std.mem.trimEnd(u8, line[1..], "\r");
-            const other = if (partner) |at| std.mem.trimEnd(u8, hunk.lines[at][1..], "\r") else "";
-            const same = if (partner != null) shared(text, other) else .{ 0, 0 };
-            if (same[0] + same[1] == 0) {
-                try spans.append(arena, .{ .text = text, .style = .{ .role = role } });
-                continue;
-            }
-            const parts = [_]tools.content.Span{
-                .{ .text = text[0..same[0]], .style = .{ .role = role } },
-                .{ .text = text[same[0] .. text.len - same[1]], .style = .{ .role = role, .bold = true } },
-                .{ .text = text[text.len - same[1] ..], .style = .{ .role = role } },
-            };
-            for (parts) |part| if (part.text.len > 0) try spans.append(arena, part);
+            try diff.append(arena, '\n');
+            try diff.appendSlice(arena, std.mem.trimEnd(u8, line, "\r"));
         }
     }
+    const body = if (diff.items.len > 0)
+        try arena.dupe(tools.content.Part, &.{
+            try tools.content.diffPart(arena, diff.items, if (text.len > 0) text else diff.items),
+        })
+    else
+        try tools.content.plainBody(arena, text);
     return .{
         .summary = try tools.content.spans(arena, &.{
             .{ .text = try arena.print("+{d}", .{data.added}), .style = .{ .role = .added } },
             .{ .text = "/", .style = .{ .role = .muted } },
             .{ .text = try arena.print("-{d}", .{data.removed}), .style = .{ .role = .removed } },
         }),
-        .expanded = spans.items,
+        .body = body,
     };
-}
-
-/// For each line, the line it pairs with: in a run of removed lines that
-/// the same count of added lines follows, each removed line and the added
-/// line at its place.
-fn partnersOf(arena: std.mem.Allocator, lines: []const []const u8) std.mem.Allocator.Error![]const ?usize {
-    const out = try arena.alloc(?usize, lines.len);
-    @memset(out, null);
-    var at: usize = 0;
-    while (at < lines.len) {
-        const removed = run(lines, at, '-');
-        const added = run(lines, at + removed, '+');
-        if (removed > 0 and removed == added) {
-            for (0..removed) |offset| {
-                out[at + offset] = at + removed + offset;
-                out[at + removed + offset] = at + offset;
-            }
-        }
-        at += @max(removed + added, 1);
-    }
-    return out;
-}
-
-fn run(lines: []const []const u8, start: usize, sign: u8) usize {
-    var end = start;
-    while (end < lines.len and lines[end].len > 0 and lines[end][0] == sign) end += 1;
-    return end - start;
-}
-
-/// How many bytes `a` and `b` share at their start and at their end, at
-/// whole characters, without overlap.
-fn shared(a: []const u8, b: []const u8) [2]usize {
-    const shortest = @min(a.len, b.len);
-    var start: usize = 0;
-    while (start < shortest and a[start] == b[start]) start += 1;
-    while (start > 0 and start < a.len and isContinuation(a[start])) start -= 1;
-    var end: usize = 0;
-    while (end < shortest - start and a[a.len - 1 - end] == b[b.len - 1 - end]) end += 1;
-    while (end > 0 and isContinuation(a[a.len - end])) end -= 1;
-    return .{ start, end };
-}
-
-fn isContinuation(byte: u8) bool {
-    return byte & 0xc0 == 0x80;
 }
 
 fn lineCount(text: []const u8) usize {

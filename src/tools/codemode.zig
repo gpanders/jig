@@ -71,13 +71,13 @@ pub fn renderCall(arena: Allocator, _: tools.RenderContext, args: Args) Allocato
     const first = firstLine(args.script.value);
     return .{
         .summary = try content.text(arena, first),
-        .expanded = try content.text(arena, args.script.value),
+        .body = try content.plainBody(arena, args.script.value),
     };
 }
 
 pub fn renderResult(arena: Allocator, text: []const u8, _: Data) Allocator.Error!tools.RenderedResult {
     return .{
-        .expanded = try content.text(arena, text),
+        .body = try content.plainBody(arena, text),
     };
 }
 
@@ -982,11 +982,11 @@ fn executeNestedCall(
             .name = name,
             .display_name = display_name,
             .call_summary = if (rendered) |shown| shown.summary else &.{},
-            .call_expanded = if (rendered) |shown| shown.expanded else &.{},
+            .call_body = if (rendered) |shown| shown.body else &.{},
             .hidden = hidden,
             .is_error = result.is_error,
             .result_summary = result.summary,
-            .result_expanded = result.expanded,
+            .result_body = result.body,
             .time = finished_ms,
         },
     };
@@ -1016,7 +1016,7 @@ fn cloneResult(arena: Allocator, result: tools.Result) Allocator.Error!tools.Res
         .is_error = result.is_error,
         .details_json = if (result.details_json.len > 0) try arena.dupe(u8, result.details_json) else "",
         .summary = try cloneContent(arena, result.summary),
-        .expanded = try cloneContent(arena, result.expanded),
+        .body = try content.dupeBody(arena, result.body),
     };
 }
 
@@ -1027,11 +1027,11 @@ fn cloneNestedCall(arena: Allocator, nested: tools.NestedCall) Allocator.Error!t
         .name = nested.name,
         .display_name = if (nested.display_name) |custom| try arena.dupe(u8, custom) else null,
         .call_summary = try cloneContent(arena, nested.call_summary),
-        .call_expanded = try cloneContent(arena, nested.call_expanded),
+        .call_body = try content.dupeBody(arena, nested.call_body),
         .hidden = nested.hidden,
         .is_error = nested.is_error,
         .result_summary = try cloneContent(arena, nested.result_summary),
-        .result_expanded = try cloneContent(arena, nested.result_expanded),
+        .result_body = try content.dupeBody(arena, nested.result_body),
         .time = nested.time,
     };
 }
@@ -1596,7 +1596,7 @@ const MapEntry = struct {
     const Kind = enum(u8) { number = 0, string = 1, other = 2 };
 
     fn lessThan(_: void, a: MapEntry, b: MapEntry) bool {
-        if (a.kind != b.kind) return @intFromEnum(a.kind) < @intFromEnum(b.kind);
+        if (a.kind != b.kind) return @backingInt(a.kind) < @backingInt(b.kind);
         if (a.kind == .number and a.number != b.number) return a.number < b.number;
         return std.mem.order(u8, a.sort_text, b.sort_text) == .lt;
     }
@@ -1754,9 +1754,9 @@ fn isLuaIdentifier(text: []const u8) bool {
         if (!(std.ascii.isAlphanumeric(byte) or byte == '_')) return false;
     }
     const keywords = [_][]const u8{
-        "and",      "break",  "do",   "else",  "elseif", "end",    "false",  "for",
-        "function", "global", "goto", "if",    "in",     "local",  "nil",    "not",
-        "or",       "repeat", "return", "then", "true",  "until",  "while",
+        "and",      "break",  "do",     "else", "elseif", "end",   "false", "for",
+        "function", "global", "goto",   "if",   "in",     "local", "nil",   "not",
+        "or",       "repeat", "return", "then", "true",   "until", "while",
     };
     for (keywords) |keyword| {
         if (std.mem.eql(u8, text, keyword)) return false;

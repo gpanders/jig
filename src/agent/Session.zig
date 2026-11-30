@@ -1166,13 +1166,13 @@ fn buildNestedCall(
     errdefer gpa.free(display);
     const summary: Block = try .init(gpa, rendered.summary);
     errdefer summary.deinit(gpa);
-    const expanded: Block = try .init(gpa, rendered.expanded);
+    const body = try tools.content.dupeBody(gpa, rendered.body);
     return .{ .tool_call = .{
         .id = id,
         .parent = parent,
         .name = display,
         .summary = summary,
-        .expanded = expanded,
+        .body = body,
     } };
 }
 
@@ -1239,12 +1239,12 @@ fn buildNestedResult(
     errdefer gpa.free(id);
     const summary: Block = try .init(gpa, result.summary);
     errdefer summary.deinit(gpa);
-    const expanded: Block = try .init(gpa, result.expanded);
+    const body = try tools.content.dupeBody(gpa, result.body);
     return .{ .tool_result = .{
         .call_id = id,
         .is_error = result.is_error,
         .summary = summary,
-        .expanded = expanded,
+        .body = body,
         .time = time,
     } };
 }
@@ -1677,18 +1677,22 @@ fn recordResult(self: *Session, stream: *const Stream, call_id: []const u8, resu
     // A call without a result breaks every later request, so a failure here
     // only hides the result from clients.
     const entry_id = self.showResult(stream, call_id, text, result) catch self.recordEntry(
-        if (self.recorder()) |journal|
-            journal.toolResult(
+        if (self.recorder()) |journal| blk: {
+            const fallback_body = [_]tools.content.Part{.{
+                .bundle = .{ .entries = &.{
+                    .{ .mime = tools.content.mime_plain, .value = .{ .text = text } },
+                } },
+            }};
+            break :blk journal.toolResult(
                 call_id,
                 result.is_error,
                 text,
                 images,
                 .{},
-                .{ .text = text },
+                if (text.len > 0) &fallback_body else &.{},
                 self.clock(),
-            )
-        else
-            null,
+            );
+        } else null,
     );
     self.history_lock.lockUncancelable(self.core.io);
     defer self.history_lock.unlock(self.core.io);
@@ -1720,7 +1724,7 @@ fn dropShown(self: *Session, stream: *const Stream) void {
             .call_id = id,
             .is_error = true,
             .summary = .{ .text = text },
-            .expanded = .{},
+            .body = &.{},
             .time = self.clock(),
         } });
     }
@@ -1748,27 +1752,23 @@ fn showResult(
     errdefer gpa.free(id);
     const summary: Block = try .init(gpa, result.summary);
     errdefer summary.deinit(gpa);
-    const expanded: Block = try .init(gpa, result.expanded);
-    errdefer expanded.deinit(gpa);
+    const body = try tools.content.dupeBody(gpa, result.body);
+    errdefer tools.content.deinitBody(gpa, body);
     const time = self.clock();
     const entry_id = self.recordEntry(if (self.recorder()) |journal| blk: {
         for (result.nested) |nested| {
             const call_summary: Block = try .init(gpa, nested.call_summary);
             defer call_summary.deinit(gpa);
-            const call_expanded: Block = try .init(gpa, nested.call_expanded);
-            defer call_expanded.deinit(gpa);
             const shown: Journal.Assistant.Shown = if (nested.hidden)
                 .nothing
             else
                 .{ .view = .{
                     .name = nested.display_name,
                     .summary = call_summary,
-                    .expanded = call_expanded,
+                    .body = nested.call_body,
                 } };
             const nested_summary: Block = try .init(gpa, nested.result_summary);
             defer nested_summary.deinit(gpa);
-            const nested_expanded: Block = try .init(gpa, nested.result_expanded);
-            defer nested_expanded.deinit(gpa);
             self.keep(journal.nestedCall(
                 self.unscopeId(nested.call_id),
                 self.unscopeId(nested.parent_call_id),
@@ -1776,12 +1776,12 @@ fn showResult(
                 shown,
                 nested.is_error,
                 nested_summary,
-                nested_expanded,
+                nested.result_body,
                 nested.time,
             ));
         }
         break :blk if (self.recorder()) |still|
-            still.toolResult(call_id, result.is_error, text, result.images, summary, expanded, time)
+            still.toolResult(call_id, result.is_error, text, result.images, summary, body, time)
         else
             null;
     } else null);
@@ -1790,7 +1790,7 @@ fn showResult(
             .call_id = id,
             .is_error = result.is_error,
             .summary = summary,
-            .expanded = expanded,
+            .body = body,
             .time = time,
         },
     };
@@ -1928,13 +1928,13 @@ pub const Stream = struct {
         errdefer gpa.free(name);
         const summary = try shown.summary.dupe(gpa);
         errdefer summary.deinit(gpa);
-        const expanded = try shown.expanded.dupe(gpa);
+        const body = try tools.content.dupeBody(gpa, shown.body);
         self.session.send(.{ .tool_call = .{
             .id = id,
             .parent = parent,
             .name = name,
             .summary = summary,
-            .expanded = expanded,
+            .body = body,
         } });
     }
 
@@ -1958,7 +1958,7 @@ pub const Stream = struct {
         return .{ .view = .{
             .name = if (renamed) rendered.name else null,
             .summary = try .init(arena, rendered.summary),
-            .expanded = try .init(arena, rendered.expanded),
+            .body = rendered.body,
         } };
     }
 };

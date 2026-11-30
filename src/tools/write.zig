@@ -137,30 +137,35 @@ test "write displays written content when open or error on failure" {
     const args = try arena.print("{f}", .{std.json.fmt(.{ .path = path, .content = "hi\nthere\n" }, .{})});
     const call = (try dir.registry.renderCall(arena, .{ .cwd = dir.root }, "write", args)).?;
     try testing.expectEqualStrings("a.txt", try tools.content.plain(arena, call.summary));
-    try testing.expectEqualStrings("1  hi\n2  there\n", try tools.content.plain(arena, call.expanded));
-    try testing.expectEqual(tools.content.Role.muted, call.expanded[0].style.role);
+    const code = call.body[0].bundle.code().?;
+    try testing.expectEqual(@as(usize, 2), code.lines.len);
+    try testing.expectEqual(@as(?u32, 1), code.lines[0].number);
+    try testing.expectEqualStrings("hi", code.lines[0].text);
+    try testing.expectEqual(@as(?u32, 2), code.lines[1].number);
+    try testing.expectEqualStrings("there", code.lines[1].text);
 
     const wrote = dir.call("write", .{ .path = path, .content = "hi\nthere\n" });
-    try testing.expectEqual(@as(usize, 0), wrote.expanded.len);
+    try testing.expectEqual(@as(usize, 0), wrote.body.len);
     const failed = dir.call("write", .{ .path = try dir.path("a.txt/b"), .content = "x" });
-    try testing.expectEqualStrings(failed.text, try tools.content.plain(arena, failed.expanded));
+    try testing.expectEqualStrings(failed.text, failed.body[0].bundle.plain().?);
 
     var long: std.ArrayList(u8) = .empty;
     for (0..tools.max_output_lines + 5) |_| try long.appendSlice(arena, "x\n");
     const long_args = try arena.print("{f}", .{std.json.fmt(.{ .path = path, .content = long.items }, .{})});
-    const capped = (try dir.registry.renderCall(arena, .{}, "write", long_args)).?.expanded;
-    try testing.expectEqualStrings("5 more lines\n", capped[capped.len - 1].text);
-    try testing.expectEqual(tools.content.Role.muted, capped[capped.len - 1].style.role);
-    try testing.expectEqual(2 * tools.max_output_lines + 1, capped.len);
+    const capped = (try dir.registry.renderCall(arena, .{}, "write", long_args)).?.body;
+    const more_seg = capped[capped.len - 1].bundle.segments().?;
+    try testing.expectEqualStrings("5 more lines", more_seg.text);
+    try testing.expectEqual(tools.content.Role.muted, more_seg.runs[0].style.role);
+    try testing.expectEqual(tools.max_output_lines, capped[0].bundle.code().?.lines.len);
 
     // A single line longer than max_output_bytes still shows a UTF-8 prefix rather than zero lines.
     const wide = try arena.alloc(u8, tools.max_output_bytes + 100);
     @memset(wide, 'x');
     const wide_args = try std.json.Stringify.valueAlloc(arena, .{ .path = "wide.txt", .content = wide }, .{});
-    const wide_view = (try dir.registry.renderCall(arena, .{}, "write", wide_args)).?.expanded;
-    try testing.expectEqual(@as(usize, 3), wide_view.len);
-    try testing.expectEqual(tools.max_output_bytes, wide_view[1].text.len);
-    try testing.expectEqualStrings("1 more line\n", wide_view[2].text);
+    const wide_view = (try dir.registry.renderCall(arena, .{}, "write", wide_args)).?.body;
+    try testing.expectEqual(@as(usize, 2), wide_view.len);
+    try testing.expectEqual(tools.max_output_bytes, wide_view[0].bundle.code().?.lines[0].text.len);
+    try testing.expectEqualStrings("1 more line", wide_view[1].bundle.plain().?);
 }
 
 /// Renders the target path in the summary and line-numbered content when open
@@ -181,17 +186,19 @@ pub fn renderCall(
         }
         end = next;
     }
-    var spans: std.ArrayList(tools.content.Span) = .empty;
-    try tools.appendNumberedLines(arena, &spans, text[0..end], 1);
+    var parts: std.ArrayList(tools.content.Part) = .empty;
+    if (end > 0) {
+        const code_lines = try tools.content.codeLines(arena, text[0..end], 1);
+        try parts.append(arena, try tools.content.codePart(arena, .{ .lines = code_lines }, text[0..end]));
+    }
     const rest = text[end..];
     if (rest.len > 0) {
         const more = std.mem.countScalar(u8, rest, '\n') + @intFromBool(rest[rest.len - 1] != '\n');
-        try spans.append(arena, .{
-            .text = try arena.print("{d} more line{s}\n", .{ more, if (more == 1) "" else "s" }),
-            .style = .{ .role = .muted },
-        });
+        const note = try arena.print("{d} more line{s}", .{ more, if (more == 1) "" else "s" });
+        const muted = try tools.content.role(arena, note, .muted);
+        if (try tools.content.segmentsPart(arena, muted, note)) |part| try parts.append(arena, part);
     }
-    return .{ .summary = try tools.content.text(arena, ctx.path(args.path.value)), .expanded = spans.items };
+    return .{ .summary = try tools.content.text(arena, ctx.path(args.path.value)), .body = parts.items };
 }
 
 /// How many bytes were written. The open call shows the content.

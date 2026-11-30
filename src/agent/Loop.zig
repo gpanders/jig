@@ -65,7 +65,7 @@ pub const Reply = struct { id: protocol.RequestId, to: Peer };
 /// The connections and the UIs and subscribers among them.
 const Clients = struct {
     /// The attached UIs, in the order they attached.
-    uis: std.ArrayList(Peer) = .empty,
+    uis: std.ArrayList(Ui) = .empty,
     /// At most one for each client.
     subscriptions: std.ArrayList(Subscription) = .empty,
     /// The only connection that gets messages while one client resyncs,
@@ -85,6 +85,16 @@ const Clients = struct {
     returned: ?[]const u8 = null,
 
     const max_unseen = 16;
+
+    const Ui = struct {
+        peer: Peer,
+        /// MIME types accepted by this UI in tool bodies (`text/plain` is always included). Owned.
+        accept: []const []const u8 = &.{},
+
+        fn deinit(self: Ui, gpa: Allocator) void {
+            freeAccept(gpa, self.accept);
+        }
+    };
 
     /// A client that gets an agent's transcript.
     const Subscription = struct {
@@ -109,7 +119,18 @@ const Clients = struct {
         id: protocol.RequestId,
         peer: Peer,
         seq: u32,
+        /// Owned until moved into `Ui` or freed on cancel/drop.
+        accept: []const []const u8 = &.{},
+
+        fn deinit(self: PendingAttach, gpa: Allocator) void {
+            freeAccept(gpa, self.accept);
+        }
     };
+
+    fn freeAccept(gpa: Allocator, list: []const []const u8) void {
+        for (list) |mime| gpa.free(mime);
+        gpa.free(list);
+    }
 
     fn deinit(self: *Clients, gpa: Allocator) void {
         for (self.unseen.items) |notice| gpa.free(notice.text);
@@ -117,7 +138,9 @@ const Clients = struct {
         if (self.returned) |text| gpa.free(text);
         for (self.subscriptions.items) |subscription| gpa.free(subscription.agent);
         self.subscriptions.deinit(gpa);
+        for (self.uis.items) |ui| ui.deinit(gpa);
         self.uis.deinit(gpa);
+        for (self.pending.items) |pending| pending.deinit(gpa);
         self.pending.deinit(gpa);
         self.connections.deinit(gpa);
         self.* = undefined;
@@ -132,14 +155,15 @@ const Clients = struct {
     /// Drops every reference to the connection `serial`.
     fn forget(self: *Clients, gpa: Allocator, serial: u32) void {
         if (std.mem.findScalar(u32, self.connections.items, serial)) |index| _ = self.connections.swapRemove(index);
-        self.removeUi(serial);
-        if (self.pendingIndex(serial)) |index| _ = self.pending.orderedRemove(index);
+        self.removeUi(gpa, serial);
+        if (self.pendingIndex(serial)) |index| self.pending.orderedRemove(index).deinit(gpa);
         self.unsubscribe(gpa, serial);
     }
 
     /// Fails each attach that waits and detaches each UI.
-    fn close(self: *Clients) void {
-        while (self.pending.items.len > 0) self.dropAttach(0);
+    fn close(self: *Clients, gpa: Allocator) void {
+        while (self.pending.items.len > 0) self.dropAttach(gpa, 0);
+        for (self.uis.items) |ui| ui.deinit(gpa);
         self.uis.clearRetainingCapacity();
     }
 
@@ -183,9 +207,15 @@ const Clients = struct {
     }
 
     /// Adds an attach that waits on its hooks. Returns its sequence number.
-    fn queueAttach(self: *Clients, gpa: Allocator, id: protocol.RequestId, peer: Peer) Allocator.Error!u32 {
+    fn queueAttach(
+        self: *Clients,
+        gpa: Allocator,
+        id: protocol.RequestId,
+        peer: Peer,
+        accept: []const []const u8,
+    ) Allocator.Error!u32 {
         const seq = self.attach_seq +% 1;
-        try self.pending.append(gpa, .{ .id = id, .peer = peer, .seq = seq });
+        try self.pending.append(gpa, .{ .id = id, .peer = peer, .seq = seq, .accept = accept });
         self.attach_seq = seq;
         return seq;
     }
@@ -199,8 +229,9 @@ const Clients = struct {
     }
 
     /// Fails the attach at `index`.
-    fn dropAttach(self: *Clients, index: usize) void {
+    fn dropAttach(self: *Clients, gpa: Allocator, index: usize) void {
         const pending = self.pending.orderedRemove(index);
+        pending.deinit(gpa);
         pending.peer.send(
             .{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .detached } } } },
             .exempt,
@@ -226,8 +257,13 @@ const Clients = struct {
     }
 
     fn uiIndex(self: *const Clients, serial: u32) ?usize {
-        for (self.uis.items, 0..) |peer, index| if (peer.serial == serial) return index;
+        for (self.uis.items, 0..) |ui, index| if (ui.peer.serial == serial) return index;
         return null;
+    }
+
+    fn acceptOf(self: *const Clients, serial: u32) []const []const u8 {
+        const index = self.uiIndex(serial) orelse return &.{};
+        return self.uis.items[index].accept;
     }
 
     fn pendingIndex(self: *const Clients, serial: u32) ?usize {
@@ -242,8 +278,8 @@ const Clients = struct {
         return null;
     }
 
-    fn removeUi(self: *Clients, serial: u32) void {
-        if (self.uiIndex(serial)) |index| _ = self.uis.orderedRemove(index);
+    fn removeUi(self: *Clients, gpa: Allocator, serial: u32) void {
+        if (self.uiIndex(serial)) |index| self.uis.orderedRemove(index).deinit(gpa);
     }
 
     fn unsubscribe(self: *Clients, gpa: Allocator, serial: u32) void {
@@ -265,7 +301,10 @@ const Clients = struct {
     /// other messages to the UIs. Without a UI, keeps recent notices and
     /// returned prompts for the next UI and drops other messages.
     fn send(self: *Clients, gpa: Allocator, agent: []const u8, root: ?[]const u8, message: protocol.Message) void {
-        if (self.only) |peer| return peer.send(message, self.budget);
+        if (self.only) |peer| {
+            const filtered = self.filterForPeer(gpa, peer, message);
+            return peer.send(filtered, self.budget);
+        }
         const audience: Audience = if (forAgent(message))
             .{ .transcript = .{ .agent = agent, .root = root } }
         else if (forTree(message)) .tree else .uis;
@@ -280,9 +319,12 @@ const Clients = struct {
     /// Sends `message` to each client of `audience` once. Returns false,
     /// and keeps `message`, when there is none.
     fn sendAll(self: *Clients, gpa: Allocator, audience: Audience, message: protocol.Message) bool {
+        if (message == .tool_call or message == .tool_result) {
+            return self.sendFiltered(gpa, audience, message);
+        }
         var last: ?Peer = null;
-        if (audience != .transcript) for (self.uis.items) |peer| {
-            self.sendBefore(gpa, &last, peer, message);
+        if (audience != .transcript) for (self.uis.items) |ui| {
+            self.sendBefore(gpa, &last, ui.peer, message);
         };
         if (audience != .uis) for (self.subscriptions.items) |subscription| {
             const wanted = switch (audience) {
@@ -296,6 +338,86 @@ const Clients = struct {
         const peer = last orelse return false;
         peer.send(message, self.budget);
         return true;
+    }
+
+    /// Sends a per-connection accept-filtered copy of a `tool_call` or `tool_result`
+    /// to every matching subscriber and frees `message` once sent.
+    fn sendFiltered(self: *Clients, gpa: Allocator, audience: Audience, message: protocol.Message) bool {
+        var sent = false;
+        for (self.subscriptions.items) |subscription| {
+            const route = audience.transcript;
+            const wanted = std.mem.eql(u8, subscription.agent, route.agent) or
+                if (route.root) |root| std.mem.eql(u8, subscription.agent, root) else false;
+            if (!wanted) continue;
+            sent = true;
+            const copy = self.cloneFiltered(gpa, subscription.peer, message) catch continue;
+            subscription.peer.send(copy, self.budget);
+        }
+        if (sent) message.deinit(gpa);
+        return sent;
+    }
+
+    /// Filters a `tool_call` or `tool_result` body in place for one peer.
+    fn filterForPeer(self: *const Clients, gpa: Allocator, peer: Peer, message: protocol.Message) protocol.Message {
+        var out = message;
+        const accept = self.acceptOf(peer.serial);
+        switch (out) {
+            .tool_call => |*call| {
+                const filtered = tools.content.filterBody(gpa, call.body, accept) catch return out;
+                tools.content.deinitBody(gpa, call.body);
+                call.body = filtered;
+            },
+            .tool_result => |*result| {
+                const filtered = tools.content.filterBody(gpa, result.body, accept) catch return out;
+                tools.content.deinitBody(gpa, result.body);
+                result.body = filtered;
+            },
+            else => {},
+        }
+        return out;
+    }
+
+    /// Clones `message` with its body filtered for `peer`'s accept list.
+    fn cloneFiltered(
+        self: *const Clients,
+        gpa: Allocator,
+        peer: Peer,
+        message: protocol.Message,
+    ) Allocator.Error!protocol.Message {
+        const accept = self.acceptOf(peer.serial);
+        switch (message) {
+            .tool_call => |call| {
+                const id = try gpa.dupe(u8, call.id);
+                errdefer gpa.free(id);
+                const parent = if (call.parent) |p| try gpa.dupe(u8, p) else null;
+                errdefer if (parent) |p| gpa.free(p);
+                const name = try gpa.dupe(u8, call.name);
+                errdefer gpa.free(name);
+                const summary = try call.summary.dupe(gpa);
+                errdefer summary.deinit(gpa);
+                return .{ .tool_call = .{
+                    .id = id,
+                    .parent = parent,
+                    .name = name,
+                    .summary = summary,
+                    .body = try tools.content.filterBody(gpa, call.body, accept),
+                } };
+            },
+            .tool_result => |result| {
+                const call_id = try gpa.dupe(u8, result.call_id);
+                errdefer gpa.free(call_id);
+                const summary = try result.summary.dupe(gpa);
+                errdefer summary.deinit(gpa);
+                return .{ .tool_result = .{
+                    .call_id = call_id,
+                    .is_error = result.is_error,
+                    .summary = summary,
+                    .body = try tools.content.filterBody(gpa, result.body, accept),
+                    .time = result.time,
+                } };
+            },
+            else => return wire.own(protocol.Message, gpa, message),
+        }
     }
 
     /// Sends a copy of `message` to `last.*` and makes `peer` the last client.
@@ -996,7 +1118,7 @@ fn shouldContinue(self: *Loop) bool {
     if (!self.ending) return true;
     if (self.anyRuns() or self.functions > 0 or self.deliveries > 0 or !self.workers.idle()) return true;
     if (self.subagentCount() > 0) return true;
-    self.clients.close();
+    self.clients.close(self.core.gpa);
     return false;
 }
 
@@ -1014,7 +1136,7 @@ fn forget(self: *Loop, serial: u32) void {
 /// Gives the client of `serial` its whole state again, after it missed messages.
 fn resync(self: *Loop, serial: u32) void {
     const index = self.clients.uiIndex(serial) orelse return self.resyncSubscriber(serial);
-    const ui = self.clients.uis.items[index];
+    const ui = self.clients.uis.items[index].peer;
     const before = self.clients.focus(ui);
     defer self.clients.unfocus(before);
     self.send(.resync);
@@ -1475,7 +1597,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             // the restart fails. The restart runs once the UI has the
             // response.
             self.answer(reply, .restart);
-            self.clients.removeUi(reply.to.serial);
+            self.clients.removeUi(self.core.gpa, reply.to.serial);
             self.clients.unsubscribe(self.core.gpa, reply.to.serial);
             self.restarting = reply.to.serial;
             reply.to.mark();
@@ -1493,7 +1615,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         },
         .stop => {
             self.answer(reply, .stop);
-            self.clients.removeUi(reply.to.serial);
+            self.clients.removeUi(self.core.gpa, reply.to.serial);
             self.clients.unsubscribe(self.core.gpa, reply.to.serial);
             self.stop();
             self.core.end();
@@ -1760,7 +1882,7 @@ fn replayRecords(self: *Loop, arena: Allocator, file: Journal.File) !void {
                     .id = call.id,
                     .name = shown.name orelse call.name,
                     .summary = shown.summary,
-                    .expanded = shown.expanded,
+                    .body = shown.body,
                 }) });
             }
         },
@@ -1771,7 +1893,7 @@ fn replayRecords(self: *Loop, arena: Allocator, file: Journal.File) !void {
                 .call_id = result.call_id,
                 .is_error = result.is_error,
                 .summary = result.summary,
-                .expanded = result.expanded,
+                .body = result.body,
                 .time = result.time,
             }) });
         },
@@ -1783,13 +1905,13 @@ fn replayRecords(self: *Loop, arena: Allocator, file: Journal.File) !void {
                     .parent = nested.parent_call_id,
                     .name = view.name orelse nested.name,
                     .summary = view.summary,
-                    .expanded = view.expanded,
+                    .body = view.body,
                 }) });
                 self.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
                     .call_id = nested.call_id,
                     .is_error = nested.is_error,
                     .summary = nested.summary,
-                    .expanded = nested.expanded,
+                    .body = nested.body,
                     .time = nested.time,
                 }) });
             },
@@ -1828,16 +1950,19 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
         (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
         return self.fail(reply, code);
     }
-    const seq = self.clients.queueAttach(gpa, id, reply.to) catch {
-        (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
+    var req = request;
+    const accept = req.accept;
+    const seq = self.clients.queueAttach(gpa, id, reply.to, accept) catch {
+        (Request{ .id = id, .method = .{ .attach = req } }).deinit(gpa);
         return self.fail(reply, .busy);
     };
-    if (request.options.text.len > 0 or request.actions.len > 0) {
+    req.accept = &.{};
+    if (req.options.text.len > 0 or req.actions.len > 0) {
         const hooks: Core.Attach = .{
             .seq = seq,
-            .name = request.name,
-            .options = request.options.text,
-            .actions = request.actions,
+            .name = req.name,
+            .options = req.options.text,
+            .actions = req.actions,
         };
         if (self.workers.start(core.io, Core.attachWorker, .{ core, hooks })) {
             return;
@@ -1846,13 +1971,13 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
             error.ConcurrencyUnavailable => {},
         }
     }
-    defer (Request{ .id = id, .method = .{ .attach = request } }).deinit(gpa);
+    defer (Request{ .id = id, .method = .{ .attach = req } }).deinit(gpa);
     self.finishAttach(.{
         .seq = seq,
         .arena = null,
-        .name = request.name,
-        .options = request.options.text,
-        .actions = request.actions,
+        .name = req.name,
+        .options = req.options.text,
+        .actions = req.actions,
     });
 }
 
@@ -1891,6 +2016,7 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
         error.OutOfMemory => {},
     };
     self.clients.uis.ensureUnusedCapacity(gpa, 1) catch {
+        pending.deinit(gpa);
         pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .busy } } } }, .exempt);
         return;
     };
@@ -1899,7 +2025,7 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = reply } };
     pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = outcome } }, .exempt);
     if (self.bindingsMessage()) |bindings| pending.peer.send(bindings, .exempt);
-    self.clients.uis.appendAssumeCapacity(pending.peer);
+    self.clients.uis.appendAssumeCapacity(.{ .peer = pending.peer, .accept = pending.accept });
     const before = self.clients.focus(pending.peer);
     defer self.clients.unfocus(before);
     self.sendEvents();
@@ -1957,9 +2083,10 @@ fn choices(self: *Loop) Allocator.Error![]const protocol.Session.Choice {
 }
 
 fn detach(self: *Loop, reply: Reply) void {
-    if (self.clients.pendingIndex(reply.to.serial)) |index| self.clients.dropAttach(index);
-    self.clients.removeUi(reply.to.serial);
-    self.clients.unsubscribe(self.core.gpa, reply.to.serial);
+    const gpa = self.core.gpa;
+    if (self.clients.pendingIndex(reply.to.serial)) |index| self.clients.dropAttach(gpa, index);
+    self.clients.removeUi(gpa, reply.to.serial);
+    self.clients.unsubscribe(gpa, reply.to.serial);
     reply.to.send(.{ .response = .{ .id = reply.id, .outcome = .{ .result = .detach } } }, .exempt);
 }
 

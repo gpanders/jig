@@ -1112,7 +1112,11 @@ test "a drawn item shows its changes in the next frame" {
         .call_id = try testing.allocator.dupe(u8, "call"),
         .is_error = false,
         .summary = try .init(testing.allocator, &.{.{ .text = "4.56s" }}),
-        .expanded = try .init(testing.allocator, &.{.{ .text = "ho" }}),
+        .body = try protocol.ui_content.dupeBody(testing.allocator, &.{.{
+            .bundle = .{ .entries = &.{
+                .{ .mime = protocol.ui_content.mime_plain, .value = .{ .text = "ho" } },
+            } },
+        }}),
         .time = 0,
     } });
     try draw_state.redraw();

@@ -43,6 +43,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
                 .name = attach.name,
                 .options = attach.options,
                 .actions = attach.actions,
+                .accept = attach.accept,
             });
         },
         .set_model => |selected| {
@@ -112,16 +113,20 @@ pub fn readRequest(
                 name: []const u8 = "",
                 options: protocol.Json = .{},
                 actions: []const protocol.UiAction = &.{},
+                accept: []const []const u8 = &.{},
             }, arena, envelope.params);
             const name = try gpa.dupe(u8, params.name);
             errdefer gpa.free(name);
             const options = try gpa.dupe(u8, params.options.text);
             errdefer gpa.free(options);
+            const ui_actions = try actions.dupeUiActions(gpa, params.actions);
+            errdefer actions.freeUiActions(gpa, ui_actions);
             break :attach .{ .attach = .{
                 .version = params.version,
                 .name = name,
                 .options = .{ .text = options },
-                .actions = try actions.dupeUiActions(gpa, params.actions),
+                .actions = ui_actions,
+                .accept = try own([]const []const u8, gpa, params.accept),
             } };
         },
         .detach => .detach,
@@ -599,7 +604,19 @@ test "every message is one line and reads back as the same message" {
         .{ .text_delta = tricky },
         .{ .text_delta = "" },
         .{ .thinking_delta = "hm" },
-        .{ .tool_call = .{ .id = "call-1", .name = "bash", .summary = block, .expanded = block } },
+        .{
+            .tool_call = .{
+                .id = "call-1",
+                .name = "bash",
+                .summary = block,
+                .body = &.{.{
+                    .bundle = .{ .entries = &.{
+                        .{ .mime = "text/plain", .value = .{ .text = "bash ls\nsecond" } },
+                        .{ .mime = "application/vnd.jig.segments+json", .value = .{ .segments = block } },
+                    } },
+                }},
+            },
+        },
         .{ .tool_call = .{ .id = "", .name = "", .summary = .{} } },
         .{
             .tool_start = .{
@@ -618,7 +635,13 @@ test "every message is one line and reads back as the same message" {
                 .call_id = "call-1",
                 .is_error = true,
                 .summary = .{ .text = "short" },
-                .expanded = block,
+                .body = &.{.{
+                    .title = "out",
+                    .bundle = .{ .entries = &.{
+                        .{ .mime = "text/plain", .value = .{ .text = "bash ls\nsecond" } },
+                        .{ .mime = "application/vnd.jig.segments+json", .value = .{ .segments = block } },
+                    } },
+                }},
                 .time = 1_794_000_000_456,
             },
         },
@@ -745,6 +768,7 @@ test "every request is one line and reads back as the same request" {
                 .{ .name = tricky, .keys = &.{ "enter", "alt+enter" } },
                 .{ .name = "page_up" },
             },
+            .accept = &.{ "application/vnd.jig.code+json", "text/x-diff" },
         } } },
         .{ .id = 9, .method = .restart },
         .{ .id = 16, .method = .stop },
@@ -793,6 +817,7 @@ test "every request is one line and reads back as the same request" {
                 try testing.expectEqualStrings("tui", attach.name);
                 try testing.expectEqualStrings(tricky_json, attach.options.text);
                 try testing.expectEqualDeep(request.method.attach.actions, attach.actions);
+                try testing.expectEqualDeep(request.method.attach.accept, attach.accept);
             },
             .submit => |prompt| try testing.expectEqualDeep(request.method.submit, prompt),
             .set_model => |selected| try testing.expectEqualDeep(request.method.set_model, selected),
@@ -927,8 +952,14 @@ test "a failed allocation while a message is read leaks nothing" {
     const arena = arena_state.allocator();
 
     const block: protocol.Block = .{ .text = "ab", .runs = &.{.{ .start = 0, .len = 2, .style = .{} }} };
+    const body = [_]protocol.Part{.{
+        .bundle = .{ .entries = &.{
+            .{ .mime = "text/plain", .value = .{ .text = "ab" } },
+            .{ .mime = "application/vnd.jig.segments+json", .value = .{ .segments = block } },
+        } },
+    }};
     const messages = [_]Message{
-        .{ .tool_result = .{ .call_id = "call-1", .is_error = false, .summary = block, .expanded = block, .time = 0 } },
+        .{ .tool_result = .{ .call_id = "call-1", .is_error = false, .summary = block, .body = &body, .time = 0 } },
         .{
             .response = .{
                 .id = 1,

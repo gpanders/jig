@@ -1634,7 +1634,7 @@ test "the built jig freezes Lua tool and hook registration after init" {
     try messages.waitForRunEnds(1);
     for (messages.events.items) |event| {
         if (event == .tool_result) {
-            try testing.expectEqualStrings("original 1", event.tool_result.expanded.text);
+            try testing.expectEqualStrings("original 1", event.tool_result.body[0].bundle.plain().?);
             return;
         }
     }
@@ -1880,7 +1880,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     messages.collect();
 
     const output = for (messages.events.items) |event| switch (event) {
-        .tool_result => |result| break result.expanded.text,
+        .tool_result => |result| break result.body[0].bundle.plain().?,
         else => {},
     } else return error.TestUnexpectedResult;
     errdefer std.debug.print("the command printed:\n{s}\n", .{output});
@@ -1958,9 +1958,9 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     var told = false;
     var problem = false;
     for (messages.events.items) |event| switch (event) {
-        .tool_result => |result| if (std.mem.endsWith(
+        .tool_result => |result| if (result.body.len > 0 and std.mem.endsWith(
             u8,
-            result.expanded.text,
+            result.body[0].bundle.plain() orelse "",
             "fake.txt: the sandbox does not allow a write here",
         )) {
             try testing.expect(result.is_error);

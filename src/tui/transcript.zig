@@ -2,6 +2,8 @@
 
 const std = @import("std");
 const protocol = @import("../protocol.zig");
+const ui_content = @import("../ui/content.zig");
+const body_view = @import("view/body.zig");
 
 pub const State = enum { running, ok, failed };
 
@@ -15,8 +17,8 @@ pub const ToolResult = struct {
     state: State = .running,
     /// The arguments, as the tool shows them in one line.
     call: protocol.Block,
-    /// The arguments as the open call shows them. When it is empty, the open
-    /// call shows the whole of `call`.
+    /// The arguments as MIME-bundled parts, and their pre-rendered TUI block.
+    call_body: protocol.Body = &.{},
     call_expanded: protocol.Block = .{},
     summary: protocol.Block = .{},
     /// When the call started to run, in Unix milliseconds. Null until it starts.
@@ -26,6 +28,8 @@ pub const ToolResult = struct {
     ended_ms: ?i64 = null,
     /// Interactive actions available while the call runs (empty once finished).
     actions: []const protocol.Action = &.{},
+    /// The result as MIME-bundled parts, and its pre-rendered TUI block.
+    body: protocol.Body = &.{},
     expanded: protocol.Block = .{},
     /// Whether the user opened the call to see its expanded result.
     open: bool = false,
@@ -146,15 +150,20 @@ pub const Transcript = struct {
             .stream_discard => |discard| self.discardStream(discard.text, discard.thinking),
             .tool_call => |call| {
                 self.release();
+                const call_expanded = body_view.render(self.gpa, call.body) catch protocol.Block{};
                 self.items.insert(self.gpa, self.placeOf(call.parent), .{ .tool = .{
                     .id = call.id,
                     .parent = call.parent,
                     .name = call.name,
                     .call = call.summary,
-                    .call_expanded = call.expanded,
+                    .call_body = call.body,
+                    .call_expanded = call_expanded,
                     .open = self.tools == .expanded,
                     .scroll = std.math.maxInt(u32),
-                } }) catch event.deinit(self.gpa);
+                } }) catch {
+                    call_expanded.deinit(self.gpa);
+                    event.deinit(self.gpa);
+                };
             },
             .tool_start => |start| {
                 const tool = self.findToolResult(start.call_id) orelse return event.deinit(self.gpa);
@@ -182,11 +191,13 @@ pub const Transcript = struct {
                 tool.scroll = 0;
                 self.gpa.free(result.call_id);
                 tool.summary.deinit(self.gpa);
+                ui_content.deinitBody(self.gpa, tool.body);
                 tool.expanded.deinit(self.gpa);
                 tool.state = if (result.is_error) .failed else .ok;
                 tool.ended_ms = result.time;
                 tool.summary = result.summary;
-                tool.expanded = result.expanded;
+                tool.body = result.body;
+                tool.expanded = body_view.render(self.gpa, result.body) catch protocol.Block{};
             },
             .event => |happened| self.addAside(.{ .event = .{ .source = happened.source, .text = happened.text } }),
             .notice => |notice| self.addAside(.{ .notice = notice }),
@@ -574,8 +585,10 @@ pub const Transcript = struct {
                     gpa.free(tool.name);
                     freeActions(gpa, tool.actions);
                     tool.call.deinit(gpa);
+                    ui_content.deinitBody(gpa, tool.call_body);
                     tool.call_expanded.deinit(gpa);
                     tool.summary.deinit(gpa);
+                    ui_content.deinitBody(gpa, tool.body);
                     tool.expanded.deinit(gpa);
                     gpa.free(tool.output.allocatedSlice());
                 },
@@ -617,11 +630,17 @@ fn makeResult(
     expanded: []const u8,
     is_error: bool,
 ) !protocol.Message {
+    const body = if (expanded.len > 0)
+        try ui_content.dupeBody(gpa, &.{.{
+            .bundle = .{ .entries = &.{.{ .mime = ui_content.mime_plain, .value = .{ .text = expanded } }} },
+        }})
+    else
+        &.{};
     return .{ .tool_result = .{
         .call_id = try gpa.dupe(u8, id),
         .is_error = is_error,
         .summary = try .init(gpa, &.{.{ .text = summary }}),
-        .expanded = try .init(gpa, &.{.{ .text = expanded }}),
+        .body = body,
         .time = 0,
     } };
 }

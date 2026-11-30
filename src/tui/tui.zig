@@ -1188,10 +1188,29 @@ pub const Tui = struct {
             self.gpa.free(options);
             return err;
         };
+        const tui_accept = [_][]const u8{
+            protocol.ui_content.mime_code,
+            protocol.ui_content.mime_diff,
+            protocol.ui_content.mime_segments,
+        };
+        const accept = try self.gpa.alloc([]const u8, tui_accept.len);
+        var built_accept: usize = 0;
+        errdefer {
+            for (accept[0..built_accept]) |mime| self.gpa.free(mime);
+            self.gpa.free(accept);
+            self.gpa.free(name);
+            self.gpa.free(options);
+            actions.freeUiActions(self.gpa, own);
+        }
+        for (tui_accept, 0..) |mime, idx| {
+            accept[idx] = try self.gpa.dupe(u8, mime);
+            built_accept = idx + 1;
+        }
         const method: protocol.Request.Method = .{ .attach = .{
             .name = name,
             .options = .{ .text = options },
             .actions = own,
+            .accept = accept,
         } };
         if (!self.request(method, null)) {
             (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
@@ -3682,7 +3701,6 @@ test "spinners redraw at the fastest active interval and stop when none show" {
                 .call_id = try dupe("call"),
                 .is_error = false,
                 .summary = try .init(gpa, &.{}),
-                .expanded = try .init(gpa, &.{}),
                 .time = 0,
             },
         },
@@ -3712,7 +3730,6 @@ test "a running call in a closed group schedules a redraw at the 200 ms reveal d
             .call_id = try dupe("c1"),
             .is_error = false,
             .summary = try .init(gpa, &.{}),
-            .expanded = try .init(gpa, &.{}),
             .time = 0,
         },
     });

@@ -1050,7 +1050,7 @@ test "bash keeps all of a long output in a file that its text names" {
             try arena.print("\"file\":\"{s}\",\"file_bytes\":{d}", .{ path, expected.len }),
         ) != null,
     );
-    const shown = try tools.content.plain(arena, long.expanded);
+    const shown = long.body[0].bundle.segments().?.text;
     try testing.expect(std.mem.find(u8, shown, try arena.print("all output: {s}\n13001\n", .{path})) != null);
 
     // More lines than the text keeps, in fewer bytes.
@@ -1079,7 +1079,7 @@ test "the file of a long output keeps its first bytes up to a cap" {
         .{ try tools.sizeText(arena, expected.len), dir.spill.?.path },
     );
     try testing.expect(std.mem.find(u8, result.text, note) != null);
-    const shown = try tools.content.plain(arena, result.expanded);
+    const shown = result.body[0].bundle.segments().?.text;
     try testing.expect(std.mem.find(u8, shown, "first 1000 bytes: ") != null);
 }
 
@@ -1118,7 +1118,7 @@ test "bash reports a zero exit code and shows the output without its status line
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
     try testing.expectStringEndsWith(try tools.content.plain(dir.arena(), result.summary), "s");
     try testing.expectEqual(tools.content.Role.muted, result.summary[0].style.role);
-    try testing.expectEqualStrings("hi\n", try tools.content.plain(dir.arena(), result.expanded));
+    try testing.expectEqualStrings("hi\n", result.body[0].bundle.segments().?.text);
     try testing.expect(std.mem.startsWith(u8, result.details_json, "{\"output\":\"hi\\n\",\"code\":0,\"elapsed\":"));
 }
 
@@ -1198,9 +1198,10 @@ test "bash keeps the last lines of a long output and says how much it dropped" {
     try testing.expectEqualStrings("1001", it.next().?);
     try testing.expect(std.mem.find(u8, result.text, "\n3000\n[exit code 0, elapsed ") != null);
 
-    try testing.expectEqualStrings("3893 earlier bytes omitted\n", result.expanded[0].text);
-    try testing.expectEqual(tools.content.Role.muted, result.expanded[0].style.role);
-    const shown = try tools.content.plain(dir.arena(), result.expanded);
+    const seg = result.body[0].bundle.segments().?;
+    try testing.expectEqualStrings("3893 earlier bytes omitted\n", seg.slice(seg.runs[0]));
+    try testing.expectEqual(tools.content.Role.muted, seg.runs[0].style.role);
+    const shown = seg.text;
     try testing.expectStringEndsWith(shown, "\n2999\n3000\n");
     try testing.expect(std.mem.find(u8, shown, "[") == null);
 }
@@ -1215,7 +1216,8 @@ test "a bash result shows its output from the data of the call, not from its tex
         "text\n[exit code 0, elapsed 1.00s]",
         .{ .output = "out\n", .code = 0, .elapsed = 1 },
     );
-    try testing.expectEqualStrings("out\n", try tools.content.plain(arena, shown.expanded));
+    try testing.expectEqualStrings("out\n", shown.body[0].bundle.segments().?.text);
+    try testing.expectEqualStrings("text\n[exit code 0, elapsed 1.00s]", shown.body[0].bundle.plain().?);
 }
 
 test "bash keeps a tail of one long line without newlines and says how much it dropped" {
@@ -1433,17 +1435,21 @@ pub fn renderCall(
     open[0] = .{ .text = "$ " };
     @memcpy(open[1..], spans.items);
     open[1].style.bold = true;
-    return .{ .summary = spans.items, .expanded = open };
+    return .{
+        .summary = spans.items,
+        .body = try tools.content.segmentsBody(arena, open, command),
+    };
 }
 
 /// Formats the collapsed summary (elapsed time, non-zero exit or stop reason)
 /// and expanded body (output, omission note and sandbox denials).
 pub fn renderResult(
     arena: std.mem.Allocator,
-    _: []const u8,
+    text: []const u8,
     data: Data,
 ) std.mem.Allocator.Error!tools.RenderedResult {
-    const expanded = try outputOf(arena, data);
+    const spans = try outputOf(arena, data);
+    const body = try tools.content.segmentsBody(arena, spans, if (text.len > 0) text else null);
     if (data.job) |id| {
         const active = data.running orelse
             return .{
@@ -1452,7 +1458,7 @@ pub fn renderResult(
                     try arena.print("job {d}", .{id}),
                     .accent,
                 ),
-                .expanded = expanded,
+                .body = body,
             };
         const summary = if (active)
             try tools.content.role(arena, "running", .muted)
@@ -1470,7 +1476,7 @@ pub fn renderResult(
                 try arena.print("exit {d}", .{data.code orelse 0}),
                 if (data.code orelse 0 == 0) .muted else .err,
             );
-        return .{ .summary = summary, .expanded = expanded };
+        return .{ .summary = summary, .body = body };
     }
     const seconds = data.elapsed orelse 0;
     const summary = switch (data.killed orelse .none) {
@@ -1502,7 +1508,7 @@ pub fn renderResult(
                 .err,
             ),
     };
-    return .{ .summary = summary, .expanded = expanded };
+    return .{ .summary = summary, .body = body };
 }
 
 fn outputOf(arena: std.mem.Allocator, data: Data) std.mem.Allocator.Error!tools.content.Content {
@@ -1650,14 +1656,15 @@ test "bash result reports sandbox denials and which command is allowed" {
     // The noise of every process stays out.
     try testing.expect(std.mem.find(u8, result.text, "/dev/") == null);
     _ = try expectStatus(result.text, "[exit code 0, elapsed ");
-    const shown = try tools.content.plain(dir.arena(), result.expanded);
+    const seg = result.body[0].bundle.segments().?;
+    const shown = seg.text;
     try testing.expect(
         std.mem.find(u8, shown, "\nsandbox denied a read of secret/s.txt by cat\n") != null,
     );
     try testing.expect(std.mem.find(u8, shown, "[") == null);
     try testing.expectEqual(
         tools.content.Role.warning,
-        result.expanded[result.expanded.len - 1].style.role,
+        seg.runs[seg.runs.len - 1].style.role,
     );
 
     // Each call gets only its own denials.
@@ -1968,10 +1975,10 @@ test "a command in the background keeps all of its long output in a file" {
         sleepMs(10);
     }
     const capped = dir.call("job", .{ .action = "output", .id = 2 });
-    const capped_shown = try tools.content.plain(arena, capped.expanded);
+    const capped_shown = capped.body[0].bundle.segments().?.text;
     try testing.expect(std.mem.find(u8, capped_shown, "first 1000 bytes: ") != null);
     const tail_read = dir.call("job", .{ .action = "output", .id = 2 });
-    const tail_shown = try tools.content.plain(arena, tail_read.expanded);
+    const tail_shown = tail_read.body[0].bundle.segments().?.text;
     try testing.expect(std.mem.find(u8, tail_shown, "first 1000 bytes: ") != null);
 }
 

@@ -71,6 +71,84 @@ function settle(response) {
   entry.done?.(response.result, response.error);
 }
 
+function renderBody(parts) {
+  const frag = document.createDocumentFragment();
+  if (!parts || parts.length === 0) return frag;
+  let wrote = false;
+  for (const part of parts) {
+    const bundle = part.bundle || {};
+    const node = renderBundle(bundle);
+    if (!node && !part.title) continue;
+    if (wrote) frag.append("\n");
+    if (part.title) {
+      frag.append(el("span", "muted", part.title), "\n");
+    }
+    if (node) frag.append(node);
+    wrote = true;
+  }
+  return frag;
+}
+
+function renderBundle(bundle) {
+  if (bundle["application/vnd.jig.code+json"]) {
+    const code = bundle["application/vnd.jig.code+json"];
+    const lines = code.lines || [];
+    if (lines.length === 0) return null;
+    const node = el("span", "block");
+    let maxNum = 0;
+    let hasNumbers = false;
+    for (const line of lines) {
+      if (line.number != null) {
+        hasNumbers = true;
+        if (line.number > maxNum) maxNum = line.number;
+      }
+    }
+    const width = hasNumbers ? String(maxNum).length : 0;
+    lines.forEach((line, idx) => {
+      if (idx > 0) node.append("\n");
+      if (hasNumbers) {
+        const num = line.number != null ? String(line.number).padStart(width, " ") : " ".repeat(width);
+        node.append(el("span", "muted prefix", `${num}  `));
+      }
+      if (line.change === "added" || line.change === "removed") {
+        node.append(el("span", `${line.change} prefix`, line.change === "added" ? "+ " : "- "));
+        node.append(el("span", line.change, line.text || ""));
+      } else {
+        node.append(line.text || "");
+      }
+    });
+    return node;
+  }
+  if (bundle["text/x-diff"] != null) {
+    const node = el("span", "block");
+    const lines = String(bundle["text/x-diff"]).split("\n");
+    lines.forEach((line, idx) => {
+      if (idx > 0) node.append("\n");
+      if (line.startsWith("@@")) node.append(el("span", "muted", line));
+      else if (line.startsWith("-")) node.append(el("span", "removed", line));
+      else if (line.startsWith("+")) node.append(el("span", "added", line));
+      else node.append(line);
+    });
+    return node;
+  }
+  if (bundle["application/vnd.jig.segments+json"]) {
+    return renderBlock(bundle["application/vnd.jig.segments+json"]);
+  }
+  for (const [mime, value] of Object.entries(bundle)) {
+    if (mime.startsWith("image/") && typeof value === "string") {
+      const img = el("img", "tool-image");
+      img.src = `data:${mime};base64,${value}`;
+      return img;
+    }
+  }
+  if (bundle["text/plain"]) {
+    const node = el("span", "block");
+    node.textContent = bundle["text/plain"];
+    return node;
+  }
+  return null;
+}
+
 // A block's runs index UTF-8 bytes of its text.
 function renderBlock(block, className = "block") {
   const node = el("span", className);
@@ -228,7 +306,7 @@ function toolCall(call) {
   summary.append(mark, el("span", "name", call.name), renderBlock(call.summary), result, count, actions);
   const body = el("div", "body");
   const expanded = el("pre");
-  expanded.append(renderBlock(call.expanded.text ? call.expanded : call.summary));
+  expanded.append(call.body && call.body.length > 0 ? renderBody(call.body) : renderBlock(call.summary));
   const output = el("pre", "output");
   const children = el("div", "children");
   body.append(expanded, output, children);
@@ -376,7 +454,7 @@ function toolResult(result) {
   if (tool.group) renderGroup(tool.group);
   tool.actions.replaceChildren();
   tool.result.replaceChildren(renderBlock(result.summary));
-  tool.output.replaceChildren(renderBlock(result.expanded));
+  tool.output.replaceChildren(renderBody(result.body));
 }
 
 function renderQueue() {
@@ -582,7 +660,17 @@ function subscribe() {
 
 function attach() {
   clearTranscript();
-  request("attach", { version: 1, name: "web", options: defaults }, (result) => {
+  request("attach", {
+    version: 1,
+    name: "web",
+    options: defaults,
+    accept: [
+      "application/vnd.jig.code+json",
+      "text/x-diff",
+      "application/vnd.jig.segments+json",
+      "image/*",
+    ],
+  }, (result) => {
     if (!result) return;
     options = readOptions(result.options);
     setThinking(options.thinking);

@@ -67,10 +67,16 @@ jig = {}
 ---@class jig.ToolContext: jig.RenderContext
 ---@field activity fun(text: string) Sets the run's activity to `text` in place of `"Working"` until the run ends. Does nothing in subagents. Raises an error if called after `execute` returns.
 
+---@class jig.Part One part of a MIME-bundled tool body.
+---@field title? string Optional heading shown above this part.
+---@field bundle table<string, any> Map from MIME type (such as `"text/plain"`, `"text/x-diff"`, `"application/vnd.jig.code+json"`, or `"image/png"`) to its payload.
+
+---@alias jig.Body jig.Segment|jig.Part[]
+
 ---@class jig.ToolMethods Tool helpers exposed via `ctx.tools`.
 ---@field execute fun(args: table?): string?, string?, any? Runs the tool and returns its text, failure message and JSON-encoded details. Does not raise on tool failure. Calling a replaced tool runs it directly without re-running hooks. Calling a different tool runs through hooks without showing it in the UI. Raises an error inside `rendercall` and `renderresult`.
----@field rendercall fun(args: table?): jig.Segment?, jig.Segment? Returns the summary and body for `args` (as span lists for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `rendercall`, returns the raw arguments.
----@field renderresult fun(result: { text: string, details: any? }): jig.Segment?, jig.Segment? Returns the summary and body for `result` (as span lists for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `renderresult`, returns nil and the result text.
+---@field rendercall fun(args: table?): jig.Segment?, jig.Body? Returns the summary and body for `args` (a span list and a MIME-bundled part list for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `rendercall`, returns the raw arguments.
+---@field renderresult fun(result: { text: string, details: any? }): jig.Segment?, jig.Body? Returns the summary and body for `result` (a span list and a MIME-bundled part list for built-in tools, or the Lua renderer's return values for Lua tools). If the tool has no `renderresult`, returns nil and a plain-text part list.
 
 ---@alias jig.ToolVisibility "both"|"direct"|"codemode"|"deferred"
 
@@ -83,8 +89,8 @@ jig = {}
 ---@field read_only? boolean Whether this tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: false.
 ---@field visibility? jig.ToolVisibility Where the tool is offered: `"both"` (default), `"direct"` (model only), `"codemode"` (inside `codemode` only), or `"deferred"` (hidden until discovered).
 ---@field execute fun(ctx: jig.ToolContext, args: table): string?, string?, any? Returns output text for the model, an optional failure message (sent instead of text), and optional UI-only details (any `jig.json.encode`-able value). Raising an error produces a failed result with a traceback.
----@field rendercall? fun(ctx: jig.RenderContext, args: table): jig.Segment?, jig.Segment? Formats a tool call for UIs. Returns a one-line summary of the call and a body. Returning nil for the summary hides the call, its result and any subagent calls it starts. Replacement tools inherit the replaced tool's `rendercall` if omitted; other tools show raw arguments.
----@field renderresult? fun(ctx: jig.RenderContext, result: { text: string, details: any? }): jig.Segment?, jig.Segment? Formats a tool result for UIs. Returns a one-line summary of the result and a body. A plain string summary uses the muted role. Runs even when `execute` returns `nil, err`, so check `result.details` before indexing it. If omitted on a replacement tool, inherits the replaced tool's `renderresult`. Otherwise, the body is the result text.
+---@field rendercall? fun(ctx: jig.RenderContext, args: table): jig.Segment?, jig.Body? Formats a tool call for UIs. Returns a one-line summary of the call and a body. Returning nil for the summary hides the call, its result and any subagent calls it starts. Replacement tools inherit the replaced tool's `rendercall` if omitted; other tools show raw arguments.
+---@field renderresult? fun(ctx: jig.RenderContext, result: { text: string, details: any? }): jig.Segment?, jig.Body? Formats a tool result for UIs. Returns a one-line summary of the result and a body. A plain string summary uses the muted role. Runs even when `execute` returns `nil, err`, so check `result.details` before indexing it. If omitted on a replacement tool, inherits the replaced tool's `renderresult`. Otherwise, the body is the result text.
 
 ---Registers a tool for the model. Only available during init.
 ---@param tool jig.Tool

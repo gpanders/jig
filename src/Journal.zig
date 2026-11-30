@@ -125,7 +125,7 @@ pub const Assistant = struct {
         /// Display title overriding the tool name. Null uses the tool name.
         name: ?[]const u8 = null,
         summary: content.Block,
-        expanded: content.Block = .{},
+        body: content.Body = &.{},
     };
 };
 
@@ -141,7 +141,7 @@ pub const ToolResult = struct {
     images: []const tools.Image = &.{},
     /// Result content rendered in the UI.
     summary: content.Block = .{},
-    expanded: content.Block,
+    body: content.Body = &.{},
 };
 
 pub const Selection = struct {
@@ -384,7 +384,7 @@ pub const NestedCall = struct {
     shown: Assistant.Shown,
     is_error: bool,
     summary: content.Block = .{},
-    expanded: content.Block = .{},
+    body: content.Body = &.{},
 };
 
 pub const Record = union(enum) {
@@ -419,7 +419,7 @@ const Node = struct { parent: ?u32, record: Record };
 /// Reads the text of a session file. `arena` owns the result. Drops a last
 /// line that has no line break, because it was cut.
 pub fn read(arena: Allocator, text: []const u8) ParseError!File {
-    return readLines(arena, text, null, null);
+    return readLines(true, arena, text, null, null);
 }
 
 /// Reads the conversation entries on the branch ending at `at` (or the latest
@@ -427,7 +427,7 @@ pub fn read(arena: Allocator, text: []const u8) ParseError!File {
 /// matches what the model sees; otherwise preserves pre-compaction entries and
 /// includes each compaction as a `.summary` entry in place.
 pub fn branchEntries(arena: Allocator, text: []const u8, at: ?u32, context: bool) ParseError![]const Entry {
-    const file = try readLines(arena, text, null, at);
+    const file = try readLines(false, arena, text, null, at);
     var entries: std.ArrayList(Entry) = .empty;
     for (file.path) |record| switch (record) {
         .user => |r| try entries.append(arena, .{ .id = r.id, .message = .{ .user = r.text } }),
@@ -471,7 +471,72 @@ pub fn branchEntries(arena: Allocator, text: []const u8, at: ?u32, context: bool
     return entries.items;
 }
 
-fn readLines(arena: Allocator, text: []const u8, damage: ?*Damage, at: ?u32) ParseError!File {
+const HistoryAssistant = struct {
+    id: u32,
+    parent: ?u32,
+    time: i64 = 0,
+    model: []const u8 = "",
+    text: []const u8 = "",
+    thinking: []const u8 = "",
+    calls: []const Call = &.{},
+    state: ?provider.State = null,
+
+    const Call = struct {
+        id: []const u8,
+        name: []const u8,
+        args: []const u8,
+    };
+
+    fn toAssistant(self: HistoryAssistant, arena: Allocator) Allocator.Error!Assistant {
+        const calls = try arena.alloc(Assistant.Call, self.calls.len);
+        for (calls, self.calls) |*dst, src| dst.* = .{ .id = src.id, .name = src.name, .args = src.args };
+        return .{
+            .id = self.id,
+            .parent = self.parent,
+            .time = self.time,
+            .model = self.model,
+            .text = self.text,
+            .thinking = self.thinking,
+            .calls = calls,
+            .state = self.state,
+        };
+    }
+};
+
+const HistoryToolResult = struct {
+    id: u32,
+    parent: ?u32,
+    time: i64 = 0,
+    call_id: []const u8,
+    is_error: bool = false,
+    text: []const u8,
+    images: []const tools.Image = &.{},
+
+    fn toToolResult(self: HistoryToolResult) ToolResult {
+        return .{
+            .id = self.id,
+            .parent = self.parent,
+            .time = self.time,
+            .call_id = self.call_id,
+            .is_error = self.is_error,
+            .text = self.text,
+            .images = self.images,
+        };
+    }
+};
+
+const HistoryNestedCall = struct {
+    id: u32,
+    parent: ?u32,
+};
+
+fn readLines(
+    comptime include_views: bool,
+    arena: Allocator,
+    text: []const u8,
+    damage: ?*Damage,
+    at: ?u32,
+) ParseError!File {
     var line_number: usize = 0;
     errdefer if (damage) |found| {
         found.line = line_number;
@@ -491,6 +556,48 @@ fn readLines(arena: Allocator, text: []const u8, damage: ?*Damage, at: ?u32) Par
         const kind = try kindOf(arena, line);
         const tag = std.meta.stringToEnum(std.meta.Tag(Record), kind) orelse return error.Invalid;
         const node: Node = switch (tag) {
+            .assistant => if (!include_views) blk: {
+                const raw = try parseLine(HistoryAssistant, arena, line);
+                if (raw.id != nodes.items.len) return error.Invalid;
+                if (raw.parent) |parent| if (parent >= raw.id) return error.Invalid;
+                break :blk .{ .parent = raw.parent, .record = .{ .assistant = try raw.toAssistant(arena) } };
+            } else blk: {
+                const record = try parseLine(Assistant, arena, line);
+                if (record.id != nodes.items.len) return error.Invalid;
+                if (record.parent) |parent| if (parent >= record.id) return error.Invalid;
+                break :blk .{ .parent = record.parent, .record = .{ .assistant = record } };
+            },
+            .tool_result => if (!include_views) blk: {
+                const raw = try parseLine(HistoryToolResult, arena, line);
+                if (raw.id != nodes.items.len) return error.Invalid;
+                if (raw.parent) |parent| if (parent >= raw.id) return error.Invalid;
+                break :blk .{ .parent = raw.parent, .record = .{ .tool_result = raw.toToolResult() } };
+            } else blk: {
+                const record = try parseLine(ToolResult, arena, line);
+                if (record.id != nodes.items.len) return error.Invalid;
+                if (record.parent) |parent| if (parent >= record.id) return error.Invalid;
+                break :blk .{ .parent = record.parent, .record = .{ .tool_result = record } };
+            },
+            .nested_call => if (!include_views) blk: {
+                const raw = try parseLine(HistoryNestedCall, arena, line);
+                if (raw.id != nodes.items.len) return error.Invalid;
+                if (raw.parent) |parent| if (parent >= raw.id) return error.Invalid;
+                break :blk .{ .parent = raw.parent, .record = .{ .nested_call = .{
+                    .id = raw.id,
+                    .parent = raw.parent,
+                    .time = 0,
+                    .call_id = "",
+                    .parent_call_id = "",
+                    .name = "",
+                    .shown = .nothing,
+                    .is_error = false,
+                } } };
+            } else blk: {
+                const record = try parseLine(NestedCall, arena, line);
+                if (record.id != nodes.items.len) return error.Invalid;
+                if (record.parent) |parent| if (parent >= record.id) return error.Invalid;
+                break :blk .{ .parent = record.parent, .record = .{ .nested_call = record } };
+            },
             inline else => |known| node: {
                 const record = try parseLine(@FieldType(Record, @tagName(known)), arena, line);
                 if (record.id != nodes.items.len) {
@@ -597,7 +704,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const file = try readLines(arena, text, damage, null);
+    const file = try readLines(false, arena, text, damage, null);
     try checkLastResults(file.path, damage);
 
     var history: History = .empty;
@@ -950,13 +1057,16 @@ pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8,
     const added_messages = loaded.history.items(.message)[added_start..];
     const added_ids = loaded.history.items(.id)[added_start..];
     for (added_messages, added_ids) |message, expected_id| {
+        const unknown_body = [_]content.Part{.{
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = result_unknown } }} },
+        }};
         const written_id = try self.toolResult(
             message.tool_result.call_id,
             true,
             result_unknown,
             &.{},
             .{ .text = "interrupted" },
-            .{ .text = result_unknown },
+            &unknown_body,
             self.now(),
         );
         std.debug.assert(written_id == expected_id);
@@ -1068,7 +1178,7 @@ pub fn toolResult(
     text: []const u8,
     images: []const tools.Image,
     summary: content.Block,
-    expanded: content.Block,
+    body: content.Body,
     time: i64,
 ) Error!u32 {
     return self.appendRecord(ToolResult{
@@ -1080,7 +1190,7 @@ pub fn toolResult(
         .text = text,
         .images = images,
         .summary = summary,
-        .expanded = expanded,
+        .body = body,
     });
 }
 
@@ -1092,7 +1202,7 @@ pub fn nestedCall(
     shown: Assistant.Shown,
     is_error: bool,
     summary: content.Block,
-    expanded: content.Block,
+    body: content.Body,
     time: i64,
 ) Error!void {
     _ = try self.appendRecord(NestedCall{
@@ -1105,7 +1215,7 @@ pub fn nestedCall(
         .shown = shown,
         .is_error = is_error,
         .summary = summary,
-        .expanded = expanded,
+        .body = body,
     });
 }
 
@@ -1326,7 +1436,18 @@ test "a session that was written loads with the same history, selection and tota
         "content",
         &.{.{ .media_type = "image/png", .data = "iVBO" }},
         .{ .text = "1 line" },
-        .{ .text = "content", .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }} },
+        &.{.{
+            .bundle = .{ .entries = &.{
+                .{ .mime = content.mime_plain, .value = .{ .text = "content" } },
+                .{
+                    .mime = content.mime_segments,
+                    .value = .{ .segments = .{
+                        .text = "content",
+                        .runs = &.{.{ .start = 0, .len = 7, .style = .{ .bold = true } }},
+                    } },
+                },
+            } },
+        }},
         0,
     );
     try journal.changeDir("/elsewhere");
@@ -1587,7 +1708,7 @@ test "dangling tool calls get synthetic error results persisted on reopen" {
     try journal.create(testing.io, tmp.dir, test_id, "/work");
     _ = try journal.user("go", 0);
     _ = try journal.assistant("fake", .{ .text = "", .tool_calls = &calls }, &.{}, 0);
-    _ = try journal.toolResult("call-1", false, "content", &.{}, .{}, .{}, 0);
+    _ = try journal.toolResult("call-1", false, "content", &.{}, .{}, &.{}, 0);
     journal.close();
 
     {
@@ -1779,7 +1900,10 @@ test "opening a session holds at most 4 times the file" {
             .text = "an answer",
             .tool_calls = &.{.{ .id = call_id, .name = "read", .args_json = "{}" }},
         }, &.{}, 0);
-        _ = try journal.toolResult(call_id, false, result, &.{}, .{ .text = "a result" }, .{ .text = result }, 0);
+        const result_body = [_]content.Part{.{
+            .bundle = .{ .entries = &.{.{ .mime = content.mime_plain, .value = .{ .text = result } }} },
+        }};
+        _ = try journal.toolResult(call_id, false, result, &.{}, .{ .text = "a result" }, &result_body, 0);
     }
     const written = try journal.snapshot(testing.allocator);
     defer testing.allocator.free(written);
@@ -1880,10 +2004,22 @@ test "journal snapshot captures written records including UI display metadata" {
             helpers.toolCall("call-3", "read", "{}"),
         },
     }, &.{
-        .{ .view = .{ .name = "Read", .summary = .{ .text = "a file" }, .expanded = .{ .text = "all of it" } } },
+        .{ .view = .{
+            .name = "Read",
+            .summary = .{ .text = "a file" },
+            .body = try content.plainBody(arena, "all of it"),
+        } },
         .nothing,
     }, 0);
-    _ = try journal.toolResult("call-1", true, "no", &.{}, .{ .text = "short" }, .{ .text = "long" }, 0);
+    _ = try journal.toolResult(
+        "call-1",
+        true,
+        "no",
+        &.{},
+        .{ .text = "short" },
+        try content.plainBody(arena, "long"),
+        0,
+    );
     try journal.usage("fake", .{ .input = 9, .output = 1 });
 
     const file = try read(arena, try journal.snapshot(arena));
@@ -1893,12 +2029,12 @@ test "journal snapshot captures written records including UI display metadata" {
     try testing.expectEqualStrings("read", calls[0].name);
     try testing.expectEqualStrings("Read", calls[0].shown.?.view.name.?);
     try testing.expectEqualStrings("a file", calls[0].shown.?.view.summary.text);
-    try testing.expectEqualStrings("all of it", calls[0].shown.?.view.expanded.text);
+    try testing.expectEqualStrings("all of it", calls[0].shown.?.view.body[0].bundle.plain().?);
     try testing.expectEqual(.nothing, calls[1].shown.?);
     try testing.expectEqual(null, calls[2].shown);
     try testing.expect(file.path[3].tool_result.is_error);
     try testing.expectEqualStrings("short", file.path[3].tool_result.summary.text);
-    try testing.expectEqualStrings("long", file.path[3].tool_result.expanded.text);
+    try testing.expectEqualStrings("long", file.path[3].tool_result.body[0].bundle.plain().?);
     try testing.expectEqual(provider.Usage{ .input = 9, .output = 1 }, tokens(file.last_request.?));
 
     // The journal still writes at its end after a snapshot.
@@ -1939,6 +2075,9 @@ test "nested_call records round-trip and do not affect model history or result o
     }, &.{
         .{ .view = .{ .summary = .{ .text = "return 1" } } },
     }, 2);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
     try journal.nestedCall(
         "call-cm/1",
         "call-cm",
@@ -1946,14 +2085,11 @@ test "nested_call records round-trip and do not affect model history or result o
         .{ .view = .{ .summary = .{ .text = "a.txt" } } },
         false,
         .{ .text = "1 line" },
-        .{ .text = "1│ hi" },
+        try content.plainBody(arena, "1│ hi"),
         3,
     );
-    _ = try journal.toolResult("call-cm", false, "hi", &.{}, .{}, .{ .text = "hi" }, 4);
+    _ = try journal.toolResult("call-cm", false, "hi", &.{}, .{}, try content.plainBody(arena, "hi"), 4);
 
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     const bytes = try journal.snapshot(arena);
     const file = try read(arena, bytes);
     try testing.expectEqual(4, file.path.len);
@@ -1963,7 +2099,7 @@ test "nested_call records round-trip and do not affect model history or result o
     try testing.expectEqualStrings("read", nested.name);
     try testing.expectEqualStrings("a.txt", nested.shown.view.summary.text);
     try testing.expectEqualStrings("1 line", nested.summary.text);
-    try testing.expectEqualStrings("1│ hi", nested.expanded.text);
+    try testing.expectEqualStrings("1│ hi", nested.body[0].bundle.plain().?);
 
     var loaded = try parse(testing.allocator, bytes);
     defer loaded.deinit(testing.allocator);
