@@ -2955,7 +2955,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
     defer dir.deinit();
     const file_path = try dir.write("hello.txt", "from nested read\n");
     const script = try arena.print(
-        \\local text, err = tools.read{{ path = "{s}" }}
+        \\local text, err = jig.tools.read{{ path = "{s}" }}
         \\assert(err == nil, tostring(err))
         \\print(text:match("^[^\n]+"))
     , .{file_path});
@@ -3067,13 +3067,13 @@ test "tool visibility filters direct tools and before_request hides removed tool
 
     const lua_args = try std.json.Stringify.valueAlloc(arena, .{
         .script =
-        \\assert(tools.bash == nil)
-        \\assert(tools.cd == nil)
-        \\assert(tools.deferred_tool == nil)
-        \\assert(catalog.describe("bash") == nil)
-        \\assert(catalog.describe("deferred_tool") == nil)
-        \\assert(catalog.describe("cm_tool").description == "Only inside lua.")
-        \\local text, err = tools.cm_tool{}
+        \\assert(jig.tools.bash == nil)
+        \\assert(jig.tools.cd == nil)
+        \\assert(jig.tools.deferred_tool == nil)
+        \\assert(jig.catalog.describe("bash") == nil)
+        \\assert(jig.catalog.describe("deferred_tool") == nil)
+        \\assert(jig.catalog.describe("cm_tool").description == "Only inside lua.")
+        \\local text, err = jig.tools.cm_tool{}
         \\assert(err == nil, tostring(err))
         \\return text
         ,
@@ -3101,11 +3101,11 @@ test "tool visibility filters direct tools and before_request hides removed tool
         if (std.mem.eql(u8, name, "codemode")) cm_desc = desc;
     }
     try testing.expect(cm_desc != null);
-    try testing.expect(std.mem.find(u8, cm_desc.?, "tools.cm_tool") == null);
+    try testing.expect(std.mem.find(u8, cm_desc.?, "jig.tools.cm_tool") == null);
     try testing.expect(std.mem.find(u8, cm_desc.?, "- cm_tool: Only inside lua.") != null);
-    try testing.expect(std.mem.find(u8, cm_desc.?, "tools.deferred_tool") == null);
-    try testing.expect(std.mem.find(u8, cm_desc.?, "tools.bash") == null);
-    try testing.expect(std.mem.find(u8, cm_desc.?, "tools.cd") == null);
+    try testing.expect(std.mem.find(u8, cm_desc.?, "jig.tools.deferred_tool") == null);
+    try testing.expect(std.mem.find(u8, cm_desc.?, "jig.tools.bash") == null);
+    try testing.expect(std.mem.find(u8, cm_desc.?, "jig.tools.cd") == null);
 
     const messages = harness.request(1).messages;
     try testing.expect(std.mem.find(u8, messages[2].tool_result.text, "not") != null);
@@ -3135,10 +3135,10 @@ test "codemode tool description in provider request includes LuaLS types for off
     const desc = cm_desc.?;
     try testing.expect(std.mem.find(u8, desc, "45s wall time") != null);
     try testing.expect(std.mem.find(u8, desc, "80 tool calls") != null);
-    try testing.expect(std.mem.find(u8, desc, "function tools.read(args) end") != null);
-    try testing.expect(std.mem.find(u8, desc, "function tools.bash(args) end") != null);
-    try testing.expect(std.mem.find(u8, desc, "tools.codemode") == null);
-    try testing.expect(std.mem.find(u8, desc, "tools.cd") == null);
+    try testing.expect(std.mem.find(u8, desc, "function jig.tools.read(args) end") != null);
+    try testing.expect(std.mem.find(u8, desc, "function jig.tools.bash(args) end") != null);
+    try testing.expect(std.mem.find(u8, desc, "jig.tools.codemode") == null);
+    try testing.expect(std.mem.find(u8, desc, "jig.tools.cd") == null);
 }
 test "a UI gets the transcript of an agent only while it subscribes, after a replay" {
     const journal = try testing.allocator.create(Journal);

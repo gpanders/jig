@@ -103,26 +103,26 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
         "Run a Lua 5.5 script in a fresh sandboxed VM. Only `print` and `io.write` output plus non-nil return " ++
             "values are returned.\n" ++
             "Available: `string`, `table`, `math`, `utf8`, `coroutine`, `print`, `io.write`, text-only `load`, " ++
-            "`tools`, `parallel`, `catalog`. No `os`, file `io`, `require`, or `debug`.\n" ++
-            "Call tools with `local text, err, details = tools.<name>(args)`. Run calls concurrently with " ++
-            "`local results, errors = parallel(f1, f2, ...)` (up to 16 at once).\n" ++
-            "Discover unlisted tools with `catalog.search`, `catalog.describe`, and `catalog.list`.\n" ++
+            "`jig`. No `os`, file `io`, `require`, or `debug`.\n" ++
+            "Call tools with `local text, err, details = jig.tools.<name>(args)`. Run calls concurrently with " ++
+            "`local results, errors = jig.parallel(f1, f2, ...)` (up to 16 at once).\n" ++
+            "Discover unlisted tools with `jig.catalog.search`, `jig.catalog.describe`, and `jig.catalog.list`.\n" ++
             "Limits: {s} wall time, {s} memory, {d} tool calls, {s} / {d} lines output.\n\n" ++
             "```lua\n" ++
             "---@param ... fun(): any\n" ++
             "---@return table results, table errors\n" ++
-            "function parallel(...) end\n" ++
+            "function jig.parallel(...) end\n" ++
             "---@param query string\n" ++
             "---@param opts? {{ limit?: integer, prefix?: string }}\n" ++
             "---@return {{ name: string, description: string, signature: string }}[]\n" ++
-            "function catalog.search(query, opts) end\n" ++
+            "function jig.catalog.search(query, opts) end\n" ++
             "---@param name string\n" ++
             "---@return {{ name: string, description: string, signature: string, parameters: table, " ++
             "read_only: boolean }}?\n" ++
-            "function catalog.describe(name) end\n" ++
+            "function jig.catalog.describe(name) end\n" ++
             "---@param prefix? string\n" ++
             "---@return {{ name: string, description: string }}[]\n" ++
-            "function catalog.list(prefix) end\n",
+            "function jig.catalog.list(prefix) end\n",
         .{ timeout_text, mem_text, limits.calls, out_text, limits.output_lines },
     );
 
@@ -172,7 +172,8 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
         }.lessThan);
         try out.appendSlice(
             arena,
-            "\n\nAdditional tools available via `tools` (use `catalog.search` or `catalog.list` before calling):\n",
+            "\n\nAdditional tools available via `jig.tools` (use `jig.catalog.search` or `jig.catalog.list` " ++
+                "before calling):\n",
         );
         var buf: [max_doc_summary_bytes + 3]u8 = undefined;
         for (unlisted.items) |entry| {
@@ -212,9 +213,9 @@ fn appendToolSignature(
     }
     try out.appendSlice(arena, "---@return string? text, string? err, table? details\n");
     if (isLuaIdentifier(name)) {
-        try out.print(arena, "function tools.{s}(args) end\n", .{name});
+        try out.print(arena, "function jig.tools.{s}(args) end\n", .{name});
     } else {
-        try out.appendSlice(arena, "tools[");
+        try out.appendSlice(arena, "jig.tools[");
         try writeQuoted(arena, name, out);
         try out.appendSlice(arena, "] = function(args) end\n");
     }
@@ -428,6 +429,8 @@ const Runner = struct {
         lua.c.lua_setfield(state, -2, "write");
         lua.c.lua_setglobal(state, "io");
 
+        lua.c.lua_createtable(state, 0, 3);
+
         lua.c.lua_createtable(state, 0, @intCast(self.offered_tools.len));
         for (self.offered_tools) |tool| {
             lua.pushString(state, tool.name);
@@ -436,7 +439,7 @@ const Runner = struct {
             lua.c.lua_pushcclosure(state, luaToolCall, 2);
             lua.c.lua_rawset(state, -3);
         }
-        lua.c.lua_setglobal(state, "tools");
+        lua.c.lua_setfield(state, -2, "tools");
 
         lua.c.lua_createtable(state, 0, 3);
         lua.c.lua_pushlightuserdata(state, self);
@@ -448,14 +451,14 @@ const Runner = struct {
         lua.c.lua_pushlightuserdata(state, self);
         lua.c.lua_pushcclosure(state, luaCatalogList, 1);
         lua.c.lua_setfield(state, -2, "list");
-        lua.c.lua_setglobal(state, "catalog");
+        lua.c.lua_setfield(state, -2, "catalog");
 
         const parallel_src =
             \\local tool_tag, batch_tag, run_batch = ...
             \\local select, type, error, tostring = select, type, error, tostring
             \\local unpack = table.unpack
             \\local create, resume, status = coroutine.create, coroutine.resume, coroutine.status
-            \\function parallel(...)
+            \\return function(...)
             \\  local n = select("#", ...)
             \\  local results, errors = {}, {}
             \\  if n == 0 then return results, errors end
@@ -464,7 +467,7 @@ const Runner = struct {
             \\  for i = 1, n do
             \\    local fn = select(i, ...)
             \\    if type(fn) ~= "function" then
-            \\      error("parallel expects function arguments", 2)
+            \\      error("jig.parallel expects function arguments", 2)
             \\    end
             \\    coros[i] = create(fn)
             \\    pending[i] = { args = {}, n = 0 }
@@ -486,9 +489,9 @@ const Runner = struct {
             \\          batch[k] = { b, c }
             \\          batch_idx[k] = i
             \\        elseif a == batch_tag then
-            \\          errors[i] = "parallel() cannot be nested"
+            \\          errors[i] = "jig.parallel() cannot be nested"
             \\        else
-            \\          errors[i] = "cannot yield inside parallel"
+            \\          errors[i] = "cannot yield inside jig.parallel"
             \\        end
             \\      end
             \\    end
@@ -508,7 +511,10 @@ const Runner = struct {
         lua.c.lua_pushlightuserdata(state, &tool_call_tag);
         lua.c.lua_pushlightuserdata(state, &batch_call_tag);
         lua.c.lua_pushcclosure(state, luaBatchCall, 0);
-        lua.c.lua_callk(state, 3, 0, 0, null);
+        lua.c.lua_callk(state, 3, 1, 0, null);
+        lua.c.lua_setfield(state, -2, "parallel");
+
+        lua.c.lua_setglobal(state, "jig");
     }
 
     fn luaBatchCall(raw: ?lua.State) callconv(.c) c_int {
@@ -693,7 +699,7 @@ const Runner = struct {
         const has_prefix = lua.c.lua_gettop(state) >= 1 and lua.c.lua_type(state, 1) != lua.c.LUA_TNIL;
         const prefix: []const u8 = if (has_prefix) blk: {
             if (lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) {
-                return lua.raise(state, "catalog.list expects an optional string prefix", .{});
+                return lua.raise(state, "jig.catalog.list expects an optional string prefix", .{});
             }
             break :blk lua.string(state, 1).?;
         } else "";
@@ -721,7 +727,7 @@ const Runner = struct {
         const self = fromUpvalue(state);
         if (lua.c.lua_checkstack(state, 8) == 0) return lua.raise(state, "not enough stack space", .{});
         if (lua.c.lua_gettop(state) < 1 or lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) {
-            return lua.raise(state, "catalog.describe expects a tool name string", .{});
+            return lua.raise(state, "jig.catalog.describe expects a tool name string", .{});
         }
         const name = lua.string(state, 1).?;
         const tool = self.findOffered(name) orelse {
@@ -760,7 +766,7 @@ const Runner = struct {
         const self = fromUpvalue(state);
         if (lua.c.lua_checkstack(state, 8) == 0) return lua.raise(state, "not enough stack space", .{});
         if (lua.c.lua_gettop(state) < 1 or lua.c.lua_type(state, 1) != lua.c.LUA_TSTRING) {
-            return lua.raise(state, "catalog.search expects a query string", .{});
+            return lua.raise(state, "jig.catalog.search expects a query string", .{});
         }
         const query = lua.string(state, 1).?;
 
@@ -768,14 +774,14 @@ const Runner = struct {
         var prefix: []const u8 = "";
         if (lua.c.lua_gettop(state) >= 2 and lua.c.lua_type(state, 2) != lua.c.LUA_TNIL) {
             if (lua.c.lua_type(state, 2) != lua.c.LUA_TTABLE) {
-                return lua.raise(state, "catalog.search options must be a table", .{});
+                return lua.raise(state, "jig.catalog.search options must be a table", .{});
             }
             const limit_kind = lua.c.lua_getfield(state, 2, "limit");
             if (limit_kind != lua.c.LUA_TNIL) {
                 var is_int: c_int = 0;
                 const val = lua.c.lua_tointegerx(state, -1, &is_int);
                 if (is_int == 0 or val < 1) {
-                    return lua.raise(state, "catalog.search limit must be a positive integer", .{});
+                    return lua.raise(state, "jig.catalog.search limit must be a positive integer", .{});
                 }
                 limit = @min(@as(usize, @intCast(val)), max_search_limit);
             }
@@ -784,7 +790,7 @@ const Runner = struct {
             const prefix_kind = lua.c.lua_getfield(state, 2, "prefix");
             if (prefix_kind != lua.c.LUA_TNIL) {
                 if (prefix_kind != lua.c.LUA_TSTRING) {
-                    return lua.raise(state, "catalog.search prefix must be a string", .{});
+                    return lua.raise(state, "jig.catalog.search prefix must be a string", .{});
                 }
                 prefix = lua.string(state, -1).?;
             }
@@ -1978,13 +1984,14 @@ test "lua tool calls agent tools, supports pcall and non-identifier names, and e
     ctx.tools = .{ .registry = &registry };
 
     const script = try dir.arena().print(
-        \\assert(tools.codemode == nil, "codemode must not be exposed")
-        \\local text, err, details = tools.read{{ path = "{s}", limit = 1 }}
+        \\assert(tools == nil and parallel == nil and catalog == nil)
+        \\assert(jig.tools.codemode == nil, "codemode must not be exposed")
+        \\local text, err, details = jig.tools.read{{ path = "{s}", limit = 1 }}
         \\assert(err == nil, tostring(err))
         \\assert(type(details) == "table", "expected details table")
         \\print(text:match("^[^\n]+"))
         \\local ok, dtext, derr, ddet = pcall(function()
-        \\  return tools["dash-tool"]{{ n = 3 }}
+        \\  return jig.tools["dash-tool"]{{ n = 3 }}
         \\end)
         \\assert(ok and derr == nil and ddet.ok == true)
         \\print(dtext)
@@ -2023,10 +2030,10 @@ test "lua tool runs nested calls through tool_call and tool_result hooks" {
     ctx.tools = .{ .registry = &registry };
 
     const script = try dir.arena().print(
-        \\local wtext, werr = tools.write{{ path = "x.txt", content = "no" }}
+        \\local wtext, werr = jig.tools.write{{ path = "x.txt", content = "no" }}
         \\assert(wtext == nil, "blocked write must return nil text")
         \\print("write_err=" .. werr)
-        \\local rtext, rerr = tools.read{{ path = "{s}" }}
+        \\local rtext, rerr = jig.tools.read{{ path = "{s}" }}
         \\assert(rerr == nil, tostring(rerr))
         \\io.write(rtext)
     , .{path});
@@ -2054,7 +2061,7 @@ test "lua tool enforces sandbox policy on nested tool calls" {
     try testing.expect(direct.is_error);
 
     const script = try dir.arena().print(
-        \\local text, err = tools.read{{ path = "{s}" }}
+        \\local text, err = jig.tools.read{{ path = "{s}" }}
         \\assert(text == nil)
         \\return err
     , .{secret});
@@ -2071,7 +2078,7 @@ test "lua tool rejects tool calls inside a C callback with a clear error" {
     const script = try dir.arena().print(
         \\local items = {{ 2, 1 }}
         \\table.sort(items, function(a, b)
-        \\  tools.read{{ path = "{s}" }}
+        \\  jig.tools.read{{ path = "{s}" }}
         \\  return a < b
         \\end)
     , .{path});
@@ -2111,13 +2118,13 @@ test "lua tool enforces visibility, blocks forged tool yields, and survives manu
 
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
-        \\assert(tools.codemode == nil)
-        \\assert(tools.cd == nil)
-        \\assert(tools.hidden_later == nil)
-        \\local cm_text, cm_err = tools.cm_only{}
+        \\assert(jig.tools.codemode == nil)
+        \\assert(jig.tools.cd == nil)
+        \\assert(jig.tools.hidden_later == nil)
+        \\local cm_text, cm_err = jig.tools.cm_only{}
         \\assert(cm_text == "ok" and cm_err == nil)
         \\
-        \\local co = coroutine.create(function() return tools.cm_only{} end)
+        \\local co = coroutine.create(function() return jig.tools.cm_only{} end)
         \\local ok, tag = coroutine.resume(co)
         \\assert(ok and tag ~= nil)
         \\local r_ok, r1, r2, r3 = coroutine.resume(co)
@@ -2145,17 +2152,17 @@ test "lua tool parallel handles malformed forged batch yields, shadowed globals,
         \\type = nil
         \\coroutine = nil
         \\table = nil
-        \\local results, errors = parallel(
+        \\local results, errors = jig.parallel(
         \\  function()
-        \\    local t = tools.read{{ path = "{s}" }}
+        \\    local t = jig.tools.read{{ path = "{s}" }}
         \\    return t
         \\  end,
         \\  function()
-        \\    return parallel(function() return tools.read{{ path = "{s}" }} end)
+        \\    return jig.parallel(function() return jig.tools.read{{ path = "{s}" }} end)
         \\  end
         \\)
         \\assert(results[1]:find("hello", 1, true))
-        \\assert(errors[2] == "parallel() cannot be nested")
+        \\assert(errors[2] == "jig.parallel() cannot be nested")
         \\return "ok"
     , .{ path, path });
     const res = dir.call("codemode", .{ .script = nested_and_shadow });
@@ -2165,7 +2172,7 @@ test "lua tool parallel handles malformed forged batch yields, shadowed globals,
     const forged_batch = dir.call("codemode", .{
         .script =
         \\local co = coroutine.create(function()
-        \\  return parallel(function() return tools.read{ path = "x" } end)
+        \\  return jig.parallel(function() return jig.tools.read{ path = "x" } end)
         \\end)
         \\local ok, batch_tag = coroutine.resume(co)
         \\assert(ok and batch_tag ~= nil)
@@ -2209,19 +2216,19 @@ test "lua tool parallel runs read-only calls concurrently and preserves result o
     ctx.tools = .{ .registry = &registry };
 
     const script =
-        \\local results, errors = parallel(
+        \\local results, errors = jig.parallel(
         \\  function()
-        \\    local t, err = tools.slow_read{ id = 1 }
+        \\    local t, err = jig.tools.slow_read{ id = 1 }
         \\    assert(err == nil, tostring(err))
         \\    return "first:" .. t
         \\  end,
         \\  function()
-        \\    local t, err = tools.slow_read{ id = 2 }
+        \\    local t, err = jig.tools.slow_read{ id = 2 }
         \\    assert(err == nil, tostring(err))
         \\    return "second:" .. t
         \\  end,
         \\  function()
-        \\    local t, err = tools.slow_read{ id = 3 }
+        \\    local t, err = jig.tools.slow_read{ id = 3 }
         \\    assert(err == nil, tostring(err))
         \\    return "third:" .. t
         \\  end
@@ -2247,17 +2254,17 @@ test "lua tool parallel isolates function errors and supports multi-step functio
     const p2 = try dir.write("two.txt", "beta\n");
 
     const script = try dir.arena().print(
-        \\local results, errors = parallel(
+        \\local results, errors = jig.parallel(
         \\  function()
-        \\    local a = assert(tools.read{{ path = "{s}" }})
-        \\    local b = assert(tools.read{{ path = "{s}" }})
+        \\    local a = assert(jig.tools.read{{ path = "{s}" }})
+        \\    local b = assert(jig.tools.read{{ path = "{s}" }})
         \\    return a:match("alpha") .. "+" .. b:match("beta")
         \\  end,
         \\  function()
         \\    error("middle failed")
         \\  end,
         \\  function()
-        \\    local b = assert(tools.read{{ path = "{s}" }})
+        \\    local b = assert(jig.tools.read{{ path = "{s}" }})
         \\    return b:match("beta")
         \\  end
         \\)
@@ -2310,9 +2317,9 @@ test "lua tool parallel runs mutating tools concurrently" {
     ctx.tools = .{ .registry = &registry };
 
     const script =
-        \\local r, e = parallel(
-        \\  function() return assert(tools.mutate_a{}) end,
-        \\  function() return assert(tools.mutate_b{}) end
+        \\local r, e = jig.parallel(
+        \\  function() return assert(jig.tools.mutate_a{}) end,
+        \\  function() return assert(jig.tools.mutate_b{}) end
         \\)
         \\assert(e[1] == nil and e[2] == nil)
         \\return r[1] .. "," .. r[2]
@@ -2449,10 +2456,10 @@ test "lua tool fails nested calls past the per-script call limit while letting t
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\for i = 1, 3 do
-        \\  local ok, err = tools.ping{}
+        \\  local ok, err = jig.tools.ping{}
         \\  assert(ok == "ok" and err == nil)
         \\end
-        \\local text, err = tools.ping{}
+        \\local text, err = jig.tools.ping{}
         \\assert(text == nil, "call 4 must fail")
         \\return err
         ,
@@ -2509,7 +2516,7 @@ test "lua tool stops a script waiting on a slow tool call when Esc aborts or tim
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\print("waiting")
-        \\tools.hang{}
+        \\jig.tools.hang{}
         \\print("unreachable")
         ,
     }, .{});
@@ -2642,10 +2649,10 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     });
 
     const desc = try describe(arena, offered, .{});
-    try testing.expect(std.mem.find(u8, desc, "parallel") != null);
-    try testing.expect(std.mem.find(u8, desc, "catalog.search") != null);
-    try testing.expect(std.mem.find(u8, desc, "catalog.describe") != null);
-    try testing.expect(std.mem.find(u8, desc, "catalog.list") != null);
+    try testing.expect(std.mem.find(u8, desc, "jig.parallel") != null);
+    try testing.expect(std.mem.find(u8, desc, "jig.catalog.search") != null);
+    try testing.expect(std.mem.find(u8, desc, "jig.catalog.describe") != null);
+    try testing.expect(std.mem.find(u8, desc, "jig.catalog.list") != null);
     try testing.expect(std.mem.find(u8, desc, "120s") != null);
     try testing.expect(
         std.mem.find(
@@ -2653,7 +2660,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
             desc,
             "---@param args { query: string, limit?: number, mode: \"fast\"|\"exact\" }\n" ++
                 "---@return string? text, string? err, table? details\n" ++
-                "function tools.search(args) end",
+                "function jig.tools.search(args) end",
         ) != null,
     );
     try testing.expect(
@@ -2662,25 +2669,25 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
             desc,
             "---@param args? table\n" ++
                 "---@return string? text, string? err, table? details\n" ++
-                "function tools.complex(args) end",
+                "function jig.tools.complex(args) end",
         ) != null,
     );
     try testing.expect(
-        std.mem.find(u8, desc, "tools[\"dash-tool\"] = function(args) end") != null,
+        std.mem.find(u8, desc, "jig.tools[\"dash-tool\"] = function(args) end") != null,
     );
     try testing.expect(std.mem.find(u8, desc, "---Search items.") == null);
     // Code-mode-only tools are summarized instead of inlined as LuaLS stubs.
-    try testing.expect(std.mem.find(u8, desc, "function tools.cm_only") == null);
-    try testing.expect(std.mem.find(u8, desc, "tools.docs__search") == null);
-    try testing.expect(std.mem.find(u8, desc, "tools.tickets__get") == null);
+    try testing.expect(std.mem.find(u8, desc, "function jig.tools.cm_only") == null);
+    try testing.expect(std.mem.find(u8, desc, "jig.tools.docs__search") == null);
+    try testing.expect(std.mem.find(u8, desc, "jig.tools.tickets__get") == null);
     try testing.expect(std.mem.find(u8, desc, "- cm_only: Code mode only. Second line.") != null);
     try testing.expect(std.mem.find(u8, desc, "Second paragraph.") == null);
     try testing.expect(std.mem.find(u8, desc, "- docs (2 tools): Product documentation for all teams.") != null);
     try testing.expect(std.mem.find(u8, desc, "Extra paragraph.") == null);
     try testing.expect(std.mem.find(u8, desc, "- tickets (1 tool)") != null);
     try testing.expect(std.mem.find(u8, desc, "```ts") == null);
-    try testing.expect(std.mem.find(u8, desc, "tools.later") == null);
-    try testing.expect(std.mem.find(u8, desc, "tools.codemode") == null);
+    try testing.expect(std.mem.find(u8, desc, "jig.tools.later") == null);
+    try testing.expect(std.mem.find(u8, desc, "jig.tools.codemode") == null);
 
     // Many codemode tools under one namespace stay compact.
     var many: tools.Set = .empty;
@@ -2709,11 +2716,17 @@ test "lua tool description lists code-mode-eligible built-in tools and stays com
 
     const offered = try tools.definitionsOf(arena, &tools.builtin);
     const desc = try describe(arena, offered, .{});
-    for ([_][]const u8{ "tools.read", "tools.write", "tools.edit", "tools.bash", "tools.job" }) |name| {
+    for ([_][]const u8{
+        "jig.tools.read",
+        "jig.tools.write",
+        "jig.tools.edit",
+        "jig.tools.bash",
+        "jig.tools.job",
+    }) |name| {
         try testing.expect(std.mem.find(u8, desc, name) != null);
     }
-    try testing.expect(std.mem.find(u8, desc, "tools.codemode") == null);
-    try testing.expect(std.mem.find(u8, desc, "tools.cd") == null);
+    try testing.expect(std.mem.find(u8, desc, "jig.tools.codemode") == null);
+    try testing.expect(std.mem.find(u8, desc, "jig.tools.cd") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
     // Keep prompt cost small (< 550 tokens ~= 2200 bytes for the default tool set).
     try testing.expect(desc.len < 2200);
@@ -2785,8 +2798,8 @@ test "catalog discovers, describes, lists, and filters code-mode tools" {
     ctx.tools = .{ .registry = &registry, .allows = Handlers.allow };
 
     const script =
-        \\-- catalog.list returns sorted callable tools and excludes direct, deferred, and disallowed tools.
-        \\local all = catalog.list()
+        \\-- jig.catalog.list returns sorted callable tools and excludes direct, deferred, and disallowed tools.
+        \\local all = jig.catalog.list()
         \\local seen = {}
         \\for i, item in ipairs(all) do
         \\  if i > 1 then assert(all[i - 1].name < item.name) end
@@ -2800,49 +2813,49 @@ test "catalog discovers, describes, lists, and filters code-mode tools" {
         \\assert(seen["deferred_only"] == nil)
         \\assert(seen["blocked_tool"] == nil)
         \\
-        \\-- catalog.list(prefix) filters by prefix.
-        \\local tracker_only = catalog.list("tracker")
+        \\-- jig.catalog.list(prefix) filters by prefix.
+        \\local tracker_only = jig.catalog.list("tracker")
         \\assert(#tracker_only == 2)
         \\assert(tracker_only[1].name == "tracker__get_ticket")
         \\assert(tracker_only[2].name == "tracker__update_ticket")
-        \\local exact_prefix = catalog.list("docs__")
+        \\local exact_prefix = jig.catalog.list("docs__")
         \\assert(#exact_prefix == 1 and exact_prefix[1].name == "docs__search")
         \\
-        \\-- catalog.search ranks matching tools and supports prefix and limit.
-        \\local hits = catalog.search("get ticket")
+        \\-- jig.catalog.search ranks matching tools and supports prefix and limit.
+        \\local hits = jig.catalog.search("get ticket")
         \\assert(#hits >= 2)
         \\assert(hits[1].name == "tracker__get_ticket")
         \\assert(hits[1].description == "Fetch one issue ticket by ID.")
         \\assert(hits[1].signature:find("id: string") ~= nil)
-        \\local limited = catalog.search("ticket", { limit = 1, prefix = "tracker__" })
+        \\local limited = jig.catalog.search("ticket", { limit = 1, prefix = "tracker__" })
         \\assert(#limited == 1 and limited[1].name == "tracker__get_ticket")
-        \\assert(#catalog.search("   ") == 0)
-        \\assert(#catalog.search("deferred") == 0)
-        \\assert(#catalog.search("blocked") == 0)
+        \\assert(#jig.catalog.search("   ") == 0)
+        \\assert(#jig.catalog.search("deferred") == 0)
+        \\assert(#jig.catalog.search("blocked") == 0)
         \\
-        \\-- catalog.describe returns full metadata, LuaLS signature, and decoded JSON Schema.
-        \\local info = catalog.describe("tracker__get_ticket")
+        \\-- jig.catalog.describe returns full metadata, LuaLS signature, and decoded JSON Schema.
+        \\local info = jig.catalog.describe("tracker__get_ticket")
         \\assert(info ~= nil)
         \\assert(info.name == "tracker__get_ticket")
         \\assert(info.description == "Fetch one issue ticket by ID.\n\nReturns full metadata.")
         \\assert(info.read_only == true)
-        \\assert(info.signature:find("function tools.tracker__get_ticket") ~= nil)
+        \\assert(info.signature:find("function jig.tools.tracker__get_ticket") ~= nil)
         \\assert(info.parameters.properties.id.type == "string")
         \\assert(info.parameters.required[1] == "id")
-        \\assert(catalog.describe("tracker__update_ticket").read_only == false)
-        \\assert(catalog.describe("cd") == nil)
-        \\assert(catalog.describe("deferred_only") == nil)
-        \\assert(catalog.describe("blocked_tool") == nil)
-        \\assert(catalog.describe("missing") == nil)
+        \\assert(jig.catalog.describe("tracker__update_ticket").read_only == false)
+        \\assert(jig.catalog.describe("cd") == nil)
+        \\assert(jig.catalog.describe("deferred_only") == nil)
+        \\assert(jig.catalog.describe("blocked_tool") == nil)
+        \\assert(jig.catalog.describe("missing") == nil)
         \\
         \\-- Invalid arguments fail cleanly under pcall.
-        \\assert(not pcall(catalog.search, 123))
-        \\assert(not pcall(catalog.search, "x", "bad"))
-        \\assert(not pcall(catalog.describe, nil))
-        \\assert(not pcall(catalog.list, 42))
+        \\assert(not pcall(jig.catalog.search, 123))
+        \\assert(not pcall(jig.catalog.search, "x", "bad"))
+        \\assert(not pcall(jig.catalog.describe, nil))
+        \\assert(not pcall(jig.catalog.list, 42))
         \\
         \\-- Discovered tool can be called directly in the same script.
-        \\local text, err = tools[hits[1].name]({ id = "T-42" })
+        \\local text, err = jig.tools[hits[1].name]({ id = "T-42" })
         \\assert(err == nil)
         \\return text
     ;
