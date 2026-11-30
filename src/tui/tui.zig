@@ -3842,6 +3842,19 @@ test "ctrl o cycles the tools display, which starts at the tools option" {
     try testing.expectEqual(.expanded, tui.transcript.tools);
 }
 
+test "the divider option sets the pause before a prompt's rule, and 0 turns rules off" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try testing.expectEqual(900 * std.time.ms_per_s, tui.view.look.divider_ms);
+    try harness.setOptions("{\"divider\":60}");
+    try testing.expectEqual(60 * std.time.ms_per_s, tui.view.look.divider_ms);
+    try harness.setOptions("{\"divider\":0}");
+    try testing.expectEqual(0, tui.view.look.divider_ms);
+}
+
 test "set_view sets the thinking and tools display, also while a dialog is open" {
     var harness: Harness = undefined;
     try harness.init();

@@ -47,6 +47,9 @@ pub const Options = struct {
     thinking: transcripts.ThinkingDisplay = .hidden,
     /// How tool calls show when the UI attaches.
     tools: transcripts.ToolsDisplay = .coalesced,
+    /// A prompt that comes more than this many seconds after the latest
+    /// time above it has a rule with its time. 0 shows no rules.
+    divider: u32 = 900,
     /// Rows below the editor. Null falls back to `default_footer`.
     footer: ?[]const Row = default_footer,
     /// Editor borders. Null falls back to `default_editor`.
@@ -352,6 +355,9 @@ pub const Look = struct {
     running: struct { text: []const u8, interval_ms: u16, style: vaxis.Style },
     cursor: vaxis.Cell.CursorShape,
     open_call_rows: u16,
+    /// The pause before a prompt that shows a rule, in milliseconds. 0
+    /// shows none.
+    divider_ms: i64,
 
     pub const default: Look = of(.{}, &themes.default);
 
@@ -373,6 +379,7 @@ pub const Look = struct {
             },
             .cursor = options.cursor.shape(),
             .open_call_rows = options.open_call_rows,
+            .divider_ms = @as(i64, options.divider) * std.time.ms_per_s,
         };
     }
 
@@ -386,7 +393,8 @@ pub const Look = struct {
             a.running.interval_ms == b.running.interval_ms and
             a.running.style.eql(b.running.style) and
             a.cursor == b.cursor and
-            a.open_call_rows == b.open_call_rows;
+            a.open_call_rows == b.open_call_rows and
+            a.divider_ms == b.divider_ms;
     }
 
     pub fn clone(self: Look, arena: std.mem.Allocator) std.mem.Allocator.Error!Look {
@@ -403,6 +411,7 @@ pub const Look = struct {
             },
             .cursor = self.cursor,
             .open_call_rows = self.open_call_rows,
+            .divider_ms = self.divider_ms,
         };
     }
 

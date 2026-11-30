@@ -564,6 +564,7 @@ pub const View = struct {
         builder.whole = true;
         builder.places = try self.builder.transcript.places(arena);
         builder.sources = how == .source;
+        builder.dividers = &.{};
         const source = builder.source().builder;
         const placed = try arena.alloc(selections.Placed, high - low + 1);
         var row: i32 = 0;
@@ -715,6 +716,12 @@ pub const View = struct {
         self.builder.memo = &self.memo;
         self.builder.look = &self.look;
         self.builder.places = try transcript.places(arena);
+        self.builder.dividers = try transcript_view.dividers(
+            arena,
+            transcript,
+            self.look.divider_ms,
+            self.builder.zone,
+        );
         self.prompt.cursor = self.look.cursor;
         self.builder.now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
         const count: u32 = @intCast(self.builder.transcript.items.items.len);

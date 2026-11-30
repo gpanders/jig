@@ -2648,6 +2648,7 @@ test {
     _ = @import("testing.zig");
     _ = @import("tools.zig");
     _ = @import("tui/transcript.zig");
+    _ = @import("tui/local_time.zig");
     _ = @import("trace.zig");
     _ = @import("tui/markdown.zig");
     _ = @import("tui/source.zig");

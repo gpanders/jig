@@ -18,6 +18,7 @@ const view_theme = @import("theme.zig");
 const Theme = view_theme.Theme;
 const theme: *const Theme = &view_theme.default;
 const Look = @import("../options.zig").Look;
+const local_time = @import("../local_time.zig");
 
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
@@ -36,6 +37,9 @@ pub const Builder = struct {
     whole: bool = false,
     /// Whether rendered text keeps its source, for a selection to copy.
     sources: bool = false,
+    /// The rule above each item, by index. An item past the end has none.
+    dividers: []const ?Divider = &.{},
+    zone: local_time.Zone = local_time.local,
 
     pub fn source(self: *const Builder) vxfw.ScrollView.Source {
         return .{ .builder = .{ .userdata = self, .buildFn = build } };
@@ -57,6 +61,8 @@ pub const Builder = struct {
             .look = self.look,
             .whole = self.whole,
             .sources = self.sources,
+            .divider = if (index < self.dividers.len) self.dividers[index] else null,
+            .zone = self.zone,
         };
         return item.widget();
     }
@@ -78,6 +84,49 @@ pub const Builder = struct {
         return self.placeOf(index).hidden or self.transcript.hides(self.transcript.items.items[index]);
     }
 };
+
+/// A rule above a prompt that came after a pause.
+pub const Divider = struct {
+    /// The prompt's time, in Unix milliseconds.
+    time: i64,
+    /// Whether the day changed since the latest time above the prompt.
+    new_day: bool,
+};
+
+/// The rule above each item, by index. A prompt gets one when it came more
+/// than `gap_ms` after the latest time above it. A `gap_ms` of 0 gives none.
+pub fn dividers(
+    arena: std.mem.Allocator,
+    transcript: *const transcripts.Transcript,
+    gap_ms: i64,
+    zone: local_time.Zone,
+) std.mem.Allocator.Error![]const ?Divider {
+    const items = transcript.items.items;
+    const out = try arena.alloc(?Divider, items.len);
+    @memset(out, null);
+    if (gap_ms <= 0) return out;
+    var latest: ?i64 = null;
+    for (items, out) |item, *divider| {
+        const time = timeOf(item) orelse continue;
+        if (item == .user) if (latest) |last| if (time - last > gap_ms) {
+            divider.* = .{ .time = time, .new_day = !zone(last).sameDay(zone(time)) };
+        };
+        latest = @max(latest orelse time, time);
+    }
+    return out;
+}
+
+/// The latest time of `item`, in Unix milliseconds. Null when it has none.
+fn timeOf(item: transcripts.Transcript.Item) ?i64 {
+    const time = switch (item) {
+        .user => |prompt| prompt.time,
+        .assistant => |reply| reply.time,
+        .thinking => |thinking| thinking.time,
+        .tool => |tool| tool.ended_ms orelse tool.started_ms orelse 0,
+        .notice, .event => 0,
+    };
+    return if (time > 0) time else null;
+}
 
 /// The inputs of the surface of `item`.
 fn keyOf(
@@ -240,6 +289,8 @@ const Item = struct {
     /// Whether an open call shows all of its body.
     whole: bool = false,
     sources: bool = false,
+    divider: ?Divider = null,
+    zone: local_time.Zone = local_time.local,
 
     fn item(self: *const Item) transcripts.Transcript.Item {
         return self.transcript.items.items[self.index];
@@ -407,7 +458,39 @@ const Item = struct {
             key.depth = self.place.depth;
             break :surface try memo.memoize(.{ .item = self.index }, key, ctx, width, self);
         } else try self.layout(ctx, width, null);
-        return self.withSpinner(ctx.arena, surface);
+        return self.withDivider(ctx.arena, try self.withSpinner(ctx.arena, surface));
+    }
+
+    /// The surface with the rule of `divider` over its separator row. It
+    /// goes over the surface, so the item is not laid out again.
+    fn withDivider(
+        self: *const Item,
+        arena: std.mem.Allocator,
+        surface: vxfw.Surface,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const divider = self.divider orelse return surface;
+        if (!self.separator or surface.size.height == 0) return surface;
+        const time = self.zone(divider.time);
+        // The cells point into the label until the frame ends.
+        const label = if (divider.new_day)
+            try arena.print(" {d:0>4}-{d:0>2}-{d:0>2} {d:0>2}:{d:0>2} ", .{
+                time.year, time.month, time.day, time.hour, time.minute,
+            })
+        else
+            try arena.print(" {d:0>2}:{d:0>2} ", .{ time.hour, time.minute });
+        const width = surface.size.width;
+        const rule = try vxfw.Surface.init(arena, self.widget(), .{ .width = width, .height = 1 });
+        const style = theme.role(.muted);
+        const lead = 2;
+        for (0..width) |col| {
+            const at = col -| lead;
+            const grapheme = if (col >= lead and at < label.len) label[at..][0..1] else "\u{2500}";
+            rule.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = grapheme, .width = 1 }, .style = style });
+        }
+        const children = try arena.alloc(vxfw.SubSurface, 2);
+        children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
+        children[1] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = rule };
+        return .{ .size = surface.size, .widget = self.widget(), .buffer = &.{}, .children = children };
     }
 
     /// A running call with the frame of its spinner as its mark. It goes over
@@ -798,6 +881,84 @@ test "an open group shows each call's row, and an open call shows its body" {
     try testing.expect((try heightsOf(arena, &transcript))[1] > 1);
     transcript.toggleGroup(0);
     try testing.expectEqualSlices(u16, &.{ 1, 0 }, try heightsOf(arena, &transcript));
+}
+
+/// 2026-11-30T14:00:00Z.
+const two_pm: i64 = 1_796_047_200_000;
+
+/// A reply at `two_pm` and a prompt `after` milliseconds later.
+fn pause(gpa: std.mem.Allocator, transcript: *transcripts.Transcript, after: i64) !void {
+    try transcript.items.append(gpa, .{
+        .assistant = .{ .text = .fromOwnedSlice(try gpa.dupe(u8, "one")), .time = two_pm },
+    });
+    try transcript.items.append(gpa, .{ .user = .{ .text = try gpa.dupe(u8, "two"), .time = two_pm + after } });
+}
+
+/// The first row of the item at `index`, with a rule after a pause longer
+/// than `gap_ms`.
+fn ruleOf(arena: std.mem.Allocator, transcript: *transcripts.Transcript, index: usize, gap_ms: i64) ![]const u8 {
+    const builder: Builder = .{
+        .transcript = transcript,
+        .arena = arena,
+        .places = try transcript.places(arena),
+        .dividers = try dividers(arena, transcript, gap_ms, local_time.utc),
+        .zone = local_time.utc,
+    };
+    const source = builder.source();
+    const surface = try source.builder.buildFn(source.builder.userdata, index, 0).?.draw(context(arena, 20));
+    return std.mem.trimEnd(u8, try rowOf(arena, surface, 0), " ");
+}
+
+test "a prompt long after the item above it has a rule with its time on its separator row" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    var transcript = transcripts.Transcript.init(testing.allocator);
+    defer transcript.deinit();
+    try pause(testing.allocator, &transcript, 20 * std.time.ms_per_min);
+
+    try testing.expectEqualStrings(
+        "\u{2500}\u{2500} 14:20 " ++ "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}" ++
+            "\u{2500}\u{2500}\u{2500}\u{2500}\u{2500}",
+        try ruleOf(arena, &transcript, 1, 15 * std.time.ms_per_min),
+    );
+    try testing.expectEqualStrings("", try ruleOf(arena, &transcript, 1, 0));
+    try testing.expectEqualStrings("\u{25b6} one", try ruleOf(arena, &transcript, 0, 15 * std.time.ms_per_min));
+}
+
+test "a prompt soon after the latest time above it has no rule" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    var transcript = transcripts.Transcript.init(testing.allocator);
+    defer transcript.deinit();
+    try pause(testing.allocator, &transcript, 5 * std.time.ms_per_min);
+    try testing.expectEqualStrings("", try ruleOf(arena, &transcript, 1, 15 * std.time.ms_per_min));
+
+    // A call that ended 5 minutes before the prompt is the latest time.
+    transcript.items.items[1].user.time = two_pm + 20 * std.time.ms_per_min;
+    const prompt = transcript.items.pop().?;
+    try namedCall(testing.allocator, &transcript, "a", "read", .ok);
+    transcript.items.items[1].tool.ended_ms = two_pm + 15 * std.time.ms_per_min;
+    try transcript.items.append(testing.allocator, prompt);
+    try testing.expectEqualStrings("", try ruleOf(arena, &transcript, 2, 15 * std.time.ms_per_min));
+}
+
+test "a rule after a day changed shows the date" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+    var transcript = transcripts.Transcript.init(testing.allocator);
+    defer transcript.deinit();
+    try pause(testing.allocator, &transcript, 10 * std.time.ms_per_hour + 30 * std.time.ms_per_min);
+
+    try testing.expectEqualStrings(
+        "\u{2500}\u{2500} 2026-12-01 00:30",
+        try ruleOf(arena, &transcript, 1, 15 * std.time.ms_per_min),
+    );
 }
 
 test "a memoized item is laid out again only when it changes" {
