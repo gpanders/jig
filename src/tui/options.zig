@@ -6,6 +6,7 @@ const vaxis = @import("vaxis");
 const content = @import("../ui/content.zig");
 const gutters = @import("view/gutter.zig");
 const themes = @import("view/theme.zig");
+const transcripts = @import("transcript.zig");
 
 /// UI identifier exposed as `ui.name` in Lua.
 pub const name = "tui";
@@ -42,6 +43,8 @@ pub const Options = struct {
     cursor: Cursor = .{},
     /// The most rows that the open body of a tool call shows. 0 shows all.
     open_call_rows: u16 = 20,
+    /// How thinking blocks show when the UI attaches.
+    thinking: transcripts.ThinkingDisplay = .hidden,
     /// Rows below the editor. Null falls back to `default_footer`.
     footer: ?[]const Row = default_footer,
     /// Editor borders. Null falls back to `default_editor`.

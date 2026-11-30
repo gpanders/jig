@@ -45,14 +45,18 @@ pub const ToolResult = struct {
     }
 };
 
+/// How thinking blocks show: not at all, as one label each, or in full.
+pub const ThinkingDisplay = enum { hidden, collapsed, expanded };
+
 pub const Transcript = struct {
     gpa: std.mem.Allocator,
     items: std.ArrayList(Item) = .empty,
     /// Whether tool calls start expanded. Toggling every call flips this, so
     /// later calls follow the same choice.
     expanded_all: bool = false,
-    /// Whether a new thinking block starts shown in full or as one short label.
-    show_thinking: bool = false,
+    /// How thinking blocks show. A new block starts open while this is
+    /// `expanded`.
+    thinking: ThinkingDisplay = .hidden,
     /// Whether the agent runs, so the text at the end may still grow.
     running: bool = false,
     /// Events and notices that came while the text at the end grew. They
@@ -217,7 +221,7 @@ pub const Transcript = struct {
         const items = self.items.items;
         if (items.len == 0 or items[items.len - 1] != .thinking) {
             self.release();
-            self.items.append(self.gpa, .{ .thinking = .{ .open = self.show_thinking } }) catch return;
+            self.items.append(self.gpa, .{ .thinking = .{ .open = self.thinking == .expanded } }) catch return;
         }
         const last = &self.items.items[self.items.items.len - 1];
         // ziglint-ignore: Z026
@@ -258,13 +262,30 @@ pub const Transcript = struct {
         self.release();
     }
 
-    /// Expands or folds all thinking blocks and sets the default for new ones.
-    pub fn toggleThinking(self: *Transcript) void {
-        self.show_thinking = !self.show_thinking;
+    /// Steps the thinking display from hidden to collapsed to expanded, and
+    /// back to hidden.
+    pub fn cycleThinking(self: *Transcript) void {
+        self.setThinking(switch (self.thinking) {
+            .hidden => .collapsed,
+            .collapsed => .expanded,
+            .expanded => .hidden,
+        });
+    }
+
+    /// Sets how thinking blocks show. Collapsed closes every block and
+    /// expanded opens every block. Hidden blocks keep their state.
+    pub fn setThinking(self: *Transcript, thinking: ThinkingDisplay) void {
+        self.thinking = thinking;
+        if (thinking == .hidden) return;
         for (self.items.items) |*item| switch (item.*) {
-            .thinking => |*thinking| thinking.open = self.show_thinking,
+            .thinking => |*block| block.open = thinking == .expanded,
             else => {},
         };
+    }
+
+    /// Whether `item` takes no rows.
+    pub fn hides(self: *const Transcript, item: Item) bool {
+        return item == .thinking and self.thinking == .hidden;
     }
 
     /// Expands or collapses all tool calls and sets the default for new ones.
@@ -483,7 +504,7 @@ test "thinking deltas join their own item" {
     try testing.expectEqualStrings("answer", transcript.items.items[1].assistant.items);
 }
 
-test "thinking starts folded; click toggles one block while key toggles all" {
+test "the thinking display sets every block and the blocks to come, and a click toggles one" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
@@ -492,12 +513,16 @@ test "thinking starts folded; click toggles one block while key toggles all" {
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "answer") });
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "two") });
     const items = transcript.items.items;
-    try testing.expect(!items[0].thinking.open and !items[2].thinking.open);
+    try testing.expectEqual(ThinkingDisplay.hidden, transcript.thinking);
 
+    transcript.cycleThinking();
+    try testing.expectEqual(ThinkingDisplay.collapsed, transcript.thinking);
+    try testing.expect(!items[0].thinking.open and !items[2].thinking.open);
     transcript.toggleItem(0);
     try testing.expect(items[0].thinking.open and !items[2].thinking.open);
 
-    transcript.toggleThinking();
+    transcript.cycleThinking();
+    try testing.expectEqual(ThinkingDisplay.expanded, transcript.thinking);
     try testing.expect(items[0].thinking.open and items[2].thinking.open);
     transcript.toggleItem(2);
     try testing.expect(!items[2].thinking.open);
@@ -505,6 +530,11 @@ test "thinking starts folded; click toggles one block while key toggles all" {
     transcript.apply(.{ .text_delta = try gpa.dupe(u8, "more") });
     transcript.apply(.{ .thinking_delta = try gpa.dupe(u8, "three") });
     try testing.expect(transcript.items.items[4].thinking.open);
+
+    transcript.cycleThinking();
+    try testing.expectEqual(ThinkingDisplay.hidden, transcript.thinking);
+    transcript.setThinking(.collapsed);
+    for (transcript.items.items) |item| if (item == .thinking) try testing.expect(!item.thinking.open);
 }
 
 test "a tool result finds its call and sets the state" {

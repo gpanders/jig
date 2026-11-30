@@ -49,12 +49,14 @@ pub const Builder = struct {
         }
         const item = self.arena.create(Item) catch return null;
         const items = self.transcript.items.items;
+        var above = index;
+        while (above > 0 and self.transcript.hides(items[above - 1])) above -= 1;
         // Tool calls in a row stay together.
-        const both_tools = index > 0 and items[index] == .tool and items[index - 1] == .tool;
+        const both_tools = above > 0 and items[index] == .tool and items[above - 1] == .tool;
         item.* = .{
             .transcript = self.transcript,
             .index = index,
-            .separator = index > 0 and !both_tools,
+            .separator = above > 0 and !both_tools,
             .depth = if (index < self.depths.len) self.depths[index] else 0,
             .memo = self.memo,
             .now_ms = self.now_ms,
@@ -168,7 +170,7 @@ pub const Heights = struct {
                     known.rows = estimate(item, width, limit);
                 }
             }
-            sum +|= self.items.items[index].rows;
+            if (!transcript.hides(item)) sum +|= self.items.items[index].rows;
         }
         return sum;
     }
@@ -278,7 +280,7 @@ const Item = struct {
     pub fn draw(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         // A scroll view leaves the width open for scrolling sideways, and sets it as the least width.
         const width = ctx.max.width orelse ctx.min.width;
-        if (width == 0) return vxfw.Surface.empty(self.widget());
+        if (width == 0 or self.transcript.hides(self.item())) return vxfw.Surface.empty(self.widget());
         const surface = if (self.memo) |memo| surface: {
             var key = keyOf(self.item(), width, memo.width_method, self.now_ms);
             key.separator = self.separator;
@@ -835,7 +837,7 @@ test "an event is a row with its mark, its source and its text" {
     try testing.expect(cellAt(surface, 2, 0).?.style.bold);
 }
 
-test "thinking is one italic label until it is shown" {
+test "thinking takes no rows while hidden, one label row while collapsed, and its text while expanded" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -848,23 +850,55 @@ test "thinking is one italic label until it is shown" {
     defer memo.deinit();
     const item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo };
 
-    const hidden = try item.widget().draw(context(arena, 20));
-    try testing.expectEqual(@as(u16, 1), hidden.size.height);
+    try testing.expectEqual(@as(u16, 0), (try item.widget().draw(context(arena, 20))).size.height);
+
+    owned.cycleThinking();
+    const collapsed = try item.widget().draw(context(arena, 20));
+    try testing.expectEqual(@as(u16, 1), collapsed.size.height);
     var label: std.ArrayList(u8) = .empty;
     for (2..2 + "Thinking...".len) |col| {
-        const cell = cellAt(hidden, @intCast(col), 0).?;
+        const cell = cellAt(collapsed, @intCast(col), 0).?;
         try testing.expect(cell.style.italic);
         try label.appendSlice(arena, cell.char.grapheme);
     }
     try testing.expectEqualStrings("Thinking...", label.items);
 
-    owned.toggleThinking();
-    const shown = try item.widget().draw(context(arena, 20));
-    try testing.expectEqual(@as(u16, 2), shown.size.height);
-    try testing.expectEqualStrings("f", cellAt(shown, 2, 0).?.char.grapheme);
+    owned.cycleThinking();
+    const expanded = try item.widget().draw(context(arena, 20));
+    try testing.expectEqual(@as(u16, 2), expanded.size.height);
+    try testing.expectEqualStrings("f", cellAt(expanded, 2, 0).?.char.grapheme);
 
-    owned.toggleThinking();
-    try testing.expectEqual(@as(u16, 1), (try item.widget().draw(context(arena, 20))).size.height);
+    owned.cycleThinking();
+    try testing.expectEqual(@as(u16, 0), (try item.widget().draw(context(arena, 20))).size.height);
+}
+
+test "a hidden thinking block adds no rows and no separator" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var transcript = transcripts.Transcript.init(testing.allocator);
+    defer transcript.deinit();
+    transcript.apply(.{ .thinking_delta = try testing.allocator.dupe(u8, "hm") });
+    transcript.apply(.{ .text_delta = try testing.allocator.dupe(u8, "one") });
+    transcript.apply(.{ .thinking_delta = try testing.allocator.dupe(u8, "hm") });
+    transcript.apply(.{ .text_delta = try testing.allocator.dupe(u8, "two") });
+
+    const builder: Builder = .{ .transcript = &transcript, .arena = arena };
+    const source = builder.source();
+    var heights: [4]u16 = undefined;
+    for (&heights, 0..) |*height, index| {
+        const widget = source.builder.buildFn(source.builder.userdata, index, 0).?;
+        height.* = (try widget.draw(context(arena, 10))).size.height;
+    }
+    try testing.expectEqualSlices(u16, &.{ 0, 1, 0, 2 }, &heights);
+
+    var estimates: Heights = .init(testing.allocator);
+    defer estimates.deinit();
+    const hidden = try estimates.total(&transcript, 10, 4);
+    transcript.cycleThinking();
+    try testing.expectEqual(hidden + 4, try estimates.total(&transcript, 10, 4));
 }
 
 test "a notice that only informs is dim" {

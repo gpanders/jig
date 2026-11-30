@@ -6,6 +6,7 @@
 ---@field marks jig.ui.TuiMarks
 ---@field cursor jig.ui.TuiCursor
 ---@field open_call_rows integer Maximum rows shown in an expanded tool call body (`0` shows all).
+---@field thinking "hidden"|"collapsed"|"expanded" How thinking blocks show when the UI attaches. Defaults to `"hidden"`.
 ---@field footer jig.Segment[][]? Rows below the editor. Defaults to template rows for directory, usage, and model. Strings expand `$var` and conditional `(...)` groups.
 ---@field editor jig.ui.TuiEditor? Editor borders. Defaults to template rows for activity and action hints. Strings expand `$var` and conditional `(...)` groups.
 

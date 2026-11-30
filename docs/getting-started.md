@@ -69,7 +69,7 @@ If the core stops unexpectedly during a saved session, the terminal UI starts a 
 | `ctrl+p` | Switch to the next model. |
 | `ctrl+t` | Switch to the next thinking level. |
 | `ctrl+o` | Expand or collapse all tool calls. |
-| `shift+tab` | Show or hide all thinking blocks. |
+| `shift+tab` | Cycle thinking blocks: hidden, one label each, or in full. |
 | `alt+b` | Move a running `bash` command to the background. |
 | `alt+x` | Stop a running `bash` command. |
 | `ctrl+shift+r` | Restart Jig and reload `init.lua`. |

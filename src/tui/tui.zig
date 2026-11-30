@@ -134,10 +134,10 @@ const tui_actions = [_]TuiActionSpec{
         .description = "Expand or collapse tool calls",
     },
     .{
-        .name = "toggle_thinking",
+        .name = "cycle_thinking",
         .keys = &.{"shift+tab"},
-        .label = "Toggle thinking",
-        .description = "Show or hide model thinking",
+        .label = "Cycle thinking display",
+        .description = "Hide model thinking, show one line, or show it all",
     },
     .{
         .name = "cycle_model",
@@ -1593,6 +1593,7 @@ pub const Tui = struct {
             self.look_arena.deinit();
             self.look_arena = next_look_arena;
         }
+        if (options.thinking != self.options.thinking) self.transcript.setThinking(options.thinking);
         self.options = options;
         self.options_arena.deinit();
         self.options_arena = next_arena;
@@ -2277,7 +2278,7 @@ pub const Tui = struct {
             page_up,
             page_down,
             toggle_expanded,
-            toggle_thinking,
+            cycle_thinking,
             cycle_model,
             cycle_level,
             pick_model,
@@ -2294,7 +2295,7 @@ pub const Tui = struct {
         // Modal dialogs block global bindings except terminal job control and
         // read-only transcript inspection needed while answering a dialog.
         if (!self.dialogs.isEmpty()) switch (action) {
-            .@"suspend", .page_up, .page_down, .toggle_expanded, .toggle_thinking => {},
+            .@"suspend", .page_up, .page_down, .toggle_expanded, .cycle_thinking => {},
             else => return .passed,
         };
         switch (action) {
@@ -2309,8 +2310,8 @@ pub const Tui = struct {
                 self.transcript.toggleExpanded();
                 self.view.unselect();
             },
-            .toggle_thinking => {
-                self.transcript.toggleThinking();
+            .cycle_thinking => {
+                self.transcript.cycleThinking();
                 self.view.unselect();
             },
             .cycle_level => try self.cycleLevel(),
@@ -3768,19 +3769,27 @@ fn expectChrome(
     );
 }
 
-test "shift tab shows and hides thinking" {
+test "shift tab cycles the thinking display, which starts at the thinking option" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
     const shift_tab: Event = .{ .key_press = .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } } };
 
-    try testing.expect(!tui.transcript.show_thinking);
+    try testing.expectEqual(.hidden, tui.transcript.thinking);
     try testing.expect(try tui.handle(shift_tab));
-    try testing.expect(tui.transcript.show_thinking);
+    try testing.expectEqual(.collapsed, tui.transcript.thinking);
     try testing.expect(try tui.handle(shift_tab));
-    try testing.expect(!tui.transcript.show_thinking);
+    try testing.expectEqual(.expanded, tui.transcript.thinking);
+    try testing.expect(try tui.handle(shift_tab));
+    try testing.expectEqual(.hidden, tui.transcript.thinking);
     try testing.expect(tui.editor.isEmpty());
+
+    try harness.setOptions("{\"thinking\":\"collapsed\"}");
+    try testing.expectEqual(.collapsed, tui.transcript.thinking);
+    try testing.expect(try tui.handle(shift_tab));
+    try harness.setOptions("{\"thinking\":\"collapsed\",\"open_call_rows\":4}");
+    try testing.expectEqual(.expanded, tui.transcript.thinking);
 }
 
 test "a prompt submitted during a run waits below the transcript and then runs" {

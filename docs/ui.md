@@ -54,6 +54,7 @@ Each hook gets the changes made by earlier hooks. Unknown option keys emit a not
 | `cursor.style` | `"beam"` | Editor cursor shape: `"block"`, `"beam"`, or `"underline"`. |
 | `cursor.blink` | `true` | Whether the editor cursor blinks. |
 | `open_call_rows` | `20` | Maximum rows shown in an expanded tool call body (`0` shows all). |
+| `thinking` | `"hidden"` | How thinking blocks show: `"hidden"`, `"collapsed"` to one label each, or `"expanded"` in full. `tui:cycle_thinking` changes it until the option changes. |
 | `footer` | Template rows | Rows below the editor. Defaults to directory, usage, and model. `nil` resets to the default. |
 | `editor` | Template borders | Editor borders. Defaults to activity and action hints on top. `nil` resets to the default. |
 
