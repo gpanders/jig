@@ -7432,7 +7432,7 @@ test "Lua tool and hook participate in an agent run" {
     });
     defer core.deinit();
     t.host.sink = core.notifier();
-    t.host.abort = &core.shown.root.abort;
+    t.host.abort = &core.tree.root.abort;
     try core.start();
     const link = try core.connect(log.sink(), null);
     defer link.close();
