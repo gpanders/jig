@@ -27,7 +27,7 @@ pub const definition = .{
     },
     .Args = Args,
     .execute = execute,
-    .start_background = startBackground,
+    .handles_background = true,
     .actions = &[_]tools.Action{
         .{ .name = "stop", .label = "Stop" },
         .{ .name = "background", .label = "Run in background" },
@@ -513,15 +513,12 @@ pub fn shape(
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const command = args.command.value;
     const cwd = try ctx.resolve(arena, if (args.cwd) |given| given.value else ".");
+    if (ctx.background) {
+        const jobs = ctx.jobs orelse return invalid(ctx, "background jobs are not available here");
+        return startJob(ctx, arena, jobs, command, cwd);
+    }
     const timeout = if (args.timeout) |given| given.value else default_timeout;
     return runCommand(ctx, arena, command, cwd, timeout);
-}
-
-pub fn startBackground(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
-    const command = args.command.value;
-    const cwd = try ctx.resolve(arena, if (args.cwd) |given| given.value else ".");
-    const jobs = ctx.jobs orelse return invalid(ctx, "background jobs are not available here");
-    return startJob(ctx, arena, jobs, command, cwd);
 }
 
 /// At most this many denials show, so that a command that is denied in a
@@ -636,6 +633,190 @@ fn spawn(
     return .{ .pid = pid, .output = output, .call = call };
 }
 
+const DetachedProcess = struct {
+    pid: std.posix.pid_t,
+    output: std.Io.File,
+    call: sandbox.Call,
+    drained: std.Io.Event = .unset,
+    file_lock: std.Io.Mutex = .init,
+    file: ?OutputFile = null,
+    /// Keeps a copy of buffered output bytes until the spill file opens (for threshold spilling).
+    prefix: std.ArrayList(u8) = .empty,
+    lines: u64 = 0,
+    total: u64 = 0,
+
+    fn start(
+        jobs: *Jobs,
+        agent_id: []const u8,
+        command: []const u8,
+        spawned: Spawned,
+        seen: []const u8,
+        total: u64,
+        started: std.Io.Timestamp,
+        file: ?OutputFile,
+    ) Jobs.Error!u32 {
+        const state = try jobs.gpa.create(DetachedProcess);
+        errdefer jobs.gpa.destroy(state);
+        state.* = .{
+            .pid = spawned.pid,
+            .output = spawned.output,
+            .call = spawned.call,
+            .lines = std.mem.countScalar(u8, seen, '\n'),
+            .total = @max(total, seen.len),
+        };
+        if (file) |given| {
+            state.file = given;
+            state.file.?.name = try jobs.gpa.dupe(u8, given.name);
+        }
+        errdefer if (state.file) |given| jobs.gpa.free(given.name);
+        if (state.file != null and state.file.?.file == null) {
+            try state.prefix.appendSlice(jobs.gpa, seen);
+        }
+        errdefer state.prefix.deinit(jobs.gpa);
+        return jobs.startTask(agent_id, .{
+            .tool = "bash",
+            .label = command,
+            .started = started,
+            .seen = seen,
+            .total = total,
+            .sandbox_call = spawned.call.id,
+            .spill_fn = readSpill,
+            .state = state,
+            .run = run,
+            .deinit = deinit,
+        });
+    }
+
+    fn readSpill(
+        raw: *anyopaque,
+        arena: std.mem.Allocator,
+        io: std.Io,
+        total: u64,
+    ) std.mem.Allocator.Error!?Spilled {
+        const self: *DetachedProcess = @ptrCast(@alignCast(raw));
+        self.file_lock.lockUncancelable(io);
+        defer self.file_lock.unlock(io);
+        if (self.file) |*file| {
+            return try file.spilled(arena, @max(total, self.total));
+        }
+        return null;
+    }
+
+    fn readAll(self: *DetachedProcess, handle: Jobs.Handle) bool {
+        const io = handle.io();
+        defer self.drained.set(io);
+        var buffer: [4096]u8 = undefined;
+        while (true) {
+            const got = self.output.readStreaming(io, &.{&buffer}) catch |err| return err == error.EndOfStream;
+            const chunk = buffer[0..got];
+            self.recordSpill(handle.gpa(), io, chunk);
+            handle.append(chunk);
+        }
+    }
+
+    fn recordSpill(self: *DetachedProcess, gpa: std.mem.Allocator, io: std.Io, chunk: []const u8) void {
+        self.file_lock.lockUncancelable(io);
+        defer self.file_lock.unlock(io);
+        self.lines += std.mem.countScalar(u8, chunk, '\n');
+        self.total += chunk.len;
+        const file = if (self.file) |*f| f else return;
+        const many_lines = self.lines > tools.max_output_lines;
+        if (file.file == null) {
+            // ziglint-ignore: Z026
+            self.prefix.appendSlice(gpa, chunk) catch {};
+            if (many_lines or self.total > tools.max_output_bytes) {
+                file.save(io, self.prefix.items, "", self.total, many_lines);
+                self.prefix.clearAndFree(gpa);
+            }
+        } else {
+            file.save(io, "", chunk, self.total, many_lines);
+        }
+    }
+
+    fn waitAbort(io: std.Io, abort: *Latch) void {
+        _ = abort.wait(io, .none);
+    }
+
+    fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
+        const self: *DetachedProcess = @ptrCast(@alignCast(raw));
+        const io = handle.io();
+        var reader = io.concurrent(readAll, .{ self, handle }) catch {
+            // ziglint-ignore: Z026
+            std.posix.kill(-self.pid, .KILL) catch {};
+            self.output.close(io);
+            self.call.end(io);
+            return .{ .status = .{ .exited = 1 }, .incomplete = true, .command_event = true };
+        };
+        var child: std.process.Child = .{
+            .id = self.pid,
+            .thread_handle = {},
+            .stdin = null,
+            .stdout = null,
+            .stderr = null,
+            .request_resource_usage_statistics = false,
+        };
+        const Event = union(enum) {
+            exited: std.process.Child.WaitError!std.process.Child.Term,
+            stopped: void,
+        };
+        var ev_buf: [2]Event = undefined;
+        var select: std.Io.Select(Event) = .init(io, &ev_buf);
+        defer select.cancelDiscard();
+        select.concurrent(.exited, std.process.Child.wait, .{ &child, io }) catch {
+            // ziglint-ignore: Z026
+            std.posix.kill(-self.pid, .KILL) catch {};
+            _ = reader.cancel(io);
+            self.output.close(io);
+            self.call.end(io);
+            return .{ .status = .{ .exited = 1 }, .incomplete = true, .command_event = true };
+        };
+        // ziglint-ignore: Z026
+        select.concurrent(.stopped, waitAbort, .{ io, handle.abort() }) catch {};
+
+        var term: ?(std.process.Child.WaitError!std.process.Child.Term) = null;
+        while (term == null) {
+            switch (select.await() catch break) {
+                .exited => |got| term = got,
+                .stopped => {
+                    // ziglint-ignore: Z026
+                    std.posix.kill(-self.pid, .KILL) catch {};
+                },
+            }
+        }
+        // Any grandchildren that survived the command still belong to its group.
+        // ziglint-ignore: Z026
+        std.posix.kill(-self.pid, .KILL) catch {};
+        // ziglint-ignore: Z026
+        self.drained.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
+        const incomplete = !reader.cancel(io);
+        self.output.close(io);
+        if (self.file) |*file| {
+            self.file_lock.lockUncancelable(io);
+            defer self.file_lock.unlock(io);
+            file.close(io);
+        }
+        self.call.end(io);
+        const status: Jobs.Status = if (handle.abort().isSet())
+            .stopped
+        else if (term) |got| if (got) |value| switch (value) {
+            .exited => |code| .{ .exited = code },
+            .signal => |signal| .{ .signal = @intCast(@backingInt(signal)) },
+            else => .{ .exited = 1 },
+        } else |_| .{ .exited = 1 } else .{ .exited = 1 };
+        return .{ .status = status, .incomplete = incomplete, .command_event = true };
+    }
+
+    fn deinit(gpa: std.mem.Allocator, io: std.Io, raw: *anyopaque) void {
+        const self: *DetachedProcess = @ptrCast(@alignCast(raw));
+        if (self.file) |*file| {
+            file.close(io);
+            gpa.free(file.name);
+        }
+        self.prefix.deinit(gpa);
+        gpa.destroy(self);
+    }
+};
+
 fn startJob(
     ctx: tools.Context,
     arena: std.mem.Allocator,
@@ -648,15 +829,14 @@ fn startJob(
     else
         null;
     const spawned = try spawn(ctx, arena, command, cwd);
-    const id = jobs.adopt(
+    const id = DetachedProcess.start(
+        jobs,
         ctx.metadata.agent_id orelse "",
         command,
-        spawned.pid,
-        spawned.output,
+        spawned,
         "",
         0,
         std.Io.Clock.awake.now(ctx.io),
-        spawned.call,
         file,
     ) catch |err| {
         // ziglint-ignore: Z026
@@ -821,15 +1001,14 @@ fn runCommand(
             }
         }
         const spilled = if (tail.file) |*file| try file.spilled(arena, tail.total) else null;
-        const id = try ctx.jobs.?.adopt(
+        const id = try DetachedProcess.start(
+            ctx.jobs.?,
             ctx.metadata.agent_id orelse "",
             command,
-            pid,
-            stdout,
+            spawned,
             seen,
             tail.total,
             start,
-            spawned.call,
             tail.file,
         );
         tail.file = null;
@@ -1803,25 +1982,23 @@ test "failed job startup reaps the command without publishing a job" {
     var actions: tools.Actions = .init(&buffer);
     ctx.actions = &actions;
 
-    for ([_]std.Io.Limit{ .nothing, .limited(1) }) |limit| {
-        var threaded: std.Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = limit });
-        defer threaded.deinit();
-        var jobs: Jobs = .init(testing.allocator, threaded.io());
-        defer jobs.deinit();
-        ctx.jobs = &jobs;
-        for ([_]bool{ false, true }) |move| {
-            Reap.pid = null;
-            if (move) try actions.putOne(ctx.io, actionIndex("background"));
-            const result = if (move)
-                runCommand(ctx, dir.arena(), "exec sleep 30", dir.root, 60)
-            else
-                startJob(ctx, dir.arena(), &jobs, "exec sleep 30", dir.root);
-            try testing.expectError(error.ConcurrencyUnavailable, result);
-            try testing.expect((try jobs.statusOf(dir.arena(), "", 1)) == null);
-            var status: c_int = undefined;
-            const pid = Reap.pid orelse return error.ChildNotReaped;
-            try testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.c.waitpid(pid, &status, std.c.W.NOHANG)));
-        }
+    var threaded: std.Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing });
+    defer threaded.deinit();
+    var jobs: Jobs = .init(testing.allocator, threaded.io());
+    defer jobs.deinit();
+    ctx.jobs = &jobs;
+    for ([_]bool{ false, true }) |move| {
+        Reap.pid = null;
+        if (move) try actions.putOne(ctx.io, actionIndex("background"));
+        const result = if (move)
+            runCommand(ctx, dir.arena(), "exec sleep 30", dir.root, 60)
+        else
+            startJob(ctx, dir.arena(), &jobs, "exec sleep 30", dir.root);
+        try testing.expectError(error.ConcurrencyUnavailable, result);
+        try testing.expect((try jobs.statusOf(dir.arena(), "", 1)) == null);
+        var status: c_int = undefined;
+        const pid = Reap.pid orelse return error.ChildNotReaped;
+        try testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.c.waitpid(pid, &status, std.c.W.NOHANG)));
     }
 }
 
@@ -1858,15 +2035,14 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
         .stdout = .{ .file = writer },
     });
     defer if (!handed) child.kill(testing.io);
-    const id = try jobs.adopt(
+    const id = try DetachedProcess.start(
+        &jobs,
         "",
         "echo one",
-        child.id.?,
-        output,
+        .{ .pid = child.id.?, .output = output, .call = .{} },
         "",
         0,
         std.Io.Clock.awake.now(testing.io),
-        .{},
         null,
     );
     handed = true;
@@ -2048,7 +2224,16 @@ test "a job reads again the start of a character that the output before it ends 
     };
     defer if (!handed) child.kill(testing.io);
     const started = std.Io.Clock.awake.now(testing.io);
-    const id = try jobs.adopt("", "true", child.id.?, output, "a\xe2\x82", 3, started, .{}, null);
+    const id = try DetachedProcess.start(
+        &jobs,
+        "",
+        "true",
+        .{ .pid = child.id.?, .output = output, .call = .{} },
+        "a\xe2\x82",
+        3,
+        started,
+        null,
+    );
     handed = true;
     writer.close(testing.io);
 

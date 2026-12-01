@@ -293,8 +293,10 @@ pub const Registry = struct {
             run_args = stripped.args_json;
         }
         if (run_bg) {
-            if (tool.start_background) |start_bg| {
-                return start_bg(tool, ctx, arena, run_args);
+            if (tool.handles_background) {
+                var bg_ctx = ctx;
+                bg_ctx.background = true;
+                return tool.execute(tool, bg_ctx, arena, run_args);
             }
             return startGenericJob(ctx, arena, tool, run_args);
         }

@@ -56,6 +56,9 @@ pub const Context = struct {
     sandbox: ?*const sandbox.Sandbox = null,
     /// Interactive action queue for a running call. Null when actions are unavailable.
     actions: ?*Actions = null,
+    /// Set when the caller requested background execution (`background = true`
+    /// or a `.always` tool) and the tool opted into `handles_background`.
+    background: bool = false,
     /// Where commands go on in the background. Null when they cannot.
     jobs: ?*Jobs = null,
     /// Changes the working directory of the agent that made the call. Null
@@ -356,15 +359,6 @@ pub const Tool = struct {
         text: []const u8,
         details_json: []const u8,
     ) Allocator.Error!RenderedResult = null,
-    /// Optional custom background starter for tools that manage their own
-    /// background execution (such as bash process adoption). Null runs `execute`
-    /// on a background task in `Jobs`.
-    start_background: ?*const fn (
-        tool: *const Tool,
-        ctx: Context,
-        arena: Allocator,
-        args_json: []const u8,
-    ) Result = null,
     /// Interactive actions offered while a call of this tool runs.
     actions: []const Action = &.{},
     /// Semantic hints about the tool's effects.
@@ -373,6 +367,10 @@ pub const Tool = struct {
     concurrent: bool = false,
     /// Whether calls of this tool may run as background jobs.
     background: Background = .allowed,
+    /// When true, `Registry.execute` calls `execute` directly with `ctx.background = true`
+    /// instead of automatically wrapping the call in `Jobs.startCall`, letting the tool
+    /// validate synchronously or hand off its own background task via `ctx.jobs.startTask`.
+    handles_background: bool = false,
     /// Where this tool is offered to the model.
     visibility: Visibility = .both,
     /// Optional summary of the tool's namespace (the prefix before `__`).
@@ -443,25 +441,21 @@ fn Builtin(comptime module: type) type {
                 module.definition.background
             else
                 .allowed,
+            .handles_background = if (@hasField(@TypeOf(module.definition), "handles_background"))
+                module.definition.handles_background
+            else
+                false,
             .visibility = if (@hasField(@TypeOf(module.definition), "visibility"))
                 module.definition.visibility
             else
                 .both,
             .execute = run,
-            .start_background = if (@hasField(@TypeOf(module.definition), "start_background"))
-                runBackground
-            else
-                null,
             .render_call = show,
             .render_result = showResult,
         };
 
         fn run(_: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result {
-            return executeTool(module, ctx, arena, args_json, module.definition.execute);
-        }
-
-        fn runBackground(_: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result {
-            return executeTool(module, ctx, arena, args_json, module.definition.start_background);
+            return executeTool(module, ctx, arena, args_json);
         }
 
         fn show(
@@ -529,7 +523,6 @@ fn executeTool(
     ctx: Context,
     arena: Allocator,
     args_json: []const u8,
-    comptime func: anytype,
 ) Result {
     const tool = module.definition;
     var detail: ?[]const u8 = null;
@@ -558,7 +551,7 @@ fn executeTool(
         return fail(arena, "invalid arguments for {s}: {s}", .{ tool.name, text });
     };
 
-    const output = func(inner, arena, args) catch |err| {
+    const output = tool.execute(inner, arena, args) catch |err| {
         if (detail) |text| {
             return fail(arena, "{s}", .{text});
         }

@@ -6,8 +6,6 @@ const std = @import("std");
 const bash = @import("bash.zig");
 const content = @import("../ui/content.zig");
 const Latch = @import("../Latch.zig");
-const OutputFile = @import("bash/OutputFile.zig");
-const sandbox = @import("../sandbox.zig");
 const schema = @import("schema.zig");
 const tools = @import("../tools.zig");
 
@@ -180,7 +178,7 @@ fn formatReport(
         })
     else
         try arena.print("[job {d} is running, elapsed {d:.2}s]", .{ id, seconds });
-    const watch = if (report.is_process) if (ctx.sandbox) |limits| limits.watch else null else null;
+    const watch = if (report.call != 0) if (ctx.sandbox) |limits| limits.watch else null else null;
     const denied = if (watch) |found| try found.record.take(arena, report.call) else &.{};
     const lines = try bash.explain(ctx, arena, denied);
     const shaped = try bash.shape(arena, report.text, report.text.len + report.omitted, lines, line, report.file);
@@ -253,6 +251,67 @@ pub const Jobs = struct {
     pub const Error = Allocator.Error || Io.ConcurrentError || error{
         JobsFull,
         JobsDisabled,
+        JobStillRunning,
+    };
+
+    /// Handle passed to a running background task.
+    pub const Handle = struct {
+        job: *Job,
+
+        pub fn id(self: Handle) u32 {
+            return self.job.id;
+        }
+
+        pub fn io(self: Handle) Io {
+            return self.job.jobs.io;
+        }
+
+        pub fn gpa(self: Handle) Allocator {
+            return self.job.jobs.gpa;
+        }
+
+        pub fn abort(self: Handle) *Latch {
+            return &self.job.abort;
+        }
+
+        pub fn append(self: Handle, bytes: []const u8) void {
+            self.job.append(bytes);
+        }
+    };
+
+    /// Result returned by a background task when it finishes.
+    pub const Outcome = struct {
+        status: Status,
+        /// Optional final result text (shown in end event and `job output`).
+        text: []const u8 = "",
+        /// True when output may be incomplete (for example, pipe left open).
+        incomplete: bool = false,
+        /// True to format the end event using the command/label style (`describe`).
+        command_event: bool = false,
+    };
+
+    /// Generic background task specification registered with `Jobs.startTask`.
+    pub const Task = struct {
+        tool: []const u8,
+        label: []const u8,
+        started: Io.Timestamp,
+        /// Output already produced before detaching into the background.
+        seen: []const u8 = "",
+        total: u64 = 0,
+        sandbox_call: u64 = 0,
+        /// Optional fixed job id (for example, re-activating an ended subagent job).
+        reuse_id: ?u32 = null,
+        /// Optional reader for spill file metadata during and after execution.
+        spill_fn: ?*const fn (
+            state: *anyopaque,
+            arena: Allocator,
+            io: Io,
+            total: u64,
+        ) Allocator.Error!?bash.Spilled = null,
+        /// Opaque state owned by the job until `deinit` runs when the job is freed.
+        state: *anyopaque,
+        run: *const fn (handle: Handle, state: *anyopaque) Outcome,
+        deinit: *const fn (gpa: Allocator, io: Io, state: *anyopaque) void,
     };
 
     pub const Status = union(enum) {
@@ -284,14 +343,12 @@ pub const Jobs = struct {
         omitted: u64,
         /// Null while the job runs.
         status: ?Status,
-        /// Ended without reading the output pipe to EOF (bash process jobs).
+        /// Ended without reading the output pipe to EOF.
         incomplete: bool,
         elapsed_ms: u64,
         call: u64,
         /// The file that keeps all of the output, or why it failed.
-        file: ?OutputFile.Spilled = null,
-        /// Whether this report is from a bash process job.
-        is_process: bool = false,
+        file: ?bash.Spilled = null,
     };
 
     pub const WaitOutcome = struct {
@@ -330,6 +387,13 @@ pub const Jobs = struct {
         self.* = undefined;
     }
 
+    /// Ensures future allocated job ids are strictly greater than `min_id`.
+    pub fn advancePast(self: *Jobs, min_id: u32) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.next_id <= min_id) self.next_id = min_id + 1;
+    }
+
     /// Starts `tool` with `args_json` as a background job for the caller in
     /// `ctx`, returning the assigned job id.
     pub fn startCall(
@@ -339,60 +403,37 @@ pub const Jobs = struct {
         args_json: []const u8,
     ) Error!u32 {
         const agent_id = ctx.metadata.agent_id orelse "";
-        const job = try self.gpa.create(Job);
-        errdefer self.gpa.destroy(job);
-        job.* = .{
-            .jobs = self,
-            .id = undefined,
-            .agent_id = try self.gpa.dupe(u8, agent_id),
-            .tool = try self.gpa.dupe(u8, tool.name),
-            .label = try self.gpa.dupe(u8, tool.name),
-            .started = Io.Clock.awake.now(self.io),
-            .kind = .{ .call = .{
-                .arena = .init(self.gpa),
-                .tool = tool,
-                .ctx = undefined,
-                .args_json = "",
-            } },
+        const state = try self.gpa.create(CallState);
+        errdefer self.gpa.destroy(state);
+        state.* = .{
+            .arena = .init(self.gpa),
+            .tool = tool,
+            .ctx = undefined,
+            .args_json = "",
         };
-        errdefer {
-            self.gpa.free(job.agent_id);
-            self.gpa.free(job.tool);
-            self.gpa.free(job.label);
-            job.kind.call.arena.deinit();
-        }
-        try snapshotCall(self.io, &job.kind.call, ctx, args_json);
+        errdefer state.arena.deinit();
+        try snapshotCall(self.io, state, ctx, args_json);
 
-        const reaped = try self.reserveSlot(agent_id, job);
-        if (reaped) |old| old.awaitAndDeinit(self.gpa, self.io);
-        return job.id;
+        return self.startTask(agent_id, .{
+            .tool = tool.name,
+            .label = tool.name,
+            .started = Io.Clock.awake.now(self.io),
+            .state = state,
+            .run = CallState.run,
+            .deinit = CallState.deinit,
+        });
     }
 
-    /// Adopts process group `pid` (running `command` for `agent_id`) and its
-    /// output pipe. `seen` is previously read output out of `total` bytes
-    /// (excluding any trailing partial UTF-8 sequence, which resumes on the
-    /// next read). `call` tags sandbox denials and ends with the job. Takes
-    /// ownership of `file` on success and closes it on completion. Returns the
-    /// assigned job id.
-    pub fn adopt(
-        self: *Jobs,
-        agent_id: []const u8,
-        command: []const u8,
-        pid: std.posix.pid_t,
-        output: Io.File,
-        seen: []const u8,
-        total: u64,
-        started: Io.Timestamp,
-        call: sandbox.Call,
-        file: ?OutputFile,
-    ) Error!u32 {
+    /// Starts a generic background task for `agent_id`, returning its job id.
+    /// On error, `task.state` is not freed (the caller retains ownership).
+    pub fn startTask(self: *Jobs, agent_id: []const u8, task: Task) Error!u32 {
         const job = try self.gpa.create(Job);
         errdefer self.gpa.destroy(job);
         const owner = try self.gpa.dupe(u8, agent_id);
         errdefer self.gpa.free(owner);
-        const tool_name = try self.gpa.dupe(u8, "bash");
+        const tool_name = try self.gpa.dupe(u8, task.tool);
         errdefer self.gpa.free(tool_name);
-        const label = try self.gpa.dupe(u8, command);
+        const label = try self.gpa.dupe(u8, task.label);
         errdefer self.gpa.free(label);
         job.* = .{
             .jobs = self,
@@ -400,70 +441,63 @@ pub const Jobs = struct {
             .agent_id = owner,
             .tool = tool_name,
             .label = label,
-            .started = started,
-            .kind = .{ .process = .{
-                .pid = pid,
-                .output = output,
-                .call = call,
-            } },
+            .started = task.started,
+            .sandbox_call = task.sandbox_call,
+            .spill_fn = task.spill_fn,
+            .state = task.state,
+            .run_fn = task.run,
+            .deinit_fn = task.deinit,
         };
-        if (file) |given| {
-            job.kind.process.file = given;
-            job.kind.process.file.?.name = try self.gpa.dupe(u8, given.name);
-        }
-        errdefer if (job.kind.process.file) |given| self.gpa.free(given.name);
-        try job.kept.appendSlice(self.gpa, seen);
+        try job.kept.appendSlice(self.gpa, task.seen);
         errdefer job.kept.deinit(self.gpa);
-        const initial_total = @max(total, seen.len);
+        const initial_total = @max(task.total, task.seen.len);
         job.total = initial_total;
-        job.read_to = initial_total - content.partialEnd(seen);
-        job.lines = std.mem.countScalar(u8, seen, '\n');
+        job.read_to = initial_total - content.partialEnd(task.seen);
 
-        const reaped = try self.reserveSlot(agent_id, job);
+        const reaped = try self.reserveSlot(agent_id, job, task.reuse_id);
         if (reaped) |old| old.awaitAndDeinit(self.gpa, self.io);
         return job.id;
     }
 
     /// Reserves a slot for `job` under `agent_id`, reaping the oldest ended
-    /// entry for that agent if the cap is reached, and starts its task(s).
-    fn reserveSlot(self: *Jobs, agent_id: []const u8, job: *Job) Error!?*Job {
+    /// entry for that agent if the cap is reached, and starts its task.
+    fn reserveSlot(self: *Jobs, agent_id: []const u8, job: *Job, reuse_id: ?u32) Error!?*Job {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.max_per_agent == 0) return error.JobsDisabled;
 
-        var count: u32 = 0;
-        var oldest_ended: ?u32 = null;
-        for (self.entries.keys(), self.entries.values()) |id, entry| {
-            if (!std.mem.eql(u8, entry.agent_id, agent_id)) continue;
-            count += 1;
-            if (oldest_ended == null and entry.status != null and entry.waiters == 0) {
-                oldest_ended = id;
+        var reaped: ?*Job = null;
+        if (reuse_id) |target| {
+            if (self.entries.get(target)) |existing| {
+                if (existing.status == null or existing.waiters > 0) return error.JobStillRunning;
+                reaped = self.entries.fetchOrderedRemove(target).?.value;
             }
         }
-        var reaped: ?*Job = null;
-        if (count >= self.max_per_agent) {
-            const victim = oldest_ended orelse return error.JobsFull;
-            reaped = self.entries.fetchOrderedRemove(victim).?.value;
+
+        if (reaped == null) {
+            var count: u32 = 0;
+            var oldest_ended: ?u32 = null;
+            for (self.entries.keys(), self.entries.values()) |id, entry| {
+                if (!std.mem.eql(u8, entry.agent_id, agent_id)) continue;
+                count += 1;
+                if (oldest_ended == null and entry.status != null and entry.waiters == 0) {
+                    oldest_ended = id;
+                }
+            }
+            if (count >= self.max_per_agent) {
+                const victim = oldest_ended orelse return error.JobsFull;
+                reaped = self.entries.fetchOrderedRemove(victim).?.value;
+            }
         }
         errdefer if (reaped) |old| {
-            // Re-insert victim if spawning the new job fails so we do not lose it.
             self.entries.putAssumeCapacity(old.id, old);
         };
 
         try self.entries.ensureUnusedCapacity(self.gpa, 1);
-        job.id = self.next_id;
-        switch (job.kind) {
-            .process => |*proc| {
-                proc.reader = try self.io.concurrent(Job.readAll, .{job});
-                errdefer _ = proc.reader.cancel(self.io);
-                job.task = try self.io.concurrent(Job.runProcess, .{job});
-            },
-            .call => {
-                job.task = try self.io.concurrent(Job.runCall, .{job});
-            },
-        }
+        job.id = reuse_id orelse self.next_id;
+        job.task = try self.io.concurrent(Job.runTask, .{job});
         job.has_task = true;
-        self.next_id += 1;
+        if (self.next_id <= job.id) self.next_id = job.id + 1;
         self.entries.putAssumeCapacity(job.id, job);
         job.ready.set(self.io);
         return reaped;
@@ -642,25 +676,16 @@ pub const Jobs = struct {
     fn stopLocked(io: Io, job: *Job) void {
         if (job.status != null) return;
         job.stopping = true;
-        switch (job.kind) {
-            .process => |proc| {
-                // ziglint-ignore: Z026
-                std.posix.kill(-proc.pid, .KILL) catch {};
-            },
-            .call => |*call| call.abort.set(io),
-        }
+        job.abort.set(io);
     }
 };
 
 const CallState = struct {
     arena: std.heap.ArenaAllocator,
-    abort: Latch = .{},
     tool: *const tools.Tool,
     ctx: tools.Context,
     args_json: []const u8,
     allowed: []const []const u8 = &.{},
-    result_text: []const u8 = "",
-    result_read: bool = false,
 
     fn allows(ctx: ?*const anyopaque, name: []const u8) bool {
         const self: *const CallState = @ptrCast(@alignCast(ctx.?));
@@ -669,17 +694,30 @@ const CallState = struct {
         }
         return false;
     }
-};
 
-const ProcessState = struct {
-    pid: std.posix.pid_t,
-    output: Io.File,
-    call: sandbox.Call,
-    reader: Io.Future(bool) = undefined,
-    drained: Io.Event = .unset,
-    incomplete: bool = false,
-    /// Keeps all of a long output.
-    file: ?OutputFile = null,
+    fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
+        const self: *CallState = @ptrCast(@alignCast(raw));
+        self.ctx.abort = handle.abort();
+        self.ctx.output = .{ .ctx = handle.job, .send = Job.sendOutput };
+        if (self.ctx.tools != null and self.allowed.len > 0) {
+            self.ctx.tools.?.ctx = self;
+            self.ctx.tools.?.allows = allows;
+        }
+        const result = self.tool.execute(self.tool, self.ctx, self.arena.allocator(), self.args_json);
+        const status: Jobs.Status = if (handle.abort().isSet())
+            .stopped
+        else if (result.is_error)
+            .failed
+        else
+            .completed;
+        return .{ .status = status, .text = result.text };
+    }
+
+    fn deinit(gpa: Allocator, _: Io, raw: *anyopaque) void {
+        const self: *CallState = @ptrCast(@alignCast(raw));
+        self.arena.deinit();
+        gpa.destroy(self);
+    }
 };
 
 const Job = struct {
@@ -689,14 +727,22 @@ const Job = struct {
     tool: []const u8,
     label: []const u8,
     started: Io.Timestamp,
-    kind: union(enum) {
-        process: ProcessState,
-        call: CallState,
-    },
+    sandbox_call: u64 = 0,
+    spill_fn: ?*const fn (
+        state: *anyopaque,
+        arena: Allocator,
+        io: Io,
+        total: u64,
+    ) Allocator.Error!?bash.Spilled = null,
+    state: *anyopaque = undefined,
+    run_fn: ?*const fn (handle: Jobs.Handle, state: *anyopaque) Jobs.Outcome = null,
+    deinit_fn: ?*const fn (gpa: Allocator, io: Io, state: *anyopaque) void = null,
     task: Io.Future(void) = undefined,
     has_task: bool = false,
     /// Set once `reserveSlot` commits so worker tasks never touch uninitialized state.
     ready: Io.Event = .unset,
+    /// Set when the job is stopped or shut down.
+    abort: Latch = .{},
     /// Set once `status` is populated, waking any `wait` callers.
     done: Latch = .{},
     /// Number of callers currently blocked in `wait` on this job.
@@ -705,10 +751,12 @@ const Job = struct {
     kept: std.ArrayList(u8) = .empty,
     /// Every byte of output so far, also those no longer kept.
     total: u64 = 0,
-    /// Newline count seen so far, to start the spill file when lines pass the limit.
-    lines: u64 = 0,
     /// Where the last read ended, in the count of `total`.
     read_to: u64 = 0,
+    /// Final result text returned by the task, owned by `jobs.gpa`.
+    result_text: []const u8 = "",
+    result_read: bool = false,
+    incomplete: bool = false,
     status: ?Jobs.Status = null,
     /// How long the job ran, once it ended.
     ended: ?Io.Duration = null,
@@ -716,20 +764,15 @@ const Job = struct {
 
     fn awaitAndDeinit(self: *Job, gpa: Allocator, io: Io) void {
         if (self.has_task) self.task.await(io);
-        self.deinit(gpa);
+        self.deinit(gpa, io);
     }
 
-    fn deinit(self: *Job, gpa: Allocator) void {
+    fn deinit(self: *Job, gpa: Allocator, io: Io) void {
+        if (self.deinit_fn) |drop| drop(gpa, io, self.state);
         gpa.free(self.agent_id);
         gpa.free(self.tool);
         gpa.free(self.label);
-        switch (self.kind) {
-            .process => |*proc| if (proc.file) |*file| {
-                file.close(self.jobs.io);
-                gpa.free(file.name);
-            },
-            .call => |*call| call.arena.deinit(),
-        }
+        if (self.result_text.len > 0) gpa.free(self.result_text);
         self.kept.deinit(gpa);
         gpa.destroy(self);
     }
@@ -751,11 +794,12 @@ const Job = struct {
 
     fn snapshotOutput(self: *const Job, arena: Allocator) Allocator.Error![]const u8 {
         const kept = self.kept.items;
-        if (self.kind == .call and self.kind.call.result_text.len > 0) {
-            const result = self.kind.call.result_text;
-            if (kept.len == 0 or std.mem.eql(u8, kept, result)) return try arena.dupe(u8, result);
+        if (self.result_text.len > 0) {
+            if (kept.len == 0 or std.mem.eql(u8, kept, self.result_text)) {
+                return try arena.dupe(u8, self.result_text);
+            }
             const gap = if (std.mem.endsWith(u8, kept, "\n")) "\n" else "\n\n";
-            return try std.mem.concat(arena, u8, &.{ kept, gap, result });
+            return try std.mem.concat(arena, u8, &.{ kept, gap, self.result_text });
         }
         return try arena.dupe(u8, kept);
     }
@@ -775,18 +819,14 @@ const Job = struct {
         shown = shown[0 .. shown.len - held];
         self.read_to = self.total - held;
 
-        const is_process = self.kind == .process;
         var text = try arena.dupe(u8, shown);
-        if (self.kind == .call) {
-            const call = &self.kind.call;
-            if (self.status != null and !call.result_read and call.result_text.len > 0) {
-                call.result_read = true;
-                if (text.len == 0) {
-                    text = try arena.dupe(u8, call.result_text);
-                } else if (!std.mem.eql(u8, text, call.result_text)) {
-                    const gap = if (std.mem.endsWith(u8, text, "\n")) "\n" else "\n\n";
-                    text = try std.mem.concat(arena, u8, &.{ text, gap, call.result_text });
-                }
+        if (self.status != null and !self.result_read and self.result_text.len > 0) {
+            self.result_read = true;
+            if (text.len == 0) {
+                text = try arena.dupe(u8, self.result_text);
+            } else if (!std.mem.eql(u8, text, self.result_text)) {
+                const gap = if (std.mem.endsWith(u8, text, "\n")) "\n" else "\n\n";
+                text = try std.mem.concat(arena, u8, &.{ text, gap, self.result_text });
             }
         }
         return .{
@@ -794,14 +834,10 @@ const Job = struct {
             .text = text,
             .omitted = lost + skip,
             .status = self.status,
-            .incomplete = if (is_process) self.kind.process.incomplete else false,
+            .incomplete = self.incomplete,
             .elapsed_ms = self.elapsedMs(io),
-            .call = if (is_process) self.kind.process.call.id else 0,
-            .file = if (is_process) if (self.kind.process.file) |*file|
-                try file.spilled(arena, self.total)
-            else
-                null else null,
-            .is_process = is_process,
+            .call = self.sandbox_call,
+            .file = if (self.spill_fn) |read_spill| try read_spill(self.state, arena, io, self.total) else null,
         };
     }
 
@@ -809,18 +845,8 @@ const Job = struct {
         const jobs = self.jobs;
         jobs.mutex.lockUncancelable(jobs.io);
         defer jobs.mutex.unlock(jobs.io);
-        self.lines += std.mem.countScalar(u8, bytes, '\n');
-        self.kept.appendSlice(jobs.gpa, bytes) catch {
-            if (self.kind == .process) if (self.kind.process.file) |*file| {
-                if (file.file != null) file.save(jobs.io, self.kept.items, bytes, self.total + bytes.len, false);
-            };
-            return;
-        };
+        self.kept.appendSlice(jobs.gpa, bytes) catch return;
         self.total += bytes.len;
-        if (self.kind == .process) if (self.kind.process.file) |*file| {
-            const many_lines = self.lines > tools.max_output_lines;
-            file.save(jobs.io, self.kept.items, bytes, self.total, many_lines);
-        };
         if (self.kept.items.len > max_kept) {
             @memmove(self.kept.items[0..max_read], self.kept.items[self.kept.items.len - max_read ..]);
             self.kept.shrinkRetainingCapacity(max_read);
@@ -832,98 +858,17 @@ const Job = struct {
         self.append(text);
     }
 
-    fn readAll(self: *Job) bool {
-        const io = self.jobs.io;
-        const proc = &self.kind.process;
-        defer proc.drained.set(io);
-        self.ready.wait(io) catch return false;
-        var buffer: [4096]u8 = undefined;
-        while (true) {
-            const size = proc.output.readStreaming(io, &.{&buffer}) catch |err| return err == error.EndOfStream;
-            self.append(buffer[0..size]);
-        }
-    }
-
-    fn runProcess(self: *Job) void {
-        const io = self.jobs.io;
-        const proc = &self.kind.process;
-        var child: std.process.Child = .{
-            .id = proc.pid,
-            .thread_handle = {},
-            .stdin = null,
-            .stdout = null,
-            .stderr = null,
-            .request_resource_usage_statistics = false,
-        };
-        const term = child.wait(io);
-        // ziglint-ignore: Z026
-        std.posix.kill(-proc.pid, .KILL) catch {};
-        // ziglint-ignore: Z026
-        proc.drained.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
-        const incomplete = !proc.reader.cancel(io);
-        proc.output.close(io);
-        if (proc.file) |*file| {
-            self.jobs.mutex.lockUncancelable(io);
-            defer self.jobs.mutex.unlock(io);
-            file.close(io);
-        }
-        proc.call.end(io);
-        const status: Jobs.Status = if (self.stopping) .stopped else if (term) |value| switch (value) {
-            .exited => |code| .{ .exited = code },
-            .signal => |signal| .{ .signal = @intCast(@backingInt(signal)) },
-            else => .{ .exited = 1 },
-        } else |_| .{ .exited = 1 };
-        self.finishProcess(status, incomplete);
-    }
-
-    fn runCall(self: *Job) void {
+    fn runTask(self: *Job) void {
         const io = self.jobs.io;
         self.ready.waitUncancelable(io);
-        const call = &self.kind.call;
-        call.ctx.abort = &call.abort;
-        call.ctx.output = .{ .ctx = self, .send = sendOutput };
-        if (call.ctx.tools != null and call.allowed.len > 0) {
-            call.ctx.tools.?.ctx = call;
-            call.ctx.tools.?.allows = CallState.allows;
-        }
-        const result = call.tool.execute(call.tool, call.ctx, call.arena.allocator(), call.args_json);
-        self.finishCall(result);
+        const outcome = self.run_fn.?(.{ .job = self }, self.state);
+        self.finish(outcome);
     }
 
-    fn finishProcess(self: *Job, status: Jobs.Status, incomplete: bool) void {
+    fn finish(self: *Job, outcome: Jobs.Outcome) void {
         const jobs = self.jobs;
         const io = jobs.io;
-        var line_buffer: [256]u8 = undefined;
-        var listener: ?Jobs.Ended = null;
-        const line = line: {
-            jobs.mutex.lockUncancelable(io);
-            defer jobs.mutex.unlock(io);
-            listener = jobs.ended;
-            if (listener != null) jobs.sending += 1;
-            self.ended = self.started.untilNow(io, .awake);
-            self.status = status;
-            self.kind.process.incomplete = incomplete;
-            self.done.set(io);
-            const seconds = @as(f64, @floatFromInt(self.ended.?.nanoseconds)) / std.time.ns_per_s;
-            const description = describe(&line_buffer, self.id, self.label, status, seconds);
-            if (!incomplete) break :line description;
-            const suffix = std.mem.print(
-                line_buffer[description.len..],
-                Jobs.incomplete_note,
-                .{},
-            ) catch break :line description;
-            break :line line_buffer[0 .. description.len + suffix.len];
-        };
-        const ended = listener orelse return;
-        ended.send(ended.ctx, self.agent_id, self.tool, self.id, line);
-        jobs.mutex.lockUncancelable(io);
-        jobs.sending -= 1;
-        jobs.mutex.unlock(io);
-    }
-
-    fn finishCall(self: *Job, result: tools.Result) void {
-        const jobs = self.jobs;
-        const io = jobs.io;
+        const owned_text = if (outcome.text.len > 0) jobs.gpa.dupe(u8, outcome.text) catch "" else "";
         var listener: ?Jobs.Ended = null;
         var seconds: f64 = 0;
         var final_status: Jobs.Status = undefined;
@@ -933,16 +878,27 @@ const Job = struct {
             listener = jobs.ended;
             if (listener != null) jobs.sending += 1;
             self.ended = self.started.untilNow(io, .awake);
-            final_status = if (self.stopping) .stopped else if (result.is_error) .failed else .completed;
+            final_status = if (self.stopping) .stopped else outcome.status;
             self.status = final_status;
-            self.kind.call.result_text = result.text;
+            self.incomplete = outcome.incomplete;
+            self.result_text = owned_text;
             self.done.set(io);
             seconds = @as(f64, @floatFromInt(self.ended.?.nanoseconds)) / std.time.ns_per_s;
         }
         const ended = listener orelse return;
         var event_arena: std.heap.ArenaAllocator = .init(jobs.gpa);
         defer event_arena.deinit();
-        const text = formatCallEvent(event_arena.allocator(), self.id, self.tool, final_status, seconds, result.text);
+        const text = formatEvent(
+            event_arena.allocator(),
+            self.id,
+            self.tool,
+            self.label,
+            final_status,
+            seconds,
+            owned_text,
+            outcome.incomplete,
+            outcome.command_event,
+        );
         ended.send(ended.ctx, self.agent_id, self.tool, self.id, text);
         jobs.mutex.lockUncancelable(io);
         jobs.sending -= 1;
@@ -994,14 +950,23 @@ fn snapshotCall(io: Io, target: *CallState, ctx: tools.Context, args_json: []con
     target.ctx = copy;
 }
 
-fn formatCallEvent(
+fn formatEvent(
     arena: Allocator,
     id: u32,
     tool: []const u8,
+    label: []const u8,
     status: Jobs.Status,
     seconds: f64,
     result_text: []const u8,
+    incomplete: bool,
+    command_event: bool,
 ) []const u8 {
+    if (command_event) {
+        var line_buffer: [256]u8 = undefined;
+        const line = describe(&line_buffer, id, label, status, seconds);
+        if (!incomplete) return arena.dupe(u8, line) catch "";
+        return arena.print("{s}{s}", .{ line, Jobs.incomplete_note }) catch "";
+    }
     var header_buf: [256]u8 = undefined;
     const verb = switch (status) {
         .completed => "completed",
@@ -1071,11 +1036,6 @@ test "job output compacts without losing readable bytes or changing the omitted 
         .tool = "bash",
         .label = "",
         .started = Io.Clock.awake.now(testing.io),
-        .kind = .{ .process = .{
-            .pid = 0,
-            .output = undefined,
-            .call = .{},
-        } },
     };
     defer job.kept.deinit(testing.allocator);
     try jobs.entries.put(testing.allocator, 1, &job);
