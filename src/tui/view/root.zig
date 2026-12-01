@@ -13,6 +13,7 @@ const dialog_view = @import("dialog.zig");
 const protocol = @import("../../protocol.zig");
 const transcript_view = @import("transcript.zig");
 const transcripts = @import("../transcript.zig");
+const view_text = @import("text.zig");
 const view_tool = @import("tool.zig");
 const selections = @import("selection.zig");
 const gutters = @import("gutter.zig");
@@ -347,6 +348,8 @@ pub const View = struct {
     last_press: ?struct { at_ms: i64, row: i16, col: i16, count: u2 } = null,
     /// Prompts that wait to run, one dim row each below the transcript.
     queued: []const []const u8 = &.{},
+    /// Active retry notice shown in warning style below the transcript.
+    retry_text: ?[]const u8 = null,
     /// Running-jobs strip or `jobs` mode rows shown above the editor box.
     job_rows: []const []const row_view.Segment = &.{},
     /// Footer rows of segments (defaults to one empty row).
@@ -634,7 +637,27 @@ pub const View = struct {
         const above_jobs = if (jobs_rows > 0 and jobs_top > 0) jobs_top - 1 else jobs_top;
         const queued_rows: u16 = @intCast(@min(self.queued.len, above_jobs));
         const queued_top = above_jobs - queued_rows;
-        const list_rows = if (queued_rows > 0 and queued_top > 0) queued_top - 1 else queued_top;
+        const above_queued = if (queued_rows > 0 and queued_top > 0) queued_top - 1 else queued_top;
+        var retry_surface: ?vxfw.Surface = null;
+        var retry_rows: u16 = 0;
+        if (self.retry_text) |text| if (above_queued > 0) {
+            const segments = try ctx.arena.dupe(vaxis.Segment, &.{
+                .{ .text = text, .style = theme.notice_warning },
+            });
+            const notice = try gutters.gutter(
+                ctx.arena,
+                null,
+                try view_text.text(ctx.arena, segments, theme.notice_warning, true),
+            );
+            const drawn = try notice.draw(ctx.withConstraints(
+                .{ .width = size.width, .height = 1 },
+                .{ .width = size.width, .height = @min(@as(u16, 4), above_queued) },
+            ));
+            retry_surface = drawn;
+            retry_rows = drawn.size.height;
+        };
+        const retry_top = above_queued - retry_rows;
+        const list_rows = if (retry_rows > 0 and retry_top > 0) retry_top - 1 else retry_top;
         self.viewport = list_rows;
 
         // The scroll view always leaves the last column to the scrollbar, so text does not move when it shows.
@@ -654,6 +677,12 @@ pub const View = struct {
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = bars });
+        if (retry_surface) |drawn| {
+            try children.append(ctx.arena, .{
+                .origin = .{ .row = @intCast(retry_top), .col = 0 },
+                .surface = drawn,
+            });
+        }
         for (self.queued[self.queued.len - queued_rows ..], queued_top..) |prompt, row| {
             const segments = try ctx.arena.dupe(vaxis.Segment, &.{
                 .{ .text = prompt[0 .. std.mem.findScalar(u8, prompt, '\n') orelse prompt.len], .style = theme.queued },
@@ -1564,6 +1593,41 @@ test "notices are red for errors and yellow when interrupted" {
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  bad"));
     try testing.expectEqual(@as(u8, 1), draw_state.fixture.style(2, 0).fg.index);
     try testing.expectEqual(@as(u8, 3), draw_state.fixture.style(2, 2).fg.index);
+}
+
+test "retry notice renders wrapped in warning style and clears when null" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(12, 24);
+    defer draw_state.deinit();
+    draw_state.view.retry_text = "Retrying (1/3) in 4s: HTTP 502: Bad gateway";
+
+    try draw_state.redraw();
+
+    var found_retry = false;
+    var found_reason = false;
+    var retry_row: u16 = 0;
+    for (0..12) |row| {
+        const line = try draw_state.fixture.row(@intCast(row), arena);
+        if (std.mem.find(u8, line, "Retrying (1/3) in 4s:") != null) {
+            found_retry = true;
+            retry_row = @intCast(row);
+        }
+        if (std.mem.find(u8, line, "Bad gateway") != null) found_reason = true;
+    }
+    try testing.expect(found_retry);
+    try testing.expect(found_reason);
+    try testing.expectEqual(@as(u8, 3), draw_state.fixture.style(2, retry_row).fg.index);
+
+    draw_state.view.retry_text = null;
+    try draw_state.redraw();
+    for (0..12) |row| {
+        const line = try draw_state.fixture.row(@intCast(row), arena);
+        try testing.expect(std.mem.find(u8, line, "Retrying") == null);
+    }
 }
 
 test "text wraps by display width and wide characters take two cells" {

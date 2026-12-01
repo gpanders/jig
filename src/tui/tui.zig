@@ -1626,6 +1626,7 @@ pub const Tui = struct {
         self.clearPaletteEntries();
         self.clearSessionChoices();
         self.view.working = false;
+        self.view.retry_text = null;
         self.core_status.deinit(self.gpa);
         self.core_status = .{};
         _ = self.view.animate(null);
@@ -1677,6 +1678,7 @@ pub const Tui = struct {
         self.clearPaletteEntries();
         self.clearSessionChoices();
         self.view.working = false;
+        self.view.retry_text = null;
         self.core_status.deinit(self.gpa);
         self.core_status = .{};
         _ = self.view.animate(null);
@@ -1798,6 +1800,10 @@ pub const Tui = struct {
             try chrome.expandRow(arena, editor.bottom, status),
         };
         self.view.job_rows = try self.buildJobRows(arena, status.now_ms, &changes_at);
+        self.view.retry_text = if (self.core_status.retry) |retry|
+            try formatRetry(arena, retry, status.now_ms, &changes_at)
+        else
+            null;
         if (self.key_hints_visible and self.dialogs.isEmpty()) {
             self.view.key_hints_prefix = if (self.pending_keys_len > 0)
                 status.keys
@@ -1816,6 +1822,37 @@ pub const Tui = struct {
             // ziglint-ignore: Z026
             self.writeWindowTitle(arena, self.tty.writer(), status) catch {};
         }
+    }
+
+    fn formatRetry(
+        arena: std.mem.Allocator,
+        retry: protocol.Status.Retry,
+        now_ms: i64,
+        changes_at: ?*?i64,
+    ) std.mem.Allocator.Error![]const u8 {
+        const label = if (retry.compaction) "Retrying compaction" else "Retrying";
+        const remaining_ms: i64 = if (retry.next_attempt_ms) |at| at - now_ms else 0;
+        if (remaining_ms > 0) {
+            const secs: u64 = @intCast(@divTrunc(remaining_ms + 999, std.time.ms_per_s));
+            if (changes_at) |slot| {
+                const next_ms = retry.next_attempt_ms.? - @as(i64, @intCast(secs - 1)) * std.time.ms_per_s;
+                slot.* = if (slot.*) |prev| @min(prev, next_ms) else next_ms;
+            }
+            if (retry.reason.len > 0) {
+                return arena.print("{s} ({d}/{d}) in {d}s: {s}", .{
+                    label,
+                    retry.attempt,
+                    retry.max_attempts,
+                    secs,
+                    retry.reason,
+                });
+            }
+            return arena.print("{s} ({d}/{d}) in {d}s", .{ label, retry.attempt, retry.max_attempts, secs });
+        }
+        if (retry.reason.len > 0) {
+            return arena.print("{s} ({d}/{d}): {s}", .{ label, retry.attempt, retry.max_attempts, retry.reason });
+        }
+        return arena.print("{s} ({d}/{d})", .{ label, retry.attempt, retry.max_attempts });
     }
 
     fn armKeyHints(self: *Tui) !void {
@@ -6019,6 +6056,81 @@ test "a status with a long message goes to the terminal once" {
 
     try testing.expect(tui.nextStatus() != null);
     try testing.expect(tui.nextStatus() == null);
+}
+
+test "formatRetry counts down by ceiling seconds and schedules next tick" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const waiting: protocol.Status.Retry = .{
+        .attempt = 1,
+        .max_attempts = 3,
+        .next_attempt_ms = 10_000,
+        .reason = "HTTP 502: Bad gateway",
+    };
+
+    var changes_at: ?i64 = null;
+    try testing.expectEqualStrings(
+        "Retrying (1/3) in 4s: HTTP 502: Bad gateway",
+        try Tui.formatRetry(arena, waiting, 6_200, &changes_at),
+    );
+    try testing.expectEqual(@as(?i64, 7_000), changes_at);
+
+    changes_at = null;
+    try testing.expectEqualStrings(
+        "Retrying (1/3) in 1s: HTTP 502: Bad gateway",
+        try Tui.formatRetry(arena, waiting, 9_001, &changes_at),
+    );
+    try testing.expectEqual(@as(?i64, 10_000), changes_at);
+
+    changes_at = null;
+    try testing.expectEqualStrings(
+        "Retrying (1/3): HTTP 502: Bad gateway",
+        try Tui.formatRetry(arena, waiting, 10_000, &changes_at),
+    );
+    try testing.expectEqual(@as(?i64, null), changes_at);
+
+    const compact: protocol.Status.Retry = .{
+        .attempt = 2,
+        .max_attempts = 3,
+        .next_attempt_ms = 12_000,
+        .reason = "HTTP 503: busy",
+        .compaction = true,
+    };
+    changes_at = null;
+    try testing.expectEqualStrings(
+        "Retrying compaction (2/3) in 2s: HTTP 503: busy",
+        try Tui.formatRetry(arena, compact, 10_500, &changes_at),
+    );
+    try testing.expectEqual(@as(?i64, 11_000), changes_at);
+
+    const no_reason: protocol.Status.Retry = .{ .attempt = 1, .max_attempts = 2, .reason = "" };
+    try testing.expectEqualStrings("Retrying (1/2)", try Tui.formatRetry(arena, no_reason, 0, null));
+}
+
+test "status.retry shows live countdown in view and clears when retry becomes null" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    try harness.apply(.{ .status = .{
+        .run = test_run,
+        .retry = .{
+            .attempt = 1,
+            .max_attempts = 3,
+            .next_attempt_ms = now_ms + 5_000,
+            .reason = try testing.allocator.dupe(u8, "HTTP 502: Bad gateway"),
+        },
+    } });
+    const shown = tui.view.retry_text orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.startsWith(u8, shown, "Retrying (1/3) in "));
+    try testing.expect(std.mem.endsWith(u8, shown, ": HTTP 502: Bad gateway"));
+
+    try harness.apply(.{ .status = .{ .run = test_run } });
+    try testing.expectEqual(@as(?[]const u8, null), tui.view.retry_text);
 }
 
 test "tui:rename_session pre-fills current title and sends set_title" {

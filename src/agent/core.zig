@@ -195,6 +195,8 @@ pub const Core = struct {
         ending: struct { agent: *Loop.Node, prompts: Prompts },
         /// A tool set the text of the activity of the run. The loop owns it.
         activity: []const u8,
+        /// Active retry state for the root session. Null clears it. The loop owns `reason`.
+        retry: ?protocol.Status.Retry,
         /// A worker started or ended a compaction.
         compacting: bool,
         /// A new list of models.
@@ -1361,6 +1363,7 @@ pub const Core = struct {
             .job_output => |out| out.deinit(self.gpa),
             .wake => |given| given.deinit(self.gpa),
             .trigger, .activity => |text| self.gpa.free(text),
+            .retry => |maybe| if (maybe) |retry| retry.deinit(self.gpa),
             .dialog_open => |open| open.dialog.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
             .ending => |ending| for (ending.prompts.items()) |prompt| self.gpa.free(prompt),
@@ -1668,6 +1671,18 @@ pub const Core = struct {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const copy = self.gpa.dupe(u8, text) catch return;
         self.events.put(self.io, .{ .activity = copy }) catch self.gpa.free(copy);
+    }
+
+    /// Sets or clears active retry state for the root session.
+    pub fn setRetry(self: *Core, retry: ?protocol.Status.Retry) void {
+        const owned: ?protocol.Status.Retry = if (retry) |value| .{
+            .attempt = value.attempt,
+            .max_attempts = value.max_attempts,
+            .next_attempt_ms = value.next_attempt_ms,
+            .reason = self.gpa.dupe(u8, value.reason) catch return,
+            .compaction = value.compaction,
+        } else null;
+        self.events.put(self.io, .{ .retry = owned }) catch if (owned) |kept| kept.deinit(self.gpa);
     }
 
     /// Takes a line for the user from a hook, a tool or an extension, on any task.
@@ -2344,6 +2359,28 @@ fn expectActivity(log: *EventLog, text: ?[]const u8) !void {
             const got: ?[]const u8 = if (status.activity) |shown| shown.text else null;
             if (got == null and text == null) return;
             if (got != null and text != null and std.mem.eql(u8, got.?, text.?)) return;
+        }
+        log.waitFor(.status, log.count(.status) + 1) catch return error.Timeout;
+    }
+}
+
+fn expectRetry(log: *EventLog, attempt: ?u8) !?protocol.Status.Retry {
+    while (true) {
+        log.collect();
+        var last: ?protocol.Status = null;
+        for (log.events.items) |event| switch (event) {
+            .status => |status| last = status,
+            .response => |response| switch (response.outcome) {
+                .result => |result| if (result == .attach) {
+                    last = result.attach.status;
+                },
+                .err => {},
+            },
+            else => {},
+        };
+        if (last) |status| {
+            const got: ?u8 = if (status.retry) |retry| retry.attempt else null;
+            if (got == attempt) return status.retry;
         }
         log.waitFor(.status, log.count(.status) + 1) catch return error.Timeout;
     }
@@ -11921,7 +11958,6 @@ test "retryable mid-stream failure discards partial output, retries and succeeds
             .text_delta,
             .usage,
             .stream_discard,
-            .notice,
             .reply_start,
             .text_delta,
             .usage,
@@ -11929,9 +11965,7 @@ test "retryable mid-stream failure discards partial output, retries and succeeds
         },
         try harness.log.tags(arena),
     );
-    try testing.expectEqual(@as(usize, 1), harness.log.count(.notice));
-    try testing.expectEqual(Notice.Kind.warning, harness.log.events.items[8].notice.kind);
-    try testing.expectEqualStrings("Retrying (1/3): HttpChunkTruncated", harness.log.events.items[8].notice.text);
+    try testing.expectEqual(@as(usize, 0), harness.log.count(.notice));
     try testing.expectEqual(@as(usize, 2), harness.script.count());
     const discard = harness.log.events.items[7].stream_discard;
     try testing.expectEqual(@as(usize, "half".len), discard.text);
@@ -11968,15 +12002,13 @@ test "retryable failure stops immediately when Retry-After exceeds cap or retrie
     defer harness_max.deinit();
     try harness_max.run("go");
     try testing.expectEqual(@as(usize, 3), harness_max.script.count());
-    try testing.expectEqual(@as(usize, 3), harness_max.log.count(.notice));
-    var warnings: usize = 0;
+    try testing.expectEqual(@as(usize, 1), harness_max.log.count(.notice));
     var found_last = false;
     for (harness_max.log.events.items) |ev| {
-        if (ev != .notice) continue;
-        if (ev.notice.kind == .warning) warnings += 1;
-        if (ev.notice.kind == .err and std.mem.eql(u8, ev.notice.text, "HTTP 524: timeout 3")) found_last = true;
+        if (ev == .notice and ev.notice.kind == .err and std.mem.eql(u8, ev.notice.text, "HTTP 524: timeout 3")) {
+            found_last = true;
+        }
     }
-    try testing.expectEqual(@as(usize, 2), warnings);
     try testing.expect(found_last);
 }
 
@@ -11992,20 +12024,16 @@ test "interrupt during retry wait cancels immediately" {
     harness.log.skip = null;
 
     try harness.submit("go");
-    try harness.log.waitFor(.notice, 1);
-    var saw_retry = false;
-    for (harness.log.events.items) |ev| {
-        if (ev == .notice and ev.notice.kind == .warning and
-            std.mem.eql(u8, ev.notice.text, "Retrying (1/2) in 10s: HttpChunkTruncated"))
-        {
-            saw_retry = true;
-        }
-    }
-    try testing.expect(saw_retry);
+    const retry = (try expectRetry(&harness.log, 1)).?;
+    try testing.expectEqual(@as(u8, 2), retry.max_attempts);
+    try testing.expect(retry.next_attempt_ms != null);
+    try testing.expect(!retry.compaction);
+    try testing.expectEqualStrings("HttpChunkTruncated", retry.reason);
     try expectActivity(&harness.log, "Working");
     try testing.expectEqual(@as(usize, 1), harness.script.count());
     try harness.interrupt();
     try harness.log.waitForRunEnds(1);
+    _ = try expectRetry(&harness.log, null);
     try expectActivity(&harness.log, null);
     try testing.expectEqual(@as(usize, 1), harness.script.count());
     var saw_interrupted = false;
@@ -12017,7 +12045,7 @@ test "interrupt during retry wait cancels immediately" {
     try testing.expect(saw_interrupted);
 }
 
-test "retry emits warning notice without replacing tool activity" {
+test "retry status clears when reply arrives without replacing tool activity" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     var stating: Stating = .{};
@@ -12051,25 +12079,25 @@ test "retry emits warning notice without replacing tool activity" {
 
     try harness.submit("go");
     try harness.script.waitForCount(3);
-    try harness.log.waitFor(.notice, 1);
+    const retry = (try expectRetry(&harness.log, 1)).?;
+    try testing.expectEqual(@as(u8, 2), retry.max_attempts);
+    try testing.expectEqual(@as(?i64, null), retry.next_attempt_ms);
+    try testing.expectEqualStrings("SocketUnconnected", retry.reason);
     try expectActivity(&harness.log, "Reading tests");
 
-    var saw_retry = false;
     for (harness.log.events.items) |ev| {
-        if (ev == .notice and ev.notice.kind == .warning and
-            std.mem.eql(u8, ev.notice.text, "Retrying (1/2): SocketUnconnected"))
-        {
-            saw_retry = true;
-        }
         if (ev == .status) if (ev.status.activity) |act| {
             try testing.expect(!std.mem.startsWith(u8, act.text, "Retrying"));
         };
     }
-    try testing.expect(saw_retry);
 
     allow_reply.set(testing.io);
+    _ = try expectRetry(&harness.log, null);
+    try expectActivity(&harness.log, "Reading tests");
+
     harness.script.release();
     try expectActivity(&harness.log, null);
+    try testing.expectEqual(@as(usize, 0), harness.log.count(.notice));
 }
 
 test "compaction retries transient provider failures" {
@@ -12086,6 +12114,7 @@ test "compaction retries transient provider failures" {
         .{ .text = &.{"summary text"} },
     }, options);
     defer harness.deinit();
+    harness.log.skip = null;
 
     try harness.run("first prompt with enough content to exceed keep_recent");
     try harness.run("second prompt");
@@ -12096,17 +12125,22 @@ test "compaction retries transient provider failures" {
     } }));
     try harness.log.waitForRunEnds(3);
     try testing.expectEqual(@as(usize, 4), harness.script.count());
-    try testing.expectEqual(@as(usize, 1), harness.log.count(.notice));
+    try testing.expectEqual(@as(usize, 0), harness.log.count(.notice));
     var saw_retry = false;
+    var last_retry: ?protocol.Status.Retry = null;
     for (harness.log.events.items) |ev| {
-        if (ev == .notice and ev.notice.kind == .warning and
-            std.mem.startsWith(u8, ev.notice.text, "Retrying compaction (1/3)") and
-            std.mem.endsWith(u8, ev.notice.text, ": HTTP 503: busy"))
-        {
-            saw_retry = true;
+        if (ev != .status) continue;
+        last_retry = ev.status.retry;
+        if (ev.status.retry) |retry| {
+            if (retry.compaction and retry.attempt == 1 and retry.max_attempts == 3 and
+                std.mem.eql(u8, retry.reason, "HTTP 503: busy"))
+            {
+                saw_retry = true;
+            }
         }
     }
     try testing.expect(saw_retry);
+    try testing.expectEqual(@as(?protocol.Status.Retry, null), last_retry);
     try testing.expectEqual(@as(usize, 1), harness.log.count(.compaction));
 }
 

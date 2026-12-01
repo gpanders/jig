@@ -107,10 +107,30 @@ pub const Status = struct {
     activity: ?Activity = null,
     /// Why the run waits for the user. Null when it does not wait.
     blocked: ?Reason = null,
+    /// Active retry state for the root session. Null when not retrying.
+    retry: ?Retry = null,
 
     pub const Run = struct {
         /// When the run started, in Unix milliseconds.
         started_ms: i64,
+    };
+
+    pub const Retry = struct {
+        /// 1-based attempt number.
+        attempt: u8,
+        /// Maximum number of retries before failing.
+        max_attempts: u8,
+        /// When the next attempt starts, in Unix milliseconds. Null when the
+        /// wait has ended and the retry request is in flight.
+        next_attempt_ms: ?i64 = null,
+        /// Short description of the failure that triggered this retry.
+        reason: []const u8,
+        /// Whether this retry is for a compaction summary request.
+        compaction: bool = false,
+
+        pub fn deinit(self: Retry, gpa: std.mem.Allocator) void {
+            gpa.free(self.reason);
+        }
     };
 
     pub const Reason = enum {
@@ -121,6 +141,7 @@ pub const Status = struct {
 
     pub fn deinit(self: Status, gpa: std.mem.Allocator) void {
         if (self.activity) |activity| gpa.free(activity.text);
+        if (self.retry) |retry| retry.deinit(gpa);
     }
 };
 

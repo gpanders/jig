@@ -662,7 +662,17 @@ test "every message is one line and reads back as the same message" {
         .{ .actions = &.{} },
         .{ .status = .{} },
         .{
-            .status = .{ .run = .{ .started_ms = 1_700_000_000_000 }, .activity = .{ .text = tricky, .progress = 45 } },
+            .status = .{
+                .run = .{ .started_ms = 1_700_000_000_000 },
+                .activity = .{ .text = tricky, .progress = 45 },
+                .retry = .{
+                    .attempt = 2,
+                    .max_attempts = 3,
+                    .next_attempt_ms = 1_700_000_005_000,
+                    .reason = tricky,
+                    .compaction = true,
+                },
+            },
         },
         .{ .status = .{ .run = .{ .started_ms = 1 }, .blocked = .permission } },
         .{ .status = .{ .blocked = .question } },

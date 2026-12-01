@@ -682,6 +682,8 @@ pub const Node = struct {
     manual_compact: bool = false,
     /// The text of its run's activity, as a tool set it. Null for "Working".
     activity_text: ?[]const u8 = null,
+    /// Active retry state for the root session. Null when not retrying.
+    retry: ?protocol.Status.Retry = null,
     /// Its reply so far, for a replay.
     streaming: Streaming = .{},
     /// Its history, for a replay. Null for the root, whose journal
@@ -1059,6 +1061,15 @@ pub fn main(core: *Core, root: *Session) void {
                     self.setActivityText(shown, text);
                 }
             },
+            .retry => |maybe| {
+                const shown = self.rootAgent();
+                if (!shown.isActive()) {
+                    self.setRetry(shown, null);
+                    if (maybe) |retry| retry.deinit(core.gpa);
+                } else {
+                    self.setRetry(shown, maybe);
+                }
+            },
             .compacting => |now| {
                 self.rootAgent().compacting = now;
                 self.showActivity();
@@ -1092,6 +1103,7 @@ pub fn main(core: *Core, root: *Session) void {
     root_agent.events.deinit(core.gpa);
     for (root_agent.hook_prompts.items()) |prompt| core.gpa.free(prompt);
     if (root_agent.activity_text) |text| core.gpa.free(text);
+    if (root_agent.retry) |retry| retry.deinit(core.gpa);
     self.clients.deinit(core.gpa);
 }
 
@@ -1181,6 +1193,12 @@ fn setActivityText(self: *Loop, agent: *Node, text: ?[]const u8) void {
     self.showActivity();
 }
 
+fn setRetry(self: *Loop, agent: *Node, retry: ?protocol.Status.Retry) void {
+    if (agent.retry) |old| old.deinit(self.core.gpa);
+    agent.retry = retry;
+    self.sendStatus();
+}
+
 /// Sends the status when the activity changed.
 fn showActivity(self: *Loop) void {
     const root = self.rootAgent();
@@ -1228,10 +1246,22 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
 }
 
 fn status(self: *Loop) error{OutOfMemory}!protocol.Status {
+    const gpa = self.core.gpa;
+    const root = self.rootAgent();
     var now: protocol.Status = .{ .blocked = self.open_dialogs.blocked() };
-    if (self.rootAgent().run_started_ms) |ms| now.run = .{ .started_ms = ms };
+    errdefer now.deinit(gpa);
+    if (root.run_started_ms) |ms| now.run = .{ .started_ms = ms };
     if (self.reported) |*shown| {
-        now.activity = .{ .text = try self.core.gpa.dupe(u8, shown.text()), .progress = shown.progress };
+        now.activity = .{ .text = try gpa.dupe(u8, shown.text()), .progress = shown.progress };
+    }
+    if (root.retry) |retry| {
+        now.retry = .{
+            .attempt = retry.attempt,
+            .max_attempts = retry.max_attempts,
+            .next_attempt_ms = retry.next_attempt_ms,
+            .reason = try gpa.dupe(u8, retry.reason),
+            .compaction = retry.compaction,
+        };
     }
     return now;
 }
@@ -2333,6 +2363,7 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     self.tree.remove(agent);
     if (self.core.jobs) |jobs| jobs.stopFor(agent.id);
     assert(agent.activity_text == null);
+    assert(agent.retry == null);
     agent.streaming.deinit(gpa);
     gpa.free(agent.title);
     agent.session.?.destroy();
@@ -2472,6 +2503,8 @@ fn advanceAgentOnly(self: *Loop, agent: *Node, initial: Agent.Event) void {
 fn startActivity(self: *Loop, agent: *Node) void {
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = null;
+    if (agent.retry) |old| old.deinit(self.core.gpa);
+    agent.retry = null;
     self.publish();
     if (agent.run_started_ms == null) self.showRun(agent);
     self.showActivity();
@@ -2483,6 +2516,8 @@ fn stopActivity(self: *Loop, agent: *Node) void {
         if (session.run_context != null) session.release();
     }
     self.setActivityText(agent, null);
+    if (agent.retry) |old| old.deinit(self.core.gpa);
+    agent.retry = null;
     agent.run_started_ms = null;
     self.sendStatus();
     self.showActivity();

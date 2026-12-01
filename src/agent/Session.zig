@@ -691,6 +691,8 @@ pub const RunContext = struct {
     instructions: []const u8 = "",
     /// From `compact` until `record_summary`.
     summary: ?Summarized = null,
+    /// Transient retry state is active for the root session.
+    retrying: bool = false,
 };
 
 /// The system prompt, tools, and ephemeral events of a request.
@@ -863,6 +865,7 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
         .session = self,
         .model = now.name,
         .arena = .init(core.gpa),
+        .clear_retry = ctx.retrying and self.isRoot(),
     };
     const stream = &ctx.stream.?;
     const history_messages = self.history.items(.message);
@@ -891,9 +894,13 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
     span.end();
     const interrupted = self.abort.isSet();
     const finish = reply catch |err| {
-        if (err == error.OutOfMemory and !interrupted) return .out_of_memory;
+        if (err == error.OutOfMemory and !interrupted) {
+            self.clearRetry(ctx);
+            return .out_of_memory;
+        }
         const too_long = if (stream.diagnostics.retry_after_ms) |ms| ms > core.retry.max_retry_after_ms else false;
         const retryable = stream.diagnostics.retryable and !too_long;
+        if (!retryable or interrupted) self.clearRetry(ctx);
         if (!interrupted) {
             log.warn("stream_error model={s} err={s} overflow={} retryable={} reason={s}", .{
                 now.name,
@@ -908,6 +915,7 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
             .retryable = retryable,
         } };
     };
+    self.clearRetry(ctx);
     if (stream.out_of_memory and !interrupted) return .out_of_memory;
     // The loop holds the events, so it sets `events_pending`.
     return .{ .finished = .{ .reason = finish, .calls = @intCast(stream.calls.items.len), .events_pending = false } };
@@ -968,7 +976,19 @@ fn keepText(self: *Session, ctx: *RunContext) !void {
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
 }
 
-fn writeRetryReason(writer: *std.Io.Writer, reason: []const u8, strip_retry_after: bool) void {
+fn clearRetry(self: *Session, ctx: *RunContext) void {
+    const needs_clear = if (ctx.stream) |*stream| blk: {
+        const active = stream.clear_retry;
+        stream.clear_retry = false;
+        break :blk active;
+    } else ctx.retrying;
+    ctx.retrying = false;
+    if (needs_clear and self.isRoot()) self.core.setRetry(null);
+}
+
+fn cleanRetryReason(buffer: []u8, raw: []const u8, strip_retry_after: bool) []const u8 {
+    const reason = firstLine(raw, 160);
+    var writer: std.Io.Writer = .fixed(buffer);
     if (strip_retry_after) {
         const marker = " (retry after ";
         if (std.mem.find(u8, reason, marker)) |start| {
@@ -978,30 +998,12 @@ fn writeRetryReason(writer: *std.Io.Writer, reason: []const u8, strip_retry_afte
                     std.unicode.fmtUtf8(reason[0..start]),
                     std.unicode.fmtUtf8(after[close + 1 ..]),
                 }) catch {}; // ziglint-ignore: Z026
-                return;
+                return writer.buffered();
             }
         }
     }
     writer.print("{f}", .{std.unicode.fmtUtf8(reason)}) catch {}; // ziglint-ignore: Z026
-}
-
-fn formatRetryNotice(
-    buffer: []u8,
-    label: []const u8,
-    attempt: u8,
-    max_retries: u8,
-    delay_ms: u64,
-    reason: []const u8,
-) []const u8 {
-    var writer: std.Io.Writer = .fixed(buffer);
-    const secs = (delay_ms + 500) / std.time.ms_per_s;
-    writer.print("{s} ({d}/{d})", .{ label, attempt, max_retries }) catch {}; // ziglint-ignore: Z026
-    if (secs > 0) writer.print(" in {d}s", .{secs}) catch {}; // ziglint-ignore: Z026
-    if (reason.len > 0) {
-        writer.writeAll(": ") catch {}; // ziglint-ignore: Z026
-        writeRetryReason(&writer, reason, secs > 0);
-    }
-    return if (writer.end > 0) writer.buffered() else label;
+    return writer.buffered();
 }
 
 fn waitRetry(self: *Session, ctx: *RunContext, attempt: u8) void {
@@ -1010,7 +1012,8 @@ fn waitRetry(self: *Session, ctx: *RunContext, attempt: u8) void {
     const retry_after_ms = if (diag) |d| d.retry_after_ms else null;
     const delay_ms = @min(core.retry.delayMs(attempt, retry_after_ms, core.io) orelse 0, std.math.maxInt(i64) - 500);
     const raw = if (diag) |d| d.message() else "";
-    const reason = firstLine(raw, 160);
+    var reason_buf: [256]u8 = undefined;
+    const reason = cleanRetryReason(&reason_buf, raw, delay_ms > 0);
     log.warn("retry model={s} attempt={d}/{d} delay_ms={d} reason={s}", .{
         ctx.now.name,
         attempt,
@@ -1018,13 +1021,36 @@ fn waitRetry(self: *Session, ctx: *RunContext, attempt: u8) void {
         delay_ms,
         reason,
     });
-    var buffer: [256]u8 = undefined;
-    self.notify(.warning, formatRetryNotice(&buffer, "Retrying", attempt, core.retry.max_retries, delay_ms, reason));
+    const shows = self.isRoot();
+    if (shows) {
+        ctx.retrying = true;
+        core.setRetry(.{
+            .attempt = attempt,
+            .max_attempts = core.retry.max_retries,
+            .next_attempt_ms = if (delay_ms > 0) self.clock() + @as(i64, @intCast(delay_ms)) else null,
+            .reason = reason,
+            .compaction = false,
+        });
+    }
     if (delay_ms > 0) {
         _ = self.abort.wait(
             core.io,
             .{ .duration = .{ .raw = .fromMilliseconds(@intCast(delay_ms)), .clock = .awake } },
         );
+    }
+    if (shows) {
+        if (self.abort.isSet()) {
+            ctx.retrying = false;
+            core.setRetry(null);
+        } else if (delay_ms > 0) {
+            core.setRetry(.{
+                .attempt = attempt,
+                .max_attempts = core.retry.max_retries,
+                .next_attempt_ms = null,
+                .reason = reason,
+                .compaction = false,
+            });
+        }
     }
 }
 
@@ -1033,7 +1059,8 @@ fn firstLine(raw: []const u8, max_bytes: usize) []const u8 {
     return line[0..tools.content.cut(line, max_bytes)];
 }
 
-fn showProblem(self: *Session, ctx: *const RunContext, problem: Run.Problem) void {
+fn showProblem(self: *Session, ctx: *RunContext, problem: Run.Problem) void {
+    self.clearRetry(ctx);
     const detail = if (ctx.stream) |*stream| stream.diagnostics.message() else "";
     switch (problem) {
         .interrupted => self.notify(.warning, "interrupted"),
@@ -1658,6 +1685,8 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     var total_usage: ?provider.Usage = null;
     var diagnostics: provider.Diagnostics = .{};
     var reply: provider.StreamError!provider.Finish = undefined;
+    var retrying = false;
+    defer if (shows and retrying) core.setRetry(null);
     for (0..@as(usize, core.retry.max_retries) + 1) |attempt| {
         summary.text.clearRetainingCapacity();
         summary.usage = null;
@@ -1690,7 +1719,8 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
                 core.io,
             ) orelse break;
             const bounded_ms = @min(delay_ms, std.math.maxInt(i64) - 500);
-            const reason = firstLine(diagnostics.message(), 160);
+            var reason_buf: [256]u8 = undefined;
+            const reason = cleanRetryReason(&reason_buf, diagnostics.message(), bounded_ms > 0);
             log.warn("retry_compaction model={s} attempt={d}/{d} delay_ms={d} reason={s}", .{
                 writer.entry.name,
                 next_attempt,
@@ -1698,20 +1728,30 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
                 bounded_ms,
                 reason,
             });
-            var buffer: [256]u8 = undefined;
-            self.notify(.warning, formatRetryNotice(
-                &buffer,
-                "Retrying compaction",
-                next_attempt,
-                core.retry.max_retries,
-                bounded_ms,
-                reason,
-            ));
+            if (shows) {
+                retrying = true;
+                core.setRetry(.{
+                    .attempt = next_attempt,
+                    .max_attempts = core.retry.max_retries,
+                    .next_attempt_ms = if (bounded_ms > 0) self.clock() + @as(i64, @intCast(bounded_ms)) else null,
+                    .reason = reason,
+                    .compaction = true,
+                });
+            }
             if (bounded_ms > 0) {
                 if (self.abort.wait(
                     core.io,
                     .{ .duration = .{ .raw = .fromMilliseconds(@intCast(bounded_ms)), .clock = .awake } },
                 )) break;
+                if (shows) {
+                    core.setRetry(.{
+                        .attempt = next_attempt,
+                        .max_attempts = core.retry.max_retries,
+                        .next_attempt_ms = null,
+                        .reason = reason,
+                        .compaction = true,
+                    });
+                }
             }
         }
     }
@@ -1956,6 +1996,8 @@ pub const Stream = struct {
     state: ?provider.State = null,
     /// Part of the reply was dropped.
     out_of_memory: bool = false,
+    /// Clears transient retry state when the first reply event arrives.
+    clear_retry: bool = false,
     diagnostics: provider.Diagnostics = .{},
     /// The kept reply's calls. The history owns them.
     kept_calls: []const ToolCall = &.{},
@@ -2001,6 +2043,10 @@ pub const Stream = struct {
     fn begin(self: *Stream) void {
         if (self.time != null) return;
         trace.mark("agent.first_token");
+        if (self.clear_retry) {
+            self.clear_retry = false;
+            self.session.core.setRetry(null);
+        }
         const time = self.session.clock();
         self.time = time;
         self.session.send(.{ .reply_start = .{ .time = time } });
@@ -2162,29 +2208,18 @@ test "onState replaces an earlier state without leaking it" {
     try testing.expectEqualStrings("fake/model", stream.state.?.model);
 }
 
-test "formatRetryNotice strips redundant retry-after parenthetical when delay is shown" {
+test "cleanRetryReason strips redundant retry-after parenthetical when delay is active" {
     var buffer: [256]u8 = undefined;
     try testing.expectEqualStrings(
-        "Retrying (1/3) in 60s: HTTP 502: gateway | 502: Bad gateway",
-        formatRetryNotice(
-            &buffer,
-            "Retrying",
-            1,
-            3,
-            60_000,
-            "HTTP 502 (retry after 60s): gateway | 502: Bad gateway",
-        ),
+        "HTTP 502: gateway | 502: Bad gateway",
+        cleanRetryReason(&buffer, "HTTP 502 (retry after 60s): gateway | 502: Bad gateway\nextra", true),
     );
     try testing.expectEqualStrings(
-        "Retrying (1/3) in 1s: SocketUnconnected",
-        formatRetryNotice(&buffer, "Retrying", 1, 3, 1_000, "SocketUnconnected"),
+        "HTTP 429 (retry after 5s): slow",
+        cleanRetryReason(&buffer, "HTTP 429 (retry after 5s): slow", false),
     );
     try testing.expectEqualStrings(
-        "Retrying compaction (2/3) in 2s: HTTP 503: busy",
-        formatRetryNotice(&buffer, "Retrying compaction", 2, 3, 2_000, "HTTP 503 (retry after 2s): busy"),
-    );
-    try testing.expectEqualStrings(
-        "Retrying (1/2): SocketUnconnected",
-        formatRetryNotice(&buffer, "Retrying", 1, 2, 0, "SocketUnconnected"),
+        "SocketUnconnected",
+        cleanRetryReason(&buffer, "SocketUnconnected", true),
     );
 }

@@ -82,6 +82,7 @@
   .tool-part-title { font-size: 12px; margin-bottom: 2px; }
   .tool-image { max-width: 100%; max-height: 40vh; display: block; border-radius: 4px; }
   #queue:empty, #jobs:empty, #dialogs:empty, #sessions:empty { display: none; }
+  #retry { white-space: pre-wrap; overflow-wrap: anywhere; }
   #jobs { display: flex; flex-direction: column; gap: 4px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
   .job-row { display: flex; align-items: center; gap: 8px; font-size: 13px; }
   .job-row .summary { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
@@ -121,6 +122,7 @@
   <div id="sessions"></div>
   <div id="dialogs"></div>
   <div id="jobs"></div>
+  <div id="retry" class="notice warning" hidden></div>
   <div id="queue"></div>
   <div class="row"><span id="status" class="muted">connecting</span><span class="grow"></span><span id="actions" class="row"></span></div>
   <textarea id="prompt" placeholder="Message (Enter sends, Shift+Enter adds a line)"></textarea>

@@ -17,6 +17,8 @@ let usage = null;
 let queued = [];
 let jobs = new Map();
 let jobsTimer = null;
+let retryState = null;
+let retryTimer = null;
 let items = [];
 let tools = new Map();
 let open = null;
@@ -822,9 +824,48 @@ function renderUsage() {
   $("usage").textContent = parts.join(" ");
 }
 
+function clearRetry() {
+  retryState = null;
+  if (retryTimer) {
+    clearInterval(retryTimer);
+    retryTimer = null;
+  }
+  const node = $("retry");
+  if (node) {
+    node.hidden = true;
+    node.textContent = "";
+  }
+}
+
+function formatRetry(retry, nowMs) {
+  const label = retry.compaction ? "Retrying compaction" : "Retrying";
+  const remaining = retry.next_attempt_ms == null ? 0 : retry.next_attempt_ms - nowMs;
+  const head = remaining > 0
+    ? `${label} (${retry.attempt}/${retry.max_attempts}) in ${Math.ceil(remaining / 1000)}s`
+    : `${label} (${retry.attempt}/${retry.max_attempts})`;
+  return retry.reason ? `${head}: ${retry.reason}` : head;
+}
+
+function renderRetry() {
+  if (!retryState) return clearRetry();
+  const node = $("retry");
+  if (!node) return;
+  const now = Date.now();
+  node.textContent = formatRetry(retryState, now);
+  node.hidden = false;
+  const waiting = retryState.next_attempt_ms != null && retryState.next_attempt_ms > now;
+  if (waiting && !retryTimer) retryTimer = setInterval(renderRetry, 250);
+  if (!waiting && retryTimer) {
+    clearInterval(retryTimer);
+    retryTimer = null;
+  }
+}
+
 function renderStatus(status) {
   const node = $("status");
   if (!status.run) open = null;
+  retryState = status.retry ?? null;
+  renderRetry();
   if (status.blocked) {
     node.textContent = `waiting: ${status.blocked}`;
     node.className = "blocked";
