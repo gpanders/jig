@@ -135,6 +135,18 @@ pub const Core = struct {
     confirms_lock: std.Io.Mutex = .init,
     loop_task: ?std.Io.Future(void) = null,
 
+    pub const Wake = struct {
+        /// The agent that gets `event`, or null for the root agent. Owned by
+        /// the loop when non-null.
+        agent: ?[]const u8 = null,
+        event: provider.Event,
+
+        pub fn deinit(self: Wake, gpa: std.mem.Allocator) void {
+            if (self.agent) |id| gpa.free(id);
+            self.event.deinit(gpa);
+        }
+    };
+
     const Event = union(enum) {
         message: protocol.Message,
         agent_message: Loop.AgentMessage,
@@ -147,7 +159,7 @@ pub const Core = struct {
         /// A subagent waits for the loop to take it.
         spawn: *Spawn,
         /// An event for the model. The loop owns it.
-        wake: provider.Event,
+        wake: Wake,
         /// `choose` changed the selection of the agent with this id, which
         /// the loop owns.
         chosen: []const u8,
@@ -881,7 +893,17 @@ pub const Core = struct {
     /// replacing invalid UTF-8 with U+FFFD.
     pub fn raise(self: *Core, source: []const u8, text: []const u8) void {
         const event = self.textEvent(source, text) catch return;
-        self.events.putUncancelable(self.io, .{ .wake = event }) catch unreachable;
+        self.events.putUncancelable(self.io, .{ .wake = .{ .event = event } }) catch unreachable;
+    }
+
+    fn raiseFor(self: *Core, agent_id: []const u8, source: []const u8, text: []const u8) void {
+        if (agent_id.len == 0) return self.raise(source, text);
+        const id = self.gpa.dupe(u8, agent_id) catch return;
+        const event = self.textEvent(source, text) catch {
+            self.gpa.free(id);
+            return;
+        };
+        self.events.putUncancelable(self.io, .{ .wake = .{ .agent = id, .event = event } }) catch unreachable;
     }
 
     fn textEvent(self: *Core, source: []const u8, text: []const u8) !provider.Event {
@@ -890,9 +912,9 @@ pub const Core = struct {
         return .{ .source = clean_source, .text = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) };
     }
 
-    fn jobEnded(ctx: *anyopaque, _: u32, text: []const u8) void {
+    fn jobEnded(ctx: *anyopaque, agent_id: []const u8, _: u32, text: []const u8) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        self.raise("bash", text);
+        self.raiseFor(agent_id, "bash", text);
     }
 
     /// Opens a connection to `ui`. Valid after `start`. The caller closes
@@ -954,7 +976,7 @@ pub const Core = struct {
         while (self.events.take(self.io)) |unread| switch (unread) {
             .message => |message| message.deinit(self.gpa),
             .agent_message => |tagged| tagged.message.deinit(self.gpa),
-            .wake => |event| event.deinit(self.gpa),
+            .wake => |given| given.deinit(self.gpa),
             .trigger, .activity => |text| self.gpa.free(text),
             .retry_status => |maybe| if (maybe) |text| self.gpa.free(text),
             .dialog_open => |open| open.dialog.deinit(self.gpa),
@@ -7298,6 +7320,178 @@ test "a subagent with running subagents ends after their replies" {
         Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\na done" } },
         back[back.len - 1],
     );
+}
+
+test "a subagent waits for its background job and gets its end event" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.cwd = dir.root;
+    options.environ = testing.environ;
+    options.jobs = &jobs;
+    const bg_call = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = "read < gate", .cwd = dir.root, .background = true },
+        .{},
+    );
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"worker\",\"prompt\":\"run job\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("b", "bash", bg_call)},
+            .finish = .tool_calls,
+            .prompt = "run job",
+        },
+        .{ .text = &.{"job started"}, .prompt = "run job" },
+        .{ .text = &.{"job finished"}, .prompt = "run job" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForCount(4);
+    try harness.log.waitForRunEnds(1);
+    const gate = try dir.tmp.dir.openFile(testing.io, "gate", .{ .mode = .write_only });
+    try gate.writeStreamingAll(testing.io, "\n");
+    gate.close(testing.io);
+    try harness.log.waitForRunEnds(2);
+
+    const sub_wake = harness.script.answered(4).?.messages;
+    const last_sub = sub_wake[sub_wake.len - 1];
+    try testing.expect(last_sub == .event);
+    try testing.expectEqualStrings("bash", last_sub.event.source);
+    try testing.expect(std.mem.find(u8, last_sub.event.text, "ended with exit code 0") != null);
+
+    const root_wake = harness.script.answered(5).?.messages;
+    try testing.expectEqualDeep(
+        Message{ .event = .{ .source = "agent", .text = "agent 1 ended with this reply:\n\njob finished" } },
+        root_wake[root_wake.len - 1],
+    );
+    for (root_wake) |msg| {
+        if (msg == .event) try testing.expect(!std.mem.eql(u8, msg.event.source, "bash"));
+    }
+}
+
+test "a stopped subagent's background job event is dropped" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.cwd = dir.root;
+    options.environ = testing.environ;
+    options.jobs = &jobs;
+    const bg_call = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = "read < gate", .cwd = dir.root, .background = true },
+        .{},
+    );
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"worker\",\"prompt\":\"run job\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("b", "bash", bg_call)},
+            .finish = .tool_calls,
+            .prompt = "run job",
+        },
+        .{ .text = &.{"job started"}, .prompt = "run job" },
+        .{ .text = &.{"noted"}, .prompt = "go" },
+        .{ .text = &.{"pong"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForCount(4);
+    try harness.log.waitForRunEnds(1);
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "s/1") }));
+    try harness.log.waitFor(.agent_end, 1);
+    try harness.log.waitForRunEnds(2);
+
+    for (0..5_000) |_| {
+        if (jobs.running() == 0) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+
+    try harness.submit("ping");
+    try harness.log.waitForRunEnds(3);
+
+    const last_root = harness.script.answered(5).?.messages;
+    for (last_root) |msg| {
+        if (msg == .event) try testing.expect(!std.mem.eql(u8, msg.event.source, "bash"));
+    }
+}
+
+test "stop ends an idle subagent waiting on a background job" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.cwd = dir.root;
+    options.environ = testing.environ;
+    options.jobs = &jobs;
+    const bg_call = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = "read < gate", .cwd = dir.root, .background = true },
+        .{},
+    );
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"worker\",\"prompt\":\"run job\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("b", "bash", bg_call)},
+            .finish = .tool_calls,
+            .prompt = "run job",
+        },
+        .{ .text = &.{"job started"}, .prompt = "run job" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForCount(4);
+    try harness.log.waitForRunEnds(1);
+    harness.core.stop();
 }
 
 test "a nested subagent's reply goes to the agent that started it, whatever its call id" {

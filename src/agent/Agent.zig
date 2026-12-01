@@ -22,6 +22,8 @@ events: u32 = 0,
 continues: u8 = 0,
 /// Subagents that it started and that did not end.
 children: u32 = 0,
+/// Whether background jobs started by this agent still run (refreshed by Loop).
+has_jobs: bool = false,
 /// The user interrupted the current run.
 interrupted: bool = false,
 /// The user interrupted the last run, so events wait for the next prompt.
@@ -143,7 +145,10 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
         },
         .event_added => {
             self.events += 1;
-            if (!self.busy() and self.hasInput()) self.start(out);
+            if (!self.busy()) {
+                if (self.hasInput()) return self.start(out);
+                if (self.state == .idle and self.children == 0 and !self.has_jobs) self.end(out);
+            }
         },
         .hooks_ran => |hooks| switch (hooks) {
             .start => {
@@ -171,7 +176,7 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
             if (child.replied) self.events += 1;
             if (self.state != .idle) return;
             if (self.hasInput()) return self.start(out);
-            if (self.children == 0) self.end(out);
+            if (self.children == 0 and (self.stopping or !self.has_jobs)) self.end(out);
         },
         .interrupt => self.interrupt(out),
         .stop => {
@@ -289,6 +294,7 @@ fn runEndHooks(self: *Agent, out: *Commands) void {
 
 /// Starts a run for the input that waits, or leaves the agent idle.
 fn settle(self: *Agent, out: *Commands) void {
+    const stopped = self.interrupted or self.stopping;
     if (self.interrupted or self.out_of_memory) {
         if (self.queued > 0) out.appendAssumeCapacity(.return_prompts);
         self.queued = 0;
@@ -297,7 +303,7 @@ fn settle(self: *Agent, out: *Commands) void {
     self.interrupted = false;
     if (self.hasInput()) return self.start(out);
     self.state = .idle;
-    if (self.children == 0) self.end(out);
+    if (self.children == 0 and (stopped or !self.has_jobs)) self.end(out);
 }
 
 fn end(self: *Agent, out: *Commands) void {
@@ -311,7 +317,11 @@ fn end(self: *Agent, out: *Commands) void {
 
 fn interrupt(self: *Agent, out: *Commands) void {
     switch (self.state) {
-        .idle, .ended => {},
+        .idle => if (self.children == 0 and (self.has_jobs or self.stopping)) {
+            self.has_jobs = false;
+            self.end(out);
+        },
+        .ended => {},
         .running => self.forward(.interrupt, out),
         .starting, .before_end, .ending => self.interrupted = true,
     }

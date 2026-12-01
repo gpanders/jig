@@ -25,11 +25,11 @@ pub const Jobs = struct {
     /// How many reports of an end are on their way to `ended`.
     sending: usize = 0,
 
-    /// Callback invoked with the job id and completion summary line. Must copy
-    /// any retained data.
+    /// Callback invoked with the starting agent id, job id, and completion
+    /// summary line. Must copy any retained data.
     pub const Ended = struct {
         ctx: *anyopaque,
-        send: *const fn (ctx: *anyopaque, id: u32, text: []const u8) void,
+        send: *const fn (ctx: *anyopaque, agent_id: []const u8, id: u32, text: []const u8) void,
     };
 
     pub const incomplete_note = "; output may be incomplete";
@@ -74,13 +74,15 @@ pub const Jobs = struct {
         self.* = undefined;
     }
 
-    /// Adopts process group `pid` (running `command`) and its output pipe.
-    /// `seen` is previously read output out of `total` bytes (excluding any
-    /// trailing partial UTF-8 sequence, which resumes on the next read). `call`
-    /// tags sandbox denials and ends with the job. Takes ownership of `file`
-    /// on success and closes it on completion. Returns the assigned job id.
+    /// Adopts process group `pid` (running `command` for `agent_id`) and its
+    /// output pipe. `seen` is previously read output out of `total` bytes
+    /// (excluding any trailing partial UTF-8 sequence, which resumes on the
+    /// next read). `call` tags sandbox denials and ends with the job. Takes
+    /// ownership of `file` on success and closes it on completion. Returns the
+    /// assigned job id.
     pub fn adopt(
         self: *Jobs,
+        agent_id: []const u8,
         command: []const u8,
         pid: std.posix.pid_t,
         output: Io.File,
@@ -92,9 +94,12 @@ pub const Jobs = struct {
     ) !u32 {
         const job = try self.gpa.create(Job);
         errdefer self.gpa.destroy(job);
+        const owner = try self.gpa.dupe(u8, agent_id);
+        errdefer self.gpa.free(owner);
         job.* = .{
             .jobs = self,
             .id = undefined,
+            .agent_id = owner,
             .command = try self.gpa.dupe(u8, command),
             .pid = pid,
             .output = output,
@@ -204,11 +209,35 @@ pub const Jobs = struct {
         for (self.jobs.items) |job| count += @intFromBool(job.status == null);
         return count;
     }
+
+    /// How many jobs started by `agent_id` still run.
+    pub fn runningFor(self: *Jobs, agent_id: []const u8) usize {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var count: usize = 0;
+        for (self.jobs.items) |job| {
+            if (job.status == null and std.mem.eql(u8, job.agent_id, agent_id)) count += 1;
+        }
+        return count;
+    }
+
+    /// Stops every running job started by `agent_id`.
+    pub fn stopFor(self: *Jobs, agent_id: []const u8) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.jobs.items) |job| {
+            if (job.status != null or !std.mem.eql(u8, job.agent_id, agent_id)) continue;
+            job.stopping = true;
+            // ziglint-ignore: Z026
+            std.posix.kill(-job.pid, .KILL) catch {};
+        }
+    }
 };
 
 const Job = struct {
     jobs: *Jobs,
     id: u32,
+    agent_id: []const u8,
     command: []const u8,
     pid: std.posix.pid_t,
     output: Io.File,
@@ -236,6 +265,7 @@ const Job = struct {
     file: ?OutputFile = null,
 
     fn deinit(self: *Job, gpa: Allocator) void {
+        gpa.free(self.agent_id);
         gpa.free(self.command);
         if (self.file) |*file| {
             file.close(self.jobs.io);
@@ -335,7 +365,7 @@ const Job = struct {
             break :line line_buffer[0 .. description.len + suffix.len];
         };
         const ended = listener orelse return;
-        ended.send(ended.ctx, self.id, line);
+        ended.send(ended.ctx, self.agent_id, self.id, line);
         jobs.mutex.lockUncancelable(io);
         jobs.sending -= 1;
         jobs.mutex.unlock(io);
@@ -350,6 +380,7 @@ test "job output compacts without losing readable bytes or changing the omitted 
     var job: Job = .{
         .jobs = &jobs,
         .id = 1,
+        .agent_id = "",
         .command = "",
         .pid = 0,
         .output = undefined,

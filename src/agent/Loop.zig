@@ -1008,7 +1008,7 @@ pub fn main(core: *Core, root: *Session) void {
                 self.forget(closed.serial);
                 closed.forgotten.set(core.io);
             },
-            .wake => |event| self.wake(event),
+            .wake => |given| self.deliverWake(given),
             .chosen => |agent| {
                 defer core.gpa.free(agent);
                 const selected: ?Core.Selection = selected: {
@@ -1486,10 +1486,11 @@ fn isBusy(agent: *const Node) bool {
     return agent.isActive() or agent.session == null;
 }
 
-/// Ends the run of `agent`. The agents below it keep running. False when
-/// it does not run.
+/// Ends the run of `agent`, or ends an idle subagent waiting on its background
+/// jobs. The agents below it keep running. False when it is idle with no jobs.
 fn interrupt(self: *Loop, agent: *Node) bool {
-    if (!isBusy(agent)) return false;
+    const waiting_jobs = agent.parent != null and self.hasRunningJobs(agent);
+    if (!isBusy(agent) and !waiting_jobs) return false;
     agent.abort.set(self.core.io);
     if (agent.session != null) self.advanceAgent(agent, .interrupt);
     return true;
@@ -2050,6 +2051,31 @@ fn endIfAlone(self: *Loop) void {
 }
 
 /// Displays an event to the user and delivers it to the model per `raise`.
+fn deliverWake(self: *Loop, given: Core.Wake) void {
+    const gpa = self.core.gpa;
+    const target = if (given.agent) |id| target: {
+        defer gpa.free(id);
+        break :target self.agentWith(id) orelse return given.event.deinit(gpa);
+    } else self.rootAgent();
+    self.wakeAgent(target, given.event);
+}
+
+fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
+    const jobs = self.core.jobs orelse return false;
+    return jobs.runningFor(agent.id) > 0;
+}
+
+/// Gives `event` to the model of `agent`. Takes ownership of it.
+fn wakeAgent(self: *Loop, agent: *Node, event: provider.Event) void {
+    if (agent.parent == null) return self.wake(event);
+    if (self.stopping) return event.deinit(self.core.gpa);
+    agent.events.append(self.core.gpa, event) catch {
+        event.deinit(self.core.gpa);
+        return self.sendNotice(.err, "out of memory; an event for a subagent was lost");
+    };
+    self.advanceAgent(agent, .event_added);
+}
+
 fn wake(self: *Loop, event: provider.Event) void {
     const gpa = self.core.gpa;
     if (event.dupe(gpa)) |shown| {
@@ -2194,6 +2220,7 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     self.send(agent.end.?);
     self.clients.endSubscriptions(agent.id);
     self.tree.remove(agent);
+    if (self.core.jobs) |jobs| jobs.stopFor(agent.id);
     assert(agent.activity_text == null);
     assert(agent.retry_text == null);
     agent.streaming.deinit(gpa);
@@ -2267,6 +2294,7 @@ fn advanceAgentOnly(self: *Loop, agent: *Node, initial: Agent.Event) void {
     var next: ?Agent.Event = initial;
     while (next) |event| {
         const was_busy = agent.machine.busy();
+        agent.machine.has_jobs = agent.parent != null and self.hasRunningJobs(agent);
         out.clearRetainingCapacity();
         agent.machine.handle(event, &out);
         if (!was_busy and agent.machine.busy()) self.startActivity(agent);

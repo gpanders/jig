@@ -644,6 +644,7 @@ fn startJob(
         null;
     const spawned = try spawn(ctx, arena, command, cwd);
     const id = jobs.adopt(
+        ctx.metadata.agent_id orelse "",
         command,
         spawned.pid,
         spawned.output,
@@ -806,6 +807,7 @@ fn runCommand(
         }
         const spilled = if (tail.file) |*file| try file.spilled(arena, tail.total) else null;
         const id = try ctx.jobs.?.adopt(
+            ctx.metadata.agent_id orelse "",
             command,
             pid,
             stdout,
@@ -1815,7 +1817,7 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
 
         const Self = @This();
 
-        fn send(ctx: *anyopaque, _: u32, text: []const u8) void {
+        fn send(ctx: *anyopaque, _: []const u8, _: u32, text: []const u8) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.incomplete = std.mem.find(u8, text, "output may be incomplete") != null;
             self.done.set(testing.io);
@@ -1841,7 +1843,17 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
         .stdout = .{ .file = writer },
     });
     defer if (!handed) child.kill(testing.io);
-    const id = try jobs.adopt("echo one", child.id.?, output, "", 0, std.Io.Clock.awake.now(testing.io), .{}, null);
+    const id = try jobs.adopt(
+        "",
+        "echo one",
+        child.id.?,
+        output,
+        "",
+        0,
+        std.Io.Clock.awake.now(testing.io),
+        .{},
+        null,
+    );
     handed = true;
 
     try ends.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
@@ -1999,7 +2011,7 @@ test "a job reads again the start of a character that the output before it ends 
 
         const Self = @This();
 
-        fn send(ctx: *anyopaque, _: u32, _: []const u8) void {
+        fn send(ctx: *anyopaque, _: []const u8, _: u32, _: []const u8) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.done.set(testing.io);
         }
@@ -2021,7 +2033,7 @@ test "a job reads again the start of a character that the output before it ends 
     };
     defer if (!handed) child.kill(testing.io);
     const started = std.Io.Clock.awake.now(testing.io);
-    const id = try jobs.adopt("true", child.id.?, output, "a\xe2\x82", 3, started, .{}, null);
+    const id = try jobs.adopt("", "true", child.id.?, output, "a\xe2\x82", 3, started, .{}, null);
     handed = true;
     writer.close(testing.io);
 
@@ -2080,7 +2092,7 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
 
         const Self = @This();
 
-        fn send(ctx: *anyopaque, id: u32, text: []const u8) void {
+        fn send(ctx: *anyopaque, _: []const u8, id: u32, text: []const u8) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             _ = id;
             // ziglint-ignore: Z026
