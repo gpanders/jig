@@ -12,6 +12,14 @@
     --line: color-mix(in srgb, CanvasText 15%, Canvas);
     --accent: #3b82f6; --added: #16a34a; --removed: #dc2626;
     --warning: #ca8a04; --error: #dc2626; --hint: #7c3aed;
+    --syn-keyword: #9333ea; --syn-string: #15803d; --syn-comment: var(--muted);
+    --syn-number: #0e7490; --syn-type: #b45309; --syn-function: #2563eb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --syn-keyword: #c084fc; --syn-string: #4ade80;
+      --syn-number: #22d3ee; --syn-type: #facc15; --syn-function: #60a5fa;
+    }
   }
   * { box-sizing: border-box; }
   body { margin: 0; font: 14px/1.45 system-ui, sans-serif; display: flex; flex-direction: column; height: 100vh; }
@@ -62,6 +70,13 @@
   .warning { color: var(--warning); } .error { color: var(--error); } .hint { color: var(--hint); }
   .bold { font-weight: 600; } .italic { font-style: italic; }
   .prefix { user-select: none; }
+  .reply-code { display: block; border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; margin: 4px 0; }
+  .hljs-keyword, .hljs-selector-tag, .hljs-meta-keyword { color: var(--syn-keyword); }
+  .hljs-string, .hljs-regexp, .hljs-template-tag, .hljs-addition { color: var(--syn-string); }
+  .hljs-comment, .hljs-doctag { color: var(--syn-comment); font-style: italic; }
+  .hljs-number, .hljs-numbers, .hljs-literal, .hljs-symbol, .hljs-bullet { color: var(--syn-number); }
+  .hljs-type, .hljs-class .hljs-title, .hljs-built_in, .hljs-title.class_ { color: var(--syn-type); }
+  .hljs-title, .hljs-title.function_, .hljs-function, .hljs-section { color: var(--syn-function); }
   .tool-part-title { font-size: 12px; margin-bottom: 2px; }
   .tool-image { max-width: 100%; max-height: 40vh; display: block; border-radius: 4px; }
   #queue:empty, #dialogs:empty, #sessions:empty { display: none; }
@@ -99,6 +114,8 @@
   <div class="row"><span id="status" class="muted">connecting</span><span class="grow"></span><span id="actions" class="row"></span></div>
   <textarea id="prompt" placeholder="Message (Enter sends, Shift+Enter adds a line)"></textarea>
 </footer>
+<script src="vendor/highlight.min.js"></script>
+<script src="vendor/zig.min.js"></script>
 <script src="app.js"></script>
 </body>
 </html>

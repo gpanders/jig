@@ -89,35 +89,150 @@ function renderBody(parts) {
   return frag;
 }
 
-function renderBundle(bundle) {
-  if (bundle["application/vnd.jig.code+json"]) {
-    const code = bundle["application/vnd.jig.code+json"];
-    const lines = code.lines || [];
-    if (lines.length === 0) return null;
-    const node = el("span", "block");
-    let maxNum = 0;
-    let hasNumbers = false;
-    for (const line of lines) {
-      if (line.number != null) {
-        hasNumbers = true;
-        if (line.number > maxNum) maxNum = line.number;
-      }
+const LANGUAGE_ALIASES = {
+  sh: "bash", shell: "bash", zsh: "bash", bash: "bash",
+  ".bashrc": "bash", ".zshrc": "bash", ".profile": "bash",
+  js: "javascript", mjs: "javascript", cjs: "javascript", jsx: "javascript",
+  ts: "typescript", mts: "typescript", cts: "typescript", tsx: "typescript",
+  py: "python", rb: "ruby", rs: "rust", yml: "yaml", md: "markdown",
+  h: "c", hpp: "cpp", cc: "cpp", cxx: "cpp",
+  makefile: "makefile", gnumakefile: "makefile", dockerfile: "dockerfile",
+  "text/javascript": "javascript", "application/javascript": "javascript",
+  "application/x-javascript": "javascript", "application/ecmascript": "javascript",
+  "text/typescript": "typescript", "application/typescript": "typescript",
+  "application/json": "json", "text/json": "json",
+  "text/x-sh": "bash", "application/x-sh": "bash",
+  "text/x-shellscript": "bash", "application/x-shellscript": "bash",
+  "text/x-lua": "lua", "application/x-lua": "lua",
+  "text/x-zig": "zig", "text/x-python": "python", "application/x-python": "python",
+  "text/x-ruby": "ruby", "application/x-ruby": "ruby",
+  "text/x-rust": "rust", "text/x-go": "go", "text/x-c": "c", "text/x-c++": "cpp",
+  "text/yaml": "yaml", "application/yaml": "yaml", "application/x-yaml": "yaml",
+  "text/toml": "ini", "application/toml": "ini",
+  "text/html": "xml", "text/xml": "xml", "application/xml": "xml",
+  "text/css": "css", "text/x-sql": "sql", "application/sql": "sql",
+  "text/markdown": "markdown",
+};
+
+function resolveLanguage(hint) {
+  if (!hint || typeof hljs === "undefined") return null;
+  let key = String(hint).trim().toLowerCase();
+  const semi = key.indexOf(";");
+  if (semi !== -1) key = key.slice(0, semi).trim();
+  const name = LANGUAGE_ALIASES[key] || key;
+  return hljs.getLanguage(name) ? name : null;
+}
+
+// Splits highlight.js HTML into one HTML string per line, closing and reopening
+// open <span> tags across line boundaries so multi-line tokens stay colored.
+function highlightLines(text, hint) {
+  const language = resolveLanguage(hint);
+  if (!language || !text) return null;
+  const html = hljs.highlight(text, { language, ignoreIllegals: true }).value;
+  const lines = [];
+  const stack = [];
+  let current = "";
+  const token = /(<\/?span\b[^>]*>|\n)/g;
+  let last = 0;
+  let match;
+  while ((match = token.exec(html)) !== null) {
+    current += html.slice(last, match.index);
+    const part = match[1];
+    if (part === "\n") {
+      for (let i = stack.length - 1; i >= 0; i--) current += "</span>";
+      lines.push(current);
+      current = stack.join("");
+    } else if (part === "</span>") {
+      stack.pop();
+      current += part;
+    } else {
+      stack.push(part);
+      current += part;
     }
-    const width = hasNumbers ? String(maxNum).length : 0;
+    last = token.lastIndex;
+  }
+  current += html.slice(last);
+  for (let i = stack.length - 1; i >= 0; i--) current += "</span>";
+  lines.push(current);
+  return lines;
+}
+
+function appendHtml(parent, html) {
+  const span = document.createElement("span");
+  span.innerHTML = html;
+  parent.append(span);
+}
+
+function renderCode(code) {
+  const lines = code.lines || [];
+  if (lines.length === 0) return null;
+  const node = el("span", "block");
+  let maxNum = 0;
+  let hasNumbers = false;
+  let hasChanges = false;
+  for (const line of lines) {
+    if (line.number != null) {
+      hasNumbers = true;
+      if (line.number > maxNum) maxNum = line.number;
+    }
+    if (line.change === "added" || line.change === "removed") hasChanges = true;
+  }
+  const width = hasNumbers ? String(maxNum).length : 0;
+  const bashPrompt = !hasNumbers && !hasChanges && code.language === "bash";
+
+  if (hasChanges) {
+    const oldText = lines.filter((l) => l.change !== "added").map((l) => l.text || "").join("\n");
+    const newText = lines.filter((l) => l.change !== "removed").map((l) => l.text || "").join("\n");
+    const oldHtml = highlightLines(oldText, code.language);
+    const newHtml = highlightLines(newText, code.language);
+    let oldIdx = 0;
+    let newIdx = 0;
     lines.forEach((line, idx) => {
       if (idx > 0) node.append("\n");
       if (hasNumbers) {
         const num = line.number != null ? String(line.number).padStart(width, " ") : " ".repeat(width);
-        node.append(el("span", "muted prefix", `${num}  `));
+        node.append(el("span", "muted prefix", `${num} `));
       }
-      if (line.change === "added" || line.change === "removed") {
-        node.append(el("span", `${line.change} prefix`, line.change === "added" ? "+ " : "- "));
-        node.append(el("span", line.change, line.text || ""));
+      const change = line.change;
+      const sign = change === "added" ? "+ " : change === "removed" ? "- " : "  ";
+      node.append(el("span", `${change ? `${change} ` : ""}prefix`, sign));
+      let html = null;
+      if (change === "removed") {
+        html = oldHtml ? oldHtml[oldIdx] : null;
+        oldIdx += 1;
+      } else if (change === "added") {
+        html = newHtml ? newHtml[newIdx] : null;
+        newIdx += 1;
       } else {
-        node.append(line.text || "");
+        html = newHtml ? newHtml[newIdx] : (oldHtml ? oldHtml[oldIdx] : null);
+        oldIdx += 1;
+        newIdx += 1;
       }
+      if (html != null) appendHtml(node, html);
+      else if (change) node.append(el("span", change, line.text || ""));
+      else node.append(line.text || "");
     });
     return node;
+  }
+
+  const allHtml = highlightLines(lines.map((l) => l.text || "").join("\n"), code.language);
+  lines.forEach((line, idx) => {
+    if (idx > 0) node.append("\n");
+    if (hasNumbers) {
+      const num = line.number != null ? String(line.number).padStart(width, " ") : " ".repeat(width);
+      node.append(el("span", "muted prefix", `${num}  `));
+    } else if (bashPrompt) {
+      node.append(el("span", "muted prefix", idx === 0 ? "$ " : "  "));
+    }
+    if (allHtml && allHtml[idx] != null) appendHtml(node, allHtml[idx]);
+    else node.append(line.text || "");
+  });
+  return node;
+}
+
+function renderBundle(bundle) {
+  if (bundle["application/vnd.jig.code+json"]) {
+    return renderCode(bundle["application/vnd.jig.code+json"]);
   }
   if (bundle["text/x-diff"] != null) {
     const node = el("span", "block");
@@ -139,6 +254,18 @@ function renderBundle(bundle) {
       const img = el("img", "tool-image");
       img.src = `data:${mime};base64,${value}`;
       return img;
+    }
+  }
+  for (const [mime, value] of Object.entries(bundle)) {
+    if (mime === "text/plain" || typeof value !== "string") continue;
+    const html = highlightLines(value, mime);
+    if (html) {
+      const node = el("span", "block");
+      html.forEach((line, idx) => {
+        if (idx > 0) node.append("\n");
+        appendHtml(node, line);
+      });
+      return node;
     }
   }
   if (bundle["text/plain"]) {
@@ -265,11 +392,68 @@ function textItem(kind) {
   return { kind, text: "", node, body };
 }
 
+function renderAssistant(container, text) {
+  if (!text.includes("```")) {
+    container.textContent = text;
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  const lines = text.split("\n");
+  let prose = [];
+  let fence = null;
+  let code = [];
+  const flushProse = () => {
+    if (prose.length === 0) return;
+    frag.append(prose.join("\n"));
+    prose = [];
+  };
+  const flushCode = () => {
+    const pre = el("pre", "block code reply-code");
+    const body = code.join("\n");
+    const html = highlightLines(body, fence.lang);
+    if (html) {
+      html.forEach((line, idx) => {
+        if (idx > 0) pre.append("\n");
+        appendHtml(pre, line);
+      });
+    } else {
+      pre.textContent = body;
+    }
+    frag.append(pre);
+    fence = null;
+    code = [];
+  };
+  for (const line of lines) {
+    if (!fence) {
+      const openFence = line.match(/^ {0,3}(`{3,})([^`]*)$/);
+      if (openFence) {
+        flushProse();
+        fence = { ticks: openFence[1].length, lang: openFence[2].trim().split(/\s+/)[0] || "" };
+        continue;
+      }
+      prose.push(line);
+    } else {
+      const closeFence = line.match(/^ {0,3}(`{3,})\s*$/);
+      if (closeFence && closeFence[1].length >= fence.ticks) {
+        flushCode();
+        continue;
+      }
+      code.push(line);
+    }
+  }
+  if (fence) flushCode();
+  else flushProse();
+  container.replaceChildren(frag);
+}
+
 function appendDelta(kind, text) {
   if (kind === "assistant" || options.thinking !== "hidden") run = null;
   if (!open || open.kind !== kind) open = add(textItem(kind));
   open.text += text;
-  follow(() => (open.body.textContent = open.text));
+  follow(() => {
+    if (kind === "assistant") renderAssistant(open.body, open.text);
+    else open.body.textContent = open.text;
+  });
 }
 
 const nextThinking = { hidden: "collapsed", collapsed: "expanded", expanded: "hidden" };
@@ -289,7 +473,8 @@ function discard(kind, count) {
     const bytes = encoder.encode(item.text);
     const keep = Math.max(0, bytes.length - count);
     item.text = decoder.decode(bytes.subarray(0, keep));
-    item.body.textContent = item.text;
+    if (kind === "assistant") renderAssistant(item.body, item.text);
+    else item.body.textContent = item.text;
     return;
   }
 }
@@ -668,6 +853,22 @@ function attach() {
       "application/vnd.jig.code+json",
       "text/x-diff",
       "application/vnd.jig.segments+json",
+      "text/*",
+      "application/json",
+      "application/javascript",
+      "application/x-javascript",
+      "application/ecmascript",
+      "application/x-sh",
+      "application/x-shellscript",
+      "application/x-lua",
+      "application/x-python",
+      "application/x-ruby",
+      "application/typescript",
+      "application/yaml",
+      "application/x-yaml",
+      "application/toml",
+      "application/xml",
+      "application/sql",
       "image/*",
     ],
   }, (result) => {

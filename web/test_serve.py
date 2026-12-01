@@ -113,6 +113,20 @@ class ServeTest(unittest.TestCase):
             self.proxy.get("/", host="attacker.example")
         self.assertEqual(403, caught.exception.code)
 
+    def test_vendor_serves_only_js_inside_vendor(self):
+        with self.proxy.get("/vendor/highlight.min.js") as asset:
+            self.assertEqual("text/javascript; charset=utf-8", asset.headers.get("Content-Type"))
+            self.assertIn(b"hljs", asset.read())
+        with self.proxy.get("/vendor/zig.min.js") as asset:
+            self.assertIn(b"zig", asset.read())
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.proxy.get("/vendor/highlight.min.js", host="attacker.example")
+        self.assertEqual(403, caught.exception.code)
+        for bad in ("/vendor/../serve.py", "/vendor/..%2fserve.py", "/vendor/highlight.js.LICENSE", "/serve.py"):
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                self.proxy.get(bad)
+            self.assertIn(caught.exception.code, (403, 404))
+
     def test_a_prompt_streams_its_reply(self):
         client = self.proxy.connect()
         self.addCleanup(client.close)

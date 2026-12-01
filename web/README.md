@@ -23,6 +23,13 @@ The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow` and `$ 
 - The proxy changes request IDs, so IDs from different page loads do not collide in the core.
 - `/events` and `/rpc` need the token. All requests need a `Host` of `127.0.0.1` or `localhost`. Without these checks, any web page could send prompts to the agent.
 
+## Vendored libraries
+
+Syntax highlighting uses local copies in `web/vendor/` with no network requests at run time:
+
+- `web/vendor/highlight.min.js` (`highlight.js` 11.11.1, BSD-3-Clause in `highlight.js.LICENSE`)
+- `web/vendor/zig.min.js` (`highlightjs-zig` 1.0.2, MIT in `zig.LICENSE`)
+
 ## Test
 
 ```sh

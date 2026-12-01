@@ -21,11 +21,32 @@ import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+VENDOR = os.path.realpath(os.path.join(HERE, "vendor"))
 FILES = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
 }
+VENDOR_TYPES = {
+    ".js": "text/javascript; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+}
 HEARTBEAT_SECONDS = 15
+
+
+def vendor_file(path):
+    if not path.startswith("/vendor/"):
+        return None
+    rel = urllib.parse.unquote(path[len("/vendor/"):])
+    if not rel or os.path.isabs(rel):
+        return None
+    full = os.path.realpath(os.path.join(VENDOR, rel))
+    if os.path.commonpath([VENDOR, full]) != VENDOR or not os.path.isfile(full):
+        return None
+    _, ext = os.path.splitext(full)
+    kind = VENDOR_TYPES.get(ext)
+    if kind is None:
+        return None
+    return full, kind
 
 
 class Client:
@@ -134,7 +155,7 @@ def handler(bridge, token, port):
             query = urllib.parse.parse_qs(url.query)
             # The Host check stops DNS rebinding. The token stops other
             # sites and other local programs from driving the core.
-            static = self.command == "GET" and url.path in FILES
+            static = self.command == "GET" and (url.path in FILES or url.path.startswith("/vendor/"))
             if self.headers.get("Host") not in hosts or not static and query.get("token") != [token]:
                 self.reply(403, b"forbidden\n")
                 return None
@@ -155,11 +176,16 @@ def handler(bridge, token, port):
             path, _ = checked
             if path == "/events":
                 return self.events()
-            if path not in FILES:
-                return self.reply(404, b"not found\n")
-            name, kind = FILES[path]
-            with open(os.path.join(HERE, name), "rb") as file:
-                self.reply(200, file.read(), kind)
+            if path in FILES:
+                name, kind = FILES[path]
+                with open(os.path.join(HERE, name), "rb") as file:
+                    return self.reply(200, file.read(), kind)
+            vendored = vendor_file(path)
+            if vendored is not None:
+                full, kind = vendored
+                with open(full, "rb") as file:
+                    return self.reply(200, file.read(), kind)
+            return self.reply(404, b"not found\n")
 
         def do_POST(self):
             checked = self.allowed()
