@@ -2615,7 +2615,7 @@ pub const Tui = struct {
             const shown = first_line[0..content.cut(first_line, 80)];
             try left.append(arena, .{
                 .text = try arena.print("  {s}", .{shown}),
-                .style = .{ .role = .muted },
+                .style = .{ .role = if (job.status == null or selected) .normal else .muted },
             });
         }
 

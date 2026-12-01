@@ -708,7 +708,7 @@ pub const View = struct {
                     theme,
                     size.width,
                     segments,
-                    .{ .now_ms = self.builder.now_ms, .style = theme.footer },
+                    .{ .now_ms = self.builder.now_ms },
                 ),
             });
         }
@@ -2565,6 +2565,8 @@ test "job rows sit above the editor with one empty row of padding and queued pro
     // One blank row separates job rows from the editor top border.
     try testing.expectEqual(job_row.? + 2, border_row.?);
     try testing.expectEqualStrings("", std.mem.trim(u8, try draw_state.fixture.row(job_row.? + 1, arena), " "));
+    // Job rows render with the terminal's normal foreground rather than dimmed footer styling.
+    try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(0, job_row.?).fg);
     // One blank row sits above queued prompts.
     try testing.expectEqualStrings("", std.mem.trim(u8, try draw_state.fixture.row(queued_row.? - 1, arena), " "));
 }
