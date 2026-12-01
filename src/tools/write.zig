@@ -16,6 +16,7 @@ pub const definition = .{
         "Use write for a new file, or to replace all of a file. It replaces what is there.",
         "Parent directories are made for you.",
     },
+    .background = .never,
     .Args = Args,
     .execute = execute,
 };

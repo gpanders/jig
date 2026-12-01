@@ -912,9 +912,9 @@ pub const Core = struct {
         return .{ .source = clean_source, .text = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) };
     }
 
-    fn jobEnded(ctx: *anyopaque, agent_id: []const u8, _: u32, text: []const u8) void {
+    fn jobEnded(ctx: *anyopaque, agent_id: []const u8, tool: []const u8, _: u32, text: []const u8) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        self.raiseFor(agent_id, "bash", text);
+        self.raiseFor(agent_id, tool, text);
     }
 
     /// Opens a connection to `ui`. Valid after `start`. The caller closes
@@ -968,6 +968,7 @@ pub const Core = struct {
             task.await(self.io);
             self.loop_task = null;
         }
+        if (self.jobs) |jobs| jobs.shutdown();
     }
 
     pub fn deinit(self: *Core) void {
@@ -7492,6 +7493,60 @@ test "stop ends an idle subagent waiting on a background job" {
     try harness.script.waitForCount(4);
     try harness.log.waitForRunEnds(1);
     harness.core.stop();
+}
+
+test "any allowed tool called with background=true wakes its agent with its result" {
+    const Work = struct {
+        gate: std.Io.Event = .unset,
+
+        const Self = @This();
+
+        fn run(tool: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            self.gate.waitUncancelable(ctx.io);
+            return tools.plainResult(arena, "finished remote call", false);
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var work: Work = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "remote_task",
+        .description = "Runs a remote task.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &work,
+        .execute = Work.run,
+    });
+    const registry = builder.registry();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("c1", "remote_task", "{\"background\":true}")},
+            .finish = .tool_calls,
+        },
+        .{ .text = &.{"started"} },
+        .{ .text = &.{"all done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try harness.log.waitForRunEnds(1);
+    work.gate.set(testing.io);
+    try harness.log.waitForRunEnds(2);
+
+    const wake_req = harness.script.answered(2).?.messages;
+    const last = wake_req[wake_req.len - 1];
+    try testing.expect(last == .event);
+    try testing.expectEqualStrings("remote_task", last.event.source);
+    try testing.expect(std.mem.find(u8, last.event.text, "job 1 (remote_task) completed") != null);
+    try testing.expect(std.mem.find(u8, last.event.text, "finished remote call") != null);
 }
 
 test "a nested subagent's reply goes to the agent that started it, whatever its call id" {

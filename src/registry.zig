@@ -206,7 +206,7 @@ pub const Registry = struct {
         try set.ensureUnusedCapacity(arena, listed.len);
         for (listed) |tool| {
             if (set.contains(tool.name)) continue;
-            set.putAssumeCapacity(tool.name, tool.definition());
+            set.putAssumeCapacity(tool.name, try tool.definition(arena));
         }
         return set;
     }
@@ -278,7 +278,60 @@ pub const Registry = struct {
         args_json: []const u8,
     ) tools.Result {
         const tool = found orelse return tools.fail(arena, "unknown tool: {s}", .{name});
-        return tool.execute(tool, ctx, arena, args_json);
+        var run_args = args_json;
+        var run_bg = tool.background == .always;
+        if (tool.background == .allowed) {
+            const stripped = tools.schema.stripBackground(arena, args_json) catch |err| switch (err) {
+                error.InvalidBackground => return tools.fail(
+                    arena,
+                    "invalid arguments for {s}: background must be a boolean",
+                    .{tool.name},
+                ),
+                error.OutOfMemory => return tools.fail(arena, "out of memory", .{}),
+            };
+            run_bg = stripped.background;
+            run_args = stripped.args_json;
+        }
+        if (run_bg) {
+            if (tool.start_background) |start_bg| {
+                return start_bg(tool, ctx, arena, run_args);
+            }
+            return startGenericJob(ctx, arena, tool, run_args);
+        }
+        return tool.execute(tool, ctx, arena, run_args);
+    }
+
+    fn startGenericJob(
+        ctx: tools.Context,
+        arena: Allocator,
+        tool: *const Tool,
+        args_json: []const u8,
+    ) tools.Result {
+        const jobs = ctx.jobs orelse return tools.fail(arena, "background jobs are not available here", .{});
+        const id = jobs.startCall(ctx, tool, args_json) catch |err| switch (err) {
+            error.JobsDisabled => return tools.fail(
+                arena,
+                "background jobs are disabled (jig.limits.jobs is 0)",
+                .{},
+            ),
+            error.JobsFull => return tools.fail(
+                arena,
+                "too many background jobs: jig.limits.jobs allows {d} per agent, and all are still running",
+                .{jobs.max_per_agent},
+            ),
+            else => return tools.fail(arena, "cannot start background job: {s}", .{@errorName(err)}),
+        };
+        const text = arena.print(
+            "[started job {d} ({s}) in the background; check or stop it with the job tool]",
+            .{ id, tool.name },
+        ) catch return tools.fail(arena, "out of memory", .{});
+        const details_json = arena.print("{{\"job\":{d}}}", .{id}) catch "";
+        const summary = tools.content.text(arena, arena.print("job {d}", .{id}) catch "") catch &.{};
+        return .{
+            .text = text,
+            .details_json = details_json,
+            .summary = summary,
+        };
     }
 
     /// `result` changed by the `tool_result` hooks.

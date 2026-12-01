@@ -369,6 +369,7 @@ jig.agents.reviewer = {
 | --- | --- | --- |
 | `subagents` | `8` | How many subagents run at once, at all depths. An `agent` call past the limit fails without starting a subagent. |
 | `depth` | `2` | How many levels of subagents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns subagents off. |
+| `jobs` | `16` | How many background jobs (running and ended) each agent may hold. A new job past the limit reaps the oldest ended job, or fails if all are still running. |
 
 When session saving is active, Jig writes each subagent's conversation to `<session id>/agents/<number>.jsonl` beside the session file. Subagents get the numbers 1, 2, 3 and so on in each session. A number whose file exists is skipped. The model sees the number in its `agent` call's result and in the subagent's reply. A subagent's id is `<session id>/<number>`.
 

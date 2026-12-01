@@ -70,6 +70,7 @@ pub const Agents = struct {
             .parameters_json = schema.schemaJson(Args),
             .prompt = guidelines,
             .concurrent = true,
+            .background = .never,
             .ctx = self,
             .execute = execute,
             .render_call = render,

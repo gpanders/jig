@@ -599,11 +599,13 @@ pub const Host = struct {
             c.lua_setfield(state, -2, "auth");
             pushCompaction(state, self.settings.compaction);
             c.lua_setfield(state, -2, "compaction");
-            c.lua_createtable(state, 0, 2);
+            c.lua_createtable(state, 0, 3);
             c.lua_pushinteger(state, self.settings.limits.subagents);
             c.lua_setfield(state, -2, "subagents");
             c.lua_pushinteger(state, self.settings.limits.depth);
             c.lua_setfield(state, -2, "depth");
+            c.lua_pushinteger(state, self.settings.limits.jobs);
+            c.lua_setfield(state, -2, "jobs");
             c.lua_setfield(state, -2, "limits");
             pushLuaLimits(state, self.settings.lua);
             c.lua_setfield(state, -2, "lua");
@@ -5162,10 +5164,16 @@ test "Lua tool exposes schema, receives table args and returns text" {
         schema.object.get("properties").?.object.get("who").?.object.get("type").?.string,
     );
     try testing.expectEqualStrings("who", schema.object.get("required").?.array.items[0].string);
-    try testing.expectEqualStrings(
-        "{\"type\":\"object\",\"properties\":{}}",
+    const quiet_schema = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        t.dir.arena(),
         definitions.values()[tools.builtin.len + 1].parameters_json,
+        .{},
     );
+    try testing.expectEqualStrings("object", quiet_schema.object.get("type").?.string);
+    const quiet_props = quiet_schema.object.get("properties").?.object;
+    try testing.expectEqual(1, quiet_props.count());
+    try testing.expectEqualStrings("boolean", quiet_props.get("background").?.object.get("type").?.string);
 
     const result = t.call("greet", "{\"who\":\"you\",\"list\":[1,2,3]}");
     try testing.expect(!result.is_error);
@@ -7069,12 +7077,13 @@ test "jig.limits reads its default and a new limit" {
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean(
-        \\assert(jig.limits.subagents == 8 and jig.limits.depth == 2)
+        \\assert(jig.limits.subagents == 8 and jig.limits.depth == 2 and jig.limits.jobs == 16)
         \\jig.limits.subagents = 2
         \\jig.limits.depth = 3
+        \\jig.limits.jobs = 4
     );
     const read = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(agents.Limits{ .subagents = 2, .depth = 3 }, read.limits);
+    try testing.expectEqual(agents.Limits{ .subagents = 2, .depth = 3, .jobs = 4 }, read.limits);
     try testing.expectEqual(0, t.host.notices.items.len);
 }
 

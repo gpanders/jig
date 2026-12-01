@@ -18,7 +18,7 @@ pub const content = @import("ui/content.zig");
 const Registry = @import("registry.zig").Registry;
 const sandbox = @import("sandbox.zig");
 const agents = @import("agents.zig");
-pub const Jobs = @import("tools/bash/jobs.zig").Jobs;
+pub const Jobs = job.Jobs;
 pub const Seen = @import("tools/seen.zig").Seen;
 
 /// The most lines and bytes of text that one call returns by default.
@@ -267,6 +267,8 @@ pub const RenderContext = struct {
     /// The tools whose renderers a render function may use. Null for every
     /// tool.
     tools: ?Tools = null,
+    /// Whether the call asked to run in the background (`background = true`).
+    background: bool = false,
 
     /// `path` from the working directory when it is below it, else as given.
     pub fn path(self: RenderContext, given: []const u8) []const u8 {
@@ -354,18 +356,38 @@ pub const Tool = struct {
         text: []const u8,
         details_json: []const u8,
     ) Allocator.Error!RenderedResult = null,
+    /// Optional custom background starter for tools that manage their own
+    /// background execution (such as bash process adoption). Null runs `execute`
+    /// on a background task in `Jobs`.
+    start_background: ?*const fn (
+        tool: *const Tool,
+        ctx: Context,
+        arena: Allocator,
+        args_json: []const u8,
+    ) Result = null,
     /// Interactive actions offered while a call of this tool runs.
     actions: []const Action = &.{},
     /// Semantic hints about the tool's effects.
     annotations: Annotations = .{},
     /// Whether consecutive calls may run concurrently even when not read-only.
     concurrent: bool = false,
+    /// Whether calls of this tool may run as background jobs.
+    background: Background = .allowed,
     /// Where this tool is offered to the model.
     visibility: Visibility = .both,
     /// Optional summary of the tool's namespace (the prefix before `__`).
     namespace_description: ?[]const u8 = null,
     /// The tool that this one took the place of. A registry sets it.
     previous: ?*const Tool = null,
+
+    pub const Background = enum {
+        /// Always runs as a background job.
+        always,
+        /// Runs in the foreground by default, or as a job when `background=true`.
+        allowed,
+        /// Cannot run as a background job; no `background` argument is offered.
+        never,
+    };
 
     pub const Concurrency = enum {
         /// Runs alone in call order.
@@ -387,10 +409,14 @@ pub const Tool = struct {
         return .serial;
     }
 
-    pub fn definition(self: *const Tool) Definition {
+    pub fn definition(self: *const Tool, arena: Allocator) Allocator.Error!Definition {
+        const params = if (self.background == .allowed)
+            try schema.withBackground(arena, self.parameters_json)
+        else
+            self.parameters_json;
         return .{
             .description = self.description,
-            .parameters_json = self.parameters_json,
+            .parameters_json = params,
             .prompt = self.prompt,
             .visibility = self.visibility,
             .namespace_description = self.namespace_description,
@@ -413,17 +439,29 @@ fn Builtin(comptime module: type) type {
                 module.definition.annotations
             else
                 .{},
+            .background = if (@hasField(@TypeOf(module.definition), "background"))
+                module.definition.background
+            else
+                .allowed,
             .visibility = if (@hasField(@TypeOf(module.definition), "visibility"))
                 module.definition.visibility
             else
                 .both,
             .execute = run,
+            .start_background = if (@hasField(@TypeOf(module.definition), "start_background"))
+                runBackground
+            else
+                null,
             .render_call = show,
             .render_result = showResult,
         };
 
         fn run(_: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result {
-            return executeTool(module, ctx, arena, args_json);
+            return executeTool(module, ctx, arena, args_json, module.definition.execute);
+        }
+
+        fn runBackground(_: *const Tool, ctx: Context, arena: Allocator, args_json: []const u8) Result {
+            return executeTool(module, ctx, arena, args_json, module.definition.start_background);
         }
 
         fn show(
@@ -432,13 +470,19 @@ fn Builtin(comptime module: type) type {
             arena: Allocator,
             args_json: []const u8,
         ) Allocator.Error!?RenderedCall {
+            var render_ctx = ctx;
+            if (tool.background == .allowed) {
+                if (schema.stripBackground(arena, args_json)) |stripped| {
+                    render_ctx.background = stripped.background;
+                } else |_| {}
+            }
             if (std.json.parseFromSliceLeaky(
                 module.definition.Args,
                 arena,
                 args_json,
                 .{ .ignore_unknown_fields = true },
             )) |args| {
-                const shown = try module.renderCall(arena, ctx, args);
+                const shown = try module.renderCall(arena, render_ctx, args);
                 return if (@TypeOf(shown) == RenderedCall) shown else .{ .summary = shown };
             } else |_| {}
             return .{ .summary = try content.text(arena, args_json) };
@@ -476,7 +520,7 @@ pub const builtin = blk: {
 pub fn definitionsOf(arena: Allocator, list: []const *const Tool) Allocator.Error!Set {
     var set: Set = .empty;
     try set.ensureTotalCapacity(arena, list.len);
-    for (list) |tool| set.putAssumeCapacity(tool.name, tool.definition());
+    for (list) |tool| set.putAssumeCapacity(tool.name, try tool.definition(arena));
     return set;
 }
 
@@ -485,6 +529,7 @@ fn executeTool(
     ctx: Context,
     arena: Allocator,
     args_json: []const u8,
+    comptime func: anytype,
 ) Result {
     const tool = module.definition;
     var detail: ?[]const u8 = null;
@@ -513,7 +558,7 @@ fn executeTool(
         return fail(arena, "invalid arguments for {s}: {s}", .{ tool.name, text });
     };
 
-    const output = tool.execute(inner, arena, args) catch |err| {
+    const output = func(inner, arena, args) catch |err| {
         if (detail) |text| {
             return fail(arena, "{s}", .{text});
         }

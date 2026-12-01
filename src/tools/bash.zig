@@ -5,7 +5,7 @@ const Latch = @import("../Latch.zig");
 const schema = @import("schema.zig");
 const sandbox = @import("../sandbox.zig");
 const denials = @import("../denials.zig");
-const Jobs = @import("bash/jobs.zig").Jobs;
+const Jobs = @import("job.zig").Jobs;
 const Registry = @import("../registry.zig").Registry;
 const OutputFile = @import("bash/OutputFile.zig");
 const helpers = @import("../testing.zig");
@@ -27,6 +27,7 @@ pub const definition = .{
     },
     .Args = Args,
     .execute = execute,
+    .start_background = startBackground,
     .actions = &[_]tools.Action{
         .{ .name = "stop", .label = "Stop" },
         .{ .name = "background", .label = "Run in background" },
@@ -45,9 +46,6 @@ pub const Args = struct {
     }) = null,
     cwd: ?schema.String(.{
         .description = "The working directory of the command. Default: the working directory of the session.",
-    }) = null,
-    background: ?schema.Boolean(.{
-        .description = "Start the command as a background job and return at once.",
     }) = null,
 };
 
@@ -139,6 +137,8 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
                     result.signal = signal;
                 },
                 .stopped => result.killed = .stopped,
+                .completed => result.code = 0,
+                .failed => result.code = 1,
             }
         },
     }
@@ -513,12 +513,15 @@ pub fn shape(
 pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
     const command = args.command.value;
     const cwd = try ctx.resolve(arena, if (args.cwd) |given| given.value else ".");
-    if (args.background != null and args.background.?.value) {
-        const jobs = ctx.jobs orelse return invalid(ctx, "background jobs are not available here");
-        return startJob(ctx, arena, jobs, command, cwd);
-    }
     const timeout = if (args.timeout) |given| given.value else default_timeout;
     return runCommand(ctx, arena, command, cwd, timeout);
+}
+
+pub fn startBackground(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output {
+    const command = args.command.value;
+    const cwd = try ctx.resolve(arena, if (args.cwd) |given| given.value else ".");
+    const jobs = ctx.jobs orelse return invalid(ctx, "background jobs are not available here");
+    return startJob(ctx, arena, jobs, command, cwd);
 }
 
 /// At most this many denials show, so that a command that is denied in a
@@ -588,6 +591,8 @@ pub fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []co
             .{ id, signal, seconds },
         ),
         .stopped => std.mem.print(buffer, "job {d} was stopped after {d:.2}s", .{ id, seconds }),
+        .completed => std.mem.print(buffer, "job {d} completed after {d:.2}s", .{ id, seconds }),
+        .failed => std.mem.print(buffer, "job {d} failed after {d:.2}s", .{ id, seconds }),
     } catch buffer[0..0];
 }
 
@@ -660,7 +665,17 @@ fn startJob(
         child.kill(ctx.io);
         spawned.output.close(ctx.io);
         spawned.call.end(ctx.io);
-        return err;
+        return switch (err) {
+            error.JobsDisabled => invalid(ctx, "background jobs are disabled (jig.limits.jobs is 0)"),
+            error.JobsFull => invalid(
+                ctx,
+                try arena.print(
+                    "too many background jobs: jig.limits.jobs allows {d} per agent, and all are still running",
+                    .{jobs.max_per_agent},
+                ),
+            ),
+            else => err,
+        };
     };
     return .{
         .text = try arena.print(
@@ -1433,7 +1448,7 @@ pub fn renderCall(
             try notes.appendSlice(arena, note);
         }
     }
-    if (args.background != null and args.background.?.value) {
+    if (ctx.background) {
         try spans.append(arena, .{ .text = "  in the background", .style = .{ .role = .muted } });
         if (notes.items.len > 0) try notes.appendSlice(arena, "  ");
         try notes.appendSlice(arena, "in the background");
@@ -1802,7 +1817,7 @@ test "failed job startup reaps the command without publishing a job" {
             else
                 startJob(ctx, dir.arena(), &jobs, "exec sleep 30", dir.root);
             try testing.expectError(error.ConcurrencyUnavailable, result);
-            try testing.expect(!jobs.exists(1));
+            try testing.expect((try jobs.statusOf(dir.arena(), "", 1)) == null);
             var status: c_int = undefined;
             const pid = Reap.pid orelse return error.ChildNotReaped;
             try testing.expectEqual(std.posix.E.CHILD, std.posix.errno(std.c.waitpid(pid, &status, std.c.W.NOHANG)));
@@ -1817,7 +1832,7 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
 
         const Self = @This();
 
-        fn send(ctx: *anyopaque, _: []const u8, _: u32, text: []const u8) void {
+        fn send(ctx: *anyopaque, _: []const u8, _: []const u8, _: u32, text: []const u8) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.incomplete = std.mem.find(u8, text, "output may be incomplete") != null;
             self.done.set(testing.io);
@@ -2011,7 +2026,7 @@ test "a job reads again the start of a character that the output before it ends 
 
         const Self = @This();
 
-        fn send(ctx: *anyopaque, _: []const u8, _: u32, _: []const u8) void {
+        fn send(ctx: *anyopaque, _: []const u8, _: []const u8, _: u32, _: []const u8) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.done.set(testing.io);
         }
@@ -2040,7 +2055,7 @@ test "a job reads again the start of a character that the output before it ends 
     try ends.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    const report = (try jobs.read(arena.allocator(), id)).?;
+    const report = (try jobs.read(arena.allocator(), "", id)).?;
     try testing.expectEqualStrings("\u{20AC}b", report.text);
     try testing.expectEqual(0, report.omitted);
 }
@@ -2092,7 +2107,7 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
 
         const Self = @This();
 
-        fn send(ctx: *anyopaque, _: []const u8, id: u32, text: []const u8) void {
+        fn send(ctx: *anyopaque, _: []const u8, _: []const u8, id: u32, text: []const u8) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             _ = id;
             // ziglint-ignore: Z026
@@ -2133,10 +2148,9 @@ test "bash renderCall emits a bash code part and keeps cwd and background notes 
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const shown = try renderCall(arena, .{ .cwd = "/repo" }, .{
+    const shown = try renderCall(arena, .{ .cwd = "/repo", .background = true }, .{
         .command = .{ .value = "if true; then echo hi; fi" },
         .cwd = .{ .value = "/repo/sub" },
-        .background = .{ .value = true },
     });
     try testing.expectEqual(@as(usize, 2), shown.body.len);
     const code = shown.body[0].bundle.code() orelse return error.TestUnexpectedResult;

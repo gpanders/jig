@@ -2128,6 +2128,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     const policies: ?*shims.Policies = if (options.shim_set) |set| @ptrCast(@alignCast(set.decider.ctx)) else null;
     // Ends the jobs that still run when the core ends, after the core stops receiving their reports.
     var jobs: tools.Jobs = .init(init.gpa, io);
+    jobs.max_per_agent = options.limits.jobs;
     defer jobs.deinit();
     const core = try Core.init(init.gpa, io, .{
         .environ = options.environ,

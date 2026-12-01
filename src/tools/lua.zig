@@ -724,15 +724,18 @@ const Runner = struct {
             return 1;
         };
 
+        const def = tool.definition(self.arena) catch {
+            return lua.raise(state, "out of memory", .{});
+        };
         var sig_buf: std.ArrayList(u8) = .empty;
-        appendToolSignature(self.arena, tool.name, tool.definition(), &sig_buf) catch {
+        appendToolSignature(self.arena, tool.name, def, &sig_buf) catch {
             return lua.raise(state, "out of memory", .{});
         };
         const sig = std.mem.trimEnd(u8, sig_buf.items, "\n");
-        const params: std.json.Value = if (tool.parameters_json.len == 0)
+        const params: std.json.Value = if (def.parameters_json.len == 0)
             .{ .object = .empty }
         else
-            std.json.parseFromSliceLeaky(std.json.Value, self.arena, tool.parameters_json, .{}) catch .{
+            std.json.parseFromSliceLeaky(std.json.Value, self.arena, def.parameters_json, .{}) catch .{
                 .object = .empty,
             };
 

@@ -337,10 +337,11 @@ jig.agents = { default = {} }
 ---@class jig.Limits
 ---@field subagents integer How many agents below the root run at once. An `agent` call past the limit fails.
 ---@field depth integer How many levels of agents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns subagents off.
+---@field jobs integer How many background jobs (running and ended) each agent may hold. A new job past the limit reaps the oldest ended job, or fails when all are still running.
 
 ---Limits for the whole agent tree.
 ---@type jig.Limits
-jig.limits = { subagents = 8, depth = 2 }
+jig.limits = { subagents = 8, depth = 2, jobs = 16 }
 
 ---@class jig.LuaLimits
 ---@field timeout number Wall-clock limit in seconds for one `lua` tool call. Defaults to `120`.

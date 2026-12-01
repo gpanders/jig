@@ -284,6 +284,65 @@ fn writeOption(
     }
 }
 
+pub const background_description =
+    "Run in the background as a job and return immediately with its job number.";
+
+/// Adds an optional `background` boolean property to a JSON Schema object if
+/// one is not already present. Leaves non-object or malformed schemas unchanged.
+pub fn withBackground(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error![]const u8 {
+    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return parameters_json,
+    };
+    if (root != .object) return parameters_json;
+    const props_entry = try root.object.getOrPut(arena, "properties");
+    if (!props_entry.found_existing) {
+        props_entry.value_ptr.* = .{ .object = .empty };
+    }
+    if (props_entry.value_ptr.* != .object) return parameters_json;
+    if (props_entry.value_ptr.object.contains("background")) return parameters_json;
+
+    var bg: std.json.ObjectMap = .empty;
+    try bg.put(arena, "type", .{ .string = "boolean" });
+    try bg.put(arena, "description", .{ .string = background_description });
+    try props_entry.value_ptr.object.put(arena, "background", .{ .object = bg });
+    return Stringify.valueAlloc(arena, root, .{});
+}
+
+pub const BackgroundArgs = struct {
+    background: bool,
+    args_json: []const u8,
+};
+
+/// Extracts and removes a top-level `background` boolean from `args_json`.
+/// Returns `error.InvalidBackground` when `background` is present with a
+/// non-boolean value.
+pub fn stripBackground(
+    arena: std.mem.Allocator,
+    args_json: []const u8,
+) (std.mem.Allocator.Error || error{InvalidBackground})!BackgroundArgs {
+    if (std.mem.find(u8, args_json, "\"background\"") == null) {
+        return .{ .background = false, .args_json = args_json };
+    }
+    var root = std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{ .background = false, .args_json = args_json },
+    };
+    if (root != .object) return .{ .background = false, .args_json = args_json };
+    const removed = root.object.fetchSwapRemove("background") orelse {
+        return .{ .background = false, .args_json = args_json };
+    };
+    const flag = switch (removed.value) {
+        .bool => |b| b,
+        .null => false,
+        else => return error.InvalidBackground,
+    };
+    return .{
+        .background = flag,
+        .args_json = try Stringify.valueAlloc(arena, root, .{}),
+    };
+}
+
 const Limited = struct {
     value: String(.{ .description = "d", .min_length = 2, .max_length = 3 }),
 };

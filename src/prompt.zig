@@ -434,7 +434,7 @@ test "the built-in tools have their guidelines, one bullet each" {
         \\
         \\## job
         \\
-        \\- Use job to read what a background command wrote since the last time, or to stop it.
+        \\- Use job to check status, read output, wait on, stop, or close background jobs.
         \\
         \\## lua
         \\
