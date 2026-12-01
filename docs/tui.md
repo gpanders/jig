@@ -109,7 +109,7 @@ In the TUI, the arrow keys, `tab`, `shift+tab`, `ctrl+p`, and `ctrl+n` move in a
 
 The TUI highlights `read`, `write`, `edit`, `bash`, and `lua` tool bodies (plus code parts from Lua tools) using tree-sitter grammars loaded dynamically at run time.
 
-Installed builds ship default grammars for `bash`, `json`, `javascript`, `lua`, and `zig` under `share/jig/grammars/` next to the `jig` binary. Each language lives in `<dir>/<language>/` with two files:
+Installed builds ship default grammars for `bash`, `c`, `go`, `html`, `javascript`, `json`, `lua`, `python`, `rust`, `tsx`, `typescript`, and `zig` under `share/jig/grammars/` next to the `jig` binary. Each language lives in `<dir>/<language>/` with two files:
 
 - `parser.dylib` on macOS or `parser.so` on Linux (exporting `tree_sitter_<language>`)
 - `highlights.scm` (tree-sitter highlight queries)

@@ -375,10 +375,17 @@ const TreeSitterBuild = struct {
     }
 };
 
+const QueryPart = struct {
+    dep: []const u8,
+    path: []const u8,
+};
+
 const GrammarSpec = struct {
     name: []const u8,
     dep: []const u8,
     has_scanner: bool,
+    src_dir: []const u8 = "src",
+    extra_queries: []const QueryPart = &.{},
 };
 
 const ts_grammars = [_]GrammarSpec{
@@ -387,6 +394,30 @@ const ts_grammars = [_]GrammarSpec{
     .{ .name = "javascript", .dep = "tree_sitter_javascript", .has_scanner = true },
     .{ .name = "lua", .dep = "tree_sitter_lua", .has_scanner = true },
     .{ .name = "zig", .dep = "tree_sitter_zig", .has_scanner = false },
+    .{ .name = "rust", .dep = "tree_sitter_rust", .has_scanner = true },
+    .{ .name = "go", .dep = "tree_sitter_go", .has_scanner = false },
+    .{ .name = "python", .dep = "tree_sitter_python", .has_scanner = true },
+    .{ .name = "html", .dep = "tree_sitter_html", .has_scanner = true },
+    .{
+        .name = "typescript",
+        .dep = "tree_sitter_typescript",
+        .has_scanner = true,
+        .src_dir = "typescript/src",
+        .extra_queries = &.{
+            .{ .dep = "tree_sitter_javascript", .path = "queries/highlights.scm" },
+        },
+    },
+    .{
+        .name = "tsx",
+        .dep = "tree_sitter_typescript",
+        .has_scanner = true,
+        .src_dir = "tsx/src",
+        .extra_queries = &.{
+            .{ .dep = "tree_sitter_javascript", .path = "queries/highlights.scm" },
+            .{ .dep = "tree_sitter_javascript", .path = "queries/highlights-jsx.scm" },
+        },
+    },
+    .{ .name = "c", .dep = "tree_sitter_c", .has_scanner = false },
 };
 
 fn addTreeSitter(
@@ -436,9 +467,9 @@ fn installTreeSitterGrammars(
             continue;
         };
         const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
-        mod.addIncludePath(dep.path("src"));
+        mod.addIncludePath(dep.path(spec.src_dir));
         mod.addCSourceFiles(.{
-            .root = dep.path("src"),
+            .root = dep.path(spec.src_dir),
             .files = if (spec.has_scanner) &.{ "parser.c", "scanner.c" } else &.{"parser.c"},
             .flags = &.{"-std=c11"},
         });
@@ -448,7 +479,10 @@ fn installTreeSitterGrammars(
             .root_module = mod,
         });
         const bin = lib.getEmittedBin();
-        const query = dep.path("queries/highlights.scm");
+        const query = mergedQuery(b, dep, spec) orelse {
+            missing = true;
+            continue;
+        };
         const parser_rel = b.fmt("{s}/parser.{s}", .{ spec.name, ext });
         const query_rel = b.fmt("{s}/highlights.scm", .{spec.name});
         b.getInstallStep().dependOn(
@@ -462,4 +496,16 @@ fn installTreeSitterGrammars(
     }
     if (missing) return null;
     return staged;
+}
+
+fn mergedQuery(b: *std.Build, dep: *std.Build.Dependency, spec: GrammarSpec) ?std.Build.LazyPath {
+    const own = dep.path("queries/highlights.scm");
+    if (spec.extra_queries.len == 0) return own;
+    const cat = b.addSystemCommand(&.{"cat"});
+    for (spec.extra_queries) |part| {
+        const extra = b.dependencyLazy(part.dep, .{}) catch return null;
+        cat.addFileArg(extra.path(part.path));
+    }
+    cat.addFileArg(own);
+    return cat.captureStdOut(.{});
 }

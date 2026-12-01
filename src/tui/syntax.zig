@@ -153,17 +153,23 @@ const capture_kind_map: std.StaticStringMap(Kind) = .initComptime(.{
     .{ "keyword", .keyword },
     .{ "conditional", .keyword },
     .{ "repeat", .keyword },
+    .{ "tag", .keyword },
     .{ "string", .string },
     .{ "character", .string },
     .{ "comment", .comment },
     .{ "number", .number },
     .{ "constant", .number },
     .{ "boolean", .number },
+    .{ "escape", .number },
     .{ "type", .type },
+    .{ "attribute", .type },
+    .{ "constructor", .type },
+    .{ "label", .type },
     .{ "function", .function },
     .{ "method", .function },
     .{ "operator", .operator },
     .{ "punctuation", .punctuation },
+    .{ "delimiter", .punctuation },
 });
 
 const mime_map: std.StaticStringMap([]const u8) = .initComptime(.{
@@ -1548,4 +1554,52 @@ test "markdown source highlighting colors headings, inline code, links, and fenc
     try testing.expect(saw_code);
     try testing.expect(saw_link);
     if (enabled) try testing.expect(saw_lua_kw);
+}
+
+test "bundled rust, go, python, html, typescript, tsx, and c grammars highlight tokens" {
+    if (!enabled) return error.SkipZigTest;
+    var languages = try Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    defer languages.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_]struct { lang: []const u8, code: []const u8, token: []const u8, kind: Kind }{
+        .{ .lang = "rs", .code = "pub fn main() { let s = \"hi\"; }", .token = "fn", .kind = .keyword },
+        .{ .lang = "go", .code = "package main\nfunc main() { _ = \"hi\" }", .token = "func", .kind = .keyword },
+        .{ .lang = "py", .code = "def greet(name):\n    return \"hi\"", .token = "def", .kind = .keyword },
+        .{ .lang = "html", .code = "<div class=\"hero\">hi</div>", .token = "div", .kind = .keyword },
+        .{
+            .lang = "ts",
+            .code = "interface Box { x: number }\nconst s = \"hi\";",
+            .token = "interface",
+            .kind = .keyword,
+        },
+        .{
+            .lang = "ts",
+            .code = "interface Box { x: number }\nconst s = \"hi\";",
+            .token = "\"hi\"",
+            .kind = .string,
+        },
+        .{
+            .lang = "tsx",
+            .code = "export function App() { return <div id=\"a\">hi</div>; }",
+            .token = "export",
+            .kind = .keyword,
+        },
+        .{ .lang = "c", .code = "int main(void) { return 0; }", .token = "return", .kind = .keyword },
+    };
+    for (cases) |case| {
+        const ranges = try languages.highlight(arena, case.lang, case.code);
+        try testing.expectEqual(@as(?[]u8, null), languages.takeNotice());
+        var found = false;
+        for (ranges) |r| {
+            if (mem.eql(u8, case.code[r.start..r.end], case.token) and r.kind == case.kind) {
+                found = true;
+                break;
+            }
+        }
+        try testing.expect(found);
+    }
 }
