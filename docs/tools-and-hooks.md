@@ -95,11 +95,11 @@ Callbacks invoked by Jig receive a context table `ctx` as their first argument (
 
 `renderresult(ctx, result)` receives `{ text, details }` and returns `summary, body` for the result. A plain string `summary` uses the `muted` role.
 
-Each return value may be `nil`, a string, a number, a span, or a list of spans (see [User interface](ui.md#styled-text)). `body` may also be a list of MIME-bundled parts `{ { title = ..., bundle = { ["text/plain"] = ... } } }`.
+Each return value may be `nil`, a string, a number, a span, or a list of spans (see [User interface](ui.md#styled-text)). `body` may also be a list of MIME-bundled parts `{ { title = ..., bundle = { ["text/javascript"] = ... } } }`. Standard code MIME types (such as `text/javascript`, `application/json`, `text/x-python`, `text/x-lua`, `text/x-shellscript`, and `text/x-zig`) are highlighted by UIs that accept them, and Jig adds a `text/plain` fallback when omitted.
 
 ```lua
 rendercall = function(_, args)
-  return "query", args.sql
+  return "query", { { bundle = { ["text/x-sql"] = args.sql } } }
 end,
 renderresult = function(_, result)
   return "ok", result.text
@@ -111,7 +111,7 @@ Visibility and fallback rules:
 - If `rendercall` returns `nil` as its first value, the UI hides the call, its result, and any subagent calls it starts. The model, hooks, and session file still receive them. Return `args.name or ""` (not `args.name`) to keep a call visible when an argument is absent. To hide every call of a tool, set `rendercall = function() end`.
 - If the second return value is `nil`, the body is empty.
 - If `renderresult` returns `nil` as its first value, the call shows no summary.
-- If a tool omits `rendercall` or `renderresult`, a replacement tool inherits the replaced tool's renderer. Otherwise, the summary of a call is its raw arguments and the body of a result is its text.
+- If a tool omits `rendercall` or `renderresult`, a replacement tool inherits the replaced tool's renderer. Otherwise, if the tool's parameter schema declares `contentMediaType` on any string property (including MCP tool input schemas), Jig renders those arguments as MIME-typed code parts and the remaining arguments as `application/json`. If no `contentMediaType` is present, the call summary is its raw arguments and the result body is its text.
 - If a render function raises an error, Jig notifies the user and uses the default renderer (raw arguments for `rendercall`, result text for `renderresult`).
 
 ## Built-in tools
@@ -179,6 +179,25 @@ jig.tool {
 ```
 
 See `examples/tools/described_bash.lua` and `examples/tools/strict_bash.lua` for complete examples.
+
+You can also replace an MCP tool to highlight a code argument when its server does not set `contentMediaType` in its input schema:
+
+```lua
+local runner = jig.tools.sandbox__run
+if runner then
+  jig.tool {
+    name = runner.name,
+    description = runner.description,
+    parameters = runner.parameters,
+    execute = function(ctx, args)
+      return ctx.tools[runner.name].execute(args)
+    end,
+    rendercall = function(_, args)
+      return args.description or "", { { bundle = { ["text/javascript"] = args.code or "" } } }
+    end,
+  }
+end
+```
 
 ## Hooks
 

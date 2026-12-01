@@ -292,7 +292,8 @@ pub const Registry = struct {
     }
 
     /// Renders a tool call for the UI. Returns null if the tool hides the call,
-    /// or raw `args_json` if the tool is unknown or has no custom renderer.
+    /// renders string arguments with schema `contentMediaType` as code parts,
+    /// or falls back to raw `args_json`.
     pub fn renderCall(
         self: *const Registry,
         arena: Allocator,
@@ -300,9 +301,10 @@ pub const Registry = struct {
         name: []const u8,
         args_json: []const u8,
     ) Allocator.Error!?tools.RenderedCall {
-        if (self.find(name)) |tool| if (tool.render_call) |show| {
-            return show(tool, ctx, arena, args_json);
-        };
+        if (self.find(name)) |tool| {
+            if (tool.render_call) |show| return show(tool, ctx, arena, args_json);
+            if (try renderMediaTypeArgs(arena, tool.parameters_json, args_json)) |rendered| return rendered;
+        }
         return .{ .summary = try tools.content.text(arena, args_json) };
     }
 
@@ -446,6 +448,124 @@ pub const Registry = struct {
         }
     }
 
+    /// Renders string arguments whose JSON Schema declares `contentMediaType`
+    /// as MIME-bundled code parts, with remaining arguments as `application/json`.
+    fn renderMediaTypeArgs(
+        arena: Allocator,
+        parameters_json: []const u8,
+        args_json: []const u8,
+    ) Allocator.Error!?tools.RenderedCall {
+        if (std.mem.find(u8, parameters_json, "contentMediaType") == null) return null;
+        const schema_val = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            parameters_json,
+            .{},
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        const props_val = switch (schema_val) {
+            .object => |obj| obj.get("properties") orelse return null,
+            else => return null,
+        };
+        const props = switch (props_val) {
+            .object => |obj| obj,
+            else => return null,
+        };
+        const args_val = std.json.parseFromSliceLeaky(
+            std.json.Value,
+            arena,
+            args_json,
+            .{},
+        ) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        const args_obj = switch (args_val) {
+            .object => |obj| obj,
+            else => return null,
+        };
+
+        var parts: std.ArrayList(tools.content.Part) = .empty;
+        var rest: std.json.ObjectMap = .empty;
+        var first_code: ?[]const u8 = null;
+        const multi = args_obj.count() > 1;
+
+        var it = args_obj.iterator();
+        while (it.next()) |kv| {
+            if (mediaTypeForArg(props, kv.key_ptr.*, kv.value_ptr.*)) |media| {
+                if (first_code == null) first_code = media.text;
+                try parts.append(arena, .{
+                    .title = if (multi) kv.key_ptr.* else null,
+                    .bundle = try textBundle(arena, media.mime, media.text),
+                });
+            } else {
+                try rest.put(arena, kv.key_ptr.*, kv.value_ptr.*);
+            }
+        }
+        if (parts.items.len == 0) return null;
+
+        const summary_text = if (rest.count() > 0) blk: {
+            const rest_json = try std.json.Stringify.valueAlloc(arena, std.json.Value{ .object = rest }, .{});
+            try parts.append(arena, .{
+                .bundle = try textBundle(arena, "application/json", rest_json),
+            });
+            break :blk rest_json;
+        } else firstLineSummary(first_code orelse "");
+
+        return .{
+            .summary = try tools.content.text(arena, summary_text),
+            .body = parts.items,
+        };
+    }
+
+    const MediaArg = struct {
+        mime: []const u8,
+        text: []const u8,
+    };
+
+    fn mediaTypeForArg(props: std.json.ObjectMap, key: []const u8, value: std.json.Value) ?MediaArg {
+        const text = switch (value) {
+            .string => |s| s,
+            else => return null,
+        };
+        const prop_val = props.get(key) orelse return null;
+        const prop = switch (prop_val) {
+            .object => |obj| obj,
+            else => return null,
+        };
+        if (prop.get("type")) |kind| switch (kind) {
+            .string => |s| if (!std.mem.eql(u8, s, "string")) return null,
+            else => return null,
+        };
+        const mime_val = prop.get("contentMediaType") orelse return null;
+        const mime = switch (mime_val) {
+            .string => |s| if (s.len > 0) s else return null,
+            else => return null,
+        };
+        return .{ .mime = mime, .text = text };
+    }
+
+    fn textBundle(arena: Allocator, mime: []const u8, text: []const u8) Allocator.Error!tools.content.Bundle {
+        if (std.mem.eql(u8, mime, tools.content.mime_plain)) {
+            return .{ .entries = try arena.dupe(tools.content.Bundle.Entry, &.{
+                .{ .mime = tools.content.mime_plain, .value = .{ .text = text } },
+            }) };
+        }
+        return .{ .entries = try arena.dupe(tools.content.Bundle.Entry, &.{
+            .{ .mime = mime, .value = .{ .text = text } },
+            .{ .mime = tools.content.mime_plain, .value = .{ .text = text } },
+        }) };
+    }
+
+    fn firstLineSummary(text: []const u8) []const u8 {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        const nl = std.mem.findScalar(u8, trimmed, '\n') orelse trimmed.len;
+        const line = std.mem.trimEnd(u8, trimmed[0..nl], " \t\r");
+        return line[0..@min(line.len, 80)];
+    }
+
     fn failed(
         notify: ?tools.Notify,
         hook: Hook,
@@ -560,6 +680,75 @@ test "a registered tool is listed after the built-in ones and runs" {
     const plain = (try registry.renderCall(dir.arena(), .{}, "nope", "{\"a\":1}")).?;
     try testing.expectEqualStrings("{\"a\":1}", shown.summary[0].text);
     try testing.expectEqualStrings("{\"a\":1}", plain.summary[0].text);
+}
+
+test "renderCall renders contentMediaType string arguments as MIME parts and rest as JSON" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    var builder: Registry.Builder = try .init(dir.arena());
+    try builder.register(.{
+        .name = "eval_js",
+        .description = "Runs JavaScript.",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{" ++
+            "\"code\":{\"type\":\"string\",\"contentMediaType\":\"text/javascript\"}," ++
+            "\"timeout\":{\"type\":\"number\"}}}",
+        .execute = shout,
+    });
+    const registry = builder.registry();
+
+    const shown = (try registry.renderCall(
+        dir.arena(),
+        .{},
+        "eval_js",
+        "{\"code\":\"const x = 1;\",\"timeout\":5}",
+    )).?;
+    try testing.expectEqual(@as(usize, 2), shown.body.len);
+    try testing.expectEqualStrings("code", shown.body[0].title.?);
+    try testing.expectEqualStrings("text/javascript", shown.body[0].bundle.entries[0].mime);
+    try testing.expectEqualStrings("const x = 1;", shown.body[0].bundle.entries[0].value.text);
+    try testing.expectEqualStrings("const x = 1;", shown.body[0].bundle.plain().?);
+    try testing.expectEqualStrings("application/json", shown.body[1].bundle.entries[0].mime);
+    try testing.expectEqualStrings("{\"timeout\":5}", shown.body[1].bundle.plain().?);
+    try testing.expectEqualStrings("{\"timeout\":5}", shown.summary[0].text);
+
+    const code_only = (try registry.renderCall(
+        dir.arena(),
+        .{},
+        "eval_js",
+        "{\"code\":\"const y = 2;\\nreturn y;\"}",
+    )).?;
+    try testing.expectEqual(@as(usize, 1), code_only.body.len);
+    try testing.expectEqual(null, code_only.body[0].title);
+    try testing.expectEqualStrings("const y = 2;", code_only.summary[0].text);
+
+    // Dynamic tools (such as MCP tools) go through the same schema path.
+    const DynMock = struct {
+        const Self = @This();
+        tool: Tool = .{
+            .name = "mcp__run",
+            .description = "Runs Python.",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{" ++
+                "\"script\":{\"type\":\"string\",\"contentMediaType\":\"text/x-python\"}}}",
+            .execute = shout,
+        },
+        fn list(ptr: *anyopaque, arena: Allocator) Allocator.Error![]const *const Tool {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            return arena.dupe(*const Tool, &.{&self.tool});
+        }
+        fn settle(_: *anyopaque, _: *Latch, _: std.Io.Duration) void {}
+    };
+    var dyn: DynMock = .{};
+    var dyn_registry = registry;
+    dyn_registry.dynamic = .{ .ctx = &dyn, .list = DynMock.list, .settle = DynMock.settle };
+    const mcp_shown = (try dyn_registry.renderCall(
+        dir.arena(),
+        .{},
+        "mcp__run",
+        "{\"script\":\"print(1)\"}",
+    )).?;
+    try testing.expectEqual(@as(usize, 1), mcp_shown.body.len);
+    try testing.expectEqualStrings("text/x-python", mcp_shown.body[0].bundle.entries[0].mime);
+    try testing.expectEqualStrings("print(1)", mcp_shown.body[0].bundle.plain().?);
 }
 
 fn countingRead(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {

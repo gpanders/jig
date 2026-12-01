@@ -2194,7 +2194,7 @@ fn returnedBody(
         c.LUA_TTABLE => {
             if (isPartList(state, abs)) {
                 const encoded = encode(state, arena, abs, who);
-                return std.json.parseFromSliceLeaky(
+                const parsed = std.json.parseFromSliceLeaky(
                     tools.content.Body,
                     arena,
                     encoded,
@@ -2203,12 +2203,38 @@ fn returnedBody(
                     error.OutOfMemory => outOfMemory(state),
                     else => lua.raise(state, who ++ " returned an invalid body part list", .{}),
                 };
+                return ensurePlainFallback(arena, parsed) catch outOfMemory(state);
             }
             const spans = readTextSegment(state, arena, abs, who);
             return tools.content.segmentsBody(arena, spans, plain_fallback) catch outOfMemory(state);
         },
         else => lua.raise(state, who ++ " must return text, body parts, or nil", .{}),
     }
+}
+
+fn ensurePlainFallback(arena: Allocator, body: tools.content.Body) Allocator.Error!tools.content.Body {
+    const out = try arena.alloc(tools.content.Part, body.len);
+    for (body, out) |part, *dst| {
+        dst.* = part;
+        if (part.bundle.plain() != null) continue;
+        for (part.bundle.entries) |entry| {
+            if (std.mem.startsWith(u8, entry.mime, "image/")) continue;
+            switch (entry.value) {
+                .text => |text| {
+                    const entries = try arena.alloc(tools.content.Bundle.Entry, part.bundle.entries.len + 1);
+                    @memcpy(entries[0..part.bundle.entries.len], part.bundle.entries);
+                    entries[part.bundle.entries.len] = .{
+                        .mime = tools.content.mime_plain,
+                        .value = .{ .text = text },
+                    };
+                    dst.bundle = .{ .entries = entries };
+                    break;
+                },
+                else => {},
+            }
+        }
+    }
+    return out;
 }
 
 fn isPartList(state: State, abs: c_int) bool {
@@ -5747,6 +5773,13 @@ test "rendercall and renderresult customize collapsed, open, nil and default too
         \\  result.details == nil and "1 line" end }
         \\jig.tool { name = "quiet", execute = function() return "y" end, rendercall = function() end, renderresult =
         \\  function() end }
+        \\jig.tool {
+        \\  name = "js_part",
+        \\  execute = function() return "" end,
+        \\  rendercall = function(_, args)
+        \\    return "js", { { bundle = { ["text/javascript"] = args.code } } }
+        \\  end,
+        \\}
     );
     const made = t.builder.registry();
     const arena = t.dir.arena();
@@ -5757,6 +5790,11 @@ test "rendercall and renderresult customize collapsed, open, nil and default too
     const both = (try made.renderCall(arena, .{}, "both", "{\"q\":\"1\"}")).?;
     try testing.expectEqualStrings("a query", both.summary[0].text);
     try testing.expectEqualStrings("SELECT 1", both.body[0].bundle.plain().?);
+    const js = (try made.renderCall(arena, .{}, "js_part", "{\"code\":\"let x = 1\"}")).?;
+    try testing.expectEqual(@as(usize, 1), js.body.len);
+    try testing.expectEqualStrings("text/javascript", js.body[0].bundle.entries[0].mime);
+    try testing.expectEqualStrings("let x = 1", js.body[0].bundle.entries[0].value.text);
+    try testing.expectEqualStrings("let x = 1", js.body[0].bundle.plain().?);
     try testing.expectEqual(null, try made.renderCall(arena, .{}, "quiet", "{}"));
 
     const result = t.call("fetch", "{}");
