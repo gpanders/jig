@@ -46,29 +46,30 @@ pub const Event = union(enum) {
 /// The one queue the TUI reads: input, core messages and timers all arrive here.
 pub const Queue = vaxis.Queue(Event, 512);
 
-/// A key binding as the TUI matches it.
-const Bound = struct {
-    /// Original or canonical key spelling shown in hints and the command palette.
-    key_text: []const u8,
+/// One key step in a compiled binding sequence.
+const BoundStep = struct {
+    key: keys.Key,
     codepoint: u21,
     mods: vaxis.Key.Modifiers,
-    /// Action name, or null to block the key.
-    action: ?[]const u8,
-    /// Action arguments as JSON, or empty.
-    args: []const u8,
 
-    fn of(binding: tui_options.KeyBinding) ?Bound {
-        const key = keys.parse(binding.key) catch return null;
+    fn of(key: keys.Key) BoundStep {
         return .{
-            .key_text = binding.key,
+            .key = key,
             .codepoint = switch (key.base) {
                 .char => |char| char,
                 .named => |named| codepointOf(named),
             },
-            .mods = .{ .ctrl = key.mods.ctrl, .alt = key.mods.alt, .shift = key.mods.shift, .super = key.mods.super },
-            .action = binding.action,
-            .args = binding.args,
+            .mods = .{
+                .ctrl = key.mods.ctrl,
+                .alt = key.mods.alt,
+                .shift = key.mods.shift,
+                .super = key.mods.super,
+            },
         };
+    }
+
+    fn matches(self: BoundStep, pressed: vaxis.Key) bool {
+        return pressed.matches(self.codepoint, self.mods);
     }
 
     fn codepointOf(named: keys.Named) u21 {
@@ -91,6 +92,36 @@ const Bound = struct {
             .pagedown => Key.page_down,
             inline .f1, .f2, .f3, .f4, .f5, .f6, .f7, .f8, .f9, .f10, .f11, .f12 => |f| @field(Key, @tagName(f)),
         };
+    }
+};
+
+/// A key binding as the TUI matches it.
+const Bound = struct {
+    /// Canonical key sequence spelling shown in hints and the command palette.
+    key_text: []const u8,
+    /// Optional mode scope (`mode/key`), or null for global bindings.
+    mode: ?[]const u8 = null,
+    steps: [keys.max_sequence]BoundStep = undefined,
+    len: u8 = 0,
+    /// Action name, or null to block the key.
+    action: ?[]const u8,
+    /// Action arguments as JSON, or empty.
+    args: []const u8,
+
+    fn of(arena: std.mem.Allocator, binding: tui_options.KeyBinding) error{ InvalidKey, OutOfMemory }!Bound {
+        const seq = try keys.parseSequence(binding.key);
+        var buf: [128]u8 = undefined;
+        var w: std.Io.Writer = .fixed(&buf);
+        seq.format(&w) catch return error.InvalidKey;
+        var out: Bound = .{
+            .key_text = try arena.dupe(u8, w.buffered()),
+            .mode = seq.mode,
+            .len = seq.len,
+            .action = binding.action,
+            .args = binding.args,
+        };
+        for (seq.slice(), 0..) |step, i| out.steps[i] = BoundStep.of(step);
+        return out;
     }
 };
 
@@ -411,6 +442,9 @@ pub const Tui = struct {
     end_reason: ?[]const u8 = null,
     /// Active key bindings, oldest first. Strings live in `options_arena` or static defaults.
     bindings: std.ArrayList(Bound) = .empty,
+    /// Keys already typed toward a multi-key binding sequence.
+    pending_keys: [keys.max_sequence]keys.Key = undefined,
+    pending_keys_len: u8 = 0,
     /// The actions of the core that can run now, as the core sent them last.
     available: ?protocol.Message = null,
     /// The actions of the core that show as hints. Owned.
@@ -1054,6 +1088,7 @@ pub const Tui = struct {
                         try self.restore(returned.text);
                     },
                     .replay_start => {
+                        self.cancelPendingKeys();
                         self.replaying = true;
                         self.transcript.running = self.core_status.run != null;
                     },
@@ -1092,7 +1127,10 @@ pub const Tui = struct {
                         try self.useVars(json.text);
                     },
                     .status => |status| try self.setStatus(status),
-                    .dialog_open => |dialog| try self.dialogs.show(dialog, .core),
+                    .dialog_open => |dialog| {
+                        self.cancelPendingKeys();
+                        try self.dialogs.show(dialog, .core);
+                    },
                     .dialog_close => |id| self.dialogs.close(.core, id),
                     .agent_start => |agent| self.agents.append(self.gpa, agent) catch |err| {
                         agent.deinit(self.gpa);
@@ -1110,12 +1148,15 @@ pub const Tui = struct {
                         self.available = update;
                         _ = try self.showHints(.fresh);
                     },
-                    .session => |info| if (self.session) |*session| {
-                        self.gpa.free(session.id);
-                        session.id = info.id;
-                        self.gpa.free(session.cwd);
-                        session.cwd = info.cwd;
-                    } else update.deinit(self.gpa),
+                    .session => |info| {
+                        self.cancelPendingKeys();
+                        if (self.session) |*session| {
+                            self.gpa.free(session.id);
+                            session.id = info.id;
+                            self.gpa.free(session.cwd);
+                            session.cwd = info.cwd;
+                        } else update.deinit(self.gpa);
+                    },
                     .selection => |selection| try self.select(selection),
                     .models => |list| if (self.session) |*session| {
                         (protocol.Message{ .models = session.models }).deinit(self.gpa);
@@ -1183,6 +1224,7 @@ pub const Tui = struct {
                 }
             },
             .core_ended => |output| {
+                self.cancelPendingKeys();
                 self.replaying = false;
                 if (self.end_reason) |old| self.gpa.free(old);
                 self.end_reason = output;
@@ -1909,23 +1951,58 @@ pub const Tui = struct {
         return false;
     }
 
+    fn hasMode(self: *const Tui, mode_name: []const u8) bool {
+        if (!keys.isValidMode(mode_name)) return false;
+        for (self.options.modes.items) |mode| {
+            if (std.mem.eql(u8, mode.name, mode_name)) return true;
+        }
+        return false;
+    }
+
+    fn cancelPendingKeys(self: *Tui) void {
+        self.pending_keys_len = 0;
+    }
+
     /// Parses and installs `list` as the active key bindings.
     fn applyBindings(
         self: *Tui,
         list: []const tui_options.KeyBinding,
         notify_errors: bool,
     ) std.mem.Allocator.Error!void {
+        self.cancelPendingKeys();
         self.bindings.clearRetainingCapacity();
-        try self.bindings.ensureTotalCapacity(self.gpa, list.len);
-        for (list) |binding| {
-            const bound = Bound.of(binding) orelse {
-                if (notify_errors) {
-                    const msg = try self.gpa.print("the TUI cannot read the key {s}", .{binding.key});
+        if (notify_errors) {
+            for (self.options.modes.items) |mode| {
+                if (!keys.isValidMode(mode.name)) {
+                    const msg = try self.gpa.print("the TUI cannot use the mode {s}", .{mode.name});
                     defer self.gpa.free(msg);
                     try self.notify(msg);
                 }
-                continue;
+            }
+        }
+        try self.bindings.ensureTotalCapacity(self.gpa, list.len);
+        for (list) |binding| {
+            const bound = Bound.of(self.options_arena.allocator(), binding) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.InvalidKey => {
+                    if (notify_errors) {
+                        const msg = try self.gpa.print("the TUI cannot read the key {s}", .{binding.key});
+                        defer self.gpa.free(msg);
+                        try self.notify(msg);
+                    }
+                    continue;
+                },
             };
+            if (bound.mode) |mode_name| {
+                if (!self.hasMode(mode_name)) {
+                    if (notify_errors) {
+                        const msg = try self.gpa.print("the TUI has no mode {s}", .{mode_name});
+                        defer self.gpa.free(msg);
+                        try self.notify(msg);
+                    }
+                    continue;
+                }
+            }
             if (bound.action) |action_name| if (ownAction(action_name)) |wanted| {
                 if (!isKnownUiAction(wanted)) {
                     if (notify_errors) {
@@ -1949,6 +2026,65 @@ pub const Tui = struct {
         return false;
     }
 
+    const ScopeMatch = union(enum) {
+        none,
+        prefix: keys.Key,
+        done: KeyResult,
+    };
+
+    fn sameMode(a: ?[]const u8, b: ?[]const u8) bool {
+        const left = a orelse return b == null;
+        const right = b orelse return false;
+        return std.mem.eql(u8, left, right);
+    }
+
+    fn pendingMatches(self: *const Tui, bound: Bound) bool {
+        if (bound.len <= self.pending_keys_len) return false;
+        for (0..self.pending_keys_len) |i| {
+            if (!bound.steps[i].key.eql(self.pending_keys[i])) return false;
+        }
+        return true;
+    }
+
+    /// Matches `[pending_keys..., key]` against bindings in one mode scope
+    /// (or global when `mode == null`), newest first.
+    fn matchInScope(self: *Tui, key: vaxis.Key, mode: ?[]const u8, dialog_open: bool) !ScopeMatch {
+        const next_len: u8 = self.pending_keys_len + 1;
+        var index = self.bindings.items.len;
+        while (index > 0) {
+            index -= 1;
+            const bound = self.bindings.items[index];
+            if (!sameMode(bound.mode, mode)) continue;
+            if (!self.pendingMatches(bound)) continue;
+            if (!bound.steps[self.pending_keys_len].matches(key)) continue;
+            if (bound.len > next_len) {
+                if (dialog_open) continue;
+                return .{ .prefix = bound.steps[self.pending_keys_len].key };
+            }
+            const action_name = bound.action orelse {
+                self.cancelPendingKeys();
+                return .{ .done = .handled };
+            };
+            const saved_len = self.pending_keys_len;
+            self.pending_keys_len = 0;
+            if (ownAction(action_name)) |name| {
+                const result = try self.runUiAction(name, bound.args);
+                if (result == .passed) {
+                    self.pending_keys_len = saved_len;
+                    continue;
+                }
+                return .{ .done = result };
+            }
+            if (dialog_open or !self.canRun(action_name)) {
+                self.pending_keys_len = saved_len;
+                continue;
+            }
+            try self.runCoreAction(action_name, bound.args);
+            return .{ .done = .handled };
+        }
+        return .none;
+    }
+
     /// Routes `key` to the newest active matching binding, or to the editor if
     /// none matches.
     fn pressKey(self: *Tui, key: vaxis.Key) !KeyResult {
@@ -1964,25 +2100,36 @@ pub const Tui = struct {
             .answered => |answered| return try self.answer(answered),
         }
         const dialog_open = outcome == .ignored;
+        if (self.pending_keys_len > 0) {
+            if (key.matches(vaxis.Key.escape, .{})) {
+                self.cancelPendingKeys();
+                return .handled;
+            }
+            switch (try self.matchInScope(key, null, dialog_open)) {
+                .prefix => |step| {
+                    self.pending_keys[self.pending_keys_len] = step;
+                    self.pending_keys_len += 1;
+                    return .handled;
+                },
+                .done => |result| return result,
+                .none => {
+                    self.cancelPendingKeys();
+                    return .handled;
+                },
+            }
+        }
         if (!dialog_open and self.view.selection != null and key.matches(vaxis.Key.escape, .{})) {
             self.view.unselect();
             return .handled;
         }
-        var index = self.bindings.items.len;
-        while (index > 0) {
-            index -= 1;
-            const bound = self.bindings.items[index];
-            if (!key.matches(bound.codepoint, bound.mods)) continue;
-            const action_name = bound.action orelse return .handled;
-            if (ownAction(action_name)) |name| {
-                const result = try self.runUiAction(name, bound.args);
-                if (result == .passed) continue;
-                return result;
-            }
-            if (dialog_open) continue;
-            if (!self.canRun(action_name)) continue;
-            try self.runCoreAction(action_name, bound.args);
-            return .handled;
+        switch (try self.matchInScope(key, null, dialog_open)) {
+            .prefix => |step| {
+                self.pending_keys[0] = step;
+                self.pending_keys_len = 1;
+                return .handled;
+            },
+            .done => |result| return result,
+            .none => {},
         }
         if (outcome == .none) _ = try self.editor.handleKey(key, self.width);
         return .handled;
@@ -2171,6 +2318,7 @@ pub const Tui = struct {
         while (index > 0) {
             index -= 1;
             const binding = self.bindings.items[index];
+            if (binding.mode != null) continue;
             const name = binding.action orelse continue;
             if (std.mem.eql(u8, name, action_name)) return binding.key_text;
         }
@@ -5587,4 +5735,112 @@ test "useOptions reports invalid keys and unknown TUI actions as notices" {
     // Valid entries still apply.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f2 } }));
     try testing.expect(tui.view.timestamps);
+}
+
+test "useOptions reports unknown modes and supports blocking entries" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try harness.setKeys(&.{
+        .{ .key = "missing/j", .action = "tui:toggle_timestamps" },
+        .{ .key = "f1", .action = "tui:toggle_timestamps" },
+        .{ .key = "f1", .action = null },
+    });
+    try testing.expectEqual(@as(usize, 1), tui.transcript.items.items.len);
+    try testing.expectEqualStrings("the TUI has no mode missing", tui.transcript.items.items[0].notice.text);
+    // Blocking entry prevents older f1 binding from running.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f1 } }));
+    try testing.expect(!tui.view.timestamps);
+}
+
+test "key sequences match, drop unmatched keys, cancel on esc and obey newest-available" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try harness.setKeys(&.{
+        .{ .key = "ctrl+s>t", .action = "tui:toggle_timestamps" },
+        .{ .key = "ctrl+s>a>b", .action = "mine.deep" },
+        .{ .key = "ctrl+s", .action = "mine.plain" },
+    });
+
+    // When mine.plain is unavailable, ctrl+s falls through to the older prefix.
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
+    try testing.expect(tui.view.timestamps);
+    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try testing.expectEqualStrings("", tui.editor.slice());
+
+    // Unmatched key after prefix cancels the sequence and does not type into the editor.
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'q', .text = "q" } }));
+    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try testing.expectEqualStrings("", tui.editor.slice());
+
+    // Escape cancels a pending prefix.
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+
+    // Three-key sequence advances through intermediate steps and runs its action.
+    try harness.allow(&.{"mine.deep"});
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'a', .text = "a" } }));
+    try testing.expectEqual(@as(u8, 2), tui.pending_keys_len);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'b', .text = "b" } }));
+    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"mine.deep"}), try harness.ran(arena));
+
+    // When mine.plain becomes available, the newer plain ctrl+s wins over the older prefix.
+    try harness.allow(&.{ "mine.plain", "mine.deep" });
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "mine.deep", "mine.plain" }), try harness.ran(arena));
+
+    // A newer prefix always counts as available and wins over an older plain binding.
+    try harness.setKeys(&.{
+        .{ .key = "ctrl+s", .action = "mine.plain" },
+        .{ .key = "ctrl+s>t", .action = "tui:toggle_timestamps" },
+    });
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
+    try testing.expect(!tui.view.timestamps);
+    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+}
+
+test "opening a dialog, resync, or session switch cancels a pending key sequence" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try harness.setKeys(&.{
+        .{ .key = "ctrl+s>t", .action = "tui:toggle_timestamps" },
+    });
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
+    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .input = .{ .value = "" } } }));
+    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try harness.apply(.{ .dialog_close = 5 });
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
+    try harness.apply(.replay_start);
+    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+    try harness.apply(.replay_end);
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
+    try harness.apply(.{ .session = .{ .id = try dupe("s2"), .cwd = try dupe("/tmp") } });
+    try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
 }

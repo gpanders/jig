@@ -16,12 +16,14 @@ end)
 
 Each entry in `event.options.keys` is `{ key, action?, args? }`. Entries are ordered oldest first, with default bindings pre-populated before hooks run. To bind a key to Lua code, register the code as an action with [`jig.action`](#extension-actions) and bind its name.
 
-A key specification joins modifiers and one base key with `+`, such as `ctrl+shift+r`, `alt+b`, `esc`, `enter`, `pageup`, or `f1`. Case and modifier order do not matter.
+A key specification joins modifiers and one base key with `+`, such as `ctrl+shift+r`, `alt+b`, `esc`, `enter`, `pageup`, or `f1`. Case and modifier order do not matter, except a bare uppercase letter such as `G` means `shift+g`.
 
 - Modifiers: `ctrl` (`control`), `alt` (`opt`, `option`), `shift`, `super` (`cmd`, `command`, `meta`, `win`).
-- Named base keys: `esc` (`escape`), `enter` (`return`), `tab`, `space`, `backspace`, `delete`, `insert`, `left`, `right`, `up`, `down`, `home`, `end`, `pageup`, `pagedown`, `f1`–`f12`. Any other single printable character is also valid, except `+`.
+- Named base keys: `esc` (`escape`), `enter` (`return`), `tab`, `space`, `backspace`, `delete`, `insert`, `left`, `right`, `up`, `down`, `home`, `end`, `pageup`, `pagedown`, `f1`–`f12`. Any other single printable character is also valid, except `+` and `>`.
+- Sequences join keys with `>`, such as `ctrl+s>t` or `ctrl+s>a>b`. While a prefix is pending, `esc` cancels it and any unmatched key cancels and is dropped.
+- Mode bindings prefix a key or sequence with `<mode>/`, such as `transcript/j` or `resize/ctrl+s>l`. Mode names use lowercase ASCII letters, digits, `_`, and `-`.
 
-A key can have multiple bindings. When a key is pressed, the TUI checks entries from newest to oldest and runs the first binding whose action is currently available. For example, `ctrl+c` stops an active run, clears a non-empty editor when idle, or quits when the editor is empty. Unbound keys go to the editor.
+A key can have multiple bindings. When a key is pressed, the TUI checks entries from newest to oldest and runs the first binding whose action is currently available. A sequence prefix always counts as available, while a plain binding runs when available and falls through to older bindings otherwise. For example, `ctrl+c` stops an active run, clears a non-empty editor when idle, or quits when the editor is empty. Unbound keys go to the editor.
 
 Adding a binding does not remove older bindings of the same key. The older binding still runs when the new action is not available. For example, adding `{ key = "ctrl+l", action = "compact" }` compacts when idle, while during a run `compact` is unavailable so `ctrl+l` opens the model picker from the default binding.
 
