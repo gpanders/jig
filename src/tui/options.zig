@@ -66,7 +66,7 @@ pub const Options = struct {
     /// Key bindings, oldest first (newer bindings take precedence).
     keys: []const KeyBinding = &default_keys,
     /// Named key modes keyed by mode name.
-    modes: Modes = .{},
+    modes: Modes = .{ .items = &default_modes },
 };
 
 /// One key binding entry in `options.keys`.
@@ -116,6 +116,11 @@ pub const Modes = struct {
     }
 };
 
+/// Default named key modes shipped by the TUI.
+pub const default_modes = [_]Mode{
+    .{ .name = "transcript", .exclusive = true },
+};
+
 /// Default TUI key bindings, oldest first (newer bindings take precedence).
 pub const default_keys = [_]KeyBinding{
     .{ .key = "ctrl+c", .action = "tui:quit" },
@@ -134,6 +139,21 @@ pub const default_keys = [_]KeyBinding{
     .{ .key = "ctrl+shift+r", .action = "tui:restart" },
     .{ .key = "ctrl+z", .action = "tui:suspend" },
     .{ .key = "ctrl+y", .action = "tui:copy_to_prompt" },
+    .{ .key = "ctrl+s>t", .action = "tui:enter_mode", .args = "{\"name\":\"transcript\"}" },
+    .{ .key = "transcript/j", .action = "tui:focus_next" },
+    .{ .key = "transcript/k", .action = "tui:focus_prev" },
+    .{ .key = "transcript/down", .action = "tui:focus_next" },
+    .{ .key = "transcript/up", .action = "tui:focus_prev" },
+    .{ .key = "transcript/g", .action = "tui:focus_first" },
+    .{ .key = "transcript/G", .action = "tui:focus_last" },
+    .{ .key = "transcript/enter", .action = "tui:toggle_focused" },
+    .{ .key = "transcript/space", .action = "tui:toggle_focused" },
+    .{ .key = "transcript/y", .action = "tui:copy_focused" },
+    .{ .key = "transcript/ctrl+d", .action = "tui:scroll_focused_down", .args = "{\"lines\":5}" },
+    .{ .key = "transcript/ctrl+u", .action = "tui:scroll_focused_up", .args = "{\"lines\":5}" },
+    .{ .key = "transcript/pagedown", .action = "tui:page_down" },
+    .{ .key = "transcript/pageup", .action = "tui:page_up" },
+    .{ .key = "transcript/esc", .action = "tui:exit_mode" },
     .{ .key = "ctrl+c", .action = "interrupt" },
     .{ .key = "esc", .action = "interrupt" },
     .{ .key = "alt+up", .action = "recall" },

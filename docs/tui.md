@@ -36,7 +36,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `syntax.grammars` | `{}` | List of grammar directories searched before installed defaults. An empty list searches `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig/grammars`) first. |
 | `syntax.styles` | 16-color defaults | Table of `{ fg?, bg?, bold?, italic?, dim? }` styles keyed by `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, and `punctuation`. `fg` and `bg` accept a `0` to `255` color index or `#rrggbb` hex string. |
 | `keys` | Default TUI and core bindings | Ordered list (oldest first) of `{ key, action?, args? }` entries. Omit `action` or set it to `nil` to block a key. |
-| `modes` | `{}` | Map from mode name to `{ exclusive? }`. |
+| `modes` | `{ transcript = { exclusive = true } }` | Map from mode name to `{ exclusive? }`. |
 
 Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Only `marks.running` animates a spinner.
 

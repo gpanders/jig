@@ -13,6 +13,7 @@ const models = @import("../models.zig");
 const chrome = @import("chrome.zig");
 const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
+const transcript_view = @import("view/transcript.zig");
 const syntax = @import("syntax.zig");
 const View = @import("view/root.zig").View;
 const view_theme = @import("view/theme.zig");
@@ -206,6 +207,14 @@ const tui_actions = [_]TuiActionSpec{
     .{ .name = "enter_mode" },
     .{ .name = "exit_mode" },
     .{ .name = "exit_all_modes" },
+    .{ .name = "focus_next" },
+    .{ .name = "focus_prev" },
+    .{ .name = "focus_first" },
+    .{ .name = "focus_last" },
+    .{ .name = "toggle_focused" },
+    .{ .name = "copy_focused" },
+    .{ .name = "scroll_focused_down" },
+    .{ .name = "scroll_focused_up" },
 };
 
 const max_mode_depth: u8 = 16;
@@ -1391,11 +1400,16 @@ pub const Tui = struct {
             accept[idx] = try self.gpa.dupe(u8, mime);
             built_accept = idx + 1;
         }
+        const option_maps = try self.gpa.alloc([]const u8, 1);
+        errdefer self.gpa.free(option_maps);
+        option_maps[0] = try self.gpa.dupe(u8, "modes");
+        errdefer self.gpa.free(option_maps[0]);
         const method: protocol.Request.Method = .{ .attach = .{
             .name = name,
             .options = .{ .text = options },
             .actions = own,
             .accept = accept,
+            .option_maps = option_maps,
         } };
         if (!self.request(method, null)) {
             (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
@@ -2001,7 +2015,19 @@ pub const Tui = struct {
         return findModeIn(self.options.modes, mode_name) != null;
     }
 
+    fn hasActiveMode(self: *const Tui, mode_name: []const u8) bool {
+        for (self.mode_stack[0..self.mode_depth]) |active| {
+            if (std.mem.eql(u8, active.name, mode_name)) return true;
+        }
+        return false;
+    }
+
+    fn syncTranscriptFocus(self: *Tui, was_transcript: bool) void {
+        if (was_transcript and !self.hasActiveMode("transcript")) self.view.clearFocus();
+    }
+
     fn reconcileModes(self: *Tui, modes: tui_options.Modes) void {
+        const was_transcript = self.hasActiveMode("transcript");
         var kept: u8 = 0;
         for (0..self.mode_depth) |i| {
             const active = self.mode_stack[i];
@@ -2010,6 +2036,7 @@ pub const Tui = struct {
             kept += 1;
         }
         self.mode_depth = kept;
+        self.syncTranscriptFocus(was_transcript);
     }
 
     fn formatPendingKeys(self: *const Tui, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
@@ -2061,6 +2088,9 @@ pub const Tui = struct {
             .once = parsed.once,
         };
         self.mode_depth += 1;
+        if (std.mem.eql(u8, found.name, "transcript") and self.view.focus == null) {
+            _ = try self.view.focusMove(&self.transcript, .last);
+        }
     }
 
     fn cancelPendingKeys(self: *Tui) void {
@@ -2232,7 +2262,9 @@ pub const Tui = struct {
                     .none => {},
                 }
                 if (idx == top and !had_pending and key.matches(vaxis.Key.escape, .{})) {
+                    const was_transcript = self.hasActiveMode("transcript");
                     self.mode_depth -= 1;
+                    self.syncTranscriptFocus(was_transcript);
                     return .handled;
                 }
                 if (active.exclusive) exclusive = true;
@@ -2242,9 +2274,15 @@ pub const Tui = struct {
             if (had_pending) self.cancelPendingKeys();
             return .handled;
         }
-        if (!had_pending and !dialog_open and self.view.selection != null and key.matches(vaxis.Key.escape, .{})) {
-            self.view.unselect();
-            return .handled;
+        if (!had_pending and !dialog_open and key.matches(vaxis.Key.escape, .{})) {
+            if (self.view.selection != null) {
+                self.view.unselect();
+                return .handled;
+            }
+            if (self.view.focus != null) {
+                self.view.clearFocus();
+                return .handled;
+            }
         }
         switch (try self.matchInScope(key, null, dialog_open)) {
             .prefix => |step| {
@@ -2819,6 +2857,14 @@ pub const Tui = struct {
             enter_mode,
             exit_mode,
             exit_all_modes,
+            focus_next,
+            focus_prev,
+            focus_first,
+            focus_last,
+            toggle_focused,
+            copy_focused,
+            scroll_focused_down,
+            scroll_focused_up,
         };
         const action = std.meta.stringToEnum(Name, name) orelse return .passed;
         // Modal dialogs block global bindings except terminal job control and
@@ -2880,14 +2926,50 @@ pub const Tui = struct {
             .enter_mode => try self.enterMode(args),
             .exit_mode => {
                 if (self.mode_depth == 0) return .passed;
+                const was_transcript = self.hasActiveMode("transcript");
                 self.mode_depth -= 1;
+                self.syncTranscriptFocus(was_transcript);
             },
             .exit_all_modes => {
                 if (self.mode_depth == 0) return .passed;
+                const was_transcript = self.hasActiveMode("transcript");
                 self.mode_depth = 0;
+                self.syncTranscriptFocus(was_transcript);
+            },
+            .focus_next => _ = try self.view.focusMove(&self.transcript, .next),
+            .focus_prev => _ = try self.view.focusMove(&self.transcript, .prev),
+            .focus_first => _ = try self.view.focusMove(&self.transcript, .first),
+            .focus_last => _ = try self.view.focusMove(&self.transcript, .last),
+            .toggle_focused => {
+                if (!self.view.toggleFocused(&self.transcript)) return .passed;
+            },
+            .copy_focused => {
+                const how = copyOf(self.gpa, args) catch {
+                    try self.notify("copy_focused: as must be \"source\" or \"rendered\"");
+                    return .handled;
+                };
+                const text = try self.view.focusedText(&self.transcript, self.width, how) orelse return .passed;
+                try self.quote(text);
+            },
+            .scroll_focused_down => {
+                const lines = scrollLines(self.gpa, args);
+                if (!self.view.scrollFocused(&self.transcript, lines)) return .passed;
+            },
+            .scroll_focused_up => {
+                const lines = scrollLines(self.gpa, args);
+                if (!self.view.scrollFocused(&self.transcript, -lines)) return .passed;
             },
         }
         return .handled;
+    }
+
+    fn scrollLines(gpa: std.mem.Allocator, args: []const u8) i32 {
+        if (args.len == 0) return 1;
+        const parsed = std.json.parseFromSlice(struct { lines: u16 = 1 }, gpa, args, .{
+            .ignore_unknown_fields = true,
+        }) catch return 1;
+        defer parsed.deinit();
+        return @intCast(@max(parsed.value.lines, 1));
     }
 
     /// Parses `{ as = "source" | "rendered" }`. Defaults to `.source`.
@@ -6111,4 +6193,106 @@ test "default editor bottom border displays pending $keys and active $mode" {
     // Esc exits the mode and clears $mode.
     try harness.key(vaxis.Key.escape);
     try testing.expectEqualStrings("", try row_view.plain(arena, tui.view.borders[1][0]));
+}
+
+test "default transcript mode navigates, toggles, scrolls open calls, copies, and survives new items" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(60, 20);
+    defer screen.deinit();
+
+    // Populate a prompt, two coalesced tool calls, and a reply.
+    try tui.transcript.items.append(testing.allocator, .{
+        .user = .{ .text = try testing.allocator.dupe(u8, "run checks"), .time = 0 },
+    });
+    var big_body: std.ArrayList(u8) = .empty;
+    for (0..30) |i| try big_body.print(testing.allocator, "line {d}\n", .{i});
+    try tui.transcript.items.append(testing.allocator, .{ .tool = .{
+        .id = try testing.allocator.dupe(u8, "c1"),
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .call = .{},
+        .state = .ok,
+        .expanded = .{ .text = try big_body.toOwnedSlice(testing.allocator) },
+    } });
+    try tui.transcript.items.append(testing.allocator, .{ .tool = .{
+        .id = try testing.allocator.dupe(u8, "c2"),
+        .name = try testing.allocator.dupe(u8, "read"),
+        .call = .{},
+        .state = .ok,
+    } });
+    try tui.transcript.items.append(testing.allocator, .{ .assistant = .{
+        .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "All **done**")),
+    } });
+
+    try tui.draw(screen.win);
+
+    // Enter default transcript mode with ctrl+s>t.
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
+    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
+    try testing.expectEqualStrings("transcript", tui.mode_stack[0].name);
+    // Focus starts on the last item (the assistant reply at index 3) and stops following.
+    try testing.expectEqualDeep(@as(?transcript_view.Focus, .{ .index = 3, .group = false }), tui.view.focus);
+    try testing.expect(!tui.view.follow);
+
+    // Drawing shows the theme focus mark in column 1 of the focused item.
+    try tui.draw(screen.win);
+    var saw_focus_mark = false;
+    for (0..screen.win.height) |row| {
+        if (screen.win.readCell(1, @intCast(row))) |cell| {
+            if (std.mem.eql(u8, cell.char.grapheme, tui.view.theme.focus_mark)) saw_focus_mark = true;
+        }
+    }
+    try testing.expect(saw_focus_mark);
+
+    // `y` copies the focused reply into the editor as a blockquote.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'y', .text = "y" } }));
+    try testing.expectEqualStrings("> All **done**\n\n", tui.editor.slice());
+
+    // `k` moves up to the coalesced group row (index 1, group = true).
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'k', .text = "k" } }));
+    try testing.expectEqualDeep(@as(?transcript_view.Focus, .{ .index = 1, .group = true }), tui.view.focus);
+    // `enter` opens the coalesced group (same state as clicking the group row).
+    try harness.key(vaxis.Key.enter);
+    try testing.expect(tui.transcript.items.items[1].tool.group_open);
+
+    // `j` steps into the first call inside the open group (index 1, group = false).
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'j', .text = "j" } }));
+    try testing.expectEqualDeep(@as(?transcript_view.Focus, .{ .index = 1, .group = false }), tui.view.focus);
+    // `space` opens that tool call.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.space, .text = " " } }));
+    try testing.expect(tui.transcript.items.items[1].tool.open);
+    try tui.draw(screen.win);
+
+    // `ctrl+d` scrolls the focused open tool call down, `ctrl+u` scrolls it back up.
+    try testing.expectEqual(@as(u32, 0), tui.transcript.items.items[1].tool.scroll);
+    try testing.expect(try tui.handle(ctrl('d')));
+    try testing.expectEqual(@as(u32, 5), tui.transcript.items.items[1].tool.scroll);
+    try testing.expect(try tui.handle(ctrl('u')));
+    try testing.expectEqual(@as(u32, 0), tui.transcript.items.items[1].tool.scroll);
+
+    // Focus survives new items arriving.
+    try tui.transcript.items.append(testing.allocator, .{ .assistant = .{
+        .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "more")),
+    } });
+    try tui.draw(screen.win);
+    try testing.expectEqualDeep(@as(?transcript_view.Focus, .{ .index = 1, .group = false }), tui.view.focus);
+
+    // `g` jumps to first item, `G` jumps to last item.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'g', .text = "g" } }));
+    try testing.expectEqualDeep(@as(?transcript_view.Focus, .{ .index = 0, .group = false }), tui.view.focus);
+    try testing.expect(try tui.handle(.{
+        .key_press = .{ .codepoint = 'g', .shifted_codepoint = 'G', .text = "G", .mods = .{ .shift = true } },
+    }));
+    try testing.expectEqualDeep(@as(?transcript_view.Focus, .{ .index = 4, .group = false }), tui.view.focus);
+
+    // Leaving transcript mode with `esc` clears focus while keeping the call and group open.
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqual(@as(u8, 0), tui.mode_depth);
+    try testing.expectEqual(@as(?transcript_view.Focus, null), tui.view.focus);
+    try testing.expect(tui.transcript.items.items[1].tool.group_open);
+    try testing.expect(tui.transcript.items.items[1].tool.open);
 }

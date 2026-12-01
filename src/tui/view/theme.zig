@@ -52,6 +52,9 @@ pub const Theme = struct {
     /// Transcript scrollbar thumb in resting and dragged states.
     scrollbar: vaxis.Style,
     scrollbar_drag: vaxis.Style,
+    /// Style and 1-cell mark shown on the focused transcript item.
+    focus: vaxis.Style,
+    focus_mark: []const u8 = "\u{258e}",
 
     pub fn role(self: *const Theme, which: Role) vaxis.Style {
         return self.roles.get(which);
@@ -128,4 +131,5 @@ pub const default: Theme = .{
     .footer = .{ .fg = color(4) },
     .scrollbar = .{ .dim = true },
     .scrollbar_drag = .{ .fg = color(4) },
+    .focus = .{ .fg = color(4), .bold = true },
 };

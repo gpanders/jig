@@ -1919,6 +1919,7 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
             .name = req.name,
             .options = req.options.text,
             .actions = req.actions,
+            .option_maps = req.option_maps,
         };
         if (self.workers.start(core.io, Core.attachWorker, .{ core, hooks })) {
             return;

@@ -242,11 +242,14 @@ pub const Core = struct {
         name: []const u8,
         options: []const u8,
         actions: []const actions.UiAction,
+        option_maps: []const []const u8 = &.{},
 
         pub fn deinit(self: Attach, gpa: std.mem.Allocator) void {
             gpa.free(self.name);
             gpa.free(self.options);
             actions.freeUiActions(gpa, self.actions);
+            for (self.option_maps) |path| gpa.free(path);
+            gpa.free(self.option_maps);
         }
     };
 
@@ -1198,7 +1201,7 @@ pub const Core = struct {
             notes.notify(),
         );
         const options = changed.options_json;
-        const unknown = ui_options.unknown(notes.arena, attach.options, options) catch &.{};
+        const unknown = ui_options.unknown(notes.arena, attach.options, options, attach.option_maps) catch &.{};
         for (unknown) |path| notes.add(
             .err,
             notes.arena.print("the UI {s} has no option {s}", .{ name, path }) catch continue,

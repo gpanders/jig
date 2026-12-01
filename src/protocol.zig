@@ -591,6 +591,7 @@ pub const Request = struct {
             options: Json = .{},
             actions: []const UiAction = &.{},
             accept: []const []const u8 = &.{},
+            option_maps: []const []const u8 = &.{},
         },
         /// When the sender is attached, the response is the last message
         /// the core sends to it.
@@ -684,6 +685,8 @@ pub const Request = struct {
                 actions.freeUiActions(gpa, attach.actions);
                 for (attach.accept) |mime| gpa.free(mime);
                 gpa.free(attach.accept);
+                for (attach.option_maps) |path| gpa.free(path);
+                gpa.free(attach.option_maps);
             },
             .detach,
             .restart,

@@ -70,9 +70,13 @@ table.insert(event.options.keys, {
 - `tui:stop_agent` (unbound, also in the command palette): available while a subagent runs. Opens a list of the running subagents. The chosen subagent stops with the subagents that it started. See [Subagents](configuration.md#subagents).
 - `tui:restart` (`ctrl+shift+r`)
 - `tui:suspend` (`ctrl+z`)
-- `tui:enter_mode` (unbound): pushes a named mode onto the mode stack. Accepts `{ name = "mode", once = false }`. With `once = true`, the mode exits automatically after one action runs.
-- `tui:exit_mode` (unbound): pops the top mode from the mode stack. `esc` also pops the top mode unless the mode binds `esc`.
+- `tui:enter_mode` (`ctrl+s>t` for `transcript`): pushes a named mode onto the mode stack. Accepts `{ name = "mode", once = false }`. With `once = true`, the mode exits automatically after one action runs.
+- `tui:exit_mode` (`transcript/esc`): pops the top mode from the mode stack. `esc` also pops the top mode unless the mode binds `esc`.
 - `tui:exit_all_modes` (unbound): clears the mode stack.
+- `tui:focus_next` (`transcript/j`, `transcript/down`), `tui:focus_prev` (`transcript/k`, `transcript/up`), `tui:focus_first` (`transcript/g`), `tui:focus_last` (`transcript/G`): move the transcript focus cursor across messages, thinking blocks, coalesced groups, and tool calls.
+- `tui:toggle_focused` (`transcript/enter`, `transcript/space`): expand or collapse the focused tool call, thinking block, or coalesced group.
+- `tui:copy_focused` (`transcript/y`): quote the focused item into the prompt. Accepts `{ as = "source" | "rendered" }` like `tui:copy_to_prompt`.
+- `tui:scroll_focused_down` (`transcript/ctrl+d`), `tui:scroll_focused_up` (`transcript/ctrl+u`): scroll the body of a focused open tool call. Accepts `{ lines = N }` (default `1`; default bindings use `5`).
 - `tui:copy_to_prompt` (`ctrl+y`): available while transcript text is selected. Quotes the selected text at the cursor on its own lines, followed by a blank line. Selected Markdown copies as source by default (`{ as = "source" }`). Use `{ as = "rendered" }` to copy text as displayed:
 
 ```lua

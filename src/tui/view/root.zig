@@ -151,6 +151,7 @@ const Shown = struct {
 const Box = struct {
     top: i32,
     scroll: u32,
+    max: u32,
     rows: u16,
 
     /// The row of the item with every body in full, from the row
@@ -225,7 +226,7 @@ fn collectShown(
 
 fn boxOf(surface: vxfw.Surface, row: i32) ?Box {
     if (view_tool.scrolledOf(surface)) |scrolled| {
-        return .{ .top = row + scrolled.top, .scroll = scrolled.scroll, .rows = scrolled.rows };
+        return .{ .top = row + scrolled.top, .scroll = scrolled.scroll, .max = scrolled.max, .rows = scrolled.rows };
     }
     for (surface.children) |child| if (boxOf(child.surface, row + child.origin.row)) |found| return found;
     return null;
@@ -335,6 +336,8 @@ pub const View = struct {
     /// The text the mouse selected, which shows until the next click. It
     /// stays with its text while the view scrolls.
     selection: ?struct { anchor: Spot, head: Spot } = null,
+    /// Per-view focused transcript row (for keyboard navigation in transcript mode).
+    focus: ?transcript_view.Focus = null,
     /// The press that went down cleared a selection.
     dismissed: bool = false,
     /// The state that a drag with ctrl or alt held sets on each item it moves over.
@@ -624,8 +627,8 @@ pub const View = struct {
             .{ .width = size.width, .height = list_rows },
         ));
         const list = bars.children[0].surface;
-        // New output does not move text that a selection holds.
-        self.follow = self.selection == null and self.atBottom(list, list_rows);
+        // New output does not move text that a selection or focus cursor holds.
+        self.follow = self.selection == null and self.focus == null and self.atBottom(list, list_rows);
         const border: row_view.Frame = .{
             .fill = "─",
             .pad = 1,
@@ -722,6 +725,8 @@ pub const View = struct {
         self.builder.look = &self.look;
         self.builder.theme = &self.theme;
         self.builder.places = try transcript.places(arena);
+        self.reconcileFocus(transcript, self.builder.places);
+        self.builder.focused = self.focus;
         self.builder.timestamps = self.timestamps;
         self.builder.dividers = try transcript_view.dividers(
             arena,
@@ -819,6 +824,232 @@ pub const View = struct {
         if (self.pressed) |*spot| {
             if (spot.item >= index) spot.item += 1;
         }
+        if (self.focus) |*focused| {
+            if (focused.index >= index) focused.index += 1;
+        }
+    }
+
+    pub fn clearFocus(self: *View) void {
+        self.focus = null;
+    }
+
+    /// Collects every currently visible focusable row in display order.
+    fn focusableRows(
+        arena: std.mem.Allocator,
+        transcript: *const transcripts.Transcript,
+        places: []const transcripts.Place,
+    ) std.mem.Allocator.Error![]const transcript_view.Focus {
+        var out: std.ArrayList(transcript_view.Focus) = .empty;
+        for (transcript.items.items, 0..) |entry, idx| {
+            const place = if (idx < places.len) places[idx] else transcripts.Place{};
+            if (place.hidden or transcript.hides(entry)) continue;
+            if (place.group) |group| {
+                try out.append(arena, .{ .index = idx, .group = true });
+                if (group.open) try out.append(arena, .{ .index = idx, .group = false });
+            } else {
+                try out.append(arena, .{ .index = idx, .group = false });
+            }
+        }
+        return out.items;
+    }
+
+    /// Keeps `self.focus` pointing to a valid visible row after items hide or collapse.
+    fn reconcileFocus(
+        self: *View,
+        transcript: *const transcripts.Transcript,
+        places: []const transcripts.Place,
+    ) void {
+        const focused = self.focus orelse return;
+        const items = transcript.items.items;
+        if (items.len == 0) {
+            self.focus = null;
+            return;
+        }
+        if (focused.index >= items.len) {
+            self.focus = .{ .index = items.len - 1, .group = false };
+            return;
+        }
+        const place = if (focused.index < places.len) places[focused.index] else transcripts.Place{};
+        if (focused.group) {
+            if (place.group == null) self.focus = .{ .index = focused.index, .group = false };
+            return;
+        }
+        if (place.group) |group| {
+            if (!group.open) self.focus = .{ .index = focused.index, .group = true };
+            return;
+        }
+        if (place.hidden) {
+            // Find the enclosing closed group leader above this hidden call.
+            var idx = focused.index;
+            while (idx > 0) {
+                idx -= 1;
+                if (idx < places.len) if (places[idx].group) |group| {
+                    if (focused.index <= group.last) {
+                        self.focus = .{ .index = idx, .group = true };
+                        return;
+                    }
+                };
+            }
+        }
+    }
+
+    fn scrollToFocus(self: *View, target: transcript_view.Focus) void {
+        self.follow = false;
+        const scroll = &self.bars.scroll_view.scroll;
+        if (self.last) |surface| {
+            var arena_state: std.heap.ArenaAllocator = .init(self.arena.child_allocator);
+            defer arena_state.deinit();
+            if (shownItems(arena_state.allocator(), surface, self.builder.transcript)) |shown| {
+                if (shown.len > 0) {
+                    for (shown) |item| {
+                        if (item.index != target.index) continue;
+                        if (item.row < 0) {
+                            scroll.top = @intCast(target.index);
+                            scroll.vertical_offset = 0;
+                            scroll.pending_lines = 0;
+                        } else if (item.row >= self.viewport) {
+                            scroll.pending_lines +|= @intCast(item.row - self.viewport + 1);
+                        } else if (item.row + item.height > self.viewport and item.height <= self.viewport) {
+                            scroll.pending_lines +|= @intCast(item.row + item.height - self.viewport);
+                        }
+                        return;
+                    }
+                    scroll.top = @intCast(target.index);
+                    scroll.vertical_offset = 0;
+                    scroll.pending_lines = 0;
+                    return;
+                }
+            } else |_| {}
+        }
+        scroll.top = @intCast(target.index);
+        scroll.vertical_offset = 0;
+        scroll.pending_lines = 0;
+    }
+
+    pub fn focusMove(
+        self: *View,
+        transcript: *const transcripts.Transcript,
+        where: enum { next, prev, first, last },
+    ) std.mem.Allocator.Error!bool {
+        var arena_state: std.heap.ArenaAllocator = .init(self.arena.child_allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const places = try transcript.places(arena);
+        self.reconcileFocus(transcript, places);
+        const rows = try focusableRows(arena, transcript, places);
+        if (rows.len == 0) {
+            self.focus = null;
+            return false;
+        }
+        const next_focus: transcript_view.Focus = switch (where) {
+            .first => rows[0],
+            .last => rows[rows.len - 1],
+            .next => blk: {
+                const cur = self.focus orelse break :blk rows[rows.len - 1];
+                for (rows, 0..) |row, i| {
+                    if (row.eql(cur)) break :blk rows[@min(i + 1, rows.len - 1)];
+                }
+                break :blk rows[rows.len - 1];
+            },
+            .prev => blk: {
+                const cur = self.focus orelse break :blk rows[rows.len - 1];
+                for (rows, 0..) |row, i| {
+                    if (row.eql(cur)) break :blk rows[i -| 1];
+                }
+                break :blk rows[0];
+            },
+        };
+        self.focus = next_focus;
+        self.scrollToFocus(next_focus);
+        return true;
+    }
+
+    /// Toggles the focused item or coalesced group, matching click behavior.
+    pub fn toggleFocused(self: *View, transcript: *transcripts.Transcript) bool {
+        const focused = self.focus orelse return false;
+        if (focused.index >= transcript.items.items.len) return false;
+        if (focused.group) {
+            transcript.toggleGroup(focused.index);
+            return true;
+        }
+        switch (transcript.items.items[focused.index]) {
+            .tool, .thinking => {
+                transcript.toggleItem(focused.index);
+                return true;
+            },
+            else => return false,
+        }
+    }
+
+    /// Extracts text from the focused transcript item (or group) in `how` mode.
+    pub fn focusedText(
+        self: *View,
+        transcript: *transcripts.Transcript,
+        width: u16,
+        how: selections.Copy,
+    ) !?[]const u8 {
+        const focused = self.focus orelse return null;
+        if (focused.index >= transcript.items.items.len) return null;
+        const arena = self.arena.allocator();
+        self.builder.transcript = transcript;
+        const places = try transcript.places(arena);
+        const end_idx = if (focused.group and focused.index < places.len)
+            if (places[focused.index].group) |group| group.last else focused.index
+        else
+            focused.index;
+        const effective_width: u16 = if (self.last) |surface|
+            if (firstShownColumn(surface, 0)) |column| column.width else @max(width -| 1, 1)
+        else
+            @max(width -| 1, 1);
+        const copied = try self.copy(
+            arena,
+            effective_width,
+            0,
+            .{ .item = focused.index, .row = 0, .col = 0 },
+            .{ .item = end_idx, .row = std.math.maxInt(i32) / 2, .col = std.math.maxInt(u16) },
+            how,
+        );
+        return if (copied.len == 0) null else copied;
+    }
+
+    /// Scrolls the focused open tool call's body by `delta` lines (positive = down).
+    pub fn scrollFocused(self: *View, transcript: *transcripts.Transcript, delta: i32) bool {
+        const focused = self.focus orelse return false;
+        if (focused.group or focused.index >= transcript.items.items.len) return false;
+        const tool = switch (transcript.items.items[focused.index]) {
+            .tool => |*tool| if (tool.open) tool else return false,
+            else => return false,
+        };
+        var max_scroll: ?u32 = null;
+        if (self.last) |surface| {
+            var arena_state: std.heap.ArenaAllocator = .init(self.arena.child_allocator);
+            defer arena_state.deinit();
+            if (shownItems(arena_state.allocator(), surface, transcript)) |shown| {
+                for (shown) |item| {
+                    if (item.index == focused.index) {
+                        if (item.box) |box| max_scroll = box.max;
+                        break;
+                    }
+                }
+            } else |_| {}
+        }
+        const now = if (max_scroll) |max| @min(tool.scroll, max) else tool.scroll;
+        if (delta < 0) {
+            const amount: u32 = @intCast(-delta);
+            tool.scroll = now -| amount;
+            return true;
+        }
+        const amount: u32 = @intCast(delta);
+        if (max_scroll) |max| {
+            const stepped = now +| amount;
+            tool.scroll = if (stepped >= max and tool.state == .running)
+                std.math.maxInt(u32)
+            else
+                @min(stepped, max);
+        } else {
+            tool.scroll = now +| amount;
+        }
+        return true;
     }
 
     pub fn pageUp(self: *View) void {

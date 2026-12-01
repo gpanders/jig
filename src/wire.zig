@@ -44,6 +44,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
                 .options = attach.options,
                 .actions = attach.actions,
                 .accept = attach.accept,
+                .option_maps = attach.option_maps,
             });
         },
         .set_model => |selected| {
@@ -106,6 +107,7 @@ pub fn readRequest(
                 options: protocol.Json = .{},
                 actions: []const protocol.UiAction = &.{},
                 accept: []const []const u8 = &.{},
+                option_maps: []const []const u8 = &.{},
             }, arena, envelope.params);
             const name = try gpa.dupe(u8, params.name);
             errdefer gpa.free(name);
@@ -119,6 +121,7 @@ pub fn readRequest(
                 .options = .{ .text = options },
                 .actions = ui_actions,
                 .accept = try own([]const []const u8, gpa, params.accept),
+                .option_maps = try own([]const []const u8, gpa, params.option_maps),
             } };
         },
         .detach => .detach,

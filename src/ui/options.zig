@@ -3,17 +3,19 @@
 const std = @import("std");
 
 /// The paths of the keys in `options` that `defaults` does not have, such as
-/// `cursor.shape`. Only objects in both are compared. Invalid JSON has no
-/// unknown keys.
+/// `cursor.shape`. Only objects in both are compared. Paths listed in `maps`
+/// accept arbitrary user keys and validate each entry against the first
+/// default entry when present. Invalid JSON has no unknown keys.
 pub fn unknown(
     arena: std.mem.Allocator,
     defaults: []const u8,
     options: []const u8,
+    maps: []const []const u8,
 ) error{OutOfMemory}![]const []const u8 {
     const known = try parse(arena, defaults) orelse return &.{};
     const given = try parse(arena, options) orelse return &.{};
     var paths: std.ArrayList([]const u8) = .empty;
-    try walk(arena, known, given, "", &paths);
+    try walk(arena, known, given, "", maps, &paths);
     return paths.items;
 }
 
@@ -24,14 +26,32 @@ fn parse(arena: std.mem.Allocator, json: []const u8) error{OutOfMemory}!?std.jso
     };
 }
 
+fn isMap(maps: []const []const u8, path: []const u8) bool {
+    for (maps) |entry| {
+        if (std.mem.eql(u8, entry, path)) return true;
+    }
+    return false;
+}
+
 fn walk(
     arena: std.mem.Allocator,
     known: std.json.Value,
     given: std.json.Value,
     path: []const u8,
+    maps: []const []const u8,
     paths: *std.ArrayList([]const u8),
 ) error{OutOfMemory}!void {
     if (known != .object or given != .object or (path.len > 0 and known.object.count() == 0)) return;
+    if (path.len > 0 and isMap(maps, path)) {
+        var sample_iter = known.object.iterator();
+        const sample = if (sample_iter.next()) |first| first.value_ptr.* else return;
+        var entries = given.object.iterator();
+        while (entries.next()) |entry| {
+            const at = try arena.print("{s}.{s}", .{ path, entry.key_ptr.* });
+            try walk(arena, sample, entry.value_ptr.*, at, maps, paths);
+        }
+        return;
+    }
     var fields = given.object.iterator();
     while (fields.next()) |field| {
         const key = field.key_ptr.*;
@@ -40,7 +60,7 @@ fn walk(
         else
             try arena.print("{s}.{s}", .{ path, key });
         if (known.object.get(key)) |inner| {
-            try walk(arena, inner, field.value_ptr.*, at, paths);
+            try walk(arena, inner, field.value_ptr.*, at, maps, paths);
         } else {
             try paths.append(arena, at);
         }
@@ -54,13 +74,16 @@ test "the unknown keys of options are the paths that the defaults lack, in objec
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const defaults =
-        \\{"cursor":{"blink":true},"marks":{"done":["x",{"role":"added"}]}}
+        \\{"cursor":{"blink":true},"marks":{"done":["x",{"role":"added"}]},"modes":{"transcript":{"exclusive":true}}}
     ;
-    const paths = try unknown(arena, defaults,
-        \\{"cursor":{"blink":false,"shape":1},"marks":{"done":["+",{"bold":true}]},"color":{"a":1}}
-    );
-    try testing.expectEqual(2, paths.len);
+    const given =
+        \\{"cursor":{"blink":false,"shape":1},"marks":{"done":["+",{"bold":true}]},
+        \\"color":{"a":1},"modes":{"resize":{"exclusive":true,"typo":1}}}
+    ;
+    const paths = try unknown(arena, defaults, given, &.{"modes"});
+    try testing.expectEqual(3, paths.len);
     try testing.expectEqualStrings("cursor.shape", paths[0]);
     try testing.expectEqualStrings("color", paths[1]);
-    try testing.expectEqual(0, (try unknown(arena, defaults, "[")).len);
+    try testing.expectEqualStrings("modes.resize.typo", paths[2]);
+    try testing.expectEqual(0, (try unknown(arena, defaults, "[", &.{})).len);
 }

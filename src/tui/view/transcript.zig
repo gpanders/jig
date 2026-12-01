@@ -26,6 +26,19 @@ const local_time = @import("../local_time.zig");
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
 
+/// One focusable row in the transcript: either an item or the coalesced group
+/// summary row above a group's first call.
+pub const Focus = struct {
+    index: usize,
+    /// True when focusing the coalesced group header row at `index` rather
+    /// than the first call rendered below it when the group is open.
+    group: bool = false,
+
+    pub fn eql(a: Focus, b: Focus) bool {
+        return a.index == b.index and a.group == b.group;
+    }
+};
+
 /// Builds one widget per transcript item for a ListView.
 pub const Builder = struct {
     transcript: *transcripts.Transcript,
@@ -37,6 +50,8 @@ pub const Builder = struct {
     theme: *const Theme = &view_theme.default,
     /// Where each item shows. An item past the end shows at no depth.
     places: []const transcripts.Place = &.{},
+    /// Currently focused transcript row in this view, or null.
+    focused: ?Focus = null,
     /// Whether each open call shows all of its body.
     whole: bool = false,
     /// Whether rendered text keeps its source, for a selection to copy.
@@ -66,6 +81,7 @@ pub const Builder = struct {
             .index = index,
             .separator = self.separates(index),
             .place = self.placeOf(index),
+            .focused = self.focused,
             .memo = self.memo,
             .now_ms = self.now_ms,
             .look = self.look,
@@ -355,6 +371,7 @@ const Item = struct {
     index: usize,
     separator: bool,
     place: transcripts.Place = .{},
+    focused: ?Focus = null,
     /// Shows a call as its one row, even when it is open.
     one_line: bool = false,
     memo: ?*Memo = null,
@@ -560,7 +577,39 @@ const Item = struct {
                 try memo.memoize(.{ .item = self.index }, key, ctx, text_width, self),
             );
         } else try self.withSpinner(ctx.arena, try self.layout(ctx, text_width, null));
-        return self.withDivider(ctx.arena, try self.withStamp(ctx.arena, surface, width, stamp));
+        const marked = try self.withFocus(ctx.arena, surface);
+        return self.withDivider(ctx.arena, try self.withStamp(ctx.arena, marked, width, stamp));
+    }
+
+    fn withFocus(
+        self: *const Item,
+        arena: std.mem.Allocator,
+        surface: vxfw.Surface,
+    ) std.mem.Allocator.Error!vxfw.Surface {
+        const target = self.focused orelse return surface;
+        if (!self.decorations or surface.size.height == 0 or surface.size.width < 2) return surface;
+        const matches = if (self.place.group != null)
+            target.index == self.index and target.group
+        else
+            target.index == self.index and !target.group;
+        if (!matches) return surface;
+        const focus_row: u16 = @intFromBool(self.separator);
+        const focus_col: u16 = @min(@as(u16, self.place.depth) * gutters.width + 1, surface.size.width - 1);
+        if (focus_row >= surface.size.height) return surface;
+        const marker = try vxfw.Surface.init(arena, self.widget(), .{ .width = 1, .height = 1 });
+        marker.writeCell(0, 0, .{
+            .char = .{ .grapheme = self.theme.focus_mark, .width = 1 },
+            .style = self.theme.focus,
+        });
+        const children = try arena.alloc(vxfw.SubSurface, 2);
+        children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
+        children[1] = .{ .origin = .{ .row = focus_row, .col = focus_col }, .surface = marker, .z_index = 1 };
+        return .{
+            .size = surface.size,
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children,
+        };
     }
 
     /// The time that the first row shows at its right edge, in Unix

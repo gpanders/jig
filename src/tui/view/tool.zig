@@ -103,6 +103,7 @@ pub const Options = struct {
 /// Visible row slice of a boxed body: starting row offset and count.
 pub const Scrolled = struct {
     scroll: u32,
+    max: u32,
     rows: u16,
     /// The row of the box above the first row of the body.
     top: u16,
@@ -117,6 +118,7 @@ pub fn scrolledOf(surface: vxfw.Surface) ?Scrolled {
     if (region.max == 0) return null;
     return .{
         .scroll = @min(region.scroll, region.max),
+        .max = region.max,
         .rows = region.visible,
         .top = region.start - 1,
     };
