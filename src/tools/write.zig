@@ -188,8 +188,12 @@ pub fn renderCall(
     }
     var parts: std.ArrayList(tools.content.Part) = .empty;
     if (end > 0) {
+        const language = try tools.content.languageHint(arena, args.path.value);
         const code_lines = try tools.content.codeLines(arena, text[0..end], 1);
-        try parts.append(arena, try tools.content.codePart(arena, .{ .lines = code_lines }, text[0..end]));
+        try parts.append(
+            arena,
+            try tools.content.codePart(arena, .{ .language = language, .lines = code_lines }, text[0..end]),
+        );
     }
     const rest = text[end..];
     if (rest.len > 0) {
@@ -210,4 +214,23 @@ pub fn renderResult(arena: std.mem.Allocator, _: []const u8, data: Data) std.mem
             .muted,
         ),
     };
+}
+
+test "write renderCall emits a numbered code part with the file's language hint" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const shown = try renderCall(arena, .{ .cwd = "/tmp" }, .{
+        .path = .{ .value = "src/main.zig" },
+        .content = .{ .value = "const a = 1;\nconst b = 2;\n" },
+    });
+    try testing.expectEqual(@as(usize, 1), shown.body.len);
+    const code = shown.body[0].bundle.code() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("zig", code.language);
+    try testing.expectEqual(@as(usize, 2), code.lines.len);
+    try testing.expectEqual(@as(?u32, 1), code.lines[0].number);
+    try testing.expectEqualStrings("const a = 1;", code.lines[0].text);
+    try testing.expectEqual(@as(?u32, 2), code.lines[1].number);
+    try testing.expectEqualStrings("const b = 2;", code.lines[1].text);
 }

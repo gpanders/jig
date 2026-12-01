@@ -120,7 +120,7 @@ Jig registers eight built-in tools before `init.lua` runs:
 
 | Tool | Purpose | Actions | `details` fields |
 | --- | --- | --- | --- |
-| `read` | Read text files (default 2000 lines, 50 KiB cap) or images (PNG, JPEG, GIF, WebP up to 5 MiB). | — | Text: `content`, `offset`, `last`, `truncated`. Image: `media_type`, `bytes`. |
+| `read` | Read text files (default 2000 lines, 50 KiB cap) or images (PNG, JPEG, GIF, WebP up to 5 MiB). | — | Text: `path`, `content`, `offset`, `last`, `truncated`. Image: `media_type`, `bytes`. |
 | `write` | Create or atomically replace a file. Creates missing parent directories. | — | `path`, `bytes`. |
 | `edit` | Apply exact, non-overlapping text replacements atomically (up to 64 MiB). | — | `path`, `added`, `removed`, `hunks` (`{ old_start, old_lines, new_start, new_lines, lines }`, where each line starts with ` `, `-` or `+`, as in `git diff`). |
 | `bash` | Run a command with `bash -c` (merged stdout/stderr, last 2000 lines / 50 KiB, default 120 s timeout). Output streams while the command runs. Commands receive `JIG_SESSION_ID` (unset without a session), `JIG_MODEL` (`provider/name`), and `JIG_THINKING` (unset if the model does not support thinking). | `bash.stop`, `bash.background` | Foreground: `output`, `code`, `killed` (`"aborted"`, `"stopped"`, `"timed_out"`), `elapsed`. Backgrounded: `job` (plus `output` if backgrounded mid-run). Either: `omitted` (bytes omitted before `output`) and `denied` (one line per sandbox denial), if present. `file` and `file_bytes` (plus `file_total` when capped at 64 MiB): spill file path and byte counts for long output when the session has a directory. |

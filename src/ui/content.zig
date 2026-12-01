@@ -667,12 +667,40 @@ pub fn codeLines(
     return list.items;
 }
 
-/// Builds a `Part` carrying `application/vnd.jig.code+json` and `text/plain`.
+/// Derives a language hint from `path`: lower-case extension without the dot
+/// (for example `foo.ZIG` -> `"zig"`), or the base name when there is no
+/// extension or only a leading dot (for example `Makefile`, `.bashrc`).
+pub fn languageHint(arena: std.mem.Allocator, path: []const u8) std.mem.Allocator.Error![]const u8 {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    const base = if (std.mem.findScalarLast(u8, trimmed, '/')) |slash| trimmed[slash + 1 ..] else trimmed;
+    if (base.len == 0) return "";
+    if (std.mem.findScalarLast(u8, base, '.')) |dot| {
+        if (dot > 0 and dot + 1 < base.len) {
+            const ext = base[dot + 1 ..];
+            const lower = try arena.alloc(u8, ext.len);
+            for (ext, lower) |byte, *dst| dst.* = std.ascii.toLower(byte);
+            return lower;
+        }
+    }
+    return arena.dupe(u8, base);
+}
+
+/// Builds a `Part` carrying `application/vnd.jig.code+json` and, when
+/// `plain_text` is non-empty, `text/plain`.
 pub fn codePart(
     arena: std.mem.Allocator,
     code_value: Code,
     plain_text: []const u8,
 ) std.mem.Allocator.Error!Part {
+    if (plain_text.len == 0) {
+        return .{
+            .bundle = .{
+                .entries = try arena.dupe(Bundle.Entry, &.{
+                    .{ .mime = mime_code, .value = .{ .code = code_value } },
+                }),
+            },
+        };
+    }
     const clean = try normalizeText(arena, plain_text);
     return .{
         .bundle = .{
@@ -843,4 +871,60 @@ test "Part and Bundle round-trip text, segments, code, diff, image, and custom J
     try testing.expect(filtered[1].bundle.segments() == null);
     try testing.expect(filtered[1].bundle.get("application/x-custom+json") == null);
     try testing.expectEqualStrings("AAAA", filtered[2].bundle.get("image/png").?.text);
+}
+
+test "languageHint extracts lower-case extensions and extensionless basenames" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try testing.expectEqualStrings("lua", try languageHint(arena, "scripts/init.lua"));
+    try testing.expectEqualStrings("zig", try languageHint(arena, "SRC/MAIN.ZIG"));
+    try testing.expectEqualStrings("gz", try languageHint(arena, "archive.tar.gz"));
+    try testing.expectEqualStrings("Makefile", try languageHint(arena, "dir/Makefile"));
+    try testing.expectEqualStrings(".bashrc", try languageHint(arena, "/home/u/.bashrc"));
+    try testing.expectEqualStrings("", try languageHint(arena, ""));
+    try testing.expectEqualStrings("", try languageHint(arena, "/"));
+}
+
+test "Code round-trips lines with number, change, and no number through JSON" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const original = [_]Part{
+        .{
+            .title = "@@ -1,2 +1,2 @@",
+            .bundle = .{
+                .entries = &.{
+                    .{
+                        .mime = mime_code,
+                        .value = .{
+                            .code = .{
+                                .language = "lua",
+                                .lines = &.{
+                                    .{ .number = 1, .text = "local a = 1", .change = .removed },
+                                    .{ .number = 1, .text = "local a = 2", .change = .added },
+                                    .{ .text = "return a" },
+                                },
+                            },
+                        },
+                    },
+                },
+            },
+        },
+    };
+    const encoded = try std.json.Stringify.valueAlloc(arena, original, .{});
+    const decoded = try std.json.parseFromSliceLeaky(Body, arena, encoded, .{});
+    try testing.expectEqual(@as(usize, 1), decoded.len);
+    try testing.expectEqualStrings("@@ -1,2 +1,2 @@", decoded[0].title.?);
+    const code = decoded[0].bundle.code().?;
+    try testing.expectEqualStrings("lua", code.language);
+    try testing.expectEqual(@as(usize, 3), code.lines.len);
+    try testing.expectEqual(@as(?u32, 1), code.lines[0].number);
+    try testing.expectEqual(Code.Line.Change.removed, code.lines[0].change.?);
+    try testing.expectEqual(@as(?u32, 1), code.lines[1].number);
+    try testing.expectEqual(Code.Line.Change.added, code.lines[1].change.?);
+    try testing.expectEqual(@as(?u32, null), code.lines[2].number);
+    try testing.expectEqual(@as(?Code.Line.Change, null), code.lines[2].change);
 }

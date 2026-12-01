@@ -39,6 +39,8 @@ pub const Args = struct {
 };
 
 pub const Details = struct {
+    /// Path of the file read.
+    path: []const u8 = "",
     /// The number of the first line read.
     first: usize,
     /// The number of the last line read, one less than `first` when none was.
@@ -54,6 +56,7 @@ pub const Details = struct {
 /// What `resultData` returns: the lines of a text file, or the type and size of
 /// an image.
 pub const Data = struct {
+    path: ?[]const u8 = null,
     /// The lines read, without their numbers.
     content: ?[]const u8 = null,
     offset: ?usize = null,
@@ -175,7 +178,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     if (ctx.seen) |seen| seen.record(ctx.io, path, stat) catch {};
     return .{
         .text = out.items,
-        .details = .{ .first = first, .last = last, .newline = newline, .truncated = cut or more },
+        .details = .{ .path = path, .first = first, .last = last, .newline = newline, .truncated = cut or more },
     };
 }
 
@@ -207,7 +210,13 @@ pub fn resultData(arena: std.mem.Allocator, output: Output) std.mem.Allocator.Er
         lines.appendSliceAssumeCapacity(text[start..end]);
         at = newline + 1;
     }
-    return .{ .content = lines.items, .offset = details.first, .last = details.last, .truncated = details.truncated };
+    return .{
+        .path = if (details.path.len > 0) details.path else null,
+        .content = lines.items,
+        .offset = details.first,
+        .last = details.last,
+        .truncated = details.truncated,
+    };
 }
 
 /// Room for the prefix of `line` and the longest note that can follow it.
@@ -268,7 +277,10 @@ test "read returns the lines with their numbers" {
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("1│ one\n2│ two\n3│ three\n", result.text);
     try testing.expectEqualStrings(
-        "{\"content\":\"one\\ntwo\\nthree\\n\",\"offset\":1,\"last\":3,\"truncated\":false}",
+        try dir.arena().print(
+            "{{\"path\":\"{s}\",\"content\":\"one\\ntwo\\nthree\\n\",\"offset\":1,\"last\":3,\"truncated\":false}}",
+            .{path},
+        ),
         result.details_json,
     );
     try testing.expectEqualStrings("3 lines", try tools.content.plain(dir.arena(), result.summary));
@@ -284,14 +296,20 @@ test "read returns limit lines from offset and says where to continue" {
     try testing.expect(!middle.is_error);
     try testing.expectEqualStrings("2│ bb\n3│ ccc\n[continue with offset=4]\n", middle.text);
     try testing.expectEqualStrings(
-        "{\"content\":\"bb\\nccc\\n\",\"offset\":2,\"last\":3,\"truncated\":true}",
+        try dir.arena().print(
+            "{{\"path\":\"{s}\",\"content\":\"bb\\nccc\\n\",\"offset\":2,\"last\":3,\"truncated\":true}}",
+            .{path},
+        ),
         middle.details_json,
     );
 
     const end = dir.call("read", .{ .path = path, .offset = @as(u32, 4), .limit = @as(u32, 2) });
     try testing.expectEqualStrings("4│ dddd\n5│ eeeee\n", end.text);
     try testing.expectEqualStrings(
-        "{\"content\":\"dddd\\neeeee\\n\",\"offset\":4,\"last\":5,\"truncated\":false}",
+        try dir.arena().print(
+            "{{\"path\":\"{s}\",\"content\":\"dddd\\neeeee\\n\",\"offset\":4,\"last\":5,\"truncated\":false}}",
+            .{path},
+        ),
         end.details_json,
     );
 }
@@ -305,7 +323,10 @@ test "read returns a last line without a newline" {
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("1│ hello\n2│ world\n", result.text);
     try testing.expectEqualStrings(
-        "{\"content\":\"hello\\nworld\",\"offset\":1,\"last\":2,\"truncated\":false}",
+        try dir.arena().print(
+            "{{\"path\":\"{s}\",\"content\":\"hello\\nworld\",\"offset\":1,\"last\":2,\"truncated\":false}}",
+            .{path},
+        ),
         result.details_json,
     );
 }
@@ -319,7 +340,10 @@ test "read says when a file is empty" {
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("[empty file]\n", result.text);
     try testing.expectEqualStrings(
-        "{\"content\":\"\",\"offset\":1,\"last\":0,\"truncated\":false}",
+        try dir.arena().print(
+            "{{\"path\":\"{s}\",\"content\":\"\",\"offset\":1,\"last\":0,\"truncated\":false}}",
+            .{path},
+        ),
         result.details_json,
     );
 }
@@ -589,8 +613,12 @@ pub fn renderResult(
     const lines = if (last < first) 0 else (last - first) +| 1;
     var parts: std.ArrayList(tools.content.Part) = .empty;
     if (lines_read.len > 0) {
+        const language = if (data.path) |p| try tools.content.languageHint(arena, p) else "";
         const code_lines = try tools.content.codeLines(arena, lines_read, @intCast(first));
-        try parts.append(arena, try tools.content.codePart(arena, .{ .lines = code_lines }, lines_read));
+        try parts.append(
+            arena,
+            try tools.content.codePart(arena, .{ .language = language, .lines = code_lines }, lines_read),
+        );
     }
     // Every line of the file starts with its number, so a line that starts with `[` is the note.
     const tail = std.mem.trimEnd(u8, text, "\n");
@@ -608,4 +636,21 @@ pub fn renderResult(
         ),
         .body = parts.items,
     };
+}
+
+test "read emits language hints for extensioned files and extensionless basenames" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+
+    const lua_path = try dir.write("init.lua", "local x = 1\nreturn x\n");
+    const lua_res = dir.call("read", .{ .path = lua_path });
+    const lua_code = lua_res.body[0].bundle.code() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("lua", lua_code.language);
+    try testing.expectEqual(@as(?u32, 1), lua_code.lines[0].number);
+    try testing.expectEqualStrings("local x = 1", lua_code.lines[0].text);
+
+    const make_path = try dir.write("Makefile", "all:\n\techo hi\n");
+    const make_res = dir.call("read", .{ .path = make_path });
+    const make_code = make_res.body[0].bundle.code() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("Makefile", make_code.language);
 }

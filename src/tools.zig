@@ -1277,7 +1277,7 @@ test "a read of a SKILL.md shows as skill and the name of its directory" {
     try testing.expectEqualStrings("README.md", try content.plain(arena, file.summary));
 }
 
-test "bash call renders command collapsed and bold after $ when open" {
+test "bash call renders command as bash code part and keeps cwd note muted outside it" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1289,12 +1289,14 @@ test "bash call renders command collapsed and bold after $ when open" {
     }) |args| {
         const call = (try registry.renderCall(arena, .{ .cwd = "/work" }, "bash", args)).?;
         try testing.expectEqualStrings("ls  in sub", try content.plain(arena, call.summary));
-        const seg = call.body[0].bundle.segments().?;
-        try testing.expectEqualStrings("$ ls  in sub", seg.text);
-        try testing.expect(!seg.runs[0].style.bold);
-        try testing.expectEqualStrings("ls", seg.slice(seg.runs[1]));
-        try testing.expect(seg.runs[1].style.bold);
-        try testing.expectEqual(content.Role.muted, seg.runs[2].style.role);
+        try testing.expectEqual(@as(usize, 2), call.body.len);
+        const code = call.body[0].bundle.code().?;
+        try testing.expectEqualStrings("bash", code.language);
+        try testing.expectEqual(@as(usize, 1), code.lines.len);
+        try testing.expectEqualStrings("ls", code.lines[0].text);
+        const note = call.body[1].bundle.segments().?;
+        try testing.expectEqualStrings("in sub", note.text);
+        try testing.expectEqual(content.Role.muted, note.runs[0].style.role);
     }
 }
 

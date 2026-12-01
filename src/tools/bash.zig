@@ -1415,6 +1415,7 @@ pub fn renderCall(
 ) std.mem.Allocator.Error!tools.RenderedCall {
     const command = args.command.value;
     var spans: std.ArrayList(tools.content.Span) = .empty;
+    var notes: std.ArrayList(u8) = .empty;
     try spans.append(arena, .{ .text = command });
     if (args.cwd) |given| {
         const cwd = std.mem.trimEnd(u8, given.value, "/");
@@ -1422,22 +1423,32 @@ pub fn renderCall(
             std.mem.eql(u8, cwd, ".") or
             std.mem.eql(u8, cwd, std.mem.trimEnd(u8, ctx.cwd, "/"));
         if (!here) {
+            const note = try arena.print("in {s}", .{ctx.path(cwd)});
             try spans.append(arena, .{
-                .text = try arena.print("  in {s}", .{ctx.path(cwd)}),
+                .text = try arena.print("  {s}", .{note}),
                 .style = .{ .role = .muted },
             });
+            try notes.appendSlice(arena, note);
         }
     }
     if (args.background != null and args.background.?.value) {
         try spans.append(arena, .{ .text = "  in the background", .style = .{ .role = .muted } });
+        if (notes.items.len > 0) try notes.appendSlice(arena, "  ");
+        try notes.appendSlice(arena, "in the background");
     }
-    const open = try arena.alloc(tools.content.Span, spans.items.len + 1);
-    open[0] = .{ .text = "$ " };
-    @memcpy(open[1..], spans.items);
-    open[1].style.bold = true;
+    var parts: std.ArrayList(tools.content.Part) = .empty;
+    const code_lines = try tools.content.codeLines(arena, command, null);
+    try parts.append(
+        arena,
+        try tools.content.codePart(arena, .{ .language = "bash", .lines = code_lines }, command),
+    );
+    if (notes.items.len > 0) {
+        const muted = try tools.content.role(arena, notes.items, .muted);
+        if (try tools.content.segmentsPart(arena, muted, notes.items)) |part| try parts.append(arena, part);
+    }
     return .{
         .summary = spans.items,
-        .body = try tools.content.segmentsBody(arena, open, command),
+        .body = parts.items,
     };
 }
 
@@ -2103,4 +2114,27 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
     try testing.expect(std.mem.startsWith(u8, ends.lines.items[0], "job 1 (`true`) ended with exit code 0"));
     const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, try dir.read("pid"), "\n"), 10);
     try testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+}
+
+test "bash renderCall emits a bash code part and keeps cwd and background notes muted outside it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const shown = try renderCall(arena, .{ .cwd = "/repo" }, .{
+        .command = .{ .value = "if true; then echo hi; fi" },
+        .cwd = .{ .value = "/repo/sub" },
+        .background = .{ .value = true },
+    });
+    try testing.expectEqual(@as(usize, 2), shown.body.len);
+    const code = shown.body[0].bundle.code() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("bash", code.language);
+    try testing.expectEqual(@as(usize, 1), code.lines.len);
+    try testing.expectEqual(@as(?u32, null), code.lines[0].number);
+    try testing.expectEqualStrings("if true; then echo hi; fi", code.lines[0].text);
+    try testing.expectEqualStrings("if true; then echo hi; fi", shown.body[0].bundle.plain().?);
+
+    const notes = shown.body[1].bundle.segments() orelse return error.TestUnexpectedResult;
+    try testing.expectEqualStrings("in sub  in the background", notes.text);
+    try testing.expectEqual(tools.content.Role.muted, notes.runs[0].style.role);
 }
