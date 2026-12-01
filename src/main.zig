@@ -27,6 +27,7 @@ const providers = @import("providers.zig");
 const remote = @import("remote.zig");
 const Journal = @import("Journal.zig");
 const session_dirs = @import("session_dirs.zig");
+const session_list = @import("session_list.zig");
 const sandbox = @import("sandbox.zig");
 const context = @import("context.zig");
 const skills = @import("skills.zig");
@@ -2341,6 +2342,206 @@ fn reportAuthFailure(ctx: *anyopaque, provider: []const u8, reason: []const u8) 
 /// session file. The core writes its problems to the log file of `flags`, or
 /// to a private log file of the TUI's own. Returns the active session ID and
 /// any failure reason. The terminal is free again on return.
+/// One core connection kept open by the TUI during its run. While active, its
+/// messages and end signal forward to the TUI; while in the background, its
+/// connection stays open so the core keeps running, and any stray messages are
+/// freed.
+const SessionSlot = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    ui: *tui.Tui,
+    lock: std.Io.Mutex = .init,
+    active: bool = false,
+    ended: bool = false,
+    id: []const u8 = "",
+    cwd: []const u8 = "",
+    socket: ?[]const u8 = null,
+    child: *Child = undefined,
+
+    fn create(gpa: std.mem.Allocator, io: std.Io, ui: *tui.Tui, socket: ?[]const u8) !*SessionSlot {
+        const slot = try gpa.create(SessionSlot);
+        errdefer gpa.destroy(slot);
+        const sock: ?[]const u8 = if (socket) |path| try gpa.dupe(u8, path) else null;
+        slot.* = .{ .gpa = gpa, .io = io, .ui = ui, .socket = sock };
+        return slot;
+    }
+
+    fn deinitFields(self: *SessionSlot) void {
+        self.gpa.free(self.id);
+        self.gpa.free(self.cwd);
+        if (self.socket) |path| self.gpa.free(path);
+        self.gpa.destroy(self);
+    }
+
+    fn setActive(self: *SessionSlot, active: bool) void {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        self.active = active;
+    }
+
+    fn isEnded(self: *SessionSlot) bool {
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        return self.ended;
+    }
+
+    fn updateIdentity(self: *SessionSlot, session: ?protocol.Session) void {
+        const s = session orelse return;
+        if (s.id.len > 0 and !std.mem.eql(u8, self.id, s.id)) {
+            const copy = self.gpa.dupe(u8, s.id) catch return;
+            self.gpa.free(self.id);
+            self.id = copy;
+        }
+        if (s.cwd.len > 0 and !std.mem.eql(u8, self.cwd, s.cwd)) {
+            const copy = self.gpa.dupe(u8, s.cwd) catch return;
+            self.gpa.free(self.cwd);
+            self.cwd = copy;
+        }
+    }
+
+    fn messageSink(self: *SessionSlot) protocol.Sink(protocol.Message, .blocking) {
+        return .{ .ctx = self, .sendFn = forwardMessage };
+    }
+
+    fn endSink(self: *SessionSlot) protocol.Sink([]const u8, .blocking) {
+        return .{ .ctx = self, .sendFn = forwardEnd };
+    }
+
+    fn forwardMessage(ctx: *anyopaque, message: protocol.Message) bool {
+        const self: *SessionSlot = @ptrCast(@alignCast(ctx));
+        self.lock.lockUncancelable(self.io);
+        const active = self.active;
+        self.lock.unlock(self.io);
+        if (!active) {
+            message.deinit(self.gpa);
+            return true;
+        }
+        return self.ui.sink().send(message);
+    }
+
+    fn forwardEnd(ctx: *anyopaque, output: []const u8) bool {
+        const self: *SessionSlot = @ptrCast(@alignCast(ctx));
+        self.lock.lockUncancelable(self.io);
+        self.ended = true;
+        const active = self.active;
+        self.lock.unlock(self.io);
+        if (!active) {
+            self.gpa.free(output);
+            return true;
+        }
+        return self.ui.endSink().send(output);
+    }
+};
+
+const SessionPool = struct {
+    gpa: std.mem.Allocator,
+    io: std.Io,
+    ui: *tui.Tui,
+    sessions_root: ?[]const u8,
+    runtime_parent: ?[]const u8,
+    slots: std.ArrayList(*SessionSlot) = .empty,
+
+    fn provider(self: *SessionPool) tui.Tui.SessionProvider {
+        return .{ .ctx = self, .list = listSessions };
+    }
+
+    fn listSessions(
+        ctx: *anyopaque,
+        gpa: std.mem.Allocator,
+        all: bool,
+        current_cwd: []const u8,
+    ) anyerror![]session_list.Entry {
+        const self: *SessionPool = @ptrCast(@alignCast(ctx));
+        var known_buf: [1]session_list.Known = undefined;
+        var known_len: usize = 0;
+        if (self.ui.session) |session| if (session.id.len > 0) {
+            known_buf[0] = .{
+                .id = session.id,
+                .cwd = session.cwd,
+                .state = .fromStatus(self.ui.core_status),
+            };
+            known_len = 1;
+        };
+        const cwd_filter: ?[]const u8 = if (all or current_cwd.len == 0) null else current_cwd;
+        return session_list.list(
+            gpa,
+            self.io,
+            self.sessions_root,
+            self.runtime_parent,
+            cwd_filter,
+            known_buf[0..known_len],
+        );
+    }
+
+    fn findAlive(self: *SessionPool, id: []const u8) ?*SessionSlot {
+        for (self.slots.items) |slot| {
+            if (!slot.isEnded() and std.mem.eql(u8, slot.id, id)) return slot;
+        }
+        return null;
+    }
+
+    fn remove(self: *SessionPool, target: *SessionSlot, disconnect_only: bool) void {
+        for (self.slots.items, 0..) |slot, idx| {
+            if (slot == target) {
+                _ = self.slots.orderedRemove(idx);
+                break;
+            }
+        }
+        target.setActive(false);
+        if (disconnect_only) target.child.disconnect() else target.child.stop();
+        target.deinitFields();
+    }
+
+    fn pruneDead(self: *SessionPool, keep: ?*SessionSlot) void {
+        var idx: usize = 0;
+        while (idx < self.slots.items.len) {
+            const slot = self.slots.items[idx];
+            if (slot != keep and slot.isEnded()) {
+                _ = self.slots.orderedRemove(idx);
+                slot.child.stop();
+                slot.deinitFields();
+                continue;
+            }
+            idx += 1;
+        }
+    }
+
+    fn disconnectOthers(self: *SessionPool, keep: *SessionSlot) void {
+        var idx: usize = 0;
+        while (idx < self.slots.items.len) {
+            const slot = self.slots.items[idx];
+            if (slot == keep) {
+                idx += 1;
+                continue;
+            }
+            _ = self.slots.orderedRemove(idx);
+            slot.setActive(false);
+            slot.child.disconnect();
+            slot.deinitFields();
+        }
+    }
+
+    fn disconnectAll(self: *SessionPool) void {
+        for (self.slots.items) |slot| {
+            slot.setActive(false);
+            slot.child.disconnect();
+            slot.deinitFields();
+        }
+        self.slots.deinit(self.gpa);
+    }
+};
+
+fn connectUnixSocket(io: std.Io, path: []const u8) ?std.Io.File {
+    const attach: Attach = .{ .address = .{ .unix = path }, .args = &.{} };
+    const connection = attach.connect(io) catch return null;
+    if (std.c.fcntl(connection.handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
+        connection.close(io);
+        return null;
+    }
+    noSigpipe(connection.handle);
+    return connection;
+}
+
 fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adopted: ?Adopted) !Ending {
     const gpa = init.gpa;
     const io = init.io;
@@ -2361,28 +2562,59 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
     var core_args = try coreArgs(arena, exe, args, "", null);
     var core_cwd: std.process.Child.Cwd = .inherit;
 
+    const sessions_root: ?[]const u8 = session_dirs.root(arena, init.environ_map) catch null;
+    const runtime_parent: ?[]const u8 = if (shims.rootPath(arena, io, init.environ_map)) |root|
+        std.Io.Dir.path.dirname(root)
+    else |_|
+        null;
+
     const ui = try tui.Tui.init(gpa, io);
     defer ui.deinit();
+
+    var pool: SessionPool = .{
+        .gpa = gpa,
+        .io = io,
+        .ui = ui,
+        .sessions_root = sessions_root,
+        .runtime_parent = runtime_parent,
+    };
+    defer pool.disconnectAll();
+    ui.sessions = pool.provider();
 
     try ui.open(init.environ_map);
     defer ui.close();
 
-    var connection = adopted orelse try liveCore(arena, io, init.environ_map, flags.session);
-    // Where the core listens, when the UI connected to its socket.
-    var socket = if (connection) |found| found.socket else null;
+    const initial_conn = adopted orelse try liveCore(arena, io, init.environ_map, flags.session);
+    var active: *SessionSlot = blk: {
+        const slot = try SessionSlot.create(gpa, io, ui, if (initial_conn) |found| found.socket else null);
+        errdefer slot.deinitFields();
+        slot.setActive(true);
+        if (initial_conn) |found| {
+            slot.child = try Child.adopt(gpa, io, found.connection, own_log, slot.messageSink(), slot.endSink());
+            if (found.pid) |pid| slot.child.claim(pid);
+        } else {
+            slot.child = try Child.start(
+                gpa,
+                io,
+                core_args,
+                core_cwd,
+                null,
+                own_log,
+                slot.messageSink(),
+                slot.endSink(),
+            );
+        }
+        try pool.slots.append(gpa, slot);
+        break :blk slot;
+    };
+
+    // Previous slot to fall back to if a newly opened switch target fails before answering attach.
+    var fallback: ?*SessionSlot = null;
     // The last core ended soon after it started, so a new one would likely end too.
     var rapid = false;
     while (true) {
         const started = std.Io.Timestamp.now(io, .awake);
-        // A file that the user named could be one that blocks or never ends.
-        const child = if (connection) |found| child: {
-            const child = try Child.adopt(gpa, io, found.connection, own_log, ui.sink(), ui.endSink());
-            if (found.pid) |pid| child.claim(pid);
-            break :child child;
-        } else try Child.start(gpa, io, core_args, core_cwd, null, own_log, ui.sink(), ui.endSink());
-        defer child.stop();
-        connection = null;
-        const outcome = ui.run(child.sink()) catch |err| switch (err) {
+        const outcome = ui.run(active.child.sink()) catch |err| switch (err) {
             error.IncompatibleCore => return .{
                 .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
                 .session_cwd = try sessionCwd(arena, ui.session),
@@ -2395,6 +2627,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
             },
             else => |other| return other,
         };
+        active.updateIdentity(ui.session);
         // Complete once the core ended, unlike the output that the child still reads.
         const output = ui.end_reason orelse "";
         switch (outcome) {
@@ -2403,11 +2636,12 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                 .session_cwd = try sessionCwd(arena, ui.session),
             },
             .restart => {
-                const address: Attach.Address = if (socket) |path|
+                pool.disconnectOthers(active);
+                const address: Attach.Address = if (active.socket) |path|
                     .{ .unix = path }
                 else
-                    .{ .fd = child.connection.handle };
-                const argv = try uiArgs(arena, exe, address, child.process.id, ui_args);
+                    .{ .fd = active.child.connection.handle };
+                const argv = try uiArgs(arena, exe, address, active.child.process.id, ui_args);
                 const next_cwd = try sessionCwd(arena, ui.session);
                 ui.close();
                 if (next_cwd.len > 0) {
@@ -2417,7 +2651,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                         std.process.setCurrentDir(io, dir) catch {};
                     } else |_| {}
                 }
-                const err = replaceUi(io, argv, child.connection);
+                const err = replaceUi(io, argv, active.child.connection);
                 const what = try arena.print("cannot restart the TUI: {t}", .{err});
                 return .{
                     .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
@@ -2425,7 +2659,104 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                     .failure = try stopReason(arena, what, "", ui.editor.slice()),
                 };
             },
+            .new_session => {
+                fallback = active;
+                active.setActive(false);
+                pool.pruneDead(active);
+                const next_cwd: std.process.Child.Cwd = if (active.cwd.len > 0)
+                    .{ .path = try arena.dupe(u8, active.cwd) }
+                else
+                    .inherit;
+                const next_args = try coreArgs(arena, exe, args, "", null);
+                const slot = try SessionSlot.create(gpa, io, ui, null);
+                slot.setActive(true);
+                slot.child = Child.start(
+                    gpa,
+                    io,
+                    next_args,
+                    next_cwd,
+                    null,
+                    own_log,
+                    slot.messageSink(),
+                    slot.endSink(),
+                ) catch {
+                    slot.deinitFields();
+                    active.setActive(true);
+                    fallback = null;
+                    continue;
+                };
+                try pool.slots.append(gpa, slot);
+                active = slot;
+                rapid = false;
+            },
+            .switch_session => {
+                const target = ui.takeSwitchTarget() orelse continue;
+                defer target.deinit(gpa);
+                fallback = active;
+                active.setActive(false);
+                pool.pruneDead(active);
+                if (pool.findAlive(target.id)) |existing| {
+                    existing.setActive(true);
+                    active = existing;
+                    rapid = false;
+                    continue;
+                }
+                const live_sock: ?[]const u8 = target.socket orelse if (runtime_parent) |parent|
+                    try shims.liveSocket(arena, io, parent, target.id)
+                else
+                    null;
+                if (live_sock) |path| if (connectUnixSocket(io, path)) |conn| {
+                    const slot = try SessionSlot.create(gpa, io, ui, path);
+                    slot.setActive(true);
+                    slot.child = Child.adopt(
+                        gpa,
+                        io,
+                        conn,
+                        own_log,
+                        slot.messageSink(),
+                        slot.endSink(),
+                    ) catch {
+                        slot.deinitFields();
+                        active.setActive(true);
+                        fallback = null;
+                        continue;
+                    };
+                    try pool.slots.append(gpa, slot);
+                    active = slot;
+                    rapid = false;
+                    continue;
+                };
+                const next_cwd: std.process.Child.Cwd = if (target.cwd.len > 0)
+                    .{ .path = try arena.dupe(u8, target.cwd) }
+                else if (active.cwd.len > 0)
+                    .{ .path = try arena.dupe(u8, active.cwd) }
+                else
+                    .inherit;
+                const next_args = try coreArgs(arena, exe, args, target.id, null);
+                const slot = try SessionSlot.create(gpa, io, ui, null);
+                slot.setActive(true);
+                slot.child = Child.start(
+                    gpa,
+                    io,
+                    next_args,
+                    next_cwd,
+                    null,
+                    own_log,
+                    slot.messageSink(),
+                    slot.endSink(),
+                ) catch {
+                    slot.deinitFields();
+                    active.setActive(true);
+                    fallback = null;
+                    continue;
+                };
+                try pool.slots.append(gpa, slot);
+                active = slot;
+                rapid = false;
+            },
             .core_ended => {
+                fallback = null;
+                pool.remove(active, false);
                 const session = ui.session.?;
                 // A new core would not have the conversation.
                 if (!saved or session.id.len == 0) {
@@ -2450,7 +2781,6 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                     };
                 }
                 rapid = soon;
-                socket = null;
                 // The new core goes on with the session, directory and selection
                 // of the one that ended.
                 core_cwd = if (session.cwd.len > 0) .{ .path = try arena.dupe(u8, session.cwd) } else .inherit;
@@ -2462,11 +2792,35 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                     .model = try arena.dupe(u8, session.model),
                     .level = session.level,
                 });
+                const slot = try SessionSlot.create(gpa, io, ui, null);
+                errdefer slot.deinitFields();
+                slot.setActive(true);
+                slot.child = try Child.start(
+                    gpa,
+                    io,
+                    core_args,
+                    core_cwd,
+                    null,
+                    own_log,
+                    slot.messageSink(),
+                    slot.endSink(),
+                );
+                try pool.slots.append(gpa, slot);
+                active = slot;
             },
-            .core_failed => return .{
-                .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
-                .session_cwd = try sessionCwd(arena, ui.session),
-                .failure = try stopReason(arena, "the core did not start", output, ui.editor.slice()),
+            .core_failed => {
+                pool.remove(active, false);
+                if (fallback) |prev| if (!prev.isEnded()) {
+                    fallback = null;
+                    prev.setActive(true);
+                    active = prev;
+                    continue;
+                };
+                return .{
+                    .session_id = try sessionId(arena, io, init.environ_map, ui.session, saved),
+                    .session_cwd = try sessionCwd(arena, ui.session),
+                    .failure = try stopReason(arena, "the core did not start", output, ui.editor.slice()),
+                };
             },
         }
     }

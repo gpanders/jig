@@ -210,6 +210,23 @@ pub const Child = struct {
         self.gpa.destroy(self);
     }
 
+    /// Closes the connection to the core without killing it, letting the core
+    /// decide its own lifetime (exiting if alone, or staying alive for other
+    /// attached clients). Reaps the process non-blockingly if it already exited.
+    pub fn disconnect(self: *Child) void {
+        const io = self.io;
+        self.hangUp();
+        self.reading.cancel(io);
+        self.listening.cancel(io);
+        self.connection.close(io);
+        if (self.stderr) |file| file.close(io);
+        if (self.process.id) |pid| {
+            _ = std.c.waitpid(pid, null, std.c.W.NOHANG);
+        }
+        self.end.deinit();
+        self.gpa.destroy(self);
+    }
+
     /// Closes the write half of the core socket while keeping reads open.
     fn hangUp(self: *Child) void {
         // std.Io.File cannot shut down one direction of a socket; use std once it can.
@@ -837,6 +854,66 @@ test "a core spawned with a client runs for a UI on its socket after that client
     client.deinit();
     connected = false;
     _ = try ending.wait();
+}
+
+test "Child.disconnect leaves a core running for another attached client" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const environ = try tmp.env(arena);
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var watcher: Messages = .{ .skip = helpers.isState };
+    defer watcher.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
+    var disconnected = false;
+    defer if (!disconnected) child.stop();
+    const pid = child.process.id.?;
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    const id = try arena.dupe(u8, try rootId(&messages));
+
+    var client: SocketClient = undefined;
+    try client.init(try socketOf(arena, &environ, pid), &watcher);
+    defer client.deinit();
+    try client.send(.{ .attach = .{} });
+    try watcher.waitFor(.response, 1);
+
+    // Disconnect without killing or sending stop; the core keeps serving `client`.
+    child.disconnect();
+    disconnected = true;
+
+    try client.send(.{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try watcher.waitFor(.replay_end, 1);
+    try client.send(.{ .submit = .{
+        .agent = try testing.allocator.dupe(u8, id),
+        .text = try testing.allocator.dupe(u8, "ping"),
+    } });
+    try watcher.waitForRunEnds(1);
+    try testing.expectEqualStrings("pong", try watcher.text(arena));
+
+    // Stop the core cleanly via the remaining client and reap it.
+    try client.send(.stop);
+    try watcher.waitFor(.response, 4);
+    var status: c_int = 0;
+    while (true) {
+        const waited = std.c.waitpid(pid, &status, 0);
+        if (waited == pid or waited < 0) break;
+    }
 }
 
 test "the built jig serve runs without a client until a stop" {

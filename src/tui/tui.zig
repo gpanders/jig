@@ -25,6 +25,7 @@ const dialog_view = @import("view/dialog.zig");
 const Dialogs = dialog_view.Dialogs;
 const dialogs_ui = @import("../ui/dialog.zig");
 const session_dirs = @import("../session_dirs.zig");
+const session_list = @import("../session_list.zig");
 
 pub const Event = union(enum) {
     key_press: vaxis.Key,
@@ -203,6 +204,8 @@ const KeyResult = enum {
     passed,
     handled,
     quit,
+    new_session,
+    switch_session,
     @"suspend",
 };
 
@@ -415,13 +418,16 @@ pub const Tui = struct {
     /// Action targets matching each open command palette item.
     palette_entries: std.ArrayList(PaletteEntry) = .empty,
     /// Sessions shown by the open session picker.
-    session_choices: []const session_dirs.Summary = &.{},
+    session_choices: []const session_list.Entry = &.{},
+    /// Provider that lists saved and live sessions for the picker.
+    sessions: ?SessionProvider = null,
+    /// Target chosen from the session picker when `outcome == .switch_session`.
+    switch_target: ?SwitchTarget = null,
     /// The subagents that run, each after the agent that started it.
     agents: std.ArrayList(protocol.Agent) = .empty,
     /// The ids of the agents that the open agent picker shows. Owned.
     agent_choices: [][]const u8 = &.{},
     sessions_all: bool = false,
-    sessions_request: ?struct { id: protocol.RequestId, all: bool } = null,
     /// Why `handle` last returned false.
     outcome: Outcome = .quit,
     next_id: protocol.RequestId = 0,
@@ -521,17 +527,50 @@ pub const Tui = struct {
         self.transcript.languages = &self.languages;
     }
 
+    pub const SessionProvider = struct {
+        ctx: *anyopaque,
+        list: *const fn (
+            ctx: *anyopaque,
+            gpa: std.mem.Allocator,
+            all: bool,
+            cwd: []const u8,
+        ) anyerror![]session_list.Entry,
+    };
+
+    pub const SwitchTarget = struct {
+        id: []const u8,
+        cwd: []const u8,
+        socket: ?[]const u8 = null,
+
+        pub fn deinit(self: SwitchTarget, gpa: std.mem.Allocator) void {
+            gpa.free(self.id);
+            gpa.free(self.cwd);
+            if (self.socket) |path| gpa.free(path);
+        }
+    };
+
     pub const Outcome = enum {
-        /// The user quit.
+        /// The user quit. Connections close without sending `stop`.
         quit,
         /// The core restarts on the same connection, so the TUI starts again
         /// too and attaches to it.
         restart,
+        /// The user asked to start a new session in a fresh core.
+        new_session,
+        /// The user picked another session in the session picker (`takeSwitchTarget`).
+        switch_session,
         /// The core ended after it attached. A new core can take its place.
         core_ended,
         /// The core ended before it answered the attach.
         core_failed,
     };
+
+    /// Takes ownership of the pending switch target set when `outcome == .switch_session`.
+    pub fn takeSwitchTarget(self: *Tui) ?SwitchTarget {
+        const target = self.switch_target;
+        self.switch_target = null;
+        return target;
+    }
 
     const Pending = struct {
         id: protocol.RequestId,
@@ -574,6 +613,7 @@ pub const Tui = struct {
         self.clearPaletteEntries();
         self.palette_entries.deinit(self.gpa);
         self.clearSessionChoices();
+        if (self.switch_target) |target| target.deinit(self.gpa);
         self.clearAgentChoices();
         self.clearAgents();
         self.agents.deinit(self.gpa);
@@ -703,10 +743,12 @@ pub const Tui = struct {
     }
 
     /// Attaches to `core`, then reads input and core messages and draws until
-    /// the user quits or the core ends. Call it after `open`. After `quit` it
-    /// has stopped the session and `sink` takes no more messages. After `core_ended`,
-    /// call it again with a new core. After `restart`, close the TUI and re-exec
-    /// to attach to the restarting core on the same connection.
+    /// the user quits, switches sessions, or the core ends. Call it after `open`.
+    /// After `quit`, `sink` takes no more messages and no `stop` is sent.
+    /// After `new_session` or `switch_session`, the previous core is detached
+    /// with its connection kept open. After `core_ended`, call it again with a
+    /// new core. After `restart`, close the TUI and re-exec to attach to the
+    /// restarting core on the same connection.
     pub fn run(self: *Tui, core: protocol.Sink(protocol.Request, .blocking)) !Outcome {
         // A core that waits for room in the queue could not stop otherwise.
         errdefer self.loop.queue.close(error.Closed);
@@ -725,9 +767,13 @@ pub const Tui = struct {
                     const span = trace.begin("tui.event");
                     defer span.end();
                     if (!try self.handle(event)) {
-                        if (self.outcome == .quit) {
-                            self.leave(.stop);
-                            self.loop.queue.close(error.Closed);
+                        switch (self.outcome) {
+                            .quit => {
+                                self.attached = false;
+                                self.loop.queue.close(error.Closed);
+                            },
+                            .new_session, .switch_session => self.leave(.detach),
+                            else => {},
                         }
                         return self.outcome;
                     }
@@ -945,6 +991,14 @@ pub const Tui = struct {
                         self.outcome = .quit;
                         return false;
                     },
+                    .new_session => {
+                        self.outcome = .new_session;
+                        return false;
+                    },
+                    .switch_session => {
+                        self.outcome = .switch_session;
+                        return false;
+                    },
                     .@"suspend" => try self.suspendProcess(),
                     .passed, .handled => {},
                 }
@@ -1160,9 +1214,6 @@ pub const Tui = struct {
         switch (response.outcome) {
             .err => |err| {
                 defer self.gpa.free(err.message);
-                if (self.sessions_request) |req| if (req.id == sent.id) {
-                    self.sessions_request = null;
-                };
                 // A prompt that the core did not take goes back to the editor.
                 if (sent.prompt) |prompt| {
                     defer self.gpa.free(prompt);
@@ -1202,17 +1253,7 @@ pub const Tui = struct {
                 .submit => self.gpa.free(sent.prompt.?),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
                 .status => |info| info.deinit(self.gpa),
-                .list_sessions => |list| {
-                    if (self.sessions_request) |req| if (req.id == sent.id) {
-                        self.sessions_request = null;
-                        self.openSessionPicker(list, req.all) catch |err| {
-                            session_dirs.freeSummaries(self.gpa, list);
-                            return err;
-                        };
-                        return false;
-                    };
-                    session_dirs.freeSummaries(self.gpa, list);
-                },
+                .list_sessions => |list| session_dirs.freeSummaries(self.gpa, list),
                 .restart => return true,
                 .detach,
                 .subscribe,
@@ -1371,7 +1412,6 @@ pub const Tui = struct {
         self.dialogs.clear();
         self.clearPaletteEntries();
         self.clearSessionChoices();
-        self.sessions_request = null;
         self.view.working = false;
         self.core_status.deinit(self.gpa);
         self.core_status = .{};
@@ -1423,7 +1463,10 @@ pub const Tui = struct {
         self.dialogs.clear();
         self.clearPaletteEntries();
         self.clearSessionChoices();
-        self.sessions_request = null;
+        self.view.working = false;
+        self.core_status.deinit(self.gpa);
+        self.core_status = .{};
+        _ = self.view.animate(null);
         defer self.clearPending();
         const id = self.next_id;
         if (!self.request(method, null)) {
@@ -1890,7 +1933,7 @@ pub const Tui = struct {
             .none, .ignored => {},
             .handled => return .handled,
             .toggle_sessions_scope => {
-                try self.requestSessions(!self.sessions_all);
+                try self.openSessions(!self.sessions_all);
                 return .handled;
             },
             .answered => |answered| return try self.answer(answered),
@@ -2011,22 +2054,26 @@ pub const Tui = struct {
             },
             .session_picker => {
                 self.dialogs.pop();
-                self.sessions_request = null;
                 defer self.clearSessionChoices();
                 switch (answered.reply.answer) {
                     .select => |index| if (index < self.session_choices.len) {
                         const choice = self.session_choices[index];
+                        const current_id = if (self.session) |session| session.id else "";
+                        if (choice.id.len > 0 and std.mem.eql(u8, choice.id, current_id)) {
+                            return .handled;
+                        }
+                        if (choice.olderCore()) {
+                            try self.notify("cannot open session: it is held by an older jig");
+                            return .handled;
+                        }
                         const id = try self.gpa.dupe(u8, choice.id);
                         errdefer self.gpa.free(id);
                         const cwd = try self.gpa.dupe(u8, choice.cwd);
-                        if (!self.canRequest() or !self.request(
-                            .{ .switch_session = .{ .id = id, .cwd = cwd } },
-                            null,
-                        )) {
-                            self.gpa.free(id);
-                            self.gpa.free(cwd);
-                            try self.notify(busy);
-                        }
+                        errdefer self.gpa.free(cwd);
+                        const socket: ?[]const u8 = if (choice.socket) |path| try self.gpa.dupe(u8, path) else null;
+                        if (self.switch_target) |old| old.deinit(self.gpa);
+                        self.switch_target = .{ .id = id, .cwd = cwd, .socket = socket };
+                        return .switch_session;
                     },
                     else => {},
                 }
@@ -2089,7 +2136,7 @@ pub const Tui = struct {
 
     fn clearSessionChoices(self: *Tui) void {
         if (self.session_choices.len == 0) return;
-        session_dirs.freeSummaries(self.gpa, self.session_choices);
+        session_list.freeEntries(self.gpa, self.session_choices);
         self.session_choices = &.{};
     }
 
@@ -2251,16 +2298,21 @@ pub const Tui = struct {
         try self.dialogs.show(dialog, .thinking_picker);
     }
 
-    fn requestSessions(self: *Tui, all: bool) !void {
-        if (!self.canRequest()) return self.notify(busy);
-        const id = self.next_id;
-        if (!self.request(.{ .list_sessions = .{ .all = all } }, null)) {
-            return self.notify(busy);
-        }
-        self.sessions_request = .{ .id = id, .all = all };
+    fn openSessions(self: *Tui, all: bool) !void {
+        const provider = self.sessions orelse return self.notify("sessions are not available");
+        const current_cwd = if (self.session) |session| session.cwd else "";
+        const list = provider.list(provider.ctx, self.gpa, all, current_cwd) catch |err| {
+            var buf: [128]u8 = undefined;
+            const msg = std.mem.print(&buf, "cannot list sessions: {t}", .{err}) catch "cannot list sessions";
+            return self.notify(msg);
+        };
+        self.openSessionPicker(list, all) catch |err| {
+            session_list.freeEntries(self.gpa, list);
+            return err;
+        };
     }
 
-    fn openSessionPicker(self: *Tui, list: []const session_dirs.Summary, all: bool) !void {
+    fn openSessionPicker(self: *Tui, list: []const session_list.Entry, all: bool) !void {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
         const current_id = if (self.session) |session| session.id else "";
         const dialog: dialogs_ui.Dialog = blk: {
@@ -2301,7 +2353,7 @@ pub const Tui = struct {
 
     fn formatSessionDetail(
         gpa: std.mem.Allocator,
-        entry: session_dirs.Summary,
+        entry: session_list.Entry,
         now_ms: i64,
         show_dir: bool,
         current_id: []const u8,
@@ -2314,10 +2366,13 @@ pub const Tui = struct {
             const base = std.Io.Dir.path.basename(entry.cwd);
             try out.print(gpa, " · {s}", .{if (base.len > 0) base else entry.cwd});
         }
-        if (std.mem.eql(u8, entry.id, current_id)) {
+        if (entry.live) |state| {
+            try out.print(gpa, " · {s}", .{state.label()});
+        } else if (entry.olderCore()) {
+            try out.appendSlice(gpa, " · held by an older core");
+        }
+        if (entry.id.len > 0 and std.mem.eql(u8, entry.id, current_id)) {
             try out.appendSlice(gpa, " · current");
-        } else if (entry.locked) {
-            try out.appendSlice(gpa, " · in use");
         }
         return out.toOwnedSlice(gpa);
     }
@@ -2495,8 +2550,8 @@ pub const Tui = struct {
             .pick_model => try self.pickModel(),
             .pick_thinking => try self.pickThinking(),
             .command_palette => try self.openCommandPalette(),
-            .new_session => try self.tryRequest(.new_session),
-            .resume_session => try self.requestSessions(false),
+            .new_session => return .new_session,
+            .resume_session => try self.openSessions(false),
             .stop_agent => if (self.agents.items.len > 0) try self.openAgentPicker() else return .passed,
             .restart => {
                 const id = self.next_id;
@@ -3538,80 +3593,117 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try testing.expectEqual(protocol.Level.high, lastMethod(&harness).set_thinking.level);
     try harness.respond(.ok);
 
-    // New session sends new_session.
+    // New session returns the new_session outcome so the launcher spawns a fresh core.
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "new session");
-    try harness.key(vaxis.Key.enter);
-    try testing.expectEqual(
-        std.meta.Tag(protocol.Request.Method).new_session,
-        std.meta.activeTag(lastMethod(&harness)),
-    );
-    try harness.respond(.ok);
+    try testing.expect(!try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
+    try testing.expectEqual(Tui.Outcome.new_session, tui.outcome);
 }
 
-test "resume session picker toggles cwd vs all directories and switches sessions" {
+test "resume session picker shows live status, rejects older-core locks, and switches cores" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
-    const gpa = testing.allocator;
+
+    const FakeSessions = struct {
+        const Self = @This();
+        saw_all: std.ArrayList(bool) = .empty,
+
+        fn list(
+            ctx: *anyopaque,
+            gpa: std.mem.Allocator,
+            all: bool,
+            _: []const u8,
+        ) anyerror![]session_list.Entry {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            try self.saw_all.append(gpa, all);
+            const now = std.Io.Clock.real.now(testing.io).toMilliseconds();
+            if (!all) {
+                const items = try gpa.alloc(session_list.Entry, 2);
+                items[0] = .{
+                    .id = try gpa.dupe(u8, "sess-live"),
+                    .cwd = try gpa.dupe(u8, "/work/repo"),
+                    .mtime_ms = now,
+                    .preview = try gpa.dupe(u8, "live task"),
+                    .locked = true,
+                    .socket = try gpa.dupe(u8, "/tmp/live/core.sock"),
+                    .live = .running,
+                };
+                items[1] = .{
+                    .id = try gpa.dupe(u8, "sess-older"),
+                    .cwd = try gpa.dupe(u8, "/work/repo"),
+                    .mtime_ms = now - 60_000,
+                    .preview = try gpa.dupe(u8, "older task"),
+                    .locked = true,
+                    .live = null,
+                };
+                return items;
+            }
+            const items = try gpa.alloc(session_list.Entry, 2);
+            items[0] = .{
+                .id = try gpa.dupe(u8, "sess-other"),
+                .cwd = try gpa.dupe(u8, "/work/other-app"),
+                .mtime_ms = now - 120_000,
+                .preview = try gpa.dupe(u8, "deploy worker"),
+                .locked = false,
+                .live = .blocked,
+            };
+            items[1] = .{
+                .id = try gpa.dupe(u8, "sess-older"),
+                .cwd = try gpa.dupe(u8, "/work/repo"),
+                .mtime_ms = now - 3_600_000,
+                .preview = try gpa.dupe(u8, "older task"),
+                .locked = true,
+                .live = null,
+            };
+            return items;
+        }
+    };
+
+    var fake: FakeSessions = .{};
+    defer fake.saw_all.deinit(testing.allocator);
+    tui.sessions = .{ .ctx = &fake, .list = FakeSessions.list };
 
     // Trigger Resume session from the command palette.
     try testing.expect(try tui.handle(palette_key));
     try typeFilter(tui, "resume");
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqual(false, lastMethod(&harness).list_sessions.all);
-    const req1_id = harness.sent.requests.items[harness.sent.requests.items.len - 1].id;
-
-    const cwd_list = try gpa.alloc(session_dirs.Summary, 1);
-    cwd_list[0] = .{
-        .id = try dupe("sess-cwd"),
-        .cwd = try dupe("/work/repo"),
-        .mtime_ms = std.Io.Clock.real.now(testing.io).toMilliseconds(),
-        .preview = try dupe("fix parser bug"),
-        .locked = false,
-    };
-    try harness.apply(.{ .response = .{ .id = req1_id, .outcome = .{ .result = .{ .list_sessions = cwd_list } } } });
-    harness.answered += 1;
+    try testing.expectEqual(@as(usize, 1), fake.saw_all.items.len);
+    try testing.expectEqual(false, fake.saw_all.items[0]);
     try testing.expectEqual(dialog_view.Source.session_picker, tui.dialogs.focused().?.source);
     try testing.expect(std.mem.find(u8, tui.dialogs.top().?.dialog.body.select.title, "cwd") != null);
 
-    // Press alt+a to toggle to all directories.
-    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'a', .mods = .{ .alt = true } } }));
-    try testing.expectEqual(true, lastMethod(&harness).list_sessions.all);
-    const req2_id = harness.sent.requests.items[harness.sent.requests.items.len - 1].id;
+    // First entry shows live "running", second shows "held by an older core".
+    const cwd_items = tui.dialogs.top().?.dialog.body.select.items;
+    try testing.expect(std.mem.find(u8, cwd_items[0].detail, "running") != null);
+    try testing.expect(std.mem.find(u8, cwd_items[1].detail, "held by an older core") != null);
 
-    const all_list = try gpa.alloc(session_dirs.Summary, 2);
-    all_list[0] = .{
-        .id = try dupe("sess-other"),
-        .cwd = try dupe("/work/other-app"),
-        .mtime_ms = std.Io.Clock.real.now(testing.io).toMilliseconds() - 120_000,
-        .preview = try dupe("deploy worker"),
-        .locked = false,
-    };
-    all_list[1] = .{
-        .id = try dupe("sess-locked"),
-        .cwd = try dupe("/work/repo"),
-        .mtime_ms = std.Io.Clock.real.now(testing.io).toMilliseconds() - 3_600_000,
-        .preview = try dupe("active elsewhere"),
-        .locked = true,
-    };
-    try harness.apply(.{ .response = .{ .id = req2_id, .outcome = .{ .result = .{ .list_sessions = all_list } } } });
-    harness.answered += 1;
-    try testing.expectEqual(dialog_view.Source.session_picker, tui.dialogs.focused().?.source);
-    const items = tui.dialogs.top().?.dialog.body.select.items;
-    try testing.expectEqual(@as(usize, 2), items.len);
-    try testing.expect(std.mem.find(u8, items[0].detail, "other-app") != null);
-    try testing.expect(std.mem.find(u8, items[1].detail, "in use") != null);
+    // Selecting the older-core session shows an error notice and does not switch.
+    try harness.key(vaxis.Key.down);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
+    const notices = tui.transcript.items.items;
+    try testing.expect(std.mem.find(u8, notices[notices.len - 1].notice.text, "older jig") != null);
 
-    // Filter by directory name in detail and press Enter to switch.
-    try typeFilter(tui, "other-app");
+    // Re-open picker and toggle alt+a to all directories.
+    try testing.expect(try tui.handle(palette_key));
+    try typeFilter(tui, "resume");
     try harness.key(vaxis.Key.enter);
-    const sw = lastMethod(&harness).switch_session;
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'a', .mods = .{ .alt = true } } }));
+    try testing.expectEqual(true, fake.saw_all.items[fake.saw_all.items.len - 1]);
+    const items = tui.dialogs.top().?.dialog.body.select.items;
+    try testing.expect(std.mem.find(u8, items[0].detail, "other-app") != null);
+    try testing.expect(std.mem.find(u8, items[0].detail, "waiting on a dialog") != null);
+
+    // Filter by directory name in detail and press Enter to switch cores.
+    try typeFilter(tui, "other-app");
+    try testing.expect(!try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
+    try testing.expectEqual(Tui.Outcome.switch_session, tui.outcome);
+    const sw = tui.takeSwitchTarget().?;
+    defer sw.deinit(testing.allocator);
     try testing.expectEqualStrings("sess-other", sw.id);
     try testing.expectEqualStrings("/work/other-app", sw.cwd);
     try testing.expect(tui.dialogs.isEmpty());
-    try harness.respond(.ok);
 }
 
 test "a core dialog stays open when the core is busy so the user can retry" {
