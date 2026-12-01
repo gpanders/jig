@@ -271,17 +271,20 @@ pub const Registry = struct {
         const tool = found orelse return tools.fail(arena, "unknown tool: {s}", .{name});
         var run_args = args_json;
         var run_bg = tool.background == .always;
-        if (tool.background == .allowed) {
-            const stripped = tools.schema.stripBackground(arena, args_json) catch |err| switch (err) {
-                error.InvalidBackground => return tools.fail(
-                    arena,
-                    "invalid arguments for {s}: background must be a boolean",
-                    .{tool.name},
-                ),
-                error.OutOfMemory => return tools.fail(arena, "out of memory", .{}),
-            };
-            run_bg = stripped.background;
-            run_args = stripped.args_json;
+        if (tool.background == .allowed and std.mem.find(u8, args_json, "\"background\"") != null) {
+            const strip = tool.hasBackgroundFlag(arena) catch return tools.fail(arena, "out of memory", .{});
+            if (strip) {
+                const stripped = tools.schema.stripBackground(arena, args_json) catch |err| switch (err) {
+                    error.InvalidBackground => return tools.fail(
+                        arena,
+                        "invalid arguments for {s}: background must be a boolean",
+                        .{tool.name},
+                    ),
+                    error.OutOfMemory => return tools.fail(arena, "out of memory", .{}),
+                };
+                run_bg = stripped.background;
+                run_args = stripped.args_json;
+            }
         }
         if (run_bg) {
             if (tool.handles_background) {

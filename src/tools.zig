@@ -407,6 +407,13 @@ pub const Tool = struct {
         return .serial;
     }
 
+    /// Reports whether jig adds a `background` boolean flag to this tool's schema
+    /// and strips it from arguments at execution and render time.
+    pub fn hasBackgroundFlag(self: *const Tool, arena: Allocator) Allocator.Error!bool {
+        if (self.background != .allowed) return false;
+        return schema.canAddBackground(arena, self.parameters_json);
+    }
+
     pub fn definition(self: *const Tool, arena: Allocator) Allocator.Error!Definition {
         const params = if (self.background == .allowed)
             try schema.withBackground(arena, self.parameters_json)
@@ -465,10 +472,12 @@ fn Builtin(comptime module: type) type {
             args_json: []const u8,
         ) Allocator.Error!?RenderedCall {
             var render_ctx = ctx;
-            if (tool.background == .allowed) {
-                if (schema.stripBackground(arena, args_json)) |stripped| {
-                    render_ctx.background = stripped.background;
-                } else |_| {}
+            if (tool.background == .allowed and std.mem.find(u8, args_json, "\"background\"") != null) {
+                if (try tool.hasBackgroundFlag(arena)) {
+                    if (schema.stripBackground(arena, args_json)) |stripped| {
+                        render_ctx.background = stripped.background;
+                    } else |_| {}
+                }
             }
             if (std.json.parseFromSliceLeaky(
                 module.definition.Args,

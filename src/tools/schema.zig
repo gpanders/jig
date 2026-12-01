@@ -287,6 +287,24 @@ fn writeOption(
 pub const background_description =
     "Run in the background as a job and return immediately with its job number.";
 
+/// Reports whether `withBackground` adds a `background` property to `parameters_json`.
+pub fn canAddBackground(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error!bool {
+    const root = std.json.parseFromSliceLeaky(std.json.Value, arena, parameters_json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return false,
+    };
+    return canAddBackgroundValue(root);
+}
+
+fn canAddBackgroundValue(root: std.json.Value) bool {
+    if (root != .object) return false;
+    if (root.object.get("properties")) |props| {
+        if (props != .object) return false;
+        if (props.object.contains("background")) return false;
+    }
+    return true;
+}
+
 /// Adds an optional `background` boolean property to a JSON Schema object if
 /// one is not already present. Leaves non-object or malformed schemas unchanged.
 pub fn withBackground(arena: std.mem.Allocator, parameters_json: []const u8) std.mem.Allocator.Error![]const u8 {
@@ -294,13 +312,11 @@ pub fn withBackground(arena: std.mem.Allocator, parameters_json: []const u8) std
         error.OutOfMemory => return error.OutOfMemory,
         else => return parameters_json,
     };
-    if (root != .object) return parameters_json;
+    if (!canAddBackgroundValue(root)) return parameters_json;
     const props_entry = try root.object.getOrPut(arena, "properties");
     if (!props_entry.found_existing) {
         props_entry.value_ptr.* = .{ .object = .empty };
     }
-    if (props_entry.value_ptr.* != .object) return parameters_json;
-    if (props_entry.value_ptr.object.contains("background")) return parameters_json;
 
     var bg: std.json.ObjectMap = .empty;
     try bg.put(arena, "type", .{ .string = "boolean" });

@@ -1266,6 +1266,90 @@ test "allowed, always, and never background modes control schema and execution" 
     try testing.expect(std.mem.find(u8, auto_wait.text, "args={}") != null);
 }
 
+test "tools that define their own background parameter keep it untouched" {
+    const testing = std.testing;
+    const Registry = @import("../registry.zig").Registry;
+    const Echo = struct {
+        fn run(_: *const tools.Tool, _: tools.Context, arena: Allocator, args_json: []const u8) tools.Result {
+            return tools.plainResult(arena, arena.print("args={s}", .{args_json}) catch "", false);
+        }
+    };
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "render_img",
+        .description = "Draws an image.",
+        .parameters_json =
+            "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"string\",\"description\":\"fill\"}}}",
+        .execute = Echo.run,
+    });
+    try builder.register(.{
+        .name = "cutout",
+        .description = "Removes background.",
+        .parameters_json =
+            "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"boolean\",\"description\":\"keep\"}}}",
+        .execute = Echo.run,
+    });
+    try builder.register(.{
+        .name = "always_with_bg",
+        .description = "Always runs in background with own background arg.",
+        .parameters_json =
+            "{\"type\":\"object\",\"properties\":{\"background\":{\"type\":\"string\"}}}",
+        .background = .always,
+        .execute = Echo.run,
+    });
+    const reg = builder.registry();
+
+    const defs = try reg.definitions(arena);
+    const img_schema = try std.json.parseFromSliceLeaky(
+        std.json.Value,
+        arena,
+        defs.get("render_img").?.parameters_json,
+        .{},
+    );
+    try testing.expectEqualStrings(
+        "string",
+        img_schema.object.get("properties").?.object.get("background").?.object.get("type").?.string,
+    );
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .environ = .empty,
+        .abort = &abort,
+        .jobs = &jobs,
+        .metadata = .{ .agent_id = "agent-a" },
+    };
+
+    // String background parameter passes through unchanged in the foreground.
+    const img_res = reg.call(ctx, arena, "render_img", "{\"background\":\"blue\"}");
+    try testing.expect(!img_res.is_error);
+    try testing.expectEqualStrings("args={\"background\":\"blue\"}", img_res.text);
+
+    // Boolean background parameter passes through unchanged in the foreground without starting a job.
+    const cutout_res = reg.call(ctx, arena, "cutout", "{\"background\":true}");
+    try testing.expect(!cutout_res.is_error);
+    try testing.expectEqualStrings("args={\"background\":true}", cutout_res.text);
+    try testing.expectEqualStrings(
+        "no background jobs",
+        reg.call(ctx, arena, "job", "{\"action\":\"status\"}").text,
+    );
+
+    // .always tool with its own background parameter still runs as a job and keeps its argument.
+    const always_res = reg.call(ctx, arena, "always_with_bg", "{\"background\":\"red\"}");
+    try testing.expect(!always_res.is_error);
+    try testing.expect(std.mem.find(u8, always_res.text, "job 1") != null);
+    const waited = reg.call(ctx, arena, "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}");
+    try testing.expect(!waited.is_error);
+    try testing.expect(std.mem.find(u8, waited.text, "args={\"background\":\"red\"}") != null);
+}
+
 test "per-agent job cap reaps oldest ended job and refuses when all are running" {
     const testing = std.testing;
     const Registry = @import("../registry.zig").Registry;
