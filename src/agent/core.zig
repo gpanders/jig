@@ -170,6 +170,9 @@ pub const Core = struct {
         /// `choose` changed the selection of the agent with this id, which
         /// the loop owns.
         chosen: []const u8,
+        /// `setTitle` changed the title of the agent with this id, which
+        /// the loop owns.
+        titled: []const u8,
         /// Extension actions changed.
         actions_changed,
         /// Extensions published values.
@@ -310,6 +313,8 @@ pub const Core = struct {
         cwd: []const u8,
         /// The root agent's id. Empty for a new id. Copied by `init`.
         session_id: []const u8 = "",
+        /// The root agent's initial title. Copied by `init`.
+        title: []const u8 = "",
         /// The core got its first client when it started, so it ends once
         /// no client is left.
         ends_alone: bool = false,
@@ -538,9 +543,12 @@ pub const Core = struct {
             .vars = options.vars,
             .caller = options.caller,
         };
+        const root_title = try gpa.dupe(u8, options.title);
+        errdefer gpa.free(root_title);
         self.root = .{
             .core = self,
             .id = sid,
+            .title = root_title,
             .place = &self.first_place,
             .history = options.history.toMultiArrayList(),
             .next_id = Session.nextId(options.history, options.journal),
@@ -784,6 +792,50 @@ pub const Core = struct {
 
     pub const ChooseError = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
 
+    pub const SetTitleError = error{ UnknownAgent, OutOfMemory };
+
+    /// Sets `text` as the title of `agent` from any task, persists it when the
+    /// agent's session is idle or returns to the loop, and notifies UIs. An
+    /// empty `agent` names the root.
+    pub fn setTitle(self: *Core, agent: []const u8, text: []const u8) SetTitleError!void {
+        const id = blk: {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            const found = if (agent.len == 0) &self.root else self.sessionWith(agent);
+            const session = found orelse return error.UnknownAgent;
+            const copy = try self.gpa.dupe(u8, text);
+            errdefer self.gpa.free(copy);
+            const id_copy = try self.gpa.dupe(u8, session.agentId());
+            self.gpa.free(session.title);
+            session.title = copy;
+            session.title_dirty = true;
+            break :blk id_copy;
+        };
+        self.events.putUncancelable(self.io, .{ .titled = id }) catch unreachable;
+    }
+
+    /// Sets `text` as the title of `agent` without posting a loop event.
+    pub fn setTitleInPlace(self: *Core, agent: []const u8, text: []const u8) SetTitleError!void {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return error.UnknownAgent;
+        const copy = try self.gpa.dupe(u8, text);
+        self.gpa.free(session.title);
+        session.title = copy;
+        session.title_dirty = true;
+    }
+
+    /// Returns a copy of the current title of `agent` (empty string when
+    /// unset), or null if no agent has that id. An empty `agent` names the
+    /// root.
+    pub fn titleOf(self: *Core, agent: []const u8, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const found = if (agent.len == 0) &self.root else self.sessionWith(agent);
+        const session = found orelse return null;
+        return try gpa.dupe(u8, session.title);
+    }
+
     /// Selects `model`, `level` or both for the agent with the id `agent`
     /// from any task. Its next request uses them, and the attached UIs
     /// learn of them. Clamps `level` to the nearest level supported by the
@@ -1019,7 +1071,7 @@ pub const Core = struct {
             .dialog_open => |open| open.dialog.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
             .ending => |ending| for (ending.prompts.items()) |prompt| self.gpa.free(prompt),
-            .chosen, .stop_agent => |agent| self.gpa.free(agent),
+            .chosen, .titled, .stop_agent => |agent| self.gpa.free(agent),
             .done, .run, .batch, .end, .actions_changed, .published, .started => {},
             .spawn => |spawned| {
                 spawned.outcome = .stopping;
@@ -1595,7 +1647,7 @@ pub const Core = struct {
                 }
             }
         }
-        const title = loaded.meta.title orelse agent_name;
+        const title = loaded.title orelse loaded.meta.title orelse agent_name;
         const depth = loaded.meta.depth orelse (tool_ctx.depth + 1);
         const session = Session.reopen(self, .{
             .number = number,
@@ -8556,6 +8608,7 @@ test "UIs learn when an agent joins and leaves the tree" {
     try second.waitFor(.response, 1);
     const listed = second.events.items[0].response.outcome.result.attach.agents;
     try testing.expectEqualDeep(&[_]protocol.Agent{
+        .{ .id = "s", .parent = "", .call = "", .name = "default", .title = "" },
         .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "look around" },
         .{ .id = "s/2", .parent = "s/1", .call = "s/1/b", .name = "default", .title = "dig" },
     }, listed);
@@ -8575,6 +8628,97 @@ test "UIs learn when an agent joins and leaves the tree" {
     }, changes.items);
     try second.waitFor(.agent_end, 2);
     for (second.events.items) |event| try testing.expect(event != .agent_start);
+}
+
+test "set_title updates an agent's title for every UI, updates status, persists across resume, and rejects bad ids" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const sid = "20260102T030405-0123abcd";
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, sid, "/work");
+
+    {
+        var second: EventLog = .{};
+        defer second.deinit();
+
+        var harness: Harness = undefined;
+        var options = testOptions(&.{});
+        options.session_id = sid;
+        options.journal = journal;
+        try harness.initOptions(&.{}, options);
+        defer harness.deinit();
+
+        // Attach a second UI and check that the root agent appears in Attached.agents.
+        try harness.sendFrom(second.sink(), .{ .attach = .{} });
+        try second.waitFor(.response, 1);
+        const attached = second.events.items[0].response.outcome.result.attach;
+        try testing.expectEqual(@as(usize, 1), attached.agents.len);
+        try testing.expectEqualStrings(sid, attached.agents[0].id);
+        try testing.expectEqualStrings("", attached.agents[0].parent);
+        try testing.expectEqualStrings("", attached.agents[0].title);
+
+        // Unknown agent id fails with .unknown_agent.
+        try testing.expectEqual(
+            .unknown_agent,
+            try harness.roundTrip(.{ .set_title = .{
+                .agent = try testing.allocator.dupe(u8, "nope"),
+                .title = try testing.allocator.dupe(u8, "ignored"),
+            } }),
+        );
+
+        // Valid set_title updates every attached UI via agent_update.
+        try testing.expectEqual(
+            .ok,
+            try harness.roundTrip(.{ .set_title = .{
+                .agent = try testing.allocator.dupe(u8, sid),
+                .title = try testing.allocator.dupe(u8, "Ship titles"),
+            } }),
+        );
+        try harness.log.waitFor(.agent_update, 1);
+        try second.waitFor(.agent_update, 1);
+        for (&[_]*EventLog{ &harness.log, &second }) |log_buf| {
+            const updated = blk: {
+                for (log_buf.events.items) |ev| if (ev == .agent_update) break :blk ev.agent_update;
+                return error.TestUnexpectedResult;
+            };
+            try testing.expectEqualStrings(sid, updated.id);
+            try testing.expectEqualStrings("", updated.parent);
+            try testing.expectEqualStrings("Ship titles", updated.title);
+        }
+
+        // Status probe reflects the updated title.
+        var probe: EventLog = .{};
+        defer probe.deinit();
+        try harness.sendFrom(probe.sink(), .status);
+        try probe.waitFor(.response, 1);
+        try testing.expectEqualStrings("Ship titles", probe.events.items[0].response.outcome.result.status.title);
+
+        // Clearing title with "" persists and broadcasts empty title.
+        try testing.expectEqual(
+            .ok,
+            try harness.roundTrip(.{ .set_title = .{
+                .agent = try testing.allocator.dupe(u8, sid),
+                .title = try testing.allocator.dupe(u8, ""),
+            } }),
+        );
+        try harness.log.waitFor(.agent_update, 2);
+
+        // Re-set a title, stop core, and reopen journal to verify persistence across resume.
+        try testing.expectEqual(
+            .ok,
+            try harness.roundTrip(.{ .set_title = .{
+                .agent = try testing.allocator.dupe(u8, sid),
+                .title = try testing.allocator.dupe(u8, "Resumed title"),
+            } }),
+        );
+        try harness.log.waitFor(.agent_update, 3);
+    }
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, sid, null);
+    defer loaded.deinit(testing.allocator);
+    defer reopened.close();
+    try testing.expectEqualStrings("Resumed title", loaded.title.?);
 }
 
 test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {

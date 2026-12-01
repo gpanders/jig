@@ -75,6 +75,10 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(selected);
         },
+        .set_title => |rename| {
+            try json.objectField("params");
+            try json.write(rename);
+        },
         .detach, .restart, .status, .stop => {},
     }
     try json.endObject();
@@ -153,6 +157,13 @@ pub fn readRequest(
                 @FieldType(Request.Method, "set_thinking"),
                 gpa,
                 try fromValue(@FieldType(Request.Method, "set_thinking"), arena, envelope.params),
+            ),
+        },
+        .set_title => .{
+            .set_title = try own(
+                @FieldType(Request.Method, "set_title"),
+                gpa,
+                try fromValue(@FieldType(Request.Method, "set_title"), arena, envelope.params),
             ),
         },
         .run_action => .{
@@ -657,6 +668,7 @@ test "every message is one line and reads back as the same message" {
         .{ .dialog_close = 4 },
         .{ .agent_start = .{ .id = "s/2", .parent = "s/1", .call = "s/1/b", .name = "reviewer", .title = tricky } },
         .{ .agent_start = .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "" } },
+        .{ .agent_update = .{ .id = "s", .parent = "", .call = "", .name = "default", .title = tricky } },
         .{ .agent_end = "s/2" },
         .{ .stream_discard = .{ .text = 12, .thinking = 7 } },
         .{ .prompt_start = .{ .text = "one", .time = -1 } },
@@ -750,6 +762,7 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 5, .method = .{ .subscribe = "20260102T030405-0123abcd" } },
         .{ .id = 5, .method = .{ .unsubscribe = "" } },
         .{ .id = 15, .method = .{ .set_thinking = .{ .agent = "", .level = .high } } },
+        .{ .id = 23, .method = .{ .set_title = .{ .agent = "20260102T030405-0123abcd", .title = tricky } } },
         .{
             .id = 20,
             .method = .{ .run_action = .{
@@ -794,6 +807,7 @@ test "every request is one line and reads back as the same request" {
             .sandbox_run => |check| try testing.expectEqualDeep(request.method.sandbox_run, check),
             .dialog_reply => |reply| try testing.expectEqualDeep(request.method.dialog_reply, reply),
             .set_thinking => |selected| try testing.expectEqualDeep(request.method.set_thinking, selected),
+            .set_title => |rename| try testing.expectEqualDeep(request.method.set_title, rename),
             .detach, .restart, .status, .stop => {},
         }
     }

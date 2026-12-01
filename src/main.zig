@@ -1467,6 +1467,7 @@ pub fn main(init: std.process.Init) !void {
         .session_id = session_id,
         .places = session_env.builder(),
         .journal = journal,
+        .title = if (earlier) |earlier_session| earlier_session.title orelse "" else "",
         .history = if (earlier) |earlier_session| earlier_session.history else .empty,
         .used = if (earlier) |earlier_session| earlier_session.used else .{},
         .last_request = if (earlier) |earlier_session| earlier_session.last_request else null,
@@ -2101,6 +2102,7 @@ const CoreSetup = struct {
     /// Inputs used to assemble the `jig` system prompt section.
     prompt: *const system_prompt.Source,
     session_id: []const u8,
+    title: []const u8 = "",
     places: ?Place.Builder = null,
     journal: ?*Journal,
     history: Journal.History.Slice,
@@ -2143,6 +2145,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .level = options.level,
         .cwd = options.cwd,
         .session_id = options.session_id,
+        .title = options.title,
         .places = options.places,
         .journal = options.journal,
         .session_dir = options.session_dir,
@@ -2391,6 +2394,7 @@ const SessionPool = struct {
             known_buf[0] = .{
                 .id = session.id,
                 .cwd = session.cwd,
+                .title = self.ui.rootTitle(),
                 .state = .fromStatus(self.ui.core_status),
             };
             known_len = 1;

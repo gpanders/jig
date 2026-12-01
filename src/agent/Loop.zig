@@ -427,6 +427,7 @@ const Clients = struct {
             .prompt_start,
             .selection,
             .agent_start,
+            .agent_update,
             .agent_end,
             .session,
             => true,
@@ -650,10 +651,10 @@ pub const Node = struct {
     id: []const u8,
     /// The wire id of the call that started it. Empty for the root.
     call: []const u8 = "",
-    /// The name of its definition. Empty for the root.
+    /// The name of its definition.
     name: []const u8 = "",
-    /// Its task, for the user. Empty for the root.
-    title: []const u8 = "",
+    /// Its title, for the user. Owned by `core.gpa`.
+    title: []u8 = &.{},
     /// Ends its run.
     abort: *Latch,
     /// The `agent_end` message for UIs when it ends, made when it starts
@@ -699,12 +700,11 @@ pub const Node = struct {
         };
     }
 
-    /// What UIs learn of a subagent. Borrows from it.
+    /// What UIs learn of an agent. Borrows from it.
     fn describe(self: *const Node) protocol.Agent {
-        const parent = self.parent.?;
         return .{
             .id = self.id,
-            .parent = parent.id,
+            .parent = if (self.parent) |parent| parent.id else "",
             .call = self.call,
             .name = self.name,
             .title = self.title,
@@ -921,9 +921,12 @@ pub fn main(core: *Core, root: *Session) void {
         .session = root,
         .machine = .{ .max_retries = core.retry.max_retries },
         .id = root.id,
+        .name = "default",
+        .title = core.gpa.dupe(u8, root.title) catch &.{},
         .abort = &root.abort,
         .queued = .initBuffer(&buffer),
     };
+    defer core.gpa.free(root_agent.title);
     root.out = root_agent.directSink();
     self.tree.init(core.gpa, &root_agent);
     defer self.tree.deinit();
@@ -1024,6 +1027,10 @@ pub fn main(core: *Core, root: *Session) void {
                 };
                 if (selected) |now| self.announce(agent, now);
                 self.checkModelAgain();
+            },
+            .titled => |agent_id| {
+                defer core.gpa.free(agent_id);
+                if (self.agentWith(agent_id)) |agent| self.syncTitle(agent);
             },
             .actions_changed => {
                 self.refreshCustomActions();
@@ -1216,9 +1223,11 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
             break;
         }
     }
+    const title = self.core.titleOf("", gpa) catch &.{};
     return .{
         .id = id,
         .cwd = cwd,
+        .title = title orelse &.{},
         .preview = preview,
         .status = self.status() catch .{},
     };
@@ -1255,18 +1264,18 @@ fn snapshot(self: *Loop) protocol.Attached {
     return attached;
 }
 
-/// Copies of what UIs learn of each subagent, in the order that they
-/// started.
+/// Copies of what UIs learn of every agent in the tree, the root first and
+/// each subagent in the order it started.
 fn describeAgents(self: *Loop) Allocator.Error![]const protocol.Agent {
     const gpa = self.core.gpa;
-    const list = try gpa.alloc(protocol.Agent, self.subagentCount());
+    const all = self.tree.all();
+    const list = try gpa.alloc(protocol.Agent, all.len);
     var made: usize = 0;
     errdefer {
         for (list[0..made]) |agent| agent.deinit(gpa);
         gpa.free(list);
     }
-    for (self.tree.all()) |agent| {
-        if (agent.parent == null) continue;
+    for (all) |agent| {
         list[made] = try wire.own(protocol.Agent, gpa, agent.describe());
         made += 1;
     }
@@ -1633,6 +1642,11 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             defer self.core.gpa.free(selected.agent);
             self.pick(reply, .set_thinking, selected.agent, null, selected.level);
         },
+        .set_title => |rename| {
+            defer self.core.gpa.free(rename.agent);
+            defer self.core.gpa.free(rename.title);
+            self.setTitle(reply, rename.agent, rename.title);
+        },
     }
 }
 
@@ -1735,6 +1749,28 @@ fn keptIndex(
         if (std.mem.eql(u8, full_name, name)) return if (core.providerOf(entry) != null) at else null;
     }
     return null;
+}
+
+/// Sets the title of `agent`, notifies UIs, persists if idle, and answers.
+fn setTitle(self: *Loop, reply: Reply, agent_id: []const u8, title: []const u8) void {
+    const node = self.agentWith(agent_id) orelse return self.fail(reply, .unknown_agent);
+    self.core.setTitleInPlace(agent_id, title) catch |err| return self.fail(reply, switch (err) {
+        error.UnknownAgent => .unknown_agent,
+        error.OutOfMemory => .busy,
+    });
+    self.syncTitle(node);
+    self.answer(reply, .set_title);
+}
+
+/// Copies the latest session title onto `agent`, broadcasts `agent_update`,
+/// and flushes the title to the journal if the loop currently holds the session.
+fn syncTitle(self: *Loop, agent: *Node) void {
+    const gpa = self.core.gpa;
+    const latest = (self.core.titleOf(agent.id, gpa) catch return) orelse return;
+    gpa.free(agent.title);
+    agent.title = latest;
+    if (agent.session) |session| session.flushTitle();
+    self.send(.{ .agent_update = wire.own(protocol.Agent, gpa, agent.describe()) catch return });
 }
 
 /// Selects `model`, `level` or both for `agent`, tells the UIs and then
@@ -2150,6 +2186,10 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     const child = core.gpa.create(Node) catch return answerSpawn(core, spawn, .out_of_memory);
     const id = session.id;
     const parent = if (session.caller) |caller| self.agentWith(caller).? else self.rootAgent();
+    const child_title = core.gpa.dupe(u8, session.title) catch {
+        core.gpa.destroy(child);
+        return answerSpawn(core, spawn, .out_of_memory);
+    };
     child.* = .{
         .loop = self,
         .session = session,
@@ -2157,7 +2197,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         .id = id,
         .call = session.call_id,
         .name = session.agent.?.name,
-        .title = session.title,
+        .title = child_title,
         .abort = &session.abort,
         .parent = parent,
         .journal = session.journal,
@@ -2165,11 +2205,13 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     };
     session.out = child.directSink();
     const added = wire.own(protocol.Agent, core.gpa, child.describe()) catch {
+        core.gpa.free(child.title);
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
     };
     const end_id = core.gpa.dupe(u8, id) catch {
         added.deinit(core.gpa);
+        core.gpa.free(child.title);
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
     };
@@ -2177,6 +2219,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     self.tree.add(child) catch {
         added.deinit(core.gpa);
         core.gpa.free(end_id);
+        core.gpa.free(child.title);
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
     };
@@ -2238,6 +2281,7 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     assert(agent.activity_text == null);
     assert(agent.retry_text == null);
     agent.streaming.deinit(gpa);
+    gpa.free(agent.title);
     agent.session.?.destroy();
     gpa.destroy(agent);
     if (waiter) |w| {
@@ -2563,6 +2607,7 @@ fn restore(returned: Returned) void {
     assert(returned.agent.session == null);
     returned.session.out = returned.agent.directSink();
     returned.agent.session = returned.session;
+    returned.session.flushTitle();
 }
 
 fn worker(agent: *Node, session: *Session, command: Run.Command) void {
@@ -2968,7 +3013,6 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node) void {
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     self.announce(self.core.id, self.selection());
     for (self.tree.all()) |each| {
-        if (each.parent == null) continue;
         self.send(.{ .agent_start = wire.own(protocol.Agent, gpa, each.describe()) catch continue });
     }
     self.replay(agent);

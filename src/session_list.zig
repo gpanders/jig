@@ -147,6 +147,7 @@ pub fn list(
             try mergeLive(gpa, arena, io, &entries, canonical_filter, now_ms, .{
                 .id = id,
                 .cwd = info.cwd,
+                .title = info.title,
                 .preview = info.preview,
                 .state = .fromStatus(info.status),
                 .socket = core.socket,

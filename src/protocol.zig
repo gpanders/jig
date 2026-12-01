@@ -202,18 +202,18 @@ pub const Session = struct {
     }
 };
 
-/// An agent that another agent in the tree started.
+/// An agent in the tree (the root or a subagent).
 pub const Agent = struct {
     /// `<session id>/<number>`. A bare session id names the session's root,
     /// as does `<session id>/0`.
     id: []const u8,
-    /// The id of the agent that started it.
+    /// The id of the agent that started it. Empty for the root.
     parent: []const u8,
-    /// The call that started it. A call's `parent` names it.
+    /// The call that started it. A call's `parent` names it. Empty for the root.
     call: []const u8,
     /// The name of its definition.
     name: []const u8,
-    /// Its task, for the user.
+    /// Its title, for the user.
     title: []const u8,
 
     pub fn deinit(self: Agent, gpa: std.mem.Allocator) void {
@@ -235,8 +235,8 @@ pub const Attached = struct {
     status: Status = .{},
     /// The open dialogs, oldest first.
     dialogs: []const Dialog = &.{},
-    /// The agents in the tree other than the root, each after the agent
-    /// that started it.
+    /// The agents in the tree, the root first and each subagent after the
+    /// agent that started it.
     agents: []const Agent = &.{},
     actions: []const Available = &.{},
     /// Null before the first request of the session.
@@ -281,6 +281,7 @@ pub const Response = struct {
         interrupt,
         set_model,
         set_thinking,
+        set_title,
         run_action,
         dialog_reply,
         change_dir,
@@ -334,9 +335,10 @@ pub const Response = struct {
             /// To `run_action`: no action has this name, or it cannot run
             /// now. To `dialog_reply`: the dialog is not open.
             unknown_action,
-            /// To `subscribe`, `submit`, `run_action`, `set_model` and
-            /// `set_thinking`: no agent of the session has this id. To
-            /// `submit` and `run_action`: the agent is not the root agent.
+            /// To `subscribe`, `submit`, `run_action`, `set_model`,
+            /// `set_thinking` and `set_title`: no agent of the session has
+            /// this id. To `submit` and `run_action`: the agent is not the
+            /// root agent.
             unknown_agent,
             /// The method is not offered here.
             unsupported,
@@ -365,12 +367,14 @@ pub const Response = struct {
 pub const SessionInfo = struct {
     id: []const u8 = "",
     cwd: []const u8 = "",
+    title: []const u8 = "",
     preview: []const u8 = "",
     status: Status = .{},
 
     pub fn deinit(self: SessionInfo, gpa: std.mem.Allocator) void {
         gpa.free(self.id);
         gpa.free(self.cwd);
+        gpa.free(self.title);
         gpa.free(self.preview);
         self.status.deinit(gpa);
     }
@@ -470,6 +474,8 @@ pub const Message = union(enum) {
     dialog_close: u32,
     /// An agent joined the tree. Sent to every UI.
     agent_start: Agent,
+    /// An agent's metadata (such as its title) changed. Sent to every UI.
+    agent_update: Agent,
     /// The agent with this id left the tree. Sent to every UI. A UI
     /// ignores an id that it does not know.
     agent_end: []const u8,
@@ -493,7 +499,7 @@ pub const Message = union(enum) {
             .user_message, .prompt_start => |prompt| gpa.free(prompt.text),
             .queued_prompt, .subscription_end, .agent_end => |text| gpa.free(text),
             .reply_start => {},
-            .agent_start => |agent| agent.deinit(gpa),
+            .agent_start, .agent_update => |agent| agent.deinit(gpa),
             .session => |info| {
                 gpa.free(info.id);
                 gpa.free(info.cwd);
@@ -624,6 +630,8 @@ pub const Request = struct {
         /// the nearest supported level and remembered across model
         /// switches.
         set_thinking: struct { agent: []const u8, level: Level },
+        /// Sets the title of the agent with this id. An empty title clears it.
+        set_title: struct { agent: []const u8, title: []const u8 },
         /// Runs a named core, tool, or extension action with optional
         /// arguments for the agent with this id. Only the root agent runs
         /// actions.
@@ -658,6 +666,10 @@ pub const Request = struct {
                 gpa.free(selected.model);
             },
             .set_thinking => |selected| gpa.free(selected.agent),
+            .set_title => |rename| {
+                gpa.free(rename.agent);
+                gpa.free(rename.title);
+            },
             .submit => |prompt| {
                 gpa.free(prompt.agent);
                 gpa.free(prompt.text);

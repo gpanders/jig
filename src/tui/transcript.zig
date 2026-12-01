@@ -224,6 +224,7 @@ pub const Transcript = struct {
             .dialog_open,
             .dialog_close,
             .agent_start,
+            .agent_update,
             .agent_end,
             .replay_start,
             .replay_end,

@@ -319,6 +319,7 @@ fn canDrop(message: Message) bool {
         .dialog_close,
         .subscription_end,
         .agent_start,
+        .agent_update,
         .agent_end,
         => false,
         else => true,

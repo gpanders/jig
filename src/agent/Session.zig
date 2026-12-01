@@ -81,8 +81,12 @@ depth: u32 = 0,
 problem: std.ArrayList(u8) = .empty,
 /// Whether the UI shows nothing of the session.
 quiet: bool = false,
-/// The title of the session's task, for the user. Empty for the root.
-title: []const u8 = "",
+/// The title of the agent, for the user. Guarded by `core.status_lock`,
+/// owned by `core.gpa`.
+title: []u8 = &.{},
+/// Whether `title` changed since it was last written to `journal`. Guarded by
+/// `core.status_lock`.
+title_dirty: bool = false,
 /// The files whose contents went to the session's model. Only the session's
 /// calls change it, one at a time.
 seen: tools.Seen,
@@ -156,7 +160,7 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
     const memory = self.memory.allocator();
     if (options.caller) |caller| self.caller = try memory.dupe(u8, caller);
     self.call_id = try memory.dupe(u8, options.call_id);
-    self.title = try memory.dupe(u8, options.title);
+    self.title = try gpa.dupe(u8, options.title);
     const agent = try memory.create(agents.Definition);
     agent.* = try options.agent.dupe(memory);
     self.agent = agent;
@@ -194,7 +198,7 @@ pub fn reopen(core: *Core, options: ReopenOptions) error{OutOfMemory}!*Session {
     const memory = self.memory.allocator();
     if (options.caller) |caller| self.caller = try memory.dupe(u8, caller);
     self.call_id = try memory.dupe(u8, options.call_id);
-    self.title = try memory.dupe(u8, options.title);
+    self.title = try gpa.dupe(u8, options.title);
     self.id = try memory.print("{s}/{d}", .{ self.core.id, self.number });
     const agent = try memory.create(agents.Definition);
     agent.* = try options.agent.dupe(memory);
@@ -233,12 +237,30 @@ pub fn deinit(self: *Session) void {
     Journal.deinitHistory(gpa, &self.history);
     self.problem.deinit(gpa);
     self.seen.deinit();
+    gpa.free(self.title);
     self.useFile(null);
     self.memory.deinit();
     self.core.leave(self.place);
     for (self.left.items) |place| self.core.leave(place);
     self.left.deinit(self.core.gpa);
     self.* = undefined;
+}
+
+/// Writes any pending title change to `journal`. Called only by the task that
+/// currently owns this session.
+pub fn flushTitle(self: *Session) void {
+    const gpa = self.core.gpa;
+    const text = blk: {
+        self.core.status_lock.lockUncancelable(self.core.io);
+        defer self.core.status_lock.unlock(self.core.io);
+        if (!self.title_dirty) return;
+        self.title_dirty = false;
+        break :blk gpa.dupe(u8, self.title) catch return;
+    };
+    defer gpa.free(text);
+    const file = self.journal orelse return;
+    if (self.unrecorded) return;
+    self.keep(file.setTitle(text));
 }
 
 /// First unused entry id for a session initialized with `history` and `journal`.

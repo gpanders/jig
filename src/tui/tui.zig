@@ -1191,6 +1191,21 @@ pub const Tui = struct {
                         agent.deinit(self.gpa);
                         return err;
                     },
+                    .agent_update => |agent| {
+                        var replaced = false;
+                        for (self.agents.items) |*existing| if (std.mem.eql(u8, existing.id, agent.id)) {
+                            existing.deinit(self.gpa);
+                            existing.* = agent;
+                            replaced = true;
+                            break;
+                        };
+                        if (!replaced) {
+                            self.agents.append(self.gpa, agent) catch |err| {
+                                agent.deinit(self.gpa);
+                                return err;
+                            };
+                        }
+                    },
                     .agent_end => |id| {
                         defer self.gpa.free(id);
                         for (self.agents.items, 0..) |agent, index| if (std.mem.eql(u8, agent.id, id)) {
@@ -1356,6 +1371,7 @@ pub const Tui = struct {
                 .interrupt,
                 .set_model,
                 .set_thinking,
+                .set_title,
                 .run_action,
                 .dialog_reply,
                 .change_dir,
@@ -2613,9 +2629,28 @@ pub const Tui = struct {
         self.agent_choices = &.{};
     }
 
+    /// Current title of the root agent, or empty when unset.
+    pub fn rootTitle(self: *const Tui) []const u8 {
+        for (self.agents.items) |agent| {
+            if (agent.parent.len == 0) return agent.title;
+        }
+        return "";
+    }
+
+    fn hasSubagents(self: *const Tui) bool {
+        for (self.agents.items) |agent| {
+            if (agent.parent.len > 0) return true;
+        }
+        return false;
+    }
+
     fn openAgentPicker(self: *Tui) !void {
         const gpa = self.gpa;
-        const ids = try gpa.alloc([]const u8, self.agents.items.len);
+        var count: usize = 0;
+        for (self.agents.items) |agent| if (agent.parent.len > 0) {
+            count += 1;
+        };
+        const ids = try gpa.alloc([]const u8, count);
         var made: usize = 0;
         errdefer {
             for (ids[0..made]) |id| gpa.free(id);
@@ -2632,13 +2667,14 @@ pub const Tui = struct {
                 }
                 gpa.free(items);
             }
-            for (self.agents.items, items) |agent, *item| {
+            for (self.agents.items) |agent| {
+                if (agent.parent.len == 0) continue;
                 const label = try gpa.dupe(u8, agent.title);
                 errdefer gpa.free(label);
                 const detail = try gpa.print("{s} {s}", .{ agent.name, agent.id });
                 errdefer gpa.free(detail);
                 ids[made] = try gpa.dupe(u8, agent.id);
-                item.* = .{ .label = label, .detail = detail };
+                items[made] = .{ .label = label, .detail = detail };
                 made += 1;
             }
             break :blk .{ .id = 0, .body = .{ .select = .{ .title = title, .items = items, .selected = 0 } } };
@@ -2725,7 +2761,7 @@ pub const Tui = struct {
                     .multi_models => model_count >= 2,
                     .has_levels => level_count > 0,
                     .multi_levels => level_count >= 2,
-                    .has_agents => self.agents.items.len > 0,
+                    .has_agents => self.hasSubagents(),
                 };
                 if (!visible) continue;
                 var name_buf: [64]u8 = undefined;
@@ -3108,7 +3144,7 @@ pub const Tui = struct {
             .command_palette => try self.openCommandPalette(),
             .new_session => return .new_session,
             .resume_session => try self.openSessions(false),
-            .stop_agent => if (self.agents.items.len > 0) try self.openAgentPicker() else return .passed,
+            .stop_agent => if (self.hasSubagents()) try self.openAgentPicker() else return .passed,
             .restart => {
                 const id = self.next_id;
                 try self.tryRequest(.restart);
