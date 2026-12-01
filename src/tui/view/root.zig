@@ -1119,6 +1119,11 @@ pub const View = struct {
                 transcript.toggleItem(focused.index);
                 return true;
             },
+            .event => |event| {
+                if (!event.expandable()) return false;
+                transcript.toggleItem(focused.index);
+                return true;
+            },
             else => return false,
         }
     }
@@ -2413,4 +2418,30 @@ test "a row that fills the width at the end of the text moves the cursor to a ne
     try testing.expectEqualStrings("d", surface.readCell(3, 0).char.grapheme);
     try testing.expectEqual(@as(u16, 1), surface.cursor.?.row);
     try testing.expectEqual(@as(u16, 0), surface.cursor.?.col);
+}
+
+test "toggleFocused toggles a multi-line event and ignores a single-line event" {
+    var draw_state: Draw = undefined;
+    try draw_state.init(10, 40);
+    defer draw_state.deinit();
+
+    draw_state.transcript.apply(.{ .event = .{
+        .source = try testing.allocator.dupe(u8, "bash"),
+        .text = try testing.allocator.dupe(u8, "job 1 ended"),
+    } });
+    draw_state.transcript.apply(.{ .event = .{
+        .source = try testing.allocator.dupe(u8, "read"),
+        .text = try testing.allocator.dupe(u8, "job 2 completed\n\nbody line"),
+    } });
+    try draw_state.redraw();
+
+    draw_state.view.focus = .{ .index = 0 };
+    try testing.expect(!draw_state.view.toggleFocused(&draw_state.transcript));
+    try testing.expect(!draw_state.transcript.items.items[0].event.open);
+
+    draw_state.view.focus = .{ .index = 1 };
+    try testing.expect(draw_state.view.toggleFocused(&draw_state.transcript));
+    try testing.expect(draw_state.transcript.items.items[1].event.open);
+    try testing.expect(draw_state.view.toggleFocused(&draw_state.transcript));
+    try testing.expect(!draw_state.transcript.items.items[1].event.open);
 }

@@ -835,10 +835,20 @@ function handle(message) {
       run = null;
       add({ kind: "divider", node: el("div", "divider", formatCompaction(params)) });
       break;
-    case "event":
+    case "event": {
       open = null;
-      add({ kind: "event", node: el("div", "item event", `${params.source}: ${params.text}`) });
+      const nl = params.text.indexOf("\n");
+      const body = nl >= 0 ? params.text.slice(nl + 1).replace(/^[\r\n]+/, "") : "";
+      if (body.length > 0) {
+        const header = params.text.slice(0, nl).replace(/\r$/, "");
+        const details = el("details", "item event");
+        details.append(el("summary", "", `${params.source}: ${header}`), el("div", "body", body));
+        add({ kind: "event", node: details });
+      } else {
+        add({ kind: "event", node: el("div", "item event", `${params.source}: ${params.text}`) });
+      }
       break;
+    }
     case "session": session = { ...session, ...params }; renderHeader(); break;
     case "selection":
       if (params.agent !== (session?.id ?? "")) break;

@@ -37,6 +37,8 @@
   .notice.err { color: var(--error); }
   .notice.interrupted { color: var(--warning); }
   .event { color: var(--hint); font-size: 13px; }
+  .event > summary { cursor: pointer; }
+  .event > .body { margin-top: 4px; color: var(--muted); }
   .tool { border: 1px solid var(--line); border-radius: 6px; }
   .tool > summary { padding: 4px 8px; cursor: pointer; display: flex; gap: 8px; align-items: baseline; }
   .tool > summary .name { font-weight: 600; }

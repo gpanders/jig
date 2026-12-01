@@ -540,7 +540,7 @@ pub const Transcript = struct {
         }
     }
 
-    /// Expands or collapses one tool call.
+    /// Expands or collapses one tool call, thinking block, or multi-line event.
     pub fn toggleItem(self: *Transcript, index: usize) void {
         if (index >= self.items.items.len) {
             return;
@@ -548,6 +548,9 @@ pub const Transcript = struct {
         switch (self.items.items[index]) {
             .tool => |*tool| tool.open = !tool.open,
             .thinking => |*thinking| thinking.open = !thinking.open,
+            .event => |*event| if (event.expandable()) {
+                event.open = !event.open;
+            },
             else => {},
         }
     }
@@ -580,6 +583,30 @@ pub const Transcript = struct {
         time: i64 = 0,
     };
 
+    pub const Event = struct {
+        source: []const u8,
+        text: []const u8,
+        open: bool = false,
+
+        pub const Parts = struct {
+            header: []const u8,
+            body: []const u8,
+        };
+
+        /// Splits `text` into its first line and trimmed body after it.
+        pub fn parts(self: Event) Parts {
+            const nl = std.mem.findScalar(u8, self.text, '\n') orelse
+                return .{ .header = self.text, .body = "" };
+            const header = std.mem.trimEnd(u8, self.text[0..nl], "\r");
+            const body = std.mem.trimStart(u8, self.text[nl + 1 ..], "\r\n");
+            return .{ .header = header, .body = body };
+        }
+
+        pub fn expandable(self: Event) bool {
+            return self.parts().body.len > 0;
+        }
+    };
+
     pub const Item = union(enum) {
         user: protocol.Prompt,
         assistant: Reply,
@@ -588,7 +615,7 @@ pub const Transcript = struct {
         notice: protocol.Notice,
         compaction: protocol.Compaction,
         /// Something that happened outside the conversation. The model gets it as an event.
-        event: struct { source: []const u8, text: []const u8 },
+        event: Event,
 
         fn deinit(self: Item, gpa: std.mem.Allocator) void {
             switch (self) {
@@ -1078,6 +1105,37 @@ test "toggling one item leaves the others alone" {
     transcript.toggleItem(1);
     try testing.expectEqualStrings("text", transcript.items.items[1].assistant.text.items);
     transcript.toggleItem(9);
+}
+
+test "multi-line events toggle manually, single-line events do not, and setTools leaves events alone" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+
+    transcript.apply(.{ .event = .{
+        .source = try gpa.dupe(u8, "bash"),
+        .text = try gpa.dupe(u8, "job 1 ended"),
+    } });
+    transcript.apply(.{ .event = .{
+        .source = try gpa.dupe(u8, "read"),
+        .text = try gpa.dupe(u8, "job 2 (read) completed after 0.0s\n\nline 1\nline 2"),
+    } });
+
+    try testing.expect(!transcript.items.items[0].event.open);
+    try testing.expect(!transcript.items.items[1].event.open);
+
+    transcript.toggleItem(0);
+    try testing.expect(!transcript.items.items[0].event.open);
+
+    transcript.toggleItem(1);
+    try testing.expect(transcript.items.items[1].event.open);
+
+    transcript.setTools(.collapsed);
+    try testing.expect(transcript.items.items[1].event.open);
+    transcript.toggleItem(1);
+    try testing.expect(!transcript.items.items[1].event.open);
+    transcript.setTools(.expanded);
+    try testing.expect(!transcript.items.items[1].event.open);
 }
 
 test "a result with no call and a repeated result free their strings" {

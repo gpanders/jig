@@ -181,7 +181,10 @@ fn keyOf(
             std.hash.autoHash(&hasher, done.elapsed_ms orelse 0);
             key.revision = @truncate(hasher.final());
         },
-        .event => |event| key.texts = .{ event.source, event.text, "" },
+        .event => |event| {
+            key.texts = .{ event.source, event.text, "" };
+            key.open = event.open;
+        },
         .tool => |tool| {
             key.texts = .{
                 tool.call.text,
@@ -282,7 +285,7 @@ pub const Heights = struct {
             .thinking => |thinking| .{ thinking.text.items, thinking.open },
             .notice => |notice| .{ notice.text, true },
             .compaction => .{ "", true },
-            .event => |event| .{ event.text, true },
+            .event => |event| .{ event.text, event.open },
             .tool => |tool| .{ if (tool.streams()) tool.output.items else tool.expanded.text, tool.open },
         };
     }
@@ -293,7 +296,7 @@ pub const Heights = struct {
         const text, const open = shown(item);
         const lines: u32 = @intCast(std.mem.count(u8, text, "\n") + 1 + text.len / @max(width, 1));
         const rows: u32 = switch (item) {
-            .thinking => if (open) lines else 1,
+            .thinking, .event => if (open) lines else 1,
             // Open tool bodies render inside a box (2 border rows plus the call row).
             .tool => if (!open) 1 else if (limit > 0 and lines > limit) 3 + limit else 3 + lines,
             else => lines,
@@ -307,6 +310,7 @@ pub fn openState(item: transcripts.Transcript.Item) ?bool {
     return switch (item) {
         .tool => |*tool| if (view_tool.expandable(tool)) tool.open else null,
         .thinking => |thinking| thinking.open,
+        .event => |event| if (event.expandable()) event.open else null,
         else => null,
     };
 }
@@ -853,12 +857,22 @@ const Item = struct {
                 );
             },
             .event => |event| {
-                const segments = try arena.dupe(vaxis.Segment, &.{
-                    .{ .text = event.source, .style = theme.tool_name },
-                    .{ .text = "  " },
-                    .{ .text = event.text, .style = theme.role(.muted) },
-                });
-                return try gutters.gutter(arena, self.look.event, try view_text.text(arena, segments, .{}, true));
+                const parts = event.parts();
+                var segments: std.ArrayList(vaxis.Segment) = .empty;
+                try segments.append(arena, .{ .text = event.source, .style = theme.tool_name });
+                try segments.append(arena, .{ .text = "  " });
+                try segments.append(arena, .{ .text = parts.header, .style = theme.role(.muted) });
+                if (parts.body.len > 0) {
+                    try segments.append(arena, .{
+                        .text = if (event.open) " \u{25be}" else " \u{25b8}",
+                        .style = theme.decoration,
+                    });
+                    if (event.open) {
+                        try segments.append(arena, .{ .text = "\n\n" });
+                        try segments.append(arena, .{ .text = parts.body, .style = theme.role(.muted) });
+                    }
+                }
+                return try gutters.gutter(arena, self.look.event, try view_text.text(arena, segments.items, .{}, true));
             },
         }
     }
@@ -1686,6 +1700,45 @@ test "an event is a row with its mark, its source and its text" {
     try testing.expectEqualStrings("\u{25c6} bash  job 1 ended", std.mem.trimEnd(u8, row.items, " "));
     try testing.expectEqual(theme.event.fg, cellAt(surface, 0, 0).?.style.fg);
     try testing.expect(cellAt(surface, 2, 0).?.style.bold);
+    try testing.expectEqual(@as(?bool, null), openState(owned.items.items[0]));
+}
+
+test "a multi-line event starts collapsed with a muted triangle and opens to show its body" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    owned.apply(.{ .event = .{
+        .source = try testing.allocator.dupe(u8, "read"),
+        .text = try testing.allocator.dupe(u8, "job 2 (read) completed after 0.0s\n\nfirst line\nsecond line"),
+    } });
+    var memo: Memo = .init(testing.allocator);
+    defer memo.deinit();
+    const item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo };
+
+    try testing.expectEqual(@as(?bool, false), openState(owned.items.items[0]));
+    try testing.expect(item.opens());
+    const closed = try item.widget().draw(context(arena, 60));
+    try testing.expectEqual(@as(u16, 1), closed.size.height);
+    try testing.expectEqualStrings(
+        "\u{25c6} read  job 2 (read) completed after 0.0s \u{25b8}",
+        try rowOf(arena, closed, 0),
+    );
+    try testing.expectEqual(theme.decoration.fg, cellAt(closed, 42, 0).?.style.fg);
+
+    owned.toggleItem(0);
+    try testing.expectEqual(@as(?bool, true), openState(owned.items.items[0]));
+    const open = try item.widget().draw(context(arena, 60));
+    try testing.expectEqual(@as(u16, 4), open.size.height);
+    try testing.expectEqualStrings(
+        "\u{25c6} read  job 2 (read) completed after 0.0s \u{25be}",
+        try rowOf(arena, open, 0),
+    );
+    try testing.expectEqualStrings("  first line", try rowOf(arena, open, 2));
+    try testing.expectEqualStrings("  second line", try rowOf(arena, open, 3));
 }
 
 test "thinking takes no rows while hidden, one label row while collapsed, and its text while expanded" {
