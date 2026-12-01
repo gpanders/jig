@@ -18,6 +18,7 @@ jig = {}
 ---@field select fun(selection: jig.Selection) Selects for the next requests of the agent of this context, or of the root agent outside an agent's run. Does not change `model` or `thinking`.
 ---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
+---@field emit fun(namespace: string, name: string, event?: table): table Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`.
 
 ---@alias jig.JobStatus "running"|"exited"|"signal"|"completed"|"failed"|"stopped"
 
@@ -163,11 +164,12 @@ function jig.tool(tool) end
 ---@field old string The directory it left, an absolute path.
 ---@field new string The directory it moved to, an absolute path.
 
----@class jig.event.Project The directory to find the project of.
----@field dir string An absolute path.
-
 ---Adds a hook during init. Hooks run in registration order. Mutate `event` to
 ---change the outcome; each hook gets the changes from earlier hooks.
+---
+---Built-in events have bare names without dots. Extension events use
+---`"namespace.name"` with lowercase identifier segments; the `"jig"` namespace
+---is reserved.
 ---
 ---`turn_start` runs before each turn's model request and can edit sections in
 ---`event.prompt`, tools in `event.tools`, and ephemeral tail events in
@@ -191,9 +193,6 @@ function jig.tool(tool) end
 ---`ui_attach` runs when a UI attaches and can change `event.options`.
 ---`change_directory` runs after an agent moves to another directory with the
 ---cd tool, or after a UI moves the root agent.
----`project` runs once after init.lua, with the directory where Jig started. It
----returns the absolute root of the directory's project, or nil to let the next
----hook answer. The first root wins. Without one, the root is the directory.
 ---@overload fun(event: "turn_start", hook: fun(ctx: jig.Context, event: jig.event.TurnStart))
 ---@overload fun(event: "turn_end", hook: fun(ctx: jig.Context, event: jig.event.TurnEnd))
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Dialog)?)
@@ -203,10 +202,21 @@ function jig.tool(tool) end
 ---@overload fun(event: "run_end", hook: fun(ctx: jig.Context, event: jig.event.RunEnd))
 ---@overload fun(event: "ui_attach", hook: fun(ctx: jig.Context, event: jig.event.UiAttach))
 ---@overload fun(event: "change_directory", hook: fun(ctx: jig.Context, event: jig.event.ChangeDirectory))
----@overload fun(event: "project", hook: fun(ctx: jig.Context, event: jig.event.Project): string?)
----@param event "turn_start"|"turn_end"|"tool_call"|"tool_result"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"|"project"
+---@overload fun(event: string, hook: fun(ctx: jig.Context, event: table))
+---@param event "turn_start"|"turn_end"|"tool_call"|"tool_result"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"|string
 ---@param hook function
 function jig.on(event, hook) end
+
+---Emits an extension event (`namespace .. "." .. name`) to all registered
+---handlers in registration order, passing a host context and `event` (default
+---`{}`). Handlers mutate `event` in place; return values are ignored. A
+---failing handler emits an error notice and later handlers continue. Returns
+---`event`.
+---@param namespace string Extension namespace (`[a-z][a-z0-9_]*`, cannot be `"jig"`).
+---@param name string Event name within the namespace (`[a-z][a-z0-9_]*`).
+---@param event? table Payload table mutated by handlers. Defaults to `{}`.
+---@return table
+function jig.emit(namespace, name, event) end
 
 ---Shows a notice to the user.
 ---@param text string
@@ -548,13 +558,6 @@ jig.actions = {}
 ---Paths used by Jig, useful in sandbox rules.
 ---@type jig.Paths
 jig.paths = {}
-
----@class jig.Project The project of the directory where Jig started.
----@field root string The project's root directory, from the `project` hooks.
-
----The project of the directory where Jig started. Set after init.lua runs.
----@type jig.Project
-jig.project = {}
 
 ---@class jig.ToolAnnotations Semantic hints about a tool's effects (for example, from MCP `annotations`). Unspecified fields are nil.
 ---@field title? string

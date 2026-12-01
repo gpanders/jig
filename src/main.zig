@@ -1164,7 +1164,6 @@ pub fn main(init: std.process.Init) !void {
         try lua_host.setSettings(defaults);
         try lua_host.loadSource(source, "@init.lua");
         lua_host.freezeRegistration();
-        try lua_host.setProject(builder.registry().project(arena, cwd, lua_host.notifier()));
         settings = try lua_host.readSettings(arena, defaults);
     }
     var registry = builder.registry();

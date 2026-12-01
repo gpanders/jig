@@ -255,7 +255,6 @@ test "every name of the Lua API in the docs is in its types" {
         "jig.actions.",
         "jig.agents.",
         "jig.paths.",
-        "jig.project.",
         "jig.prompt.",
         "jig.tools.",
         "jig.var.",

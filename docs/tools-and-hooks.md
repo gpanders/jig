@@ -81,6 +81,7 @@ Callbacks invoked by Jig receive a context table `ctx` as their first argument (
 | `ctx.cwd` | All callbacks | Working directory of the agent that runs. Outside a run, the root agent's working directory. |
 | `ctx.fs` | All callbacks | The functions of `jig.fs`. A relative path starts at `ctx.cwd`. `jig.fs.path` is only on `jig.fs`. |
 | `ctx.exec(argv, options)` | All callbacks | `jig.exec`, which runs in `ctx.cwd` by default. A relative `cwd` option starts at `ctx.cwd`. |
+| `ctx.emit(namespace, name, event?)` | All callbacks | Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`. |
 | `ctx.session` | All callbacks | Session ID of the agent that runs. `nil` outside a run or with `--no-session`. |
 | `ctx.model` | All callbacks | Active model as `provider/name`. Subagents report their own model. Outside a run, reports the selected model. |
 | `ctx.thinking` | All callbacks | Active thinking level for `ctx.model`, or `nil` if the model does not support thinking. |
@@ -205,7 +206,7 @@ end
 
 Register hooks with `jig.on(event, fn)` during `init.lua`. Hooks for each event run in registration order.
 
-Every hook is `function(ctx, event)`. `ctx` describes the execution context (see [Callback context](#callback-context)) and must not be modified. `event` holds the hook payload. Mutate `event` to change the outcome. Each hook sees changes from earlier hooks. Only `tool_call`, `before_run_end`, and `project` use their return values.
+Every hook is `function(ctx, event)`. `ctx` describes the execution context (see [Callback context](#callback-context)) and must not be modified. `event` holds the hook payload. Mutate `event` to change the outcome. Each hook sees changes from earlier hooks. Only `tool_call` and `before_run_end` use their return values.
 
 | Event | `event` | To change the outcome |
 | --- | --- | --- |
@@ -218,7 +219,6 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `run_end` | Empty | None. |
 | `ui_attach` | `name`, `options` | Change `options`. |
 | `change_directory` | `old`, `new` | None. |
-| `project` | `dir` | Return the project's root. |
 
 ### `turn_start` and `turn_end`
 
@@ -343,13 +343,29 @@ jig.on("change_directory", function(ctx, event)
 end)
 ```
 
-### `project`
+### Extension events
 
-Finds the root of the project that holds a directory. Jig itself knows no version control system, so hooks give the root. The hooks run once after `init.lua`, with `event.dir` set to the absolute path of the directory where Jig started. A hook returns an absolute path, or `nil` to let the next hook answer. The first path wins. If no hook returns a path, the root is `event.dir`. A hook that raises an error or returns a relative path emits a notice and counts as `nil`. The hooks do not run again when an agent changes directory.
+Extensions can register and emit their own namespaced events with `jig.on`, `jig.emit`, and `ctx.emit`. No separate declaration step is needed.
 
-`jig.project.root` holds the result. The hooks may call `jig.exec` and `jig.fs`.
+- Subscribe during `init.lua` with `jig.on("namespace.name", fn)`. Bare names without a dot stay reserved for built-in events.
+- Emit with `jig.emit(namespace, name, event?)` (uses a host context) or `ctx.emit(namespace, name, event?)` (forwards the caller's `ctx`). Requiring separate `namespace` and `name` arguments prevents extensions from emitting built-in events.
+- Both `namespace` and `name` must start with a lowercase ASCII letter and contain only lowercase ASCII letters, digits, and underscores. The `jig` namespace is reserved.
+- Every extension event follows one pattern: handlers run in registration order with `(ctx, event)`, mutate `event` in place, and have their return values ignored. `emit` defaults `event` to `{}` when omitted and returns `event`.
+- Handlers may yield (for example by calling `jig.exec`). A handler that raises an error emits an error notice and later handlers continue. Interrupts and hook timeouts stop dispatch immediately.
 
-[examples/hooks/project.lua](../examples/hooks/project.lua) finds the main workspace of a jj repository and the main worktree of a git repository.
+```lua
+jig.on("project.resolve", function(_, event)
+  if event.root then return end
+  if jig.fs.stat(jig.fs.path.join(event.dir, ".jj")) then
+    event.root = event.dir
+  end
+end)
+
+local resolved = jig.emit("project", "resolve", { dir = jig.fs.path.resolve(".") })
+local root = resolved.root or resolved.dir
+```
+
+[examples/hooks/project.lua](../examples/hooks/project.lua) implements jj and git project-root resolution as a Lua extension on `project.resolve`.
 
 ### Hook errors and interrupts
 
@@ -361,7 +377,7 @@ A hook that raises an error emits a notice:
 - If the user interrupts a run while `tool_result` hooks run, short hooks finish. Long hooks stop and withhold the result.
 - An interrupt stops only the hooks about that agent's calls and runs. An interrupt of the root does not stop a subagent's hooks.
 - `pcall`, `xpcall` and `coroutine.resume` do not catch an interrupt.
-- Errors in `turn_start`, `turn_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, and `change_directory` make no change.
+- Errors in `turn_start`, `turn_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, `change_directory`, and extension events make no change.
 
 ## Notices
 

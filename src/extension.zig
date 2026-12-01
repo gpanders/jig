@@ -41,6 +41,7 @@ pub const functions = .{
     .{ "tool", tool },
     .{ "action", registerAction },
     .{ "on", on },
+    .{ "emit", jigEmit },
     .{ "notify", notify },
     .{ "usage", usage },
 };
@@ -479,6 +480,8 @@ pub const Host = struct {
         c.lua_setfield(state, -2, "__index");
         c.lua_setfield(state, c.LUA_REGISTRYINDEX, ctx_meta);
         initBeforeMeta(state);
+        c.lua_createtable(state, 0, 0);
+        c.lua_rawsetp(state, c.LUA_REGISTRYINDEX, &custom_events_key);
     }
 
     /// Where jig keeps things, for `jig.paths`. A place that is null is nil.
@@ -515,25 +518,6 @@ pub const Host = struct {
                 }
             }
             c.lua_setfield(state, -2, "paths");
-            c.lua_settop(state, 0);
-        }
-    };
-
-    /// Sets `jig.project.root` to `root`.
-    pub fn setProject(self: *Host, root: []const u8) error{OutOfMemory}!void {
-        var request: ProjectRequest = .{ .root = root };
-        try self.runSetUp(ProjectRequest, ProjectRequest.body, &request);
-    }
-
-    const ProjectRequest = struct {
-        root: []const u8,
-
-        fn body(vm: *lua.Vm, self: *ProjectRequest) void {
-            const state = vm.state;
-            _ = c.lua_getglobal(state, "jig");
-            c.lua_createtable(state, 0, 1);
-            setString(state, "root", self.root);
-            c.lua_setfield(state, -2, "project");
             c.lua_settop(state, 0);
         }
     };
@@ -2365,11 +2349,21 @@ fn renderBase(ctx: tools.RenderContext) tools.Context.Metadata {
 
 const ctx_meta = "jig.ctx";
 
-/// `ctx.fs` and `ctx.exec`, made on first use, which start at `ctx.cwd`.
+/// `ctx.fs`, `ctx.exec`, and `ctx.emit`, made on first use.
 fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     if (c.lua_type(state, 2) != c.LUA_TSTRING) return 0;
     const key = lua.string(state, 2).?;
+    if (std.mem.eql(u8, key, "emit")) {
+        const host = Host.of(state);
+        c.lua_pushlightuserdata(state, host);
+        c.lua_pushvalue(state, 1);
+        c.lua_pushcclosure(state, ctxEmit, 2);
+        c.lua_pushvalue(state, 2);
+        c.lua_pushvalue(state, -2);
+        c.lua_rawset(state, 1);
+        return 1;
+    }
     const is_fs = std.mem.eql(u8, key, "fs");
     if (!is_fs and !std.mem.eql(u8, key, "exec")) return 0;
     lua.pushString(state, "cwd");
@@ -3904,8 +3898,12 @@ const events = [_][:0]const u8{
     "run_end",
     "ui_attach",
     "change_directory",
-    "project",
 };
+
+var custom_events_key: u8 = 0;
+
+/// Maximum Lua call-stack depth allowed when entering `emit`.
+const max_emit_stack_depth = 64;
 
 const LuaHook = struct {
     host: *Host,
@@ -3913,26 +3911,88 @@ const LuaHook = struct {
     function: c_int,
 };
 
+fn isValidEventSegment(text: []const u8) bool {
+    if (text.len == 0) return false;
+    if (text[0] < 'a' or text[0] > 'z') return false;
+    for (text[1..]) |ch| {
+        const ok = (ch >= 'a' and ch <= 'z') or (ch >= '0' and ch <= '9') or ch == '_';
+        if (!ok) return false;
+    }
+    return true;
+}
+
+fn validateNamespace(state: State, namespace: []const u8) void {
+    if (!isValidEventSegment(namespace)) {
+        lua.raise(state, "invalid event namespace '{s}'", .{namespace});
+    }
+    if (std.mem.eql(u8, namespace, "jig")) {
+        lua.raise(state, "event namespace 'jig' is reserved", .{});
+    }
+}
+
+fn validateEventName(state: State, name: []const u8) void {
+    if (!isValidEventSegment(name)) {
+        lua.raise(state, "invalid event name '{s}'", .{name});
+    }
+}
+
+fn hookLocation(state: State, arena: Allocator) []const u8 {
+    c.luaL_where(state, 1);
+    const place = std.mem.trimEnd(u8, lua.string(state, -1) orelse "", ": ");
+    const name = arena.dupe(u8, if (place.len > 0) place else "lua") catch outOfMemory(state);
+    c.lua_settop(state, -2);
+    return name;
+}
+
 fn on(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     const builder = host.builder orelse lua.raise(state, "jig.on: only available during init", .{});
     const arena = host.kept.allocator();
+    var len: usize = 0;
+    const raw = c.luaL_checklstring(state, 1, &len);
+    const event_name = raw[0..len];
+    c.luaL_checktype(state, 2, c.LUA_TFUNCTION);
+
+    if (std.mem.findScalar(u8, event_name, '.')) |dot| {
+        const namespace = event_name[0..dot];
+        const rest = event_name[dot + 1 ..];
+        validateNamespace(state, namespace);
+        validateEventName(state, rest);
+
+        const place = hookLocation(state, arena);
+        _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &custom_events_key); // slot 3: map
+        c.lua_pushvalue(state, 1);
+        if (c.lua_rawget(state, 3) != c.LUA_TTABLE) {
+            c.lua_settop(state, 3);
+            c.lua_createtable(state, 1, 0);
+            c.lua_pushvalue(state, 1);
+            c.lua_pushvalue(state, -2);
+            c.lua_rawset(state, 3);
+        }
+        // slot 4: handler list for event_name
+        c.lua_createtable(state, 2, 0);
+        lua.pushString(state, place);
+        c.lua_rawseti(state, -2, 1);
+        c.lua_pushvalue(state, 2);
+        c.lua_rawseti(state, -2, 2);
+        const next_idx: c.lua_Integer = @intCast(c.lua_rawlen(state, 4) + 1);
+        c.lua_rawseti(state, 4, next_idx);
+        return 0;
+    }
+
     const event = c.luaL_checkoption(
         state,
         1,
         null,
         &[_:null][*c]const u8{
             events[0], events[1], events[2], events[3], events[4],
-            events[5], events[6], events[7], events[8], events[9],
+            events[5], events[6], events[7], events[8],
         },
     );
-    c.luaL_checktype(state, 2, c.LUA_TFUNCTION);
 
     // The hook has the name of the place that added it.
-    c.luaL_where(state, 1);
-    const place = std.mem.trimEnd(u8, lua.string(state, -1) orelse "", ": ");
-    const name = arena.dupe(u8, if (place.len > 0) place else "lua") catch outOfMemory(state);
+    const name = hookLocation(state, arena);
     c.lua_settop(state, 2);
 
     const kept = arena.create(LuaHook) catch outOfMemory(state);
@@ -3947,11 +4007,134 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         5 => hook.before_run_end = beforeRunEnd,
         6 => hook.run_end = runEnd,
         7 => hook.ui_attach = attachUi,
-        8 => hook.change_directory = changedDirectory,
-        else => hook.project = resolveProject,
+        else => hook.change_directory = changedDirectory,
     }
     builder.hook(hook) catch outOfMemory(state);
     return 0;
+}
+
+fn jigEmit(state_or_null: ?State) callconv(.c) c_int {
+    return emitStart(state_or_null.?, false);
+}
+
+fn ctxEmit(state_or_null: ?State) callconv(.c) c_int {
+    return emitStart(state_or_null.?, true);
+}
+
+fn emitStart(state: State, from_ctx: bool) c_int {
+    const host = Host.of(state);
+    var ns_len: usize = 0;
+    const ns = c.luaL_checklstring(state, 1, &ns_len)[0..ns_len];
+    var name_len: usize = 0;
+    const name = c.luaL_checklstring(state, 2, &name_len)[0..name_len];
+    validateNamespace(state, ns);
+    validateEventName(state, name);
+
+    if (c.lua_isnoneornil(state, 3)) {
+        c.lua_settop(state, 2);
+        c.lua_createtable(state, 0, 0);
+    } else if (c.lua_type(state, 3) != c.LUA_TTABLE) {
+        lua.raise(state, "emit: event must be a table", .{});
+    } else {
+        c.lua_settop(state, 3);
+    }
+
+    // Build full event name: "<namespace>.<name>".
+    lua.pushString(state, ns);
+    lua.pushString(state, ".");
+    lua.pushString(state, name);
+    c.lua_concat(state, 3); // slot 4: full_name
+
+    _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &custom_events_key); // slot 5: map
+    c.lua_pushvalue(state, 4);
+    if (c.lua_rawget(state, 5) != c.LUA_TTABLE) {
+        c.lua_pushvalue(state, 3);
+        return 1;
+    }
+    const count = c.lua_rawlen(state, -1); // slot 6: handlers
+    if (count == 0) {
+        c.lua_pushvalue(state, 3);
+        return 1;
+    }
+
+    var ar: c.lua_Debug = undefined;
+    if (c.lua_getstack(state, max_emit_stack_depth, &ar) != 0) {
+        lua.raise(state, "emit: events nested too deep", .{});
+    }
+
+    // Stack: [1: ns, 2: name, 3: event, 4: full_name, 5: map, 6: handlers].
+    // Target: [1: full_name, 2: event, 3: ctx, 4: handlers, 5: count].
+    c.lua_copy(state, 4, 1);
+    c.lua_copy(state, 3, 2);
+    c.lua_copy(state, 6, 4);
+    c.lua_settop(state, 4);
+    if (from_ctx) {
+        c.lua_pushvalue(state, c.lua_upvalueindex(2));
+    } else {
+        pushBase(state, host, .{}, 0);
+    }
+    c.lua_replace(state, 3);
+    c.lua_pushinteger(state, @intCast(count));
+    return emitLoop(state, 1);
+}
+
+fn emitLoop(state: State, start_index: c.lua_KContext) callconv(.c) c_int {
+    const host = Host.of(state);
+    const count = c.lua_tointegerx(state, 5, null);
+    var index = start_index;
+    while (index <= count) {
+        c.lua_settop(state, 5);
+        _ = c.lua_rawgeti(state, 4, index);
+        _ = c.lua_rawgeti(state, 6, 2);
+        c.lua_pushvalue(state, 3);
+        c.lua_pushvalue(state, 2);
+        const status = c.lua_pcallk(state, 2, 0, 0, index, emitAfter);
+        if (status != c.LUA_OK) {
+            handleEmitError(state, host, status);
+        }
+        index += 1;
+    }
+    c.lua_pushvalue(state, 2);
+    return 1;
+}
+
+fn emitAfter(state_or_null: ?State, status: c_int, kctx: c.lua_KContext) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    if (status != c.LUA_OK and status != c.LUA_YIELD) {
+        handleEmitError(state, host, status);
+    }
+    return emitLoop(state, kctx + 1);
+}
+
+fn handleEmitError(state: State, host: *Host, status: c_int) void {
+    if (status == c.LUA_ERRMEM or host.vm.stopped != null) {
+        _ = c.lua_error(state);
+    }
+    var msg_len: usize = 0;
+    const msg_ptr = c.luaL_tolstring(state, -1, &msg_len);
+    const msg = if (msg_ptr != null) msg_ptr[0..msg_len] else "Lua error";
+    const full_name = lua.string(state, 1) orelse "event";
+    _ = c.lua_rawgeti(state, 6, 1);
+    const hook_name = lua.string(state, -1) orelse "lua";
+    var buffer: [512]u8 = undefined;
+    const text = std.mem.print(
+        &buffer,
+        "the hook {s} failed in {s}: {s}",
+        .{ hook_name, full_name, msg },
+    ) catch blk: {
+        const prefix = std.mem.print(&buffer, "the hook {s} failed in {s}: ", .{ hook_name, full_name }) catch
+            break :blk "a hook failed";
+        const avail = buffer.len - prefix.len;
+        const copy = @min(avail, msg.len);
+        @memcpy(buffer[prefix.len .. prefix.len + copy], msg[0..copy]);
+        break :blk buffer[0 .. prefix.len + copy];
+    };
+    if (host.sink) |sink| {
+        sink.send(sink.ctx, .err, text);
+    } else {
+        host.note(.err, "{s}", .{text}) catch outOfMemory(state);
+    }
 }
 
 fn setString(state: State, comptime key: [:0]const u8, text: []const u8) void {
@@ -4371,7 +4554,6 @@ const HookRun = struct {
     result: ?*tools.Result = null,
     ui: ?*registry.Ui = null,
     change_directory: ?registry.DirectoryChange = null,
-    dir: ?[]const u8 = null,
     reason: ?[]const u8 = null,
     wait: ?u32 = null,
     answered: Io.Event = .unset,
@@ -4653,22 +4835,6 @@ const HookRun = struct {
     }
 
     fn emptyFinish(_: *HookRun, _: State, _: c_int) void {}
-
-    fn projectStart(self: *HookRun, state: State) u16 {
-        self.function(state);
-        c.lua_createtable(state, 0, 1);
-        setString(state, "dir", self.dir.?);
-        return 2;
-    }
-
-    /// Keeps a returned absolute path as the project's root.
-    fn projectFinish(self: *HookRun, state: State, results: c_int) void {
-        keepFirst(state, results);
-        if (c.lua_type(state, -1) <= c.LUA_TNIL) return;
-        const root = lua.string(state, -1) orelse lua.raise(state, "the project root must be a string", .{});
-        if (!Io.Dir.path.isAbsolute(root)) lua.raise(state, "the project root must be absolute: {s}", .{root});
-        self.reason = self.dupe(state, root);
-    }
 
     fn changeDirectoryStart(self: *HookRun, state: State) u16 {
         const change = self.change_directory.?;
@@ -4986,22 +5152,6 @@ fn changedDirectory(
         .change_directory = change,
     };
     try run.run(HookRun.changeDirectoryStart, HookRun.emptyFinish);
-}
-
-fn resolveProject(
-    ctx: ?*anyopaque,
-    arena: Allocator,
-    dir: []const u8,
-    diagnostics: *registry.Diagnostics,
-) anyerror!?[]const u8 {
-    var run: HookRun = .{
-        .hook = @ptrCast(@alignCast(ctx.?)),
-        .arena = arena,
-        .diagnostics = diagnostics,
-        .dir = dir,
-    };
-    try run.run(HookRun.projectStart, HookRun.projectFinish);
-    return run.reason;
 }
 
 fn notify(state_or_null: ?State) callconv(.c) c_int {
@@ -7941,58 +8091,176 @@ test "ctx.agent is a copy of the agent of the call" {
     try testing.expectEqualStrings("nil bash,agent", t.call("removed", "{}").text);
 }
 
-test "the project hooks give the first root that a hook returns, or else the directory itself" {
+test "custom events run namespaced handlers in order, isolate errors, yield, and respect ctx" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    const arena = t.dir.arena();
-    try testing.expectEqualStrings("/w/sub", t.builder.registry().project(arena, "/w/sub", null));
-
-    try t.loadClean(
-        \\jig.on("project", function(_, event) seen = event.dir end)
-        \\jig.on("project", function() error("broken", 0) end)
-        \\jig.on("project", function() return "relative" end)
-        \\jig.on("project", function(_, event) return jig.fs.path.dirname(event.dir) end)
-        \\jig.on("project", function() return "/other" end)
-    );
     var notices: Notices = .{};
     defer notices.deinit();
-    const root = t.builder.registry().project(arena, "/w/sub", notices.sink());
-    try testing.expectEqualStrings("/w", root);
-    try testing.expectEqual(2, notices.lines.items.len);
-    try testing.expect(std.mem.find(u8, notices.lines.items[0].text, "broken") != null);
-    try testing.expect(std.mem.find(u8, notices.lines.items[1].text, "absolute") != null);
+    t.host.sink = notices.sink();
+    defer t.host.sink = null;
 
-    try t.host.setProject(root);
+    try t.loadClean(
+        \\-- Built-in typo and removed "project" built-in are rejected.
+        \\assert(not pcall(jig.on, "turn_strat", function() end))
+        \\assert(not pcall(jig.on, "project", function() end))
+        \\-- Malformed or reserved extension event names are rejected.
+        \\for _, bad in ipairs({ "jig.foo", ".foo", "foo.", "a.b.c", "Foo.bar", "foo.Bar", "1a.b", "a.1b", "a-b.c" }) do
+        \\  assert(not pcall(jig.on, bad, function() end), "should reject: " .. bad)
+        \\end
+        \\-- Invalid emit arguments are rejected.
+        \\for _, pair in ipairs({
+        \\  { "jig", "foo" }, { "a.b", "c" }, { "a", "b.c" }, { "", "b" }, { "a", "" },
+        \\  { "Bad", "ok" }, { "ok", "Bad" },
+        \\}) do
+        \\  assert(not pcall(jig.emit, pair[1], pair[2]), "should reject emit: " .. pair[1] .. "/" .. pair[2])
+        \\end
+        \\assert(not pcall(jig.emit, "demo", "run", 123))
+        \\
+        \\-- Unhandled event returns event (or empty table when omitted).
+        \\local empty = jig.emit("demo", "nobody")
+        \\assert(type(empty) == "table" and next(empty) == nil)
+        \\local given = { a = 1 }
+        \\assert(jig.emit("demo", "nobody", given) == given and given.a == 1)
+        \\
+        \\order = {}
+        \\jig.on("demo.pipe", function(ctx, event)
+        \\  table.insert(order, "first:" .. ctx.cwd)
+        \\  event.steps = event.steps or {}
+        \\  table.insert(event.steps, "one")
+        \\  return "ignored"
+        \\end)
+        \\jig.on("demo.pipe", function(_, event)
+        \\  table.insert(order, "broken")
+        \\  error("boom", 0)
+        \\end)
+        \\jig.on("demo.pipe", function(_, event)
+        \\  -- Yielding inside a custom event handler must work.
+        \\  local res = jig.exec({ "true" })
+        \\  assert(res and res.ok)
+        \\  table.insert(order, "third")
+        \\  table.insert(event.steps, "three")
+        \\end)
+        \\
+        \\-- Nested emit works; runaway recursion fails cleanly.
+        \\jig.on("demo.outer", function(ctx, event)
+        \\  local inner = ctx.emit("demo", "inner", { n = event.n + 1 })
+        \\  event.out = inner.n
+        \\end)
+        \\jig.on("demo.inner", function(_, event) event.n = event.n * 10 end)
+        \\jig.on("demo.loop", function(_, event)
+        \\  local ok, err = pcall(jig.emit, "demo", "loop", event)
+        \\  if not ok then event.loop_err = err end
+        \\end)
+        \\
+        \\-- ctx.emit forwards the caller's agent ctx.
+        \\saw_ctx = {}
+        \\jig.on("demo.agent", function(ctx, event)
+        \\  saw_ctx.cwd = ctx.cwd
+        \\  saw_ctx.session = ctx.session
+        \\  saw_ctx.model = ctx.model
+        \\  event.tag = ctx.session .. ":" .. ctx.model
+        \\end)
+        \\jig.tool {
+        \\  name = "fire",
+        \\  execute = function(ctx)
+        \\    local ev = ctx.emit("demo", "agent", {})
+        \\    return ev.tag
+        \\  end,
+        \\}
+    );
+
+    // Registration freezes for custom events too.
+    t.host.freezeRegistration();
     try t.host.vm.run(
-        \\assert(seen == "/w/sub", seen)
-        \\assert(jig.project.root == "/w", jig.project.root)
+        \\assert(not pcall(jig.on, "demo.late", function() end))
+    , "=test");
+
+    // Emit from a yieldable LuaActor request (via loadSource).
+    try t.loadClean(
+        \\local ev = jig.emit("demo", "pipe", { steps = {} })
+        \\assert(table.concat(ev.steps, ",") == "one,three", table.concat(ev.steps, ","))
+        \\assert(#order == 3 and order[2] == "broken" and order[3] == "third")
+        \\local nested = jig.emit("demo", "outer", { n = 3 })
+        \\assert(nested.out == 40, tostring(nested.out))
+        \\local looped = jig.emit("demo", "loop", {})
+        \\assert(type(looped.loop_err) == "string" and looped.loop_err:find("nested too deep", 1, true),
+        \\  tostring(looped.loop_err))
+    );
+    try testing.expectEqual(1, notices.lines.items.len);
+    try testing.expect(std.mem.find(u8, notices.lines.items[0].text, "failed in demo.pipe: boom") != null);
+
+    // ctx.emit inside a tool forwards the tool's ctx.
+    t.dir.metadata = .{ .session = "s9", .cwd = "/work/sub", .model = "local/fast" };
+    try testing.expectEqualStrings("s9:local/fast", t.call("fire", "{}").text);
+    try t.host.vm.run(
+        \\assert(saw_ctx.cwd == "/work/sub" and saw_ctx.session == "s9" and saw_ctx.model == "local/fast")
     , "=test");
 }
 
-test "the example project hooks find the main workspace of jj and the main worktree of git" {
+test "custom event emit propagates hook timeouts instead of swallowing them" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var notices: Notices = .{};
+    defer notices.deinit();
+    t.host.sink = notices.sink();
+    defer t.host.sink = null;
+
+    var abort: Latch = .{};
+    t.host.abort = &abort;
+
+    try t.loadClean(
+        \\ran_after = false
+        \\jig.on("demo.stop", function() while true do end end)
+        \\jig.on("demo.stop", function() ran_after = true end)
+        \\jig.on("turn_end", function(ctx) ctx.emit("demo", "stop") end)
+    );
+    const made = t.builder.registry();
+    abort.set(testing.io);
+    made.turnEnd(.{}, &abort, notices.sink());
+    try t.host.vm.run("assert(not ran_after)", "=test");
+}
+
+test "the example project extension finds the main workspace of jj and the main worktree of git" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     const arena = t.dir.arena();
-    // The tests run in the root of the repository.
     try t.host.setModuleDirs(&.{"examples"});
-    try t.loadClean("require('hooks.project')");
-    const made = t.builder.registry();
+    try t.loadClean("project = require('hooks.project')");
 
     _ = try t.dir.write("main/.jj/repo/store", "");
     _ = try t.dir.write("main/src/deep/file", "");
     _ = try t.dir.write("workspace/.jj/repo", "../../main/.jj/repo\n");
     _ = try t.dir.write("absolute/.jj/repo", try t.dir.path("main/.jj/repo"));
     const main = try t.dir.path("main");
-    try testing.expectEqualStrings(main, made.project(arena, try t.dir.path("main"), null));
-    try testing.expectEqualStrings(main, made.project(arena, try t.dir.path("main/src/deep"), null));
-    try testing.expectEqualStrings(main, made.project(arena, try t.dir.path("workspace"), null));
-    try testing.expectEqualStrings(main, made.project(arena, try t.dir.path("absolute"), null));
+    const cases = [_][]const u8{
+        try t.dir.path("main"),
+        try t.dir.path("main/src/deep"),
+        try t.dir.path("workspace"),
+        try t.dir.path("absolute"),
+    };
+    for (cases) |dir| {
+        const script = try arena.print(
+            "assert(project.resolve({f}) == {f}, project.resolve({f}))",
+            .{ std.json.fmt(dir, .{}), std.json.fmt(main, .{}), std.json.fmt(dir, .{}) },
+        );
+        try t.loadClean(script);
+    }
+
+    // Falls back to the directory itself when no VCS matches.
+    const plain = try t.dir.path("plain");
+    _ = try t.dir.write("plain/file", "");
+    const fallback_script = try arena.print(
+        "assert(project.resolve({f}) == {f})",
+        .{ std.json.fmt(plain, .{}), std.json.fmt(plain, .{}) },
+    );
+    try t.loadClean(fallback_script);
 
     // The git repository goes outside this repository, which jj finds first.
     const state = t.host.vm.state;
-    try t.host.vm.run(
+    try t.loadClean(
         \\local function git(...)
         \\  local result = jig.exec({ "git", "-c", "commit.gpgsign=false", "-c", "user.name=t",
         \\    "-c", "user.email=t@t", ... })
@@ -8002,18 +8270,16 @@ test "the example project hooks find the main workspace of jj and the main workt
         \\has_git = git("--version") and git("init", "-q", base .. "/repo")
         \\  and git("-C", base .. "/repo", "commit", "-q", "--allow-empty", "-m", "first")
         \\  and git("-C", base .. "/repo", "worktree", "add", "-q", base .. "/tree")
-    , "=test");
+    );
     defer t.host.vm.run("jig.fs.remove(base, { recursive = true })", "=test") catch {};
     _ = c.lua_getglobal(state, "has_git");
     const has_git = c.lua_toboolean(state, -1) != 0;
-    _ = c.lua_getglobal(state, "base");
-    const base = try arena.dupe(u8, lua.string(state, -1).?);
     c.lua_settop(state, 0);
     if (!has_git) return error.SkipZigTest;
-    const repo = try Io.Dir.path.join(arena, &.{ base, "repo" });
-    const tree = try Io.Dir.path.join(arena, &.{ base, "tree" });
-    try testing.expectEqualStrings(repo, made.project(arena, tree, null));
-    try testing.expectEqualStrings(repo, made.project(arena, repo, null));
+    try t.loadClean(
+        \\assert(project.resolve(base .. "/tree") == base .. "/repo", project.resolve(base .. "/tree"))
+        \\assert(project.resolve(base .. "/repo") == base .. "/repo", project.resolve(base .. "/repo"))
+    );
 }
 
 test "a change_directory hook gets the old and new directory and the ctx of the agent that moved" {
