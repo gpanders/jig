@@ -8249,24 +8249,19 @@ test "the example project extension finds the main workspace of jj and the main 
         try t.loadClean(script);
     }
 
-    // Falls back to the directory itself when no VCS matches.
-    const plain = try t.dir.path("plain");
-    _ = try t.dir.write("plain/file", "");
-    const fallback_script = try arena.print(
-        "assert(project.resolve({f}) == {f})",
-        .{ std.json.fmt(plain, .{}), std.json.fmt(plain, .{}) },
-    );
-    try t.loadClean(fallback_script);
-
-    // The git repository goes outside this repository, which jj finds first.
+    // Plain fallback and git worktree checks run outside this repository so jj does not match first.
     const state = t.host.vm.state;
     try t.loadClean(
         \\local function git(...)
-        \\  local result = jig.exec({ "git", "-c", "commit.gpgsign=false", "-c", "user.name=t",
-        \\    "-c", "user.email=t@t", ... })
+        \\  local result = jig.exec(
+        \\    { "git", "-c", "commit.gpgsign=false", "-c", "user.name=t", "-c", "user.email=t@t", ... },
+        \\    { env = { GIT_DIR = false, GIT_WORK_TREE = false, GIT_COMMON_DIR = false } }
+        \\  )
         \\  return result and result.ok
         \\end
         \\base = jig.fs.realpath(assert(jig.fs.tempdir()))
+        \\assert(jig.fs.mkdir(base .. "/plain"))
+        \\assert(project.resolve(base .. "/plain") == base .. "/plain", project.resolve(base .. "/plain"))
         \\has_git = git("--version") and git("init", "-q", base .. "/repo")
         \\  and git("-C", base .. "/repo", "commit", "-q", "--allow-empty", "-m", "first")
         \\  and git("-C", base .. "/repo", "worktree", "add", "-q", base .. "/tree")

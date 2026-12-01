@@ -45,7 +45,10 @@ end)
 -- The common directory of a git worktree is the main worktree's .git.
 jig.on("project.resolve", function(_, event)
   if event.root then return end
-  local result = jig.exec({ "git", "-C", event.dir, "rev-parse", "--path-format=absolute", "--git-common-dir" })
+  local result = jig.exec(
+    { "git", "-C", event.dir, "rev-parse", "--path-format=absolute", "--git-common-dir" },
+    { env = { GIT_DIR = false, GIT_WORK_TREE = false, GIT_COMMON_DIR = false } }
+  )
   if not result or not result.ok then return end
   event.root = path.dirname((result.stdout:gsub("%s+$", "")))
 end)
