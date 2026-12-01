@@ -281,6 +281,12 @@ fn resolveVar(arena: Allocator, name: []const u8, status: Status) Allocator.Erro
     if (std.mem.eql(u8, name, "hints")) {
         return resolveHints(arena, status.actions);
     }
+    if (std.mem.eql(u8, name, "keys")) {
+        return if (status.keys.len > 0) .{ .text = status.keys } else .empty;
+    }
+    if (std.mem.eql(u8, name, "mode")) {
+        return if (status.mode.len > 0) .{ .text = status.mode } else .empty;
+    }
     if (std.mem.startsWith(u8, name, "usage.")) {
         return resolveUsageVar(arena, name["usage.".len..], status);
     }
@@ -458,7 +464,7 @@ test "the footer shows the home directory as ~" {
     }
 }
 
-fn expectEditor(top: []const []const u8, status: Status) !void {
+fn expectEditor(top: []const []const u8, bottom: []const []const u8, status: Status) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -467,11 +473,14 @@ fn expectEditor(top: []const []const u8, status: Status) !void {
     for (top, made[0]) |text, segment| {
         try testing.expectEqualStrings(text, try row_view.plain(arena, segment));
     }
-    try testing.expectEqual(@as(usize, 0), made[1].len);
+    try testing.expectEqual(bottom.len, made[1].len);
+    for (bottom, made[1]) |text, segment| {
+        try testing.expectEqualStrings(text, try row_view.plain(arena, segment));
+    }
 }
 
 test "the top border shows a spinner with activity on left and bound actions on right" {
-    try expectEditor(&.{ "", "" }, sample);
+    try expectEditor(&.{ "", "" }, &.{ "", "" }, sample);
     var status = sample;
     status.activity = .{ .text = "Working" };
     status.actions = &.{
@@ -479,7 +488,7 @@ test "the top border shows a spinner with activity on left and bound actions on 
         .{ .name = "bash.background", .label = "run in background" },
         .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
     };
-    try expectEditor(&.{ "  Working ", " alt+x stop · esc interrupt " }, status);
+    try expectEditor(&.{ "  Working ", " alt+x stop · esc interrupt " }, &.{ "", "" }, status);
 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -490,7 +499,19 @@ test "the top border shows a spinner with activity on left and bound actions on 
     for (hints) |span| try testing.expectEqual(content.Role.hint, span.style.role);
 
     status.activity = .{ .text = "Downloading model catalog", .progress = 45 };
-    try expectEditor(&.{ "  Downloading model catalog (45%) ", " alt+x stop · esc interrupt " }, status);
+    try expectEditor(
+        &.{ "  Downloading model catalog (45%) ", " alt+x stop · esc interrupt " },
+        &.{ "", "" },
+        status,
+    );
+
+    status.mode = "transcript";
+    status.keys = "ctrl+s";
+    try expectEditor(
+        &.{ "  Downloading model catalog (45%) ", " alt+x stop · esc interrupt " },
+        &.{ " transcript ", " ctrl+s " },
+        status,
+    );
 }
 
 test "the footer warns about a context that is nearly full with the role of the percent" {

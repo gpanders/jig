@@ -36,7 +36,10 @@ pub const default_editor: Editor = .{
         &.{.{ .span = .{ .text = "( $spinner $activity.text( \\($activity.progress%\\)) )" } }},
         &.{.{ .span = .{ .text = "( $hints )", .style = .{ .role = .hint } } }},
     } },
-    .bottom = .{},
+    .bottom = .{ .segments = &.{
+        &.{.{ .span = .{ .text = "( $mode )", .style = .{ .role = .accent, .bold = true } } }},
+        &.{.{ .span = .{ .text = "( $keys )", .style = .{ .role = .hint } } }},
+    } },
 };
 
 pub const Options = struct {
@@ -803,7 +806,7 @@ test "the footer and the borders of the editor read as rows of segments" {
     const top = options.editor.?.top.segments;
     try testing.expectEqual(1, top.len);
     try testing.expectEqual(100, top[0][1].spinner_ms.?);
-    try testing.expectEqual(0, options.editor.?.bottom.segments.len);
+    try testing.expectEqual(2, options.editor.?.bottom.segments.len);
 
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
     try testing.expectEqualDeep(options, try read(arena, written, &problem));

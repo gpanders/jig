@@ -32,7 +32,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `divider` | `900` | Seconds. A prompt that comes more than this long after the latest time above it has a dim rule with its local time, and the date when the day changed. `0` shows no rules. |
 | `timestamps` | `false` | Whether each prompt, reply and tool call shows its local time at the right edge of its first row. A group of calls shows its first call's time. `tui:toggle_timestamps` changes it until the option changes. |
 | `footer` | Template rows | Rows below the editor. Defaults to directory, usage, and model. `nil` resets to the default. |
-| `editor` | Template borders | Editor borders. Defaults to activity and action hints on top. `nil` resets to the default. |
+| `editor` | Template borders | Editor borders. Defaults to activity and action hints on top, active mode and pending keys on bottom. `nil` resets to the default. |
 | `syntax.grammars` | `{}` | List of grammar directories searched before installed defaults. An empty list searches `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig/grammars`) first. |
 | `syntax.styles` | 16-color defaults | Table of `{ fg?, bg?, bold?, italic?, dim? }` styles keyed by `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, and `punctuation`. `fg` and `bg` accept a `0` to `255` color index or `#rrggbb` hex string. |
 | `keys` | Default TUI and core bindings | Ordered list (oldest first) of `{ key, action?, args? }` entries. Omit `action` or set it to `nil` to block a key. |
@@ -77,6 +77,8 @@ Available template variables:
 | `$run.started` | When the run started, in Unix milliseconds, or empty when idle. Use `${run.started\|elapsed}` to show how long the run takes. |
 | `$spinner` | Default activity spinner while active, or empty when idle. |
 | `$hints` | Keyed action hints joined by ` · `. |
+| `$keys` | Pending key prefix typed so far (such as `ctrl+s`), or empty when none. |
+| `$mode` | Active mode stack separated by spaces with the top mode last (such as `transcript`), or empty when none. |
 | `$var.name` | The value of `name` in `jig.var`. |
 
 `$var.name` inserts the text of a string, number or boolean. A segment inserts its styled spans. A value that is missing, nil or an empty string inserts nothing. The TUI does not expand templates in the value.

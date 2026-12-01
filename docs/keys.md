@@ -70,6 +70,9 @@ table.insert(event.options.keys, {
 - `tui:stop_agent` (unbound, also in the command palette): available while a subagent runs. Opens a list of the running subagents. The chosen subagent stops with the subagents that it started. See [Subagents](configuration.md#subagents).
 - `tui:restart` (`ctrl+shift+r`)
 - `tui:suspend` (`ctrl+z`)
+- `tui:enter_mode` (unbound): pushes a named mode onto the mode stack. Accepts `{ name = "mode", once = false }`. With `once = true`, the mode exits automatically after one action runs.
+- `tui:exit_mode` (unbound): pops the top mode from the mode stack. `esc` also pops the top mode unless the mode binds `esc`.
+- `tui:exit_all_modes` (unbound): clears the mode stack.
 - `tui:copy_to_prompt` (`ctrl+y`): available while transcript text is selected. Quotes the selected text at the cursor on its own lines, followed by a blank line. Selected Markdown copies as source by default (`{ as = "source" }`). Use `{ as = "rendered" }` to copy text as displayed:
 
 ```lua

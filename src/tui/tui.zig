@@ -203,6 +203,17 @@ const tui_actions = [_]TuiActionSpec{
     .{ .name = "restart", .keys = &.{"ctrl+shift+r"}, .label = "Restart", .description = "Restart the core process" },
     .{ .name = "suspend", .keys = &.{"ctrl+z"}, .label = "Suspend", .description = "Background jig" },
     .{ .name = "copy_to_prompt", .keys = &.{"ctrl+y"} },
+    .{ .name = "enter_mode" },
+    .{ .name = "exit_mode" },
+    .{ .name = "exit_all_modes" },
+};
+
+const max_mode_depth: u8 = 16;
+
+const ActiveMode = struct {
+    name: []const u8,
+    exclusive: bool,
+    once: bool,
 };
 
 const own_actions = blk: {
@@ -445,6 +456,9 @@ pub const Tui = struct {
     /// Keys already typed toward a multi-key binding sequence.
     pending_keys: [keys.max_sequence]keys.Key = undefined,
     pending_keys_len: u8 = 0,
+    /// Active key modes, bottom to top (`mode_stack[mode_depth - 1]` is top).
+    mode_stack: [max_mode_depth]ActiveMode = undefined,
+    mode_depth: u8 = 0,
     /// The actions of the core that can run now, as the core sent them last.
     available: ?protocol.Message = null,
     /// The actions of the core that show as hints. Owned.
@@ -1024,7 +1038,18 @@ pub const Tui = struct {
             .focus_out => self.focused = false,
             .key_press => |key| {
                 self.unseen = false;
-                switch (try self.pressKey(key)) {
+                const prev_keys_len = self.pending_keys_len;
+                const prev_mode_depth = self.mode_depth;
+                const prev_top_mode = if (self.mode_depth > 0) self.mode_stack[self.mode_depth - 1].name else "";
+                const key_result = try self.pressKey(key);
+                const top_mode = if (self.mode_depth > 0) self.mode_stack[self.mode_depth - 1].name else "";
+                if (self.pending_keys_len != prev_keys_len or
+                    self.mode_depth != prev_mode_depth or
+                    !std.mem.eql(u8, prev_top_mode, top_mode))
+                {
+                    try self.showChrome();
+                }
+                switch (key_result) {
                     .quit => {
                         self.outcome = .quit;
                         return false;
@@ -1128,8 +1153,10 @@ pub const Tui = struct {
                     },
                     .status => |status| try self.setStatus(status),
                     .dialog_open => |dialog| {
+                        const had_pending = self.pending_keys_len > 0;
                         self.cancelPendingKeys();
                         try self.dialogs.show(dialog, .core);
+                        if (had_pending) try self.showChrome();
                     },
                     .dialog_close => |id| self.dialogs.close(.core, id),
                     .agent_start => |agent| self.agents.append(self.gpa, agent) catch |err| {
@@ -1689,7 +1716,14 @@ pub const Tui = struct {
 
     /// The session as the core told it, for the footer and the borders.
     fn sessionStatus(self: *const Tui, arena: std.mem.Allocator) !ui_status.Status {
-        const session = self.session orelse return .{ .model = "", .cwd = "" };
+        const pending_text = try self.formatPendingKeys(arena);
+        const mode_text = try self.formatModes(arena);
+        const session = self.session orelse return .{
+            .model = "",
+            .cwd = "",
+            .keys = pending_text,
+            .mode = mode_text,
+        };
         var status: ui_status.Status = .{
             .model = session.model,
             .level = session.level,
@@ -1698,6 +1732,8 @@ pub const Tui = struct {
             .vars = self.vars,
             .now_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
             .run_started_ms = if (self.core_status.run) |started| started.started_ms else null,
+            .keys = pending_text,
+            .mode = mode_text,
         };
         if (self.usage) |message| {
             const report = message.usage;
@@ -1815,11 +1851,13 @@ pub const Tui = struct {
         if (options.tools != self.options.tools) self.transcript.setTools(options.tools);
         if (options.timestamps != self.options.timestamps) self.view.timestamps = options.timestamps;
         try self.reloadLanguages(options.syntax.grammars);
+        self.reconcileModes(options.modes);
         self.options = options;
         self.options_arena.deinit();
         self.options_arena = next_arena;
         try self.applyBindings(self.options.keys, true);
         _ = try self.showHints(.fresh);
+        try self.showChrome();
     }
 
     fn notify(self: *Tui, text: []const u8) !void {
@@ -1951,12 +1989,78 @@ pub const Tui = struct {
         return false;
     }
 
-    fn hasMode(self: *const Tui, mode_name: []const u8) bool {
-        if (!keys.isValidMode(mode_name)) return false;
-        for (self.options.modes.items) |mode| {
-            if (std.mem.eql(u8, mode.name, mode_name)) return true;
+    fn findModeIn(modes: tui_options.Modes, mode_name: []const u8) ?tui_options.Mode {
+        if (!keys.isValidMode(mode_name)) return null;
+        for (modes.items) |mode| {
+            if (std.mem.eql(u8, mode.name, mode_name)) return mode;
         }
-        return false;
+        return null;
+    }
+
+    fn hasMode(self: *const Tui, mode_name: []const u8) bool {
+        return findModeIn(self.options.modes, mode_name) != null;
+    }
+
+    fn reconcileModes(self: *Tui, modes: tui_options.Modes) void {
+        var kept: u8 = 0;
+        for (0..self.mode_depth) |i| {
+            const active = self.mode_stack[i];
+            const found = findModeIn(modes, active.name) orelse continue;
+            self.mode_stack[kept] = .{ .name = found.name, .exclusive = found.exclusive, .once = active.once };
+            kept += 1;
+        }
+        self.mode_depth = kept;
+    }
+
+    fn formatPendingKeys(self: *const Tui, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
+        if (self.pending_keys_len == 0) return "";
+        var out: std.Io.Writer.Allocating = .init(arena);
+        for (self.pending_keys[0..self.pending_keys_len], 0..) |step, i| {
+            if (i > 0) out.writer.writeByte('>') catch return error.OutOfMemory;
+            step.format(&out.writer) catch return error.OutOfMemory;
+        }
+        return out.written();
+    }
+
+    fn formatModes(self: *const Tui, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
+        if (self.mode_depth == 0) return "";
+        var out: std.Io.Writer.Allocating = .init(arena);
+        for (self.mode_stack[0..self.mode_depth], 0..) |active, i| {
+            if (i > 0) out.writer.writeByte(' ') catch return error.OutOfMemory;
+            out.writer.writeAll(active.name) catch return error.OutOfMemory;
+        }
+        return out.written();
+    }
+
+    fn removeModeAt(self: *Tui, idx: u8) void {
+        var i = idx;
+        while (i + 1 < self.mode_depth) : (i += 1) {
+            self.mode_stack[i] = self.mode_stack[i + 1];
+        }
+        self.mode_depth -= 1;
+    }
+
+    fn enterMode(self: *Tui, args: []const u8) !void {
+        const Args = struct { name: ?[]const u8 = null, once: bool = false };
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        const parsed = std.json.parseFromSliceLeaky(Args, arena, if (args.len == 0) "{}" else args, .{
+            .ignore_unknown_fields = true,
+        }) catch return self.note(.err, "enter_mode takes { name, once? }");
+        const mode_name = parsed.name orelse return self.note(.err, "enter_mode takes { name, once? }");
+        const found = findModeIn(self.options.modes, mode_name) orelse {
+            return self.note(.err, try arena.print("the TUI has no mode {s}", .{mode_name}));
+        };
+        if (self.mode_depth >= max_mode_depth) {
+            return self.note(.err, "too many active modes");
+        }
+        self.mode_stack[self.mode_depth] = .{
+            .name = found.name,
+            .exclusive = found.exclusive,
+            .once = parsed.once,
+        };
+        self.mode_depth += 1;
     }
 
     fn cancelPendingKeys(self: *Tui) void {
@@ -2029,6 +2133,7 @@ pub const Tui = struct {
     const ScopeMatch = union(enum) {
         none,
         prefix: keys.Key,
+        blocked,
         done: KeyResult,
     };
 
@@ -2063,7 +2168,7 @@ pub const Tui = struct {
             }
             const action_name = bound.action orelse {
                 self.cancelPendingKeys();
-                return .{ .done = .handled };
+                return .blocked;
             };
             const saved_len = self.pending_keys_len;
             self.pending_keys_len = 0;
@@ -2085,10 +2190,8 @@ pub const Tui = struct {
         return .none;
     }
 
-    /// Routes `key` to the newest active matching binding, or to the editor if
-    /// none matches.
+    /// Routes `key` through dialogs, active modes, global bindings, or the editor.
     fn pressKey(self: *Tui, key: vaxis.Key) !KeyResult {
-        // A dialog gets the key first, and a key it has no use for never reaches the editor.
         const outcome = try self.dialogs.handleKey(key);
         switch (outcome) {
             .none, .ignored => {},
@@ -2100,36 +2203,62 @@ pub const Tui = struct {
             .answered => |answered| return try self.answer(answered),
         }
         const dialog_open = outcome == .ignored;
-        if (self.pending_keys_len > 0) {
-            if (key.matches(vaxis.Key.escape, .{})) {
-                self.cancelPendingKeys();
-                return .handled;
-            }
-            switch (try self.matchInScope(key, null, dialog_open)) {
-                .prefix => |step| {
-                    self.pending_keys[self.pending_keys_len] = step;
-                    self.pending_keys_len += 1;
+        const had_pending = self.pending_keys_len > 0;
+        if (had_pending and key.matches(vaxis.Key.escape, .{})) {
+            self.cancelPendingKeys();
+            return .handled;
+        }
+        var exclusive = false;
+        if (!dialog_open and self.mode_depth > 0) {
+            const top = self.mode_depth - 1;
+            var idx = self.mode_depth;
+            while (idx > 0) {
+                idx -= 1;
+                const active = self.mode_stack[idx];
+                const depth_before = self.mode_depth;
+                switch (try self.matchInScope(key, active.name, false)) {
+                    .prefix => |step| {
+                        self.pending_keys[self.pending_keys_len] = step;
+                        self.pending_keys_len += 1;
+                        return .handled;
+                    },
+                    .blocked => return .handled,
+                    .done => |result| {
+                        if (active.once and self.mode_depth == depth_before and idx < self.mode_depth) {
+                            self.removeModeAt(idx);
+                        }
+                        return result;
+                    },
+                    .none => {},
+                }
+                if (idx == top and !had_pending and key.matches(vaxis.Key.escape, .{})) {
+                    self.mode_depth -= 1;
                     return .handled;
-                },
-                .done => |result| return result,
-                .none => {
-                    self.cancelPendingKeys();
-                    return .handled;
-                },
+                }
+                if (active.exclusive) exclusive = true;
             }
         }
-        if (!dialog_open and self.view.selection != null and key.matches(vaxis.Key.escape, .{})) {
+        if (exclusive) {
+            if (had_pending) self.cancelPendingKeys();
+            return .handled;
+        }
+        if (!had_pending and !dialog_open and self.view.selection != null and key.matches(vaxis.Key.escape, .{})) {
             self.view.unselect();
             return .handled;
         }
         switch (try self.matchInScope(key, null, dialog_open)) {
             .prefix => |step| {
-                self.pending_keys[0] = step;
-                self.pending_keys_len = 1;
+                self.pending_keys[self.pending_keys_len] = step;
+                self.pending_keys_len += 1;
                 return .handled;
             },
+            .blocked => return .handled,
             .done => |result| return result,
             .none => {},
+        }
+        if (had_pending) {
+            self.cancelPendingKeys();
+            return .handled;
         }
         if (outcome == .none) _ = try self.editor.handleKey(key, self.width);
         return .handled;
@@ -2687,6 +2816,9 @@ pub const Tui = struct {
             restart,
             @"suspend",
             copy_to_prompt,
+            enter_mode,
+            exit_mode,
+            exit_all_modes,
         };
         const action = std.meta.stringToEnum(Name, name) orelse return .passed;
         // Modal dialogs block global bindings except terminal job control and
@@ -2744,6 +2876,15 @@ pub const Tui = struct {
                 };
                 const text = try self.view.selectedText(how) orelse return .passed;
                 try self.quote(text);
+            },
+            .enter_mode => try self.enterMode(args),
+            .exit_mode => {
+                if (self.mode_depth == 0) return .passed;
+                self.mode_depth -= 1;
+            },
+            .exit_all_modes => {
+                if (self.mode_depth == 0) return .passed;
+                self.mode_depth = 0;
             },
         }
         return .handled;
@@ -5843,4 +5984,131 @@ test "opening a dialog, resync, or session switch cancels a pending key sequence
     try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
     try harness.apply(.{ .session = .{ .id = try dupe("s2"), .cwd = try dupe("/tmp") } });
     try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
+}
+
+test "modes shadow outside keys, enforce exclusive, support once and nested stacks, and keep stack over dialogs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try harness.setOptions(
+        \\{
+        \\  "modes": {
+        \\    "nav": { "exclusive": true },
+        \\    "soft": { "exclusive": false },
+        \\    "sub": { "exclusive": false }
+        \\  },
+        \\  "keys": [
+        \\    { "key": "f1", "action": "tui:toggle_timestamps" },
+        \\    { "key": "f2", "action": "tui:enter_mode", "args": { "name": "nav" } },
+        \\    { "key": "f3", "action": "tui:enter_mode", "args": { "name": "soft" } },
+        \\    { "key": "f4", "action": "tui:enter_mode", "args": { "name": "nav", "once": true } },
+        \\    { "key": "f5", "action": "tui:enter_mode", "args": { "name": "ghost" } },
+        \\    { "key": "nav/f1", "action": "mine.nav" },
+        \\    { "key": "nav/x", "action": null },
+        \\    { "key": "nav/s", "action": "tui:enter_mode", "args": { "name": "sub" } },
+        \\    { "key": "nav/q", "action": "tui:exit_all_modes" },
+        \\    { "key": "sub/f1", "action": "mine.sub" },
+        \\    { "key": "soft/j", "action": "tui:toggle_timestamps" }
+        \\  ]
+        \\}
+    );
+    try harness.allow(&.{ "mine.nav", "mine.sub" });
+
+    // Entering an unknown mode shows a notice.
+    try harness.key(vaxis.Key.f5);
+    try testing.expectEqual(@as(usize, 1), tui.transcript.items.items.len);
+    try testing.expectEqualStrings("the TUI has no mode ghost", tui.transcript.items.items[0].notice.text);
+
+    // Non-exclusive mode lets unbound keys type into the editor and shadows bound keys.
+    try harness.key(vaxis.Key.f3);
+    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'a', .text = "a" } }));
+    try testing.expectEqualStrings("a", tui.editor.slice());
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'j', .text = "j" } }));
+    try testing.expect(tui.view.timestamps);
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqual(@as(u8, 0), tui.mode_depth);
+
+    // Exclusive mode blocks editor typing and outside bindings, and mode binding shadows global f1.
+    try harness.key(vaxis.Key.f2);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'b', .text = "b" } }));
+    try testing.expectEqualStrings("a", tui.editor.slice());
+    try harness.key(vaxis.Key.f1);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{"mine.nav"}), try harness.ran(arena));
+
+    // Nested mode checks top mode first, falls through to lower mode, and esc pops only one mode.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 's', .text = "s" } }));
+    try testing.expectEqual(@as(u8, 2), tui.mode_depth);
+    try harness.key(vaxis.Key.f1);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "mine.nav", "mine.sub" }), try harness.ran(arena));
+    // Dialog takes keys first while keeping mode stack intact.
+    try harness.apply(try dialogOpen(.{ .id = 7, .body = .{ .input = .{ .value = "" } } }));
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqual(@as(u8, 2), tui.mode_depth);
+    // Esc pops top mode ("sub"), leaving "nav".
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
+    try testing.expectEqualStrings("nav", tui.mode_stack[0].name);
+    // exit_all_modes clears the stack.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'q', .text = "q" } }));
+    try testing.expectEqual(@as(u8, 0), tui.mode_depth);
+
+    // `once` leaves after one action runs.
+    try harness.key(vaxis.Key.f4);
+    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
+    try harness.key(vaxis.Key.f1);
+    try testing.expectEqual(@as(u8, 0), tui.mode_depth);
+}
+
+test "default editor bottom border displays pending $keys and active $mode" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try harness.setOptions(
+        \\{
+        \\  "modes": { "transcript": { "exclusive": true } },
+        \\  "keys": [
+        \\    { "key": "ctrl+s>t", "action": "tui:enter_mode", "args": { "name": "transcript" } },
+        \\    { "key": "transcript/g>g", "action": "tui:toggle_timestamps" }
+        \\  ]
+        \\}
+    );
+
+    try testing.expectEqualStrings("", try row_view.plain(arena, tui.view.borders[1][0]));
+    try testing.expectEqualStrings("", try row_view.plain(arena, tui.view.borders[1][1]));
+
+    // Pending prefix shows in bottom-right border.
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expectEqualStrings("", try row_view.plain(arena, tui.view.borders[1][0]));
+    try testing.expectEqualStrings(" ctrl+s ", try row_view.plain(arena, tui.view.borders[1][1]));
+
+    // Completing the sequence clears $keys and enters transcript mode ($mode).
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
+    try testing.expectEqualStrings(" transcript ", try row_view.plain(arena, tui.view.borders[1][0]));
+    try testing.expectEqualStrings("", try row_view.plain(arena, tui.view.borders[1][1]));
+
+    // Pending prefix inside a mode shows both $mode and $keys.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'g', .text = "g" } }));
+    try testing.expectEqualStrings(" transcript ", try row_view.plain(arena, tui.view.borders[1][0]));
+    try testing.expectEqualStrings(" g ", try row_view.plain(arena, tui.view.borders[1][1]));
+
+    // Finishing the sequence clears $keys while keeping $mode.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'g', .text = "g" } }));
+    try testing.expect(tui.view.timestamps);
+    try testing.expectEqualStrings(" transcript ", try row_view.plain(arena, tui.view.borders[1][0]));
+    try testing.expectEqualStrings("", try row_view.plain(arena, tui.view.borders[1][1]));
+
+    // Esc exits the mode and clears $mode.
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqualStrings("", try row_view.plain(arena, tui.view.borders[1][0]));
 }

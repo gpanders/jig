@@ -43,6 +43,10 @@ pub const Status = struct {
     /// When set, receives the earliest time, in Unix milliseconds, at which
     /// a value shown from this state changes by itself.
     changes_at: ?*?i64 = null,
+    /// Pending key prefix typed so far (such as `ctrl+s`), or empty.
+    keys: []const u8 = "",
+    /// Active mode stack, space-separated with top last (such as `transcript`), or empty.
+    mode: []const u8 = "",
     /// The JSON text of each value that extensions published, by name.
     vars: std.array_hash_map.String([]const u8) = .empty,
 
