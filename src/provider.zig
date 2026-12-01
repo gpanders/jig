@@ -156,8 +156,41 @@ pub const Request = struct {
     model: *const models.Entry,
     /// A level that the model supports, or `off` for a model without reasoning.
     level: models.Level = .off,
+    /// Overrides `model.max_output` for this request when non-null.
+    max_output: ?u32 = null,
     /// Session affinity identifier for providers that declare `session_header`.
     session_id: []const u8 = "",
+
+    pub fn maxOutput(self: Request) u32 {
+        return self.max_output orelse self.model.max_output;
+    }
+};
+
+/// One-shot model request from an extension, without tools or agent history.
+pub const ChatRequest = struct {
+    model: ?[]const u8 = null,
+    system: []const u8 = "",
+    messages: []const Message,
+    thinking: models.Level = .off,
+    max_output: ?u32 = null,
+    /// Timeout in nanoseconds; 0 disables the timeout.
+    timeout_ns: i96 = 60 * std.time.ns_per_s,
+    abort: ?*const Latch = null,
+    cancel: ?*const Latch = null,
+};
+
+pub const ChatReply = struct {
+    text: []const u8,
+    thinking: []const u8,
+    finish: Finish,
+    model: []const u8,
+    usage: Usage,
+};
+
+pub const ChatOutcome = union(enum) {
+    ok: ChatReply,
+    err: []const u8,
+    oom,
 };
 
 /// The tokens one reply was billed for, or the sum over several replies.

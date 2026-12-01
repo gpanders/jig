@@ -775,3 +775,40 @@ function jig.fs.path.home() end
 ---The directory for temporary files: `TMPDIR` or `/tmp`.
 ---@return string
 function jig.fs.path.temp() end
+
+---@class jig.ChatMessage One message in a `jig.model.chat` conversation.
+---@field role "user"|"assistant"
+---@field text string
+
+---@class jig.ChatRequest Input table for `jig.model.chat`.
+---@field model? string `"provider/name"` or unique model name. Omit to use the session's active model.
+---@field system? string Optional system prompt.
+---@field prompt? string Shorthand for a single user message. Mutually exclusive with `messages`.
+---@field messages? jig.ChatMessage[] Non-empty conversation messages. Mutually exclusive with `prompt`.
+---@field thinking? "off"|"low"|"medium"|"high"|"max" Thinking level (clamped to model support). Defaults to `"off"`.
+---@field max_output? integer Maximum output tokens for this request.
+---@field timeout? number Request timeout in seconds. Defaults to `60`.
+
+---@class jig.ChatUsage Token counts for one `jig.model.chat` reply.
+---@field input integer Uncached prompt tokens.
+---@field output integer Output tokens, including thinking tokens.
+---@field cache_read integer Prompt tokens read from cache.
+---@field cache_write integer Prompt tokens written to cache.
+
+---@class jig.ChatReply Result of a `jig.model.chat` call.
+---@field text string Reply text.
+---@field thinking string Reasoning trace, or `""` when absent.
+---@field finish "stop"|"length"|"tool_calls"|"filtered"|"other" Why the reply ended.
+---@field model string Resolved `"provider/name"` used for the request.
+---@field usage jig.ChatUsage Token usage of the request.
+
+---One-shot model calls routed through Jig's configured providers and credentials.
+jig.model = {}
+
+---Runs a one-shot chat completion without tools, agent history, or hooks.
+---Yields while waiting so other Lua hooks continue running. Usage counts toward
+---the session totals without changing the conversation context window.
+---Raises on invalid arguments; returns `nil, err` on runtime or provider errors.
+---@param req jig.ChatRequest
+---@return jig.ChatReply?, string?
+function jig.model.chat(req) end

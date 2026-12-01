@@ -100,12 +100,13 @@ fn writeTools(json: *std.json.Stringify, set: tools.Set) std.Io.Writer.Error!voi
 
 fn writeGenerationConfig(json: *std.json.Stringify, request: provider.Request) std.Io.Writer.Error!void {
     const level = request.model.levels.get(request.level);
-    if (request.model.max_output == 0 and level == null) return;
+    const max_output = request.maxOutput();
+    if (max_output == 0 and level == null) return;
     try json.objectField("generationConfig");
     try json.beginObject();
-    if (request.model.max_output > 0) {
+    if (max_output > 0) {
         try json.objectField("maxOutputTokens");
-        try json.write(request.model.max_output);
+        try json.write(max_output);
     }
     if (level) |value| {
         try json.objectField("thinkingConfig");

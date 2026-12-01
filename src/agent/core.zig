@@ -834,6 +834,197 @@ pub const Core = struct {
         return try gpa.dupe(u8, session.title);
     }
 
+    /// Runs a one-shot chat completion without tools, agent history, or hooks.
+    /// Records token usage into the session's totals without changing the
+    /// conversation's context window size. Safe from any task.
+    pub fn chat(
+        self: *Core,
+        arena: std.mem.Allocator,
+        req: provider.ChatRequest,
+    ) provider.ChatOutcome {
+        const resolved = blk: {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            const index: usize = if (req.model) |name| idx: {
+                const found = models.indexOf(self.models, name) orelse {
+                    const msg = if (models.count(self.models, name) > 1)
+                        arena.print(
+                            "the model {s} is in more than one provider; name it as provider/name",
+                            .{name},
+                        ) catch return .oom
+                    else
+                        arena.print("unknown model {s}", .{name}) catch return .oom;
+                    return .{ .err = msg };
+                };
+                if (self.models[found].pending) {
+                    return .{ .err = arena.print("unknown model {s}", .{name}) catch return .oom };
+                }
+                break :idx found;
+            } else idx: {
+                const selected = self.root.selection;
+                if (selected.isNone()) return .{ .err = "no model is available" };
+                break :idx selected.model;
+            };
+            const entry = self.models[index];
+            const prov = self.providerOf(&entry) orelse {
+                const name = req.model orelse self.full_names[index];
+                return .{ .err = arena.print("the provider of {s} is not available", .{name}) catch return .oom };
+            };
+            const full_name = arena.dupe(u8, self.full_names[index]) catch return .oom;
+            break :blk .{ .entry = entry, .prov = prov, .full_name = full_name };
+        };
+        if (self.ending.isSet()) return .{ .err = "request aborted" };
+        if (req.abort) |latch| if (latch.isSet()) return .{ .err = "request aborted" };
+        if (req.cancel) |latch| if (latch.isSet()) return .{ .err = "request aborted" };
+
+        const entry = resolved.entry;
+        const level = models.clamp(&entry, req.thinking);
+
+        var call_abort: Latch = .{};
+        var stop_event: std.Io.Event = .unset;
+        var done: std.atomic.Value(bool) = .init(false);
+        var timed_out: std.atomic.Value(bool) = .init(false);
+        var abort_listener: Latch.Listener = .{ .event = &stop_event };
+        var cancel_listener: Latch.Listener = .{ .event = &stop_event };
+        if (req.abort) |latch| latch.listen(self.io, &abort_listener);
+        defer if (req.abort) |latch| latch.unlisten(self.io, &abort_listener);
+        if (req.cancel) |latch| latch.listen(self.io, &cancel_listener);
+        defer if (req.cancel) |latch| latch.unlisten(self.io, &cancel_listener);
+
+        var watch_future: ?std.Io.Future(void) = if (req.abort != null or req.cancel != null or req.timeout_ns > 0)
+            self.io.concurrent(watchChatStop, .{
+                self.io,
+                &stop_event,
+                &call_abort,
+                &done,
+                &timed_out,
+                req.timeout_ns,
+            }) catch null
+        else
+            null;
+        defer {
+            done.store(true, .release);
+            stop_event.set(self.io);
+            if (watch_future) |*future| future.await(self.io);
+        }
+
+        const Collector = struct {
+            const Self = @This();
+            gpa: std.mem.Allocator,
+            text: std.ArrayList(u8) = .empty,
+            thinking: std.ArrayList(u8) = .empty,
+            usage: provider.Usage = .{},
+            oom: bool = false,
+
+            fn onText(ctx: *anyopaque, delta: []const u8) void {
+                const collector: *Self = @ptrCast(@alignCast(ctx));
+                collector.text.appendSlice(collector.gpa, delta) catch {
+                    collector.oom = true;
+                };
+            }
+
+            fn onThinking(ctx: *anyopaque, delta: []const u8) void {
+                const collector: *Self = @ptrCast(@alignCast(ctx));
+                collector.thinking.appendSlice(collector.gpa, delta) catch {
+                    collector.oom = true;
+                };
+            }
+
+            fn onUsage(ctx: *anyopaque, used: provider.Usage) void {
+                const collector: *Self = @ptrCast(@alignCast(ctx));
+                collector.usage.add(used);
+            }
+        };
+
+        var collector: Collector = .{ .gpa = self.gpa };
+        defer collector.text.deinit(self.gpa);
+        defer collector.thinking.deinit(self.gpa);
+
+        const sink: provider.StreamSink = .{
+            .ctx = &collector,
+            .text_delta = Collector.onText,
+            .thinking_delta = Collector.onThinking,
+            .tool_call = null,
+            .usage = Collector.onUsage,
+            .state = null,
+        };
+        var diag: provider.Diagnostics = .{};
+        const finish = resolved.prov.stream(
+            .{
+                .system = req.system,
+                .messages = req.messages,
+                .tools = .{},
+                .model = &entry,
+                .level = level,
+                .max_output = req.max_output,
+            },
+            sink,
+            &call_abort,
+            &diag,
+        ) catch |err| {
+            if (collector.usage.total() > 0) {
+                if (self.addUsage(resolved.full_name, collector.usage, null)) |report| {
+                    const msg: protocol.Message = .{ .usage = report };
+                    if (!self.out.send(msg)) msg.deinit(self.gpa);
+                }
+            }
+            return switch (err) {
+                error.OutOfMemory => .oom,
+                error.Aborted => .{ .err = if (timed_out.load(.acquire)) "request timed out" else "request aborted" },
+                else => blk: {
+                    const detail = diag.message();
+                    const text = if (detail.len > 0) detail else @errorName(err);
+                    break :blk .{ .err = arena.dupe(u8, text) catch return .oom };
+                },
+            };
+        };
+
+        if (collector.usage.total() > 0) {
+            if (self.addUsage(resolved.full_name, collector.usage, null)) |report| {
+                const msg: protocol.Message = .{ .usage = report };
+                if (!self.out.send(msg)) msg.deinit(self.gpa);
+            }
+        }
+        if (collector.oom) return .oom;
+        const text = arena.dupe(u8, collector.text.items) catch return .oom;
+        const thinking = arena.dupe(u8, collector.thinking.items) catch return .oom;
+        return .{ .ok = .{
+            .text = text,
+            .thinking = thinking,
+            .finish = finish,
+            .model = resolved.full_name,
+            .usage = collector.usage,
+        } };
+    }
+
+    fn watchChatStop(
+        io: std.Io,
+        stop_event: *std.Io.Event,
+        call_abort: *Latch,
+        done: *const std.atomic.Value(bool),
+        timed_out: *std.atomic.Value(bool),
+        timeout_ns: i96,
+    ) void {
+        const timeout: std.Io.Timeout = if (timeout_ns > 0)
+            .{ .duration = .{ .raw = .fromNanoseconds(timeout_ns), .clock = .awake } }
+        else
+            .none;
+        const deadline = timeout.toDeadline(io);
+        while (!done.load(.acquire)) {
+            stop_event.waitTimeout(io, deadline) catch |err| switch (err) {
+                error.Canceled => break,
+                error.Timeout => {
+                    if (done.load(.acquire)) return;
+                    timed_out.store(true, .release);
+                    call_abort.set(io);
+                    return;
+                },
+            };
+            if (!done.load(.acquire)) call_abort.set(io);
+            return;
+        }
+    }
+
     /// Selects `model`, `level` or both for the agent with the id `agent`
     /// from any task. Its next request uses them, and the attached UIs
     /// learn of them. Clamps `level` to the nearest level supported by the
@@ -8716,6 +8907,69 @@ test "set_title updates an agent's title for every UI, updates status, persists 
     defer loaded.deinit(testing.allocator);
     defer reopened.close();
     try testing.expectEqualStrings("Resumed title", loaded.title.?);
+}
+
+test "Core.chat resolves models, applies max_output and thinking, records usage, and returns errors" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{
+            .thinking = &.{"brief thought"},
+            .text = &.{ "Fix ", "titles" },
+            .usage = .{ .input = 15, .output = 7 },
+        },
+        .{ .fail = error.Provider, .detail = "upstream overloaded" },
+    });
+    defer harness.deinit();
+
+    const messages = [_]Message{.{ .user = "Fix session title persistence" }};
+    const outcome = harness.core.chat(arena, .{
+        .system = "Write a title.",
+        .messages = &messages,
+        .thinking = .off,
+        .max_output = 32,
+    });
+    const reply = switch (outcome) {
+        .ok => |r| r,
+        else => return error.TestUnexpectedResult,
+    };
+    try testing.expectEqualStrings("Fix titles", reply.text);
+    try testing.expectEqualStrings("brief thought", reply.thinking);
+    try testing.expectEqual(provider.Finish.stop, reply.finish);
+    try testing.expectEqualStrings("fake/model", reply.model);
+    try testing.expectEqual(@as(u64, 15), reply.usage.input);
+    try testing.expectEqual(@as(u64, 7), reply.usage.output);
+
+    // Request reached provider with max_output override, system prompt, and no tools.
+    try testing.expectEqualStrings("Write a title.", harness.request(0).system);
+    try testing.expectEqual(@as(?u32, 32), harness.request(0).max_output);
+    try testing.expectEqual(@as(usize, 0), harness.request(0).tools.len);
+
+    // Usage was added to session totals and broadcast to the UI.
+    try harness.log.waitFor(.usage, 1);
+
+    // Unknown model returns an error message without calling the provider.
+    const unknown = harness.core.chat(arena, .{
+        .model = "nope/model",
+        .messages = &messages,
+    });
+    try testing.expectEqualStrings("unknown model nope/model", unknown.err);
+
+    // Provider error surfaces its diagnostic message.
+    const failed = harness.core.chat(arena, .{ .messages = &messages });
+    try testing.expectEqualStrings("upstream overloaded", failed.err);
+
+    // Pre-set abort latch aborts immediately.
+    var aborted: Latch = .{};
+    aborted.set(testing.io);
+    const canceled = harness.core.chat(arena, .{
+        .messages = &messages,
+        .abort = &aborted,
+    });
+    try testing.expectEqualStrings("request aborted", canceled.err);
 }
 
 test "invalid UTF-8 in a tool result reaches the model and the UI as U+FFFD" {

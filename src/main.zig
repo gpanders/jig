@@ -11,6 +11,8 @@ const dialogs = @import("ui/dialog.zig");
 const Child = @import("child.zig").Child;
 const noSigpipe = @import("child.zig").noSigpipe;
 const Message = @import("provider.zig").Message;
+const ChatRequest = @import("provider.zig").ChatRequest;
+const ChatOutcome = @import("provider.zig").ChatOutcome;
 const helpers = @import("testing.zig");
 const auth = @import("auth.zig");
 const compaction = @import("compaction.zig");
@@ -651,6 +653,11 @@ fn titleOf(ctx: *anyopaque, arena: std.mem.Allocator, agent: []const u8) []const
 fn setTitleFor(ctx: *anyopaque, agent: []const u8, text: []const u8) extension.Host.Selector.TitleError!void {
     const core: *Core = @ptrCast(@alignCast(ctx));
     return core.setTitle(agent, text);
+}
+
+fn chatWith(ctx: *anyopaque, arena: std.mem.Allocator, req: ChatRequest) ChatOutcome {
+    const core: *Core = @ptrCast(@alignCast(ctx));
+    return core.chat(arena, req);
 }
 
 fn historyOf(
@@ -2187,6 +2194,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         host.sink = null;
         host.abort = null;
         host.selector = null;
+        host.model = null;
         host.history = null;
         host.jobs = null;
         host.reporter = null;
@@ -2207,6 +2215,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
             .title = titleOf,
             .set_title = setTitleFor,
         };
+        host.model = .{ .ctx = core, .chat = chatWith };
         host.history = .{ .ctx = core, .read = historyOf };
         host.jobs = &jobs;
         host.reporter = .{ .ctx = core, .fill = fillUsage };

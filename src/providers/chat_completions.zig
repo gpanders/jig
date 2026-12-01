@@ -81,9 +81,10 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
         try json.objectField("reasoning_effort");
         try json.write(effort);
     }
-    if (request.model.max_output > 0) {
+    const max_output = request.maxOutput();
+    if (max_output > 0) {
         try json.objectField("max_completion_tokens");
-        try json.write(request.model.max_output);
+        try json.write(max_output);
     }
 
     try json.objectField("messages");

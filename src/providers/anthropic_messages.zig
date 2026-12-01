@@ -75,7 +75,8 @@ fn writeRequest(writer: *std.Io.Writer, request: provider.Request, thread: Threa
     try json.objectField("stream");
     try json.write(true);
     try json.objectField("max_tokens");
-    try json.write(if (request.model.max_output > 0) request.model.max_output else default_max_tokens);
+    const max_output = request.maxOutput();
+    try json.write(if (max_output > 0) max_output else default_max_tokens);
     if (effortOf(request)) |effort| {
         try json.objectField("thinking");
         try json.write(.{ .type = "adaptive" });

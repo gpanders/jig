@@ -63,6 +63,7 @@ pub const Scripted = struct {
         /// The model's name in the provider's API.
         id: []const u8,
         level: models.Level,
+        max_output: ?u32 = null,
         /// The index of the step that answered it. Null when no step did.
         step: ?usize,
     };
@@ -186,6 +187,7 @@ pub const Scripted = struct {
             .model = try arena.dupe(u8, request.model.name),
             .id = try arena.dupe(u8, request.model.id),
             .level = request.level,
+            .max_output = request.max_output,
             .step = step,
         });
     }

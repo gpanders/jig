@@ -89,3 +89,26 @@ jig.crypto.sha256("abc")     -- "ba7816bf8f01cfea414140de5dae2223b00361a396177a9
 jig.crypto.randomuuid()      -- such as "3b241101-e2bb-4255-8caf-4136c566a962"
 jig.crypto.randombytes(16)   -- 16 random bytes, at most 1 MiB
 ```
+
+## Model calls
+
+```lua
+local reply, err = jig.model.chat({
+  model = "anthropic/claude-haiku-4-5", -- optional; defaults to the session's active model
+  system = "Write a concise title of at most 6 words.",
+  prompt = "Fix session title persistence",
+  thinking = "off",
+  max_output = 32,
+  timeout = 30,
+})
+if reply then print(reply.text) end
+```
+
+- `jig.model.chat(req)` sends one stateless chat request through Jig's configured providers and credentials, without tools, agent history, or hooks.
+- Pass either `prompt` (a single user message) or `messages` (a non-empty list of `{ role = "user"|"assistant", text = "..." }`), not both.
+- `thinking` defaults to `"off"` and clamps to the nearest level the model supports.
+- `max_output` overrides the model's output token limit for this request. `timeout` defaults to 60 seconds.
+- On success, returns `{ text, thinking, finish, model, usage = { input, output, cache_read, cache_write } }`.
+- Usage counts toward the session totals without changing the conversation's context window.
+- Invalid argument types or values raise. Runtime and provider failures (such as no active session, unknown or unavailable model, HTTP error, timeout, or abort) return `nil, err`.
+- Yields while waiting so other Lua hooks keep running.

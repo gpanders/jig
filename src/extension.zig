@@ -63,6 +63,11 @@ pub const json_functions = .{
     .{ "array", jsonArray },
 };
 
+/// The functions of the `jig.model` table.
+pub const model_functions = .{
+    .{ "chat", modelChat },
+};
+
 pub const Notice = struct { level: tools.Notify.Level, text: []const u8 };
 
 pub const Options = struct {
@@ -90,6 +95,7 @@ pub const Host = struct {
     notices: std.ArrayList(Notice) = .empty,
     sink: ?tools.Notify = null,
     selector: ?Selector = null,
+    model: ?Model = null,
     history: ?History = null,
     jobs: ?*tools.Jobs = null,
     reporter: ?Reporter = null,
@@ -285,6 +291,12 @@ pub const Host = struct {
         pub const TitleError = error{ UnknownAgent, OutOfMemory };
     };
 
+    /// Runs one-shot model calls on behalf of Lua extensions. Safe from any task.
+    pub const Model = struct {
+        ctx: *anyopaque,
+        chat: *const fn (ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome,
+    };
+
     /// Reads one branch of an agent's conversation history. Safe from any task.
     pub const History = struct {
         ctx: *anyopaque,
@@ -435,6 +447,13 @@ pub const Host = struct {
             c.lua_setfield(state, -2, entry[0]);
         }
         c.lua_setfield(state, -2, "crypto");
+        c.lua_createtable(state, 0, model_functions.len);
+        inline for (model_functions) |entry| {
+            c.lua_pushlightuserdata(state, self);
+            c.lua_pushcclosure(state, entry[1], 1);
+            c.lua_setfield(state, -2, entry[0]);
+        }
+        c.lua_setfield(state, -2, "model");
         inline for (library.global_functions) |entry| {
             c.lua_pushlightuserdata(state, self);
             c.lua_pushcclosure(state, entry[1], 1);
@@ -2505,6 +2524,200 @@ fn ctxSet(state_or_null: ?State) callconv(.c) c_int {
     };
     return 0;
 }
+
+const default_chat_timeout: f64 = 60;
+const max_chat_timeout: f64 = 24 * 60 * 60;
+
+/// `jig.model.chat(req)`: runs a one-shot chat completion without tools or
+/// agent history. Raises on bad arguments; returns `reply` or `nil, err`.
+fn modelChat(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, "jig.model.chat takes a table", .{});
+    const arena = host.jobArena();
+
+    var model_name: ?[]const u8 = null;
+    switch (c.lua_getfield(state, 1, "model")) {
+        c.LUA_TNIL => {},
+        c.LUA_TSTRING => model_name = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state),
+        else => lua.raise(state, "jig.model.chat: model must be a string", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    var system: []const u8 = "";
+    switch (c.lua_getfield(state, 1, "system")) {
+        c.LUA_TNIL => {},
+        c.LUA_TSTRING => system = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state),
+        else => lua.raise(state, "jig.model.chat: system must be a string", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    var prompt: ?[]const u8 = null;
+    switch (c.lua_getfield(state, 1, "prompt")) {
+        c.LUA_TNIL => {},
+        c.LUA_TSTRING => prompt = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state),
+        else => lua.raise(state, "jig.model.chat: prompt must be a string", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    var messages_list: std.ArrayList(provider.Message) = .empty;
+    const messages_kind = c.lua_getfield(state, 1, "messages");
+    switch (messages_kind) {
+        c.LUA_TNIL => {},
+        c.LUA_TTABLE => {
+            if (prompt != null) lua.raise(state, "jig.model.chat: pass either prompt or messages, not both", .{});
+            const len: usize = @intCast(c.luaL_len(state, -1));
+            if (len == 0) lua.raise(state, "jig.model.chat: messages must not be empty", .{});
+            messages_list.ensureTotalCapacity(arena, len) catch outOfMemory(state);
+            for (1..len + 1) |i| {
+                const elem_kind = c.lua_geti(state, -1, @intCast(i));
+                if (elem_kind != c.LUA_TTABLE) {
+                    lua.raise(state, "jig.model.chat: messages[{d}] must be a table", .{i});
+                }
+                const role_kind = c.lua_getfield(state, -1, "role");
+                if (role_kind != c.LUA_TSTRING) {
+                    lua.raise(state, "jig.model.chat: messages[{d}].role must be \"user\" or \"assistant\"", .{i});
+                }
+                const role = lua.string(state, -1).?;
+                c.lua_pop(state, 1);
+                const text_kind = c.lua_getfield(state, -1, "text");
+                if (text_kind != c.LUA_TSTRING) {
+                    lua.raise(state, "jig.model.chat: messages[{d}].text must be a string", .{i});
+                }
+                const text = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
+                c.lua_pop(state, 1);
+                if (std.mem.eql(u8, role, "user")) {
+                    messages_list.appendAssumeCapacity(.{ .user = text });
+                } else if (std.mem.eql(u8, role, "assistant")) {
+                    messages_list.appendAssumeCapacity(.{ .assistant = .{ .text = text, .tool_calls = &.{} } });
+                } else {
+                    lua.raise(state, "jig.model.chat: messages[{d}].role must be \"user\" or \"assistant\"", .{i});
+                }
+                c.lua_pop(state, 1);
+            }
+        },
+        else => lua.raise(state, "jig.model.chat: messages must be a table", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    if (prompt) |text| {
+        messages_list.append(arena, .{ .user = text }) catch outOfMemory(state);
+    } else if (messages_list.items.len == 0) {
+        lua.raise(state, "jig.model.chat: prompt or messages is required", .{});
+    }
+
+    var thinking: models.Level = .off;
+    switch (c.lua_getfield(state, 1, "thinking")) {
+        c.LUA_TNIL => {},
+        c.LUA_TSTRING => thinking = std.meta.stringToEnum(models.Level, lua.string(state, -1).?) orelse
+            lua.raise(state, "jig.model.chat: thinking must be one of off, low, medium, high, max", .{}),
+        else => lua.raise(state, "jig.model.chat: thinking must be one of off, low, medium, high, max", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    var max_output: ?u32 = null;
+    switch (c.lua_getfield(state, 1, "max_output")) {
+        c.LUA_TNIL => {},
+        c.LUA_TNUMBER => {
+            var is_int: c_int = 0;
+            const raw = c.lua_tointegerx(state, -1, &is_int);
+            if (is_int == 0 or raw <= 0 or raw > std.math.maxInt(u32)) {
+                lua.raise(state, "jig.model.chat: max_output must be a positive integer", .{});
+            }
+            max_output = @intCast(raw);
+        },
+        else => lua.raise(state, "jig.model.chat: max_output must be a positive integer", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    var timeout_seconds: f64 = default_chat_timeout;
+    switch (c.lua_getfield(state, 1, "timeout")) {
+        c.LUA_TNIL => {},
+        c.LUA_TNUMBER => {
+            timeout_seconds = c.lua_tonumberx(state, -1, null);
+            if (!std.math.isFinite(timeout_seconds) or timeout_seconds <= 0 or timeout_seconds > max_chat_timeout) {
+                lua.raise(state, "jig.model.chat: timeout must be a positive finite number", .{});
+            }
+        },
+        else => lua.raise(state, "jig.model.chat: timeout must be a positive finite number", .{}),
+    }
+    c.lua_pop(state, 1);
+
+    const model_host = host.model orelse {
+        c.lua_pushnil(state);
+        lua.pushString(state, "no session runs");
+        return 2;
+    };
+
+    const run = arena.create(ModelChatRun) catch outOfMemory(state);
+    run.* = .{
+        .model = model_host,
+        .arena = arena,
+        .req = .{
+            .model = model_name,
+            .system = system,
+            .messages = messages_list.items,
+            .thinking = thinking,
+            .max_output = max_output,
+            .timeout_ns = @intFromFloat(timeout_seconds * std.time.ns_per_s),
+            .abort = host.vm.abort,
+            .cancel = host.vm.cancel,
+        },
+        .wait = .{ .ctx = run, .run = ModelChatRun.run },
+    };
+    if (host.lua_actor.canWait(state)) {
+        return host.lua_actor.wait(state, &run.wait, finishedModelChat, @intCast(@intFromPtr(run)));
+    }
+    run.outcome = model_host.chat(model_host.ctx, arena, run.req);
+    return run.push(state);
+}
+
+fn finishedModelChat(state: ?State, _: c_int, context: c.lua_KContext) callconv(.c) c_int {
+    const run: *ModelChatRun = @ptrFromInt(@as(usize, @intCast(context)));
+    return run.push(state.?);
+}
+
+const ModelChatRun = struct {
+    model: Host.Model,
+    arena: Allocator,
+    req: provider.ChatRequest,
+    outcome: provider.ChatOutcome = undefined,
+    wait: LuaActor.Wait,
+
+    fn run(ctx: *anyopaque, _: Io) void {
+        const self: *ModelChatRun = @ptrCast(@alignCast(ctx));
+        self.outcome = self.model.chat(self.model.ctx, self.arena, self.req);
+    }
+
+    fn push(self: *const ModelChatRun, state: State) c_int {
+        switch (self.outcome) {
+            .ok => |reply| {
+                c.lua_createtable(state, 0, 5);
+                setString(state, "text", reply.text);
+                setString(state, "thinking", reply.thinking);
+                setString(state, "finish", @tagName(reply.finish));
+                setString(state, "model", reply.model);
+                c.lua_createtable(state, 0, 4);
+                c.lua_pushinteger(state, @intCast(reply.usage.input));
+                c.lua_setfield(state, -2, "input");
+                c.lua_pushinteger(state, @intCast(reply.usage.output));
+                c.lua_setfield(state, -2, "output");
+                c.lua_pushinteger(state, @intCast(reply.usage.cache_read));
+                c.lua_setfield(state, -2, "cache_read");
+                c.lua_pushinteger(state, @intCast(reply.usage.cache_write));
+                c.lua_setfield(state, -2, "cache_write");
+                c.lua_setfield(state, -2, "usage");
+                return 1;
+            },
+            .err => |message| {
+                c.lua_pushnil(state);
+                lua.pushString(state, message);
+                return 2;
+            },
+            .oom => outOfMemory(state),
+        }
+    }
+};
 
 const HistoryKind = std.meta.Tag(Journal.Snapshot.Body);
 const HistoryKinds = std.EnumSet(HistoryKind);
@@ -9213,9 +9426,13 @@ test "the type definitions have an entry for every function of jig" {
     inline for (library.crypto_functions) |entry| {
         try testing.expect(std.mem.find(u8, types, "\nfunction jig.crypto." ++ entry[0] ++ "(") != null);
     }
+    inline for (model_functions) |entry| {
+        try testing.expect(std.mem.find(u8, types, "\nfunction jig.model." ++ entry[0] ++ "(") != null);
+    }
     try testing.expect(std.mem.find(u8, types, "\njig.fs = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.fs.path = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.crypto = ") != null);
+    try testing.expect(std.mem.find(u8, types, "\njig.model = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.json.null") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.paths = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.actions = ") != null);
@@ -9248,14 +9465,103 @@ test "the type definitions have an entry for every function of jig" {
         \\count = 0
         \\for _ in pairs(jig.crypto) do count = count + 1 end
         \\assert(count == {d}, count)
+        \\count = 0
+        \\for _ in pairs(jig.model) do count = count + 1 end
+        \\assert(count == {d}, count)
     , .{
-        functions.len + 9 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 1,
+        functions.len + 10 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 1,
         json_functions.len + 1,
         ui_functions.len,
         library.fs_functions.len + 1,
         library.path_functions.len,
         library.crypto_functions.len,
+        model_functions.len,
     }));
+}
+
+test "jig.model.chat validates args, returns reply or nil+err, and yields for other hooks" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    // Without a running session, returns nil + error string.
+    try t.loadClean(
+        \\local r, err = jig.model.chat({ prompt = "hi" })
+        \\assert(r == nil and err == "no session runs", tostring(err))
+        \\assert(not pcall(jig.model.chat, "bad"))
+        \\assert(not pcall(jig.model.chat, {}))
+        \\assert(not pcall(jig.model.chat, { prompt = "a", messages = { { role = "user", text = "b" } } }))
+        \\assert(not pcall(jig.model.chat, { messages = {} }))
+        \\assert(not pcall(jig.model.chat, { messages = { { role = "system", text = "x" } } }))
+        \\assert(not pcall(jig.model.chat, { prompt = "a", thinking = "ultra" }))
+        \\assert(not pcall(jig.model.chat, { prompt = "a", max_output = 0 }))
+        \\assert(not pcall(jig.model.chat, { prompt = "a", timeout = -1 }))
+        \\jig.tool { name = "ask", execute = function(_, args)
+        \\  local reply, e = jig.model.chat({
+        \\    model = args.model,
+        \\    system = "Be brief.",
+        \\    messages = { { role = "user", text = args.prompt } },
+        \\    thinking = "low",
+        \\    max_output = 24,
+        \\  })
+        \\  if not reply then return "ERR:" .. e end
+        \\  return reply.text .. "|" .. reply.finish .. "|" .. reply.model .. "|" .. tostring(reply.usage.output)
+        \\end }
+        \\jig.on("run_start", function() ran_concurrent = true end)
+    );
+
+    const FakeModel = struct {
+        const Self = @This();
+        entered: Io.Event = .unset,
+        release: Io.Event = .unset,
+        fail: bool = false,
+        seen_max_output: ?u32 = null,
+        seen_thinking: models.Level = .off,
+
+        fn chat(ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.seen_max_output = req.max_output;
+            self.seen_thinking = req.thinking;
+            self.entered.set(testing.io);
+            self.release.waitUncancelable(testing.io);
+            if (self.fail) return .{ .err = arena.dupe(u8, "rate limited") catch return .oom };
+            return .{ .ok = .{
+                .text = arena.dupe(u8, "Short title") catch return .oom,
+                .thinking = "",
+                .finish = .stop,
+                .model = arena.dupe(u8, req.model orelse "cloud/small") catch return .oom,
+                .usage = .{ .input = 10, .output = 4 },
+            } };
+        }
+    };
+
+    var fake: FakeModel = .{};
+    t.host.model = .{ .ctx = &fake, .chat = FakeModel.chat };
+
+    // Run tool in a concurrent task so we can verify another hook runs while chat is yielded.
+    const CallRunner = struct {
+        host: *TestHost,
+        fn run(h: *TestHost) tools.Result {
+            return h.call("ask", "{\"model\":\"cloud/tiny\",\"prompt\":\"hello\"}");
+        }
+    };
+    var call_future = try testing.io.concurrent(CallRunner.run, .{&t});
+    fake.entered.waitUncancelable(testing.io);
+    t.made.runStart(.{}, null, null);
+    fake.release.set(testing.io);
+    const res = call_future.await(testing.io);
+
+    try testing.expect(!res.is_error);
+    try testing.expectEqualStrings("Short title|stop|cloud/tiny|4", res.text);
+    try testing.expectEqual(@as(?u32, 24), fake.seen_max_output);
+    try testing.expectEqual(models.Level.low, fake.seen_thinking);
+    try t.host.vm.run("assert(ran_concurrent == true)", "=check");
+
+    // Runtime provider failure returns nil, err (not a Lua raise).
+    fake.fail = true;
+    const err_res = t.call("ask", "{\"prompt\":\"hello\"}");
+    try testing.expect(!err_res.is_error);
+    try testing.expectEqualStrings("ERR:rate limited", err_res.text);
 }
 
 test "Lua tool and hook participate in an agent run" {

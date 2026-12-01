@@ -90,9 +90,10 @@ pub fn writeChainedBody(
         try json.objectField("instructions");
         try json.write(request.system);
     }
-    if (request.model.max_output > 0) {
+    const max_output = request.maxOutput();
+    if (max_output > 0) {
         try json.objectField("max_output_tokens");
-        try json.write(request.model.max_output);
+        try json.write(max_output);
     }
     if (request.model.levels.get(request.level)) |effort| {
         try json.objectField("reasoning");
