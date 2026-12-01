@@ -20,5 +20,6 @@ Copy any module to the configuration directory (`$XDG_CONFIG_HOME/jig`, default 
 | [hooks/timing.lua](hooks/timing.lua) | Sharing state between `run_start` and `run_end`, and calling `jig.notify`. |
 | [hooks/project.lua](hooks/project.lua) | Finding a jj or git project root using custom extension events (`project.resolve`). |
 | [hooks/progress.lua](hooks/progress.lua) | Nudging an agent for a progress note using `ctx.history()` and `event.events`. |
+| [hooks/auto-title.lua](hooks/auto-title.lua) | Generating a session title from the first prompt using `ctx.history()`, `jig.model.chat()`, and `ctx.set("title", ...)`. |
 
 Lua code in `init.lua` runs with the user's privileges outside the sandbox. Delegate file and command work to built-in tools through `ctx.tools`, as `strict_bash.lua` does, so the sandbox still applies.

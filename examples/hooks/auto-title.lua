@@ -1,0 +1,63 @@
+-- Generate a short session title from the first user prompt.
+-- Configure `model` to route title generation to a smaller, faster model.
+
+local M = {
+  enabled = true,
+  model = nil,
+  max_length = 60,
+  max_output = 32,
+  timeout = 30,
+  system = "Write a short session title (at most 6 words) summarizing the user's request. "
+    .. "Output only the title, with no quotes or trailing punctuation.",
+}
+
+local function clean(raw)
+  local line = ""
+  for part in (raw .. "\n"):gmatch("([^\r\n]*)\r?\n") do
+    local trimmed = part:match("^%s*(.-)%s*$")
+    if trimmed ~= "" then
+      line = trimmed
+      break
+    end
+  end
+  if line == "" then return "" end
+
+  line = line:gsub("^#+%s*", "")
+  while #line >= 2 do
+    local first, last = line:sub(1, 1), line:sub(-1)
+    if (first == '"' and last == '"') or (first == "'" and last == "'") or (first == "`" and last == "`") then
+      line = line:sub(2, -2):match("^%s*(.-)%s*$")
+    else
+      break
+    end
+  end
+  line = line:gsub("[%s%.!%?%:%-;,'\"`]+$", "")
+
+  local limit = M.max_length
+  if limit and limit > 0 and utf8.len(line) and utf8.len(line) > limit then
+    local cut = utf8.offset(line, limit + 1)
+    if cut then line = line:sub(1, cut - 1):match("^(.-)%s*$") end
+  end
+  return line
+end
+
+jig.on("run_start", function(ctx)
+  if not M.enabled or not ctx.agent or ctx.agent.parent or ctx.title ~= "" then return end
+  local entries, total = ctx.history({ kind = "user", from = 1, to = 1 })
+  if not entries or total ~= 1 or not entries[1] then return end
+
+  local reply = jig.model.chat({
+    model = M.model,
+    system = M.system,
+    prompt = entries[1].text,
+    thinking = "off",
+    max_output = M.max_output,
+    timeout = M.timeout,
+  })
+  if not reply then return end
+
+  local title = clean(reply.text)
+  if title ~= "" then ctx.set("title", title) end
+end)
+
+return M

@@ -10546,3 +10546,163 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         try testing.expectEqual(allow_sub, hasProgress(sub_second.?));
     }
 }
+
+test "examples/hooks/auto-title.lua titles on first prompt, trims output, respects existing title, and ignores errors" {
+    const Glue = struct {
+        fn read(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            at: ?u32,
+            context: bool,
+        ) Host.History.Error!?[]const Journal.Snapshot {
+            const core: *Core = @ptrCast(@alignCast(ctx));
+            return core.readHistory(arena, agent, at, context);
+        }
+
+        fn current(ctx: *anyopaque, arena: Allocator) Host.Selector.Current {
+            const core: *Core = @ptrCast(@alignCast(ctx));
+            const selected = core.current();
+            return .{
+                .model = selected.model,
+                .level = selected.level,
+                .reasons = selected.reasons,
+                .cwd = core.rootCwd(arena) catch "",
+            };
+        }
+
+        fn choose(
+            ctx: *anyopaque,
+            agent: []const u8,
+            model: ?[]const u8,
+            level: ?models.Level,
+        ) Host.Selector.Error!void {
+            const core: *Core = @ptrCast(@alignCast(ctx));
+            return core.choose(agent, model, level);
+        }
+
+        fn getTitle(ctx: *anyopaque, arena: Allocator, agent: []const u8) []const u8 {
+            const core: *Core = @ptrCast(@alignCast(ctx));
+            return (core.titleOf(agent, arena) catch null) orelse "";
+        }
+
+        fn setTitle(ctx: *anyopaque, agent: []const u8, text: []const u8) Host.Selector.TitleError!void {
+            const core: *Core = @ptrCast(@alignCast(ctx));
+            return core.setTitle(agent, text);
+        }
+
+        fn chat(ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
+            const core: *Core = @ptrCast(@alignCast(ctx));
+            return core.chat(arena, req);
+        }
+    };
+
+    const runCase = struct {
+        fn run(
+            initial_title: []const u8,
+            steps: []const helpers.Scripted.Step,
+            prompts: []const []const u8,
+            expected_title: []const u8,
+            expected_requests: usize,
+        ) !void {
+            var t: TestHost = undefined;
+            try t.init(.{});
+            defer t.deinit();
+            try t.host.setModuleDirs(&.{"examples"});
+            try t.loadClean(
+                \\local auto = require("hooks.auto-title")
+                \\auto.max_length = 24
+            );
+            const made = t.builder.registry();
+            var script: helpers.Scripted = .init(steps);
+            defer script.deinit();
+            var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
+            defer log.deinit();
+            const model: models.Entry = .{
+                .name = "model",
+                .id = "provider/model",
+                .provider = "fake",
+                .max_output = 0,
+            };
+            const sid = "20260102T030405-0123abdd";
+            const core = try Core.init(testing.allocator, testing.io, .{
+                .environ = .empty,
+                .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+                .base_prompt = "system",
+                .registry = &made,
+                .models = (&model)[0..1],
+                .model = 0,
+                .cwd = "/work",
+                .session_id = sid,
+                .title = initial_title,
+            });
+            defer core.deinit();
+            t.host.sink = core.notifier();
+            t.host.abort = &core.root.abort;
+            t.host.history = .{ .ctx = core, .read = Glue.read };
+            t.host.selector = .{
+                .ctx = core,
+                .get = Glue.current,
+                .set = Glue.choose,
+                .title = Glue.getTitle,
+                .set_title = Glue.setTitle,
+            };
+            t.host.model = .{ .ctx = core, .chat = Glue.chat };
+            try core.start();
+            const link = try core.connect(log.sink(), null);
+            defer link.close();
+            try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+            try testing.expect(
+                link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+            );
+            for (prompts, 0..) |prompt, idx| {
+                try testing.expect(link.requests().send(.{
+                    .id = @intCast(idx + 2),
+                    .method = .{ .submit = .{
+                        .agent = try testing.allocator.dupe(u8, sid),
+                        .text = try testing.allocator.dupe(u8, prompt),
+                    } },
+                }));
+                try log.waitForRunEnds(idx + 1);
+            }
+            const actual = (try core.titleOf(sid, testing.allocator)).?;
+            defer testing.allocator.free(actual);
+            try testing.expectEqualStrings(expected_title, actual);
+            try testing.expectEqual(expected_requests, script.count());
+        }
+    }.run;
+
+    // 1) First prompt sets cleaned title (strips quotes, trailing punctuation, caps length); second prompt skips.
+    try runCase(
+        "",
+        &.{
+            .{ .text = &.{"\"Fix session title persistence.\"\nextra line"} },
+            .{ .text = &.{"done 1"} },
+            .{ .text = &.{"done 2"} },
+        },
+        &.{ "Fix session title persistence", "Follow up question" },
+        "Fix session title persis",
+        3,
+    );
+
+    // 2) Existing title is left untouched and does not call jig.model.chat.
+    try runCase(
+        "User chosen title",
+        &.{.{ .text = &.{"done"} }},
+        &.{"Do something"},
+        "User chosen title",
+        1,
+    );
+
+    // 3) Model failure in auto-title leaves no title and lets the prompt run succeed.
+    try runCase(
+        "",
+        &.{
+            .{ .fail = error.Provider, .detail = "temporary outage" },
+            .{ .text = &.{"still works"} },
+        },
+        &.{"Hello"},
+        "",
+        2,
+    );
+}
