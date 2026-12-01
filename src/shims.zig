@@ -545,10 +545,17 @@ pub fn removeStale(gpa: Allocator, io: Io, parent: []const u8) void {
     for (names.items) |name| dir.deleteTree(io, name) catch {};
 }
 
-/// The socket of the live core whose session is `id`, among the runtime
-/// directories in `parent`. Null when no live core has the session.
-pub fn liveSocket(arena: Allocator, io: Io, parent: []const u8, id: []const u8) Allocator.Error!?[]const u8 {
-    var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return null;
+/// A live core discovered under the runtime parent directory.
+pub const LiveCore = struct {
+    id: []const u8,
+    socket: []const u8,
+    pid: std.posix.pid_t,
+};
+
+/// Lists all live cores under `parent` that have a readable `session` file.
+pub fn liveCores(arena: Allocator, io: Io, parent: []const u8) Allocator.Error![]LiveCore {
+    var list: std.ArrayList(LiveCore) = .empty;
+    var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return list.items;
     defer dir.close(io);
     var entries = dir.iterate();
     while (entries.next(io) catch null) |entry| {
@@ -558,8 +565,21 @@ pub fn liveSocket(arena: Allocator, io: Io, parent: []const u8, id: []const u8) 
         var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const path = std.mem.print(&path_buffer, "{s}/{s}", .{ entry.name, session_name }) catch continue;
         const found = dir.readFile(io, path, &buffer) catch continue;
-        if (!std.mem.eql(u8, found, id)) continue;
-        return try Io.Dir.path.join(arena, &.{ parent, entry.name, socket_name });
+        if (found.len == 0) continue;
+        try list.append(arena, .{
+            .id = try arena.dupe(u8, found),
+            .socket = try Io.Dir.path.join(arena, &.{ parent, entry.name, socket_name }),
+            .pid = pid,
+        });
+    }
+    return list.items;
+}
+
+/// The socket of the live core whose session is `id`, among the runtime
+/// directories in `parent`. Null when no live core has the session.
+pub fn liveSocket(arena: Allocator, io: Io, parent: []const u8, id: []const u8) Allocator.Error!?[]const u8 {
+    for (try liveCores(arena, io, parent)) |core| {
+        if (std.mem.eql(u8, core.id, id)) return core.socket;
     }
     return null;
 }

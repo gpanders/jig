@@ -303,6 +303,8 @@ pub const Response = struct {
         sandbox_run: Checked,
         /// The new core takes the place of this one next.
         restart,
+        /// The core's session identity, preview, and current run/dialog status.
+        status: SessionInfo,
         /// The core ends after it.
         stop,
 
@@ -369,10 +371,26 @@ pub const Response = struct {
                 .attach => |attached| attached.deinit(gpa),
                 .list_sessions => |list| session_dirs.freeSummaries(gpa, list),
                 .sandbox_run => |checked| checked.deinit(gpa),
+                .status => |info| info.deinit(gpa),
                 else => {},
             },
             .err => |err| gpa.free(err.message),
         }
+    }
+};
+
+/// Lightweight summary of a live core's session and activity, returned by `status`.
+pub const SessionInfo = struct {
+    id: []const u8 = "",
+    cwd: []const u8 = "",
+    preview: []const u8 = "",
+    status: Status = .{},
+
+    pub fn deinit(self: SessionInfo, gpa: std.mem.Allocator) void {
+        gpa.free(self.id);
+        gpa.free(self.cwd);
+        gpa.free(self.preview);
+        self.status.deinit(gpa);
     }
 };
 
@@ -662,6 +680,9 @@ pub const Request = struct {
         /// comes from the new core (or the old core with a notice on
         /// failure).
         restart,
+        /// Queries the core's session id, cwd, preview, and status without
+        /// attaching or subscribing.
+        status,
         /// Interrupts the session and ends the core for every client. Any
         /// attached UI may send it.
         stop,
@@ -708,6 +729,7 @@ pub const Request = struct {
             },
             .detach,
             .restart,
+            .status,
             .stop,
             .list_sessions,
             .new_session,

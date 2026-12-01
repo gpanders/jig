@@ -229,7 +229,7 @@ fn isLocked(io: Io, dir: Io.Dir, name: []const u8) bool {
 
 /// Collapses whitespace runs to single spaces, trims edges, and caps at
 /// `max_preview_bytes` on a UTF-8 codepoint boundary.
-fn formatPreview(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
+pub fn formatPreview(gpa: Allocator, text: []const u8) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(gpa);
     var in_space = false;

@@ -1201,6 +1201,7 @@ pub const Tui = struct {
                 },
                 .submit => self.gpa.free(sent.prompt.?),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
+                .status => |info| info.deinit(self.gpa),
                 .list_sessions => |list| {
                     if (self.sessions_request) |req| if (req.id == sent.id) {
                         self.sessions_request = null;

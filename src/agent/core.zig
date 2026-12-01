@@ -3378,6 +3378,35 @@ test "a subagent's messages sent on the loop task reach its subscriber" {
     try testing.expectEqual(0, harness.log.count(.user_message));
 }
 
+test "status returns live session info and state without attaching" {
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"hi"}, .hold = true }});
+    defer harness.deinit();
+
+    var probe: EventLog = .{};
+    defer probe.deinit();
+    try harness.sendFrom(probe.sink(), .status);
+    try probe.waitFor(.response, 1);
+    const idle = probe.events.items[0].response.outcome.result.status;
+    try testing.expectEqualStrings(harness.core.tree.id, idle.id);
+    try testing.expectEqualStrings("", idle.preview);
+    try testing.expectEqual(null, idle.status.run);
+    try testing.expectEqual(null, idle.status.blocked);
+
+    try harness.submit("hello world");
+    try harness.log.waitFor(.text_delta, 1);
+
+    try harness.sendFrom(probe.sink(), .status);
+    try probe.waitFor(.response, 2);
+    const running = probe.events.items[1].response.outcome.result.status;
+    try testing.expectEqualStrings("hello world", running.preview);
+    try testing.expect(running.status.run != null);
+    try testing.expectEqual(null, running.status.blocked);
+
+    harness.script.release();
+    try harness.log.waitForRunEnds(1);
+}
+
 test "a new session ends the subscription of each subscriber" {
     var watcher: EventLog = .{ .skip = helpers.isState };
     defer watcher.deinit();

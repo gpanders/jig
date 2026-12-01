@@ -2946,6 +2946,7 @@ test {
     _ = @import("sandbox.zig");
     _ = @import("Journal.zig");
     _ = @import("session_dirs.zig");
+    _ = @import("session_list.zig");
     _ = @import("providers.zig");
     _ = @import("testing.zig");
     _ = @import("tools.zig");

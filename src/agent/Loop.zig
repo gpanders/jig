@@ -1268,6 +1268,28 @@ fn sendStatus(self: *Loop) void {
     self.send(.{ .status = self.status() catch return });
 }
 
+fn sessionInfo(self: *Loop) protocol.SessionInfo {
+    const gpa = self.core.gpa;
+    const id = gpa.dupe(u8, self.core.tree.id) catch return .{};
+    const cwd = self.core.rootCwd(gpa) catch {
+        gpa.free(id);
+        return .{};
+    };
+    var preview: []u8 = &.{};
+    for (self.core.tree.root.history.items(.message)) |message| {
+        if (message == .user and message.user.len > 0) {
+            preview = session_dirs.formatPreview(gpa, message.user) catch &.{};
+            break;
+        }
+    }
+    return .{
+        .id = id,
+        .cwd = cwd,
+        .preview = preview,
+        .status = self.status() catch .{},
+    };
+}
+
 fn status(self: *Loop) error{OutOfMemory}!protocol.Status {
     var now: protocol.Status = .{ .blocked = self.open_dialogs.blocked() };
     if (self.rootAgent().run_started_ms) |ms| now.run = .{ .started_ms = ms };
@@ -1655,6 +1677,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.clients.unsubscribe(self.core.gpa, reply.to.serial);
             self.answer(reply, .unsubscribe);
         },
+        .status => self.answer(reply, .{ .status = self.sessionInfo() }),
         .stop => {
             self.answer(reply, .stop);
             self.clients.removeUi(self.core.gpa, reply.to.serial);

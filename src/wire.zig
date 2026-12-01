@@ -82,7 +82,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(selected);
         },
-        .detach, .new_session, .restart, .stop => {},
+        .detach, .new_session, .restart, .status, .stop => {},
     }
     try json.endObject();
     try writer.writeByte('\n');
@@ -192,6 +192,7 @@ pub fn readRequest(
             .interrupt = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
         },
         .restart => .restart,
+        .status => .status,
         .stop => .stop,
     };
     return .{ .id = id, .method = method };
@@ -474,6 +475,7 @@ fn testMethodOf(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Me
         14 => .list_sessions,
         15 => .new_session,
         16 => .switch_session,
+        17 => .status,
         20 => .run_action,
         std.math.maxInt(protocol.RequestId) => .interrupt,
         else => null,
@@ -592,6 +594,12 @@ test "every message is one line and reads back as the same message" {
         } } } } },
         .{ .response = .{ .id = 15, .outcome = .{ .result = .new_session } } },
         .{ .response = .{ .id = 16, .outcome = .{ .result = .switch_session } } },
+        .{ .response = .{ .id = 17, .outcome = .{ .result = .{ .status = .{
+            .id = "20260102T030405-0123abcd",
+            .cwd = "/work dir",
+            .preview = tricky,
+            .status = .{ .run = .{ .started_ms = 1_794_000_000_000 }, .blocked = .permission },
+        } } } } },
         .{ .response = .{ .id = 20, .outcome = .{ .result = .run_action } } },
         .{ .response = .{ .id = 3, .outcome = .{ .err = .{ .code = .already_attached } } } },
         .{ .response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy, .message = tricky } } } },
@@ -803,6 +811,7 @@ test "every request is one line and reads back as the same request" {
             .method = .{ .sandbox_run = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } },
         },
         .{ .id = 21, .method = .{ .change_dir = "../work dir" } },
+        .{ .id = 22, .method = .status },
         .{ .id = std.math.maxInt(protocol.RequestId), .method = .{ .interrupt = "" } },
     };
     for (requests) |request| {
@@ -831,7 +840,7 @@ test "every request is one line and reads back as the same request" {
             .dialog_reply => |reply| try testing.expectEqualDeep(request.method.dialog_reply, reply),
             .list_sessions => |params| try testing.expectEqual(request.method.list_sessions.all, params.all),
             .set_thinking => |selected| try testing.expectEqualDeep(request.method.set_thinking, selected),
-            .detach, .new_session, .restart, .stop => {},
+            .detach, .new_session, .restart, .status, .stop => {},
         }
     }
 }
