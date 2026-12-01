@@ -3320,6 +3320,64 @@ test "clients that subscribe to different agents each get their own transcript" 
     try testing.expectEqual(.unknown_agent, codes[1]);
 }
 
+test "a subagent's messages sent on the loop task reach its subscriber" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var kinds: tools.agent.Agents = .{};
+    var continuer: Continuer = .{ .left = .init(1), .agent = session_id ++ "/1" };
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(kinds.tool());
+    try builder.register(.{ .name = "echo", .description = "echo", .parameters_json = "{}", .execute = echoTool });
+    try builder.hook(continuer.hook());
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.session_id = session_id;
+    options.session_dir = tmp.dir;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"look\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("sub-call", "echo", "{\"text\":\"hi\"}")},
+            .finish = .tool_calls,
+            .hold = true,
+            .prompt = "look",
+        },
+        .{ .text = &.{"first"}, .prompt = "look" },
+        .{ .text = &.{"second"}, .prompt = "look" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    var sub: EventLog = .{};
+    defer sub.deinit();
+    try harness.run("go");
+    try harness.log.waitFor(.agent_start, 1);
+    try harness.sendFrom(sub.sink(), .{ .subscribe = try testing.allocator.dupe(u8, session_id ++ "/1") });
+    try sub.waitFor(.replay_end, 1);
+
+    harness.script.release();
+    try sub.waitFor(.subscription_end, 1);
+    try harness.log.waitForRunEnds(2);
+
+    // Subagent's subscriber gets tool_start and tool_result sent while Loop holds its Session,
+    // plus the before_run_end continuation prompt ("again").
+    try testing.expectEqual(1, sub.count(.tool_start));
+    try testing.expectEqual(1, sub.count(.tool_result));
+    try testing.expectEqual(2, sub.count(.user_message));
+    // Root's subscriber does not get the subagent's continuation prompt.
+    try testing.expectEqual(0, harness.log.count(.user_message));
+}
+
 test "a new session ends the subscription of each subscriber" {
     var watcher: EventLog = .{ .skip = helpers.isState };
     defer watcher.deinit();
@@ -8304,10 +8362,10 @@ test "allocation failure during a run leaks nothing" {
         const core = Core.init(gpa, testing.io, options) catch continue;
         defer core.deinit();
 
-        core.out = log.sink();
         const prompt = gpa.dupe(u8, "go") catch continue;
         // The loop never starts, so the root session stays with the core.
         const root = &core.tree.root;
+        root.out = log.sink();
         root.addPrompt(prompt, 0) catch continue;
         driveRun(root) catch |err| {
             try testing.expectEqual(error.OutOfMemory, err);

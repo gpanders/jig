@@ -297,7 +297,7 @@ pub fn chosen(self: *Session) Core.Chosen {
 
 /// Sends `message` toward clients and takes ownership of it.
 pub fn send(self: *const Session, message: protocol.Message) void {
-    const out = self.out orelse self.core.out;
+    const out = self.out.?;
     if (!out.send(message)) message.deinit(self.core.gpa);
 }
 

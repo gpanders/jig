@@ -691,6 +691,7 @@ const Reported = struct {
 
 /// One agent of the tree: its session, lifecycle state machine, and display state.
 pub const Node = struct {
+    loop: *Loop,
     /// Null while a worker holds the session.
     session: ?*Session,
     machine: Agent = .{},
@@ -755,6 +756,30 @@ pub const Node = struct {
             .name = self.name,
             .title = self.title,
         };
+    }
+
+    /// Sink used while the loop task holds `self.session`.
+    fn directSink(self: *Node) ClientSink {
+        return .{ .ctx = self, .sendFn = sendDirect };
+    }
+
+    /// Sink used while a worker task holds `self.session`.
+    fn workerSink(self: *Node) ClientSink {
+        return .{ .ctx = self, .sendFn = sendWorker };
+    }
+
+    fn sendDirect(ctx: *anyopaque, message: protocol.Message) bool {
+        const self: *Node = @ptrCast(@alignCast(ctx));
+        self.loop.received(self, message);
+        return true;
+    }
+
+    fn sendWorker(ctx: *anyopaque, message: protocol.Message) bool {
+        const self: *Node = @ptrCast(@alignCast(ctx));
+        const core = self.loop.core;
+        const event: AgentMessage = .{ .agent = self, .message = message };
+        core.events.putUncancelable(core.io, .{ .agent_message = event }) catch unreachable;
+        return true;
     }
 };
 
@@ -937,17 +962,19 @@ const Dialogs = struct {
 
 pub fn main(core: *Core, root: *Session) void {
     var buffer: [Core.max_queued][]const u8 = undefined;
+    var self: Loop = .{
+        .core = core,
+        .problems = .{ .items = core.problems },
+    };
     var root_agent: Node = .{
+        .loop = &self,
         .session = root,
         .machine = .{ .max_retries = core.retry.max_retries },
         .id = root.id,
         .abort = &root.abort,
         .queued = .initBuffer(&buffer),
     };
-    var self: Loop = .{
-        .core = core,
-        .problems = .{ .items = core.problems },
-    };
+    root.out = root_agent.directSink();
     self.agents.init(core.gpa, &root_agent);
     defer self.agents.deinit();
     defer self.problems.deinit();
@@ -1001,12 +1028,12 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .run => |answered| {
                 self.workers.ended();
-                self.restore(answered.returned);
+                restore(answered.returned);
                 self.workerAnswered(answered.returned.agent, answered.event);
             },
             .batch => |returned| {
                 self.workers.ended();
-                self.restore(returned);
+                restore(returned);
                 self.workerAnswered(returned.agent, stepEnded(returned.agent));
             },
             .spawn => |spawn| self.startChild(spawn),
@@ -2181,6 +2208,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     const id = session.id;
     const parent = if (session.caller) |caller| self.agentWith(caller).? else self.rootAgent();
     child.* = .{
+        .loop = self,
         .session = session,
         .machine = .{ .max_retries = core.retry.max_retries },
         .id = id,
@@ -2191,6 +2219,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         .parent = parent,
         .journal = session.journal,
     };
+    session.out = child.directSink();
     const added = wire.own(protocol.Agent, core.gpa, child.describe()) catch {
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
@@ -2351,7 +2380,6 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     self.calls.endRun(self.core.gpa, agent);
     if (agent.session) |session| {
         if (session.run_context != null) session.release();
-        session.out = null;
     }
     self.setActivityText(agent, null);
     self.setRetryText(agent, null);
@@ -2390,10 +2418,10 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
         },
         .show_prompts => {
             agent.hook_prompts.time = self.clock();
-            if (reachesUis(agent, .user_message)) for (agent.hook_prompts.items()) |prompt| {
+            for (agent.hook_prompts.items()) |prompt| {
                 const shown = core.gpa.dupe(u8, prompt) catch continue;
-                self.send(.{ .user_message = .{ .text = shown, .time = agent.hook_prompts.time } });
-            };
+                self.received(agent, .{ .user_message = .{ .text = shown, .time = agent.hook_prompts.time } });
+            }
         },
         .take_input => {
             const hook_prompts = agent.hook_prompts;
@@ -2403,7 +2431,6 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
             if (session.run_context == null) {
                 session.run_context = .{ .waited = null, .prompt_arena = .init(core.gpa) };
             }
-            session.out = self.ownSink();
             if (agent.machine.out_of_memory) {
                 for (hook_prompts.items()) |prompt| core.gpa.free(prompt);
                 return .out_of_memory;
@@ -2482,7 +2509,6 @@ fn executeRun(
         .add_events => self.addEvents(agent) catch return self.runOutOfMemory(agent, remaining),
         .end => {
             agent.session.?.release();
-            agent.session.?.out = null;
             agent.streaming.clear(self.core.gpa);
         },
         else => {
@@ -2511,7 +2537,7 @@ fn runCommand(self: *Loop, agent: *Node, command: Run.Command) ?Run.Event {
     const io = self.core.io;
     const session = handOff(agent);
     self.workers.start(io, worker, .{ agent, session, command }) catch {
-        self.restore(.{ .agent = agent, .session = session });
+        restore(.{ .agent = agent, .session = session });
         session.notify(.err, "no task is free to run the request");
         return .out_of_memory;
     };
@@ -2523,54 +2549,30 @@ fn runCommand(self: *Loop, agent: *Node, command: Run.Command) ?Run.Event {
 fn handOff(agent: *Node) *Session {
     const session = agent.session.?;
     agent.session = null;
-    // The loop's sink is for the loop's task. The worker gives the session its own.
-    session.out = null;
+    session.out = agent.workerSink();
     return session;
 }
 
-fn restore(self: *Loop, returned: Returned) void {
+fn restore(returned: Returned) void {
     assert(returned.agent.session == null);
-    returned.session.out = self.ownSink();
+    returned.session.out = returned.agent.directSink();
     returned.agent.session = returned.session;
 }
 
-/// Tags each message that a worker's session sends with its agent.
-const Post = struct {
-    core: *Core,
-    agent: *Node,
-
-    fn sink(self: *Post) ClientSink {
-        return .{ .ctx = self, .sendFn = tagged };
-    }
-
-    fn tagged(ctx: *anyopaque, message: protocol.Message) bool {
-        const self: *Post = @ptrCast(@alignCast(ctx));
-        const event: AgentMessage = .{ .agent = self.agent, .message = message };
-        self.core.events.putUncancelable(self.core.io, .{ .agent_message = event }) catch unreachable;
-        return true;
-    }
-};
-
 fn worker(agent: *Node, session: *Session, command: Run.Command) void {
     const core = session.core;
-    var post: Post = .{ .core = core, .agent = agent };
-    session.out = post.sink();
     const event: Run.Event = if (session.execute(command)) |answered|
         answered.?
     else |err| switch (err) {
         error.OutOfMemory => .out_of_memory,
     };
-    session.out = null;
     const answered: Answer = .{ .returned = .{ .agent = agent, .session = session }, .event = event };
     core.events.putUncancelable(core.io, .{ .run = answered }) catch unreachable;
 }
 
 fn workBatch(agent: *Node, session: *Session) void {
     const core = session.core;
-    var post: Post = .{ .core = core, .agent = agent };
-    session.out = post.sink();
     session.runStep(&session.batch.?);
-    session.out = null;
     const returned: Returned = .{ .agent = agent, .session = session };
     core.events.putUncancelable(core.io, .{ .batch = returned }) catch unreachable;
 }
@@ -2655,7 +2657,7 @@ fn startStep(self: *Loop, agent: *Node) ?Run.Event {
     }
     _ = handOff(agent);
     self.workers.start(core.io, workBatch, .{ agent, session }) catch {
-        self.restore(.{ .agent = agent, .session = session });
+        restore(.{ .agent = agent, .session = session });
         batch.answer(switch (batch.step) {
             .check, .run => "not run: no task is free to run the call",
             .change => "the result is withheld: no task is free to run the hooks",
@@ -2719,7 +2721,6 @@ fn compacted(self: *Loop, event: Run.Event) void {
         self.sendNotice(.interrupted, "interrupted");
     }
     root.session.?.release();
-    root.session.?.out = null;
     root.streaming.clear(self.core.gpa);
     self.stopActivity(root);
     if (aborted or oom) {
@@ -2742,17 +2743,6 @@ fn checkModelAgain(self: *Loop) void {
         self.advanceAgentOnly(agent, .{ .run = .{ .model = agent.session.?.checkModel() } });
     }
     self.applyTreeChanges();
-}
-
-fn ownSink(self: *Loop) ClientSink {
-    return .{ .ctx = self, .sendFn = sendOwn };
-}
-
-fn sendOwn(ctx: *anyopaque, message: protocol.Message) bool {
-    const self: *Loop = @ptrCast(@alignCast(ctx));
-    self.observe(message);
-    self.send(message);
-    return true;
 }
 
 /// The current time in Unix milliseconds.
@@ -3341,6 +3331,7 @@ fn resetSession(
             .tree = core.tree,
         };
         root.useFile(journal);
+        root.out = root_agent.directSink();
         root_agent.id = root.id;
     }
     core.tree.resetUsage(used, last_request);
@@ -3470,7 +3461,7 @@ const testing = std.testing;
 var test_abort: Latch = .{};
 
 test "the root takes no heap memory" {
-    var root_agent: Node = .{ .session = null, .id = "", .abort = &test_abort };
+    var root_agent: Node = .{ .loop = undefined, .session = null, .id = "", .abort = &test_abort };
     var agents: Agents = undefined;
     agents.init(testing.failing_allocator, &root_agent);
     defer agents.deinit();
@@ -3478,7 +3469,7 @@ test "the root takes no heap memory" {
 }
 
 test "agents keep the order that they started in when some are removed" {
-    var nodes: [20]Node = @splat(.{ .session = null, .id = "", .abort = &test_abort });
+    var nodes: [20]Node = @splat(.{ .loop = undefined, .session = null, .id = "", .abort = &test_abort });
     var agents: Agents = undefined;
     agents.init(testing.allocator, &nodes[0]);
     defer agents.deinit();
@@ -3495,7 +3486,7 @@ test "agents keep the order that they started in when some are removed" {
 }
 
 test "a full inline list reports running out of memory" {
-    var nodes: [9]Node = @splat(.{ .session = null, .id = "", .abort = &test_abort });
+    var nodes: [9]Node = @splat(.{ .loop = undefined, .session = null, .id = "", .abort = &test_abort });
     var agents: Agents = undefined;
     agents.init(testing.failing_allocator, &nodes[0]);
     defer agents.deinit();
