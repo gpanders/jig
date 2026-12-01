@@ -464,7 +464,7 @@ fn isRetryableCode(code: i64) bool {
 }
 
 fn retryAfter(head: http_client.ResponseHead) ?u64 {
-    if (!isRetryableStatus(head.status)) return null;
+    if (head.status != .too_many_requests and head.status != .service_unavailable) return null;
     var seconds: ?u64 = null;
     var headers = head.iterateHeaders();
     while (headers.next()) |header| {
@@ -1774,9 +1774,11 @@ test "an invalid response head fails without a retry" {
     try testing.expectEqual(@as(usize, 1), requests);
 }
 
-test "retryAfter parses numeric Retry-After only on retryable statuses" {
+test "retryAfter parses numeric Retry-After only on 429 and 503" {
     inline for (.{
         "400 Bad Request\r\nRetry-After: 0",
+        "502 Bad Gateway\r\nRetry-After: 60",
+        "504 Gateway Timeout\r\nRetry-After: 60",
         "429 Limited",
         "429 Limited\r\nRetry-After: 1_0",
         "429 Limited\r\nRetry-After: -1",
@@ -1787,6 +1789,7 @@ test "retryAfter parses numeric Retry-After only on retryable statuses" {
         try testing.expectEqual(null, retryAfter(try .parse("HTTP/1.1 " ++ head ++ "\r\n\r\n")));
     }
     try testing.expectEqual(@as(?u64, 5), retryAfter(try .parse("HTTP/1.1 503 Busy\r\nRetry-After: 5\r\n\r\n")));
+    try testing.expectEqual(@as(?u64, 10), retryAfter(try .parse("HTTP/1.1 429 Limited\r\nRetry-After: 10\r\n\r\n")));
 }
 
 test "HTTP 429 reports retryable diagnostics and numeric Retry-After without sleeping" {

@@ -364,7 +364,7 @@ pub const Core = struct {
         /// Cap on exponential backoff delay.
         max_delay_ms: u64 = 30_000,
         /// Maximum server `Retry-After` delay in milliseconds. Longer waits fail immediately.
-        max_retry_after_ms: u64 = 60_000,
+        max_retry_after_ms: u64 = 15_000,
         /// Whether to apply +/-25% jitter to exponential backoff delays.
         jitter: bool = true,
 
@@ -11239,6 +11239,10 @@ test "RetryPolicy computes exponential backoff, honors Retry-After and enforces 
     try testing.expectEqual(@as(?u64, 5_000), fixed.delayMs(1, 5_000, testing.io));
     try testing.expectEqual(@as(?u64, null), fixed.delayMs(1, 61_000, testing.io));
 
+    const defaults: Core.RetryPolicy = .{};
+    try testing.expectEqual(@as(?u64, 15_000), defaults.delayMs(1, 15_000, testing.io));
+    try testing.expectEqual(@as(?u64, null), defaults.delayMs(1, 60_000, testing.io));
+
     const jittered: Core.RetryPolicy = .{
         .max_retries = 3,
         .base_delay_ms = 1_000,
@@ -11311,8 +11315,8 @@ test "retryable failure stops immediately when Retry-After exceeds cap or retrie
         .{
             .fail = error.Provider,
             .retryable = true,
-            .retry_after_ms = 120_000,
-            .detail = "HTTP 429 (retry after 120s): slow down",
+            .retry_after_ms = 60_000,
+            .detail = "HTTP 429 (retry after 60s): slow down",
         },
         .{ .text = &.{"unreachable"} },
     });
