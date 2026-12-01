@@ -3,6 +3,7 @@
 const std = @import("std");
 const protocol = @import("../protocol.zig");
 const ui_content = @import("../ui/content.zig");
+const syntax = @import("syntax.zig");
 const body_view = @import("view/body.zig");
 
 pub const State = enum { running, ok, failed };
@@ -20,6 +21,7 @@ pub const ToolResult = struct {
     /// The arguments as MIME-bundled parts, and their pre-rendered TUI block.
     call_body: protocol.Body = &.{},
     call_expanded: protocol.Block = .{},
+    call_tokens: []const ?syntax.Kind = &.{},
     summary: protocol.Block = .{},
     /// When the call started to run, in Unix milliseconds. Null until it starts.
     started_ms: ?i64 = null,
@@ -31,6 +33,7 @@ pub const ToolResult = struct {
     /// The result as MIME-bundled parts, and its pre-rendered TUI block.
     body: protocol.Body = &.{},
     expanded: protocol.Block = .{},
+    tokens: []const ?syntax.Kind = &.{},
     /// Whether the user opened the call to see its expanded result.
     open: bool = false,
     /// Whether the group of calls that this call heads is open.
@@ -93,6 +96,8 @@ pub const Transcript = struct {
     /// Events and notices that came while the text at the end grew. They
     /// show when the next item starts or the run ends, so a reply is not cut.
     held: std.ArrayList(Item) = .empty,
+    /// Optional syntax highlighter owned by the TUI.
+    languages: ?*syntax.Languages = null,
     /// The time of the latest `reply_start`, in Unix milliseconds. The
     /// reply's text and thinking items get it.
     reply_time: i64 = 0,
@@ -150,18 +155,20 @@ pub const Transcript = struct {
             .stream_discard => |discard| self.discardStream(discard.text, discard.thinking),
             .tool_call => |call| {
                 self.release();
-                const call_expanded = body_view.render(self.gpa, call.body) catch protocol.Block{};
+                const rendered = body_view.render(self.gpa, self.languages, call.body) catch body_view.Rendered{};
+                self.drainSyntaxNotice();
                 self.items.insert(self.gpa, self.placeOf(call.parent), .{ .tool = .{
                     .id = call.id,
                     .parent = call.parent,
                     .name = call.name,
                     .call = call.summary,
                     .call_body = call.body,
-                    .call_expanded = call_expanded,
+                    .call_expanded = rendered.block,
+                    .call_tokens = rendered.tokens,
                     .open = self.tools == .expanded,
                     .scroll = std.math.maxInt(u32),
                 } }) catch {
-                    call_expanded.deinit(self.gpa);
+                    rendered.deinit(self.gpa);
                     event.deinit(self.gpa);
                 };
             },
@@ -193,11 +200,15 @@ pub const Transcript = struct {
                 tool.summary.deinit(self.gpa);
                 ui_content.deinitBody(self.gpa, tool.body);
                 tool.expanded.deinit(self.gpa);
+                if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
                 tool.state = if (result.is_error) .failed else .ok;
                 tool.ended_ms = result.time;
                 tool.summary = result.summary;
                 tool.body = result.body;
-                tool.expanded = body_view.render(self.gpa, result.body) catch protocol.Block{};
+                const rendered = body_view.render(self.gpa, self.languages, result.body) catch body_view.Rendered{};
+                self.drainSyntaxNotice();
+                tool.expanded = rendered.block;
+                tool.tokens = rendered.tokens;
             },
             .event => |happened| self.addAside(.{ .event = .{ .source = happened.source, .text = happened.text } }),
             .notice => |notice| self.addAside(.{ .notice = notice }),
@@ -262,6 +273,12 @@ pub const Transcript = struct {
             }
         }
         return false;
+    }
+
+    fn drainSyntaxNotice(self: *Transcript) void {
+        const langs = self.languages orelse return;
+        const msg = langs.takeNotice() orelse return;
+        self.addAside(.{ .notice = .{ .kind = .info, .text = msg } });
     }
 
     /// Number of direct nested calls under the tool call at `index`.
@@ -587,9 +604,11 @@ pub const Transcript = struct {
                     tool.call.deinit(gpa);
                     ui_content.deinitBody(gpa, tool.call_body);
                     tool.call_expanded.deinit(gpa);
+                    if (tool.call_tokens.len > 0) gpa.free(tool.call_tokens);
                     tool.summary.deinit(gpa);
                     ui_content.deinitBody(gpa, tool.body);
                     tool.expanded.deinit(gpa);
+                    if (tool.tokens.len > 0) gpa.free(tool.tokens);
                     gpa.free(tool.output.allocatedSlice());
                 },
                 .notice => |notice| gpa.free(notice.text),

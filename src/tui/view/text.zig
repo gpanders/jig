@@ -8,6 +8,7 @@ const vxfw = vaxis.vxfw;
 
 const content = @import("../../ui/content.zig");
 const Block = content.Block;
+const syntax = @import("../syntax.zig");
 const Theme = @import("theme.zig").Theme;
 const themes = @import("theme.zig");
 const selections = @import("selection.zig");
@@ -17,16 +18,31 @@ const cellAt = @import("testing.zig").cellAt;
 
 /// The look of a styled span in a theme.
 pub fn styleOf(theme: *const Theme, style: content.Style) vaxis.Style {
-    var out = theme.role(style.role);
+    return styleOfToken(theme, style, null);
+}
+
+/// The look of a styled span with an optional syntax highlight token kind.
+pub fn styleOfToken(theme: *const Theme, style: content.Style, token: ?syntax.Kind) vaxis.Style {
+    var out = if (token) |kind| theme.syntaxStyle(kind) else theme.role(style.role);
     out.bold = out.bold or style.bold;
     out.italic = out.italic or style.italic;
     return out;
 }
 
 pub fn segmentsOf(arena: std.mem.Allocator, block: Block, theme: *const Theme) std.mem.Allocator.Error![]vaxis.Segment {
+    return segmentsOfTokens(arena, block, &.{}, theme);
+}
+
+fn segmentsOfTokens(
+    arena: std.mem.Allocator,
+    block: Block,
+    tokens: []const ?syntax.Kind,
+    theme: *const Theme,
+) std.mem.Allocator.Error![]vaxis.Segment {
     const segments = try arena.alloc(vaxis.Segment, block.runs.len);
-    for (block.runs, segments) |run, *segment| {
-        segment.* = .{ .text = block.slice(run), .style = styleOf(theme, run.style) };
+    for (block.runs, segments, 0..) |run, *segment, idx| {
+        const token = if (idx < tokens.len) tokens[idx] else null;
+        segment.* = .{ .text = block.slice(run), .style = styleOfToken(theme, run.style, token) };
     }
     return segments;
 }
@@ -39,10 +55,20 @@ pub fn layout(
     block: Block,
     theme: *const Theme,
 ) std.mem.Allocator.Error!?vxfw.Widget {
+    return layoutStyled(arena, block, &.{}, theme);
+}
+
+/// Like `layout`, applying optional per-run syntax highlight kinds when `tokens` is non-empty.
+pub fn layoutStyled(
+    arena: std.mem.Allocator,
+    block: Block,
+    tokens: []const ?syntax.Kind,
+    theme: *const Theme,
+) std.mem.Allocator.Error!?vxfw.Widget {
     if (block.runs.len == 0) {
         return null;
     }
-    const segments = try segmentsOf(arena, block, theme);
+    const segments = try segmentsOfTokens(arena, block, tokens, theme);
     for (block.runs) |run| {
         if (run.style.prefix) break;
     } else {
@@ -543,4 +569,26 @@ test "linkSegments links http and https URLs while trimming trailing punctuation
     try testing.expectEqualStrings("https://example.com", repeated[1].link.uri);
     try testing.expectEqualStrings("https://example.com", repeated[3].link.uri);
     try testing.expect(!std.mem.eql(u8, repeated[1].link.params, repeated[3].link.params));
+}
+
+test "layoutStyled colors syntax tokens with theme.syntax while keeping prefixes muted" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const block = try Block.init(arena, &.{
+        .{ .text = "1  ", .style = .{ .role = .muted, .prefix = true } },
+        .{ .text = "local", .style = .{} },
+        .{ .text = " ", .style = .{} },
+        .{ .text = "\"hi\"", .style = .{} },
+    });
+    const tokens = [_]?syntax.Kind{ null, .keyword, null, .string };
+    const widget = (try layoutStyled(arena, block, &tokens, &themes.default)) orelse return error.TestUnexpectedResult;
+
+    vxfw.DrawContext.init(.wcwidth);
+    const surface = try widget.draw(context(arena));
+
+    try testing.expectEqual(themes.default.role(.muted), cellAt(surface, 0, 0).?.style);
+    try testing.expectEqual(themes.default.syntaxStyle(.keyword), cellAt(surface, 3, 0).?.style);
+    try testing.expectEqual(themes.default.syntaxStyle(.string), cellAt(surface, 9, 0).?.style);
 }

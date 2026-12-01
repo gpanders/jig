@@ -157,16 +157,22 @@ const Body = struct {
     ) std.mem.Allocator.Error!void {
         if (part != .result) {
             if (tool.call_expanded.runs.len > 0) {
-                if (try view_text.layout(arena, tool.call_expanded, theme)) |call| try out.append(arena, call);
+                if (try view_text.layoutStyled(
+                    arena,
+                    tool.call_expanded,
+                    tool.call_tokens,
+                    theme,
+                )) |call| try out.append(arena, call);
             } else if (longCall(tool)) {
                 // The row shows only the first line of a long call.
                 if (try view_text.layout(arena, tool.call, theme)) |call| try out.append(arena, call);
             }
         }
         if (part != .call) {
-            if (try view_text.layout(
+            if (try view_text.layoutStyled(
                 arena,
                 try shownResult(arena, tool),
+                if (tool.streams()) &.{} else tool.tokens,
                 theme,
             )) |expanded| try out.append(arena, expanded);
         }

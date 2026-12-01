@@ -13,6 +13,7 @@ const models = @import("../models.zig");
 const chrome = @import("chrome.zig");
 const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
+const syntax = @import("syntax.zig");
 const View = @import("view/root.zig").View;
 const view_theme = @import("view/theme.zig");
 const row_view = @import("view/row.zig");
@@ -332,6 +333,7 @@ fn keyOf(text: []const u8) vaxis.Key {
 pub const Tui = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
+    languages: syntax.Languages,
     transcript: transcripts.Transcript,
     editor: editors.Editor,
     /// Prompts that wait to run, in queue order.
@@ -433,10 +435,13 @@ pub const Tui = struct {
 
     /// Allocates the TUI with `gpa`. `deinit` frees it.
     pub fn init(gpa: std.mem.Allocator, io: std.Io) !*Tui {
+        var languages = try initLanguages(gpa, io);
+        errdefer languages.deinit();
         const self = try gpa.create(Tui);
         self.* = .{
             .io = io,
             .gpa = gpa,
+            .languages = languages,
             .transcript = .init(gpa),
             .editor = .init(gpa),
             .view = .init(gpa, io),
@@ -459,7 +464,20 @@ pub const Tui = struct {
             .loop = .init(io, undefined, undefined),
             .pending = .initBuffer(&self.pending_buffer),
         };
+        self.transcript.languages = &self.languages;
         return self;
+    }
+
+    fn initLanguages(gpa: std.mem.Allocator, io: std.Io) std.mem.Allocator.Error!syntax.Languages {
+        var arena_state: std.heap.ArenaAllocator = .init(gpa);
+        defer arena_state.deinit();
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.process.executablePath(io, &exe_buf)) |len| {
+            if (try syntax.Languages.defaultDir(arena_state.allocator(), io, exe_buf[0..len])) |dir| {
+                return syntax.Languages.init(gpa, io, &.{dir});
+            }
+        } else |_| {}
+        return syntax.Languages.init(gpa, io, &.{});
     }
 
     pub const Outcome = enum {
@@ -504,6 +522,7 @@ pub const Tui = struct {
         if (self.ended_notice) |text| self.gpa.free(text);
         if (self.end_reason) |text| self.gpa.free(text);
         self.transcript.deinit();
+        self.languages.deinit();
         if (self.session) |session| {
             session.deinit(self.gpa);
         }

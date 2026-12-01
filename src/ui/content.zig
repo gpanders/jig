@@ -648,20 +648,21 @@ pub fn segmentsBody(
     return arena.dupe(Part, &.{part});
 }
 
-/// Splits `source` into numbered `Code.Line` entries starting at `first_line`.
+/// Splits `source` into `Code.Line` entries, numbered from `first_line` when non-null.
 pub fn codeLines(
     arena: std.mem.Allocator,
     source: []const u8,
-    first_line: u32,
+    first_line: ?u32,
 ) std.mem.Allocator.Error![]const Code.Line {
     if (source.len == 0) return &.{};
     const clean = try normalizeText(arena, source);
     const trimmed = std.mem.cutSuffix(u8, clean, "\n") orelse clean;
     var list: std.ArrayList(Code.Line) = .empty;
     var it = std.mem.splitScalar(u8, trimmed, '\n');
-    var line_no: u32 = first_line;
-    while (it.next()) |line| : (line_no +|= 1) {
+    var line_no: ?u32 = first_line;
+    while (it.next()) |line| {
         try list.append(arena, .{ .number = line_no, .text = line });
+        if (line_no) |n| line_no = n +| 1;
     }
     return list.items;
 }

@@ -5,10 +5,13 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 
 const Role = @import("../../ui/content.zig").Role;
+const syntax = @import("../syntax.zig");
 
 pub const Theme = struct {
     /// The style of each role that content can have.
     roles: std.EnumArray(Role, vaxis.Style),
+    /// The style of each syntax highlight token kind.
+    syntax: std.EnumArray(syntax.Kind, vaxis.Style),
     /// The text of a prompt of the user.
     user: vaxis.Style,
     /// The dot that marks a prompt of the user.
@@ -53,6 +56,10 @@ pub const Theme = struct {
     pub fn role(self: *const Theme, which: Role) vaxis.Style {
         return self.roles.get(which);
     }
+
+    pub fn syntaxStyle(self: *const Theme, kind: syntax.Kind) vaxis.Style {
+        return self.syntax.get(kind);
+    }
 };
 
 fn color(index: u8) vaxis.Color {
@@ -84,6 +91,16 @@ pub const default: Theme = .{
         .warning = .{ .fg = color(3) },
         .err = .{ .fg = color(1) },
         .hint = .{ .fg = color(8) },
+    }),
+    .syntax = .init(.{
+        .keyword = .{ .fg = color(5) },
+        .string = .{ .fg = color(2) },
+        .comment = .{ .dim = true },
+        .number = .{ .fg = color(6) },
+        .type = .{ .fg = color(3) },
+        .function = .{ .fg = color(4) },
+        .operator = .{},
+        .punctuation = .{},
     }),
     .user = .{},
     .user_mark = .{ .fg = color(3) },
