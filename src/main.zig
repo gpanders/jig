@@ -643,6 +643,16 @@ fn chooseFor(
     return core.choose(agent, model, level);
 }
 
+fn titleOf(ctx: *anyopaque, arena: std.mem.Allocator, agent: []const u8) []const u8 {
+    const core: *Core = @ptrCast(@alignCast(ctx));
+    return (core.titleOf(agent, arena) catch null) orelse "";
+}
+
+fn setTitleFor(ctx: *anyopaque, agent: []const u8, text: []const u8) extension.Host.Selector.TitleError!void {
+    const core: *Core = @ptrCast(@alignCast(ctx));
+    return core.setTitle(agent, text);
+}
+
 fn historyOf(
     ctx: *anyopaque,
     arena: std.mem.Allocator,
@@ -2189,7 +2199,13 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     if (options.host) |host| {
         host.sink = core.notifier();
         host.abort = &core.root.abort;
-        host.selector = .{ .ctx = core, .get = currentOf, .set = chooseFor };
+        host.selector = .{
+            .ctx = core,
+            .get = currentOf,
+            .set = chooseFor,
+            .title = titleOf,
+            .set_title = setTitleFor,
+        };
         host.history = .{ .ctx = core, .read = historyOf };
         host.jobs = &jobs;
         host.reporter = .{ .ctx = core, .fill = fillUsage };

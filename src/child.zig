@@ -1561,7 +1561,7 @@ test "built jig runs init.lua defaults, notices and hooks" {
         \\jig.agents.default = { model = "fake" }
         \\jig.providers["local"] = { url = "http://127.0.0.1:9/v1", models = { small = {} } }
         \\jig.notify("loaded")
-        \\jig.on("run_end", function(ctx) jig.notify(words.ended); ctx.select({ model = "local/small" }) end)
+        \\jig.on("run_end", function(ctx) jig.notify(words.ended); ctx.set("model", "local/small") end)
         \\jig.on("tool_call", function(_, call) return "no " .. call.name end)
         \\error("the rest is skipped")
     });

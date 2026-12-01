@@ -261,12 +261,16 @@ pub const Host = struct {
         return self.registered(name);
     }
 
-    /// Reads or updates the active model and thinking level. Safe from any task.
+    /// Reads or updates the active model, thinking level, and title. Safe from any task.
     pub const Selector = struct {
         ctx: *anyopaque,
         get: *const fn (ctx: *anyopaque, arena: Allocator) Current,
         /// Selects for the agent with the id `agent`.
         set: *const fn (ctx: *anyopaque, agent: []const u8, model: ?[]const u8, level: ?models.Level) Error!void,
+        /// Reads the title of `agent` (empty string when unset). Empty `agent` names the root.
+        title: ?*const fn (ctx: *anyopaque, arena: Allocator, agent: []const u8) []const u8 = null,
+        /// Sets the title of `agent` (empty string clears it). Empty `agent` names the root.
+        set_title: ?*const fn (ctx: *anyopaque, agent: []const u8, text: []const u8) TitleError!void = null,
 
         pub const Current = struct {
             /// `provider/name`, empty when no model is usable. Lives as long as the core.
@@ -278,6 +282,7 @@ pub const Host = struct {
         };
 
         pub const Error = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
+        pub const TitleError = error{ UnknownAgent, OutOfMemory };
     };
 
     /// Reads one branch of an agent's conversation history. Safe from any task.
@@ -2407,10 +2412,16 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     setString(state, "cwd", cwd);
     const session = run.session orelse "";
     if (session.len > 0) setString(state, "session", session);
+    const agent_id = run.agent_id orelse session;
+    const title = if (host.selector) |selector|
+        if (selector.title) |get_title| get_title(selector.ctx, @constCast(host).jobArena(), agent_id) else ""
+    else
+        "";
+    setString(state, "title", title);
     c.lua_pushlightuserdata(state, @constCast(host));
-    lua.pushString(state, run.agent_id orelse session);
-    c.lua_pushcclosure(state, ctxSelect, 2);
-    c.lua_setfield(state, -2, "select");
+    lua.pushString(state, agent_id);
+    c.lua_pushcclosure(state, ctxSet, 2);
+    c.lua_setfield(state, -2, "set");
 
     c.lua_pushlightuserdata(state, @constCast(host));
     if (run.agent != null) {
@@ -2445,37 +2456,51 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     }
 }
 
-/// `ctx.select({ model, thinking })`: selects for the agent of the ctx.
-fn ctxSelect(state_or_null: ?State) callconv(.c) c_int {
+/// `ctx.set(key, value)`: updates `"title"`, `"model"`, or `"thinking"` for the agent of the ctx.
+fn ctxSet(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
     const agent = lua.string(state, c.lua_upvalueindex(2)).?;
-    if (c.lua_type(state, 1) != c.LUA_TTABLE) lua.raise(state, "ctx.select takes a table", .{});
+    if (c.lua_type(state, 1) != c.LUA_TSTRING) lua.raise(state, "ctx.set: key must be a string", .{});
+    const key = lua.string(state, 1).?;
+    if (std.mem.eql(u8, key, "title")) {
+        const text: []const u8 = switch (c.lua_type(state, 2)) {
+            c.LUA_TNIL, c.LUA_TNONE => "",
+            c.LUA_TSTRING => lua.string(state, 2).?,
+            else => lua.raise(state, "ctx.set: title must be a string or nil", .{}),
+        };
+        const selector = host.selector orelse return 0;
+        const set_title = selector.set_title orelse return 0;
+        set_title(selector.ctx, agent, text) catch |err| switch (err) {
+            error.UnknownAgent => return 0,
+            error.OutOfMemory => outOfMemory(state),
+        };
+        return 0;
+    }
     var model: ?[]const u8 = null;
-    switch (c.lua_getfield(state, 1, "model")) {
-        c.LUA_TNIL => {},
-        c.LUA_TSTRING => model = lua.string(state, -1).?,
-        else => lua.raise(state, "ctx.select: model must be a string", .{}),
-    }
     var level: ?models.Level = null;
-    switch (c.lua_getfield(state, 1, "thinking")) {
-        c.LUA_TNIL => {},
-        else => level = std.meta.stringToEnum(models.Level, lua.string(state, -1) orelse "") orelse
-            lua.raise(state, "ctx.select: thinking must be one of off, low, medium, high, max", .{}),
+    if (std.mem.eql(u8, key, "model")) {
+        if (c.lua_type(state, 2) != c.LUA_TSTRING) lua.raise(state, "ctx.set: model must be a string", .{});
+        model = lua.string(state, 2).?;
+    } else if (std.mem.eql(u8, key, "thinking")) {
+        level = std.meta.stringToEnum(models.Level, lua.string(state, 2) orelse "") orelse
+            lua.raise(state, "ctx.set: thinking must be one of off, low, medium, high, max", .{});
+    } else {
+        lua.raise(state, "ctx.set: unknown key {s}; expected title, model, or thinking", .{key});
     }
-    const selector = host.selector orelse lua.raise(state, "ctx.select: no session runs", .{});
+    const selector = host.selector orelse lua.raise(state, "ctx.set: no session runs", .{});
     selector.set(selector.ctx, agent, model, level) catch |err| {
         const name = model orelse "";
         switch (err) {
-            error.UnknownAgent => lua.raise(state, "ctx.select: the agent does not run any more", .{}),
-            error.UnknownModel => lua.raise(state, "ctx.select: unknown model {s}", .{name}),
+            error.UnknownAgent => lua.raise(state, "ctx.set: the agent does not run any more", .{}),
+            error.UnknownModel => lua.raise(state, "ctx.set: unknown model {s}", .{name}),
             error.AmbiguousModel => lua.raise(
                 state,
-                "ctx.select: the model {s} is in more than one provider; name it as provider/name",
+                "ctx.set: the model {s} is in more than one provider; name it as provider/name",
                 .{name},
             ),
-            error.ProviderUnavailable => lua.raise(state, "ctx.select: the provider of {s} is not available", .{name}),
-            error.NoModel => lua.raise(state, "ctx.select: no model can be used yet", .{}),
+            error.ProviderUnavailable => lua.raise(state, "ctx.set: the provider of {s} is not available", .{name}),
+            error.NoModel => lua.raise(state, "ctx.set: no model can be used yet", .{}),
         }
     };
     return 0;
@@ -7081,7 +7106,7 @@ test "jig.auth seeds core sources and lets Lua add or edit them" {
     try testing.expectEqual(null, refused.auth[0].command);
 }
 
-test "ctx.select selects for the agent of the ctx" {
+test "ctx.set updates title, model, and thinking for the agent and ctx.title reads it back" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -7089,6 +7114,8 @@ test "ctx.select selects for the agent of the ctx" {
         agent: std.ArrayList(u8) = .empty,
         model: std.ArrayList(u8) = .empty,
         level: ?models.Level = null,
+        title: std.ArrayList(u8) = .empty,
+        title_agent: std.ArrayList(u8) = .empty,
 
         const Self = @This();
 
@@ -7101,35 +7128,78 @@ test "ctx.select selects for the agent of the ctx" {
             if (model) |name| if (std.mem.eql(u8, name, "nope")) return error.UnknownModel;
             self.agent.clearRetainingCapacity();
             self.agent.appendSlice(testing.allocator, agent) catch unreachable;
-            self.model.clearRetainingCapacity();
-            self.model.appendSlice(testing.allocator, model orelse "") catch unreachable;
-            self.level = level;
+            if (model) |name| {
+                self.model.clearRetainingCapacity();
+                self.model.appendSlice(testing.allocator, name) catch unreachable;
+            }
+            if (level) |lvl| self.level = lvl;
+        }
+
+        fn getTitle(ctx: *anyopaque, _: Allocator, _: []const u8) []const u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            return self.title.items;
+        }
+
+        fn setTitle(ctx: *anyopaque, agent: []const u8, text: []const u8) Host.Selector.TitleError!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, agent, "ended")) return error.UnknownAgent;
+            self.title_agent.clearRetainingCapacity();
+            self.title_agent.appendSlice(testing.allocator, agent) catch unreachable;
+            self.title.clearRetainingCapacity();
+            self.title.appendSlice(testing.allocator, text) catch unreachable;
         }
     };
     var chooser: Chooser = .{};
     defer chooser.agent.deinit(testing.allocator);
     defer chooser.model.deinit(testing.allocator);
-    t.host.selector = .{ .ctx = &chooser, .get = Chooser.get, .set = Chooser.set };
+    defer chooser.title.deinit(testing.allocator);
+    defer chooser.title_agent.deinit(testing.allocator);
+    t.host.selector = .{
+        .ctx = &chooser,
+        .get = Chooser.get,
+        .set = Chooser.set,
+        .title = Chooser.getTitle,
+        .set_title = Chooser.setTitle,
+    };
     try t.loadClean(
         \\jig.tool { name = "pick", execute = function(ctx, args)
-        \\  ctx.select({ model = args.model, thinking = "low" })
-        \\  return ctx.model
+        \\  ctx.set("model", args.model)
+        \\  ctx.set("thinking", "low")
+        \\  if args.title ~= nil then ctx.set("title", args.title) end
+        \\  return ctx.model .. "|" .. ctx.title
         \\end }
-        \\jig.on("run_end", function(ctx) ctx.select({ thinking = "max" }) end)
+        \\jig.tool { name = "clear_title", execute = function(ctx)
+        \\  ctx.set("title", nil)
+        \\  return ctx.title
+        \\end }
+        \\jig.on("run_end", function(ctx) ctx.set("thinking", "max") end)
     );
     t.dir.metadata = .{ .agent_id = "call-1", .model = "cloud/big" };
-    try testing.expectEqualStrings("cloud/big", t.call("pick", "{\"model\":\"small\"}").text);
+    try testing.expectEqualStrings(
+        "cloud/big|",
+        t.call("pick", "{\"model\":\"small\",\"title\":\"Ship titles\"}").text,
+    );
     try testing.expectEqualStrings("call-1", chooser.agent.items);
     try testing.expectEqualStrings("small", chooser.model.items);
     try testing.expectEqual(.low, chooser.level);
+    try testing.expectEqualStrings("call-1", chooser.title_agent.items);
+    try testing.expectEqualStrings("Ship titles", chooser.title.items);
 
+    // Next callback reads the updated ctx.title and clearing with nil sets "".
+    try testing.expectEqualStrings("Ship titles", t.call("clear_title", "{}").text);
+    try testing.expectEqualStrings("", chooser.title.items);
+
+    // Setting title on an ended agent is a no-op.
+    t.dir.metadata = .{ .agent_id = "ended", .model = "cloud/big" };
+    try testing.expect(!t.call("clear_title", "{}").is_error);
+
+    t.dir.metadata = .{ .agent_id = "call-1", .model = "cloud/big" };
     const failed = t.call("pick", "{\"model\":\"nope\"}");
     try testing.expect(failed.is_error);
-    try testing.expect(std.mem.find(u8, failed.text, "ctx.select: unknown model nope") != null);
+    try testing.expect(std.mem.find(u8, failed.text, "ctx.set: unknown model nope") != null);
 
     t.made.runEnd(.{ .session = "s1" }, null, null);
     try testing.expectEqualStrings("s1", chooser.agent.items);
-    try testing.expectEqualStrings("", chooser.model.items);
     try testing.expectEqual(.max, chooser.level);
 }
 

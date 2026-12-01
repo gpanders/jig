@@ -55,7 +55,7 @@ If a requested model cannot be used, Jig reports the reason and uses the next so
 
 Thinking levels are `off`, `low`, `medium` (default), `high`, and `max`. If a model does not support the requested level, Jig selects the next higher supported level. If no higher level is supported, Jig selects the highest lower level. A model without thinking uses `off`.
 
-During a session, a callback reads the selection of its agent from `ctx.model` and `ctx.thinking`. It changes the selection with `ctx.select`. See [Callback context](tools-and-hooks.md#callback-context).
+During a session, a callback reads its agent's selection from `ctx.model` and `ctx.thinking`. It changes them with `ctx.set("model", ...)` and `ctx.set("thinking", ...)`. See [Callback context](tools-and-hooks.md#callback-context).
 
 ## Providers
 

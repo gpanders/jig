@@ -12,10 +12,11 @@ jig = {}
 ---@field fs table The functions of `jig.fs`, with relative paths that start at `cwd`.
 ---@field exec fun(argv: string[], options?: jig.ExecOptions): jig.ExecResult?, string? `jig.exec`, which runs in `cwd` by default and resolves a relative `options.cwd` from it.
 ---@field session? string Session ID of the agent that runs. Nil outside a run or without a session.
+---@field title string Current title of the agent, or `""` when unset. Outside a run, the root agent's title.
 ---@field model? string Active model as `provider/name` (selected model outside a run, or nil if none is usable).
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level for `model`, or nil if the model does not support thinking.
 ---@field agent? jig.AgentView The agent of the request, call or run, or nil outside an agent's run. Changes to the table have no effect.
----@field select fun(selection: jig.Selection) Selects for the next requests of the agent of this context, or of the root agent outside an agent's run. Does not change `model` or `thinking`.
+---@field set (fun(key: "title", value: string?)) | (fun(key: "model", value: string)) | (fun(key: "thinking", value: "off"|"low"|"medium"|"high"|"max")) Updates `"title"`, `"model"`, or `"thinking"` for the agent of this context, or the root agent outside a run. Does not change fields already read from `ctx`.
 ---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field emit fun(namespace: string, name: string, event?: table): table Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`.
@@ -65,10 +66,6 @@ jig = {}
 ---@field call_id? string Present on `tool_result` entries.
 ---@field images? jig.HistoryImage[] Present on `tool_result` entries that carry images.
 ---@field source? string Present on `event` entries.
-
----@class jig.Selection
----@field model? string `provider/name`, or the name alone when one provider has it.
----@field thinking? "off"|"low"|"medium"|"high"|"max" The level, or the nearest one that the model supports.
 
 ---@class jig.AgentView
 ---@field id string The agent's id: the session's id for the root, `<session id>/<number>` for a subagent.
