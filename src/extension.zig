@@ -7552,7 +7552,9 @@ test "example extensions load and run their tools and hooks" {
         "{\"command\":\"ls\",\"description\":\"List files\"}",
     )).?;
     try testing.expectEqualStrings("List files", try tools.content.plain(arena, described.summary));
-    try testing.expectEqualStrings("$ ls", described.body[0].bundle.segments().?.text);
+    const described_code = described.body[0].bundle.code().?;
+    try testing.expectEqualStrings("bash", described_code.language);
+    try testing.expectEqualStrings("ls", described_code.lines[0].text);
     try testing.expectEqualStrings(
         "ls",
         try tools.content.plain(arena, (try made.renderCall(arena, .{}, "bash", "{\"command\":\"ls\"}")).?.summary),
