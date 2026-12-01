@@ -157,6 +157,7 @@ const tui_actions = [_]TuiActionSpec{
     .{ .name = "page_down", .keys = &.{"pagedown"}, .hint = "Page down" },
     .{ .name = "new_session", .label = "New session", .description = "Start a fresh conversation" },
     .{ .name = "resume_session", .label = "Resume session", .description = "Switch to a saved session" },
+    .{ .name = "rename_session", .label = "Rename session", .description = "Set or clear the session title" },
     .{
         .name = "stop_agent",
         .label = "Stop agent",
@@ -515,6 +516,13 @@ pub const Tui = struct {
     /// Its queue is the one queue the TUI reads, also before `open`.
     loop: vaxis.Loop(Event),
     signal_resize: bool = false,
+    /// Whether the terminal's prior window title was pushed with XTWINOPS 22.
+    title_pushed: bool = false,
+    /// Last OSC 2 title written to the terminal. Owned.
+    window_title: ?[]u8 = null,
+
+    const push_title = "\x1b[22;2t";
+    const pop_title = "\x1b[23;2t";
 
     /// Allocates the TUI with `gpa`. `deinit` frees it.
     pub fn init(gpa: std.mem.Allocator, io: std.Io) !*Tui {
@@ -694,6 +702,7 @@ pub const Tui = struct {
         self.clearSessionChoices();
         if (self.switch_target) |target| target.deinit(self.gpa);
         self.clearAgentChoices();
+        if (self.window_title) |title| self.gpa.free(title);
         self.clearAgents();
         self.agents.deinit(self.gpa);
         if (self.available) |message| message.deinit(self.gpa);
@@ -721,6 +730,7 @@ pub const Tui = struct {
         self.opened = true;
         errdefer self.opened = false;
         try self.vx.enterAltScreen(writer);
+        try self.writePushTitle(writer);
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryTerminal(writer, .fromSeconds(1));
@@ -746,6 +756,7 @@ pub const Tui = struct {
         // ziglint-ignore: Z026
         self.vx.clearProgramStatus(writer, null) catch {};
         self.reported = null;
+        self.writePopTitle(writer);
         try self.vx.resetState(writer);
         try std.posix.tcsetattr(self.tty.fd.handle, .FLUSH, self.tty.termios);
         // ziglint-ignore: Z026
@@ -753,11 +764,13 @@ pub const Tui = struct {
 
         self.tty.termios = try vaxis.Tty.makeRaw(self.tty.fd.handle);
         try self.vx.enterAltScreen(writer);
+        try self.writePushTitle(writer);
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryTerminal(writer, .fromSeconds(1));
         // The shell, not jig, got the signals of a resize while jig was stopped.
         try self.resize(try self.tty.getWinsize());
+        try self.showChrome();
         self.vx.queueRefresh();
         self.dirty = true;
     }
@@ -773,15 +786,46 @@ pub const Tui = struct {
     pub fn close(self: *Tui) void {
         if (!self.opened) return;
         self.opened = false;
+        const writer = self.tty.writer();
         // ziglint-ignore: Z026
-        self.vx.clearProgramStatus(self.tty.writer(), null) catch {};
+        self.vx.clearProgramStatus(writer, null) catch {};
+        self.writePopTitle(writer);
         self.timers.stop();
         if (self.signal_resize) {
             self.loop.uninstallResizeHandler();
         }
         self.loop.stop();
-        self.vx.deinit(self.gpa, self.tty.writer());
+        self.vx.deinit(self.gpa, writer);
         self.tty.deinit();
+    }
+
+    fn writePushTitle(self: *Tui, writer: *std.Io.Writer) !void {
+        if (self.title_pushed) return;
+        try writer.writeAll(push_title);
+        try writer.flush();
+        self.title_pushed = true;
+    }
+
+    fn writePopTitle(self: *Tui, writer: *std.Io.Writer) void {
+        if (self.window_title) |old| {
+            self.gpa.free(old);
+            self.window_title = null;
+        }
+        if (!self.title_pushed) return;
+        self.title_pushed = false;
+        // ziglint-ignore: Z026
+        writer.writeAll(pop_title) catch {};
+        // ziglint-ignore: Z026
+        writer.flush() catch {};
+    }
+
+    fn writeWindowTitle(self: *Tui, arena: std.mem.Allocator, writer: *std.Io.Writer, status: ui_status.Status) !void {
+        const next = try chrome.expandTitle(arena, self.options.window_title, status) orelse return;
+        if (self.window_title) |prev| if (std.mem.eql(u8, prev, next)) return;
+        const copy = try self.gpa.dupe(u8, next);
+        if (self.window_title) |old| self.gpa.free(old);
+        self.window_title = copy;
+        try self.vx.setTitle(writer, copy);
     }
 
     /// Where the core sends its messages. Blocks while the queue of unread
@@ -1288,6 +1332,7 @@ pub const Tui = struct {
                     .actions,
                     .status,
                     .vars,
+                    .agent_update,
                     .replay_end,
                     => try self.showChrome(),
                     else => {},
@@ -1712,6 +1757,10 @@ pub const Tui = struct {
         }
         if (changes_at) |at| try self.armClock(at - status.now_ms);
         try self.animate();
+        if (self.opened) {
+            // ziglint-ignore: Z026
+            self.writeWindowTitle(arena, self.tty.writer(), status) catch {};
+        }
     }
 
     fn armKeyHints(self: *Tui) !void {
@@ -1903,6 +1952,7 @@ pub const Tui = struct {
             .model = session.model,
             .level = session.level,
             .cwd = session.cwd,
+            .title = self.rootTitle(),
             .home = self.home,
             .vars = self.vars,
             .now_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
@@ -2568,6 +2618,28 @@ pub const Tui = struct {
                     try self.runCoreAction(actions.compact.name, args);
                 }
             },
+            .rename_session => {
+                const text_copy: ?[]u8 = switch (answered.reply.answer) {
+                    .input => |text| try self.gpa.dupe(u8, std.mem.trim(u8, text, " \t\r\n")),
+                    else => null,
+                };
+                self.dialogs.pop();
+                const title = text_copy orelse return .handled;
+                if (!self.canRequest()) {
+                    self.gpa.free(title);
+                    try self.notify(busy);
+                    return .handled;
+                }
+                const agent = self.gpa.dupe(u8, self.rootId()) catch |err| {
+                    self.gpa.free(title);
+                    return err;
+                };
+                if (!self.request(.{ .set_title = .{ .agent = agent, .title = title } }, null)) {
+                    self.gpa.free(agent);
+                    self.gpa.free(title);
+                    try self.notify(busy);
+                }
+            },
             .agent_picker => {
                 self.dialogs.pop();
                 defer self.clearAgentChoices();
@@ -2819,6 +2891,23 @@ pub const Tui = struct {
             } } };
         };
         try self.dialogs.show(dialog, .compact_input);
+    }
+
+    fn openRenameInput(self: *Tui) !void {
+        if (self.session == null) return;
+        const dialog: dialogs_ui.Dialog = blk: {
+            const prompt = try self.gpa.dupe(u8, "Session title");
+            errdefer self.gpa.free(prompt);
+            const value = try self.gpa.dupe(u8, self.rootTitle());
+            errdefer self.gpa.free(value);
+            const placeholder = try self.gpa.dupe(u8, "Leave empty to clear");
+            break :blk .{ .id = 0, .body = .{ .input = .{
+                .prompt = prompt,
+                .value = value,
+                .placeholder = placeholder,
+            } } };
+        };
+        try self.dialogs.show(dialog, .rename_session);
     }
 
     /// Opens a picker for the active model's supported thinking levels.
@@ -3078,6 +3167,7 @@ pub const Tui = struct {
             command_palette,
             new_session,
             resume_session,
+            rename_session,
             stop_agent,
             restart,
             @"suspend",
@@ -3144,6 +3234,7 @@ pub const Tui = struct {
             .command_palette => try self.openCommandPalette(),
             .new_session => return .new_session,
             .resume_session => try self.openSessions(false),
+            .rename_session => try self.openRenameInput(),
             .stop_agent => if (self.hasSubagents()) try self.openAgentPicker() else return .passed,
             .restart => {
                 const id = self.next_id;
@@ -5546,6 +5637,113 @@ test "a status with a long message goes to the terminal once" {
 
     try testing.expect(tui.nextStatus() != null);
     try testing.expect(tui.nextStatus() == null);
+}
+
+test "tui:rename_session pre-fills current title and sends set_title" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    // Seed root agent with an existing title.
+    try harness.apply(.{ .agent_update = .{
+        .id = try testing.allocator.dupe(u8, tui.rootId()),
+        .parent = try testing.allocator.dupe(u8, ""),
+        .call = try testing.allocator.dupe(u8, ""),
+        .name = try testing.allocator.dupe(u8, "default"),
+        .title = try testing.allocator.dupe(u8, "Old title"),
+    } });
+    try testing.expectEqualStrings("Old title", tui.rootTitle());
+
+    try testing.expectEqual(.handled, try tui.runUiAction("rename_session", ""));
+    try testing.expectEqual(dialog_view.Source.rename_session, tui.dialogs.focused().?.source);
+    try testing.expectEqualStrings("Old title", tui.dialogs.top().?.dialog.body.input.value);
+
+    // Esc cancels without sending set_title.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }));
+    try testing.expect(tui.dialogs.isEmpty());
+    try testing.expectEqual(@as(usize, 0), harness.sent.count(.set_title));
+
+    // Reopen, clear pre-filled title with Ctrl+U, type new title, and submit.
+    try testing.expectEqual(.handled, try tui.runUiAction("rename_session", ""));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'u', .mods = .{ .ctrl = true } } }));
+    try typeFilter(tui, "New title");
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
+    try testing.expect(tui.dialogs.isEmpty());
+    try testing.expectEqual(@as(usize, 1), harness.sent.count(.set_title));
+    const req = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.set_title;
+    try testing.expectEqualStrings(tui.rootId(), req.agent);
+    try testing.expectEqualStrings("New title", req.title);
+    try harness.respond(.ok);
+
+    // Submitting empty clears the title.
+    try testing.expectEqual(.handled, try tui.runUiAction("rename_session", ""));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'u', .mods = .{ .ctrl = true } } }));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
+    const cleared = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.set_title;
+    try testing.expectEqualStrings(tui.rootId(), cleared.agent);
+    try testing.expectEqualStrings("", cleared.title);
+}
+
+test "window title pushes, writes deduplicated OSC 2, respects empty option, and pops" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    var buf: std.Io.Writer.Allocating = .init(testing.allocator);
+    defer buf.deinit();
+
+    // Push saves the previous terminal title once.
+    try tui.writePushTitle(&buf.writer);
+    try testing.expectEqualStrings("\x1b[22;2t", buf.written());
+    buf.clearRetainingCapacity();
+
+    // Default "$title" falls back to cwd basename when title is unset.
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.sessionStatus(arena));
+    try testing.expectEqualStrings("\x1b]2;tmp\x1b\\", buf.written());
+    buf.clearRetainingCapacity();
+
+    // Unchanged title writes nothing.
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.sessionStatus(arena));
+    try testing.expectEqualStrings("", buf.written());
+
+    // Setting root title updates OSC 2 and strips control characters.
+    try harness.apply(.{ .agent_update = .{
+        .id = try testing.allocator.dupe(u8, "sess-1"),
+        .parent = try testing.allocator.dupe(u8, ""),
+        .call = try testing.allocator.dupe(u8, ""),
+        .name = try testing.allocator.dupe(u8, "default"),
+        .title = try testing.allocator.dupe(u8, "Fix\x1b]2;bad\x07 titles"),
+    } });
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.sessionStatus(arena));
+    try testing.expectEqualStrings("\x1b]2;Fix]2;bad titles\x1b\\", buf.written());
+    buf.clearRetainingCapacity();
+
+    // Empty window_title disables OSC 2 writes.
+    tui.options.window_title = "";
+    try harness.apply(.{ .agent_update = .{
+        .id = try testing.allocator.dupe(u8, "sess-1"),
+        .parent = try testing.allocator.dupe(u8, ""),
+        .call = try testing.allocator.dupe(u8, ""),
+        .name = try testing.allocator.dupe(u8, "default"),
+        .title = try testing.allocator.dupe(u8, "Ignored"),
+    } });
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.sessionStatus(arena));
+    try testing.expectEqualStrings("", buf.written());
+
+    // Pop restores the saved title and clears cached title so resume writes again.
+    tui.writePopTitle(&buf.writer);
+    try testing.expectEqualStrings("\x1b[23;2t", buf.written());
+    buf.clearRetainingCapacity();
+    tui.options.window_title = "$title";
+    try tui.writePushTitle(&buf.writer);
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.sessionStatus(arena));
+    try testing.expectEqualStrings("\x1b[22;2t\x1b]2;Ignored\x1b\\", buf.written());
 }
 
 fn click(tui: *Tui, row: i16, col: i16) !void {

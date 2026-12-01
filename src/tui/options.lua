@@ -12,6 +12,7 @@
 ---@field timestamps boolean Whether each prompt, reply and tool call shows its time at the right edge. Defaults to `false`.
 ---@field footer jig.Segment[][]? Rows below the editor. Defaults to empty. Strings expand `$var` (including `$keys` and `$mode`) and conditional `(...)` groups.
 ---@field editor jig.ui.TuiEditor? Editor borders. Defaults to activity and spinner on top, empty bottom. Strings expand `$var` and conditional `(...)` groups.
+---@field window_title string Terminal window title template (OSC 2). Defaults to `"$title"`, falling back to the directory basename when empty. Empty disables title updates.
 ---@field syntax jig.ui.TuiSyntax Syntax highlighting grammar directories and token styles.
 ---@field keys jig.ui.TuiKeyBinding[] Key bindings, oldest first (newer bindings take precedence). Defaults are pre-populated.
 ---@field modes table<string, jig.ui.TuiMode> Named key modes keyed by mode name.

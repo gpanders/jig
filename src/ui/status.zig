@@ -23,6 +23,8 @@ pub const Status = struct {
     /// Null for a model without reasoning.
     level: ?models.Level = null,
     cwd: []const u8,
+    /// Title of the root agent, or empty when unset.
+    title: []const u8 = "",
     /// The home directory of the user. Null when it is unknown.
     home: ?[]const u8 = null,
     /// The tokens of the session.

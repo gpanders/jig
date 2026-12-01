@@ -61,6 +61,51 @@ pub fn expandText(
     try out.appendSlice(arena, result.spans);
 }
 
+/// Expands a window title template against `status` and strips control
+/// characters before OSC 2. Returns null when `template` is empty (disabling
+/// title updates) or when both the expansion and cwd fallback are empty.
+pub fn expandTitle(
+    arena: Allocator,
+    template: []const u8,
+    status: Status,
+) Allocator.Error!?[]const u8 {
+    if (template.len == 0) return null;
+    var spans: std.ArrayList(Span) = .empty;
+    try expandText(arena, template, .{}, status, &spans);
+    var raw: std.ArrayList(u8) = .empty;
+    for (spans.items) |span| {
+        if (span.spinner_ms != null) continue;
+        try raw.appendSlice(arena, span.text);
+    }
+    const candidate = if (raw.items.len > 0) raw.items else if (status.cwd.len > 0) blk: {
+        const base = std.Io.Dir.path.basename(status.cwd);
+        break :blk if (base.len > 0) base else status.cwd;
+    } else "";
+    if (candidate.len == 0) return null;
+    const clean = try stripControl(arena, candidate);
+    return if (clean.len > 0) clean else null;
+}
+
+fn stripControl(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < text.len) {
+        const byte = text[i];
+        if (byte < 0x20 or byte == 0x7f) {
+            i += 1;
+            continue;
+        }
+        // UTF-8 C1 control characters U+0080..U+009F encode as 0xC2 0x80..0x9F.
+        if (byte == 0xc2 and i + 1 < text.len and text[i + 1] >= 0x80 and text[i + 1] <= 0x9f) {
+            i += 2;
+            continue;
+        }
+        try out.append(arena, byte);
+        i += 1;
+    }
+    return out.items;
+}
+
 /// Default footer expanded against `status`.
 pub fn footer(arena: Allocator, status: Status) Allocator.Error![]const Row {
     const rows = try arena.alloc(Row, tui_options.default_footer.len);
@@ -256,6 +301,9 @@ fn resolveVar(arena: Allocator, name: []const u8, status: Status) Allocator.Erro
     if (std.mem.eql(u8, name, "cwd")) {
         if (status.cwd.len == 0) return .empty;
         return .{ .text = try tildePath(arena, status.cwd, status.home) };
+    }
+    if (std.mem.eql(u8, name, "title")) {
+        return if (status.title.len > 0) .{ .text = status.title } else .empty;
     }
     if (std.mem.eql(u8, name, "model")) {
         return if (status.model.len > 0) .{ .text = status.model } else .empty;
@@ -601,6 +649,34 @@ test "chrome templates handle conditional groups, literal parens, escapes, brace
         try expandText(arena, case[0], .{}, sample, &spans);
         try testing.expectEqualStrings(case[1], try row_view.plain(arena, spans.items));
     }
+}
+
+test "title template variable and expandTitle fallback and sanitization" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // $title expands to empty when unset so conditional groups collapse.
+    var spans: std.ArrayList(Span) = .empty;
+    try expandText(arena, "($title)", .{}, sample, &spans);
+    try testing.expectEqualStrings("", try row_view.plain(arena, spans.items));
+
+    var titled = sample;
+    titled.title = "Ship titles";
+    spans.clearRetainingCapacity();
+    try expandText(arena, "($title)", .{}, titled, &spans);
+    try testing.expectEqualStrings("Ship titles", try row_view.plain(arena, spans.items));
+
+    // Empty window_title disables OSC 2.
+    try testing.expectEqual(@as(?[]const u8, null), try expandTitle(arena, "", titled));
+    // Non-empty template expands $title when set.
+    try testing.expectEqualStrings("Ship titles", (try expandTitle(arena, "$title", titled)).?);
+    // Non-empty template expanding to empty falls back to cwd basename.
+    try testing.expectEqualStrings("work", (try expandTitle(arena, "$title", sample)).?);
+    // Control characters (C0, DEL, C1) are stripped.
+    var dirty = sample;
+    dirty.title = "a\x00\x1b\x07\n\r\x7f\xc2\x9bb";
+    try testing.expectEqualStrings("ab", (try expandTitle(arena, "$title", dirty)).?);
 }
 
 test "a template inserts a published value by its name" {

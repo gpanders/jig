@@ -42,6 +42,8 @@ pub const Options = struct {
     footer: ?[]const Row = default_footer,
     /// Editor borders. Null falls back to `default_editor`.
     editor: ?Editor = default_editor,
+    /// Terminal window title template (OSC 2). Empty disables title updates.
+    window_title: []const u8 = "$title",
     /// Syntax highlighting grammar search paths and token styles.
     syntax: Syntax = .{},
     /// Key bindings, oldest first (newer bindings take precedence).

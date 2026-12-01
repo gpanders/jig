@@ -33,6 +33,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `timestamps` | `false` | Whether each prompt, reply and tool call shows its local time at the right edge of its first row. A group of calls shows its first call's time. `tui:toggle_timestamps` changes it until the option changes. |
 | `footer` | `{}` | Rows below the editor. Empty by default. `nil` resets to the default. |
 | `editor` | Activity on top | Editor borders. Defaults to activity and spinner on top, empty bottom. `nil` resets to the default. |
+| `window_title` | `"$title"` | Terminal window title template (OSC 2). Falls back to the working directory basename when a non-empty template expands to empty. `""` disables title updates. |
 | `syntax.grammars` | `{}` | List of grammar directories searched before installed defaults. An empty list searches `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig/grammars`) first. |
 | `syntax.styles` | 16-color defaults | Table of `{ fg?, bg?, bold?, italic?, dim? }` styles keyed by `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, and `punctuation`. `fg` and `bg` accept a `0` to `255` color index or `#rrggbb` hex string. |
 | `keys` | Default TUI and core bindings | Ordered list (oldest first) of `{ key, action?, args? }` entries. Omit `action` or set it to `nil` to block a key. |
@@ -67,6 +68,7 @@ Available template variables:
 | Variable | Value |
 | --- | --- |
 | `$cwd` | Working directory with `~` for `$HOME`. |
+| `$title` | Session title, or empty when unset. |
 | `$model` | Active model (`"provider/name"`). |
 | `$thinking` | Active thinking level, or empty when unsupported. |
 | `$usage.input`, `$usage.output`, `$usage.cache_read`, `$usage.cache_write` | Formatted session token counts, or empty when zero. |
