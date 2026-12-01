@@ -17,6 +17,7 @@ const Journal = @import("../Journal.zig");
 const compaction = @import("../compaction.zig");
 const agents = @import("../agents.zig");
 const system_prompt = @import("../prompt.zig");
+const HookPrompt = @import("../registry.zig").Prompt;
 const Block = protocol.Block;
 const Notice = protocol.Notice;
 
@@ -542,9 +543,9 @@ fn toolSet(self: *const Session, arena: std.mem.Allocator) !tools.Set {
     return kept;
 }
 
-/// The prompt of a request about `run`, after the `before_request` hooks
-/// changed it. In `arena`.
-fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Context.Metadata) !Prompt {
+/// The prompt of a request about `run`. When `run_hooks` is true, applies
+/// `turn_start` hooks. In `arena`.
+fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Context.Metadata, run_hooks: bool) !Prompt {
     const core = self.core;
     const own = self.agentDefinition().prompt;
     const base = if (own.len > 0) own else core.base_prompt;
@@ -555,11 +556,16 @@ fn buildPrompt(self: *const Session, arena: std.mem.Allocator, run: tools.Contex
             system_prompt.Section,
             &.{.{ .name = "jig", .lines = try arena.dupe([]const u8, &.{base}) }},
         );
-    const shown = core.registry.beforeRequest(
-        arena,
-        .{ .sections = sections, .tools = try self.toolSet(arena), .run = run },
-        core.notifier(),
-    );
+    const initial: HookPrompt = .{
+        .sections = sections,
+        .tools = try self.toolSet(arena),
+        .run = run,
+        .abort = &self.abort,
+    };
+    const shown = if (run_hooks)
+        core.registry.turnStart(arena, initial, core.notifier())
+    else
+        initial;
     var direct: tools.Set = .empty;
     try direct.ensureTotalCapacity(arena, shown.tools.count());
     for (shown.tools.keys(), shown.tools.values()) |name, definition| {
@@ -609,7 +615,7 @@ pub const Prompt = struct {
     system: []const u8 = "",
     /// Direct tools sent to the model provider (`visibility.inDirect()`).
     tools: tools.Set = .empty,
-    /// All tools surviving `before_request` hooks, including `lua`-only tools.
+    /// All tools surviving `turn_start` hooks, including `lua`-only tools.
     offered: tools.Set = .empty,
     /// Ephemeral events appended at the tail of this request only.
     events: []const provider.Event = &.{},
@@ -667,6 +673,10 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
         .prepare => {
             try self.prepare(ctx);
             return .prepared;
+        },
+        .end_turn => {
+            self.endTurn(ctx);
+            return .turn_ended;
         },
         .stream => return .{ .streamed = try self.streamReply(ctx) },
         .record_usage => if (ctx.stream.?.usage) |usage| {
@@ -747,10 +757,19 @@ fn prepare(self: *Session, ctx: *RunContext) !void {
     const now = ctx.now;
     ctx.prompt = .{};
     _ = ctx.prompt_arena.reset(.retain_capacity);
-    const hooks = trace.begin("agent.before_request");
+    const hooks = trace.begin("agent.turn_start");
     defer hooks.end();
     const run = self.metadataWith(.{ .entry = now.entry, .name = now.name, .level = now.selection.level });
-    ctx.prompt = try self.buildPrompt(ctx.prompt_arena.allocator(), run);
+    ctx.prompt = try self.buildPrompt(ctx.prompt_arena.allocator(), run, true);
+}
+
+fn endTurn(self: *Session, ctx: *RunContext) void {
+    const core = self.core;
+    const hooks = trace.begin("agent.turn_end");
+    defer hooks.end();
+    const now = ctx.now;
+    const run = self.metadataWith(.{ .entry = now.entry, .name = now.name, .level = now.selection.level });
+    core.registry.turnEnd(run, &self.abort, core.notifier());
 }
 
 fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
@@ -1523,11 +1542,10 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const prompt = try self.buildPrompt(arena, self.metadataWith(writer));
-    const messages = try arena.alloc(Message, at + 1 + prompt.events.len);
+    const prompt = try self.buildPrompt(arena, self.metadataWith(writer), false);
+    const messages = try arena.alloc(Message, at + 1);
     @memcpy(messages[0..at], self.history.items(.message)[0..at]);
     messages[at] = .{ .user = try compaction.request(arena, core.compaction, ctx.instructions) };
-    for (messages[at + 1 ..], prompt.events) |*dst, ev| dst.* = .{ .event = ev };
 
     const shows = self.isRoot();
     if (shows) {

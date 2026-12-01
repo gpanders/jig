@@ -30,7 +30,7 @@ jig.on("run_start", function(ctx)
   }
 end)
 
-jig.on("before_request", function(ctx, event)
+jig.on("turn_start", function(ctx, event)
   if not active_for(ctx) then return end
   local state = runs[ctx.agent.id]
   if not state then return end

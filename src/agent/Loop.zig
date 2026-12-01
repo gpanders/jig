@@ -2352,6 +2352,11 @@ fn execute(self: *Loop, agent: *Agent, commands: []const Run.Command) ?Step {
             if (self.runCommand(agent, command)) |event| return .{ .next = event };
             return null;
         },
+        .end_turn => {
+            if (!self.core.registry.hasTurnEnd()) return .{ .next = .turn_ended };
+            if (self.runCommand(agent, command)) |event| return .{ .next = event };
+            return null;
+        },
         .check => |index| {
             if (self.startCalls(agent, index)) |event| return .{ .next = event };
             return null;

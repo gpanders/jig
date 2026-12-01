@@ -1595,7 +1595,7 @@ test "the built jig freezes Lua tool and hook registration after init" {
     _ = try temp.write("jig/init.lua",
         \\local runs = 0
         \\jig.tool { name = "bash", execute = function() return "original " .. runs end }
-        \\jig.on("before_request", function()
+        \\jig.on("turn_start", function()
         \\  local added, hook_err = pcall(jig.on, "run_end", function() end)
         \\  local replaced, tool_err = pcall(jig.tool, { name = "bash", execute = function() return "late replacement"
         \\    end })
@@ -1920,7 +1920,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.agents.default = { model = "fake" }
         \\jig.sandbox = { write = { deny = { ".", "" } } }
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  if event.prompt.jig.sandbox[1]:find("- Writes are not allowed below: ", 1, true) then
         \\    jig.notify("the prompt has the policy") end
         \\end)
@@ -2049,7 +2049,7 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.agents.default = { model = "fake" }
         \\jig.prompt.project = "Rules of the project."
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  jig.notify(event.prompt.jig.sandbox and "sandbox" or "none")
         \\  local prompt = event.prompt
         \\  if not prompt.jig[1]:find("You are a coding assistant", 1, true) then jig.notify("missing: base") end
@@ -2112,7 +2112,7 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     try tmp.dir.createDirPath(io, "jig");
     try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
         \\jig.agents.default = { model = "fake" }
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  local section = jig.paths.docs .. ": start with index.md"
         \\  jig.notify(event.prompt.jig.docs[1]:find(section, 1, true) and "docs" or "no docs")
         \\end)
@@ -2184,7 +2184,7 @@ test "built jig includes context files and skills in prompt and warns on duplica
             "config/jig/init.lua",
             \\jig.agents.default = { model = "fake" }
             \\table.insert(jig.resources.context, "NOTES.md")
-            \\jig.on("before_request", function(_, event)
+            \\jig.on("turn_start", function(_, event)
             \\  local text = event.prompt.jig.context[1] .. event.prompt.jig.skills[1]
             \\  for _, part in ipairs({ "GLOBAL RULES", "GLOBAL NOTES", "- demo (", "The data one." }) do
             \\    if not text:find(part, 1, true) then jig.notify("missing: " .. part) end

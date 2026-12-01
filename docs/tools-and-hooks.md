@@ -207,7 +207,8 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 
 | Event | `event` | To change the outcome |
 | --- | --- | --- |
-| `before_request` | `prompt`, `tools`, `events` | Change `prompt`, `tools`, or `events`. |
+| `turn_start` | `prompt`, `tools`, `events` | Change `prompt`, `tools`, or `events`. |
+| `turn_end` | Empty | None. |
 | `tool_call` | `name`, `args` | Return a reason or a dialog. |
 | `tool_result` | `call`, `text`, `is_error` | Change `text` or `is_error`. |
 | `run_start` | Empty | None. |
@@ -217,14 +218,16 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 | `change_directory` | `old`, `new` | None. |
 | `project` | `dir` | Return the project's root. |
 
-### `before_request`
+### `turn_start` and `turn_end`
 
-Runs before every provider request: in the root session, in subagents, and for compaction. `event.prompt` maps section names to section values. Edits apply to that request only.
+A turn is one model request, its reply, and any tool calls in that reply. These hooks run for turns in every agent, including subagents. Compaction requests are not turns and do not run turn hooks.
+
+`turn_start` runs before each turn's model request. `event.prompt` maps section names to section values. Edits apply to that turn only.
 
 A section is a string or a table. In a table, array elements are the section lines and string keys are nested subsections. Top-level sections render as `<section name="...">` tags, with `jig` first and the rest sorted by name. Nested subsections render as Markdown headings sorted by name, one heading level deeper per level. Empty sections are omitted.
 
 ```lua
-jig.on("before_request", function(_, event)
+jig.on("turn_start", function(_, event)
   event.prompt.notes = { "Today is " .. os.date("%A") .. ".", rules = "- Keep it short." }
 end)
 ```
@@ -241,12 +244,12 @@ Today is Monday.
 </section>
 ```
 
-`event.prompt.jig` contains Jig's built-in sections. Its array lines hold the base prompt. Its subsections are `agents` (omitted when the agent cannot use the `agent` tool), `context`, `directory`, `docs`, `sandbox`, and `skills` (each omitted when empty). Jig re-checks context files and skills on every request. After `before_request` hooks finish, Jig adds `event.prompt.jig.tools` with the guidelines for the offered tools. `event.prompt` also includes sections from [`jig.prompt`](configuration.md#context-files-and-system-prompt).
+`event.prompt.jig` contains Jig's built-in sections. Its array lines hold the base prompt. Its subsections are `agents` (omitted when the agent cannot use the `agent` tool), `context`, `directory`, `docs`, `sandbox`, and `skills` (each omitted when empty). Jig re-checks context files and skills on every turn. After `turn_start` hooks finish, Jig adds `event.prompt.jig.tools` with the guidelines for the offered tools. `event.prompt` also includes sections from [`jig.prompt`](configuration.md#context-files-and-system-prompt).
 
-`event.tools` maps each tool name in the request to a copy of the tool definition sent to the model: `{ description, parameters, prompt }`. Set a tool to `nil` to omit it and its guidelines from the request. Calls to an omitted tool are rejected. A hook can edit tool fields, but cannot add new tools. The tool still receives the model's raw arguments, so narrowing a schema is safe. Unknown parameters fail if the model uses them. Changing the tool list across requests invalidates the provider's prompt cache.
+`event.tools` maps each tool name in the turn to a copy of the tool definition sent to the model: `{ description, parameters, prompt }`. Set a tool to `nil` to omit it and its guidelines from the turn. Calls to an omitted tool are rejected. A hook can edit tool fields, but cannot add new tools. The tool still receives the model's raw arguments, so narrowing a schema is safe. Unknown parameters fail if the model uses them. Changing the tool list across turns invalidates the provider's prompt cache.
 
 ```lua
-jig.on("before_request", function(_, event)
+jig.on("turn_start", function(_, event)
   if event.tools.edit and event.tools.write then
     event.prompt.notes = "Keep notes in NOTES.md."
   end
@@ -254,11 +257,20 @@ jig.on("before_request", function(_, event)
 end)
 ```
 
-`event.events` is a list of ephemeral events appended at the tail of this request only. Each entry is a string (using source `"hook"`) or `{ source = "...", text = "..." }` (where `source` defaults to `"hook"`). The model receives each entry as `<event source="...">...</event>` after the conversation messages, which preserves the prompt cache. Ephemeral events are not stored in the session journal, do not appear in `ctx.history()`, and are not shown in UI transcripts.
+`event.events` is a list of ephemeral events appended at the tail of this turn only. Each entry is a string (using source `"hook"`) or `{ source = "...", text = "..." }` (where `source` defaults to `"hook"`). The model receives each entry as `<event source="...">...</event>` after the conversation messages. Ephemeral events are not stored in the session journal, do not appear in `ctx.history()`, and are not shown in UI transcripts.
 
 ```lua
-jig.on("before_request", function(_, event)
+jig.on("turn_start", function(_, event)
   table.insert(event.events, { source = "reminder", text = "Keep your reply brief." })
+end)
+```
+
+`turn_end` runs when a turn ends, after the model's reply and its tool calls finish, or when the turn fails or is interrupted. `event` is empty. Every `turn_start` pairs with a `turn_end` unless the process runs out of memory.
+
+```lua
+jig.on("turn_end", function(ctx)
+  local entries = ctx.history({ from = -1 })
+  if entries and entries[1] then jig.notify("turn ended on " .. entries[1].kind) end
 end)
 ```
 
@@ -347,7 +359,7 @@ A hook that raises an error emits a notice:
 - If the user interrupts a run while `tool_result` hooks run, short hooks finish. Long hooks stop and withhold the result.
 - An interrupt stops only the hooks about that agent's calls and runs. An interrupt of the root does not stop a subagent's hooks.
 - `pcall`, `xpcall` and `coroutine.resume` do not catch an interrupt.
-- Errors in `before_request`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, and `change_directory` make no change.
+- Errors in `turn_start`, `turn_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, and `change_directory` make no change.
 
 ## Notices
 

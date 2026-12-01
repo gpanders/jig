@@ -287,7 +287,7 @@ jig.providers["local-llm"].models.qwen.compaction = {
 
 Every agent finds the same context files and skills. For each filename in `jig.resources.context` (default: `{ "AGENTS.md" }`), Jig checks the configuration directory and every directory from `/` down to the working directory. Matching files are added to the system prompt. Jig checks them on each request, so edits apply on the next request. Files larger than 256 KiB are truncated.
 
-`jig.prompt` stores system prompt sections by name, using the same format as `event.prompt` in [`before_request`](tools-and-hooks.md#before_request). Jig includes these sections on every request, so changes apply on the next request. Naming a section `jig` is an error because `jig` is reserved for Jig's built-in sections (including installed documentation paths).
+`jig.prompt` stores system prompt sections by name, using the same format as `event.prompt` in [`turn_start`](tools-and-hooks.md#turn_start-and-turn_end). Jig includes these sections on every turn, so changes apply on the next turn. Naming a section `jig` is an error because `jig` is reserved for Jig's built-in sections (including installed documentation paths).
 
 ```lua
 table.insert(jig.resources.context, "CLAUDE.md")

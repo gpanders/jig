@@ -2776,7 +2776,7 @@ test "catalog discovers, describes, lists, and filters lua-only tools" {
     });
     try builder.register(.{
         .name = "blocked_tool",
-        .description = "Blocked by before_request.",
+        .description = "Blocked by turn_start.",
         .parameters_json = "{\"type\":\"object\"}",
         .visibility = .lua,
         .execute = Handlers.echo,

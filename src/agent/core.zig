@@ -3059,7 +3059,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
     try testing.expect(replayed_result);
 }
 
-test "tool visibility filters direct tools and before_request hides removed tools from lua" {
+test "tool visibility filters direct tools and turn_start hides removed tools from lua" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -3088,7 +3088,7 @@ test "tool visibility filters direct tools and before_request hides removed tool
         .visibility = .deferred,
         .execute = Hooks.run,
     });
-    try builder.hook(.{ .name = "drop-bash", .before_request = Hooks.removeBash });
+    try builder.hook(.{ .name = "drop-bash", .turn_start = Hooks.removeBash });
     const registry = builder.registry();
 
     const lua_args = try std.json.Stringify.valueAlloc(arena, .{
@@ -6605,7 +6605,7 @@ const RunHook = struct {
     ended: usize = 0,
 
     fn hook(self: *RunHook) Hook {
-        return .{ .name = "run", .ctx = self, .before_request = before, .tool_call = check, .run_end = end };
+        return .{ .name = "run", .ctx = self, .turn_start = before, .tool_call = check, .run_end = end };
     }
 
     fn before(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
@@ -6801,11 +6801,11 @@ fn hideBash(_: ?*anyopaque, arena: std.mem.Allocator, prompt: *Prompt, _: *Diagn
     prompt.tools = kept;
 }
 
-test "tool removed by before_request hook is hidden from prompt and blocked if called" {
+test "tool removed by turn_start hook is hidden from prompt and blocked if called" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var builder: Registry.Builder = try .init(arena_state.allocator());
-    try builder.hook(.{ .name = "hide", .before_request = hideBash });
+    try builder.hook(.{ .name = "hide", .turn_start = hideBash });
     const registry = builder.registry();
     var options = testOptions(&.{});
     options.registry = &registry;
@@ -6828,6 +6828,180 @@ test "tool removed by before_request hook is hidden from prompt and blocked if c
         .{ .assistant = .{ .text = "", .tool_calls = &.{toolCall("call-1", "bash", "{\"command\":\"true\"}")} } },
         .{ .tool_result = .{ .call_id = "call-1", .text = "not run: the request did not offer the tool" } },
     }, harness.request(1).messages);
+}
+
+test "turn_start and turn_end pair around each turn across tool calls, interrupts, and errors" {
+    const Trace = struct {
+        const Self = @This();
+        mutex: std.Io.Mutex = .init,
+        events: std.ArrayList([]const u8) = .empty,
+        fail_turn_end: bool = false,
+
+        fn record(self: *Self, name: []const u8) void {
+            self.mutex.lockUncancelable(testing.io);
+            defer self.mutex.unlock(testing.io);
+            self.events.append(testing.allocator, name) catch @panic("oom");
+        }
+
+        fn hook(self: *Self) Hook {
+            return .{
+                .name = "trace",
+                .ctx = self,
+                .run_start = onRunStart,
+                .turn_start = onTurnStart,
+                .tool_call = onToolCall,
+                .tool_result = onToolResult,
+                .turn_end = onTurnEnd,
+                .run_end = onRunEnd,
+            };
+        }
+
+        fn onRunStart(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            self.record("run_start");
+        }
+
+        fn onTurnStart(ctx: ?*anyopaque, _: std.mem.Allocator, _: *Prompt, _: *Diagnostics) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            self.record("turn_start");
+        }
+
+        fn onToolCall(ctx: ?*anyopaque, _: std.mem.Allocator, _: HookCall) anyerror!?[]const u8 {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            self.record("tool_call");
+            return null;
+        }
+
+        fn onToolResult(ctx: ?*anyopaque, _: std.mem.Allocator, _: HookCall, _: *tools.Result) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            self.record("tool_result");
+        }
+
+        fn onTurnEnd(
+            ctx: ?*anyopaque,
+            _: tools.Context.Metadata,
+            _: ?*const Latch,
+            diagnostics: *Diagnostics,
+        ) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            self.record("turn_end");
+            if (self.fail_turn_end) {
+                diagnostics.set("turn cleanup failed");
+                return error.Failed;
+            }
+        }
+
+        fn onRunEnd(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            self.record("run_end");
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var trace_state: Trace = .{};
+    defer trace_state.events.deinit(testing.allocator);
+
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.register(.{ .name = "echo", .description = "", .parameters_json = "{}", .execute = echoTool });
+    try builder.hook(trace_state.hook());
+    const registry = builder.registry();
+
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "echo", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("go");
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{
+            "run_start",
+            "turn_start",
+            "tool_call",
+            "tool_result",
+            "turn_end",
+            "turn_start",
+            "turn_end",
+            "run_end",
+        }),
+        trace_state.events.items,
+    );
+
+    // An interrupted turn still fires turn_end before run_end.
+    trace_state.events.clearRetainingCapacity();
+    trace_state.fail_turn_end = true;
+    harness.script.steps = &.{
+        .{ .calls = &.{toolCall("call-1", "echo", "{}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+        .{ .text = &.{"par"}, .wait_for_abort = true },
+    };
+    try harness.submit("stop me");
+    try harness.log.waitFor(.text_delta, 2);
+    try testing.expectEqual(.ok, try harness.roundTrip(try harness.interruptRoot()));
+    try harness.log.waitForRunEnds(2);
+
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{ "run_start", "turn_start", "turn_end", "run_end" }),
+        trace_state.events.items,
+    );
+    try expectNotice(&harness, "the hook trace failed in turn_end: turn cleanup failed");
+}
+
+test "compaction does not run turn_start or turn_end hooks" {
+    const Counter = struct {
+        const Self = @This();
+        starts: std.atomic.Value(usize) = .init(0),
+        ends: std.atomic.Value(usize) = .init(0),
+
+        fn hook(self: *Self) Hook {
+            return .{ .name = "count", .ctx = self, .turn_start = onStart, .turn_end = onEnd };
+        }
+
+        fn onStart(ctx: ?*anyopaque, arena: std.mem.Allocator, prompt: *Prompt, _: *Diagnostics) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            _ = self.starts.fetchAdd(1, .seq_cst);
+            prompt.events = try arena.dupe(provider.Event, &.{.{ .source = "hook", .text = "ephemeral" }});
+        }
+
+        fn onEnd(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            _ = self.ends.fetchAdd(1, .seq_cst);
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var counter: Counter = .{};
+    var builder: Registry.Builder = try .init(arena_state.allocator());
+    try builder.hook(counter.hook());
+    const registry = builder.registry();
+
+    var options = compactingOptions();
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"first"}, .usage = .{ .input = 900 } },
+        .{ .text = &.{"summary"}, .usage = .{ .input = 300 } },
+        .{ .text = &.{"second"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("one");
+    try testing.expectEqual(1, counter.starts.load(.seq_cst));
+    try testing.expectEqual(1, counter.ends.load(.seq_cst));
+
+    // Auto-compaction runs before turn 2 without firing turn_start or turn_end or appending hook events.
+    try harness.run("two");
+    try testing.expect(hasCompaction(&harness));
+    try testing.expectEqual(3, harness.script.requests.items.len);
+    try testing.expectEqual(2, counter.starts.load(.seq_cst));
+    try testing.expectEqual(2, counter.ends.load(.seq_cst));
+    const summary_req = harness.request(1);
+    for (summary_req.messages) |message| try testing.expect(message != .event);
 }
 
 test "calls in one reply run in order and each gets its own result" {

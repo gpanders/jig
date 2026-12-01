@@ -352,7 +352,7 @@ pub const Host = struct {
         try self.lua_actor.init(io, vm);
         errdefer self.lua_actor.deinit();
         try self.setSettings(.{});
-        try builder.hook(.{ .name = "jig.prompt", .ctx = self, .before_request = addPrompt });
+        try builder.hook(.{ .name = "jig.prompt", .ctx = self, .turn_start = addPrompt });
         return self;
     }
 
@@ -3828,7 +3828,8 @@ fn readStyle(state: State, who: []const u8) tools.content.Style {
 }
 
 const events = [_][:0]const u8{
-    "before_request",
+    "turn_start",
+    "turn_end",
     "tool_call",
     "tool_result",
     "run_start",
@@ -3856,7 +3857,7 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
         null,
         &[_:null][*c]const u8{
             events[0], events[1], events[2], events[3], events[4],
-            events[5], events[6], events[7], events[8],
+            events[5], events[6], events[7], events[8], events[9],
         },
     );
     c.luaL_checktype(state, 2, c.LUA_TFUNCTION);
@@ -3871,14 +3872,15 @@ fn on(state_or_null: ?State) callconv(.c) c_int {
     kept.* = .{ .host = host, .name = name, .function = c.luaL_ref(state, c.LUA_REGISTRYINDEX) };
     var hook: registry.Hook = .{ .name = name, .ctx = kept };
     switch (event) {
-        0 => hook.before_request = beforeRequest,
-        1 => hook.tool_call = checkCall,
-        2 => hook.tool_result = changeResult,
-        3 => hook.run_start = runStart,
-        4 => hook.before_run_end = beforeRunEnd,
-        5 => hook.run_end = runEnd,
-        6 => hook.ui_attach = attachUi,
-        7 => hook.change_directory = changedDirectory,
+        0 => hook.turn_start = turnStart,
+        1 => hook.turn_end = turnEnd,
+        2 => hook.tool_call = checkCall,
+        3 => hook.tool_result = changeResult,
+        4 => hook.run_start = runStart,
+        5 => hook.before_run_end = beforeRunEnd,
+        6 => hook.run_end = runEnd,
+        7 => hook.ui_attach = attachUi,
+        8 => hook.change_directory = changedDirectory,
         else => hook.project = resolveProject,
     }
     builder.hook(hook) catch outOfMemory(state);
@@ -3949,7 +3951,7 @@ const BeforeState = struct {
 };
 
 fn initBeforeMeta(state: State) void {
-    // Weak-keyed registry map associating lazy before_request tables with their Zig state.
+    // Weak-keyed registry map associating lazy turn_start tables with their Zig state.
     c.lua_createtable(state, 0, 0);
     c.lua_createtable(state, 0, 1);
     setString(state, "__mode", "k");
@@ -4780,7 +4782,7 @@ fn utf8Text(state: State, arena: Allocator, text: []const u8) []const u8 {
     return arena.print("{f}", .{std.unicode.fmtUtf8(text)}) catch outOfMemory(state);
 }
 
-fn beforeRequest(
+fn turnStart(
     ctx: ?*anyopaque,
     arena: Allocator,
     prompt: *registry.Prompt,
@@ -4792,8 +4794,24 @@ fn beforeRequest(
         .diagnostics = diagnostics,
         .prompt = prompt,
         .about = prompt.run,
+        .run_abort = prompt.abort,
     };
     try run.run(HookRun.beforeStart, HookRun.beforeFinish);
+}
+
+fn turnEnd(
+    ctx: ?*anyopaque,
+    about: tools.Context.Metadata,
+    abort: ?*const Latch,
+    diagnostics: *registry.Diagnostics,
+) anyerror!void {
+    var run: HookRun = .{
+        .hook = @ptrCast(@alignCast(ctx.?)),
+        .diagnostics = diagnostics,
+        .about = about,
+        .run_abort = abort,
+    };
+    try run.run(HookRun.emptyStart, HookRun.emptyFinish);
 }
 
 fn checkCall(
@@ -6046,17 +6064,19 @@ const Notices = struct {
     }
 };
 
-test "Lua hooks handle request, tool_call, tool_result, run_start, before_run_end and run_end events" {
+test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, before_run_end and run_end events" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
-        \\started, ended = 0, 0
-        \\jig.on("before_request", function(_, event)
+        \\started, ended, turns_ended = 0, 0, 0
+        \\assert(not pcall(jig.on, "before_request", function() end))
+        \\jig.on("turn_start", function(_, event)
         \\  assert(event.messages == nil)
         \\  table.insert(event.prompt.jig, "Be kind.")
         \\end)
-        \\jig.on("before_request", function(_, event) table.insert(event.prompt.jig, "Twice.") end)
+        \\jig.on("turn_start", function(_, event) table.insert(event.prompt.jig, "Twice.") end)
+        \\jig.on("turn_end", function(_, event) assert(next(event) == nil) turns_ended = turns_ended + 1 end)
         \\jig.on("tool_call", function(_, event)
         \\  if event.name == "bash" and event.args.command:find("rm ") then return "no rm here" end
         \\end)
@@ -6072,7 +6092,7 @@ test "Lua hooks handle request, tool_call, tool_result, run_start, before_run_en
         \\  if ended == 0 then return "Check the tests." end
         \\end)
         \\jig.tool { name = "shout", execute = function(_, args) return args.text end }
-        \\jig.tool { name = "ended", execute = function() return started .. " " .. ended end }
+        \\jig.tool { name = "ended", execute = function() return started .. " " .. turns_ended .. " " .. ended end }
     );
     const made = t.builder.registry();
     const arena = t.dir.arena();
@@ -6095,11 +6115,13 @@ test "Lua hooks handle request, tool_call, tool_result, run_start, before_run_en
 
     var prompts: std.ArrayList([]const u8) = .empty;
     made.runStart(.{}, null, null);
+    made.turnEnd(.{}, null, null);
     try made.beforeRunEnd(arena, .{}, null, null, &prompts);
     made.runEnd(.{}, null, null);
+    made.turnEnd(.{}, null, null);
     try made.beforeRunEnd(arena, .{}, null, null, &prompts);
     made.runEnd(.{}, null, null);
-    try testing.expectEqualStrings("1 2", t.call("ended", "{}").text);
+    try testing.expectEqualStrings("1 2 2", t.call("ended", "{}").text);
     try testing.expectEqual(1, prompts.items.len);
     try testing.expectEqualStrings("Check the tests.", prompts.items[0]);
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
@@ -6185,7 +6207,8 @@ test "failing Lua hook reports its location and failed tool_result withholds res
     defer notices.deinit();
     try t.loadClean(
         \\jig.on("tool_result", function(_, event) error("cannot change " .. event.text, 0) end)
-        \\jig.on("before_request", function(_, event) event.prompt = 1 end)
+        \\jig.on("turn_start", function(_, event) event.prompt = 1 end)
+        \\jig.on("turn_end", function() error("turn failed", 0) end)
         \\jig.tool { name = "say", execute = function() return "said sk-1" end }
     );
     const made = t.builder.registry();
@@ -6196,13 +6219,18 @@ test "failing Lua hook reports its location and failed tool_result withholds res
     try testing.expect(withheld.is_error);
     try testing.expectEqualStrings("the result is withheld: the hook init.lua:1 failed in tool_result", withheld.text);
     _ = try renderRequest(made, t.dir.arena(), notices.sink());
+    made.turnEnd(.{}, null, notices.sink());
 
-    try testing.expectEqual(2, notices.lines.items.len);
+    try testing.expectEqual(3, notices.lines.items.len);
     // The message of a hook that controls a call can hold its result, so the notice leaves it out.
     try testing.expectEqualStrings("the hook init.lua:1 failed in tool_result: Lua", notices.lines.items[0].text);
     try testing.expectEqualStrings(
-        "the hook init.lua:2 failed in before_request: event.prompt must be a table",
+        "the hook init.lua:2 failed in turn_start: event.prompt must be a table",
         notices.lines.items[1].text,
+    );
+    try testing.expectEqualStrings(
+        "the hook init.lua:3 failed in turn_end: turn failed",
+        notices.lines.items[2].text,
     );
 }
 
@@ -6212,23 +6240,23 @@ fn renderRequest(made: registry.Registry, arena: Allocator, notices: ?tools.Noti
     const sections = [_]system_prompt.Section{
         .{ .name = "jig", .lines = &.{"You help."}, .sections = &.{.{ .name = "context", .lines = &.{"Notes."} }} },
     };
-    return system_prompt.render(arena, made.beforeRequest(arena, .{ .sections = &sections }, notices).sections);
+    return system_prompt.render(arena, made.turnStart(arena, .{ .sections = &sections }, notices).sections);
 }
 
-test "before_request hooks edit event.prompt and jig.prompt adds sections per request" {
+test "turn_start hooks edit event.prompt and jig.prompt adds sections per request" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
         \\jig.prompt.rules = { "Run the tests." }
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  assert(event.prompt.jig[1] == "You help." and event.prompt.jig.context[1] == "Notes.")
         \\  assert(event.prompt.rules[1] == "Run the tests.")
         \\  event.prompt.memory = { "Remember.", global = { "- g" }, project = "- p\xff" }
         \\  event.prompt.jig.context = nil
         \\  table.insert(event.prompt.jig, "Be kind.")
         \\end)
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  assert(event.prompt.memory.project[1] == "- p\u{FFFD}")
         \\  event.prompt.rules = nil
         \\end)
@@ -6259,12 +6287,12 @@ test "before_request hooks edit event.prompt and jig.prompt adds sections per re
     try testing.expect(std.mem.find(u8, later, "<section name=\"later\">\nLater.\n</section>") != null);
 }
 
-test "before_request hooks remove or edit tools in event.tools" {
+test "turn_start hooks remove or edit tools in event.tools" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  local read = event.tools.read
         \\  assert(read.description == "Reads." and read.parameters.type == "object" and read.prompt[1] ==
         \\    "Read first.")
@@ -6272,7 +6300,7 @@ test "before_request hooks remove or edit tools in event.tools" {
         \\  read.description = "Reads files."
         \\  table.insert(read.prompt, "Read twice.")
         \\end)
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  assert(event.tools.bash == nil and event.tools.write)
         \\  event.tools.read.parameters.properties = { extra = { type = "string" } }
         \\end)
@@ -6282,7 +6310,7 @@ test "before_request hooks remove or edit tools in event.tools" {
         .{ .description = "Runs.", .parameters_json = "{}" },
         .{ .description = "Writes.", .parameters_json = "{\"z\":1,\"a\":{\"y\":2,\"b\":3}}" },
     });
-    const shown = t.builder.registry().beforeRequest(t.dir.arena(), .{ .sections = &.{}, .tools = offered }, null);
+    const shown = t.builder.registry().turnStart(t.dir.arena(), .{ .sections = &.{}, .tools = offered }, null);
     try testing.expectEqualStrings("read", shown.tools.keys()[0]);
     try testing.expectEqualStrings("write", shown.tools.keys()[1]);
     try testing.expectEqual(2, shown.tools.count());
@@ -6298,41 +6326,41 @@ test "before_request hooks remove or edit tools in event.tools" {
     try testing.expectEqualStrings(offered.values()[2].parameters_json, shown.tools.values()[1].parameters_json);
 }
 
-test "invalid prompt section fails before_request hook without mutating prompt" {
+test "invalid prompt section fails turn_start hook without mutating prompt" {
     const cases = [_]struct { []const u8, []const u8 }{
         .{
             "jig.prompt.jig = 'mine'",
-            "the hook jig.prompt failed in before_request: jig.prompt cannot hold a section named jig",
+            "the hook jig.prompt failed in turn_start: jig.prompt cannot hold a section named jig",
         },
         .{
             "jig.prompt = { 'loose' }",
-            "the hook jig.prompt failed in before_request: jig.prompt holds only sections by name",
+            "the hook jig.prompt failed in turn_start: jig.prompt holds only sections by name",
         },
         .{
-            "jig.on('before_request', function(_, event) event.prompt.x = 5 end)",
-            "the hook init.lua:1 failed in before_request: event.prompt.x must be a string or a table",
+            "jig.on('turn_start', function(_, event) event.prompt.x = 5 end)",
+            "the hook init.lua:1 failed in turn_start: event.prompt.x must be a string or a table",
         },
         .{
-            "jig.on('before_request', function(_, event) event.prompt.x = { 'a', true } end)",
-            "the hook init.lua:1 failed in before_request: event.prompt.x[2] must be a string",
+            "jig.on('turn_start', function(_, event) event.prompt.x = { 'a', true } end)",
+            "the hook init.lua:1 failed in turn_start: event.prompt.x[2] must be a string",
         },
         .{
-            "jig.on('before_request', function(_, event) event.prompt.x = { [5] = 'a' } end)",
-            "the hook init.lua:1 failed in before_request: event.prompt.x: a key must be a name or the number of a " ++
+            "jig.on('turn_start', function(_, event) event.prompt.x = { [5] = 'a' } end)",
+            "the hook init.lua:1 failed in turn_start: event.prompt.x: a key must be a name or the number of a " ++
                 "line",
         },
         .{
-            "jig.on('before_request', function(_, event) local t = {} t.t = t event.prompt.x = t end)",
-            "the hook init.lua:1 failed in before_request: event.prompt.x.t.t.t.t.t.t.t.t.t.t.t.t.t.t.t is nested " ++
+            "jig.on('turn_start', function(_, event) local t = {} t.t = t event.prompt.x = t end)",
+            "the hook init.lua:1 failed in turn_start: event.prompt.x.t.t.t.t.t.t.t.t.t.t.t.t.t.t.t is nested " ++
                 "too deep",
         },
         .{
-            "jig.on('before_request', function(_, event) event.prompt = nil end)",
-            "the hook init.lua:1 failed in before_request: event.prompt must be a table",
+            "jig.on('turn_start', function(_, event) event.prompt = nil end)",
+            "the hook init.lua:1 failed in turn_start: event.prompt must be a table",
         },
         .{
-            "jig.on('before_request', function(_, event) event.tools.nope = { description = '' } end)",
-            "the hook init.lua:1 failed in before_request: event.tools.nope is not a tool of the request",
+            "jig.on('turn_start', function(_, event) event.tools.nope = { description = '' } end)",
+            "the hook init.lua:1 failed in turn_start: event.tools.nope is not a tool of the request",
         },
     };
     for (cases) |case| {
@@ -6349,15 +6377,15 @@ test "invalid prompt section fails before_request hook without mutating prompt" 
     }
 }
 
-test "before_request does not parse or encode untouched tool schemas" {
+test "turn_start does not parse or encode untouched tool schemas" {
     const CountingAllocator = @import("CountingAllocator.zig");
 
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.loadClean(
-        \\jig.on("before_request", function(_, _) end)
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, _) end)
+        \\jig.on("turn_start", function(_, event)
         \\  event.tools.tool_0.description = "Edited."
         \\  event.tools.tool_1 = nil
         \\end)
@@ -6391,7 +6419,7 @@ test "before_request does not parse or encode untouched tool schemas" {
     var req_arena = std.heap.ArenaAllocator.init(counting.allocator());
     defer req_arena.deinit();
 
-    const shown = t.builder.registry().beforeRequest(
+    const shown = t.builder.registry().turnStart(
         req_arena.allocator(),
         .{ .sections = &.{}, .tools = offered },
         null,
@@ -6405,7 +6433,7 @@ test "before_request does not parse or encode untouched tool schemas" {
     try testing.expect(counting.counts().bytes < 32 * 1024);
 }
 
-test "lazy before_request event supports pairs, replacements, nil validation, and post-hook access" {
+test "lazy turn_start event supports pairs, replacements, nil validation, and post-hook access" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -6413,7 +6441,7 @@ test "lazy before_request event supports pairs, replacements, nil validation, an
     defer notices.deinit();
     try t.loadClean(
         \\saved = {}
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  local event_keys = {}
         \\  for k in pairs(event) do event_keys[k] = true end
         \\  assert(event_keys.prompt and event_keys.tools and event_keys.events)
@@ -6431,20 +6459,20 @@ test "lazy before_request event supports pairs, replacements, nil validation, an
         \\  saved.read = event.tools.read
         \\  saved.write = event.tools.write
         \\end)
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  event.tools.read.parameters = nil
         \\end)
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  local _ = event.tools.read.parameters
         \\  event.tools.read.parameters = nil
         \\end)
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  event.tools.read.prompt = nil
         \\end)
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  event.tools.bash = { description = "Replaced.", parameters = { type = "object" }, prompt = { "P." } }
         \\end)
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  event.tools = { bash = event.tools.bash, write = event.tools.write }
         \\end)
     );
@@ -6453,7 +6481,7 @@ test "lazy before_request event supports pairs, replacements, nil validation, an
         .{ .description = "Writes.", .parameters_json = "{\"z\":1,\"a\":2}", .prompt = &.{"Write first."} },
         .{ .description = "Runs.", .parameters_json = "{}" },
     });
-    const shown = t.builder.registry().beforeRequest(
+    const shown = t.builder.registry().turnStart(
         t.dir.arena(),
         .{ .sections = &.{}, .tools = offered },
         notices.sink(),
@@ -6476,7 +6504,7 @@ test "lazy before_request event supports pairs, replacements, nil validation, an
     try testing.expectEqualStrings("Replaced.", shown.tools.get("bash").?.description);
     try testing.expectEqualDeep(&[_][]const u8{"P."}, shown.tools.get("bash").?.prompt);
 
-    // Indexing escaped tables after before_request finishes (even after GC) must be safe and return nil.
+    // Indexing escaped tables after turn_start finishes (even after GC) must be safe and return nil.
     try t.loadClean(
         \\saved.event = nil
         \\saved.tools = nil
@@ -7631,7 +7659,8 @@ test "callbacks receive context with time, cwd, session and model" {
         \\local function see(name, ctx)
         \\  seen[name] = string.format("%s %s %s %s %s", ctx.cwd, ctx.session, ctx.now > 1.7e9, ctx.model, ctx.thinking)
         \\end
-        \\jig.on("before_request", function(ctx) see("before_request", ctx) end)
+        \\jig.on("turn_start", function(ctx) see("turn_start", ctx) end)
+        \\jig.on("turn_end", function(ctx) see("turn_end", ctx) end)
         \\jig.on("tool_call", function(ctx) see("tool_call", ctx) end)
         \\jig.on("tool_result", function(ctx) see("tool_result", ctx) end)
         \\jig.on("run_start", function(ctx) see("run_start", ctx) end)
@@ -7647,13 +7676,14 @@ test "callbacks receive context with time, cwd, session and model" {
     const run: tools.Context.Metadata = .{ .session = "s1", .cwd = "/work", .model = "local/small" };
     t.dir.metadata = run;
     try testing.expectEqualStrings("ok", t.call("clock", "{}").text);
-    _ = t.made.beforeRequest(t.dir.arena(), .{ .sections = &.{}, .run = run }, null);
+    _ = t.made.turnStart(t.dir.arena(), .{ .sections = &.{}, .run = run }, null);
+    t.made.turnEnd(run, null, null);
     t.made.runStart(run, null, null);
     var returned: std.ArrayList([]const u8) = .empty;
     try t.made.beforeRunEnd(t.dir.arena(), run, null, null, &returned);
     t.made.runEnd(run, null, null);
     try t.host.vm.run(
-        \\for _, name in ipairs({ "before_request", "tool_call", "tool_result", "execute" }) do
+        \\for _, name in ipairs({ "turn_start", "turn_end", "tool_call", "tool_result", "execute" }) do
         \\  assert(seen[name] == "/work s1 true local/small nil", name .. ": " .. tostring(seen[name]))
         \\end
         \\for _, name in ipairs({ "run_start", "before_run_end", "run_end" }) do
@@ -8788,7 +8818,7 @@ test "Lua tool and hook participate in an agent run" {
         \\  jig.notify("adding")
         \\  return tostring(args.a + args.b)
         \\end }
-        \\jig.on("before_request", function(_, event) table.insert(event.prompt.jig, "(lua)") end)
+        \\jig.on("turn_start", function(_, event) table.insert(event.prompt.jig, "(lua)") end)
     );
     const made = t.builder.registry();
 
@@ -9374,7 +9404,7 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and subagent
     , "=test");
 }
 
-test "before_request event.events appends ephemeral events to one request without entering history or UI" {
+test "turn_start event.events appends ephemeral events to one request without entering history or UI" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -9384,20 +9414,20 @@ test "before_request event.events appends ephemeral events to one request withou
         \\saw_from_first = nil
         \\events_in_history = nil
         \\jig.tool { name = "ping", execute = function() return "pong" end }
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  calls = calls + 1
         \\  if calls == 1 then
         \\    table.insert(event.events, "first note")
         \\    table.insert(event.events, { source = "nudge", text = "second note" })
         \\  end
         \\end)
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  if calls == 1 then
         \\    saw_from_first = #event.events .. ":" .. event.events[1].source .. ":" .. event.events[2].source
         \\    table.insert(event.events, { text = "third note" })
         \\  end
         \\end)
-        \\jig.on("before_request", function(_, event)
+        \\jig.on("turn_start", function(_, event)
         \\  if calls == 1 then
         \\    event.events = { 123 }
         \\  end

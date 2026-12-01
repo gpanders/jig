@@ -336,13 +336,14 @@ const finished: Event = .{ .run = .{ .streamed = .{ .finished = .{
     .calls = 0,
     .events_pending = false,
 } } } };
-const kept = [_]Command{ .{ .run = .record_usage }, .{ .run = .keep_reply }, .{ .run = .{ .end = .done } } };
+const kept = [_]Command{ .{ .run = .record_usage }, .{ .run = .keep_reply }, .{ .run = .end_turn } };
 
 test "prompts during a run wait and start the next run without the run_end hooks" {
     var agent: Agent = .{};
     try expectSteps(&agent, &to_stream ++ [_]Step{
         .{ .{ .prompted = 2 }, &.{} },
-        .{ finished, &(kept ++ begun) },
+        .{ finished, &kept },
+        .{ .{ .run = .turn_ended }, &([_]Command{.{ .run = .{ .end = .done } }} ++ begun) },
     });
     try testing.expectEqual(0, agent.queued);
     try expectSteps(&agent, &.{

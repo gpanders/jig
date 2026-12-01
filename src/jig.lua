@@ -106,14 +106,16 @@ function jig.tool(tool) end
 ---@field parameters table JSON Schema object for tool arguments.
 ---@field prompt string[] Guidelines added to the system prompt.
 
----@class jig.event.BeforeEvent Ephemeral event appended to one request without entering history or UI transcripts.
+---@class jig.event.TurnEvent Ephemeral event appended to one turn without entering history or UI transcripts.
 ---@field source? string Event source name. Defaults to `"hook"`.
 ---@field text string Event text sent to the model.
 
----@class jig.event.BeforeRequest
----@field prompt table<string, jig.Section> System prompt sections for the request. `jig` contains Jig's own sections: lines are the base prompt and subsections are `agents`, `context`, `directory`, `docs`, `sandbox` and `skills`. After hooks run, Jig adds `tools` to `jig`.
----@field tools table<string, jig.event.Tool> Offered tools keyed by name. Set a tool to nil to omit it from the request. Hooks cannot add new tools.
----@field events (string|jig.event.BeforeEvent)[] Ephemeral events appended at the tail of this request only. Never stored in history or shown in UIs. Strings use source `"hook"`.
+---@class jig.event.TurnStart
+---@field prompt table<string, jig.Section> System prompt sections for the turn. `jig` contains Jig's own sections: lines are the base prompt and subsections are `agents`, `context`, `directory`, `docs`, `sandbox` and `skills`. After hooks run, Jig adds `tools` to `jig`.
+---@field tools table<string, jig.event.Tool> Offered tools keyed by name. Set a tool to nil to omit it from the turn. Hooks cannot add new tools.
+---@field events (string|jig.event.TurnEvent)[] Ephemeral events appended at the tail of this turn only. Never stored in history or shown in UIs. Strings use source `"hook"`.
+
+---@class jig.event.TurnEnd
 
 ---@class jig.Call
 ---@field name string
@@ -146,8 +148,11 @@ function jig.tool(tool) end
 ---Adds a hook during init. Hooks run in registration order. Mutate `event` to
 ---change the outcome; each hook gets the changes from earlier hooks.
 ---
----`before_request` can edit sections in `event.prompt`, tools in
----`event.tools`, and ephemeral tail events in `event.events` for one request.
+---`turn_start` runs before each turn's model request and can edit sections in
+---`event.prompt`, tools in `event.tools`, and ephemeral tail events in
+---`event.events` for that turn.
+---`turn_end` runs when a turn ends, after the model's reply and any tool calls
+---finish.
 ---`tool_call` can return a string reason to block the call, or a dialog
 ---handle to wait for user input. A cancelled dialog or failing callback blocks
 ---the call.
@@ -168,7 +173,8 @@ function jig.tool(tool) end
 ---`project` runs once after init.lua, with the directory where Jig started. It
 ---returns the absolute root of the directory's project, or nil to let the next
 ---hook answer. The first root wins. Without one, the root is the directory.
----@overload fun(event: "before_request", hook: fun(ctx: jig.Context, event: jig.event.BeforeRequest))
+---@overload fun(event: "turn_start", hook: fun(ctx: jig.Context, event: jig.event.TurnStart))
+---@overload fun(event: "turn_end", hook: fun(ctx: jig.Context, event: jig.event.TurnEnd))
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Dialog)?)
 ---@overload fun(event: "tool_result", hook: fun(ctx: jig.Context, event: jig.event.ToolResult))
 ---@overload fun(event: "run_start", hook: fun(ctx: jig.Context, event: jig.event.RunStart))
@@ -177,7 +183,7 @@ function jig.tool(tool) end
 ---@overload fun(event: "ui_attach", hook: fun(ctx: jig.Context, event: jig.event.UiAttach))
 ---@overload fun(event: "change_directory", hook: fun(ctx: jig.Context, event: jig.event.ChangeDirectory))
 ---@overload fun(event: "project", hook: fun(ctx: jig.Context, event: jig.event.Project): string?)
----@param event "before_request"|"tool_call"|"tool_result"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"|"project"
+---@param event "turn_start"|"turn_end"|"tool_call"|"tool_result"|"run_start"|"before_run_end"|"run_end"|"ui_attach"|"change_directory"|"project"
 ---@param hook function
 function jig.on(event, hook) end
 
