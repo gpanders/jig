@@ -295,6 +295,11 @@ pub const Engine = struct {
         return self.bio.rx.append(ciphertext);
     }
 
+    /// True when unread ciphertext or decrypted plaintext is buffered in the engine.
+    pub fn hasBufferedInput(self: *const Engine) bool {
+        return self.bio.rx.readable().len > 0 or c.mbedtls_ssl_get_bytes_avail(&self.ssl) > 0;
+    }
+
     pub fn pendingWrite(self: *const Engine) []const u8 {
         return self.bio.tx.readable();
     }
@@ -413,6 +418,11 @@ pub const Stream = struct {
     pub fn deinit(self: *Stream) void {
         self.engine.deinit();
         self.* = undefined;
+    }
+
+    /// True when EOF was observed or unread bytes sit in the reader or TLS engine.
+    pub fn hasBufferedInput(self: *const Stream) bool {
+        return self.eof_reached or self.reader.bufferedLen() > 0 or self.engine.hasBufferedInput();
     }
 
     fn handshake(self: *Stream) InitError!void {
