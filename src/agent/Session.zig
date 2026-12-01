@@ -115,6 +115,24 @@ pub const Options = struct {
     place: *Place,
     /// The first prompt.
     task: []const u8,
+    /// Optional fixed number matching the job id.
+    number: ?u32 = null,
+};
+
+pub const ReopenOptions = struct {
+    number: u32,
+    /// The id of the agent whose call sends the follow-up. Null for root.
+    caller: ?[]const u8,
+    call_id: []const u8,
+    depth: u32,
+    quiet: bool,
+    title: []const u8,
+    agent: agents.Definition,
+    selection: Core.Selection,
+    place: *Place,
+    file: *Journal,
+    loaded: Journal.Loaded,
+    prompt: []const u8,
 };
 
 /// Starts the session of a new subagent and adds it to the core's
@@ -142,8 +160,54 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
     const agent = try memory.create(agents.Definition);
     agent.* = try options.agent.dupe(memory);
     self.agent = agent;
-    try self.assignId();
+    try self.assignId(options.number);
     try self.addPrompt(try gpa.dupe(u8, options.task), self.clock());
+    core.status_lock.lockUncancelable(core.io);
+    defer core.status_lock.unlock(core.io);
+    try core.sessions.append(gpa, self);
+    return self;
+}
+
+/// Reopens an ended subagent from its loaded journal, restores its last
+/// working directory, appends `prompt`, and registers it in `core.sessions`.
+/// Takes ownership of `options.file` and `options.loaded.history`.
+pub fn reopen(core: *Core, options: ReopenOptions) error{OutOfMemory}!*Session {
+    const gpa = core.gpa;
+    const self = try gpa.create(Session);
+    errdefer gpa.destroy(self);
+    core.enter(options.place);
+    self.* = .{
+        .core = core,
+        .id = "",
+        .number = options.number,
+        .selection = options.selection,
+        .depth = options.depth,
+        .quiet = options.quiet,
+        .history = options.loaded.history.toMultiArrayList(),
+        .next_id = nextId(options.loaded.history, options.file),
+        .seen = .init(gpa, options.place.cwd),
+        .memory = .init(gpa),
+        .place = options.place,
+    };
+    self.useFile(options.file);
+    errdefer self.deinit();
+    const memory = self.memory.allocator();
+    if (options.caller) |caller| self.caller = try memory.dupe(u8, caller);
+    self.call_id = try memory.dupe(u8, options.call_id);
+    self.title = try memory.dupe(u8, options.title);
+    self.id = try memory.print("{s}/{d}", .{ self.core.id, self.number });
+    const agent = try memory.create(agents.Definition);
+    agent.* = try options.agent.dupe(memory);
+    self.agent = agent;
+    const saved_cwd = options.loaded.cwd orelse if (options.loaded.header_cwd.len > 0)
+        options.loaded.header_cwd
+    else
+        null;
+    if (saved_cwd) |cwd| {
+        // ziglint-ignore: Z026
+        self.restoreCwd(cwd) catch {};
+    }
+    try self.addPrompt(try gpa.dupe(u8, options.prompt), self.clock());
     core.status_lock.lockUncancelable(core.io);
     defer core.status_lock.unlock(core.io);
     try core.sessions.append(gpa, self);
@@ -196,29 +260,34 @@ pub fn useFile(self: *Session, file: ?*Journal) void {
     self.unrecorded = false;
 }
 
-/// Gives the subagent the next free number and records its session in a
-/// new file under that number. It skips numbers whose files exist, such as
-/// those of a resumed session's subagents.
-fn assignId(self: *Session) error{OutOfMemory}!void {
-    self.number = self.record();
+/// Gives the subagent its number (from `preferred` when set, else next free)
+/// and records its session in a new file under that number.
+fn assignId(self: *Session, preferred: ?u32) error{OutOfMemory}!void {
+    self.number = self.record(preferred);
     self.id = try self.memory.allocator().print("{s}/{d}", .{ self.core.id, self.number });
 }
 
-/// Takes the next id and records the session in a file under it when the
-/// session is recorded. Returns the id.
-fn record(self: *Session) u32 {
+/// Takes `preferred` (or the next id) and records the session in a file under
+/// it when the session is recorded. Returns the id.
+fn record(self: *Session, preferred: ?u32) u32 {
     const core = self.core;
-    var id = self.core.next_agent.fetchAdd(1, .monotonic);
-    const dir = self.core.session_dir orelse return id;
+    var id = preferred orelse core.next_agent.fetchAdd(1, .monotonic);
+    const dir = core.session_dir orelse return id;
     const failed = "cannot write the session file of a subagent; its run is not recorded";
     const file = core.gpa.create(Journal) catch {
         core.sendNotice(.err, failed);
         return id;
     };
+    const meta: Journal.AgentMeta = .{
+        .parent = self.caller orelse core.id,
+        .agent = if (self.agent) |def| def.name else null,
+        .title = self.title,
+        .depth = self.depth,
+    };
     for (0..max_taken_ids) |_| {
-        file.createAgent(core.io, dir, self.core.id, id, self.place.cwd) catch |err| switch (err) {
+        file.createAgent(core.io, dir, core.id, id, self.place.cwd, meta) catch |err| switch (err) {
             error.PathAlreadyExists => {
-                id = self.core.next_agent.fetchAdd(1, .monotonic);
+                id = if (core.jobs) |jobs| jobs.allocateId() else core.next_agent.fetchAdd(1, .monotonic);
                 continue;
             },
             else => break,

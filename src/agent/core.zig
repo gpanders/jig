@@ -52,6 +52,9 @@ pub const Core = struct {
     io: std.Io,
     environ: std.process.Environ,
     jobs: ?*Jobs,
+    /// Internal job table created when `Options.jobs` is null, so subagent
+    /// jobs always work in `Core`.
+    owned_jobs: ?*Jobs = null,
     providers: []const NamedProvider,
     base_prompt: []const u8,
     registry: *const Registry,
@@ -140,6 +143,8 @@ pub const Core = struct {
         /// the loop when non-null.
         agent: ?[]const u8 = null,
         event: provider.Event,
+        /// Background job id whose notification is acknowledged on delivery.
+        job_id: u32 = 0,
 
         pub fn deinit(self: Wake, gpa: std.mem.Allocator) void {
             if (self.agent) |id| gpa.free(id);
@@ -158,6 +163,8 @@ pub const Core = struct {
         batch: Loop.Returned,
         /// A subagent waits for the loop to take it.
         spawn: *Spawn,
+        /// Interrupts the subagent with this id (owned by core.gpa).
+        stop_agent: []const u8,
         /// An event for the model. The loop owns it.
         wake: Wake,
         /// `choose` changed the selection of the agent with this id, which
@@ -474,11 +481,27 @@ pub const Core = struct {
         errdefer gpa.free(place_cwd);
         var sessions: std.ArrayList(*Session) = try .initCapacity(gpa, 1);
         errdefer sessions.deinit(gpa);
+        var owned_jobs: ?*Jobs = null;
+        const active_jobs: *Jobs = if (options.jobs) |given| given else blk: {
+            const made_jobs = try gpa.create(Jobs);
+            made_jobs.* = .init(gpa, io);
+            made_jobs.max_per_agent = options.limits.jobs;
+            owned_jobs = made_jobs;
+            break :blk made_jobs;
+        };
+        errdefer if (owned_jobs) |j| {
+            j.deinit();
+            gpa.destroy(j);
+        };
+        if (options.session_dir) |dir| {
+            active_jobs.advancePast(Journal.maxAgentNumber(io, dir, sid));
+        }
         self.* = .{
             .gpa = gpa,
             .io = io,
             .environ = options.environ,
-            .jobs = options.jobs,
+            .jobs = active_jobs,
+            .owned_jobs = owned_jobs,
             .providers = providers,
             .problems = options.problems,
             .startup_events = options.events,
@@ -552,7 +575,7 @@ pub const Core = struct {
     pub fn start(self: *Core) !void {
         errdefer self.stop();
         self.loop_task = try self.io.concurrent(Loop.main, .{ self, &self.root });
-        if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
+        if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded, .ack_on_deliver = true });
     }
 
     /// Whether the session is written to disk.
@@ -912,9 +935,22 @@ pub const Core = struct {
         return .{ .source = clean_source, .text = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) };
     }
 
-    fn jobEnded(ctx: *anyopaque, agent_id: []const u8, tool: []const u8, _: u32, text: []const u8) void {
+    fn jobEnded(ctx: *anyopaque, agent_id: []const u8, tool: []const u8, id: u32, text: []const u8) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        self.raiseFor(agent_id, tool, text);
+        const event = self.textEvent(tool, text) catch {
+            if (self.jobs) |jobs| jobs.markNotified(id);
+            return;
+        };
+        const target: ?[]const u8 = if (agent_id.len > 0) self.gpa.dupe(u8, agent_id) catch {
+            event.deinit(self.gpa);
+            if (self.jobs) |jobs| jobs.markNotified(id);
+            return;
+        } else null;
+        self.events.putUncancelable(self.io, .{ .wake = .{
+            .agent = target,
+            .event = event,
+            .job_id = id,
+        } }) catch unreachable;
     }
 
     /// Opens a connection to `ui`. Valid after `start`. The caller closes
@@ -983,7 +1019,7 @@ pub const Core = struct {
             .dialog_open => |open| open.dialog.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
             .ending => |ending| for (ending.prompts.items()) |prompt| self.gpa.free(prompt),
-            .chosen => |agent| self.gpa.free(agent),
+            .chosen, .stop_agent => |agent| self.gpa.free(agent),
             .done, .run, .batch, .end, .actions_changed, .published, .started => {},
             .spawn => |spawned| {
                 spawned.outcome = .stopping;
@@ -1009,6 +1045,10 @@ pub const Core = struct {
         self.sessions.deinit(self.gpa);
         self.gpa.free(self.providers);
         freeNames(self.gpa, self.own_names);
+        if (self.owned_jobs) |owned| {
+            owned.deinit();
+            self.gpa.destroy(owned);
+        }
         self.confirms.deinit(self.gpa);
         self.gpa.destroy(self);
     }
@@ -1315,25 +1355,117 @@ pub const Core = struct {
         context_window: u32,
     };
 
-    /// Starts the subagents that the `agent` tool asks for.
+    /// Starts or follows up with subagents that the `agent` tool asks for.
     pub fn spawner(self: *Core) tools.agent.Spawner {
-        return .{ .ctx = self, .run = spawn };
+        return .{ .ctx = self, .run = spawn, .follow_up = followUp };
     }
+
+    /// Reference-counted completion waiter shared between a running subagent
+    /// in `Loop` and the blocking call or `Jobs` task that waits for it.
+    pub const SubagentWaiter = struct {
+        core: *Core,
+        agent_id: []const u8,
+        lock: std.Io.Mutex = .init,
+        refs: u8 = 2,
+        done: Latch = .{},
+        status: Jobs.Status = .completed,
+        header: []const u8 = "",
+        reply: []const u8 = "",
+
+        pub fn create(core: *Core, agent_id: []const u8) std.mem.Allocator.Error!*SubagentWaiter {
+            const self = try core.gpa.create(SubagentWaiter);
+            errdefer core.gpa.destroy(self);
+            self.* = .{
+                .core = core,
+                .agent_id = try core.gpa.dupe(u8, agent_id),
+            };
+            return self;
+        }
+
+        pub fn complete(
+            self: *SubagentWaiter,
+            status: Jobs.Status,
+            header: []const u8,
+            reply: []const u8,
+        ) void {
+            const core = self.core;
+            self.status = status;
+            self.header = header;
+            self.reply = reply;
+            self.done.set(core.io);
+            self.release();
+        }
+
+        pub fn release(self: *SubagentWaiter) void {
+            const core = self.core;
+            self.lock.lockUncancelable(core.io);
+            self.refs -= 1;
+            const last = self.refs == 0;
+            self.lock.unlock(core.io);
+            if (!last) return;
+            core.gpa.free(self.agent_id);
+            if (self.header.len > 0) core.gpa.free(self.header);
+            if (self.reply.len > 0) core.gpa.free(self.reply);
+            core.gpa.destroy(self);
+        }
+
+        /// Blocks until the subagent finishes. If `abort` is set first,
+        /// interrupts the subagent and waits for it to wind down.
+        pub fn wait(self: *SubagentWaiter, abort: *Latch) void {
+            const io = self.core.io;
+            var wake: std.Io.Event = .unset;
+            var on_done: Latch.Listener = .{ .event = &wake };
+            var on_abort: Latch.Listener = .{ .event = &wake };
+            self.done.listen(io, &on_done);
+            defer self.done.unlisten(io, &on_done);
+            abort.listen(io, &on_abort);
+            defer abort.unlisten(io, &on_abort);
+
+            var interrupted = false;
+            while (!self.done.isSet()) {
+                if (!interrupted and abort.isSet()) {
+                    interrupted = true;
+                    if (self.core.gpa.dupe(u8, self.agent_id)) |copy| {
+                        self.core.events.putUncancelable(io, .{ .stop_agent = copy }) catch unreachable;
+                    } else |_| {}
+                }
+                wake.waitUncancelable(io);
+                wake.reset();
+            }
+        }
+
+        fn runJob(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
+            const self: *SubagentWaiter = @ptrCast(@alignCast(raw));
+            self.wait(handle.abort());
+            return .{
+                .status = self.status,
+                .text = self.reply,
+                .event_header = if (self.header.len > 0) self.header else null,
+            };
+        }
+
+        fn deinitJob(_: std.mem.Allocator, _: std.Io, raw: *anyopaque) void {
+            const self: *SubagentWaiter = @ptrCast(@alignCast(raw));
+            self.release();
+        }
+    };
 
     fn spawn(
         ctx: *anyopaque,
+        tool_ctx: tools.Context,
         arena: std.mem.Allocator,
-        call_id: []const u8,
-        hidden: bool,
         title: []const u8,
-        depth: u32,
-        parent: tools.Context.Metadata,
         definition: *const agents.Definition,
         task: []const u8,
     ) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const out_of_memory = "the subagent ran out of memory";
-        const caller = self.enterSessionOf(parent.agent_id orelse self.id) orelse
+        const parent = tool_ctx.metadata;
+        const caller_id = parent.agent_id orelse self.id;
+        if (tool_ctx.background) {
+            if (self.checkJobSlot(arena, caller_id, null)) |err_res| return err_res;
+        }
+        const caller = self.enterSessionOf(caller_id) orelse
             return tools.plainResult(arena, "not run: the agent does not run any more", true);
         const place = caller.place;
         defer self.leave(place);
@@ -1349,35 +1481,247 @@ pub const Core = struct {
             ) catch "not run: the model of the agent is not available";
             return tools.plainResult(arena, text, true);
         };
+        const number: ?u32 = if (self.jobs) |jobs| jobs.allocateId() else null;
         const session = Session.create(self, .{
-            .caller = if (depth == 0) null else parent.agent_id.?,
-            .call_id = call_id,
-            .depth = depth + 1,
-            .quiet = hidden,
+            .caller = if (tool_ctx.depth == 0) null else parent.agent_id.?,
+            .call_id = tool_ctx.call_id,
+            .depth = tool_ctx.depth + 1,
+            .quiet = tool_ctx.hidden,
             .title = title,
             .agent = inherited,
             .selection = selection,
             .place = place,
             .task = task,
+            .number = number,
         }) catch return tools.plainResult(arena, out_of_memory, true);
-        // The loop can free a started session as soon as it answers.
+        return self.launchSubagent(tool_ctx, arena, caller_id, session, title, false);
+    }
+
+    fn followUp(
+        ctx: *anyopaque,
+        tool_ctx: tools.Context,
+        arena: std.mem.Allocator,
+        number: u32,
+        prompt: []const u8,
+    ) tools.Result {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        const caller_id = tool_ctx.metadata.agent_id orelse self.id;
+        return self.startFollowUp(tool_ctx, arena, caller_id, number, prompt);
+    }
+
+    /// Loads an ended subagent's journal (`agents/<number>.jsonl`), restores
+    /// its last directory, appends `prompt`, and runs it again under job
+    /// `number`. Reusable by both the `agent` tool (`to`) and user prompts to
+    /// an unloaded subagent.
+    pub fn startFollowUp(
+        self: *Core,
+        tool_ctx: tools.Context,
+        arena: std.mem.Allocator,
+        caller_id: []const u8,
+        number: u32,
+        prompt: []const u8,
+    ) tools.Result {
+        const out_of_memory = "the subagent ran out of memory";
+        if (tool_ctx.background) {
+            if (self.checkJobSlot(arena, caller_id, number)) |err_res| return err_res;
+        }
+        const caller = self.enterSessionOf(caller_id) orelse
+            return tools.plainResult(arena, "not run: the agent does not run any more", true);
+        const place = caller.place;
+        defer self.leave(place);
+        const dir = self.session_dir orelse
+            return tools.plainResult(arena, "not run: follow-up requires a saved session", true);
+
+        const file = self.gpa.create(Journal) catch return tools.plainResult(arena, out_of_memory, true);
+        var loaded = file.openAgent(self.gpa, self.io, dir, self.id, number, null) catch |err| {
+            self.gpa.destroy(file);
+            return switch (err) {
+                error.FileNotFound => tools.plainResult(
+                    arena,
+                    arena.print("there is no subagent {d}", .{number}) catch "there is no such subagent",
+                    true,
+                ),
+                error.WouldBlock => tools.plainResult(
+                    arena,
+                    arena.print("not run: agent {d} is still running", .{number}) catch "agent is still running",
+                    true,
+                ),
+                else => tools.plainResult(arena, "cannot open the subagent's session file", true),
+            };
+        };
+        var keep_file = false;
+        defer if (!keep_file) {
+            file.close();
+            self.gpa.destroy(file);
+        };
+        defer loaded.deinit(self.gpa);
+
+        const owner = loaded.meta.parent orelse self.id;
+        if (!std.mem.eql(u8, Session.bareId(owner), Session.bareId(caller_id))) {
+            return tools.plainResult(
+                arena,
+                arena.print("there is no subagent {d} started by this agent", .{number}) catch "not your subagent",
+                true,
+            );
+        }
+        const parent = tool_ctx.metadata;
+        var above = (parent.agent orelse if (place.agents) |set| set.root() else &agents.default).*;
+        if (parent.model) |name| above.model = name;
+        if (parent.thinking) |text| above.thinking = std.meta.stringToEnum(models.Level, text) orelse above.thinking;
+        const agent_name = loaded.meta.agent orelse agents.default.name;
+        const def = if (tool_ctx.agents) |set|
+            set.find(agent_name) orelse &agents.default
+        else if (place.agents) |set|
+            set.find(agent_name) orelse &agents.default
+        else
+            &agents.default;
+        const inherited = agents.inherit(arena, def.*, above) catch
+            return tools.plainResult(arena, out_of_memory, true);
+        var selection = self.selectionFor(&inherited) orelse {
+            const text = arena.print(
+                "not run: the model {s} of the agent {s} is not available",
+                .{ inherited.model.?, inherited.name },
+            ) catch "not run: the model of the agent is not available";
+            return tools.plainResult(arena, text, true);
+        };
+        if (loaded.selection) |saved| {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            if (models.indexOf(self.models, saved.model)) |index| {
+                if (self.usable(&self.models[index])) {
+                    selection.model = @intCast(index);
+                    selection.wanted = saved.level;
+                    selection.level = models.clamp(&self.models[index], saved.level);
+                }
+            }
+        }
+        const title = loaded.meta.title orelse agent_name;
+        const depth = loaded.meta.depth orelse (tool_ctx.depth + 1);
+        const session = Session.reopen(self, .{
+            .number = number,
+            .caller = if (tool_ctx.depth == 0) null else caller_id,
+            .call_id = tool_ctx.call_id,
+            .depth = depth,
+            .quiet = tool_ctx.hidden,
+            .title = title,
+            .agent = inherited,
+            .selection = selection,
+            .place = place,
+            .file = file,
+            .loaded = loaded,
+            .prompt = prompt,
+        }) catch return tools.plainResult(arena, out_of_memory, true);
+        keep_file = true;
+        loaded.history = .empty;
+        return self.launchSubagent(tool_ctx, arena, caller_id, session, title, true);
+    }
+
+    fn checkJobSlot(self: *Core, arena: std.mem.Allocator, caller_id: []const u8, reuse_id: ?u32) ?tools.Result {
+        const jobs = self.jobs orelse return tools.plainResult(arena, "background jobs are not available here", true);
+        jobs.canStart(caller_id, reuse_id) catch |err| return switch (err) {
+            error.JobsDisabled => tools.plainResult(arena, "background jobs are disabled (jig.limits.jobs is 0)", true),
+            error.JobStillRunning => tools.plainResult(
+                arena,
+                arena.print("not run: agent {d} is still running", .{reuse_id.?}) catch "agent is still running",
+                true,
+            ),
+            error.JobsFull => tools.plainResult(
+                arena,
+                arena.print(
+                    "too many background jobs: jig.limits.jobs allows {d} per agent, and all are still running",
+                    .{jobs.max_per_agent},
+                ) catch "too many background jobs",
+                true,
+            ),
+            else => tools.plainResult(arena, "cannot start background job", true),
+        };
+        return null;
+    }
+
+    fn launchSubagent(
+        self: *Core,
+        tool_ctx: tools.Context,
+        arena: std.mem.Allocator,
+        caller_id: []const u8,
+        session: *Session,
+        title: []const u8,
+        is_follow_up: bool,
+    ) tools.Result {
+        const out_of_memory = "the subagent ran out of memory";
         const number = session.number;
-        var spawned: Spawn = .{ .session = session };
+        const agent_id = arena.dupe(u8, session.id) catch {
+            session.destroy();
+            return tools.plainResult(arena, out_of_memory, true);
+        };
+        const waiter = SubagentWaiter.create(self, agent_id) catch {
+            session.destroy();
+            return tools.plainResult(arena, out_of_memory, true);
+        };
+        var spawned: Spawn = .{ .session = session, .waiter = waiter };
         self.events.putUncancelable(self.io, .{ .spawn = &spawned }) catch unreachable;
         spawned.answered.waitUncancelable(self.io);
-        if (spawned.outcome != .started) session.destroy();
-        return switch (spawned.outcome) {
-            .started => tools.plainResult(arena, arena.print(
+        if (spawned.outcome != .started) {
+            // Loop never took ownership of waiter or session.
+            waiter.release();
+            waiter.release();
+            session.destroy();
+            return switch (spawned.outcome) {
+                .started => unreachable,
+                .out_of_memory => tools.plainResult(arena, out_of_memory, true),
+                .stopping => tools.plainResult(arena, "not run: jig is stopping", true),
+                .already_running => tools.plainResult(
+                    arena,
+                    arena.print("not run: agent {d} is still running", .{number}) catch "agent is still running",
+                    true,
+                ),
+                .full => tools.plainResult(arena, arena.print(
+                    "not run: jig.limits.subagents allows {d} subagent{s} at once",
+                    .{ self.limits.subagents, if (self.limits.subagents == 1) "" else "s" },
+                ) catch "not run: too many subagents run at once", true),
+            };
+        }
+
+        if (!tool_ctx.background) {
+            waiter.wait(tool_ctx.abort);
+            const text = arena.dupe(u8, if (waiter.reply.len > 0) waiter.reply else waiter.header) catch "";
+            const is_err = waiter.status != .completed;
+            waiter.release();
+            return tools.plainResult(arena, text, is_err);
+        }
+
+        const jobs = self.jobs.?;
+        _ = jobs.startTask(caller_id, .{
+            .tool = tools.agent.tool_name,
+            .label = title,
+            .started = std.Io.Clock.awake.now(self.io),
+            .reuse_id = number,
+            .state = waiter,
+            .run = SubagentWaiter.runJob,
+            .deinit = SubagentWaiter.deinitJob,
+        }) catch {
+            if (self.gpa.dupe(u8, agent_id)) |copy| {
+                self.events.putUncancelable(self.io, .{ .stop_agent = copy }) catch unreachable;
+            } else |_| {}
+            waiter.release();
+            return tools.plainResult(arena, "cannot start background job for subagent", true);
+        };
+        const msg = if (is_follow_up)
+            arena.print(
+                "[sent follow-up to agent {d} in the background; its reply comes as an event when it ends]",
+                .{number},
+            ) catch "[sent follow-up to the agent in the background]"
+        else
+            arena.print(
                 "[started agent {d} in the background; its reply comes as an event when it ends]",
                 .{number},
-            ) catch "[started the agent in the background]", false),
-            .out_of_memory => tools.plainResult(arena, out_of_memory, true),
-            .stopping => tools.plainResult(arena, "not run: jig is stopping", true),
-            .full => tools.plainResult(arena, arena.print(
-                "not run: jig.limits.subagents allows {d} subagent{s} at once",
-                .{ self.limits.subagents, if (self.limits.subagents == 1) "" else "s" },
-            ) catch "not run: too many subagents run at once", true),
-        };
+            ) catch "[started the agent in the background]";
+        var result = tools.plainResult(arena, msg, false);
+        result.details_json = std.json.Stringify.valueAlloc(
+            arena,
+            .{ .agent = agent_id, .job = number },
+            .{},
+        ) catch "";
+        return result;
     }
 
     /// The selection of a subagent: the model and level of its definition,
@@ -1402,6 +1746,7 @@ pub const Core = struct {
     /// answers at once and does not touch the value after it answers.
     pub const Spawn = struct {
         session: *Session,
+        waiter: ?*SubagentWaiter = null,
         outcome: Outcome = .out_of_memory,
         answered: std.Io.Event = .unset,
 
@@ -1411,6 +1756,7 @@ pub const Core = struct {
             out_of_memory,
             /// As many subagents run as `jig.limits.subagents` allows.
             full,
+            already_running,
             stopping,
         };
     };
@@ -7549,6 +7895,251 @@ test "any allowed tool called with background=true wakes its agent with its resu
     try testing.expect(std.mem.find(u8, last.event.text, "finished remote call") != null);
 }
 
+test "subagent follow-up reloads journal history, restores cwd, and survives job cap reaping" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sessions");
+    try tmp.dir.createDirPath(testing.io, "work/sub");
+    const sessions_dir = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
+    defer sessions_dir.close(testing.io);
+    const work_dir = try std.Io.Dir.path.join(arena, &.{ tmp.path(), "work" });
+
+    const Places = struct {
+        fn build(_: *anyopaque, cwd: []const u8) anyerror!*Place {
+            const place = try testing.allocator.create(Place);
+            place.* = .{ .cwd = try testing.allocator.dupe(u8, cwd) };
+            return place;
+        }
+        fn free(_: *anyopaque, place: *Place) void {
+            testing.allocator.free(place.cwd);
+            testing.allocator.destroy(place);
+        }
+    };
+    var places_ctx: u8 = 0;
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    jobs.max_per_agent = 1;
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.session_id = "20260102T030405-0123abcd";
+    options.cwd = work_dir;
+    options.places = .{ .ctx = &places_ctx, .build = Places.build, .free = Places.free };
+    options.session_dir = sessions_dir;
+    options.environ = testing.environ;
+    options.jobs = &jobs;
+    options.limits.jobs = 1;
+
+    const cd_args = try std.json.Stringify.valueAlloc(arena, .{ .path = "sub" }, .{});
+    const bg_bash = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = "echo ok", .cwd = work_dir, .background = true },
+        .{},
+    );
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        // 0: root starts subagent 1
+        .{
+            .calls = &.{toolCall("a1", "agent", "{\"description\":\"worker\",\"prompt\":\"move to sub\"}")},
+            .finish = .tool_calls,
+            .prompt = "start",
+        },
+        // 1: root waits
+        .{ .text = &.{"started 1"}, .prompt = "start" },
+        // 2: subagent 1 calls cd("sub")
+        .{
+            .calls = &.{toolCall("cd1", "cd", cd_args)},
+            .finish = .tool_calls,
+            .prompt = "move to sub",
+        },
+        // 3: subagent 1 finishes first turn
+        .{ .text = &.{"in sub now"}, .prompt = "move to sub" },
+        // 4: root woken by subagent 1; starts bash job 2 (reaping ended job 1 because max_per_agent = 1)
+        .{
+            .calls = &.{toolCall("b1", "bash", bg_bash)},
+            .finish = .tool_calls,
+            .prompt = "start",
+        },
+        // 5: root waits for bash job 2
+        .{ .text = &.{"started bash"}, .prompt = "start" },
+        // 6: root woken by bash job 2; confirms job 1 was reaped, then sends follow-up to agent 1
+        .{
+            .calls = &.{
+                toolCall("j1", "job", "{\"action\":\"status\",\"id\":1}"),
+                toolCall("f1", "agent", "{\"to\":1,\"prompt\":\"follow up\"}"),
+            },
+            .finish = .tool_calls,
+            .prompt = "start",
+        },
+        // 7: root waits for follow-up
+        .{ .text = &.{"followed up"}, .prompt = "start" },
+        // 8: subagent 1 follow-up turn runs pwd to verify restored cwd
+        .{
+            .calls = &.{toolCall("pwd1", "bash", "{\"command\":\"pwd\"}")},
+            .finish = .tool_calls,
+            .prompt = "move to sub",
+        },
+        // 9: subagent 1 finishes follow-up turn
+        .{ .text = &.{"still in sub"}, .prompt = "move to sub" },
+        // 10: root woken by follow-up reply, reads job 1 output
+        .{
+            .calls = &.{toolCall("j2", "job", "{\"action\":\"output\",\"id\":1}")},
+            .finish = .tool_calls,
+            .prompt = "start",
+        },
+        // 11: root done
+        .{ .text = &.{"all done"}, .prompt = "start" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("start");
+    try harness.script.waitForCount(12);
+    try harness.log.waitForRunEnds(1);
+
+    // Job 1 was reaped when bash job 2 ran, so status for job 1 returned an error before follow-up.
+    const step7_msgs = harness.script.answered(7).?.messages;
+    try testing.expect(std.mem.find(u8, step7_msgs[step7_msgs.len - 2].tool_result.text, "there is no job 1") != null);
+    try testing.expect(
+        std.mem.find(u8, step7_msgs[step7_msgs.len - 1].tool_result.text, "sent follow-up to agent 1") != null,
+    );
+
+    // Follow-up request to subagent 1 includes its earlier reply and runs pwd in the restored cwd (…/work/sub).
+    const followup_req = harness.script.answered(8).?;
+    var saw_prior_reply = false;
+    for (followup_req.messages) |msg| {
+        if (msg == .assistant and std.mem.eql(u8, msg.assistant.text, "in sub now")) saw_prior_reply = true;
+    }
+    try testing.expect(saw_prior_reply);
+    const pwd_msgs = harness.script.answered(9).?.messages;
+    try testing.expect(std.mem.find(u8, pwd_msgs[pwd_msgs.len - 1].tool_result.text, "/work/sub") != null);
+
+    // Root received the follow-up wake event for agent 1 and read job 1 output.
+    const step10_msgs = harness.script.answered(10).?.messages;
+    try testing.expectEqualStrings(
+        "agent 1 ended with this reply:\n\nstill in sub",
+        step10_msgs[step10_msgs.len - 1].event.text,
+    );
+    const step11_msgs = harness.script.answered(11).?.messages;
+    try testing.expect(std.mem.find(u8, step11_msgs[step11_msgs.len - 1].tool_result.text, "still in sub") != null);
+}
+
+test "follow-up refuses running or unknown subagents and job stop ends a running subagent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.session_id = "20260102T030405-0123abcd";
+    options.session_dir = tmp.dir;
+    options.jobs = &jobs;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        // 0: root starts subagent 1
+        .{
+            .calls = &.{toolCall("a1", "agent", "{\"description\":\"hold\",\"prompt\":\"hold on\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        // 1: subagent 1 holds while running
+        .{ .text = &.{"holding"}, .hold = true, .prompt = "hold on" },
+        // 2: root tries follow-up to running agent 1, unknown agent 99, then stops job 1
+        .{
+            .calls = &.{
+                toolCall("f_run", "agent", "{\"to\":1,\"prompt\":\"too soon\"}"),
+                toolCall("f_bad", "agent", "{\"to\":99,\"prompt\":\"missing\"}"),
+                toolCall("s1", "job", "{\"action\":\"stop\",\"id\":1}"),
+            },
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        // 3: root finishes run 1
+        .{ .text = &.{"stopped"}, .prompt = "go" },
+        // 4: root woken when stopped subagent 1 ends
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForCount(4);
+    harness.script.release();
+    try harness.script.waitForCount(5);
+    try harness.log.waitForRunEnds(2);
+
+    const step3 = harness.script.answered(3).?.messages;
+    try testing.expect(std.mem.find(u8, step3[step3.len - 3].tool_result.text, "agent 1 is still running") != null);
+    try testing.expect(std.mem.find(u8, step3[step3.len - 2].tool_result.text, "there is no subagent 99") != null);
+    try testing.expect(std.mem.find(u8, step3[step3.len - 1].tool_result.text, "stopped job 1") != null);
+}
+
+test "job and agent ids share one counter that advances past existing agent journals on resume" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const sid = "20260102T030405-0123abcd";
+    var pre: Journal = undefined;
+    try pre.createAgent(testing.io, tmp.dir, sid, 5, "/work", .{ .parent = sid });
+    pre.close();
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.session_id = sid;
+    options.session_dir = tmp.dir;
+    options.cwd = tmp.path();
+    options.environ = testing.environ;
+    options.jobs = &jobs;
+    const bg_bash = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = "true", .cwd = tmp.path(), .background = true },
+        .{},
+    );
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{
+                toolCall("b1", "bash", bg_bash),
+                toolCall("a1", "agent", "{\"description\":\"next\",\"prompt\":\"hi\"}"),
+            },
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"ok"}, .prompt = "go" },
+        .{ .text = &.{"from 7"}, .prompt = "hi" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForCount(4);
+    try harness.log.waitForRunEnds(2);
+
+    const step1 = harness.script.answered(1).?.messages;
+    // Bash gets job 6 (past existing agents/5.jsonl) and subagent gets job/agent 7.
+    try testing.expect(std.mem.find(u8, step1[step1.len - 2].tool_result.text, "job 6") != null);
+    try testing.expect(std.mem.find(u8, step1[step1.len - 1].tool_result.text, "agent 7") != null);
+}
+
 test "a nested subagent's reply goes to the agent that started it, whatever its call id" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -9609,6 +10200,7 @@ test "a subagent interrupted during its run_start hooks ends its run" {
     gate.open.set(testing.io);
     try harness.log.waitFor(.agent_end, 1);
     harness.script.release();
+    try harness.script.waitForCount(3);
     try harness.log.waitForRunEnds(1);
 
     const woken = harness.script.answered(2).?.messages;
@@ -9816,6 +10408,7 @@ test "before_run_end hooks continue any agent's run a limited number of times in
         try harness.submit("go");
         if (case.agent != null) try harness.log.waitFor(.agent_end, 1);
         harness.script.release();
+        try harness.script.waitForCount(case.steps.len);
         try harness.log.waitForRunEnds(1);
 
         try testing.expectEqual(case.steps.len, harness.script.count());

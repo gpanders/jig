@@ -684,6 +684,8 @@ pub const Node = struct {
     /// Its history, for a replay. Null for the root, whose journal
     /// changes with the session.
     journal: ?*Journal = null,
+    /// Optional completion waiter for job-backed subagents.
+    waiter: ?*Core.SubagentWaiter = null,
 
     /// Whether its run, hooks, or manual compaction is active.
     fn isActive(self: *const Node) bool {
@@ -1009,6 +1011,10 @@ pub fn main(core: *Core, root: *Session) void {
                 closed.forgotten.set(core.io);
             },
             .wake => |given| self.deliverWake(given),
+            .stop_agent => |id| {
+                defer core.gpa.free(id);
+                if (self.agentWith(id)) |agent| _ = self.interrupt(agent);
+            },
             .chosen => |agent| {
                 defer core.gpa.free(agent);
                 const selected: ?Core.Selection = selected: {
@@ -2053,6 +2059,7 @@ fn endIfAlone(self: *Loop) void {
 /// Displays an event to the user and delivers it to the model per `raise`.
 fn deliverWake(self: *Loop, given: Core.Wake) void {
     const gpa = self.core.gpa;
+    if (given.job_id != 0) if (self.core.jobs) |jobs| jobs.markNotified(given.job_id);
     const target = if (given.agent) |id| target: {
         defer gpa.free(id);
         break :target self.agentWith(id) orelse return given.event.deinit(gpa);
@@ -2137,8 +2144,9 @@ fn addEvents(self: *Loop, agent: *Node) !void {
 fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     const core = self.core;
     if (self.stopping) return answerSpawn(core, spawn, .stopping);
-    if (self.subagentCount() >= core.limits.subagents) return answerSpawn(core, spawn, .full);
     const session = spawn.session;
+    if (self.agentWith(session.id) != null) return answerSpawn(core, spawn, .already_running);
+    if (self.subagentCount() >= core.limits.subagents) return answerSpawn(core, spawn, .full);
     const child = core.gpa.create(Node) catch return answerSpawn(core, spawn, .out_of_memory);
     const id = session.id;
     const parent = if (session.caller) |caller| self.agentWith(caller).? else self.rootAgent();
@@ -2153,6 +2161,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         .abort = &session.abort,
         .parent = parent,
         .journal = session.journal,
+        .waiter = spawn.waiter,
     };
     session.out = child.directSink();
     const added = wire.own(protocol.Agent, core.gpa, child.describe()) catch {
@@ -2210,10 +2219,15 @@ fn nextEndedChild(self: *const Loop) ?*Node {
 fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     const gpa = self.core.gpa;
     const parent = agent.parent.?;
-    const reply: ?provider.Event = if (reply_kind == .none) null else replyEvent(gpa, agent, reply_kind) catch reply: {
-        self.sendNotice(.err, "out of memory; the reply of a subagent was lost");
-        break :reply null;
-    };
+    const waiter = agent.waiter;
+    const reply: ?provider.Event = if (waiter != null or reply_kind == .none)
+        null
+    else
+        replyEvent(gpa, agent, reply_kind) catch reply: {
+            self.sendNotice(.err, "out of memory; the reply of a subagent was lost");
+            break :reply null;
+        };
+    const waited = if (waiter != null) subagentOutcome(gpa, agent, reply_kind) else null;
     for (agent.events.items) |event| event.deinit(gpa);
     agent.events.deinit(gpa);
     for (agent.hook_prompts.items()) |prompt| gpa.free(prompt);
@@ -2226,6 +2240,12 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     agent.streaming.deinit(gpa);
     agent.session.?.destroy();
     gpa.destroy(agent);
+    if (waiter) |w| {
+        const out = waited.?;
+        w.complete(out.status, out.header, out.reply);
+        self.advanceAgentOnly(parent, .{ .child_ended = .{ .replied = false } });
+        return;
+    }
 
     var replied = false;
     if (reply) |event| {
@@ -2246,6 +2266,55 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
         }
     }
     self.advanceAgentOnly(parent, .{ .child_ended = .{ .replied = replied } });
+}
+
+const SubagentOutcome = struct {
+    status: tools.Jobs.Status,
+    header: []const u8,
+    reply: []const u8,
+};
+
+fn subagentOutcome(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) SubagentOutcome {
+    const session = agent.session.?;
+    var reply: []const u8 = "";
+    const messages = session.history.items(.message);
+    var index = messages.len;
+    while (index > 0) {
+        index -= 1;
+        switch (messages[index]) {
+            .assistant => |said| if (std.mem.trim(u8, said.text, &std.ascii.whitespace).len > 0) {
+                reply = std.mem.trim(u8, said.text, &std.ascii.whitespace);
+                break;
+            },
+            else => {},
+        }
+    }
+    const ending: []const u8 = if (reply_kind == .out_of_memory)
+        "the subagent ran out of memory"
+    else if (session.abort.isSet())
+        "the subagent was stopped"
+    else
+        session.problem.items;
+    const job_status: tools.Jobs.Status = if (session.abort.isSet())
+        .stopped
+    else if (reply_kind == .out_of_memory or session.problem.items.len > 0)
+        .failed
+    else
+        .completed;
+    const number = session.number;
+    const header = if (reply.len > 0)
+        gpa.print("agent {d} ended with this reply:", .{number}) catch ""
+    else
+        gpa.print("agent {d} ended with no reply", .{number}) catch "";
+    const body = if (reply.len > 0 and ending.len > 0)
+        gpa.print("{s}\n\n[{s}]", .{ reply, ending }) catch ""
+    else if (reply.len > 0)
+        gpa.dupe(u8, reply) catch ""
+    else if (ending.len > 0)
+        gpa.print("[{s}]", .{ending}) catch ""
+    else
+        "";
+    return .{ .status = job_status, .header = header, .reply = body };
 }
 
 /// The event that tells the parent of `agent` that it ended, with its last reply.

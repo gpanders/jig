@@ -129,7 +129,7 @@ Jig registers eight built-in tools before `init.lua` runs:
 | `job` | Manage background jobs started by the calling agent: `status` (list all jobs or inspect one), `output` (read new output or final result), `wait` (block until done or timeout), `stop`, and `close` (remove an ended job). | — | `job`, `running`, `output` (when `action` is `"output"` or `"wait"`), `code`, `signal`, `killed`, `omitted`, `denied`, `file`, `file_bytes`, `file_total`. |
 | `cd` | Change the agent's working directory. Later tools, commands, and subagents start there. A resumed session starts in the root agent's last directory. | — | `cwd`. |
 | `lua` | Run a Lua 5.5 script in a fresh sandboxed VM. Scripts call agent tools via `jig.tools.<name>(args)`, discover unlisted tools with `jig.catalog.search(query, opts?)`, `jig.catalog.describe(name)`, and `jig.catalog.list(prefix?)`, and batch concurrent calls with `jig.parallel(f1, f2, ...)`. Only printed text and non-nil return values go to the model. | — | None. |
-| `agent` | Start a subagent with a fresh conversation in the background. Its last reply comes back as an event. | — | None. |
+| `agent` | Start a subagent as a background job (`background = "always"`) with a fresh conversation, or pass `to` with an ended subagent's job number to send a follow-up prompt from its saved journal. Its last reply comes back as an event, and `job` can inspect, wait on, read, stop, or close it. | — | `agent`, `job`. |
 
 ### File safety and change tracking
 

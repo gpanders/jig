@@ -58,6 +58,17 @@ pub const extension = ".jsonl";
 /// call had one. The call may have run.
 pub const result_unknown = "result unknown: the core stopped";
 
+pub const AgentMeta = struct {
+    /// Agent id of the caller that started this subagent.
+    parent: ?[]const u8 = null,
+    /// Name of the agent definition.
+    agent: ?[]const u8 = null,
+    /// Short task title.
+    title: ?[]const u8 = null,
+    /// Depth of the subagent in the agent tree.
+    depth: ?u32 = null,
+};
+
 pub const Header = struct {
     type: []const u8,
     version: u32,
@@ -65,6 +76,18 @@ pub const Header = struct {
     cwd: []const u8,
     /// Unix milliseconds.
     time: i64,
+};
+
+const AgentHeader = struct {
+    type: []const u8,
+    version: u32,
+    id: []const u8,
+    cwd: []const u8,
+    time: i64,
+    parent: ?[]const u8 = null,
+    agent: ?[]const u8 = null,
+    title: ?[]const u8 = null,
+    depth: ?u32 = null,
 };
 
 pub const User = struct {
@@ -322,6 +345,10 @@ pub const Loaded = struct {
     /// The last working directory of the conversation. Null when the file
     /// has none, so the agent works where the session began.
     cwd: ?[]const u8,
+    /// The initial working directory recorded in the journal header.
+    header_cwd: []const u8 = "",
+    /// Subagent metadata from the header, if this is a subagent journal.
+    meta: AgentMeta = .{},
     /// Cumulative per-model usage across all branches in the file.
     used: models.Used,
     /// The last request of the file. Null when the file has none.
@@ -337,6 +364,10 @@ pub const Loaded = struct {
         deinitHistorySlice(gpa, self.history);
         if (self.selection) |chosen| gpa.free(chosen.model);
         if (self.cwd) |cwd| gpa.free(cwd);
+        if (self.header_cwd.len > 0) gpa.free(self.header_cwd);
+        if (self.meta.parent) |p| gpa.free(p);
+        if (self.meta.agent) |a| gpa.free(a);
+        if (self.meta.title) |t| gpa.free(t);
         var used = self.used;
         models.freeUsed(gpa, &used);
     }
@@ -402,6 +433,8 @@ pub const Record = union(enum) {
 /// A session file as its records.
 pub const File = struct {
     id: []const u8,
+    header_cwd: []const u8 = "",
+    meta: AgentMeta = .{},
     /// The records of the conversation, oldest first.
     path: []const Record,
     /// Cumulative per-model usage across all branches in the file.
@@ -638,6 +671,7 @@ fn readLines(
 
     return .{
         .id = head.id,
+        .header_cwd = head.cwd,
         .path = path.items,
         .used = used,
         .last_request = last_request,
@@ -1005,6 +1039,7 @@ pub fn createAgent(
     session_id: []const u8,
     agent_id: u32,
     cwd: []const u8,
+    meta: AgentMeta,
 ) !void {
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const session = (try fileName(&name_buffer, session_id))[0..id_len];
@@ -1026,7 +1061,57 @@ pub fn createAgent(
     );
     errdefer file.close(io);
     self.begin(io, file, 0, null);
-    try self.write(Header{ .type = "session", .version = version, .id = id, .cwd = cwd, .time = self.now() });
+    try self.write(AgentHeader{
+        .type = "session",
+        .version = version,
+        .id = id,
+        .cwd = cwd,
+        .time = self.now(),
+        .parent = meta.parent,
+        .agent = meta.agent,
+        .title = meta.title,
+        .depth = meta.depth,
+    });
+}
+
+/// Opens an existing subagent journal `<session id>/agents/<agent_id>.jsonl`
+/// for appending follow-up turns. Do not move the open journal.
+pub fn openAgent(
+    self: *Journal,
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    session_id: []const u8,
+    agent_id: u32,
+    damage: ?*Damage,
+) !Loaded {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const session = (try fileName(&name_buffer, session_id))[0..id_len];
+    const max_agent_id = comptime std.fmt.count("{d}", .{std.math.maxInt(u32)});
+    var path_buffer: [id_len + "/agents/".len + max_agent_id + extension.len]u8 = undefined;
+    const path = std.mem.print(&path_buffer, "{s}/agents/{d}" ++ extension, .{ session, agent_id }) catch unreachable;
+    return self.openPath(gpa, io, dir, path, damage, true);
+}
+
+/// Returns the highest numeric subagent journal in `<session_id>/agents/`, or
+/// 0 when no subagent journals exist.
+pub fn maxAgentNumber(io: Io, dir: Io.Dir, session_id: []const u8) u32 {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const session = (fileName(&name_buffer, session_id) catch return 0)[0..id_len];
+    var path_buffer: [id_len + "/agents".len]u8 = undefined;
+    const path = std.mem.print(&path_buffer, "{s}/agents", .{session}) catch return 0;
+    var sub = dir.openDir(io, path, .{ .iterate = true }) catch return 0;
+    defer sub.close(io);
+    var highest: u32 = 0;
+    var iter = sub.iterate();
+    while (iter.next(io) catch null) |entry| {
+        if (entry.kind != .file) continue;
+        if (!std.mem.endsWith(u8, entry.name, extension)) continue;
+        const stem = entry.name[0 .. entry.name.len - extension.len];
+        const number = std.fmt.parseInt(u32, stem, 10) catch continue;
+        if (number > highest) highest = number;
+    }
+    return highest;
 }
 
 /// Resumes the session and holds its exclusive lock until `close`.
@@ -1039,14 +1124,38 @@ pub fn open(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: []const u8,
     defer span.end();
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const name = try fileName(&name_buffer, id);
-    const file = try dir.openFile(io, name, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
+    return self.openPath(gpa, io, dir, name, damage, false);
+}
+
+fn openPath(
+    self: *Journal,
+    gpa: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    path: []const u8,
+    damage: ?*Damage,
+    load_meta: bool,
+) !Loaded {
+    const file = try dir.openFile(io, path, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
     errdefer file.close(io);
     var buffer: [4096]u8 = undefined;
     var reader = file.reader(io, &buffer);
     const text = try reader.interface.allocRemaining(gpa, .limited(1 << 30));
     defer gpa.free(text);
-    const loaded = try parseLines(gpa, text, damage);
+    var loaded = try parseLines(gpa, text, damage);
     errdefer loaded.deinit(gpa);
+    if (load_meta) {
+        if (std.mem.findScalar(u8, text, '\n')) |end| {
+            var head_arena = std.heap.ArenaAllocator.init(gpa);
+            defer head_arena.deinit();
+            const head = try parseLine(AgentHeader, head_arena.allocator(), text[0..end]);
+            if (head.cwd.len > 0) loaded.header_cwd = try gpa.dupe(u8, head.cwd);
+            if (head.parent) |p| loaded.meta.parent = try gpa.dupe(u8, p);
+            if (head.agent) |a| loaded.meta.agent = try gpa.dupe(u8, a);
+            if (head.title) |t| loaded.meta.title = try gpa.dupe(u8, t);
+            loaded.meta.depth = head.depth;
+        }
+    }
     // A line that was cut must not become the start of the next record.
     // A whole file stays as it is, so that reading it is not a use of it.
     if (loaded.valid_len != text.len) {
@@ -1649,7 +1758,14 @@ test "the file of a subagent goes below its session, named after its id" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var journal: Journal = undefined;
-    try journal.createAgent(io, tmp.dir, test_id, 12, "/work");
+    try journal.createAgent(
+        io,
+        tmp.dir,
+        test_id,
+        12,
+        "/work",
+        .{ .parent = test_id, .agent = "researcher", .title = "find x", .depth = 1 },
+    );
     _ = try journal.user("find x", 0);
     journal.close();
 
@@ -1657,7 +1773,19 @@ test "the file of a subagent goes below its session, named after its id" {
     defer testing.allocator.free(text);
     try testing.expect(std.mem.find(u8, text, "\"id\":\"12\"") != null);
     try testing.expect(std.mem.find(u8, text, "find x") != null);
-    try testing.expectError(error.PathAlreadyExists, journal.createAgent(io, tmp.dir, test_id, 12, "/work"));
+    try testing.expectEqual(@as(u32, 12), Journal.maxAgentNumber(io, tmp.dir, test_id));
+    try testing.expectError(error.PathAlreadyExists, journal.createAgent(io, tmp.dir, test_id, 12, "/work", .{}));
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.openAgent(testing.allocator, io, tmp.dir, test_id, 12, null);
+    defer reopened.close();
+    defer loaded.deinit(testing.allocator);
+    try testing.expectEqualStrings("/work", loaded.header_cwd);
+    try testing.expectEqualStrings(test_id, loaded.meta.parent.?);
+    try testing.expectEqualStrings("researcher", loaded.meta.agent.?);
+    try testing.expectEqualStrings("find x", loaded.meta.title.?);
+    try testing.expectEqual(@as(?u32, 1), loaded.meta.depth);
+    try testing.expectEqual(@as(usize, 1), loaded.history.len);
 }
 
 test "truncated trailing line is ignored on load and next record starts cleanly" {

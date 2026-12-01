@@ -244,6 +244,9 @@ pub const Jobs = struct {
     pub const Ended = struct {
         ctx: *anyopaque,
         send: *const fn (ctx: *anyopaque, agent_id: []const u8, tool: []const u8, id: u32, text: []const u8) void,
+        /// When true, the receiver clears `notifying` via `markNotified(id)`
+        /// when it handles the delivered event.
+        ack_on_deliver: bool = false,
     };
 
     pub const incomplete_note = "; output may be incomplete";
@@ -288,6 +291,8 @@ pub const Jobs = struct {
         incomplete: bool = false,
         /// True to format the end event using the command/label style (`describe`).
         command_event: bool = false,
+        /// Optional custom header line for the end event (text still capped at `max_event_result`).
+        event_header: ?[]const u8 = null,
     };
 
     /// Generic background task specification registered with `Jobs.startTask`.
@@ -392,6 +397,39 @@ pub const Jobs = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.next_id <= min_id) self.next_id = min_id + 1;
+    }
+
+    /// Reserves and returns the next unused job id so a caller can assign a
+    /// matching resource id (such as a subagent number) before calling `startTask`.
+    pub fn allocateId(self: *Jobs) u32 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const id = self.next_id;
+        self.next_id += 1;
+        return id;
+    }
+
+    /// Checks whether `agent_id` currently has capacity to start a job (or
+    /// re-activate `reuse_id`), returning `JobsDisabled`, `JobStillRunning`,
+    /// or `JobsFull` before expensive startup work begins.
+    pub fn canStart(self: *Jobs, agent_id: []const u8, reuse_id: ?u32) Error!void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.max_per_agent == 0) return error.JobsDisabled;
+        if (reuse_id) |target| {
+            if (self.entries.get(target)) |existing| {
+                if (existing.status == null or existing.waiters > 0) return error.JobStillRunning;
+                return;
+            }
+        }
+        var count: u32 = 0;
+        var has_reapable = false;
+        for (self.entries.values()) |entry| {
+            if (!std.mem.eql(u8, entry.agent_id, agent_id)) continue;
+            count += 1;
+            if (entry.status != null and entry.waiters == 0) has_reapable = true;
+        }
+        if (count >= self.max_per_agent and !has_reapable) return error.JobsFull;
     }
 
     /// Starts `tool` with `args_json` as a background job for the caller in
@@ -620,6 +658,14 @@ pub const Jobs = struct {
         };
     }
 
+    /// Clears the in-flight notification flag for job `id` once its end event
+    /// is handled by the loop.
+    pub fn markNotified(self: *Jobs, id: u32) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.entries.get(id)) |job| job.notifying = false;
+    }
+
     /// Stops job `id` if it belongs to `agent_id` and is still running.
     pub fn stop(self: *Jobs, agent_id: []const u8, id: u32) StopResult {
         self.mutex.lockUncancelable(self.io);
@@ -643,22 +689,24 @@ pub const Jobs = struct {
         return .closed;
     }
 
-    /// How many jobs still run across all agents.
+    /// How many jobs still run across all agents (including ones whose end
+    /// event is still being delivered).
     pub fn running(self: *Jobs) usize {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         var count: usize = 0;
-        for (self.entries.values()) |job| count += @intFromBool(job.status == null);
+        for (self.entries.values()) |job| count += @intFromBool(job.status == null or job.notifying);
         return count;
     }
 
-    /// How many jobs started by `agent_id` still run.
+    /// How many jobs started by `agent_id` still run (including ones whose end
+    /// event is still being delivered).
     pub fn runningFor(self: *Jobs, agent_id: []const u8) usize {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         var count: usize = 0;
         for (self.entries.values()) |job| {
-            if (job.status == null and std.mem.eql(u8, job.agent_id, agent_id)) count += 1;
+            if ((job.status == null or job.notifying) and std.mem.eql(u8, job.agent_id, agent_id)) count += 1;
         }
         return count;
     }
@@ -760,6 +808,8 @@ const Job = struct {
     status: ?Jobs.Status = null,
     /// How long the job ran, once it ended.
     ended: ?Io.Duration = null,
+    /// True while `ended.send` is delivering this job's end event.
+    notifying: bool = false,
     stopping: bool = false,
 
     fn awaitAndDeinit(self: *Job, gpa: Allocator, io: Io) void {
@@ -876,7 +926,10 @@ const Job = struct {
             jobs.mutex.lockUncancelable(io);
             defer jobs.mutex.unlock(io);
             listener = jobs.ended;
-            if (listener != null) jobs.sending += 1;
+            if (listener != null) {
+                jobs.sending += 1;
+                self.notifying = true;
+            }
             self.ended = self.started.untilNow(io, .awake);
             final_status = if (self.stopping) .stopped else outcome.status;
             self.status = final_status;
@@ -898,9 +951,11 @@ const Job = struct {
             owned_text,
             outcome.incomplete,
             outcome.command_event,
+            outcome.event_header,
         );
         ended.send(ended.ctx, self.agent_id, self.tool, self.id, text);
         jobs.mutex.lockUncancelable(io);
+        if (!ended.ack_on_deliver) self.notifying = false;
         jobs.sending -= 1;
         jobs.mutex.unlock(io);
     }
@@ -960,6 +1015,7 @@ fn formatEvent(
     result_text: []const u8,
     incomplete: bool,
     command_event: bool,
+    event_header: ?[]const u8,
 ) []const u8 {
     if (command_event) {
         var line_buffer: [256]u8 = undefined;
@@ -974,11 +1030,11 @@ fn formatEvent(
         .stopped => "was stopped",
         .exited, .signal => "ended",
     };
-    const header = std.mem.print(
+    const header = event_header orelse (std.mem.print(
         &header_buf,
         "job {d} ({s}) {s} after {d:.1}s",
         .{ id, tool, verb, seconds },
-    ) catch "job ended";
+    ) catch "job ended");
     const trimmed = std.mem.trim(u8, result_text, &std.ascii.whitespace);
     if (trimmed.len == 0) return arena.dupe(u8, header) catch "";
     if (trimmed.len <= max_event_result) {
