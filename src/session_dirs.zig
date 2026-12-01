@@ -61,6 +61,8 @@ pub const Summary = struct {
     cwd: []const u8,
     /// Last modification time in Unix milliseconds.
     mtime_ms: i64,
+    /// Latest session title, or empty when unset.
+    title: []const u8 = "",
     /// First user prompt, collapsed to a short single line.
     preview: []const u8,
     /// True if an exclusive lock is currently held on the file.
@@ -69,6 +71,7 @@ pub const Summary = struct {
     pub fn deinit(self: Summary, gpa: Allocator) void {
         gpa.free(self.id);
         gpa.free(self.cwd);
+        gpa.free(self.title);
         gpa.free(self.preview);
     }
 };
@@ -152,6 +155,8 @@ fn summarizeFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocato
     if (!std.mem.eql(u8, header.id, name[0..Journal.id_len])) return null;
 
     var has_message = false;
+    var title: []u8 = &.{};
+    errdefer gpa.free(title);
     var preview: []u8 = &.{};
     errdefer gpa.free(preview);
 
@@ -178,21 +183,28 @@ fn summarizeFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocato
         const kind = kindPrefix(line.written()) orelse continue;
         if (std.mem.eql(u8, kind, "user")) {
             has_message = true;
-            if (complete) {
+            if (preview.len == 0 and complete) {
                 var msg_arena: std.heap.ArenaAllocator = .init(gpa);
                 defer msg_arena.deinit();
                 if (Journal.parseLine(struct { text: []const u8 }, msg_arena.allocator(), line.written())) |parsed| {
                     preview = try formatPreview(gpa, parsed.text);
                 } else |_| {}
             }
-            break;
-        }
-        if (std.mem.eql(u8, kind, "assistant")) {
+        } else if (std.mem.eql(u8, kind, "assistant")) {
             has_message = true;
+        } else if (std.mem.eql(u8, kind, "title") and complete) {
+            var title_arena: std.heap.ArenaAllocator = .init(gpa);
+            defer title_arena.deinit();
+            if (Journal.parseLine(struct { title: []const u8 }, title_arena.allocator(), line.written())) |parsed| {
+                const next: []u8 = if (parsed.title.len > 0) try gpa.dupe(u8, parsed.title) else &.{};
+                gpa.free(title);
+                title = next;
+            } else |_| {}
         }
     }
 
     if (!has_message) {
+        gpa.free(title);
         gpa.free(preview);
         return null;
     }
@@ -206,6 +218,7 @@ fn summarizeFile(gpa: Allocator, io: Io, dir: Io.Dir, name: []const u8) Allocato
         .id = id_copy,
         .cwd = cwd_copy,
         .mtime_ms = @intCast(@divTrunc(stat.mtime.nanoseconds, std.time.ns_per_ms)),
+        .title = title,
         .preview = preview,
         .locked = isLocked(io, dir, name),
     };
@@ -527,4 +540,53 @@ test "list scans cwd or all project dirs with previews, counts, lock state and s
     defer loaded.deinit(testing.allocator);
     defer reopen.close();
     try testing.expectEqualStrings(b1, loaded.id);
+}
+
+test "list reads the latest title record and clears it on an empty title" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buffer: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    try tmp.dir.createDirPath(io, "proj");
+    const state = try Io.Dir.path.join(arena, &.{ base, "state" });
+    const proj = try Io.Dir.path.join(arena, &.{ base, "proj" });
+    const dir = try openDir(io, state, proj);
+    defer dir.close(io);
+
+    var j: Journal = undefined;
+    const s1 = "20260102T010000-00000001";
+    try j.create(io, dir, s1, proj);
+    _ = try j.user("first prompt", 0);
+    try j.setTitle("initial title");
+    try j.setTitle("final title");
+    j.close();
+    try setModified(io, dir, s1, 300);
+
+    const s2 = "20260102T020000-00000002";
+    try j.create(io, dir, s2, proj);
+    _ = try j.user("second prompt", 0);
+    try j.setTitle("temporary");
+    try j.setTitle("");
+    j.close();
+    try setModified(io, dir, s2, 200);
+
+    const s3 = "20260102T030000-00000003";
+    try j.create(io, dir, s3, proj);
+    _ = try j.user("untitled prompt", 0);
+    j.close();
+    try setModified(io, dir, s3, 100);
+
+    const items = try list(testing.allocator, io, state, proj);
+    defer freeSummaries(testing.allocator, items);
+    try testing.expectEqual(@as(usize, 3), items.len);
+    try testing.expectEqualStrings("final title", items[0].title);
+    try testing.expectEqualStrings("first prompt", items[0].preview);
+    try testing.expectEqualStrings("", items[1].title);
+    try testing.expectEqualStrings("second prompt", items[1].preview);
+    try testing.expectEqualStrings("", items[2].title);
+    try testing.expectEqualStrings("untitled prompt", items[2].preview);
 }

@@ -1893,7 +1893,7 @@ fn replayRecords(self: *Loop, arena: Allocator, file: Journal.File) !void {
             .tokens_after = done.tokens_after,
             .elapsed_ms = done.elapsed_ms,
         } }),
-        .selection, .usage, .cwd => {},
+        .selection, .usage, .cwd, .title => {},
     };
 }
 

@@ -37,6 +37,7 @@ pub const Entry = struct {
     id: []const u8,
     cwd: []const u8,
     mtime_ms: i64,
+    title: []const u8 = "",
     preview: []const u8,
     /// True if an exclusive lock is held on the session's journal file.
     locked: bool,
@@ -53,6 +54,7 @@ pub const Entry = struct {
     pub fn deinit(self: Entry, gpa: Allocator) void {
         gpa.free(self.id);
         gpa.free(self.cwd);
+        gpa.free(self.title);
         gpa.free(self.preview);
         if (self.socket) |path| gpa.free(path);
     }
@@ -68,6 +70,7 @@ pub fn freeEntries(gpa: Allocator, entries: []const Entry) void {
 pub const Known = struct {
     id: []const u8,
     cwd: []const u8,
+    title: []const u8 = "",
     preview: []const u8 = "",
     state: LiveState,
     socket: ?[]const u8 = null,
@@ -105,6 +108,7 @@ pub fn list(
                 .id = try gpa.dupe(u8, summary.id),
                 .cwd = try gpa.dupe(u8, summary.cwd),
                 .mtime_ms = summary.mtime_ms,
+                .title = try gpa.dupe(u8, summary.title),
                 .preview = try gpa.dupe(u8, summary.preview),
                 .locked = summary.locked,
             });
@@ -118,6 +122,7 @@ pub fn list(
         try mergeLive(gpa, arena, io, &entries, canonical_filter, now_ms, .{
             .id = item.id,
             .cwd = item.cwd,
+            .title = item.title,
             .preview = item.preview,
             .state = item.state,
             .socket = item.socket,
@@ -183,6 +188,10 @@ fn mergeLive(
             gpa.free(entry.cwd);
             entry.cwd = try gpa.dupe(u8, item.cwd);
         }
+        if (item.title.len > 0) {
+            gpa.free(entry.title);
+            entry.title = try gpa.dupe(u8, item.title);
+        }
         if (entry.preview.len == 0 and item.preview.len > 0) {
             gpa.free(entry.preview);
             entry.preview = try gpa.dupe(u8, item.preview);
@@ -198,6 +207,8 @@ fn mergeLive(
     errdefer gpa.free(id);
     const cwd = try gpa.dupe(u8, item.cwd);
     errdefer gpa.free(cwd);
+    const title = try gpa.dupe(u8, item.title);
+    errdefer gpa.free(title);
     const preview = try gpa.dupe(u8, item.preview);
     errdefer gpa.free(preview);
     const socket: ?[]const u8 = if (item.socket) |sock| try gpa.dupe(u8, sock) else null;
@@ -206,6 +217,7 @@ fn mergeLive(
         .id = id,
         .cwd = cwd,
         .mtime_ms = now_ms,
+        .title = title,
         .preview = preview,
         .locked = false,
         .socket = socket,

@@ -2848,7 +2848,13 @@ pub const Tui = struct {
                 self.gpa.free(items);
             }
             for (list, items) |entry, *item| {
-                const label = try self.gpa.dupe(u8, if (entry.preview.len > 0) entry.preview else entry.id);
+                const text = if (entry.title.len > 0)
+                    entry.title
+                else if (entry.preview.len > 0)
+                    entry.preview
+                else
+                    entry.id;
+                const label = try self.gpa.dupe(u8, text);
                 errdefer self.gpa.free(label);
                 const detail = try formatSessionDetail(self.gpa, entry, now_ms, all, current_id);
                 item.* = .{ .label = label, .detail = detail };
@@ -4227,6 +4233,7 @@ test "resume session picker shows live status, rejects older-core locks, and swi
                     .id = try gpa.dupe(u8, "sess-live"),
                     .cwd = try gpa.dupe(u8, "/work/repo"),
                     .mtime_ms = now,
+                    .title = try gpa.dupe(u8, "Fix login flow"),
                     .preview = try gpa.dupe(u8, "live task"),
                     .locked = true,
                     .socket = try gpa.dupe(u8, "/tmp/live/core.sock"),
@@ -4276,8 +4283,10 @@ test "resume session picker shows live status, rejects older-core locks, and swi
     try testing.expectEqual(dialog_view.Source.session_picker, tui.dialogs.focused().?.source);
     try testing.expect(std.mem.find(u8, tui.dialogs.top().?.dialog.body.select.title, "cwd") != null);
 
-    // First entry shows live "running", second shows "held by an older core".
+    // First entry shows title over preview and live "running"; second falls back to preview.
     const cwd_items = tui.dialogs.top().?.dialog.body.select.items;
+    try testing.expectEqualStrings("Fix login flow", cwd_items[0].label);
+    try testing.expectEqualStrings("older task", cwd_items[1].label);
     try testing.expect(std.mem.find(u8, cwd_items[0].detail, "running") != null);
     try testing.expect(std.mem.find(u8, cwd_items[1].detail, "held by an older core") != null);
 

@@ -44,6 +44,7 @@ const Pending = struct {
     dir: Io.Dir,
     id: [id_len]u8,
     cwd: []u8,
+    title: ?[]u8 = null,
     time: i64,
 };
 
@@ -184,6 +185,15 @@ pub const Cwd = struct {
     parent: ?u32,
     time: i64,
     cwd: []const u8,
+};
+
+/// The agent's title from here on. An empty title clears it.
+pub const Title = struct {
+    type: []const u8 = "title",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    title: []const u8,
 };
 
 pub const Usage = struct {
@@ -345,6 +355,9 @@ pub const Loaded = struct {
     /// The last working directory of the conversation. Null when the file
     /// has none, so the agent works where the session began.
     cwd: ?[]const u8,
+    /// The last title recorded in the file. Null when no `title` record was
+    /// written; empty slice when cleared.
+    title: ?[]const u8 = null,
     /// The initial working directory recorded in the journal header.
     header_cwd: []const u8 = "",
     /// Subagent metadata from the header, if this is a subagent journal.
@@ -364,6 +377,7 @@ pub const Loaded = struct {
         deinitHistorySlice(gpa, self.history);
         if (self.selection) |chosen| gpa.free(chosen.model);
         if (self.cwd) |cwd| gpa.free(cwd);
+        if (self.title) |t| gpa.free(t);
         if (self.header_cwd.len > 0) gpa.free(self.header_cwd);
         if (self.meta.parent) |p| gpa.free(p);
         if (self.meta.agent) |a| gpa.free(a);
@@ -428,6 +442,7 @@ pub const Record = union(enum) {
     usage: Usage,
     compaction: Compaction,
     cwd: Cwd,
+    title: Title,
 };
 
 /// A session file as its records.
@@ -499,7 +514,7 @@ pub fn branchEntries(arena: Allocator, text: []const u8, at: ?u32, context: bool
             const dropped = entries.items.len - r.kept;
             try entries.replaceRange(arena, 0, dropped, &.{summary});
         },
-        .selection, .cwd, .usage, .nested_call => {},
+        .selection, .cwd, .title, .usage, .nested_call => {},
     };
     return entries.items;
 }
@@ -700,7 +715,7 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
     var calls: []const Assistant.Call = &.{};
     var first = path.len;
     while (first > 0) : (first -= 1) switch (path[first - 1]) {
-        .tool_result, .nested_call, .usage, .selection, .cwd => {},
+        .tool_result, .nested_call, .usage, .selection, .cwd, .title => {},
         .assistant => |record| {
             calls = record.calls;
             break;
@@ -745,6 +760,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
     errdefer deinitHistory(gpa, &history);
     var chosen: ?Selection = null;
     var moved: ?Cwd = null;
+    var renamed: ?Title = null;
     for (file.path) |entry| switch (entry) {
         .user => |record| try appendOwned(gpa, &history, record.id, .{ .user = record.text }),
         .assistant => |record| {
@@ -783,6 +799,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
         .compaction => |record| try compact(gpa, &history, record),
         .selection => |record| chosen = record,
         .cwd => |record| moved = record,
+        .title => |record| renamed = record,
         .usage, .nested_call => {},
     };
 
@@ -796,6 +813,8 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
     errdefer if (model) |name| gpa.free(name);
     const cwd = if (moved) |record| try gpa.dupe(u8, record.cwd) else null;
     errdefer if (cwd) |path| gpa.free(path);
+    const title = if (renamed) |record| try gpa.dupe(u8, record.title) else null;
+    errdefer if (title) |t| gpa.free(t);
     const added = history.len - complete;
     var used = try models.cloneUsed(gpa, file.used);
     errdefer models.freeUsed(gpa, &used);
@@ -810,6 +829,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
         .added = added,
         .selection = if (chosen) |selected| .{ .model = model.?, .level = selected.level } else null,
         .cwd = cwd,
+        .title = title,
         .used = used,
         .leaf = file.leaf,
         .valid_len = file.valid_len,
@@ -1219,6 +1239,9 @@ pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
                 .cwd = pending.cwd,
                 .time = pending.time,
             });
+            if (pending.title) |t| {
+                try writeLine(&out.writer, Title{ .id = 0, .parent = null, .time = pending.time, .title = t });
+            }
             return out.toOwnedSlice();
         }
         break :blk self.file;
@@ -1239,6 +1262,7 @@ pub fn close(self: *Journal) void {
     if (self.memory) |*memory| return memory.deinit();
     if (self.pending) |pending| {
         pending.gpa.free(pending.cwd);
+        if (pending.title) |t| pending.gpa.free(t);
         self.pending = null;
         return;
     }
@@ -1350,6 +1374,23 @@ pub fn changeDir(self: *Journal, cwd: []const u8) Error!void {
     _ = try self.appendRecord(Cwd{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .cwd = cwd });
 }
 
+/// Records the agent's title. An empty string clears it. Before the first
+/// record of a deferred journal, stores the title without creating the file.
+pub fn setTitle(self: *Journal, text: []const u8) Error!void {
+    if (self.pending) |*pending| {
+        const owned: ?[]u8 = if (text.len > 0)
+            (pending.gpa.dupe(u8, text) catch return error.WriteFailed)
+        else
+            null;
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        if (pending.title) |old| pending.gpa.free(old);
+        pending.title = owned;
+        return;
+    }
+    _ = try self.appendRecord(Title{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .title = text });
+}
+
 pub fn compaction(
     self: *Journal,
     summary: []const u8,
@@ -1387,7 +1428,10 @@ pub fn usage(self: *Journal, model: []const u8, used: provider.Usage) Error!void
 
 fn appendRecord(self: *Journal, value: anytype) Error!u32 {
     if (self.pending != null) try self.materialize();
-    try self.write(value);
+    var record = value;
+    record.id = self.next_id;
+    record.parent = self.leaf;
+    try self.write(record);
     const id = self.next_id;
     self.leaf = id;
     self.next_id += 1;
@@ -1422,8 +1466,20 @@ fn materialize(self: *Journal) Error!void {
         .cwd = pending.cwd,
         .time = pending.time,
     });
+    const pending_title = pending.title;
+    defer if (pending_title) |t| pending.gpa.free(t);
     pending.gpa.free(pending.cwd);
     self.pending = null;
+    if (pending_title) |t| {
+        try writeLine(&self.writer.interface, Title{
+            .id = self.next_id,
+            .parent = self.leaf,
+            .time = self.now(),
+            .title = t,
+        });
+        self.leaf = self.next_id;
+        self.next_id += 1;
+    }
 }
 
 fn write(self: *Journal, value: anytype) Error!void {
@@ -2110,6 +2166,43 @@ test "deferred journal creates no file until a record is appended" {
     defer loaded.deinit(testing.allocator);
     defer reopened.close();
     try expectHistory(&.{.{ .user = "hello" }}, loaded.history.items(.message));
+}
+
+test "title records keep the latest title, clear on empty, and defer until first message" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var j: Journal = undefined;
+        try j.createDeferred(testing.allocator, testing.io, tmp.dir, test_id, "/work");
+        try j.setTitle("draft title");
+        try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, test_id ++ extension, .{}));
+        const snap = try j.snapshot(arena);
+        const snap_loaded = try parse(testing.allocator, snap);
+        defer snap_loaded.deinit(testing.allocator);
+        try testing.expectEqualStrings("draft title", snap_loaded.title.?);
+        _ = try j.user("hello", 10);
+        try j.setTitle("renamed");
+        j.close();
+    }
+    {
+        var j: Journal = undefined;
+        const loaded = try j.open(testing.allocator, testing.io, tmp.dir, test_id, null);
+        defer loaded.deinit(testing.allocator);
+        defer j.close();
+        try testing.expectEqualStrings("renamed", loaded.title.?);
+        try j.setTitle("");
+    }
+    {
+        var j: Journal = undefined;
+        const loaded = try j.open(testing.allocator, testing.io, tmp.dir, test_id, null);
+        defer loaded.deinit(testing.allocator);
+        defer j.close();
+        try testing.expectEqualStrings("", loaded.title.?);
+    }
 }
 
 test "journal snapshot captures written records including UI display metadata" {
