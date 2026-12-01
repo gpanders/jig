@@ -351,8 +351,18 @@ pub const View = struct {
     footer_rows: []const []const row_view.Segment = &.{},
     /// The open dialogs, drawn above the rest.
     dialogs: ?*dialog_view.Dialogs = null,
+    /// Pending key prefix title and entries for the non-modal next-key popup.
+    key_hints_prefix: []const u8 = "",
+    key_hints: []const KeyHint = &.{},
     /// The segments of the top and the bottom border of the prompt.
     borders: [2][]const row_view.Segment = .{ &.{}, &.{} },
+
+    /// One next-key entry shown in the pending-sequence popup.
+    pub const KeyHint = struct {
+        key: []const u8,
+        label: []const u8,
+        more: bool = false,
+    };
 
     /// A scroll large enough to run past the last item, so that a last item
     /// taller than the viewport shows its bottom instead of its top.
@@ -681,12 +691,109 @@ pub const View = struct {
             });
         }
 
+        if (self.key_hints.len > 0 and (self.dialogs == null or self.dialogs.?.isEmpty())) {
+            if (try self.drawKeyHints(ctx, size.width, list_bottom)) |popup| {
+                try children.append(ctx.arena, popup);
+            }
+        }
         if (self.dialogs) |set| try children.appendSlice(
             ctx.arena,
             try set.draw(ctx, self.widget(), theme, self.look.cursor, size),
         );
         surface.children = children.items;
         return surface;
+    }
+
+    /// Draws a compact non-modal overlay above the editor listing the next
+    /// keys of a pending sequence.
+    fn drawKeyHints(
+        self: *View,
+        ctx: vxfw.DrawContext,
+        total_width: u16,
+        max_rows: u16,
+    ) std.mem.Allocator.Error!?vxfw.SubSurface {
+        if (total_width < 8 or max_rows < 3 or self.key_hints.len == 0) return null;
+        const max_entries = @min(self.key_hints.len, @as(usize, max_rows - 2));
+        if (max_entries == 0) return null;
+        var key_w: u16 = 0;
+        var label_w: u16 = 0;
+        for (self.key_hints[0..max_entries]) |entry| {
+            key_w = @max(key_w, @as(u16, @intCast(ctx.stringWidth(entry.key))));
+            label_w = @max(label_w, @as(u16, @intCast(ctx.stringWidth(entry.label))));
+        }
+        const title_w: u16 = @intCast(ctx.stringWidth(self.key_hints_prefix));
+        const inner_w = @max(key_w + 2 + label_w, title_w + 2);
+        const box_w = @min(total_width, inner_w + 4);
+        const box_h: u16 = @intCast(max_entries + 2);
+        var box = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = box_w, .height = box_h });
+        const border_style = theme.editor_border;
+        for (0..box_h) |r| for (0..box_w) |c| {
+            box.writeCell(@intCast(c), @intCast(r), .{ .char = .{ .grapheme = " ", .width = 1 } });
+        };
+        writePopupBorders(&box, self.key_hints_prefix, border_style);
+        for (self.key_hints[0..max_entries], 0..) |entry, idx| {
+            const row: u16 = @intCast(idx + 1);
+            const inner_max = box_w - 2;
+            writeClipped(&box, ctx, 2, row, inner_max, entry.key, self.theme.focus);
+            const label_col: u16 = @min(2 + key_w + 2, inner_max);
+            const label_style: vaxis.Style = if (entry.more) theme.role(.muted) else .{};
+            writeClipped(&box, ctx, label_col, row, inner_max, entry.label, label_style);
+        }
+        return .{
+            .origin = .{ .row = @intCast(max_rows - box_h), .col = @intCast(total_width - box_w) },
+            .surface = box,
+            .z_index = 1,
+        };
+    }
+
+    fn writePopupBorders(box: *vxfw.Surface, title: []const u8, style: vaxis.Style) void {
+        const w = box.size.width;
+        const h = box.size.height;
+        box.writeCell(0, 0, .{ .char = .{ .grapheme = "┌", .width = 1 }, .style = style });
+        box.writeCell(w - 1, 0, .{ .char = .{ .grapheme = "┐", .width = 1 }, .style = style });
+        box.writeCell(0, h - 1, .{ .char = .{ .grapheme = "└", .width = 1 }, .style = style });
+        box.writeCell(w - 1, h - 1, .{ .char = .{ .grapheme = "┘", .width = 1 }, .style = style });
+        for (1..w - 1) |col| {
+            box.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = style });
+            box.writeCell(@intCast(col), h - 1, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = style });
+        }
+        for (1..h - 1) |row| {
+            box.writeCell(0, @intCast(row), .{ .char = .{ .grapheme = "│", .width = 1 }, .style = style });
+            box.writeCell(w - 1, @intCast(row), .{ .char = .{ .grapheme = "│", .width = 1 }, .style = style });
+        }
+        if (title.len > 0 and w > 4) {
+            box.writeCell(1, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
+            var col: u16 = 2;
+            for (title, 0..) |_, i| {
+                if (col + 2 >= w) break;
+                box.writeCell(col, 0, .{
+                    .char = .{ .grapheme = title[i .. i + 1], .width = 1 },
+                    .style = theme.role(.hint),
+                });
+                col += 1;
+            }
+            if (col < w - 1) box.writeCell(col, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
+        }
+    }
+
+    fn writeClipped(
+        box: *vxfw.Surface,
+        ctx: vxfw.DrawContext,
+        start_col: u16,
+        row: u16,
+        limit_col: u16,
+        text: []const u8,
+        style: vaxis.Style,
+    ) void {
+        var col = start_col;
+        var iter = ctx.graphemeIterator(text);
+        while (iter.next()) |grapheme| {
+            const bytes = grapheme.bytes(text);
+            const gw: u8 = @intCast(ctx.stringWidth(bytes));
+            if (gw == 0 or col + gw > limit_col) break;
+            box.writeCell(col, row, .{ .char = .{ .grapheme = bytes, .width = gw }, .style = style });
+            col += gw;
+        }
     }
 
     /// Keeps the place that a drag of the scrollbar's thumb chose. The view

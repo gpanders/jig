@@ -15,6 +15,7 @@
 ---@field syntax jig.ui.TuiSyntax Syntax highlighting grammar directories and token styles.
 ---@field keys jig.ui.TuiKeyBinding[] Key bindings, oldest first (newer bindings take precedence). Defaults are pre-populated.
 ---@field modes table<string, jig.ui.TuiMode> Named key modes keyed by mode name.
+---@field key_hints integer Milliseconds before a pending key sequence shows a popup of next keys (`0` turns it off). Defaults to `500`.
 
 ---@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. Only `running` animates a spinner.
 ---@field user jig.Span User prompt.

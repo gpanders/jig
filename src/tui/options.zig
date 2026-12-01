@@ -67,6 +67,9 @@ pub const Options = struct {
     keys: []const KeyBinding = &default_keys,
     /// Named key modes keyed by mode name.
     modes: Modes = .{ .items = &default_modes },
+    /// Milliseconds before a pending key sequence opens a popup listing the
+    /// next keys. 0 turns the popup off.
+    key_hints: u16 = 500,
 };
 
 /// One key binding entry in `options.keys`.

@@ -476,6 +476,10 @@ pub const Tui = struct {
     /// Keys already typed toward a multi-key binding sequence.
     pending_keys: [keys.max_sequence]keys.Key = undefined,
     pending_keys_len: u8 = 0,
+    /// Whether the pending-key popup is currently visible.
+    key_hints_visible: bool = false,
+    /// Earliest Unix millisecond timestamp when the pending-key popup may open.
+    key_hints_due_ms: ?i64 = null,
     /// Active key modes, bottom to top (`mode_stack[mode_depth - 1]` is top).
     mode_stack: [max_mode_depth]ActiveMode = undefined,
     mode_depth: u8 = 0,
@@ -1674,8 +1678,127 @@ pub const Tui = struct {
             try chrome.expandRow(arena, editor.top, status),
             try chrome.expandRow(arena, editor.bottom, status),
         };
+        if (self.key_hints_visible and self.pending_keys_len > 0 and self.dialogs.isEmpty()) {
+            self.view.key_hints_prefix = status.keys;
+            self.view.key_hints = try self.collectKeyHints(arena);
+        } else {
+            self.view.key_hints_prefix = "";
+            self.view.key_hints = &.{};
+        }
         if (changes_at) |at| try self.armClock(at - status.now_ms);
         try self.animate();
+    }
+
+    fn armKeyHints(self: *Tui) !void {
+        const delay = self.options.key_hints;
+        if (delay == 0) return;
+        if (self.key_hints_visible) return;
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        self.key_hints_due_ms = now_ms + delay;
+        try self.timers.arm(vxfw.Tick.in(self.io, delay, self.keyHintsWidget()).tick);
+    }
+
+    fn keyHintsWidget(self: *Tui) vxfw.Widget {
+        return .{ .userdata = self, .eventHandler = keyHintsTick, .drawFn = drawNothing };
+    }
+
+    fn keyHintsTick(ptr: *anyopaque, _: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *Tui = @ptrCast(@alignCast(ptr));
+        if (event != .tick) return;
+        const due = self.key_hints_due_ms orelse return;
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        if (now_ms < due) return;
+        self.key_hints_due_ms = null;
+        if (self.pending_keys_len == 0 or !self.dialogs.isEmpty()) return;
+        self.key_hints_visible = true;
+        try self.showChrome();
+    }
+
+    /// Collects the deduplicated next keys available after `self.pending_keys`
+    /// in active mode and global scopes.
+    fn collectKeyHints(self: *const Tui, arena: std.mem.Allocator) std.mem.Allocator.Error![]const View.KeyHint {
+        var out: std.ArrayList(View.KeyHint) = .empty;
+        var exclusive = false;
+        var mode_idx = self.mode_depth;
+        while (mode_idx > 0) {
+            mode_idx -= 1;
+            const active = self.mode_stack[mode_idx];
+            try self.collectScopeKeyHints(arena, active.name, &out);
+            if (active.exclusive) exclusive = true;
+        }
+        if (!exclusive) try self.collectScopeKeyHints(arena, null, &out);
+        return out.items;
+    }
+
+    fn collectScopeKeyHints(
+        self: *const Tui,
+        arena: std.mem.Allocator,
+        mode: ?[]const u8,
+        out: *std.ArrayList(View.KeyHint),
+    ) std.mem.Allocator.Error!void {
+        var index = self.bindings.items.len;
+        while (index > 0) {
+            index -= 1;
+            const bound = self.bindings.items[index];
+            if (!sameMode(bound.mode, mode)) continue;
+            if (!self.pendingMatches(bound)) continue;
+            var key_buf: [32]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&key_buf);
+            bound.steps[self.pending_keys_len].key.format(&w) catch continue;
+            const step_text = w.buffered();
+            const seen = for (out.items) |existing| {
+                if (std.mem.eql(u8, existing.key, step_text)) break true;
+            } else false;
+            if (seen) continue;
+            if (bound.len > self.pending_keys_len + 1) {
+                try out.append(arena, .{
+                    .key = try arena.dupe(u8, step_text),
+                    .label = "more",
+                    .more = true,
+                });
+                continue;
+            }
+            const action_name = bound.action orelse continue;
+            const label = try self.hintLabel(arena, action_name, bound.args) orelse continue;
+            try out.append(arena, .{
+                .key = try arena.dupe(u8, step_text),
+                .label = label,
+            });
+        }
+    }
+
+    fn hintLabel(
+        self: *const Tui,
+        arena: std.mem.Allocator,
+        action_name: []const u8,
+        args: []const u8,
+    ) std.mem.Allocator.Error!?[]const u8 {
+        if (ownAction(action_name)) |name| {
+            if (std.mem.eql(u8, name, "enter_mode") and args.len > 0) {
+                const parsed = std.json.parseFromSliceLeaky(
+                    struct { name: ?[]const u8 = null },
+                    arena,
+                    args,
+                    .{ .ignore_unknown_fields = true },
+                ) catch null;
+                if (parsed) |val| if (val.name) |mode_name| {
+                    return try arena.print("{s} mode", .{mode_name});
+                };
+            }
+            for (tui_actions) |spec| {
+                if (std.mem.eql(u8, spec.name, name)) {
+                    return if (spec.label.len > 0) spec.label else spec.name;
+                }
+            }
+            return name;
+        }
+        const message = self.available orelse return null;
+        for (message.actions) |action| {
+            if (std.mem.eql(u8, action.name, action_name)) {
+                return if (action.label.len > 0) action.label else action.name;
+            }
+        }
+        return null;
     }
 
     fn armClock(self: *Tui, ms: i64) !void {
@@ -2106,6 +2229,8 @@ pub const Tui = struct {
 
     fn cancelPendingKeys(self: *Tui) void {
         self.pending_keys_len = 0;
+        self.key_hints_visible = false;
+        self.key_hints_due_ms = null;
     }
 
     /// Parses and installs `list` as the active key bindings.
@@ -2219,12 +2344,14 @@ pub const Tui = struct {
                     self.pending_keys_len = saved_len;
                     continue;
                 }
+                self.cancelPendingKeys();
                 return .{ .done = result };
             }
             if (dialog_open or !self.canRun(action_name)) {
                 self.pending_keys_len = saved_len;
                 continue;
             }
+            self.cancelPendingKeys();
             try self.runCoreAction(action_name, bound.args);
             return .{ .done = .handled };
         }
@@ -2261,6 +2388,7 @@ pub const Tui = struct {
                     .prefix => |step| {
                         self.pending_keys[self.pending_keys_len] = step;
                         self.pending_keys_len += 1;
+                        try self.armKeyHints();
                         return .handled;
                     },
                     .blocked => return .handled,
@@ -2299,6 +2427,7 @@ pub const Tui = struct {
             .prefix => |step| {
                 self.pending_keys[self.pending_keys_len] = step;
                 self.pending_keys_len += 1;
+                try self.armKeyHints();
                 return .handled;
             },
             .blocked => return .handled,
@@ -6372,4 +6501,70 @@ test "editor keys work via default TUI actions and can be rebound or unbound" {
     try testing.expectEqual(@as(usize, 0), tui.editor.cursor);
     try testing.expect(try tui.handle(ctrl('k')));
     try testing.expectEqualStrings("hello", tui.editor.slice());
+}
+
+test "pending key sequence shows next-key popup after delay, closes on finish, and can be disabled" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(60, 20);
+    defer screen.deinit();
+
+    try harness.setOptions(
+        \\{
+        \\  "modes": { "transcript": { "exclusive": true } },
+        \\  "keys": [
+        \\    { "key": "ctrl+s>t", "action": "tui:enter_mode", "args": { "name": "transcript" } },
+        \\    { "key": "ctrl+s>a>b", "action": "tui:toggle_timestamps" },
+        \\    { "key": "ctrl+s>q", "action": "tui:quit" }
+        \\  ]
+        \\}
+    );
+
+    // Pressing prefix arms the popup timer without showing immediately.
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expectEqual(@as(usize, 0), tui.view.key_hints.len);
+    try testing.expect(tui.key_hints_due_ms != null);
+
+    // Delivering the tick once due opens the non-modal popup listing next keys and "more".
+    tui.key_hints_due_ms = 0;
+    try testing.expect(try tui.handle(.{ .tick = tui.keyHintsWidget() }));
+    try testing.expect(tui.key_hints_visible);
+    try testing.expectEqualStrings("ctrl+s", tui.view.key_hints_prefix);
+    try testing.expectEqual(@as(usize, 3), tui.view.key_hints.len);
+    try testing.expectEqualStrings("q", tui.view.key_hints[0].key);
+    try testing.expectEqualStrings("Quit", tui.view.key_hints[0].label);
+    try testing.expectEqualStrings("a", tui.view.key_hints[1].key);
+    try testing.expectEqualStrings("more", tui.view.key_hints[1].label);
+    try testing.expect(tui.view.key_hints[1].more);
+    try testing.expectEqualStrings("t", tui.view.key_hints[2].key);
+    try testing.expectEqualStrings("transcript mode", tui.view.key_hints[2].label);
+    try tui.draw(screen.win);
+
+    // Popup takes no keys: pressing `a` advances the sequence and updates the popup.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'a', .text = "a" } }));
+    try testing.expectEqualStrings("ctrl+s>a", tui.view.key_hints_prefix);
+    try testing.expectEqual(@as(usize, 1), tui.view.key_hints.len);
+    try testing.expectEqualStrings("b", tui.view.key_hints[0].key);
+
+    // Completing the sequence closes the popup.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'b', .text = "b" } }));
+    try testing.expect(tui.view.timestamps);
+    try testing.expect(!tui.key_hints_visible);
+    try testing.expectEqual(@as(usize, 0), tui.view.key_hints.len);
+
+    // Setting key_hints = 0 disables the popup completely.
+    try harness.setOptions(
+        \\{
+        \\  "key_hints": 0,
+        \\  "keys": [
+        \\    { "key": "ctrl+s>t", "action": "tui:toggle_timestamps" }
+        \\  ]
+        \\}
+    );
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expectEqual(@as(?i64, null), tui.key_hints_due_ms);
+    try testing.expectEqual(@as(usize, 0), tui.view.key_hints.len);
 }
