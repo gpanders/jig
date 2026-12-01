@@ -16,6 +16,7 @@
 ---@field syntax jig.ui.TuiSyntax Syntax highlighting grammar directories and token styles.
 ---@field keys jig.ui.TuiKeyBinding[] Key bindings, oldest first (newer bindings take precedence). Defaults are pre-populated.
 ---@field modes table<string, jig.ui.TuiMode> Named key modes keyed by mode name.
+---@field jobs jig.ui.TuiJobs Background jobs strip options.
 ---@field key_hints integer Milliseconds before a pending key sequence shows a popup of next keys (`0` turns it off). Defaults to `500`.
 
 ---@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. Only `running` animates a spinner.
@@ -62,6 +63,9 @@
 
 ---@class jig.ui.TuiMode Named key mode settings.
 ---@field exclusive boolean? When true, unbound keys do not fall through to outside bindings or the editor.
+
+---@class jig.ui.TuiJobs Background jobs strip options.
+---@field max_rows integer Maximum running job rows shown above the editor (`0` hides the strip). Defaults to `3`.
 
 ---@class jig.ui.TuiAttrs: jig.Attrs
 ---@field spinner? number Seconds from `0.05` to `60`. The TUI shows each line of the text as a frame, and a new frame every `spinner` seconds.

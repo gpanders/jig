@@ -7,6 +7,8 @@ const vxfw = vaxis.vxfw;
 const protocol = @import("../protocol.zig");
 const trace = @import("../trace.zig");
 const actions = @import("../ui/actions.zig");
+const content = @import("../ui/content.zig");
+const ui_spinner = @import("spinner.zig");
 const keys = @import("keys.zig");
 const ui_status = @import("../ui/status.zig");
 const models = @import("../models.zig");
@@ -229,6 +231,10 @@ const tui_actions = [_]TuiActionSpec{
     .{ .name = "copy_focused", .hint = "Copy to prompt" },
     .{ .name = "scroll_focused_down", .hint = "Scroll call down" },
     .{ .name = "scroll_focused_up", .hint = "Scroll call up" },
+    .{ .name = "job_next", .hint = "Next job" },
+    .{ .name = "job_prev", .hint = "Previous job" },
+    .{ .name = "job_open", .hint = "Open job" },
+    .{ .name = "job_stop", .hint = "Stop job" },
 };
 
 const max_mode_depth: u8 = 16;
@@ -501,6 +507,12 @@ pub const Tui = struct {
     switch_target: ?SwitchTarget = null,
     /// The subagents that run, each after the agent that started it.
     agents: std.ArrayList(protocol.Agent) = .empty,
+    /// Background jobs in the session (running and ended), oldest first.
+    jobs: std.ArrayList(protocol.Job) = .empty,
+    /// Selected index in the ordered jobs list while `jobs` mode is active.
+    jobs_selected: usize = 0,
+    /// Milliseconds a running job must last before appearing in the automatic strip.
+    jobs_delay_ms: i64 = 200,
     /// The ids of the agents that the open agent picker shows. Owned.
     agent_choices: [][]const u8 = &.{},
     sessions_all: bool = false,
@@ -705,6 +717,8 @@ pub const Tui = struct {
         if (self.window_title) |title| self.gpa.free(title);
         self.clearAgents();
         self.agents.deinit(self.gpa);
+        self.clearJobs();
+        self.jobs.deinit(self.gpa);
         if (self.available) |message| message.deinit(self.gpa);
         actions.freeList(self.gpa, self.hints);
         self.bindings.deinit(self.gpa);
@@ -1111,15 +1125,18 @@ pub const Tui = struct {
                 const prev_keys_len = self.pending_keys_len;
                 const prev_mode_depth = self.mode_depth;
                 const prev_hints_visible = self.key_hints_visible;
+                const prev_jobs_selected = self.jobs_selected;
                 const prev_top_mode = if (self.mode_depth > 0) self.mode_stack[self.mode_depth - 1].name else "";
                 const key_result = try self.pressKey(key);
                 const top_mode = if (self.mode_depth > 0) self.mode_stack[self.mode_depth - 1].name else "";
                 if (self.pending_keys_len != prev_keys_len or
                     self.mode_depth != prev_mode_depth or
                     self.key_hints_visible != prev_hints_visible or
+                    self.jobs_selected != prev_jobs_selected or
                     !std.mem.eql(u8, prev_top_mode, top_mode))
                 {
                     try self.showChrome();
+                    try self.animate();
                 }
                 switch (key_result) {
                     .quit => {
@@ -1191,6 +1208,7 @@ pub const Tui = struct {
                     },
                     .replay_end => {
                         self.replaying = false;
+                        self.syncTranscriptJobs();
                         if (self.ended_notice) |text| {
                             self.ended_notice = null;
                             self.transcript.items.append(
@@ -1257,7 +1275,14 @@ pub const Tui = struct {
                             break;
                         };
                     },
-                    .job_start, .job_end, .job_remove, .job_output => update.deinit(self.gpa),
+                    .job_start => |job| try self.onJobStart(job),
+                    .job_end => |ended| self.onJobEnd(ended),
+                    .job_remove => |id| self.onJobRemove(id),
+                    .job_output => |out| {
+                        defer update.deinit(self.gpa);
+                        self.view.last = null;
+                        self.transcript.appendJobOutput(out.call, out.text);
+                    },
                     .actions => {
                         if (self.available) |old| old.deinit(self.gpa);
                         self.available = update;
@@ -1289,7 +1314,10 @@ pub const Tui = struct {
                         self.transcript.apply(update);
                     },
                     // The replay that follows fills the transcript again.
-                    .resync => self.clearTranscript(),
+                    .resync => {
+                        self.clearTranscript();
+                        self.clearJobs();
+                    },
                     .subscription_end => {
                         self.gpa.free(update.subscription_end);
                         self.clearTranscript();
@@ -1321,7 +1349,15 @@ pub const Tui = struct {
                     },
                 }
                 switch (tag) {
-                    .tool_call, .tool_start, .tool_result, .status, .replay_end => try self.animate(),
+                    .tool_call,
+                    .tool_start,
+                    .tool_result,
+                    .job_start,
+                    .job_end,
+                    .job_remove,
+                    .status,
+                    .replay_end,
+                    => try self.animate(),
                     else => {},
                 }
                 switch (tag) {
@@ -1334,6 +1370,10 @@ pub const Tui = struct {
                     .status,
                     .vars,
                     .agent_update,
+                    .job_start,
+                    .job_end,
+                    .job_remove,
+                    .resync,
                     .replay_end,
                     => try self.showChrome(),
                     else => {},
@@ -1346,6 +1386,7 @@ pub const Tui = struct {
                 self.end_reason = output;
                 self.outcome = if (self.core_answered) .core_ended else .core_failed;
                 self.clearAgents();
+                self.clearJobs();
                 try self.coreEnded(output);
                 return false;
             },
@@ -1550,6 +1591,10 @@ pub const Tui = struct {
         try self.agents.appendSlice(gpa, rest.agents);
         gpa.free(rest.agents);
         rest.agents = &.{};
+        self.clearJobs();
+        try self.jobs.appendSlice(gpa, rest.jobs);
+        gpa.free(rest.jobs);
+        rest.jobs = &.{};
         const shown = rest.dialogs;
         rest.dialogs = &.{};
         defer gpa.free(shown);
@@ -1752,6 +1797,7 @@ pub const Tui = struct {
             try chrome.expandRow(arena, editor.top, status),
             try chrome.expandRow(arena, editor.bottom, status),
         };
+        self.view.job_rows = try self.buildJobRows(arena, status.now_ms, &changes_at);
         if (self.key_hints_visible and self.dialogs.isEmpty()) {
             self.view.key_hints_prefix = if (self.pending_keys_len > 0)
                 status.keys
@@ -1985,6 +2031,7 @@ pub const Tui = struct {
         }
         status.actions = hints.items;
         status.activity = self.activity.current();
+        status.jobs = self.runningJobsCount();
         return status;
     }
 
@@ -1992,6 +2039,33 @@ pub const Tui = struct {
     fn animate(self: *Tui) !void {
         if (self.view.animate(self.spinInterval())) |tick| try self.timers.arm(tick);
         try self.armGroupReveal();
+        try self.armJobsReveal();
+    }
+
+    fn armJobsReveal(self: *Tui) !void {
+        if (self.hasActiveMode("jobs") or self.options.jobs.max_rows == 0) return;
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        var earliest: ?i64 = null;
+        for (self.jobs.items) |job| {
+            if (job.status != null) continue;
+            const at = job.started_ms + self.jobs_delay_ms;
+            if (now_ms >= at) continue;
+            earliest = @min(at, earliest orelse at);
+        }
+        const at = earliest orelse return;
+        const wait: u32 = @intCast(std.math.clamp(at - now_ms, 0, std.math.maxInt(u32)));
+        try self.timers.arm(vxfw.Tick.in(self.io, wait, self.jobsWidget()).tick);
+    }
+
+    fn jobsWidget(self: *Tui) vxfw.Widget {
+        return .{ .userdata = self, .eventHandler = jobsTick, .drawFn = drawNothing };
+    }
+
+    fn jobsTick(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *Tui = @ptrCast(@alignCast(ptr));
+        if (event != .tick) return;
+        try self.showChrome();
+        ctx.redraw = true;
     }
 
     fn armGroupReveal(self: *Tui) !void {
@@ -2016,7 +2090,7 @@ pub const Tui = struct {
     /// call that runs. Null when none shows.
     fn spinInterval(self: *const Tui) ?u16 {
         var fastest: ?u16 = null;
-        for ([_][]const chrome.Row{ self.view.footer_rows, &self.view.borders }) |rows| {
+        for ([_][]const chrome.Row{ self.view.footer_rows, &self.view.borders, self.view.job_rows }) |rows| {
             for (rows) |row| for (row) |segment| for (segment) |span| {
                 const ms = span.spinner_ms orelse continue;
                 fastest = @min(ms, fastest orelse ms);
@@ -2302,6 +2376,13 @@ pub const Tui = struct {
         if (self.mode_depth >= max_mode_depth) {
             return self.note(.err, "too many active modes");
         }
+        if (std.mem.eql(u8, found.name, "jobs")) {
+            if (self.jobs.items.len == 0) {
+                try self.notify("No background jobs");
+                return;
+            }
+            self.jobs_selected = 0;
+        }
         self.mode_stack[self.mode_depth] = .{
             .name = found.name,
             .exclusive = found.exclusive,
@@ -2311,6 +2392,284 @@ pub const Tui = struct {
         if (std.mem.eql(u8, found.name, "transcript") and self.view.focus == null) {
             _ = try self.view.focusMove(&self.transcript, .last);
         }
+    }
+
+    fn clearJobs(self: *Tui) void {
+        for (self.jobs.items) |job| job.deinit(self.gpa);
+        self.jobs.clearRetainingCapacity();
+        self.jobs_selected = 0;
+    }
+
+    fn runningJobsCount(self: *const Tui) usize {
+        var count: usize = 0;
+        for (self.jobs.items) |job| count += @intFromBool(job.status == null);
+        return count;
+    }
+
+    fn onJobStart(self: *Tui, job: protocol.Job) !void {
+        self.transcript.startJob(job.call, job.status, job.code, job.result);
+        for (self.jobs.items) |*existing| {
+            if (std.mem.eql(u8, existing.id, job.id)) {
+                existing.deinit(self.gpa);
+                existing.* = job;
+                return;
+            }
+        }
+        self.jobs.append(self.gpa, job) catch |err| {
+            job.deinit(self.gpa);
+            return err;
+        };
+    }
+
+    fn onJobEnd(self: *Tui, ended: @FieldType(protocol.Message, "job_end")) void {
+        defer self.gpa.free(ended.id);
+        for (self.jobs.items) |*job| {
+            if (!std.mem.eql(u8, job.id, ended.id)) continue;
+            self.gpa.free(job.result);
+            job.status = ended.status;
+            job.code = ended.code;
+            job.result = ended.result;
+            job.ended_ms = ended.ended_ms;
+            self.transcript.endJob(job.call, ended.status, ended.code, job.result);
+            return;
+        }
+        self.gpa.free(ended.result);
+    }
+
+    fn onJobRemove(self: *Tui, id: []const u8) void {
+        defer self.gpa.free(id);
+        for (self.jobs.items, 0..) |job, index| {
+            if (!std.mem.eql(u8, job.id, id)) continue;
+            self.jobs.orderedRemove(index).deinit(self.gpa);
+            break;
+        }
+        if (self.jobs.items.len == 0) {
+            self.jobs_selected = 0;
+            if (self.hasActiveMode("jobs")) self.popModeNamed("jobs");
+        } else if (self.jobs_selected >= self.jobs.items.len) {
+            self.jobs_selected = self.jobs.items.len - 1;
+        }
+    }
+
+    fn popModeNamed(self: *Tui, name: []const u8) void {
+        var i = self.mode_depth;
+        while (i > 0) {
+            i -= 1;
+            if (std.mem.eql(u8, self.mode_stack[i].name, name)) {
+                var j = i;
+                while (j + 1 < self.mode_depth) : (j += 1) self.mode_stack[j] = self.mode_stack[j + 1];
+                self.mode_depth -= 1;
+                return;
+            }
+        }
+    }
+
+    fn syncTranscriptJobs(self: *Tui) void {
+        for (self.jobs.items) |job| {
+            self.transcript.startJob(job.call, job.status, job.code, job.result);
+        }
+    }
+
+    fn orderedJobIndices(
+        self: *const Tui,
+        arena: std.mem.Allocator,
+        in_jobs_mode: bool,
+        now_ms: i64,
+    ) std.mem.Allocator.Error![]usize {
+        var list: std.ArrayList(usize) = .empty;
+        for (self.jobs.items, 0..) |job, idx| {
+            if (job.status != null) continue;
+            if (!in_jobs_mode and now_ms < job.started_ms + self.jobs_delay_ms) continue;
+            try list.append(arena, idx);
+        }
+        if (in_jobs_mode) {
+            for (self.jobs.items, 0..) |job, idx| {
+                if (job.status != null) try list.append(arena, idx);
+            }
+        }
+        return list.items;
+    }
+
+    fn buildJobRows(
+        self: *Tui,
+        arena: std.mem.Allocator,
+        now_ms: i64,
+        changes_at: *?i64,
+    ) std.mem.Allocator.Error![]const chrome.Row {
+        const in_jobs_mode = self.hasActiveMode("jobs");
+        if (!in_jobs_mode and self.options.jobs.max_rows == 0) return &.{};
+        const ordered = try self.orderedJobIndices(arena, in_jobs_mode, now_ms);
+        if (ordered.len == 0) return &.{};
+
+        const limit: usize = if (in_jobs_mode) 10 else self.options.jobs.max_rows;
+        if (in_jobs_mode and self.jobs_selected >= ordered.len) self.jobs_selected = ordered.len - 1;
+        var window_start: usize = 0;
+        var window_len: usize = @min(ordered.len, limit);
+        if (in_jobs_mode and ordered.len > limit) {
+            if (self.jobs_selected >= limit) window_start = self.jobs_selected - limit + 1;
+            window_len = @min(ordered.len - window_start, limit);
+        }
+        const extra = if (!in_jobs_mode and ordered.len > limit) ordered.len - limit else 0;
+        const rows = try arena.alloc(chrome.Row, window_len + @intFromBool(extra > 0));
+        for (ordered[window_start .. window_start + window_len], 0..) |job_idx, row_i| {
+            const selected = in_jobs_mode and (window_start + row_i == self.jobs_selected);
+            rows[row_i] = try self.formatJobRow(
+                arena,
+                &self.jobs.items[job_idx],
+                now_ms,
+                in_jobs_mode,
+                selected,
+                changes_at,
+            );
+        }
+        if (extra > 0) {
+            const more = try arena.print("+{d} more (ctrl+s b)", .{extra});
+            const seg = try arena.dupe(row_view.Span, &.{.{ .text = more, .style = .{ .role = .muted } }});
+            rows[window_len] = try arena.dupe(row_view.Segment, &.{seg});
+        }
+        return rows;
+    }
+
+    fn formatJobRow(
+        self: *const Tui,
+        arena: std.mem.Allocator,
+        job: *const protocol.Job,
+        now_ms: i64,
+        in_jobs_mode: bool,
+        selected: bool,
+        changes_at: *?i64,
+    ) std.mem.Allocator.Error!chrome.Row {
+        var left: std.ArrayList(row_view.Span) = .empty;
+        if (in_jobs_mode) {
+            try left.append(arena, .{
+                .text = if (selected) "\u{25b8} " else "  ",
+                .style = .{ .role = .accent, .bold = selected },
+            });
+        }
+        if (job.status == null) {
+            try left.append(arena, .{
+                .text = ui_spinner.default.frames,
+                .style = .{ .role = .accent },
+                .spinner_ms = ui_spinner.default.interval_ms,
+            });
+        } else {
+            const glyph, const role = jobStatusGlyph(job.status.?, job.code);
+            try left.append(arena, .{ .text = glyph, .style = .{ .role = role } });
+        }
+        const short_id = shortJobSuffix(job.id);
+        try left.append(arena, .{
+            .text = try arena.print(" #{s} ", .{short_id}),
+            .style = .{ .role = .muted },
+        });
+        if (self.session) |session| {
+            if (job.agent.len > 0 and !std.mem.eql(u8, job.agent, session.id)) {
+                try left.append(arena, .{
+                    .text = try arena.print("agent {s} \u{b7} ", .{shortJobSuffix(job.agent)}),
+                    .style = .{ .role = .muted },
+                });
+            }
+        }
+        try left.append(arena, .{
+            .text = job.tool,
+            .style = .{ .bold = selected or job.status == null },
+        });
+        const first_line = std.mem.sliceTo(job.summary, '\n');
+        if (first_line.len > 0 and !std.mem.eql(u8, first_line, job.tool)) {
+            const shown = first_line[0..content.cut(first_line, 80)];
+            try left.append(arena, .{
+                .text = try arena.print("  {s}", .{shown}),
+                .style = .{ .role = .muted },
+            });
+        }
+
+        const end_ms = job.ended_ms orelse now_ms;
+        const elapsed = try ui_status.formatElapsed(arena, end_ms - job.started_ms);
+        if (job.status == null) {
+            const elapsed_s: i64 = @divFloor(@max(now_ms - job.started_ms, 0), std.time.ms_per_s);
+            const next_tick = job.started_ms + (elapsed_s + 1) * std.time.ms_per_s;
+            changes_at.* = if (changes_at.*) |prev| @min(prev, next_tick) else next_tick;
+        }
+        const right_text = if (job.status) |status|
+            try arena.print("{s} \u{b7} {s}", .{ try jobStatusText(arena, status, job.code), elapsed })
+        else
+            elapsed;
+        const right_role: content.Role = if (job.status) |status|
+            if (jobStatusIsError(status, job.code)) .err else .muted
+        else
+            .muted;
+        const right = try arena.dupe(row_view.Span, &.{.{ .text = right_text, .style = .{ .role = right_role } }});
+        return try arena.dupe(row_view.Segment, &.{ left.items, right });
+    }
+
+    fn shortJobSuffix(id: []const u8) []const u8 {
+        if (std.mem.findScalarLast(u8, id, '/')) |slash| return id[slash + 1 ..];
+        return id;
+    }
+
+    fn jobStatusIsError(status: protocol.Job.Status, code: ?u32) bool {
+        return status == .failed or status == .signal or (status == .exited and (code orelse 0) != 0);
+    }
+
+    fn jobStatusGlyph(status: protocol.Job.Status, code: ?u32) struct { []const u8, content.Role } {
+        return switch (status) {
+            .completed => .{ "\u{2713}", .muted },
+            .stopped => .{ "\u{25a0}", .muted },
+            .failed, .signal => .{ "\u{2717}", .err },
+            .exited => if ((code orelse 0) == 0) .{ "\u{2713}", .muted } else .{ "\u{2717}", .err },
+        };
+    }
+
+    fn jobStatusText(
+        arena: std.mem.Allocator,
+        status: protocol.Job.Status,
+        code: ?u32,
+    ) std.mem.Allocator.Error![]const u8 {
+        return switch (status) {
+            .completed => "done",
+            .failed => "failed",
+            .stopped => "stopped",
+            .exited => if (code) |c| if (c == 0) "done" else try arena.print("exit {d}", .{c}) else "exited",
+            .signal => if (code) |s| try arena.print("signal {d}", .{s}) else "killed",
+        };
+    }
+
+    fn selectedJob(self: *const Tui) ?*const protocol.Job {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const ordered = self.orderedJobIndices(arena_state.allocator(), true, 0) catch return null;
+        if (ordered.len == 0) return null;
+        const idx = ordered[@min(self.jobs_selected, ordered.len - 1)];
+        return &self.jobs.items[idx];
+    }
+
+    fn jobOpen(self: *Tui) !void {
+        const job = self.selectedJob() orelse return;
+        const idx = self.transcript.openCall(job.call) orelse {
+            try self.notify("Job call is not in this transcript");
+            return;
+        };
+        self.popModeNamed("jobs");
+        self.view.last = null;
+        self.view.focusItem(idx);
+        if (!self.hasActiveMode("transcript") and self.mode_depth < max_mode_depth) {
+            if (findModeIn(self.options.modes, "transcript")) |mode| {
+                self.mode_stack[self.mode_depth] = .{
+                    .name = mode.name,
+                    .exclusive = mode.exclusive,
+                    .once = false,
+                };
+                self.mode_depth += 1;
+            }
+        }
+    }
+
+    fn jobStop(self: *Tui) !void {
+        const job = self.selectedJob() orelse return;
+        if (job.status != null) {
+            try self.notify("Job already ended");
+            return;
+        }
+        try self.tryRequest(.{ .stop_job = .{ .id = try self.gpa.dupe(u8, job.id) } });
     }
 
     fn cancelPendingKeys(self: *Tui) void {
@@ -3193,6 +3552,10 @@ pub const Tui = struct {
             copy_focused,
             scroll_focused_down,
             scroll_focused_up,
+            job_next,
+            job_prev,
+            job_open,
+            job_stop,
         };
         const action = std.meta.stringToEnum(Name, name) orelse return .passed;
         // Modal dialogs block global bindings except terminal job control and
@@ -3303,6 +3666,16 @@ pub const Tui = struct {
                 const lines = scrollLines(self.gpa, args);
                 if (!self.view.scrollFocused(&self.transcript, -lines)) return .passed;
             },
+            .job_next => {
+                if (self.jobs.items.len == 0) return .passed;
+                if (self.jobs_selected + 1 < self.jobs.items.len) self.jobs_selected += 1;
+            },
+            .job_prev => {
+                if (self.jobs.items.len == 0) return .passed;
+                self.jobs_selected -|= 1;
+            },
+            .job_open => try self.jobOpen(),
+            .job_stop => try self.jobStop(),
         }
         return .handled;
     }
@@ -6897,8 +7270,9 @@ test "pressing ? shows active bindings in exclusive modes and pending prefixes, 
     try testing.expect(tui.key_hints_visible);
     try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
     try testing.expectEqualStrings("ctrl+s", tui.view.key_hints_prefix);
-    try testing.expectEqual(@as(usize, 1), tui.view.key_hints.len);
-    try testing.expectEqualStrings("t", tui.view.key_hints[0].key);
+    try testing.expectEqual(@as(usize, 2), tui.view.key_hints.len);
+    try testing.expectEqualStrings("b", tui.view.key_hints[0].key);
+    try testing.expectEqualStrings("t", tui.view.key_hints[1].key);
 
     // Completing the sequence enters transcript mode and closes the popup.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
@@ -6950,4 +7324,157 @@ test "pressing ? shows active bindings in exclusive modes and pending prefixes, 
     try testing.expectEqual(@as(usize, 2), tui.view.key_hints.len);
     try harness.key(vaxis.Key.f1);
     try testing.expect(!tui.key_hints_visible);
+}
+
+fn makeJob(
+    gpa: std.mem.Allocator,
+    id: []const u8,
+    call: []const u8,
+    tool: []const u8,
+    summary: []const u8,
+    started_ms: i64,
+) !protocol.Job {
+    return .{
+        .id = try gpa.dupe(u8, id),
+        .agent = try gpa.dupe(u8, "s1"),
+        .call = try gpa.dupe(u8, call),
+        .tool = try gpa.dupe(u8, tool),
+        .summary = try gpa.dupe(u8, summary),
+        .started_ms = started_ms,
+    };
+}
+
+test "background jobs strip debounces reveal, caps rows, hides ended jobs, and honors max_rows=0" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    // Fresh job (started now) is hidden until jobs_delay_ms has elapsed.
+    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/1", "c1", "bash", "sleep 10", now_ms) });
+    try testing.expectEqual(@as(usize, 0), tui.view.job_rows.len);
+
+    // Jobs older than jobs_delay_ms appear, capped at max_rows (default 3) with a "+N more" row.
+    tui.jobs.items[0].started_ms = now_ms - 500;
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "s1/2", "c2" },
+        .{ "s1/3", "c3" },
+        .{ "s1/4", "c4" },
+    }) |entry| {
+        const job = try makeJob(testing.allocator, entry[0], entry[1], "bash", "work", now_ms - 500);
+        try harness.apply(.{ .job_start = job });
+    }
+    try testing.expectEqual(@as(usize, 4), tui.view.job_rows.len);
+    try testing.expectEqualStrings("+1 more (ctrl+s b)", try row_view.plain(arena, tui.view.job_rows[3][0]));
+
+    // Ending a job immediately removes it from the automatic strip.
+    try harness.apply(.{ .job_end = .{
+        .id = try testing.allocator.dupe(u8, "s1/4"),
+        .status = .exited,
+        .code = 0,
+        .ended_ms = now_ms,
+    } });
+    try testing.expectEqual(@as(usize, 3), tui.view.job_rows.len);
+
+    // Setting jobs.max_rows = 0 disables the automatic strip.
+    try harness.setOptions("{\"jobs\": {\"max_rows\": 0}}");
+    try testing.expectEqual(@as(usize, 0), tui.view.job_rows.len);
+}
+
+test "jobs mode lists running and ended jobs, stops a job, opens its call row, and streams job_output" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    // Entering jobs mode with no jobs notifies and stays out of mode.
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'b', .text = "b" } }));
+    try testing.expectEqual(@as(u8, 0), tui.mode_depth);
+
+    // Start a tool call that returns a background handle, then receives live job_output.
+    try harness.apply(.{ .tool_call = .{
+        .id = try testing.allocator.dupe(u8, "c1"),
+        .name = try testing.allocator.dupe(u8, "bash"),
+        .summary = try content.Block.init(testing.allocator, &.{.{ .text = "run server" }}),
+    } });
+    const now_ms = std.Io.Clock.real.now(testing.io).toMilliseconds();
+    try harness.apply(.{ .tool_start = .{
+        .call_id = try testing.allocator.dupe(u8, "c1"),
+        .started_ms = now_ms,
+        .actions = &.{},
+    } });
+    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/1", "c1", "bash", "run server", now_ms) });
+    try harness.apply(.{ .tool_result = .{
+        .call_id = try testing.allocator.dupe(u8, "c1"),
+        .is_error = false,
+        .summary = try content.Block.init(testing.allocator, &.{.{ .text = "started job 1" }}),
+        .time = now_ms,
+    } });
+    try harness.apply(.{ .job_output = .{
+        .id = try testing.allocator.dupe(u8, "s1/1"),
+        .call = try testing.allocator.dupe(u8, "c1"),
+        .text = try testing.allocator.dupe(u8, "listening on :8080\n"),
+    } });
+    try testing.expectEqualStrings("No background jobs", tui.transcript.items.items[0].notice.text);
+    try testing.expect(tui.transcript.items.items[1].tool.job_running);
+    try testing.expectEqualStrings("listening on :8080\n", tui.transcript.items.items[1].tool.output.items);
+
+    // Add a second job and end it immediately; jobs mode shows running first, then ended, with no debounce.
+    try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/2", "c2", "bash", "quick check", now_ms) });
+    try harness.apply(.{ .job_end = .{
+        .id = try testing.allocator.dupe(u8, "s1/2"),
+        .status = .exited,
+        .code = 1,
+        .ended_ms = now_ms,
+    } });
+
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'b', .text = "b" } }));
+    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
+    try testing.expect(tui.hasActiveMode("jobs"));
+    try testing.expectEqual(@as(usize, 2), tui.view.job_rows.len);
+    const first_left = try row_view.plain(arena, tui.view.job_rows[0][0]);
+    const second_right = try row_view.plain(arena, tui.view.job_rows[1][1]);
+    try testing.expect(std.mem.find(u8, first_left, "#1") != null);
+    try testing.expect(std.mem.find(u8, second_right, "exit 1") != null);
+
+    // Pressing x on running job 1 sends stop_job.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'x', .text = "x" } }));
+    const sent = harness.sent.requests.getLast();
+    try testing.expectEqualStrings("s1/1", sent.method.stop_job.id);
+
+    // Moving down selects job 2, moving up returns to job 1, enter opens call row in transcript mode.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'j', .text = "j" } }));
+    try testing.expectEqual(@as(usize, 1), tui.jobs_selected);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'k', .text = "k" } }));
+    try testing.expectEqual(@as(usize, 0), tui.jobs_selected);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
+    try testing.expect(!tui.hasActiveMode("jobs"));
+    try testing.expect(tui.hasActiveMode("transcript"));
+    try testing.expect(tui.transcript.items.items[1].tool.open);
+    try testing.expectEqual(@as(?usize, 1), if (tui.view.focus) |f| f.index else null);
+
+    // Ending job 1 settles the call row status.
+    try harness.apply(.{ .job_end = .{
+        .id = try testing.allocator.dupe(u8, "s1/1"),
+        .status = .stopped,
+        .ended_ms = now_ms + 1000,
+    } });
+    try testing.expect(!tui.transcript.items.items[1].tool.job_running);
+    try testing.expectEqual(@as(?protocol.Job.Status, .stopped), tui.transcript.items.items[1].tool.job_status);
+
+    // Removing both jobs empties the list cleanly.
+    try harness.apply(.{ .job_remove = try testing.allocator.dupe(u8, "s1/1") });
+    try harness.apply(.{ .job_remove = try testing.allocator.dupe(u8, "s1/2") });
+    try testing.expectEqual(@as(usize, 0), tui.jobs.items.len);
 }

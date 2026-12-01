@@ -593,6 +593,32 @@ const Header = struct {
         } else {
             try summary_segments.appendSlice(arena, try segmentsOf(arena, try oneLine(arena, tool.summary), theme));
         }
+        if (tool.job_running) {
+            if (summary_segments.items.len > 0) {
+                try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
+            }
+            try summary_segments.append(arena, .{ .text = "background", .style = theme.role(.accent) });
+        } else if (tool.job_status) |status| {
+            if (summary_segments.items.len > 0) {
+                try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
+            }
+            const label: []const u8 = switch (status) {
+                .completed => "completed",
+                .failed => "failed",
+                .stopped => "stopped",
+                .exited => if (tool.job_code) |c|
+                    if (c == 0) "exit 0" else try arena.print("exit {d}", .{c})
+                else
+                    "exited",
+                .signal => if (tool.job_code) |s| try arena.print("signal {d}", .{s}) else "killed",
+            };
+            const is_err = status == .failed or status == .signal or
+                (status == .exited and (tool.job_code orelse 0) != 0);
+            try summary_segments.append(arena, .{
+                .text = label,
+                .style = theme.role(if (is_err) .err else .muted),
+            });
+        }
         if (self.children > 0) {
             if (summary_segments.items.len > 0) {
                 try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });

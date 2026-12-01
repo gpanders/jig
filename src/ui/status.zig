@@ -49,6 +49,8 @@ pub const Status = struct {
     keys: []const u8 = "",
     /// Active mode stack, space-separated with top last (such as `transcript`), or empty.
     mode: []const u8 = "",
+    /// Number of running background jobs in the session.
+    jobs: usize = 0,
     /// The JSON text of each value that extensions published, by name.
     vars: std.array_hash_map.String([]const u8) = .empty,
 

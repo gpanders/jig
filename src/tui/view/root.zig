@@ -347,6 +347,8 @@ pub const View = struct {
     last_press: ?struct { at_ms: i64, row: i16, col: i16, count: u2 } = null,
     /// Prompts that wait to run, one dim row each below the transcript.
     queued: []const []const u8 = &.{},
+    /// Running-jobs strip or `jobs` mode rows shown above the editor box.
+    job_rows: []const []const row_view.Segment = &.{},
     /// Footer rows of segments (defaults to one empty row).
     footer_rows: []const []const row_view.Segment = &.{},
     /// The open dialogs, drawn above the rest.
@@ -625,10 +627,14 @@ pub const View = struct {
         const bottom_row = size.height - 1 - footer_height;
         const prompt_row = bottom_row - prompt_rows;
         const top_row = prompt_row - 1;
-        // A blank row separates the transcript from the editor box.
-        const list_bottom = top_row - 1;
-        const queued_rows: u16 = @intCast(@min(self.queued.len, list_bottom));
-        const list_rows = list_bottom - queued_rows;
+        // One empty row separates the editor top border from the jobs slot or content above it.
+        const above_editor = top_row - 1;
+        const jobs_rows: u16 = @intCast(@min(self.job_rows.len, above_editor));
+        const jobs_top = above_editor - jobs_rows;
+        const above_jobs = if (jobs_rows > 0 and jobs_top > 0) jobs_top - 1 else jobs_top;
+        const queued_rows: u16 = @intCast(@min(self.queued.len, above_jobs));
+        const queued_top = above_jobs - queued_rows;
+        const list_rows = if (queued_rows > 0 and queued_top > 0) queued_top - 1 else queued_top;
         self.viewport = list_rows;
 
         // The scroll view always leaves the last column to the scrollbar, so text does not move when it shows.
@@ -648,7 +654,7 @@ pub const View = struct {
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = bars });
-        for (self.queued[self.queued.len - queued_rows ..], list_rows..) |prompt, row| {
+        for (self.queued[self.queued.len - queued_rows ..], queued_top..) |prompt, row| {
             const segments = try ctx.arena.dupe(vaxis.Segment, &.{
                 .{ .text = prompt[0 .. std.mem.findScalar(u8, prompt, '\n') orelse prompt.len], .style = theme.queued },
             });
@@ -662,6 +668,19 @@ pub const View = struct {
             try children.append(ctx.arena, .{
                 .origin = .{ .row = @intCast(row), .col = 0 },
                 .surface = try marked.draw(rowContext(ctx, size.width, 1)),
+            });
+        }
+        for (self.job_rows[0..jobs_rows], jobs_top..) |segments, row| {
+            try children.append(ctx.arena, .{
+                .origin = .{ .row = @intCast(row), .col = 0 },
+                .surface = try row_view.row(
+                    ctx,
+                    self.widget(),
+                    theme,
+                    size.width,
+                    segments,
+                    .{ .now_ms = self.builder.now_ms, .style = theme.footer },
+                ),
             });
         }
         try children.append(ctx.arena, .{
@@ -691,7 +710,7 @@ pub const View = struct {
         }
 
         if (self.key_hints.len > 0 and (self.dialogs == null or self.dialogs.?.isEmpty())) {
-            if (try self.drawKeyHints(ctx, size.width, list_bottom)) |popup| {
+            if (try self.drawKeyHints(ctx, size.width, above_jobs)) |popup| {
                 try children.append(ctx.arena, popup);
             }
         }
@@ -1065,6 +1084,13 @@ pub const View = struct {
         scroll.top = @intCast(target.index);
         scroll.vertical_offset = 0;
         scroll.pending_lines = 0;
+    }
+
+    /// Focuses and scrolls directly to transcript item `index`.
+    pub fn focusItem(self: *View, index: usize) void {
+        const target: transcript_view.Focus = .{ .index = index, .group = false };
+        self.focus = target;
+        self.scrollToFocus(target);
     }
 
     pub fn focusMove(
@@ -2445,4 +2471,36 @@ test "toggleFocused toggles a multi-line event and ignores a single-line event" 
     try testing.expect(draw_state.transcript.items.items[1].event.open);
     try testing.expect(draw_state.view.toggleFocused(&draw_state.transcript));
     try testing.expect(!draw_state.transcript.items.items[1].event.open);
+}
+
+test "job rows sit above the editor with one empty row of padding and queued prompts have one row above" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(14, 40);
+    defer draw_state.deinit();
+    draw_state.assistant("hello");
+    draw_state.view.job_rows = try footerRows(arena, &.{&.{ "#1  bash  build", "5s" }});
+    draw_state.view.queued = &.{"queued follow up"};
+
+    try draw_state.redraw();
+
+    var job_row: ?u16 = null;
+    var border_row: ?u16 = null;
+    var queued_row: ?u16 = null;
+    for (0..14) |idx| {
+        const y: u16 = @intCast(idx);
+        const line = std.mem.trim(u8, try draw_state.fixture.row(y, arena), " ");
+        if (std.mem.find(u8, line, "#1  bash  build") != null) job_row = y;
+        if (std.mem.find(u8, line, "queued follow up") != null) queued_row = y;
+        if (border_row == null and std.mem.startsWith(u8, line, "───")) border_row = y;
+    }
+    try testing.expect(job_row != null and border_row != null and queued_row != null);
+    // One blank row separates job rows from the editor top border.
+    try testing.expectEqual(job_row.? + 2, border_row.?);
+    try testing.expectEqualStrings("", std.mem.trim(u8, try draw_state.fixture.row(job_row.? + 1, arena), " "));
+    // One blank row sits above queued prompts.
+    try testing.expectEqualStrings("", std.mem.trim(u8, try draw_state.fixture.row(queued_row.? - 1, arena), " "));
 }

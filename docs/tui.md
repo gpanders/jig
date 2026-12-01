@@ -37,7 +37,8 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `syntax.grammars` | `{}` | List of grammar directories searched before installed defaults. An empty list searches `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig/grammars`) first. |
 | `syntax.styles` | 16-color defaults | Table of `{ fg?, bg?, bold?, italic?, dim? }` styles keyed by `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, and `punctuation`. `fg` and `bg` accept a `0` to `255` color index or `#rrggbb` hex string. |
 | `keys` | Default TUI and core bindings | Ordered list (oldest first) of `{ key, action?, args? }` entries. Omit `action` or set it to `nil` to block a key. |
-| `modes` | `{ transcript = { exclusive = true } }` | Map from mode name to `{ exclusive? }`. |
+| `modes` | `{ transcript = { exclusive = true }, jobs = { exclusive = true } }` | Map from mode name to `{ exclusive? }`. |
+| `jobs.max_rows` | `3` | Maximum running background job rows shown above the editor. Set to `0` to hide the automatic strip. |
 | `key_hints` | `500` | Milliseconds before a pending key sequence opens a popup listing the next keys. `0` turns the popup off. |
 
 Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Only `marks.running` animates a spinner.
@@ -82,6 +83,7 @@ Available template variables:
 | `$hints` | Keyed action hints joined by ` · `. |
 | `$keys` | Pending key prefix typed so far (such as `ctrl+s`), or empty when none. |
 | `$mode` | Active mode stack separated by spaces with the top mode last (such as `transcript`), or empty when none. |
+| `$jobs` | Number of running background jobs, or empty when zero. |
 | `$var.name` | The value of `name` in `jig.var`. |
 
 `$var.name` inserts the text of a string, number or boolean. A segment inserts its styled spans. A value that is missing, nil or an empty string inserts nothing. The TUI does not expand templates in the value.

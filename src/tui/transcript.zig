@@ -45,6 +45,12 @@ pub const ToolResult = struct {
     full: bool = false,
     /// The end of the output of the running call, from the start of a line.
     output: std.ArrayList(u8) = .empty,
+    /// True while a background job started by this call is still running.
+    job_running: bool = false,
+    /// Terminal status of the background job started by this call, once ended.
+    job_status: ?protocol.Job.Status = null,
+    /// Exit code or signal of the background job when `job_status` is `.exited`/`.signal`.
+    job_code: ?u32 = null,
     /// Counts the changes of `output`.
     revision: u32 = 0,
 
@@ -53,7 +59,7 @@ pub const ToolResult = struct {
 
     /// Whether the open body shows `output` in place of `expanded`.
     pub fn streams(self: *const ToolResult) bool {
-        return self.state == .running and self.output.items.len > 0;
+        return (self.state == .running or self.job_running) and self.output.items.len > 0;
     }
 };
 
@@ -193,7 +199,7 @@ pub const Transcript = struct {
                 const tool = self.findToolResult(result.call_id) orelse return event.deinit(self.gpa);
                 freeActions(self.gpa, tool.actions);
                 tool.actions = &.{};
-                tool.output.clearAndFree(self.gpa);
+                if (!tool.job_running) tool.output.clearAndFree(self.gpa);
                 tool.revision +%= 1;
                 tool.scroll = 0;
                 self.gpa.free(result.call_id);
@@ -558,6 +564,91 @@ pub const Transcript = struct {
             },
             else => {},
         }
+    }
+
+    /// Marks the call row that started a background job as running (or already ended).
+    pub fn startJob(
+        self: *Transcript,
+        call_id: []const u8,
+        status: ?protocol.Job.Status,
+        code: ?u32,
+        result: []const u8,
+    ) void {
+        if (call_id.len == 0) return;
+        const tool = self.findToolResult(call_id) orelse return;
+        tool.job_running = status == null;
+        tool.job_status = status;
+        tool.job_code = code;
+        if (status != null and result.len > 0) {
+            self.setJobExpanded(tool, result);
+        }
+        tool.revision +%= 1;
+    }
+
+    /// Appends live output from a running background job to its call row.
+    pub fn appendJobOutput(self: *Transcript, call_id: []const u8, text: []const u8) void {
+        if (call_id.len == 0 or text.len == 0) return;
+        const tool = self.findToolResult(call_id) orelse return;
+        tool.job_running = true;
+        tool.output.print(self.gpa, "{f}", .{std.unicode.fmtUtf8(text)}) catch return;
+        tool.revision +%= 1;
+        const kept = tool.output.items;
+        if (kept.len <= 2 * ToolResult.max_kept) return;
+        tool.output.replaceRangeAssumeCapacity(0, protocol.outputTail(kept, ToolResult.max_kept), &.{});
+    }
+
+    /// Settles a background job's call row when the job finishes.
+    pub fn endJob(
+        self: *Transcript,
+        call_id: []const u8,
+        status: protocol.Job.Status,
+        code: ?u32,
+        result: []const u8,
+    ) void {
+        if (call_id.len == 0) return;
+        const tool = self.findToolResult(call_id) orelse return;
+        tool.job_running = false;
+        tool.job_status = status;
+        tool.job_code = code;
+        const final_text = if (result.len > 0) result else tool.output.items;
+        if (final_text.len > 0) self.setJobExpanded(tool, final_text);
+        tool.output.clearAndFree(self.gpa);
+        tool.revision +%= 1;
+    }
+
+    fn setJobExpanded(self: *Transcript, tool: *ToolResult, text: []const u8) void {
+        const block = ui_content.Block.init(self.gpa, &.{.{ .text = text }}) catch return;
+        tool.expanded.deinit(self.gpa);
+        if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
+        tool.tokens = &.{};
+        tool.expanded = block;
+    }
+
+    /// Finds the call with `call_id`, opens its enclosing tool group (if any)
+    /// and the call row itself, and returns its item index.
+    pub fn openCall(self: *Transcript, call_id: []const u8) ?usize {
+        if (call_id.len == 0) return null;
+        var found: ?usize = null;
+        var index = self.items.items.len;
+        while (index > 0) {
+            index -= 1;
+            switch (self.items.items[index]) {
+                .tool => |*tool| if (std.mem.eql(u8, tool.id, call_id)) {
+                    tool.open = true;
+                    found = index;
+                    break;
+                },
+                else => {},
+            }
+        }
+        const target = found orelse return null;
+        // If coalesced inside a closed group, open the head of the group.
+        var head = target;
+        while (head > 0) : (head -= 1) {
+            if (self.items.items[head - 1] != .tool) break;
+        }
+        if (self.items.items[head] == .tool) self.items.items[head].tool.group_open = true;
+        return target;
     }
 
     fn findToolResult(self: *Transcript, call_id: []const u8) ?*ToolResult {

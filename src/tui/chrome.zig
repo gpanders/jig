@@ -335,6 +335,9 @@ fn resolveVar(arena: Allocator, name: []const u8, status: Status) Allocator.Erro
     if (std.mem.eql(u8, name, "mode")) {
         return if (status.mode.len > 0) .{ .text = status.mode } else .empty;
     }
+    if (std.mem.eql(u8, name, "jobs")) {
+        return if (status.jobs > 0) .{ .text = try arena.print("{d}", .{status.jobs}) } else .empty;
+    }
     if (std.mem.startsWith(u8, name, "usage.")) {
         return resolveUsageVar(arena, name["usage.".len..], status);
     }
@@ -746,4 +749,13 @@ test "a filter shows a time as the duration since then or a number as tokens" {
     try expandText(arena, "(${run.started|elapsed})", .{}, status, &spans);
     try testing.expectEqualStrings("", try row_view.plain(arena, spans.items));
     try testing.expectEqual(null, changes_at);
+}
+
+test "template variable jobs hides when zero and formats the running count" {
+    const row: []const tui_options.Row = &.{.{ .segments = &.{&.{.{ .span = .{ .text = "($jobs bg)" } }}} }};
+    var status = sample;
+    status.jobs = 0;
+    try expectTemplateRows(&.{&.{""}}, row, status);
+    status.jobs = 3;
+    try expectTemplateRows(&.{&.{"3 bg"}}, row, status);
 }

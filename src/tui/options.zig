@@ -38,6 +38,8 @@ pub const Options = struct {
     /// Whether prompts, replies and calls show their time when the UI
     /// attaches.
     timestamps: bool = false,
+    /// Running-jobs strip configuration.
+    jobs: Jobs = .{},
     /// Rows below the editor. Null falls back to `default_footer`.
     footer: ?[]const Row = default_footer,
     /// Editor borders. Null falls back to `default_editor`.
@@ -105,6 +107,7 @@ pub const Modes = struct {
 /// Default named key modes shipped by the TUI.
 pub const default_modes = [_]Mode{
     .{ .name = "transcript", .exclusive = true },
+    .{ .name = "jobs", .exclusive = true },
 };
 
 /// Default TUI key bindings, oldest first (newer bindings take precedence).
@@ -151,6 +154,14 @@ pub const default_keys = [_]KeyBinding{
     .{ .key = "transcript/pagedown", .action = "tui:page_down" },
     .{ .key = "transcript/pageup", .action = "tui:page_up" },
     .{ .key = "transcript/esc", .action = "tui:exit_mode" },
+    .{ .key = "ctrl+s>b", .action = "tui:enter_mode", .args = "{\"name\":\"jobs\"}" },
+    .{ .key = "jobs/j", .action = "tui:job_next" },
+    .{ .key = "jobs/k", .action = "tui:job_prev" },
+    .{ .key = "jobs/down", .action = "tui:job_next" },
+    .{ .key = "jobs/up", .action = "tui:job_prev" },
+    .{ .key = "jobs/enter", .action = "tui:job_open" },
+    .{ .key = "jobs/x", .action = "tui:job_stop" },
+    .{ .key = "jobs/esc", .action = "tui:exit_mode" },
     .{ .key = "ctrl+c", .action = "interrupt" },
     .{ .key = "esc", .action = "interrupt" },
     .{ .key = "alt+up", .action = "recall" },
@@ -265,6 +276,12 @@ pub const Row = struct {
         }
         try jws.endArray();
     }
+};
+
+pub const Jobs = struct {
+    /// Maximum running jobs shown automatically in the strip above the editor.
+    /// 0 hides the automatic strip while keeping `$jobs` and `jobs` mode.
+    max_rows: u16 = 3,
 };
 
 pub const Editor = struct {
@@ -736,6 +753,7 @@ test "the Lua annotations name each option" {
         .{ SyntaxStyles, "jig.ui.TuiSyntaxStyles" },
         .{ SyntaxStyle, "jig.ui.TuiSyntaxStyle" },
         .{ KeyBinding, "jig.ui.TuiKeyBinding" },
+        .{ Jobs, "jig.ui.TuiJobs" },
     }) |pair| {
         const start = std.mem.find(u8, annotations, "---@class " ++ pair[1] ++ " ") orelse
             std.mem.find(u8, annotations, "---@class " ++ pair[1] ++ "\n") orelse
