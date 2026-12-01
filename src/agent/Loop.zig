@@ -678,8 +678,6 @@ pub const Node = struct {
     manual_compact: bool = false,
     /// The text of its run's activity, as a tool set it. Null for "Working".
     activity_text: ?[]const u8 = null,
-    /// Transient retry activity shown ahead of `activity_text` while retrying.
-    retry_text: ?[]const u8 = null,
     /// Its reply so far, for a replay.
     streaming: Streaming = .{},
     /// Its history, for a replay. Null for the root, whose journal
@@ -1048,15 +1046,6 @@ pub fn main(core: *Core, root: *Session) void {
                     self.setActivityText(shown, text);
                 }
             },
-            .retry_status => |maybe| {
-                const shown = self.rootAgent();
-                if (!shown.isActive()) {
-                    self.setRetryText(shown, null);
-                    if (maybe) |text| core.gpa.free(text);
-                } else {
-                    self.setRetryText(shown, maybe);
-                }
-            },
             .compacting => |now| {
                 self.rootAgent().compacting = now;
                 self.showActivity();
@@ -1090,7 +1079,6 @@ pub fn main(core: *Core, root: *Session) void {
     root_agent.events.deinit(core.gpa);
     for (root_agent.hook_prompts.items()) |prompt| core.gpa.free(prompt);
     if (root_agent.activity_text) |text| core.gpa.free(text);
-    if (root_agent.retry_text) |text| core.gpa.free(text);
     self.clients.deinit(core.gpa);
 }
 
@@ -1180,13 +1168,6 @@ fn setActivityText(self: *Loop, agent: *Node, text: ?[]const u8) void {
     self.showActivity();
 }
 
-/// Takes ownership of `text` and displays it ahead of `activity_text`.
-fn setRetryText(self: *Loop, agent: *Node, text: ?[]const u8) void {
-    if (agent.retry_text) |old| self.core.gpa.free(old);
-    agent.retry_text = text;
-    self.showActivity();
-}
-
 /// Sends the status when the activity changed.
 fn showActivity(self: *Loop) void {
     const root = self.rootAgent();
@@ -1195,7 +1176,7 @@ fn showActivity(self: *Loop) void {
         .idle => if (root.compacting) .{
             .text = "Compacting",
         } else if (root.isActive()) .{
-            .text = root.retry_text orelse root.activity_text orelse "Working",
+            .text = root.activity_text orelse "Working",
         } else null,
     };
     const next: ?Reported = if (wanted) |activity| .from(activity) else null;
@@ -2279,7 +2260,6 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     self.tree.remove(agent);
     if (self.core.jobs) |jobs| jobs.stopFor(agent.id);
     assert(agent.activity_text == null);
-    assert(agent.retry_text == null);
     agent.streaming.deinit(gpa);
     gpa.free(agent.title);
     agent.session.?.destroy();
@@ -2419,8 +2399,6 @@ fn advanceAgentOnly(self: *Loop, agent: *Node, initial: Agent.Event) void {
 fn startActivity(self: *Loop, agent: *Node) void {
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = null;
-    if (agent.retry_text) |old| self.core.gpa.free(old);
-    agent.retry_text = null;
     self.publish();
     if (agent.run_started_ms == null) self.showRun(agent);
     self.showActivity();
@@ -2432,7 +2410,6 @@ fn stopActivity(self: *Loop, agent: *Node) void {
         if (session.run_context != null) session.release();
     }
     self.setActivityText(agent, null);
-    self.setRetryText(agent, null);
     agent.run_started_ms = null;
     self.sendStatus();
     self.showActivity();
