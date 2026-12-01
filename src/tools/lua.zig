@@ -17,7 +17,7 @@ const max_table_depth: usize = 4;
 const max_nesting: u8 = 4;
 const max_concurrent_calls: usize = 16;
 
-/// Resource limits for one `codemode` script execution.
+/// Resource limits for one `lua` script execution.
 pub const Limits = struct {
     /// Wall-clock limit per script, in seconds.
     timeout: f64 = 120,
@@ -40,10 +40,10 @@ pub const Limits = struct {
 };
 
 pub const definition = .{
-    .name = "codemode",
+    .name = "lua",
     .description = "Run a Lua script in a fresh sandboxed VM. Print what you want returned.",
     .prompt = &.{
-        "Use codemode to run a short Lua script when combining or filtering several steps in one turn.",
+        "Use lua to run a short Lua script when combining or filtering several steps in one turn.",
         "Print the output you want returned.",
     },
     .visibility = .direct,
@@ -81,8 +81,8 @@ pub fn renderResult(arena: Allocator, text: []const u8, _: Data) Allocator.Error
     };
 }
 
-/// Builds the `codemode` tool description with LuaLS signatures for `.both`
-/// tools and a namespace summary for `.codemode`-only tools.
+/// Builds the `lua` tool description with LuaLS signatures for `.both`
+/// tools and a namespace summary for `.lua`-only tools.
 pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     const timeout_s = limits.timeout;
@@ -135,7 +135,7 @@ pub fn describe(arena: Allocator, offered: tools.Set, limits: Limits) Allocator.
     var unlisted: std.ArrayList(UnlistedEntry) = .empty;
 
     for (offered.keys(), offered.values()) |name, def| {
-        if (!def.visibility.inCodeMode()) continue;
+        if (!def.visibility.inLua()) continue;
         if (def.visibility.inDirect()) {
             try appendToolSignature(arena, name, def, &out);
             continue;
@@ -927,8 +927,8 @@ fn executeNestedCall(
     }
     const registered = available.registry.find(name);
     if (registered) |tool| {
-        if (!tool.visibility.inCodeMode()) {
-            return .{ .result = tools.plainResult(arena, "not run: tool is not available in codemode", true) };
+        if (!tool.visibility.inLua()) {
+            return .{ .result = tools.plainResult(arena, "not run: tool is not available in lua", true) };
         }
     }
     const found = available.find(name);
@@ -1180,7 +1180,7 @@ fn collectOfferedTools(arena: Allocator, ctx: tools.Context) Allocator.Error![]c
     var list: std.ArrayList(*const tools.Tool) = .empty;
     for (defs.keys()) |name| {
         const tool = available.find(name) orelse continue;
-        if (!tool.visibility.inCodeMode()) continue;
+        if (!tool.visibility.inLua()) continue;
         try list.append(arena, tool);
     }
     std.sort.heap(*const tools.Tool, list.items, {}, struct {
@@ -1243,7 +1243,7 @@ const Watchdog = struct {
 
 pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
     if (ctx.abort.isSet()) return .{ .text = "interrupted", .is_error = true };
-    const limits = ctx.codemode;
+    const limits = ctx.lua;
     const vm = lua.Vm.createSandboxed(
         ctx.gpa orelse arena,
         ctx.io,
@@ -1754,9 +1754,9 @@ fn isLuaIdentifier(text: []const u8) bool {
         if (!(std.ascii.isAlphanumeric(byte) or byte == '_')) return false;
     }
     const keywords = [_][]const u8{
-        "and",      "break",  "do",     "else", "elseif", "end",   "false", "for",
-        "function", "global", "goto",   "if",   "in",     "local", "nil",   "not",
-        "or",       "repeat", "return", "then", "true",   "until", "while",
+        "and",      "break",  "do",   "else",  "elseif", "end",    "false",  "for",
+        "function", "global", "goto", "if",    "in",     "local",  "nil",    "not",
+        "or",       "repeat", "return", "then", "true",  "until",  "while",
     };
     for (keywords) |keyword| {
         if (std.mem.eql(u8, text, keyword)) return false;
@@ -1773,7 +1773,7 @@ test "lua tool captures print and io.write output" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    const printed = dir.call("codemode", .{ .script = "print('hello', 42)\nio.write('a', 'b')\nprint()" });
+    const printed = dir.call("lua", .{ .script = "print('hello', 42)\nio.write('a', 'b')\nprint()" });
     try testing.expect(!printed.is_error);
     try testing.expectEqualStrings("hello\t42\nab\n", printed.text);
 }
@@ -1782,7 +1782,7 @@ test "lua tool exposes only safe libraries and removes os, file io, require, deb
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    const check = dir.call("codemode", .{
+    const check = dir.call("lua", .{
         .script =
         \\local blocked = {
         \\  os = os,
@@ -1817,7 +1817,7 @@ test "lua tool load refuses binary chunks" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    const dumped = dir.call("codemode", .{
+    const dumped = dir.call("lua", .{
         .script =
         \\local bin = string.dump(function() return 1 end)
         \\local fn, err = load(bin)
@@ -1837,11 +1837,11 @@ test "lua tool isolates globals between calls" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    const first = dir.call("codemode", .{ .script = "leaked = 99\nprint(leaked)" });
+    const first = dir.call("lua", .{ .script = "leaked = 99\nprint(leaked)" });
     try testing.expect(!first.is_error);
     try testing.expectEqualStrings("99\n", first.text);
 
-    const second = dir.call("codemode", .{ .script = "print(tostring(leaked))" });
+    const second = dir.call("lua", .{ .script = "print(tostring(leaked))" });
     try testing.expect(!second.is_error);
     try testing.expectEqualStrings("nil\n", second.text);
 }
@@ -1850,7 +1850,7 @@ test "lua tool appends formatted return values after printed output" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    const both = dir.call("codemode", .{
+    const both = dir.call("lua", .{
         .script =
         \\print("header")
         \\return { z = 1, a = "hi", "first", "second", ["with space"] = true }
@@ -1862,7 +1862,7 @@ test "lua tool appends formatted return values after printed output" {
         both.text,
     );
 
-    const multi = dir.call("codemode", .{
+    const multi = dir.call("lua", .{
         .script =
         \\io.write("prefix")
         \\return "plain text", 7, false, nil, { 10, 20 }
@@ -1872,7 +1872,7 @@ test "lua tool appends formatted return values after printed output" {
     try testing.expectEqualStrings("prefix\nplain text\n7\nfalse\n{10, 20}", multi.text);
 
     // Depth cap of 4 prints "..." past depth 4 and handles cyclic tables.
-    const deep = dir.call("codemode", .{
+    const deep = dir.call("lua", .{
         .script =
         \\local t = { a = { b = { c = { d = { e = 1 } } } } }
         \\return t
@@ -1881,7 +1881,7 @@ test "lua tool appends formatted return values after printed output" {
     try testing.expect(!deep.is_error);
     try testing.expectEqualStrings("{a = {b = {c = {d = ...}}}}", deep.text);
 
-    const cyclic = dir.call("codemode", .{
+    const cyclic = dir.call("lua", .{
         .script =
         \\local t = { x = 1 }
         \\t.self = t
@@ -1896,11 +1896,11 @@ test "lua tool returns (no output) when script prints and returns nothing" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    const empty = dir.call("codemode", .{ .script = "local x = 1 + 1" });
+    const empty = dir.call("lua", .{ .script = "local x = 1 + 1" });
     try testing.expect(!empty.is_error);
     try testing.expectEqualStrings("(no output)", empty.text);
 
-    const nil_ret = dir.call("codemode", .{ .script = "return nil" });
+    const nil_ret = dir.call("lua", .{ .script = "return nil" });
     try testing.expect(!nil_ret.is_error);
     try testing.expectEqualStrings("(no output)", nil_ret.text);
 }
@@ -1909,7 +1909,7 @@ test "lua tool error includes prior output and script-only traceback without C f
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    const failed = dir.call("codemode", .{
+    const failed = dir.call("lua", .{
         .script =
         \\print("first")
         \\print("second")
@@ -1936,7 +1936,7 @@ test "lua tool reports syntax error with line number and marks error" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    const bad = dir.call("codemode", .{
+    const bad = dir.call("lua", .{
         .script =
         \\local x = 1
         \\local y = (
@@ -1971,7 +1971,7 @@ test "lua tool calls agent tools, supports pcall and non-identifier names, and e
 
     const script = try dir.arena().print(
         \\assert(tools == nil and parallel == nil and catalog == nil)
-        \\assert(jig.tools.codemode == nil, "codemode must not be exposed")
+        \\assert(jig.tools.lua == nil, "lua must not be exposed")
         \\local text, err, details = jig.tools.read{{ path = "{s}", limit = 1 }}
         \\assert(err == nil, tostring(err))
         \\assert(type(details) == "table", "expected details table")
@@ -1983,7 +1983,7 @@ test "lua tool calls agent tools, supports pcall and non-identifier names, and e
         \\print(dtext)
     , .{path});
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script }, .{});
-    const result = registry.call(ctx, dir.arena(), "codemode", args);
+    const result = registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("1│ first line\ndash:{\"n\":3}\n", result.text);
 }
@@ -2024,7 +2024,7 @@ test "lua tool runs nested calls through tool_call and tool_result hooks" {
         \\io.write(rtext)
     , .{path});
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script }, .{});
-    const result = registry.call(ctx, dir.arena(), "codemode", args);
+    const result = registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("write_err=blocked by policy\n[hooked] 1│ hello\n", result.text);
 }
@@ -2051,7 +2051,7 @@ test "lua tool enforces sandbox policy on nested tool calls" {
         \\assert(text == nil)
         \\return err
     , .{secret});
-    const via_lua = dir.call("codemode", .{ .script = script });
+    const via_lua = dir.call("lua", .{ .script = script });
     try testing.expect(!via_lua.is_error);
     try testing.expectEqualStrings(direct.text, via_lua.text);
 }
@@ -2068,7 +2068,7 @@ test "lua tool rejects tool calls inside a C callback with a clear error" {
         \\  return a < b
         \\end)
     , .{path});
-    const result = dir.call("codemode", .{ .script = script });
+    const result = dir.call("lua", .{ .script = script });
     try testing.expect(result.is_error);
     try testing.expect(
         std.mem.find(u8, result.text, "tool calls cannot run inside a C callback such as table.sort") != null,
@@ -2086,9 +2086,9 @@ test "lua tool enforces visibility, blocks forged tool yields, and survives manu
     var builder: Registry.Builder = try .init(dir.arena());
     try builder.register(.{
         .name = "cm_only",
-        .description = "Code mode only.",
+        .description = "Lua only.",
         .parameters_json = "{}",
-        .visibility = .codemode,
+        .visibility = .lua,
         .execute = Fake.run,
     });
     try builder.register(.{
@@ -2104,7 +2104,7 @@ test "lua tool enforces visibility, blocks forged tool yields, and survives manu
 
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
-        \\assert(jig.tools.codemode == nil)
+        \\assert(jig.tools.lua == nil)
         \\assert(jig.tools.cd == nil)
         \\assert(jig.tools.hidden_later == nil)
         \\local cm_text, cm_err = jig.tools.cm_only{}
@@ -2116,14 +2116,14 @@ test "lua tool enforces visibility, blocks forged tool yields, and survives manu
         \\local r_ok, r1, r2, r3 = coroutine.resume(co)
         \\assert(r_ok and r1 == nil and r2 == nil and r3 == nil)
         \\
-        \\local forged_text, forged_err = coroutine.yield(tag, "codemode", '{"script":"return 1"}')
-        \\assert(forged_text == nil and forged_err:find("not available in codemode", 1, true))
+        \\local forged_text, forged_err = coroutine.yield(tag, "lua", '{"script":"return 1"}')
+        \\assert(forged_text == nil and forged_err:find("not available in lua", 1, true))
         \\local cd_text, cd_err = coroutine.yield(tag, "cd", '{"path":"."}')
-        \\assert(cd_text == nil and cd_err:find("not available in codemode", 1, true))
+        \\assert(cd_text == nil and cd_err:find("not available in lua", 1, true))
         \\return "safe"
         ,
     }, .{});
-    const res = registry.call(ctx, dir.arena(), "codemode", args);
+    const res = registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(!res.is_error);
     try testing.expectEqualStrings("safe", res.text);
 }
@@ -2151,11 +2151,11 @@ test "lua tool parallel handles malformed forged batch yields, shadowed globals,
         \\assert(errors[2] == "jig.parallel() cannot be nested")
         \\return "ok"
     , .{ path, path });
-    const res = dir.call("codemode", .{ .script = nested_and_shadow });
+    const res = dir.call("lua", .{ .script = nested_and_shadow });
     try testing.expect(!res.is_error);
     try testing.expectEqualStrings("ok", res.text);
 
-    const forged_batch = dir.call("codemode", .{
+    const forged_batch = dir.call("lua", .{
         .script =
         \\local co = coroutine.create(function()
         \\  return jig.parallel(function() return jig.tools.read{ path = "x" } end)
@@ -2225,7 +2225,7 @@ test "lua tool parallel runs read-only calls concurrently and preserves result o
         \\print(results[3])
     ;
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script }, .{});
-    const result = registry.call(ctx, dir.arena(), "codemode", args);
+    const result = registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings(
         "first:{\"id\":1}\nsecond:{\"id\":2}\nthird:{\"id\":3}\n",
@@ -2259,7 +2259,7 @@ test "lua tool parallel isolates function errors and supports multi-step functio
         \\assert(errors[2]:find("middle failed", 1, true), tostring(errors[2]))
         \\return results[1] .. "," .. results[3]
     , .{ p1, p2, p2 });
-    const result = dir.call("codemode", .{ .script = script });
+    const result = dir.call("lua", .{ .script = script });
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("alpha+beta,beta", result.text);
 }
@@ -2311,7 +2311,7 @@ test "lua tool parallel runs mutating tools concurrently" {
         \\return r[1] .. "," .. r[2]
     ;
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{ .script = script }, .{});
-    const result = registry.call(ctx, dir.arena(), "codemode", args);
+    const result = registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(!result.is_error);
     try testing.expectEqualStrings("ok,ok", result.text);
 }
@@ -2321,7 +2321,7 @@ test "lua tool stops an endless loop at the time limit and keeps prior output" {
     defer dir.deinit();
 
     var ctx = dir.context();
-    ctx.codemode.timeout = 0.03;
+    ctx.lua.timeout = 0.03;
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\print("before loop")
@@ -2331,14 +2331,14 @@ test "lua tool stops an endless loop at the time limit and keeps prior output" {
         \\print("after pcall", ok)
         ,
     }, .{});
-    const failed = dir.registry.call(ctx, dir.arena(), "codemode", args);
+    const failed = dir.registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(failed.is_error);
     try testing.expect(std.mem.startsWith(u8, failed.text, "before loop\n"));
     try testing.expect(std.mem.find(u8, failed.text, "stopped: time limit") != null);
     try testing.expect(std.mem.find(u8, failed.text, "after pcall") == null);
 
     // Subsequent calls continue working cleanly.
-    const next = dir.call("codemode", .{ .script = "return 42" });
+    const next = dir.call("lua", .{ .script = "return 42" });
     try testing.expect(!next.is_error);
     try testing.expectEqualStrings("42", next.text);
 }
@@ -2349,7 +2349,7 @@ test "lua tool enforces memory limit and reports not enough memory" {
 
     var ctx = dir.context();
     // Small cap so the test runs fast under std.testing.allocator.
-    ctx.codemode.memory = 512 * 1024;
+    ctx.lua.memory = 512 * 1024;
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\local t = {}
@@ -2359,7 +2359,7 @@ test "lua tool enforces memory limit and reports not enough memory" {
         \\end
         ,
     }, .{});
-    const failed = dir.registry.call(ctx, dir.arena(), "codemode", args);
+    const failed = dir.registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(failed.is_error);
     try testing.expect(std.mem.find(u8, failed.text, "not enough memory") != null);
 }
@@ -2369,8 +2369,8 @@ test "lua tool caps printed output bytes and lines and stops capturing past the 
     defer dir.deinit();
 
     var ctx = dir.context();
-    ctx.codemode.output_bytes = 64;
-    ctx.codemode.output_lines = 10;
+    ctx.lua.output_bytes = 64;
+    ctx.lua.output_lines = 10;
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\for i = 1, 200 do
@@ -2378,14 +2378,14 @@ test "lua tool caps printed output bytes and lines and stops capturing past the 
         \\end
         ,
     }, .{});
-    const capped = dir.registry.call(ctx, dir.arena(), "codemode", args);
+    const capped = dir.registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(!capped.is_error);
     try testing.expect(capped.text.len < 200);
     try testing.expect(std.mem.find(u8, capped.text, "omitted") != null);
 
     var line_ctx = dir.context();
-    line_ctx.codemode.output_bytes = 4096;
-    line_ctx.codemode.output_lines = 3;
+    line_ctx.lua.output_bytes = 4096;
+    line_ctx.lua.output_lines = 3;
     const line_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\for i = 1, 3 do
@@ -2395,14 +2395,14 @@ test "lua tool caps printed output bytes and lines and stops capturing past the 
         \\print()
         ,
     }, .{});
-    const line_capped = dir.registry.call(line_ctx, dir.arena(), "codemode", line_args);
+    const line_capped = dir.registry.call(line_ctx, dir.arena(), "lua", line_args);
     try testing.expect(!line_capped.is_error);
     try testing.expect(std.mem.startsWith(u8, line_capped.text, "row 1\nrow 2\nrow 3\n"));
     try testing.expect(std.mem.find(u8, line_capped.text, "row 4") == null);
     try testing.expect(std.mem.find(u8, line_capped.text, "omitted") != null);
 
     // A throwing __tostring on a thrown table does not panic the host.
-    const hostile = dir.call("codemode", .{
+    const hostile = dir.call("lua", .{
         .script =
         \\error(setmetatable({}, { __tostring = function() error("bad tostring") end }))
         ,
@@ -2437,7 +2437,7 @@ test "lua tool fails nested calls past the per-script call limit while letting t
     const registry = builder.registry();
     var ctx = dir.context();
     ctx.tools = .{ .registry = &registry };
-    ctx.codemode.calls = 3;
+    ctx.lua.calls = 3;
 
     const args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
@@ -2450,7 +2450,7 @@ test "lua tool fails nested calls past the per-script call limit while letting t
         \\return err
         ,
     }, .{});
-    const result = registry.call(ctx, dir.arena(), "codemode", args);
+    const result = registry.call(ctx, dir.arena(), "lua", args);
     try testing.expect(!result.is_error);
     try testing.expectEqual(@as(u32, 3), counter.count);
     try testing.expect(std.mem.find(u8, result.text, "limit") != null);
@@ -2506,7 +2506,7 @@ test "lua tool stops a script waiting on a slow tool call when Esc aborts or tim
         \\print("unreachable")
         ,
     }, .{});
-    const interrupted = registry.call(ctx, dir.arena(), "codemode", args);
+    const interrupted = registry.call(ctx, dir.arena(), "lua", args);
     aborter.await(testing.io);
     try testing.expect(interrupted.is_error);
     try testing.expect(waiter.aborted.load(.acquire));
@@ -2528,9 +2528,9 @@ test "lua tool stops a script waiting on a slow tool call when Esc aborts or tim
     const timed_registry = timed_builder.registry();
     var timed_ctx = dir.context();
     timed_ctx.tools = .{ .registry = &timed_registry };
-    timed_ctx.codemode.timeout = 0.03;
+    timed_ctx.lua.timeout = 0.03;
 
-    const timed = timed_registry.call(timed_ctx, dir.arena(), "codemode", args);
+    const timed = timed_registry.call(timed_ctx, dir.arena(), "lua", args);
     try testing.expect(timed.is_error);
     try testing.expect(timed_waiter.aborted.load(.acquire));
     try testing.expect(std.mem.find(u8, timed.text, "stopped: time limit") != null);
@@ -2540,7 +2540,7 @@ test "lua tool bounds shared DAG return formatting and simultaneous byte+line tr
     defer dir.deinit();
 
     var ctx = dir.context();
-    ctx.codemode.output_bytes = 256;
+    ctx.lua.output_bytes = 256;
     const dag_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script =
         \\local t = { "leaf-value-padding" }
@@ -2552,18 +2552,18 @@ test "lua tool bounds shared DAG return formatting and simultaneous byte+line tr
         \\return t
         ,
     }, .{});
-    const dag = dir.registry.call(ctx, dir.arena(), "codemode", dag_args);
+    const dag = dir.registry.call(ctx, dir.arena(), "lua", dag_args);
     try testing.expect(!dag.is_error);
     try testing.expect(dag.text.len < 400);
     try testing.expect(std.mem.find(u8, dag.text, "output truncated") != null);
 
     var both_ctx = dir.context();
-    both_ctx.codemode.output_lines = 2;
-    both_ctx.codemode.output_bytes = 5;
+    both_ctx.lua.output_lines = 2;
+    both_ctx.lua.output_bytes = 5;
     const both_args = try std.json.Stringify.valueAlloc(dir.arena(), .{
         .script = "io.write('abcdef\\nghi\\n')",
     }, .{});
-    const both = dir.registry.call(both_ctx, dir.arena(), "codemode", both_args);
+    const both = dir.registry.call(both_ctx, dir.arena(), "lua", both_args);
     try testing.expect(!both.is_error);
     try testing.expect(std.mem.startsWith(u8, both.text, "abcde\n"));
     try testing.expect(std.mem.find(u8, both.text, "kept first") == null);
@@ -2602,33 +2602,33 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
     });
     try offered.put(arena, "cm_only", .{
-        .description = "```ts\nCode mode only.\nSecond line.\n\nSecond paragraph.",
+        .description = "```ts\nLua only.\nSecond line.\n\nSecond paragraph.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
-        .visibility = .codemode,
+        .visibility = .lua,
     });
     try offered.put(arena, "docs__search", .{
         .description = "Search docs.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}",
-        .visibility = .codemode,
+        .visibility = .lua,
         .namespace_description = "Product documentation\nfor all teams.\n\nExtra paragraph.",
     });
     try offered.put(arena, "docs__get", .{
         .description = "Fetch one doc.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}",
-        .visibility = .codemode,
+        .visibility = .lua,
         .namespace_description = "Product documentation\nfor all teams.\n\nExtra paragraph.",
     });
     try offered.put(arena, "tickets__get", .{
         .description = "Fetch a ticket.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}}}",
-        .visibility = .codemode,
+        .visibility = .lua,
     });
     try offered.put(arena, "later", .{
         .description = "Deferred tool.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
         .visibility = .deferred,
     });
-    try offered.put(arena, "codemode", .{
+    try offered.put(arena, "lua", .{
         .description = definition.description,
         .parameters_json = "{}",
         .visibility = .direct,
@@ -2662,27 +2662,27 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
         std.mem.find(u8, desc, "jig.tools[\"dash-tool\"] = function(args) end") != null,
     );
     try testing.expect(std.mem.find(u8, desc, "---Search items.") == null);
-    // Code-mode-only tools are listed by name/count only (never inlined or described).
+    // Lua-only tools are listed by name/count only (never inlined or described).
     try testing.expect(std.mem.find(u8, desc, "function jig.tools.cm_only") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.docs__search") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.tickets__get") == null);
     try testing.expect(std.mem.find(u8, desc, "- cm_only\n") != null);
-    try testing.expect(std.mem.find(u8, desc, "Code mode only.") == null);
+    try testing.expect(std.mem.find(u8, desc, "Lua only.") == null);
     try testing.expect(std.mem.find(u8, desc, "- docs (2 tools)\n") != null);
     try testing.expect(std.mem.find(u8, desc, "Product documentation") == null);
     try testing.expect(std.mem.find(u8, desc, "- tickets (1 tool)\n") != null);
     try testing.expect(std.mem.find(u8, desc, "```ts") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.later") == null);
-    try testing.expect(std.mem.find(u8, desc, "jig.tools.codemode") == null);
+    try testing.expect(std.mem.find(u8, desc, "jig.tools.lua") == null);
 
-    // Many codemode tools under one namespace stay compact.
+    // Many lua-only tools under one namespace stay compact.
     var many: tools.Set = .empty;
     for (0..60) |i| {
         const tool_name = try arena.print("portal__tool_{d}", .{i});
         try many.put(arena, tool_name, .{
             .description = "Long description that should not appear inline.",
             .parameters_json = "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"string\"}}}",
-            .visibility = .codemode,
+            .visibility = .lua,
         });
     }
     const many_desc = try describe(arena, many, .{});
@@ -2695,7 +2695,7 @@ test "lua tool description maps JSON Schema string, optional number, enum and co
     try testing.expect(huge.len > 0);
 }
 
-test "lua tool description lists code-mode-eligible built-in tools and stays compact" {
+test "lua tool description lists lua-eligible built-in tools and stays compact" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2711,14 +2711,14 @@ test "lua tool description lists code-mode-eligible built-in tools and stays com
     }) |name| {
         try testing.expect(std.mem.find(u8, desc, name) != null);
     }
-    try testing.expect(std.mem.find(u8, desc, "jig.tools.codemode") == null);
+    try testing.expect(std.mem.find(u8, desc, "jig.tools.lua") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.cd") == null);
     try testing.expect(std.mem.find(u8, desc, "Additional tools") == null);
     // Keep prompt cost small (< 550 tokens ~= 2200 bytes for the default tool set).
     try testing.expect(desc.len < 2200);
 }
 
-test "catalog discovers, describes, lists, and filters code-mode tools" {
+test "catalog discovers, describes, lists, and filters lua-only tools" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const arena = dir.arena();
@@ -2743,7 +2743,7 @@ test "catalog discovers, describes, lists, and filters code-mode tools" {
         \\},"required":["id"]}
         ,
         .annotations = .{ .read_only = true },
-        .visibility = .codemode,
+        .visibility = .lua,
         .execute = Handlers.echo,
     });
     try builder.register(.{
@@ -2751,7 +2751,7 @@ test "catalog discovers, describes, lists, and filters code-mode tools" {
         .description = "Update an existing issue ticket.",
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\"}},\"required\":[\"id\"]}",
         .annotations = .{ .read_only = false },
-        .visibility = .codemode,
+        .visibility = .lua,
         .execute = Handlers.echo,
     });
     try builder.register(.{
@@ -2761,7 +2761,7 @@ test "catalog discovers, describes, lists, and filters code-mode tools" {
         \\{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}
         ,
         .annotations = .{ .read_only = true },
-        .visibility = .codemode,
+        .visibility = .lua,
         .execute = Handlers.echo,
     });
     try builder.register(.{
@@ -2775,7 +2775,7 @@ test "catalog discovers, describes, lists, and filters code-mode tools" {
         .name = "blocked_tool",
         .description = "Blocked by before_request.",
         .parameters_json = "{\"type\":\"object\"}",
-        .visibility = .codemode,
+        .visibility = .lua,
         .execute = Handlers.echo,
     });
     const registry = builder.registry();
@@ -2795,7 +2795,7 @@ test "catalog discovers, describes, lists, and filters code-mode tools" {
         \\assert(seen["docs__search"] == "Search handbook pages by keyword.")
         \\assert(seen["read"] ~= nil)
         \\assert(seen["cd"] == nil)
-        \\assert(seen["codemode"] == nil)
+        \\assert(seen["lua"] == nil)
         \\assert(seen["deferred_only"] == nil)
         \\assert(seen["blocked_tool"] == nil)
         \\
@@ -2846,7 +2846,7 @@ test "catalog discovers, describes, lists, and filters code-mode tools" {
         \\return text
     ;
     const args = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
-    const res = registry.call(ctx, arena, "codemode", args);
+    const res = registry.call(ctx, arena, "lua", args);
     try testing.expect(!res.is_error);
     try testing.expectEqualStrings("{\"id\":\"T-42\"}", res.text);
 }

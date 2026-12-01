@@ -72,7 +72,7 @@ pub const Server = struct {
     /// Raw server tool names to expose. Null keeps all tools.
     tools: ?[]const []const u8 = null,
     /// Where this server's tools are offered to the model.
-    visibility: tools.Visibility = .codemode,
+    visibility: tools.Visibility = .lua,
     /// Short summary of what this server provides. Overrides `initialize` `instructions`.
     description: ?[]const u8 = null,
 };
@@ -783,7 +783,7 @@ const Connection = struct {
     oauth_cfg: OAuthConfig = .{},
     stdio: ?StdioClient = null,
     keep: ?[]const []const u8 = null,
-    visibility: tools.Visibility = .codemode,
+    visibility: tools.Visibility = .lua,
     description: ?[]const u8 = null,
     /// Why the config cannot be used, before it connects.
     problem: ?[]const u8 = null,
@@ -2356,7 +2356,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expectEqual(2, listed.len);
     try testing.expectEqualStrings("work__search", listed[0].name);
     try testing.expectEqualStrings("Finds things.", listed[0].description);
-    try testing.expectEqual(tools.Visibility.codemode, listed[0].visibility);
+    try testing.expectEqual(tools.Visibility.lua, listed[0].visibility);
     try testing.expectEqualStrings(
         "{\"type\":\"object\",\"properties\":{\"q\":{\"type\":\"string\"}}}",
         listed[0].parameters_json,
@@ -2369,7 +2369,7 @@ test "MCP handshake discovers prefixed tools and executes tool calls" {
     try testing.expect(listed[0].isReadOnly());
     try testing.expectEqual(Tool.Concurrency.read_only, listed[0].concurrency());
     try testing.expectEqualStrings("work__drop_all", listed[1].name);
-    try testing.expectEqual(tools.Visibility.codemode, listed[1].visibility);
+    try testing.expectEqual(tools.Visibility.lua, listed[1].visibility);
     try testing.expectEqual(@as(?[]const u8, null), listed[1].annotations.title);
     try testing.expectEqual(@as(?bool, false), listed[1].annotations.read_only);
     try testing.expectEqual(@as(?bool, true), listed[1].annotations.destructive);

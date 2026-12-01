@@ -2071,7 +2071,7 @@ test "nested_call records round-trip and do not affect model history or result o
     _ = try journal.assistant("fake/m", .{
         .text = "",
         .thinking = "",
-        .tool_calls = &.{helpers.toolCall("call-cm", "codemode", "{\"script\":\"return 1\"}")},
+        .tool_calls = &.{helpers.toolCall("call-cm", "lua", "{\"script\":\"return 1\"}")},
     }, &.{
         .{ .view = .{ .summary = .{ .text = "return 1" } } },
     }, 2);

@@ -257,6 +257,13 @@ test "every name of the Lua API in the docs is in its types" {
         "jig.tools.",
         "jig.var.",
     };
+    // Globals exposed only inside the `lua` tool's sandbox VM, not in `init.lua`.
+    const lua_sandbox = [_][]const u8{
+        "jig.catalog.describe",
+        "jig.catalog.list",
+        "jig.catalog.search",
+        "jig.parallel",
+    };
 
     var docs = try Io.Dir.cwd().openDir(io, "docs", .{ .iterate = true });
     defer docs.close(io);
@@ -284,6 +291,8 @@ test "every name of the Lua API in the docs is in its types" {
                 if (std.mem.eql(u8, declared_name, name)) break true;
             } else for (open) |prefix| {
                 if (std.mem.startsWith(u8, name, prefix)) break true;
+            } else for (lua_sandbox) |sandbox_name| {
+                if (std.mem.eql(u8, sandbox_name, name)) break true;
             } else false;
             if (!known) {
                 std.debug.print("{s} names {s}, which the types do not have\n", .{ entry.path, name });

@@ -90,7 +90,7 @@ pub const Core = struct {
     restart: ?Restart,
     compaction: compaction.Settings,
     limits: agents.Limits,
-    codemode: tools.codemode.Limits,
+    lua: tools.lua.Limits,
     /// Where the workers send their messages for clients.
     out: ClientSink,
     /// Rings when `inbox` or `events` gets an item.
@@ -329,7 +329,7 @@ pub const Core = struct {
         caller: ?actions.Caller = null,
         compaction: compaction.Settings = .{},
         limits: agents.Limits = .{},
-        codemode: tools.codemode.Limits = .{},
+        lua: tools.lua.Limits = .{},
         retry: RetryPolicy = .{},
         /// How many bytes of messages wait for a client before it misses
         /// messages and gets the whole state again.
@@ -514,7 +514,7 @@ pub const Core = struct {
             .sessions = sessions,
             .compaction = options.compaction,
             .limits = options.limits,
-            .codemode = options.codemode,
+            .lua = options.lua,
             .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.doorbell, &self.inbox_buffer),
             .events = .init(&self.doorbell, &self.events_buffer),
@@ -3001,7 +3001,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
 
     var harness: Harness = undefined;
     try harness.initOptions(&.{
-        .{ .calls = &.{toolCall("call-cm", "codemode", lua_args)}, .finish = .tool_calls },
+        .{ .calls = &.{toolCall("call-cm", "lua", lua_args)}, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
@@ -3066,7 +3066,7 @@ test "tool visibility filters direct tools and before_request hides removed tool
 
     const Hooks = struct {
         fn run(_: *const tools.Tool, _: tools.Context, a: std.mem.Allocator, _: []const u8) tools.Result {
-            return tools.plainResult(a, "from-codemode", false);
+            return tools.plainResult(a, "from-lua", false);
         }
         fn removeBash(_: ?*anyopaque, _: std.mem.Allocator, event: *Prompt, _: *Diagnostics) anyerror!void {
             _ = event.tools.orderedRemove("bash");
@@ -3078,7 +3078,7 @@ test "tool visibility filters direct tools and before_request hides removed tool
         .name = "cm_tool",
         .description = "Only inside lua.",
         .parameters_json = "{}",
-        .visibility = .codemode,
+        .visibility = .lua,
         .execute = Hooks.run,
     });
     try builder.register(.{
@@ -3111,7 +3111,7 @@ test "tool visibility filters direct tools and before_request hides removed tool
     try harness.initOptions(&.{
         .{ .calls = &.{
             toolCall("call-direct-cm", "cm_tool", "{}"),
-            toolCall("call-cm", "codemode", lua_args),
+            toolCall("call-cm", "lua", lua_args),
         }, .finish = .tool_calls },
         .{ .text = &.{"done"} },
     }, options);
@@ -3124,7 +3124,7 @@ test "tool visibility filters direct tools and before_request hides removed tool
         try testing.expect(!std.mem.eql(u8, name, "cm_tool"));
         try testing.expect(!std.mem.eql(u8, name, "deferred_tool"));
         try testing.expect(!std.mem.eql(u8, name, "bash"));
-        if (std.mem.eql(u8, name, "codemode")) cm_desc = desc;
+        if (std.mem.eql(u8, name, "lua")) cm_desc = desc;
     }
     try testing.expect(cm_desc != null);
     try testing.expect(std.mem.find(u8, cm_desc.?, "jig.tools.cm_tool") == null);
@@ -3135,17 +3135,17 @@ test "tool visibility filters direct tools and before_request hides removed tool
 
     const messages = harness.request(1).messages;
     try testing.expect(std.mem.find(u8, messages[2].tool_result.text, "not") != null);
-    try testing.expectEqualStrings("from-codemode", messages[3].tool_result.text);
+    try testing.expectEqualStrings("from-lua", messages[3].tool_result.text);
 }
 
-test "codemode tool description in provider request includes LuaLS types for offered tools and active limits" {
+test "lua tool description in provider request includes LuaLS types for offered tools and active limits" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
     var options = testOptions(&.{});
     options.registry = &dir.registry;
     options.cwd = dir.root;
-    options.codemode = .{ .timeout = 45, .calls = 80 };
+    options.lua = .{ .timeout = 45, .calls = 80 };
 
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"ok"} }}, options);
@@ -3155,7 +3155,7 @@ test "codemode tool description in provider request includes LuaLS types for off
     const req = harness.request(0);
     var cm_desc: ?[]const u8 = null;
     for (req.tools, req.tool_descriptions) |name, desc| {
-        if (std.mem.eql(u8, name, "codemode")) cm_desc = desc;
+        if (std.mem.eql(u8, name, "lua")) cm_desc = desc;
     }
     try testing.expect(cm_desc != null);
     const desc = cm_desc.?;
@@ -3163,7 +3163,7 @@ test "codemode tool description in provider request includes LuaLS types for off
     try testing.expect(std.mem.find(u8, desc, "80 tool calls") != null);
     try testing.expect(std.mem.find(u8, desc, "function jig.tools.read(args) end") != null);
     try testing.expect(std.mem.find(u8, desc, "function jig.tools.bash(args) end") != null);
-    try testing.expect(std.mem.find(u8, desc, "jig.tools.codemode") == null);
+    try testing.expect(std.mem.find(u8, desc, "jig.tools.lua") == null);
     try testing.expect(std.mem.find(u8, desc, "jig.tools.cd") == null);
 }
 test "a UI gets the transcript of an agent only while it subscribes, after a replay" {

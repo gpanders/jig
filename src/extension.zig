@@ -561,7 +561,7 @@ pub const Host = struct {
         auth: []const auth.Source = &.{},
         compaction: compaction.Settings = .{},
         limits: agents.Limits = .{},
-        codemode: tools.codemode.Limits = .{},
+        lua: tools.lua.Limits = .{},
         /// The MCP servers, sorted by name.
         mcp: []const mcp.Server = &.{},
     };
@@ -609,8 +609,8 @@ pub const Host = struct {
             c.lua_pushinteger(state, self.settings.limits.depth);
             c.lua_setfield(state, -2, "depth");
             c.lua_setfield(state, -2, "limits");
-            pushCodeModeLimits(state, self.settings.codemode);
-            c.lua_setfield(state, -2, "codemode");
+            pushLuaLimits(state, self.settings.lua);
+            c.lua_setfield(state, -2, "lua");
             c.lua_createtable(state, 0, 0);
             c.lua_setfield(state, -2, "mcp");
             c.lua_settop(state, 0);
@@ -629,7 +629,7 @@ pub const Host = struct {
             if (settings.prompt) |prompt| setString(state, "prompt", prompt);
         }
 
-        fn pushCodeModeLimits(state: State, limits: tools.codemode.Limits) void {
+        fn pushLuaLimits(state: State, limits: tools.lua.Limits) void {
             c.lua_createtable(state, 0, 5);
             c.lua_pushnumber(state, limits.timeout);
             c.lua_setfield(state, -2, "timeout");
@@ -844,7 +844,7 @@ pub const Host = struct {
                         &.{}
                     else
                         readServers(state, self.arena, index),
-                    compaction.Settings, agents.Limits, tools.codemode.Limits => field.* = switch (kind) {
+                    compaction.Settings, agents.Limits, tools.lua.Limits => field.* = switch (kind) {
                         c.LUA_TNIL => .{},
                         c.LUA_TTABLE => readAt(state, @TypeOf(field.*), self.arena, index, who),
                         else => lua.raise(state, who ++ " must be a table", .{}),
@@ -1043,11 +1043,11 @@ pub const Host = struct {
             const visibility: tools.Visibility = if (fields.visibility) |raw|
                 std.meta.stringToEnum(tools.Visibility, raw) orelse lua.raise(
                     state,
-                    "{s}: visibility must be one of both, direct, codemode, deferred",
+                    "{s}: visibility must be one of both, direct, lua, deferred",
                     .{who},
                 )
             else
-                .codemode;
+                .lua;
             if (fields.url != null and fields.command != null) {
                 lua.raise(state, "{s}: give either url or command, not both", .{who});
             }
@@ -2012,7 +2012,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         const raw = stringField(state, arena, 1, who, "visibility", false) orelse break :blk .both;
         break :blk std.meta.stringToEnum(tools.Visibility, raw) orelse lua.raise(
             state,
-            "{s}: visibility must be one of both, direct, codemode, deferred",
+            "{s}: visibility must be one of both, direct, lua, deferred",
             .{who},
         );
     };
@@ -5665,10 +5665,10 @@ test "jig.tools returns a fresh schema copy on each access" {
         \\assert(bash.read_only == false and next(bash.annotations) == nil)
         \\assert(jig.tools.read.read_only == true and jig.tools.read.annotations.read_only == true)
         \\assert(jig.tools.read.visibility == "both" and jig.tools.cd.visibility == "direct")
-        \\assert(jig.tools.codemode.visibility == "direct")
+        \\assert(jig.tools.lua.visibility == "direct")
         \\assert(jig.tools.read.annotations ~= jig.tools.read.annotations)
-        \\jig.tool { name = "lookup", read_only = true, visibility = "codemode", execute = function() return "ok" end }
-        \\assert(jig.tools.lookup.read_only == true and jig.tools.lookup.visibility == "codemode")
+        \\jig.tool { name = "lookup", read_only = true, visibility = "lua", execute = function() return "ok" end }
+        \\assert(jig.tools.lookup.read_only == true and jig.tools.lookup.visibility == "lua")
         \\jig.tool { name = "plain", execute = function() return "ok" end }
         \\assert(jig.tools.plain.read_only == false and next(jig.tools.plain.annotations) == nil)
         \\jig.tool { name = "bash", description = bash.description, prompt = bash.prompt, parameters = parameters,
@@ -6962,7 +6962,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
     try testing.expectEqualStrings("docs", read.mcp[0].name);
     try testing.expectEqual(null, read.mcp[0].tools);
     try testing.expectEqual(null, read.mcp[0].description);
-    try testing.expectEqual(tools.Visibility.codemode, read.mcp[0].visibility);
+    try testing.expectEqual(tools.Visibility.lua, read.mcp[0].visibility);
     try testing.expectEqualStrings("cid", read.mcp[0].transport.http.oauth.client_id.?);
     try testing.expectEqualStrings("${SEC}", read.mcp[0].transport.http.oauth.client_secret.?);
     try testing.expectEqual(2, read.mcp[0].transport.http.oauth.scopes.len);
@@ -6972,7 +6972,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
     try testing.expectEqualStrings("GITHUB_TOKEN", read.mcp[1].transport.stdio.env[0].name);
     try testing.expectEqual(mcp.SandboxMode.disabled, read.mcp[1].transport.stdio.sandbox);
     try testing.expectEqualStrings("GitHub tools", read.mcp[1].description.?);
-    try testing.expectEqual(tools.Visibility.codemode, read.mcp[1].visibility);
+    try testing.expectEqual(tools.Visibility.lua, read.mcp[1].visibility);
     try testing.expectEqualStrings("work", read.mcp[2].name);
     try testing.expectEqualStrings("http://localhost:8800/mcp", read.mcp[2].transport.http.url);
     try testing.expectEqualStrings("authorization", read.mcp[2].transport.http.headers[0].name);
@@ -6990,7 +6990,7 @@ test "jig.mcp sorts servers by name and reports missing url or command field" {
         .{ "jig.mcp.x = { command = { \"srv\" }, headers = {} }", "apply only to HTTP MCP servers" },
         .{
             "jig.mcp.x = { url = \"https://a.example\", visibility = \"hidden\" }",
-            "visibility must be one of both, direct, codemode, deferred",
+            "visibility must be one of both, direct, lua, deferred",
         },
     }) |case| {
         try t.host.setSettings(.{});
@@ -7075,24 +7075,24 @@ test "jig.compaction with a field that jig does not know gives a notice and the 
     try testing.expectEqual(1, t.host.notices.items.len);
 }
 
-test "jig.codemode reads code mode limit defaults and overrides" {
+test "jig.lua reads lua tool limit defaults and overrides" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean(
-        \\assert(jig.codemode.timeout == 120)
-        \\assert(jig.codemode.memory == 64 * 1024 * 1024)
-        \\assert(jig.codemode.output_bytes == 50 * 1024)
-        \\assert(jig.codemode.output_lines == 2000)
-        \\assert(jig.codemode.calls == 200)
-        \\jig.codemode.timeout = 30
-        \\jig.codemode.calls = 50
+        \\assert(jig.lua.timeout == 120)
+        \\assert(jig.lua.memory == 64 * 1024 * 1024)
+        \\assert(jig.lua.output_bytes == 50 * 1024)
+        \\assert(jig.lua.output_lines == 2000)
+        \\assert(jig.lua.calls == 200)
+        \\jig.lua.timeout = 30
+        \\jig.lua.calls = 50
     );
     const read = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(@as(f64, 30), read.codemode.timeout);
-    try testing.expectEqual(@as(u32, 50), read.codemode.calls);
-    try testing.expectEqual(tools.codemode.default_memory_limit, read.codemode.memory);
+    try testing.expectEqual(@as(f64, 30), read.lua.timeout);
+    try testing.expectEqual(@as(u32, 50), read.lua.calls);
+    try testing.expectEqual(tools.lua.default_memory_limit, read.lua.memory);
 }
 
 test "jig.sandbox.commands gives each command its rules or a deny with a reason, sorted by name" {

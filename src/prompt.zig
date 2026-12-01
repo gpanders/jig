@@ -298,26 +298,26 @@ test "tools section renders bulleted tool guidelines replacing any previous tool
     try namespaced.put(arena, "docs__search", .{
         .description = "Search docs.",
         .parameters_json = "{}",
-        .visibility = .codemode,
+        .visibility = .lua,
         .namespace_description = "First paragraph.\n\nSecond paragraph with rules.",
     });
     try namespaced.put(arena, "docs__get", .{
         .description = "Get doc.",
         .parameters_json = "{}",
-        .visibility = .codemode,
+        .visibility = .lua,
         .namespace_description = "First paragraph.\n\nSecond paragraph with rules.",
     });
     try namespaced.put(arena, "quiet__ping", .{
         .description = "Ping.",
         .parameters_json = "{}",
-        .visibility = .codemode,
+        .visibility = .lua,
     });
     const big = try arena.alloc(u8, max_namespace_bytes + 500);
     @memset(big, 'x');
     try namespaced.put(arena, "huge__op", .{
         .description = "Big op.",
         .parameters_json = "{}",
-        .visibility = .codemode,
+        .visibility = .lua,
         .namespace_description = big,
     });
     const rendered = try render(arena, try withTools(arena, &.{}, namespaced));
@@ -426,11 +426,6 @@ test "the built-in tools have their guidelines, one bullet each" {
         \\
         \\- Use cd to work in another directory, such as another workspace of the project, for more than one call.
         \\
-        \\## codemode
-        \\
-        \\- Use codemode to run a short Lua script when combining or filtering several steps in one turn.
-        \\- Print the output you want returned.
-        \\
         \\## edit
         \\
         \\- Read the file first, and copy old from what you read, without the line numbers.
@@ -440,6 +435,11 @@ test "the built-in tools have their guidelines, one bullet each" {
         \\## job
         \\
         \\- Use job to read what a background command wrote since the last time, or to stop it.
+        \\
+        \\## lua
+        \\
+        \\- Use lua to run a short Lua script when combining or filtering several steps in one turn.
+        \\- Print the output you want returned.
         \\
         \\## read
         \\

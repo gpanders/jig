@@ -1536,7 +1536,7 @@ pub fn main(init: std.process.Init) !void {
         .root_cwd = root_cwd,
         .compaction = settings.compaction,
         .limits = settings.limits,
-        .codemode = settings.codemode,
+        .lua = settings.lua,
         .servers = servers,
         .session_dir = session_dir,
         .spill = spill,
@@ -2176,7 +2176,7 @@ const CoreSetup = struct {
     root_cwd: ?[]const u8 = null,
     compaction: compaction.Settings = .{},
     limits: agents.Limits = .{},
-    codemode: tools.codemode.Limits = .{},
+    lua: tools.lua.Limits = .{},
     /// The MCP servers, which connect once the core runs.
     servers: ?*mcp.Servers = null,
     /// The directory of the session files. Null when the session is not recorded.
@@ -2225,7 +2225,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .caller = if (options.host) |host| host.caller() else null,
         .compaction = options.compaction,
         .limits = options.limits,
-        .codemode = options.codemode,
+        .lua = options.lua,
         .ends_alone = options.stdio,
     });
     defer core.deinit();
