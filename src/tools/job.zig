@@ -271,6 +271,11 @@ pub const Jobs = struct {
         elapsed_ms: u64,
     };
 
+    pub const Inspect = struct {
+        summary: Summary,
+        output: []const u8,
+    };
+
     pub const Report = struct {
         tool: []const u8,
         /// The output since the last read, at most `max_read` bytes of its end.
@@ -504,6 +509,20 @@ pub const Jobs = struct {
         return try job.summary(arena, self.io);
     }
 
+    /// Returns a non-destructive snapshot of job `id` (summary plus buffered
+    /// output or result text without advancing the incremental read cursor), or
+    /// null if no such job belongs to `agent_id`.
+    pub fn inspect(self: *Jobs, arena: Allocator, agent_id: []const u8, id: u32) Allocator.Error!?Inspect {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const job = self.findFor(agent_id, id) orelse return null;
+        const output = try job.snapshotOutput(arena);
+        return .{
+            .summary = try job.summary(arena, self.io),
+            .output = output,
+        };
+    }
+
     /// Returns incremental output and status for job `id` since the last read,
     /// or null if no such job belongs to `agent_id`.
     pub fn read(self: *Jobs, arena: Allocator, agent_id: []const u8, id: u32) Allocator.Error!?Report {
@@ -728,6 +747,17 @@ const Job = struct {
             .status = self.status,
             .elapsed_ms = self.elapsedMs(io),
         };
+    }
+
+    fn snapshotOutput(self: *const Job, arena: Allocator) Allocator.Error![]const u8 {
+        const kept = self.kept.items;
+        if (self.kind == .call and self.kind.call.result_text.len > 0) {
+            const result = self.kind.call.result_text;
+            if (kept.len == 0 or std.mem.eql(u8, kept, result)) return try arena.dupe(u8, result);
+            const gap = if (std.mem.endsWith(u8, kept, "\n")) "\n" else "\n\n";
+            return try std.mem.concat(arena, u8, &.{ kept, gap, result });
+        }
+        return try arena.dupe(u8, kept);
     }
 
     fn readLocked(self: *Job, arena: Allocator, io: Io) Allocator.Error!Jobs.Report {

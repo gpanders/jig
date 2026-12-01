@@ -2175,6 +2175,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         host.abort = null;
         host.selector = null;
         host.history = null;
+        host.jobs = null;
         host.reporter = null;
         host.actor = null;
         host.dialoger = null;
@@ -2188,6 +2189,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         host.abort = &core.root.abort;
         host.selector = .{ .ctx = core, .get = currentOf, .set = chooseFor };
         host.history = .{ .ctx = core, .read = historyOf };
+        host.jobs = &jobs;
         host.reporter = .{ .ctx = core, .fill = fillUsage };
         host.actor = .{ .ctx = core, .list = actionsOf, .trigger = triggerFor };
         host.dialoger = .{ .ctx = core, .open = openDialogOf, .close = closeDialogOf };

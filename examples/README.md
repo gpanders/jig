@@ -11,6 +11,7 @@ Copy any module to the configuration directory (`$XDG_CONFIG_HOME/jig`, default 
 | [tui/editor.lua](tui/editor.lua) | Adding the run time to the TUI's default editor borders with `${run.started\|elapsed}`. |
 | [providers.lua](providers.lua) | Adding a custom provider and a credential command. |
 | [tools/now.lua](tools/now.lua) | A minimal tool with no arguments. |
+| [tools/build.lua](tools/build.lua) | A tool with `background = "always"` that returns a job number at once. |
 | [tools/todo.lua](tools/todo.lua) | Tool arguments, module state, soft failures, `details`, `rendercall`, and `renderresult`. |
 | [tools/strict_bash.lua](tools/strict_bash.lua) | Replacing a built-in tool and delegating through `ctx.tools`. |
 | [tools/described_bash.lua](tools/described_bash.lua) | Extending a built-in tool's schema, prompt, and `rendercall`. |

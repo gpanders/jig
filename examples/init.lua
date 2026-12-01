@@ -7,6 +7,7 @@ require("tui.footer")
 require("tui.editor")
 
 require("tools.now")
+require("tools.build")
 require("tools.todo")
 require("tools.strict_bash")
 require("tools.described_bash")

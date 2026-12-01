@@ -90,6 +90,7 @@ pub const Host = struct {
     sink: ?tools.Notify = null,
     selector: ?Selector = null,
     history: ?History = null,
+    jobs: ?*tools.Jobs = null,
     reporter: ?Reporter = null,
     /// Callback invoked when custom actions are registered.
     actions_changed: ?actions.Caller.Changed = null,
@@ -2022,6 +2023,14 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
             .{who},
         );
     };
+    const background: tools.Tool.Background = blk: {
+        const raw = stringField(state, arena, 1, who, "background", false) orelse break :blk .allowed;
+        break :blk std.meta.stringToEnum(tools.Tool.Background, raw) orelse lua.raise(
+            state,
+            "{s}: background must be one of always, allowed, never",
+            .{who},
+        );
+    };
     const kept = arena.create(LuaTool) catch outOfMemory(state);
     kept.* = .{
         .host = host,
@@ -2037,6 +2046,7 @@ fn tool(state_or_null: ?State) callconv(.c) c_int {
         .actions = offered,
         .annotations = .{ .read_only = read_only },
         .visibility = visibility,
+        .background = background,
         .ctx = kept,
         .execute = runTool,
         .render_call = showCall,
@@ -2387,7 +2397,7 @@ fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
 
 /// Pushes the common hook context to the top of the stack.
 fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: c_int) void {
-    c.lua_createtable(state, 0, 8 + more);
+    c.lua_createtable(state, 0, 9 + more);
     _ = c.lua_getfield(state, c.LUA_REGISTRYINDEX, ctx_meta);
     _ = c.lua_setmetatable(state, -2);
     const now_ms: i64 = if (host.now_ms) |clock|
@@ -2416,6 +2426,9 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     }
     c.lua_pushcclosure(state, ctxHistory, 2);
     c.lua_setfield(state, -2, "history");
+
+    pushJobs(state, host, run);
+    c.lua_setfield(state, -2, "jobs");
 
     if (run.agent) |agent| {
         pushAgent(state, agent, run);
@@ -2540,6 +2553,109 @@ fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
     }
     c.lua_pushinteger(state, @intCast(kept.len));
     return 2;
+}
+
+fn pushJobs(state: State, host: *const Host, run: tools.Context.Metadata) void {
+    const agent_id: ?[]const u8 = if (run.agent_id) |id| id else if (run.agent != null) "" else null;
+    c.lua_createtable(state, 0, 2);
+    c.lua_pushlightuserdata(state, @constCast(host));
+    if (agent_id) |id| lua.pushString(state, id) else c.lua_pushnil(state);
+    c.lua_pushcclosure(state, ctxJobsList, 2);
+    c.lua_setfield(state, -2, "list");
+    c.lua_pushlightuserdata(state, @constCast(host));
+    if (agent_id) |id| lua.pushString(state, id) else c.lua_pushnil(state);
+    c.lua_pushcclosure(state, ctxJobsGet, 2);
+    c.lua_setfield(state, -2, "get");
+}
+
+fn activeJobs(host: *Host) ?*tools.Jobs {
+    if (host.jobs) |jobs| return jobs;
+    const work = host.job() orelse return null;
+    const running = work.running orelse return null;
+    return running.ctx.jobs;
+}
+
+/// `ctx.jobs.list()`: returns a list of background job summaries for the
+/// calling agent, or `{}` outside an agent.
+fn ctxJobsList(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
+    if (c.lua_isnil(state, c.lua_upvalueindex(2))) {
+        c.lua_createtable(state, 0, 0);
+        return 1;
+    }
+    const jobs = activeJobs(host) orelse {
+        c.lua_createtable(state, 0, 0);
+        return 1;
+    };
+    const agent_id = lua.string(state, c.lua_upvalueindex(2)).?;
+    var arena_state: std.heap.ArenaAllocator = .init(host.gpa);
+    defer arena_state.deinit();
+    const listed = jobs.list(arena_state.allocator(), agent_id) catch outOfMemory(state);
+    c.lua_createtable(state, @intCast(listed.len), 0);
+    for (listed, 1..) |summary, index| {
+        pushJobInfo(state, summary, null);
+        c.lua_rawseti(state, -2, @intCast(index));
+    }
+    return 1;
+}
+
+/// `ctx.jobs.get(id)`: returns one job belonging to the calling agent, plus
+/// its buffered `output`, or `nil` if unknown.
+fn ctxJobsGet(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
+    var is_int: c_int = 0;
+    const raw = c.lua_tointegerx(state, 1, &is_int);
+    if (is_int == 0) lua.raise(state, "ctx.jobs.get: id must be an integer", .{});
+    if (raw < 1 or raw > std.math.maxInt(u32) or c.lua_isnil(state, c.lua_upvalueindex(2))) {
+        c.lua_pushnil(state);
+        return 1;
+    }
+    const jobs = activeJobs(host) orelse {
+        c.lua_pushnil(state);
+        return 1;
+    };
+    const agent_id = lua.string(state, c.lua_upvalueindex(2)).?;
+    var arena_state: std.heap.ArenaAllocator = .init(host.gpa);
+    defer arena_state.deinit();
+    const found = (jobs.inspect(arena_state.allocator(), agent_id, @intCast(raw)) catch outOfMemory(state)) orelse {
+        c.lua_pushnil(state);
+        return 1;
+    };
+    pushJobInfo(state, found.summary, found.output);
+    return 1;
+}
+
+fn pushJobInfo(state: State, summary: tools.Jobs.Summary, output: ?[]const u8) void {
+    c.lua_createtable(state, 0, 9);
+    c.lua_pushinteger(state, summary.id);
+    c.lua_setfield(state, -2, "id");
+    setString(state, "tool", summary.tool);
+    setString(state, "label", summary.label);
+    setBool(state, "running", summary.status == null);
+    if (summary.status) |ended| {
+        switch (ended) {
+            .exited => |code| {
+                setString(state, "status", "exited");
+                c.lua_pushinteger(state, code);
+                c.lua_setfield(state, -2, "code");
+            },
+            .signal => |sig| {
+                setString(state, "status", "signal");
+                c.lua_pushinteger(state, sig);
+                c.lua_setfield(state, -2, "signal");
+            },
+            .completed => setString(state, "status", "completed"),
+            .failed => setString(state, "status", "failed"),
+            .stopped => setString(state, "status", "stopped"),
+        }
+    } else {
+        setString(state, "status", "running");
+    }
+    c.lua_pushnumber(state, @as(f64, @floatFromInt(summary.elapsed_ms)) / std.time.ms_per_s);
+    c.lua_setfield(state, -2, "elapsed");
+    if (output) |text| setString(state, "output", text);
 }
 
 fn parseHistoryOptions(state: State) HistoryOptions {
@@ -3033,7 +3149,7 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
         return 1;
     };
     const parameters = jsonOrNull(state, host.jobArena(), described.parameters_json);
-    c.lua_createtable(state, 0, 8);
+    c.lua_createtable(state, 0, 9);
     setString(state, "name", described.name);
     setString(state, "description", described.description);
     pushList(state, described.prompt);
@@ -3051,6 +3167,7 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     c.lua_pushboolean(state, @intFromBool(described.isReadOnly()));
     c.lua_setfield(state, -2, "read_only");
     setString(state, "visibility", @tagName(described.visibility));
+    setString(state, "background", @tagName(described.background));
     pushAnnotations(state, described.annotations);
     c.lua_setfield(state, -2, "annotations");
     return 1;
@@ -7461,6 +7578,9 @@ test "example extensions load and run their tools and hooks" {
     // A tool with no arguments.
     try testing.expect(std.mem.find(u8, t.call("now", "{}").text, "T") != null);
 
+    // A tool that declares background = "always".
+    try testing.expectEqual(tools.Tool.Background.always, made.find("build").?.background);
+
     // A tool that keeps state between calls and shows itself in short.
     try testing.expectEqualStrings(
         "added 1: write the docs",
@@ -7546,6 +7666,91 @@ test "example extensions load and run their tools and hooks" {
     made.runStart(root, null, t.host.sink);
     made.runEnd(root, null, t.host.sink);
     try testing.expectStringStartsWith(t.lastNotice(), "the run took ");
+}
+
+test "Lua tools declare background mode, run in background as coroutines, and read ctx.jobs" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    _ = try t.dir.write("hello.txt", "world");
+    try t.loadClean(
+        \\jig.tool { name = "default_bg", execute = function() return "ok" end }
+        \\jig.tool { name = "never_bg", background = "never", execute = function() return "fg" end }
+        \\jig.tool {
+        \\  name = "always_bg",
+        \\  background = "always",
+        \\  execute = function(ctx, args)
+        \\    local text, err = ctx.tools.read.execute({ path = args.path })
+        \\    if err then return nil, err end
+        \\    return "read:" .. text
+        \\  end,
+        \\}
+        \\jig.tool {
+        \\  name = "inspect_jobs",
+        \\  background = "never",
+        \\  execute = function(ctx, args)
+        \\    local listed = ctx.jobs.list()
+        \\    local one = args.id and ctx.jobs.get(args.id) or nil
+        \\    return jig.json.encode({ count = #listed, one = one })
+        \\  end,
+        \\}
+        \\assert(jig.tools.default_bg.background == "allowed")
+        \\assert(jig.tools.never_bg.background == "never")
+        \\assert(jig.tools.always_bg.background == "always")
+        \\assert(jig.tools.write.background == "never")
+    );
+    try t.load("jig.tool { name = 'bad_bg', background = 'sometimes', execute = function() return '' end }");
+    try testing.expectEqualStrings(
+        "init.lua:1: jig.tool: background must be one of always, allowed, never",
+        t.lastNotice(),
+    );
+
+    const made = t.builder.registry();
+    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    t.host.jobs = &jobs;
+    defer t.host.jobs = null;
+
+    var ctx = t.dir.context();
+    ctx.jobs = &jobs;
+    ctx.tools = .{ .registry = &made };
+    ctx.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
+
+    const hello_path = try t.dir.path("hello.txt");
+    // Always-background Lua tool returns a job id and runs as a coroutine (calling ctx.tools.read).
+    const started = made.call(
+        ctx,
+        t.dir.arena(),
+        "always_bg",
+        try t.dir.arena().print("{{\"path\":\"{s}\"}}", .{hello_path}),
+    );
+    try testing.expect(!started.is_error);
+    try testing.expect(std.mem.find(u8, started.text, "job 1") != null);
+
+    const waited = made.call(ctx, t.dir.arena(), "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}");
+    try testing.expect(!waited.is_error);
+    try testing.expectStringStartsWith(waited.text, "read:1│ world");
+
+    // ctx.jobs.list() and ctx.jobs.get(1) see the job and its output for agent-a.
+    const inspected = made.call(ctx, t.dir.arena(), "inspect_jobs", "{\"id\":1}");
+    try testing.expect(!inspected.is_error);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), inspected.text, .{});
+    try testing.expectEqual(@as(i64, 1), parsed.object.get("count").?.integer);
+    const one = parsed.object.get("one").?.object;
+    try testing.expectEqual(@as(i64, 1), one.get("id").?.integer);
+    try testing.expectEqualStrings("always_bg", one.get("tool").?.string);
+    try testing.expectEqualStrings("completed", one.get("status").?.string);
+    try testing.expect(!one.get("running").?.bool);
+    try testing.expect(std.mem.find(u8, one.get("output").?.string, "read:1│ world") != null);
+
+    // Another agent sees zero jobs and nil for job 1.
+    var other = ctx;
+    other.metadata.agent_id = "agent-b";
+    const other_res = made.call(other, t.dir.arena(), "inspect_jobs", "{\"id\":1}");
+    try testing.expect(!other_res.is_error);
+    const other_parsed = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), other_res.text, .{});
+    try testing.expectEqual(@as(i64, 0), other_parsed.object.get("count").?.integer);
+    try testing.expect(other_parsed.object.get("one") == null or other_parsed.object.get("one").? == .null);
 }
 
 const FixedUsage = struct {

@@ -17,6 +17,24 @@ jig = {}
 ---@field agent? jig.AgentView The agent of the request, call or run, or nil outside an agent's run. Changes to the table have no effect.
 ---@field select fun(selection: jig.Selection) Selects for the next requests of the agent of this context, or of the root agent outside an agent's run. Does not change `model` or `thinking`.
 ---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
+---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
+
+---@alias jig.JobStatus "running"|"exited"|"signal"|"completed"|"failed"|"stopped"
+
+---@class jig.JobInfo Snapshot of a background job belonging to the calling agent.
+---@field id integer Job number.
+---@field tool string Tool name that started the job.
+---@field label string Short label for the job (the command for `bash`, or the tool name).
+---@field running boolean True while the job is still running.
+---@field status jig.JobStatus Current or terminal state of the job.
+---@field code? integer Process exit code when `status` is `"exited"`.
+---@field signal? integer Signal number when `status` is `"signal"`.
+---@field elapsed number Elapsed time in seconds.
+---@field output? string Buffered output or result text (present on `ctx.jobs.get(id)`).
+
+---@class jig.Jobs
+---@field list fun(): jig.JobInfo[] Returns all background jobs belonging to the calling agent.
+---@field get fun(id: integer): jig.JobInfo? Returns one background job belonging to the calling agent, including its buffered `output`, or nil if unknown.
 
 ---@alias jig.HistoryKind "user"|"assistant"|"tool_result"|"event"|"summary"
 
@@ -80,6 +98,8 @@ jig = {}
 
 ---@alias jig.ToolVisibility "both"|"direct"|"lua"|"deferred"
 
+---@alias jig.ToolBackground "always"|"allowed"|"never"
+
 ---@class jig.Tool
 ---@field name string Tool name. Reusing an existing name replaces that tool.
 ---@field description? string Tool description sent to the model.
@@ -88,6 +108,7 @@ jig = {}
 ---@field actions? jig.ToolAction[] Interactive actions available while the call runs (keys and hints). Using the replaced tool's name forwards its actions in the same order when invoked via `ctx.tools`.
 ---@field read_only? boolean Whether this tool does not modify state. Consecutive read-only calls in one reply run concurrently unless the tool declares `actions`. Default: false.
 ---@field visibility? jig.ToolVisibility Where the tool is offered: `"both"` (default), `"direct"` (model only), `"lua"` (inside `lua` only), or `"deferred"` (hidden until discovered).
+---@field background? jig.ToolBackground Whether the tool runs as a background job: `"allowed"` (default, adds a `background` boolean parameter), `"always"` (every call returns a job number at once), or `"never"` (always foreground, no `background` parameter).
 ---@field execute fun(ctx: jig.ToolContext, args: table): string?, string?, any? Returns output text for the model, an optional failure message (sent instead of text), and optional UI-only details (any `jig.json.encode`-able value). Raising an error produces a failed result with a traceback.
 ---@field rendercall? fun(ctx: jig.RenderContext, args: table): jig.Segment?, jig.Body? Formats a tool call for UIs. Returns a one-line summary of the call and a body. Returning nil for the summary hides the call, its result and any subagent calls it starts. Replacement tools inherit the replaced tool's `rendercall` if omitted; other tools show raw arguments.
 ---@field renderresult? fun(ctx: jig.RenderContext, result: { text: string, details: any? }): jig.Segment?, jig.Body? Formats a tool result for UIs. Returns a one-line summary of the result and a body. A plain string summary uses the muted role. Runs even when `execute` returns `nil, err`, so check `result.details` before indexing it. If omitted on a replacement tool, inherits the replaced tool's `renderresult`. Otherwise, the body is the result text.
