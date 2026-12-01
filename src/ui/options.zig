@@ -31,7 +31,7 @@ fn walk(
     path: []const u8,
     paths: *std.ArrayList([]const u8),
 ) error{OutOfMemory}!void {
-    if (known != .object or given != .object) return;
+    if (known != .object or given != .object or (path.len > 0 and known.object.count() == 0)) return;
     var fields = given.object.iterator();
     while (fields.next()) |field| {
         const key = field.key_ptr.*;

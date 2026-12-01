@@ -131,16 +131,6 @@ pub const Dialog = dialogs.Dialog;
 pub const Available = actions.Available;
 pub const UiAction = actions.UiAction;
 
-/// A key binding entry sent to a UI.
-pub const Binding = struct {
-    /// In its one spelling, such as `ctrl+shift+r`.
-    key: []const u8,
-    /// The name of the action the key runs.
-    action: []const u8,
-    /// Action arguments as JSON, or empty.
-    args: []const u8 = "",
-};
-
 /// The model that answers an agent's next request.
 pub const Selection = struct {
     /// The id of the agent.
@@ -467,11 +457,6 @@ pub const Message = union(enum) {
     /// Token usage from a completed provider request (including failed or
     /// interrupted requests).
     usage: UsageReport,
-    /// The key bindings, oldest first, which take the place of the ones
-    /// before. Of the bindings of a key, the newest one whose action can
-    /// run now handles it. Sent after the response to `attach` and when
-    /// they change.
-    bindings: []const Binding,
     /// The actions of the core that can run now, which take the place of
     /// the ones before. Sent after the response to `attach` and when they
     /// change.
@@ -559,14 +544,6 @@ pub const Message = union(enum) {
             .status => |status| status.deinit(gpa),
             .dialog_open => |dialog| dialog.deinit(gpa),
             .dialog_close => {},
-            .bindings => |bindings| {
-                for (bindings) |binding| {
-                    gpa.free(binding.key);
-                    gpa.free(binding.action);
-                    gpa.free(binding.args);
-                }
-                gpa.free(bindings);
-            },
             .actions => |available| actions.freeList(gpa, available),
             .prompts_returned => |returned| gpa.free(returned.text),
             .usage => |report| {
@@ -599,9 +576,9 @@ pub const Request = struct {
     method: Method,
 
     pub const Method = union(enum) {
-        /// Tells the core that a UI is present. An attached UI gets the
-        /// dialogs, the option updates and the bindings. It gets an agent's
-        /// transcript only while it subscribes to that agent.
+        /// Tells the core that a UI is present. An attached UI gets dialogs and
+        /// option updates. It gets an agent's transcript only while it
+        /// subscribes to that agent.
         /// `version` is the sender's protocol version. `name` names the UI.
         /// `options` holds the UI's default options, modified by
         /// `ui_attach` hooks. `actions` lists UI-handled actions and their

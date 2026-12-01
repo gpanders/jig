@@ -24,7 +24,6 @@ const actions = @import("../ui/actions.zig");
 const dialogs = @import("../ui/dialog.zig");
 const ui_content = @import("../ui/content.zig");
 const ui_options = @import("../ui/options.zig");
-const keys = @import("../ui/keys.zig");
 const Journal = @import("../Journal.zig");
 const session_dirs = @import("../session_dirs.zig");
 const compaction = @import("../compaction.zig");
@@ -126,8 +125,6 @@ pub const Core = struct {
     /// Number of contextual core/tool actions at the front of `available`.
     /// Guarded by `status_lock`.
     core_actions: usize = 0,
-    /// The key bindings. Must outlive the core.
-    bindings: *actions.Bindings,
     /// The values that extensions publish. Must outlive the core.
     vars: ?*Vars,
     /// Runs the functions of extension actions.
@@ -154,8 +151,8 @@ pub const Core = struct {
         /// `choose` changed the selection of the agent with this id, which
         /// the loop owns.
         chosen: []const u8,
-        /// The key bindings changed.
-        rebound,
+        /// Extension actions changed.
+        actions_changed,
         /// Extensions published values.
         published,
         /// The `run_start` hooks of this agent's run ran.
@@ -321,8 +318,6 @@ pub const Core = struct {
         problems: []const Problem = &.{},
         /// What happened at the start, for the first UI that attaches.
         events: []const Notice = &.{},
-        /// The key bindings. Must outlive the core.
-        bindings: *actions.Bindings,
         /// The values that extensions publish. Must outlive the core.
         vars: ?*Vars = null,
         /// Runs the functions of extension actions.
@@ -502,7 +497,6 @@ pub const Core = struct {
             .actions = .init(&self.actions_buffer),
             .retry = options.retry,
             .outbox_bytes = options.outbox_bytes,
-            .bindings = options.bindings,
             .vars = options.vars,
             .caller = options.caller,
         };
@@ -522,7 +516,9 @@ pub const Core = struct {
             } else .{ .model = Selection.none, .level = options.level, .wanted = options.level },
         };
         self.sessions.appendAssumeCapacity(&self.root);
-        self.bindings.changed = .{ .ctx = self, .notify = rebound };
+        if (self.caller) |caller| if (caller.set_changed) |set| {
+            set(caller.ctx, .{ .ctx = self, .notify = actionsChanged });
+        };
         if (self.vars) |vars| vars.changed = .{ .ctx = self, .notify = published };
         if (options.last_request) |last| {
             const total = last.usage.total();
@@ -962,7 +958,7 @@ pub const Core = struct {
             .attached => |attached| attached.deinit(self.gpa),
             .ending => |ending| for (ending.prompts.items()) |prompt| self.gpa.free(prompt),
             .chosen => |agent| self.gpa.free(agent),
-            .done, .run, .batch, .end, .rebound, .published, .started => {},
+            .done, .run, .batch, .end, .actions_changed, .published, .started => {},
             .spawn => |spawned| {
                 spawned.outcome = .stopping;
                 spawned.answered.set(self.io);
@@ -972,7 +968,7 @@ pub const Core = struct {
             .disconnected => |closed| closed.forgotten.set(self.io),
             .inspect => |seen| seen.done.set(self.io),
         };
-        self.bindings.changed = null;
+        if (self.caller) |caller| if (caller.set_changed) |set| set(caller.ctx, null);
         if (self.vars) |vars| vars.changed = null;
         actions.freeList(self.gpa, self.available);
         self.root.deinit();
@@ -991,9 +987,9 @@ pub const Core = struct {
         self.gpa.destroy(self);
     }
 
-    fn rebound(ctx: *anyopaque) void {
+    fn actionsChanged(ctx: *anyopaque) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        self.events.putUncancelable(self.io, .rebound) catch unreachable;
+        self.events.putUncancelable(self.io, .actions_changed) catch unreachable;
     }
 
     fn published(ctx: *anyopaque) void {
@@ -1032,7 +1028,6 @@ pub const Core = struct {
             }
             break :hints hints;
         };
-        for (hints) |*hint| hint.key = try self.bindings.keyOf(arena, hint.name);
         return hints;
     }
 
@@ -1208,7 +1203,6 @@ pub const Core = struct {
             .err,
             notes.arena.print("the UI {s} has no option {s}", .{ name, path }) catch continue,
         );
-        self.noteActions(&notes, name, attach.actions);
         return .{
             .seq = seq,
             .arena = arena,
@@ -1217,40 +1211,6 @@ pub const Core = struct {
             .actions = actions.dupeUiActions(notes.arena, attach.actions) catch &.{},
             .notes = notes.list.items,
         };
-    }
-
-    /// Reports invalid default keys on `ui` actions and bindings targeting
-    /// unknown actions of `ui`.
-    fn noteActions(
-        self: *Core,
-        notes: *Notes,
-        ui: []const u8,
-        declared: []const actions.UiAction,
-    ) void {
-        for (declared) |action| {
-            for (action.keys) |key| {
-                _ = keys.parse(key) catch notes.add(.err, notes.arena.print(
-                    "the UI {s} binds {s} to a key that jig cannot read: {s}",
-                    .{ ui, action.name, key },
-                ) catch continue);
-            }
-        }
-        if (ui.len == 0) return;
-        const bound = self.bindings.snapshot(notes.arena) catch return;
-        for (bound) |binding| {
-            if (binding.of_ui) continue;
-            const name = binding.action;
-            if (name.len <= ui.len or name[ui.len] != ':' or !std.mem.startsWith(u8, name, ui)) {
-                continue;
-            }
-            const wanted = name[ui.len + 1 ..];
-            for (declared) |action| {
-                if (std.mem.eql(u8, action.name, wanted)) break;
-            } else notes.add(.err, notes.arena.print(
-                "the UI {s} has no action {s}",
-                .{ ui, wanted },
-            ) catch continue);
-        }
     }
 
     fn post(ctx: *anyopaque, message: protocol.Message) bool {
@@ -1598,10 +1558,9 @@ fn named(streamer: provider.Provider) Core.NamedProvider {
     return .{ .name = "fake", .provider = streamer };
 }
 
-/// The options for a test core. Callers set `bindings`.
+/// The options for a test core.
 fn testOptions(providers: []const Core.NamedProvider) Core.Options {
     return .{
-        .bindings = undefined,
         .environ = .empty,
         .providers = providers,
         .registry = &.empty,
@@ -1772,7 +1731,6 @@ const Answered = enum {
 const Harness = struct {
     log: EventLog,
     script: Scripted,
-    bindings: actions.Bindings,
     core: *Core,
     next_id: protocol.RequestId,
     /// A connection for each client sink that sent a request.
@@ -1805,11 +1763,8 @@ const Harness = struct {
         self.script = .init(steps);
         self.next_id = 0;
         self.links = .empty;
-        self.bindings = try .init(testing.allocator, testing.io);
-        errdefer self.bindings.deinit();
         var options = base;
         options.providers = &.{named(self.script.asProvider())};
-        options.bindings = &self.bindings;
         self.core = try Core.init(testing.allocator, testing.io, options);
         try self.core.start();
         try self.send(.{ .attach = .{} });
@@ -1876,7 +1831,6 @@ const Harness = struct {
         for (self.links.items) |open| open.close();
         self.links.deinit(testing.allocator);
         self.core.deinit();
-        self.bindings.deinit();
         self.script.deinit();
         self.log.deinit();
         self.* = undefined;
@@ -2206,10 +2160,7 @@ test "attach answers with the model and the working directory" {
     defer log.deinit();
     var script: Scripted = .init(&.{});
     defer script.deinit();
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-    var options = testOptions(&.{named(script.asProvider())});
-    options.bindings = &bindings;
+    const options = testOptions(&.{named(script.asProvider())});
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();
@@ -2231,10 +2182,7 @@ test "an attach with another protocol version is answered incompatible and does 
     defer log.deinit();
     var script: Scripted = .init(&.{});
     defer script.deinit();
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-    var options = testOptions(&.{named(script.asProvider())});
-    options.bindings = &bindings;
+    const options = testOptions(&.{named(script.asProvider())});
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();
@@ -2389,69 +2337,6 @@ test "attach applies ui_attach hooks and warns on unknown options" {
     );
     try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[1].notice.text);
     try testing.expectEqualStrings("the UI tui has no option color", next.events.items[2].notice.text);
-}
-
-test "an attach binds the UI's action keys under its name, before Lua's bindings" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var next: EventLog = .{ .skip = helpers.isState };
-    defer next.deinit();
-    var again: EventLog = .{ .skip = helpers.isState };
-    defer again.deinit();
-    var harness: Harness = undefined;
-    try harness.init(&.{});
-    defer harness.deinit();
-    const bindings = harness.core.bindings;
-    _ = try bindings.unbind(keys.parse("ctrl+z") catch unreachable, null);
-    try bindings.bind(keys.parse("ctrl+o") catch unreachable, "tui:quit", "");
-    try bindings.bind(keys.parse("ctrl+f") catch unreachable, "tui:fly", "");
-    try bindings.bind(keys.parse("ctrl+w") catch unreachable, "web:fly", "");
-
-    try harness.send(.detach);
-    try harness.log.waitFor(.response, harness.log.count(.response) + 1);
-    const declared = [_]actions.UiAction{
-        .{ .name = "quit", .keys = &.{"ctrl+c"} },
-        .{ .name = "suspend", .keys = &.{"ctrl+z"} },
-        .{ .name = "toggle", .keys = &.{ "ctrl+o", "not-a-key" } },
-    };
-    try harness.sendFrom(next.sink(), .{ .attach = .{
-        .name = try testing.allocator.dupe(u8, "tui"),
-        .actions = try actions.dupeUiActions(testing.allocator, &declared),
-    } });
-    try next.waitFor(.notice, 2);
-    try testing.expectEqualStrings(
-        "the UI tui binds toggle to a key that jig cannot read: not-a-key",
-        next.events.items[1].notice.text,
-    );
-    try testing.expectEqualStrings("the UI tui has no action fly", next.events.items[2].notice.text);
-
-    const bound = try bindings.snapshot(arena);
-    try testing.expectEqualStrings("tui:quit", bound[0].action);
-    try testing.expectEqualStrings("ctrl+c", try actions.spell(arena, bound[0].key));
-    try testing.expectEqualStrings("tui:toggle", bound[1].action);
-    try testing.expectEqualStrings("ctrl+o", try actions.spell(arena, bound[1].key));
-    for (bound) |binding| {
-        try testing.expect(!std.mem.eql(u8, binding.action, "tui:suspend"));
-    }
-    const last = bound[bound.len - 3];
-    try testing.expectEqualStrings("tui:quit", last.action);
-    try testing.expectEqualStrings("ctrl+o", try actions.spell(arena, last.key));
-
-    try harness.sendFrom(next.sink(), .detach);
-    try next.waitFor(.response, 2);
-    try harness.sendFrom(again.sink(), .{ .attach = .{
-        .name = try testing.allocator.dupe(u8, "tui"),
-        .actions = try actions.dupeUiActions(testing.allocator, &.{.{ .name = "quit", .keys = &.{"ctrl+q"} }}),
-    } });
-    try again.waitFor(.notice, 1);
-    try testing.expectEqualStrings("the UI tui has no action fly", again.events.items[1].notice.text);
-    const rebound = try bindings.snapshot(arena);
-    try testing.expectEqual(bound.len - 1, rebound.len);
-    try testing.expectEqualStrings("tui:quit", rebound[0].action);
-    try testing.expectEqualStrings("ctrl+q", try actions.spell(arena, rebound[0].key));
-    try harness.sendFrom(again.sink(), .detach);
-    try again.waitFor(.response, 2);
 }
 
 /// A ui_attach hook that waits until the test lets it go on.
@@ -2886,9 +2771,6 @@ test "each UI that attaches gets the current problems after the response" {
         .{ .source = .config, .text = "first" },
         .{ .source = .sandbox, .kind = .info, .text = "second" },
     };
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-    options.bindings = &bindings;
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();
@@ -2916,9 +2798,6 @@ test "only the first UI that attaches gets the startup events" {
     defer script.deinit();
     var options = testOptions(&.{named(script.asProvider())});
     options.events = &.{.{ .kind = .info, .text = "started" }};
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-    options.bindings = &bindings;
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();
@@ -2943,9 +2822,6 @@ test "the attach response carries the id of the session" {
     defer script.deinit();
     var options = testOptions(&.{named(script.asProvider())});
     options.session_id = session_id;
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-    options.bindings = &bindings;
     const core = try Core.init(testing.allocator, testing.io, options);
     defer core.deinit();
     try core.start();
@@ -5040,7 +4916,6 @@ test "running call exposes namespaced tool actions and interrupt by name or trig
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
-    try harness.core.bindings.bind(keys.parse("alt+s") catch unreachable, "waiter.stop", "");
 
     try expectActions(&harness, &.{"compact"});
     try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("waiter.stop", "")));
@@ -5050,10 +4925,9 @@ test "running call exposes namespaced tool actions and interrupt by name or trig
     try harness.log.waitFor(.tool_start, 1);
     try expectActions(&harness, &.{ "waiter.stop", "waiter.background", "interrupt" });
     const list = try harness.core.actionList(arena);
-    try testing.expectEqualStrings("alt+s", list[0].key.?);
+    try testing.expectEqualStrings("waiter.stop", list[0].name);
     try testing.expectEqualStrings("run in background", list[1].label);
-    try testing.expectEqual(null, list[1].key);
-    try testing.expectEqualStrings("esc", list[2].key.?);
+    try testing.expectEqualStrings("interrupt", list[2].name);
 
     // An action of a UI and a name the call lacks are no actions of the core.
     try testing.expectEqual(.unknown_action, try harness.roundTrip(try runAction("tui:quit", "")));
@@ -6314,7 +6188,7 @@ test "interrupt stops the function of an action while no prompt runs" {
     try expectActions(&harness, &.{"compact"});
 }
 
-test "UI receives bindings and actions on attach and on change" {
+test "UI receives actions on attach" {
     var log: EventLog = .{};
     defer log.deinit();
     var harness: Harness = undefined;
@@ -6323,23 +6197,8 @@ test "UI receives bindings and actions on attach and on change" {
     try harness.send(.detach);
     try harness.log.waitFor(.response, 1);
     try harness.sendFrom(log.sink(), .{ .attach = .{} });
-    try log.waitFor(.bindings, 1);
+    try log.waitFor(.response, 1);
     try testing.expect(log.events.items[0].response.outcome.result.attach.actions.len > 0);
-
-    const first = for (log.events.items) |event| switch (event) {
-        .bindings => |list| break list,
-        else => {},
-    } else return error.TestUnexpectedResult;
-    try testing.expectEqual(actions.defaults.len, first.len);
-    try testing.expectEqualStrings("ctrl+c", first[0].key);
-    try testing.expectEqualStrings("interrupt", first[0].action);
-
-    try harness.core.bindings.bind(keys.parse("F5") catch unreachable, "compact", "{\"instructions\":\"short\"}");
-    try log.waitFor(.bindings, 2);
-    const second = log.events.items[log.events.items.len - 1].bindings;
-    try testing.expectEqualStrings("f5", second[second.len - 1].key);
-    try testing.expectEqualStrings("compact", second[second.len - 1].action);
-    try testing.expectEqualStrings("{\"instructions\":\"short\"}", second[second.len - 1].args);
 }
 
 const RunHook = struct {
@@ -8038,10 +7897,7 @@ test "allocation failure during a run leaks nothing" {
             .{ .text = &.{"done"} },
         });
         defer script.deinit();
-        var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-        defer bindings.deinit();
-        var options = testOptions(&.{named(script.asProvider())});
-        options.bindings = &bindings;
+        const options = testOptions(&.{named(script.asProvider())});
         const core = Core.init(gpa, testing.io, options) catch continue;
         defer core.deinit();
 
@@ -10738,10 +10594,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
 
     const read_txt_args = try std.json.Stringify.valueAlloc(arena, .{ .path = txt_path }, .{});
     const read_png_args = try std.json.Stringify.valueAlloc(arena, .{ .path = png_path }, .{});
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
     var options = testOptions(&.{});
-    options.bindings = &bindings;
     options.cwd = root_path;
     options.journal = journal;
     options.registry = &registry;

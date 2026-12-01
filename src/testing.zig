@@ -213,17 +213,16 @@ pub const Scripted = struct {
     }
 };
 
-/// True for the bindings and the actions, which the core sends to each UI
-/// that attaches.
+/// True for the actions message, which the core sends to each UI that attaches.
 pub fn isActionState(message: protocol.Message) bool {
-    return message == .bindings or message == .actions;
+    return message == .actions;
 }
 
 /// Returns true for session state notifications: status, the queue,
-/// bindings and active actions.
+/// and active actions.
 pub fn isState(message: protocol.Message) bool {
     return switch (message) {
-        .bindings, .actions, .status, .queued_prompt => true,
+        .actions, .status, .queued_prompt => true,
         else => false,
     };
 }

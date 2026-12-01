@@ -1,12 +1,11 @@
-//! Actions and key bindings.
+//! Actions available to UIs and extensions.
 //!
-//! UIs register their own actions on attach. Core actions activate by state:
-//! `interrupt` during a run, `compact` while idle, `recall` while prompts are
-//! queued, and active tool actions as `tool.action`.
+//! UIs register their own action names on attach. Core actions activate by
+//! state: `interrupt` during a run, `compact` while idle, `recall` while
+//! prompts are queued, and active tool actions as `tool.action`.
 
 const std = @import("std");
 
-const keys = @import("keys.zig");
 pub const Ended = @import("Ended.zig");
 
 const Allocator = std.mem.Allocator;
@@ -82,47 +81,28 @@ pub fn freeList(gpa: Allocator, list: []const Available) void {
     gpa.free(list);
 }
 
-/// Action handled locally by a UI along with its default key bindings.
+/// Action handled locally by a UI.
 pub const UiAction = struct {
     name: []const u8,
-    keys: []const []const u8 = &.{},
 };
 
 pub fn dupeUiActions(gpa: Allocator, list: []const UiAction) Allocator.Error![]const UiAction {
     const copy = try gpa.alloc(UiAction, list.len);
     var made: usize = 0;
     errdefer {
-        for (copy[0..made]) |action| freeUiAction(gpa, action);
+        for (copy[0..made]) |action| gpa.free(action.name);
         gpa.free(copy);
     }
     for (list, copy) |action, *out| {
-        const name = try gpa.dupe(u8, action.name);
-        errdefer gpa.free(name);
-        const bound = try gpa.alloc([]const u8, action.keys.len);
-        var duped: usize = 0;
-        errdefer {
-            for (bound[0..duped]) |key| gpa.free(key);
-            gpa.free(bound);
-        }
-        for (action.keys, bound) |key, *slot| {
-            slot.* = try gpa.dupe(u8, key);
-            duped += 1;
-        }
-        out.* = .{ .name = name, .keys = bound };
+        out.* = .{ .name = try gpa.dupe(u8, action.name) };
         made += 1;
     }
     return copy;
 }
 
 pub fn freeUiActions(gpa: Allocator, list: []const UiAction) void {
-    for (list) |action| freeUiAction(gpa, action);
+    for (list) |action| gpa.free(action.name);
     gpa.free(list);
-}
-
-fn freeUiAction(gpa: Allocator, action: UiAction) void {
-    for (action.keys) |key| gpa.free(key);
-    gpa.free(action.keys);
-    gpa.free(action.name);
 }
 
 pub const interrupt: Available = .{ .name = "interrupt", .label = "Interrupt", .description = "Stop the active run" };
@@ -139,25 +119,13 @@ pub const compact: Available = .{
     .description = "Summarize earlier conversation",
 };
 
-/// Default core key bindings, oldest first (newer bindings take precedence).
-pub const defaults = [_]struct { []const u8, []const u8 }{
-    .{ "ctrl+c", "interrupt" },
-    .{ "esc", "interrupt" },
-    .{ "alt+up", "recall" },
-    .{ "alt+x", "bash.stop" },
-    .{ "alt+b", "bash.background" },
-};
-
-pub const Binding = struct {
-    key: keys.Key,
-    /// The name of an action.
-    action: []const u8,
-    args_json: []const u8 = "",
-    of_ui: bool = false,
-};
-
 /// Dispatches the functions of extension actions asynchronously.
 pub const Caller = struct {
+    pub const Changed = struct {
+        ctx: *anyopaque,
+        notify: *const fn (ctx: *anyopaque) void,
+    };
+
     ctx: *anyopaque,
     /// Starts `function` with optional `args_json` without blocking. Invokes
     /// `ended` from any task when finished.
@@ -168,310 +136,6 @@ pub const Caller = struct {
     list: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const Available = null,
     /// Looks up a registered extension action's function ref by `name`.
     lookup: ?*const fn (ctx: *anyopaque, name: []const u8) ?i32 = null,
+    /// Registers or clears the callback invoked when extension actions change.
+    set_changed: ?*const fn (ctx: *anyopaque, changed: ?Changed) void = null,
 };
-
-/// Thread-safe key binding table.
-pub const Bindings = struct {
-    gpa: Allocator,
-    io: std.Io,
-    lock: std.Io.Mutex = .init,
-    list: std.ArrayList(Binding) = .empty,
-    /// Keys or `(key, action)` pairs removed by `unbind`, skipped when a UI attaches later.
-    removed: std.ArrayList(Removed) = .empty,
-    changed: ?Changed = null,
-
-    const Removed = struct {
-        key: keys.Key,
-        /// Null removes every UI default on `key`; otherwise only that action.
-        action: ?[]const u8 = null,
-    };
-
-    pub const Changed = struct {
-        ctx: *anyopaque,
-        notify: *const fn (ctx: *anyopaque) void,
-    };
-
-    pub fn init(gpa: Allocator, io: std.Io) Allocator.Error!Bindings {
-        var self: Bindings = .{ .gpa = gpa, .io = io };
-        errdefer self.deinit();
-        for (defaults) |entry| {
-            try self.bind(keys.parse(entry[0]) catch unreachable, entry[1], "");
-        }
-        return self;
-    }
-
-    pub fn deinit(self: *Bindings) void {
-        for (self.list.items) |binding| self.free(binding);
-        self.list.deinit(self.gpa);
-        for (self.removed.items) |entry| {
-            if (entry.action) |action| self.gpa.free(action);
-        }
-        self.removed.deinit(self.gpa);
-        self.* = undefined;
-    }
-
-    fn free(self: *Bindings, binding: Binding) void {
-        self.gpa.free(binding.action);
-        self.gpa.free(binding.args_json);
-    }
-
-    /// Binds `key` to the action `name`. Copies the strings.
-    pub fn bind(
-        self: *Bindings,
-        key: keys.Key,
-        name: []const u8,
-        args_json: []const u8,
-    ) Allocator.Error!void {
-        const owned = try self.gpa.dupe(u8, name);
-        errdefer self.gpa.free(owned);
-        const args = try self.gpa.dupe(u8, args_json);
-        errdefer self.gpa.free(args);
-        {
-            self.lock.lockUncancelable(self.io);
-            defer self.lock.unlock(self.io);
-            try self.list.append(self.gpa, .{ .key = key, .action = owned, .args_json = args });
-        }
-        self.notify();
-    }
-
-    /// Registers default bindings for `ui`'s actions under `ui:name` at lowest
-    /// priority, replacing the defaults that `ui` registered before. Keeps the
-    /// defaults of other UIs. Does nothing for a UI without a name. Skips
-    /// invalid keys and keys explicitly unbound via `unbind`. Does not fire
-    /// `changed` because the caller broadcasts the new bindings.
-    pub fn bindUi(self: *Bindings, ui: []const u8, list: []const UiAction) Allocator.Error!void {
-        if (ui.len == 0) return;
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        var index: usize = 0;
-        while (index < self.list.items.len) {
-            const binding = self.list.items[index];
-            const own = binding.of_ui and binding.action.len > ui.len and
-                std.mem.startsWith(u8, binding.action, ui) and binding.action[ui.len] == ':';
-            if (own) {
-                self.free(self.list.orderedRemove(index));
-            } else {
-                index += 1;
-            }
-        }
-        var at: usize = 0;
-        for (list) |action| {
-            for (action.keys) |text| {
-                const key = keys.parse(text) catch continue;
-                const name = try self.gpa.print("{s}:{s}", .{ ui, action.name });
-                errdefer self.gpa.free(name);
-                if (self.isRemoved(key, name)) {
-                    self.gpa.free(name);
-                    continue;
-                }
-                try self.list.insert(self.gpa, at, .{ .key = key, .action = name, .of_ui = true });
-                at += 1;
-            }
-        }
-    }
-
-    /// Removes bindings for `key` (or only those targeting `name`) and records
-    /// them so later UI attaches skip matching defaults. Returns the removed count.
-    pub fn unbind(self: *Bindings, key: keys.Key, name: ?[]const u8) Allocator.Error!usize {
-        var removed: usize = 0;
-        {
-            self.lock.lockUncancelable(self.io);
-            defer self.lock.unlock(self.io);
-            var index: usize = 0;
-            while (index < self.list.items.len) {
-                const binding = self.list.items[index];
-                const action_matches = if (name) |wanted| std.mem.eql(u8, binding.action, wanted) else true;
-                if (binding.key.eql(key) and action_matches) {
-                    self.free(self.list.orderedRemove(index));
-                    removed += 1;
-                } else {
-                    index += 1;
-                }
-            }
-            const known = for (self.removed.items) |entry| {
-                if (!entry.key.eql(key)) continue;
-                const same = if (entry.action) |a|
-                    (if (name) |b| std.mem.eql(u8, a, b) else false)
-                else
-                    name == null;
-                if (same) break true;
-            } else false;
-            if (!known) {
-                const action = if (name) |wanted| try self.gpa.dupe(u8, wanted) else null;
-                errdefer if (action) |owned| self.gpa.free(owned);
-                try self.removed.append(self.gpa, .{ .key = key, .action = action });
-            }
-        }
-        if (removed > 0) self.notify();
-        return removed;
-    }
-
-    fn isRemoved(self: *const Bindings, key: keys.Key, name: []const u8) bool {
-        for (self.removed.items) |entry| {
-            if (!entry.key.eql(key)) continue;
-            const action = entry.action orelse return true;
-            if (std.mem.eql(u8, action, name)) return true;
-        }
-        return false;
-    }
-
-    fn notify(self: *Bindings) void {
-        if (self.changed) |changed| changed.notify(changed.ctx);
-    }
-
-    /// Returns a cloned snapshot of all bindings in `arena`, oldest first.
-    pub fn snapshot(self: *Bindings, arena: Allocator) Allocator.Error![]const Binding {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        const copy = try arena.alloc(Binding, self.list.items.len);
-        for (self.list.items, copy) |binding, *out| out.* = try dupe(arena, binding);
-        return copy;
-    }
-
-    /// Returns the canonical key spelling of the newest binding to `name`, or null.
-    pub fn keyOf(
-        self: *Bindings,
-        arena: Allocator,
-        name: []const u8,
-    ) Allocator.Error!?[]const u8 {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        var index = self.list.items.len;
-        while (index > 0) {
-            index -= 1;
-            const binding = self.list.items[index];
-            if (std.mem.eql(u8, binding.action, name)) return try spell(arena, binding.key);
-        }
-        return null;
-    }
-
-    fn dupe(arena: Allocator, binding: Binding) Allocator.Error!Binding {
-        var copy = binding;
-        copy.args_json = try arena.dupe(u8, binding.args_json);
-        copy.action = try arena.dupe(u8, binding.action);
-        return copy;
-    }
-};
-
-/// Formats `key` in canonical spelling into `arena`.
-pub fn spell(arena: Allocator, key: keys.Key) Allocator.Error![]const u8 {
-    var out: std.Io.Writer.Allocating = .init(arena);
-    key.format(&out.writer) catch return error.OutOfMemory;
-    return out.toOwnedSlice();
-}
-
-const testing = std.testing;
-
-fn parsed(text: []const u8) keys.Key {
-    return keys.parse(text) catch unreachable;
-}
-
-test "the defaults bind the actions of the core that jig has" {
-    var bindings: Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-    const arena = testing.allocator;
-    for ([_][]const u8{ "interrupt", "recall", "bash.stop", "bash.background" }) |name| {
-        const bound = (try bindings.keyOf(arena, name)).?;
-        arena.free(bound);
-    }
-}
-
-test "keyOf returns newest binding while unbind removes key or specific action" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var bindings: Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-
-    try testing.expectEqualStrings("esc", (try bindings.keyOf(arena, "interrupt")).?);
-    try bindings.bind(parsed("ctrl+g"), "interrupt", "");
-    try testing.expectEqualStrings("ctrl+g", (try bindings.keyOf(arena, "interrupt")).?);
-
-    try bindings.bind(parsed("ctrl+c"), "quit", "");
-    try bindings.bind(parsed("ctrl+c"), "clear_prompt", "");
-    try testing.expectEqual(@as(usize, 1), try bindings.unbind(parsed("ctrl+c"), "quit"));
-    try testing.expectEqual(null, try bindings.keyOf(arena, "quit"));
-    try testing.expectEqual(@as(usize, 2), try bindings.unbind(parsed("ctrl+c"), null));
-    try testing.expectEqual(null, try bindings.keyOf(arena, "clear_prompt"));
-    try testing.expectEqual(@as(usize, 0), try bindings.unbind(parsed("ctrl+c"), null));
-    try testing.expectEqual(null, try bindings.keyOf(arena, "fly"));
-}
-
-test "unbind keeps a UI from binding the key, or the key to one action, when it attaches later" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var bindings: Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-    const before = (try bindings.snapshot(arena)).len;
-
-    _ = try bindings.unbind(parsed("ctrl+z"), null);
-    _ = try bindings.unbind(parsed("ctrl+z"), null);
-    _ = try bindings.unbind(parsed("enter"), "tui:submit");
-    try bindings.bind(parsed("ctrl+z"), "tui:quit", "");
-    try bindings.bind(parsed("f2"), "noop", "");
-    try bindings.bindUi("", &.{.{ .name = "ignored", .keys = &.{"f3"} }});
-    try bindings.bindUi("tui", &.{
-        .{ .name = "suspend", .keys = &.{"ctrl+z"} },
-        .{ .name = "submit", .keys = &.{"enter"} },
-        .{ .name = "newline", .keys = &.{ "enter", "alt+enter" } },
-    });
-
-    const bound = try bindings.snapshot(arena);
-    var names: std.ArrayList([]const u8) = .empty;
-    for (bound) |binding| {
-        try names.append(
-            arena,
-            try arena.print("{s} {s}", .{
-                try spell(arena, binding.key),
-                binding.action,
-            }),
-        );
-    }
-    try testing.expectEqualDeep(
-        @as([]const []const u8, &.{ "enter tui:newline", "alt+enter tui:newline" }),
-        names.items[0..2],
-    );
-    try testing.expectEqualStrings("ctrl+z tui:quit", names.items[names.items.len - 2]);
-    try testing.expectEqualStrings("f2 noop", names.items[names.items.len - 1]);
-    try testing.expectEqualStrings("f2", (try bindings.keyOf(arena, "noop")).?);
-    try testing.expectEqual(before + 4, bound.len);
-    try testing.expectEqual(@as(usize, 1), try bindings.unbind(parsed("f2"), "noop"));
-    try testing.expectEqual(null, try bindings.keyOf(arena, "noop"));
-}
-
-test "a UI that attaches replaces only its own default keys" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var bindings: Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-
-    try bindings.bindUi("tui", &.{.{ .name = "submit", .keys = &.{"enter"} }});
-    try bindings.bindUi("web", &.{.{ .name = "send", .keys = &.{"ctrl+enter"} }});
-    try bindings.bindUi("", &.{.{ .name = "ignored", .keys = &.{"f3"} }});
-    try bindings.bindUi("tui", &.{.{ .name = "submit", .keys = &.{"ctrl+j"} }});
-
-    try testing.expectEqualStrings("ctrl+j", (try bindings.keyOf(arena, "tui:submit")).?);
-    try testing.expectEqualStrings("ctrl+enter", (try bindings.keyOf(arena, "web:send")).?);
-}
-
-const Counter = struct {
-    count: usize = 0,
-    fn notify(ctx: *anyopaque) void {
-        const self: *Counter = @ptrCast(@alignCast(ctx));
-        self.count += 1;
-    }
-};
-
-test "binding changes notify listener while no-op unbind does not" {
-    var bindings: Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-    var counter: Counter = .{};
-    bindings.changed = .{ .ctx = &counter, .notify = Counter.notify };
-    try bindings.bind(parsed("f1"), "quit", "");
-    _ = try bindings.unbind(parsed("f1"), null);
-    _ = try bindings.unbind(parsed("f1"), null);
-    try bindings.bindUi("tui", &.{.{ .name = "submit", .keys = &.{"enter"} }});
-    try testing.expectEqual(@as(usize, 2), counter.count);
-}

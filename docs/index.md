@@ -20,7 +20,7 @@ Run `jig docs` from a shell to locate or search the installed documentation:
 
 ```sh
 jig docs
-jig docs jig.bind
+jig docs jig.action
 ```
 
 Without arguments, `jig docs` prints the documentation directory. With one or more arguments, it joins them with spaces and prints matching Markdown lines as `path:line: text`. Search ignores case.

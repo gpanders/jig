@@ -496,16 +496,15 @@ function jig.ui.ask(prompt, opts, fn) end
 ---@field name string Such as `"interrupt"`, or `"bash.background"` for a tool action.
 ---@field label string Human-readable label.
 ---@field description? string Optional longer description shown in UI action pickers.
----@field key? string Newest key bound to this action, such as `"esc"`. Nil if unbound.
 ---@field trigger? fun(): boolean Runs the action. Returns false if it can no longer run. Only present in `jig.actions`.
 
 ---@class jig.ActionSpec Definition passed to `jig.action`.
 ---@field name string Unique action name (must not contain `:` or reuse built-in core names).
 ---@field label string Short human-readable label.
 ---@field description? string Optional longer description.
----@field execute fun(ctx: jig.Context, args: table?) Runs asynchronously when invoked from a UI, a key binding, or `jig.actions`.
+---@field execute fun(ctx: jig.Context, args: table?) Runs asynchronously when invoked from a UI or `jig.actions`.
 
----Registers a named action exposed to UIs, `jig.actions`, and `jig.bind`.
+---Registers a named action exposed to UIs and `jig.actions`.
 ---Registering an existing name replaces it.
 ---@param action jig.ActionSpec
 function jig.action(action) end
@@ -516,32 +515,6 @@ function jig.action(action) end
 ---`jig.actions.bash.background`), and actions registered with `jig.action`.
 ---@type table<string, jig.Action|table<string, jig.Action>>
 jig.actions = {}
-
----Binds a key: modifiers and one key joined by "+", such as
----"ctrl+shift+r", "alt+b" or "esc", in any case and order. A key can have
----multiple bindings: the newest active binding handles it. Unhandled keys go
----to the UI.
----
----The action is a UI action named `"ui:action"`, a core action
----(`"interrupt"`, `"recall"`, or `"compact"`, which takes
----`{ instructions = "..." }`), a tool action (`"bash.stop"`, `"bash.background"`),
----or an action registered with `jig.action`. The action receives `args`.
----A UI binds its default keys when it attaches, before user bindings.
----@param key string
----@param action string
----@param args? table
-function jig.bind(key, action, args) end
-
----Removes all bindings for `key`, or only bindings to the named `action`. A UI
----that attaches later does not bind them either.
----@param key string
----@param action? string
-function jig.unbind(key, action) end
-
----Returns every binding, Jig's defaults first and newest last. The default
----keys of a UI are in it once the UI attaches.
----@return { key: string, action: string, args?: table }[]
-function jig.bindings() end
 
 ---@class jig.Paths Paths used by Jig. Any path Jig cannot determine is nil.
 ---@field config? string Configuration directory containing init.lua.

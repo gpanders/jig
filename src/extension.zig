@@ -22,7 +22,6 @@ const ui_status = @import("ui/status.zig");
 const dialogs = @import("ui/dialog.zig");
 const actions = @import("ui/actions.zig");
 const Vars = @import("ui/Vars.zig");
-const keys = @import("ui/keys.zig");
 const Latch = @import("Latch.zig");
 const Ended = @import("ui/Ended.zig");
 const Journal = @import("Journal.zig");
@@ -44,9 +43,6 @@ pub const functions = .{
     .{ "on", on },
     .{ "notify", notify },
     .{ "usage", usage },
-    .{ "bind", bind },
-    .{ "unbind", unbind },
-    .{ "bindings", bindingList },
 };
 
 /// The functions of the `jig.ui` table.
@@ -95,8 +91,8 @@ pub const Host = struct {
     selector: ?Selector = null,
     history: ?History = null,
     reporter: ?Reporter = null,
-    /// Key bindings modified by `jig.bind`. Must outlive the host.
-    bindings: ?*actions.Bindings = null,
+    /// Callback invoked when custom actions are registered.
+    actions_changed: ?actions.Caller.Changed = null,
     /// The values in `jig.var`.
     vars: Vars,
     actor: ?Actor = null,
@@ -1471,7 +1467,15 @@ pub const Host = struct {
             .stop = stopKeys,
             .list = listCustomActions,
             .lookup = lookupCustomAction,
+            .set_changed = setActionsChanged,
         };
+    }
+
+    fn setActionsChanged(ctx: *anyopaque, changed: ?actions.Caller.Changed) void {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        self.custom_actions_lock.lockUncancelable(self.io);
+        defer self.custom_actions_lock.unlock(self.io);
+        self.actions_changed = changed;
     }
 
     fn listCustomActions(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const actions.Available {
@@ -3366,66 +3370,6 @@ const BoundRun = struct {
     fn finish(_: *anyopaque, _: State, _: c_int) void {}
 };
 
-fn bind(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const host = Host.of(state);
-    const bindings = host.bindings orelse lua.raise(state, "jig.bind: keys cannot be bound here", .{});
-    var len: usize = 0;
-    const text = c.luaL_checklstring(state, 1, &len)[0..len];
-    const key = keys.parse(text) catch lua.raise(state, "jig.bind: cannot read the key {s}", .{text});
-    const args_json = switch (c.lua_type(state, 3)) {
-        c.LUA_TNONE, c.LUA_TNIL => "",
-        c.LUA_TTABLE => encode(state, host.jobArena(), 3, "jig.bind: args"),
-        else => lua.raise(state, "jig.bind: args must be a table", .{}),
-    };
-    if (c.lua_type(state, 2) != c.LUA_TSTRING) {
-        lua.raise(state, "jig.bind: the action must be the name of an action", .{});
-    }
-    bindings.bind(key, lua.string(state, 2).?, args_json) catch outOfMemory(state);
-    return 0;
-}
-
-fn unbind(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const host = Host.of(state);
-    const bindings = host.bindings orelse lua.raise(state, "jig.unbind: keys cannot be bound here", .{});
-    var len: usize = 0;
-    const text = c.luaL_checklstring(state, 1, &len)[0..len];
-    const key = keys.parse(text) catch lua.raise(state, "jig.unbind: cannot read the key {s}", .{text});
-    const name: ?[]const u8 = switch (c.lua_type(state, 2)) {
-        c.LUA_TNONE, c.LUA_TNIL => null,
-        c.LUA_TSTRING => lua.string(state, 2).?,
-        else => lua.raise(state, "jig.unbind: the action must be the name of an action", .{}),
-    };
-    _ = bindings.unbind(key, name) catch outOfMemory(state);
-    return 0;
-}
-
-fn bindingList(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const host = Host.of(state);
-    const arena = host.jobArena();
-    const all = if (host.bindings) |bindings| bindings.snapshot(arena) catch outOfMemory(state) else &.{};
-    c.lua_createtable(state, @intCast(all.len), 0);
-    for (all, 1..) |binding, index| {
-        c.lua_createtable(state, 0, 3);
-        setString(state, "key", actions.spell(arena, binding.key) catch outOfMemory(state));
-        setString(state, "action", binding.action);
-        if (binding.args_json.len > 0) {
-            const args = std.json.parseFromSliceLeaky(
-                std.json.Value,
-                arena,
-                binding.args_json,
-                .{},
-            ) catch outOfMemory(state);
-            lua.pushJson(state, args);
-            c.lua_setfield(state, -2, "args");
-        }
-        c.lua_rawseti(state, -2, @intCast(index));
-    }
-    return 1;
-}
-
 fn registerAction(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -3456,7 +3400,12 @@ fn registerAction(state_or_null: ?State) callconv(.c) c_int {
         c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
         outOfMemory(state);
     };
-    if (host.bindings) |bindings| if (bindings.changed) |changed| changed.notify(changed.ctx);
+    const changed = blk: {
+        host.custom_actions_lock.lockUncancelable(host.io);
+        defer host.custom_actions_lock.unlock(host.io);
+        break :blk host.actions_changed;
+    };
+    if (changed) |cb| cb.notify(cb.ctx);
     return 0;
 }
 
@@ -3496,7 +3445,6 @@ fn pushHint(state: State, hint: ui_status.Hint) void {
     setString(state, "name", hint.name);
     setString(state, "label", hint.label);
     if (hint.description.len > 0) setString(state, "description", hint.description);
-    if (hint.key) |key| setString(state, "key", key);
 }
 
 /// Pushes `jig.actions`: each action that can run now, at its name, with
@@ -5029,7 +4977,7 @@ fn varNewIndex(state_or_null: ?State) callconv(.c) c_int {
 fn jigNewIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const key = lua.string(state, 2) orelse "";
-    if (std.mem.eql(u8, key, "actions")) lua.raise(state, "jig.actions cannot be set; use jig.bind for keys", .{});
+    if (std.mem.eql(u8, key, "actions")) lua.raise(state, "jig.actions cannot be set", .{});
     c.lua_rawset(state, 1);
     return 0;
 }
@@ -7900,41 +7848,6 @@ const FakeActor = struct {
     }
 };
 
-test "jig.bind, jig.unbind and jig.bindings manage key bindings" {
-    var t: TestHost = undefined;
-    try t.init(.{});
-    defer t.deinit();
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-    t.host.bindings = &bindings;
-    const arena = t.dir.arena();
-    try bindings.bindUi("tui", &.{
-        .{ .name = "quit", .keys = &.{"ctrl+c"} },
-        .{ .name = "clear_prompt", .keys = &.{"ctrl+c"} },
-        .{ .name = "page_up", .keys = &.{"pageup"} },
-    });
-
-    try t.load(
-        \\jig.bind("Ctrl+Shift+G", "bash.background")
-        \\jig.bind("f5", "compact", { instructions = "short" })
-        \\jig.unbind("ctrl+c", "tui:quit")
-        \\jig.unbind("pageup")
-        \\local found = {}
-        \\for _, binding in ipairs(jig.bindings()) do
-        \\  found[binding.key] = binding
-        \\end
-        \\assert(found["ctrl+shift+g"].action == "bash.background")
-        \\assert(found["f5"].action == "compact" and found["f5"].args.instructions == "short")
-        \\assert(found["esc"].action == "interrupt" and found["pageup"] == nil)
-    );
-    try testing.expectEqualStrings("ctrl+shift+g", (try bindings.keyOf(arena, "bash.background")).?);
-    try testing.expectEqual(null, try bindings.keyOf(arena, "tui:quit"));
-    try testing.expectEqual(null, try bindings.keyOf(arena, "tui:page_up"));
-    try testing.expectEqualStrings("ctrl+c", (try bindings.keyOf(arena, "tui:clear_prompt")).?);
-    const all = try bindings.snapshot(arena);
-    try testing.expectEqualStrings("{\"instructions\":\"short\"}", all[all.len - 1].args_json);
-}
-
 test "assigning a key of jig.var publishes its value" {
     var t: TestHost = undefined;
     try t.init(.{});
@@ -7962,26 +7875,12 @@ test "assigning a key of jig.var publishes its value" {
     }
 }
 
-test "jig.bind and jig.unbind report invalid arguments" {
+test "jig.actions cannot be assigned" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
-    t.host.bindings = &bindings;
-
-    const wrong = [_]struct { []const u8, []const u8 }{
-        .{ "jig.bind('ctrl+b>c', 'quit')", "jig.bind: cannot read the key ctrl+b>c" },
-        .{ "jig.bind('f1', 3)", "jig.bind: the action must be the name of an action" },
-        .{ "jig.bind('f1', print)", "jig.bind: the action must be the name of an action" },
-        .{ "jig.bind('f1', 'quit', 'now')", "jig.bind: args must be a table" },
-        .{ "jig.unbind('hyper+x')", "jig.unbind: cannot read the key hyper+x" },
-        .{ "jig.actions = {}", "jig.actions cannot be set; use jig.bind for keys" },
-    };
-    for (wrong) |case| {
-        try t.load(case[0]);
-        try testing.expectStringEndsWith(t.lastNotice(), case[1]);
-    }
+    try t.load("jig.actions = {}");
+    try testing.expectStringEndsWith(t.lastNotice(), "jig.actions cannot be set");
 }
 
 test "an action that fails gives a notice" {
@@ -8067,17 +7966,17 @@ test "jig.actions lists active actions and runs them via trigger" {
     try t.loadClean("assert(next(jig.actions) == nil)");
 
     var fake: FakeActor = .{ .hints = &.{
-        .{ .name = "bash.background", .label = "run in background", .key = "alt+b" },
-        .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
+        .{ .name = "bash.background", .label = "run in background" },
+        .{ .name = "interrupt", .label = "interrupt" },
         .{ .name = "mine.go", .label = "go" },
     } };
     defer fake.triggered.deinit(testing.allocator);
     t.host.actor = fake.actor();
     try t.loadClean(
         \\local a = jig.actions
-        \\assert(a.bash.background.key == "alt+b" and a.bash.background.label == "run in background")
+        \\assert(a.bash.background.label == "run in background")
         \\assert(a.bash.background.name == "bash.background")
-        \\assert(a.interrupt.key == "esc" and a.mine.go.key == nil)
+        \\assert(a.bash.background.key == nil and a.interrupt.key == nil)
         \\assert(a.bash.stop == nil)
         \\assert(a.bash.background.trigger() == true)
         \\assert(a.interrupt.trigger() == true)
@@ -8832,12 +8731,9 @@ test "Lua tool and hook participate in an agent run" {
     var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
     defer log.deinit();
     const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
     const core = try Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
-        .bindings = &bindings,
         .base_prompt = "system",
         .registry = &made,
         .models = (&model)[0..1],
@@ -9323,12 +9219,9 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and subagent
         .context_window = 1000,
         .max_output = 0,
     };
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
     const core = try Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
-        .bindings = &bindings,
         .base_prompt = "system",
         .registry = &made,
         .models = (&model)[0..1],
@@ -9455,12 +9348,9 @@ test "turn_start event.events appends ephemeral events to one request without en
     var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
     defer log.deinit();
     const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
     const core = try Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
-        .bindings = &bindings,
         .base_prompt = "system",
         .registry = &made,
         .models = (&model)[0..1],
@@ -9583,13 +9473,10 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
         defer log.deinit();
         const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
-        var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-        defer bindings.deinit();
         const sid = "20260102T030405-0123abcd";
         const core = try Core.init(testing.allocator, testing.io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
-            .bindings = &bindings,
             .base_prompt = "system",
             .registry = &made,
             .models = (&model)[0..1],
@@ -9670,13 +9557,10 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
         defer log.deinit();
         const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
-        var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-        defer bindings.deinit();
         const sid = "20260102T030405-0123abce";
         const core = try Core.init(testing.allocator, testing.io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
-            .bindings = &bindings,
             .base_prompt = "system",
             .registry = &made,
             .models = (&model)[0..1],
@@ -9757,13 +9641,10 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
         defer log.deinit();
         const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
-        var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-        defer bindings.deinit();
         const sid = "20260102T030405-0123abcf";
         const core = try Core.init(testing.allocator, testing.io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
-            .bindings = &bindings,
             .base_prompt = "system",
             .registry = &made,
             .models = (&model)[0..1],

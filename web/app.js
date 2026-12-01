@@ -812,7 +812,7 @@ function handle(message) {
   switch (message.method) {
     case "resync": clearTranscript(); break;
     case "subscription_end": clearTranscript(); subscribe(); break;
-    case "replay_start": case "replay_end": case "bindings": break;
+    case "replay_start": case "replay_end": break;
     case "reply_start": replyTime = params.time; seen(replyTime); break;
     case "user_message": user(params.text, params.time); break;
     case "queued_prompt": queued.push(params); renderQueue(); break;

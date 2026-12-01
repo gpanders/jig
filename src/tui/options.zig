@@ -60,6 +60,82 @@ pub const Options = struct {
     editor: ?Editor = default_editor,
     /// Syntax highlighting grammar search paths and token styles.
     syntax: Syntax = .{},
+    /// Key bindings, oldest first (newer bindings take precedence).
+    keys: []const KeyBinding = &default_keys,
+    /// Named key modes keyed by mode name.
+    modes: Modes = .{},
+};
+
+/// One key binding entry in `options.keys`.
+pub const KeyBinding = struct {
+    /// Key or key sequence spelling, optionally prefixed with `mode/`.
+    key: []const u8 = "",
+    /// Action name (such as `"tui:quit"` or `"interrupt"`), or null to block the key.
+    action: ?[]const u8 = null,
+    /// Optional action arguments encoded as JSON (empty when absent).
+    args: []const u8 = "",
+
+    pub fn jsonStringify(self: KeyBinding, jws: anytype) !void {
+        try jws.beginObject();
+        try jws.objectField("key");
+        try jws.write(self.key);
+        if (self.action) |action| {
+            try jws.objectField("action");
+            try jws.write(action);
+        }
+        if (self.args.len > 0) {
+            try jws.objectField("args");
+            try jws.beginWriteRaw();
+            try jws.writer.writeAll(self.args);
+            jws.endWriteRaw();
+        }
+        try jws.endObject();
+    }
+};
+
+/// Configuration for one named key mode.
+pub const Mode = struct {
+    name: []const u8,
+    exclusive: bool = false,
+};
+
+/// Map of mode names to mode settings, serialized as a JSON object.
+pub const Modes = struct {
+    items: []const Mode = &.{},
+
+    pub fn jsonStringify(self: Modes, jws: anytype) !void {
+        try jws.beginObject();
+        for (self.items) |mode| {
+            try jws.objectField(mode.name);
+            try jws.write(.{ .exclusive = mode.exclusive });
+        }
+        try jws.endObject();
+    }
+};
+
+/// Default TUI key bindings, oldest first (newer bindings take precedence).
+pub const default_keys = [_]KeyBinding{
+    .{ .key = "ctrl+c", .action = "tui:quit" },
+    .{ .key = "ctrl+c", .action = "tui:clear_prompt" },
+    .{ .key = "enter", .action = "tui:submit" },
+    .{ .key = "shift+enter", .action = "tui:newline" },
+    .{ .key = "alt+enter", .action = "tui:newline" },
+    .{ .key = "pageup", .action = "tui:page_up" },
+    .{ .key = "pagedown", .action = "tui:page_down" },
+    .{ .key = "ctrl+l", .action = "tui:pick_model" },
+    .{ .key = "ctrl+o", .action = "tui:cycle_tools" },
+    .{ .key = "shift+tab", .action = "tui:cycle_thinking" },
+    .{ .key = "ctrl+p", .action = "tui:cycle_model" },
+    .{ .key = "ctrl+t", .action = "tui:cycle_level" },
+    .{ .key = "ctrl+shift+p", .action = "tui:command_palette" },
+    .{ .key = "ctrl+shift+r", .action = "tui:restart" },
+    .{ .key = "ctrl+z", .action = "tui:suspend" },
+    .{ .key = "ctrl+y", .action = "tui:copy_to_prompt" },
+    .{ .key = "ctrl+c", .action = "interrupt" },
+    .{ .key = "esc", .action = "interrupt" },
+    .{ .key = "alt+up", .action = "recall" },
+    .{ .key = "alt+x", .action = "bash.stop" },
+    .{ .key = "alt+b", .action = "bash.background" },
 };
 
 /// Terminal color: a 0-255 palette index or an RGB hex color `#rrggbb`.
@@ -261,6 +337,20 @@ pub fn read(arena: std.mem.Allocator, json: []const u8, problem: *[]const u8) er
     return options;
 }
 
+fn fieldPath(arena: std.mem.Allocator, path: []const u8, field: []const u8) error{OutOfMemory}![]const u8 {
+    return if (path.len == 0) field else arena.print("{s}.{s}", .{ path, field });
+}
+
+fn badAt(
+    gpa: std.mem.Allocator,
+    slot: *[]const u8,
+    where: []const u8,
+    comptime what: []const u8, // ziglint-ignore: Z023
+) error{ Invalid, OutOfMemory } {
+    slot.* = try gpa.print("{s} must be {s}", .{ if (where.len == 0) "the options" else where, what });
+    return error.Invalid;
+}
+
 fn readInto(
     comptime T: type,
     arena: std.mem.Allocator,
@@ -270,15 +360,7 @@ fn readInto(
     problem: *[]const u8,
 ) error{ Invalid, OutOfMemory }!void {
     const bad = struct {
-        fn at(
-            gpa: std.mem.Allocator,
-            slot: *[]const u8,
-            where: []const u8,
-            comptime what: []const u8, // ziglint-ignore: Z023
-        ) error{ Invalid, OutOfMemory } {
-            slot.* = try gpa.print("{s} must be {s}", .{ if (where.len == 0) "the options" else where, what });
-            return error.Invalid;
-        }
+        const at = badAt;
     };
     switch (T) {
         Mark => {
@@ -299,6 +381,8 @@ fn readInto(
             }
             out.* = .{ .segments = segments };
         },
+        KeyBinding => out.* = try readKeyBinding(arena, value, problem, path),
+        Modes => out.* = try readModes(arena, value, problem, path),
         SyntaxColor => {
             out.* = parseColor(value) orelse
                 return bad.at(arena, problem, path, "a color index from 0 to 255 or a hex color such as \"#ff00aa\"");
@@ -351,6 +435,75 @@ fn readInto(
             else => comptime unreachable,
         },
     }
+}
+
+fn readKeyBinding(
+    arena: std.mem.Allocator,
+    value: std.json.Value,
+    problem: *[]const u8,
+    path: []const u8,
+) error{ Invalid, OutOfMemory }!KeyBinding {
+    const obj = switch (value) {
+        .object => |obj| obj,
+        else => return badAt(arena, problem, path, "a table { key, action?, args? }"),
+    };
+    const key_val = obj.get("key") orelse
+        return badAt(arena, problem, path, "a table with a string key field");
+    const key_text = switch (key_val) {
+        .string => |s| try arena.dupe(u8, s),
+        else => return badAt(arena, problem, try fieldPath(arena, path, "key"), "a string"),
+    };
+    const action: ?[]const u8 = if (obj.get("action")) |act| switch (act) {
+        .null => null,
+        .string => |s| if (s.len > 0) try arena.dupe(u8, s) else null,
+        else => return badAt(arena, problem, try fieldPath(arena, path, "action"), "a string or nil"),
+    } else null;
+    const args: []const u8 = if (obj.get("args")) |raw| switch (raw) {
+        .null => "",
+        .object => try std.json.Stringify.valueAlloc(arena, raw, .{}),
+        else => return badAt(arena, problem, try fieldPath(arena, path, "args"), "a table"),
+    } else "";
+    return .{ .key = key_text, .action = action, .args = args };
+}
+
+fn readModes(
+    arena: std.mem.Allocator,
+    value: std.json.Value,
+    problem: *[]const u8,
+    path: []const u8,
+) error{ Invalid, OutOfMemory }!Modes {
+    const obj = switch (value) {
+        .object => |obj| obj,
+        // Lua serializes an empty table `{}` as `[]` in JSON.
+        .array => |arr| if (arr.items.len == 0) return .{} else return badAt(arena, problem, path, "a table"),
+        else => return badAt(arena, problem, path, "a table"),
+    };
+    const items = try arena.alloc(Mode, obj.count());
+    var idx: usize = 0;
+    var it = obj.iterator();
+    while (it.next()) |kv| {
+        const cfg = switch (kv.value_ptr.*) {
+            .object => |m| m,
+            .array => |arr| if (arr.items.len == 0) {
+                items[idx] = .{ .name = try arena.dupe(u8, kv.key_ptr.*), .exclusive = false };
+                idx += 1;
+                continue;
+            } else return badAt(arena, problem, try fieldPath(arena, path, kv.key_ptr.*), "a table"),
+            else => return badAt(arena, problem, try fieldPath(arena, path, kv.key_ptr.*), "a table"),
+        };
+        const exclusive = if (cfg.get("exclusive")) |v| switch (v) {
+            .bool => |b| b,
+            else => return badAt(
+                arena,
+                problem,
+                try fieldPath(arena, try fieldPath(arena, path, kv.key_ptr.*), "exclusive"),
+                "a boolean",
+            ),
+        } else false;
+        items[idx] = .{ .name = try arena.dupe(u8, kv.key_ptr.*), .exclusive = exclusive };
+        idx += 1;
+    }
+    return .{ .items = items };
 }
 
 fn parseColor(value: std.json.Value) ?SyntaxColor {
@@ -562,6 +715,7 @@ test "the Lua annotations name each option" {
         .{ Syntax, "jig.ui.TuiSyntax" },
         .{ SyntaxStyles, "jig.ui.TuiSyntaxStyles" },
         .{ SyntaxStyle, "jig.ui.TuiSyntaxStyle" },
+        .{ KeyBinding, "jig.ui.TuiKeyBinding" },
     }) |pair| {
         const start = std.mem.find(u8, annotations, "---@class " ++ pair[1] ++ " ") orelse
             std.mem.find(u8, annotations, "---@class " ++ pair[1] ++ "\n") orelse

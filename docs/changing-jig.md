@@ -29,7 +29,7 @@ Run `jig docs <text>` to search the installed documentation for an option or fun
 If `init.lua` raises an error on restart, Jig displays a notice with the file name and line number:
 
 ```text
-init.lua:7: jig.bind: cannot read the key ctrl+b>c
+init.lua:7: jig.action: name cannot be empty
 ```
 
 Statements executed before the error can still take effect. Fix the error and restart again. If a broken `init.lua` prevents Jig from starting, start without it:

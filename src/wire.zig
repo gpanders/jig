@@ -629,13 +629,6 @@ test "every message is one line and reads back as the same message" {
         .{ .selection = .{ .agent = "20260102T030405-0123abcd", .model = "kimi", .level = .off } },
         .{ .selection = .{ .agent = "call-1/call-2", .model = "plain", .level = null } },
         .{
-            .bindings = &.{
-                .{ .key = "ctrl+y", .action = "tui:copy_to_prompt", .args = "{\"as\":\"rendered\"}" },
-                .{ .key = "f5", .action = "compact" },
-            },
-        },
-        .{ .bindings = &.{} },
-        .{
             .actions = &.{
                 .{ .name = "bash.stop", .label = "stop" },
                 .{ .name = "interrupt", .label = "interrupt", .description = tricky },
@@ -738,8 +731,8 @@ test "every request is one line and reads back as the same request" {
             .name = "tui",
             .options = .{ .text = tricky_json },
             .actions = &.{
-                .{ .name = "suspend", .keys = &.{"ctrl+z"} },
-                .{ .name = tricky, .keys = &.{ "enter", "alt+enter" } },
+                .{ .name = "suspend" },
+                .{ .name = tricky },
                 .{ .name = "page_up" },
             },
             .accept = &.{ "application/vnd.jig.code+json", "text/x-diff" },

@@ -220,7 +220,6 @@ pub const Transcript = struct {
             .usage,
             .vars,
             .status,
-            .bindings,
             .actions,
             .dialog_open,
             .dialog_close,

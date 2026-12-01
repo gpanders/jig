@@ -49,7 +49,7 @@ functions: u32 = 0,
 /// not handled yet.
 deliveries: u32 = 0,
 calls: Calls = .{},
-/// Cached extension actions, refreshed at startup and on `.rebound`.
+/// Cached extension actions, refreshed at startup and on `.actions_changed`.
 custom_actions: []actions.Available = &.{},
 open_dialogs: Dialogs = .{},
 /// The activity that the last status reported.
@@ -1019,8 +1019,7 @@ pub fn main(core: *Core, root: *Session) void {
                 if (selected) |now| self.announce(agent, now);
                 self.checkModelAgain();
             },
-            .rebound => {
-                self.sendBindings();
+            .actions_changed => {
                 self.refreshCustomActions();
                 self.publish();
             },
@@ -1111,7 +1110,6 @@ fn resync(self: *Loop, serial: u32) void {
     defer self.clients.unfocus(before);
     self.send(.resync);
     self.greet(ui);
-    self.sendBindings();
     self.sendSession();
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
     self.announce(self.core.id, self.selection());
@@ -1438,40 +1436,6 @@ fn publish(self: *Loop) void {
 fn sendActions(self: *Loop) void {
     const copy = actions.copyList(self.core.gpa, self.core.available) catch return;
     self.send(.{ .actions = copy });
-}
-
-fn sendBindings(self: *Loop) void {
-    if (self.bindingsMessage()) |message| self.send(message);
-}
-
-/// The key bindings for the UI, or null when memory runs out.
-fn bindingsMessage(self: *Loop) ?protocol.Message {
-    const gpa = self.core.gpa;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const all = self.core.bindings.snapshot(arena) catch return null;
-    const list = gpa.alloc(protocol.Binding, all.len) catch return null;
-    var made: usize = 0;
-    for (all, list) |binding, *out| {
-        const key = actions.spell(gpa, binding.key) catch break;
-        const name = gpa.dupe(u8, binding.action) catch {
-            gpa.free(key);
-            break;
-        };
-        const args = gpa.dupe(u8, binding.args_json) catch {
-            gpa.free(key);
-            gpa.free(name);
-            break;
-        };
-        out.* = .{ .key = key, .action = name, .args = args };
-        made += 1;
-    }
-    if (made < list.len) {
-        (protocol.Message{ .bindings = list[0..made] }).deinit(gpa);
-        return null;
-    }
-    return .{ .bindings = list };
 }
 
 /// Runs the action `name` of the core with the arguments `args_json`,
@@ -1997,16 +1961,11 @@ fn sendEvents(self: *Loop) void {
     self.clients.unseen.clearRetainingCapacity();
 }
 
-/// Registers the default keys of the actions of the UI, replies to its
-/// attach with its options and the bindings, then attaches it. No-op if it
+/// Replies to a UI's attach with its options, then attaches it. No-op if it
 /// is no longer pending.
 fn finishAttach(self: *Loop, attached: Core.Attached) void {
     const gpa = self.core.gpa;
     const pending = self.clients.takeAttach(attached.seq) orelse return;
-    self.core.bindings.bindUi(attached.name, attached.actions) catch |err| switch (err) {
-        // The UI attaches without the default keys of its actions.
-        error.OutOfMemory => {},
-    };
     self.clients.uis.ensureUnusedCapacity(gpa, 1) catch {
         pending.deinit(gpa);
         pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .busy } } } }, .exempt);
@@ -2016,7 +1975,6 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
     reply.options = .{ .text = gpa.dupe(u8, attached.options) catch "" };
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = reply } };
     pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = outcome } }, .exempt);
-    if (self.bindingsMessage()) |bindings| pending.peer.send(bindings, .exempt);
     self.clients.uis.appendAssumeCapacity(.{ .peer = pending.peer, .accept = pending.accept });
     const before = self.clients.focus(pending.peer);
     defer self.clients.unfocus(before);

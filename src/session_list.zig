@@ -291,7 +291,6 @@ const testing = std.testing;
 const helpers = @import("testing.zig");
 const Journal = @import("Journal.zig");
 const Core = @import("agent/core.zig").Core;
-const actions = @import("ui/actions.zig");
 const Registry = @import("registry.zig").Registry;
 const remote = @import("remote.zig");
 
@@ -340,12 +339,9 @@ test "list merges saved sessions, live unrecorded cores, and older-core locks" {
 
     var builder: Registry.Builder = try .init(arena);
     const registry = builder.registry();
-    var bindings: actions.Bindings = try .init(testing.allocator, io);
-    defer bindings.deinit();
     const core = try Core.init(testing.allocator, io, .{
         .cwd = work,
         .session_id = live_id,
-        .bindings = &bindings,
         .environ = testing.environ,
         .providers = &.{},
         .base_prompt = "",

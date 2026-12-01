@@ -362,7 +362,6 @@ const testing = std.testing;
 const helpers = @import("testing.zig");
 const models = @import("models.zig");
 const Connection = @import("agent/connection.zig").Connection;
-const actions = @import("ui/actions.zig");
 
 const Requests = helpers.EventLog(Request);
 const Messages = helpers.EventLog(Message);
@@ -693,7 +692,6 @@ pub const TestPipe = struct {
 /// pipes. Do not move after `init`.
 pub const TestLink = struct {
     script: helpers.Scripted,
-    bindings: actions.Bindings,
     core: *Core,
     link: ?*Connection = null,
     to_core: TestPipe,
@@ -715,11 +713,9 @@ pub const TestLink = struct {
     pub fn init(self: *TestLink, steps: []const helpers.Scripted.Step) !void {
         const io = testing.io;
         self.script = .init(steps);
-        self.bindings = try .init(testing.allocator, io);
         self.core = try Core.init(testing.allocator, io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "fake", .provider = self.script.asProvider() }},
-            .bindings = &self.bindings,
             .registry = &.empty,
             .base_prompt = "system",
             .models = (&test_model)[0..1],
@@ -785,7 +781,6 @@ pub const TestLink = struct {
         self.hangUp() catch {};
         self.closeLink();
         self.core.deinit();
-        self.bindings.deinit();
         self.to_client.write.close(testing.io);
         // ziglint-ignore: Z026
         if (self.pumping) |*pumping| pumping.await(testing.io) catch {};
@@ -1017,7 +1012,7 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
     try link.pump(tui.sink());
 
     try tui.attach(link.client_end.sink());
-    try tui.awaitBindings();
+    try tui.awaitAttach();
     try tui.editor.insert("ping");
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     {

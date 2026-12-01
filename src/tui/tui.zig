@@ -7,7 +7,7 @@ const vxfw = vaxis.vxfw;
 const protocol = @import("../protocol.zig");
 const trace = @import("../trace.zig");
 const actions = @import("../ui/actions.zig");
-const keys = @import("../ui/keys.zig");
+const keys = @import("keys.zig");
 const ui_status = @import("../ui/status.zig");
 const models = @import("../models.zig");
 const chrome = @import("chrome.zig");
@@ -48,15 +48,19 @@ pub const Queue = vaxis.Queue(Event, 512);
 
 /// A key binding as the TUI matches it.
 const Bound = struct {
+    /// Original or canonical key spelling shown in hints and the command palette.
+    key_text: []const u8,
     codepoint: u21,
     mods: vaxis.Key.Modifiers,
-    action: []const u8,
+    /// Action name, or null to block the key.
+    action: ?[]const u8,
     /// Action arguments as JSON, or empty.
     args: []const u8,
 
-    fn of(binding: protocol.Binding) ?Bound {
+    fn of(binding: tui_options.KeyBinding) ?Bound {
         const key = keys.parse(binding.key) catch return null;
         return .{
+            .key_text = binding.key,
             .codepoint = switch (key.base) {
                 .char => |char| char,
                 .named => |named| codepointOf(named),
@@ -173,7 +177,7 @@ const tui_actions = [_]TuiActionSpec{
 const own_actions = blk: {
     var out: [tui_actions.len]actions.UiAction = undefined;
     for (tui_actions, &out) |spec, *dst| {
-        dst.* = .{ .name = spec.name, .keys = spec.keys };
+        dst.* = .{ .name = spec.name };
     }
     break :blk out;
 };
@@ -405,10 +409,8 @@ pub const Tui = struct {
     ended_notice: ?[]const u8 = null,
     /// Exit detail reported when the last core terminated.
     end_reason: ?[]const u8 = null,
-    /// The key bindings that the core sent last, oldest first.
+    /// Active key bindings, oldest first. Strings live in `options_arena` or static defaults.
     bindings: std.ArrayList(Bound) = .empty,
-    /// Owns the strings of `bindings`.
-    bindings_message: ?protocol.Message = null,
     /// The actions of the core that can run now, as the core sent them last.
     available: ?protocol.Message = null,
     /// The actions of the core that show as hints. Owned.
@@ -472,6 +474,10 @@ pub const Tui = struct {
             .pending = .initBuffer(&self.pending_buffer),
         };
         self.transcript.languages = &self.languages;
+        self.applyBindings(&tui_options.default_keys, false) catch |err| {
+            self.deinit();
+            return err;
+        };
         return self;
     }
 
@@ -616,7 +622,6 @@ pub const Tui = struct {
         self.clearAgentChoices();
         self.clearAgents();
         self.agents.deinit(self.gpa);
-        if (self.bindings_message) |message| message.deinit(self.gpa);
         if (self.available) |message| message.deinit(self.gpa);
         actions.freeList(self.gpa, self.hints);
         self.bindings.deinit(self.gpa);
@@ -1100,7 +1105,6 @@ pub const Tui = struct {
                             break;
                         };
                     },
-                    .bindings => |list| try self.setBindings(update, list),
                     .actions => {
                         if (self.available) |old| old.deinit(self.gpa);
                         self.available = update;
@@ -1170,7 +1174,6 @@ pub const Tui = struct {
                     .selection,
                     .models,
                     .usage,
-                    .bindings,
                     .actions,
                     .status,
                     .vars,
@@ -1773,6 +1776,8 @@ pub const Tui = struct {
         self.options = options;
         self.options_arena.deinit();
         self.options_arena = next_arena;
+        try self.applyBindings(self.options.keys, true);
+        _ = try self.showHints(.fresh);
     }
 
     fn notify(self: *Tui, text: []const u8) !void {
@@ -1890,20 +1895,49 @@ pub const Tui = struct {
         return null;
     }
 
-    /// Processes events until the core delivers its key bindings. Test helper.
-    pub fn awaitBindings(self: *Tui) !void {
-        while (self.bindings_message == null) {
+    /// Processes events until the core answers `attach`. Test helper.
+    pub fn awaitAttach(self: *Tui) !void {
+        while (!self.core_answered) {
             if (!try self.handle(try self.loop.queue.pop())) return error.Ended;
         }
     }
 
-    /// Stores key bindings from the core along with their backing message.
-    fn setBindings(self: *Tui, message: protocol.Message, list: []const protocol.Binding) !void {
+    fn isKnownUiAction(name: []const u8) bool {
+        for (tui_actions) |spec| {
+            if (std.mem.eql(u8, spec.name, name)) return true;
+        }
+        return false;
+    }
+
+    /// Parses and installs `list` as the active key bindings.
+    fn applyBindings(
+        self: *Tui,
+        list: []const tui_options.KeyBinding,
+        notify_errors: bool,
+    ) std.mem.Allocator.Error!void {
         self.bindings.clearRetainingCapacity();
         try self.bindings.ensureTotalCapacity(self.gpa, list.len);
-        for (list) |binding| if (Bound.of(binding)) |bound| self.bindings.appendAssumeCapacity(bound);
-        if (self.bindings_message) |old| old.deinit(self.gpa);
-        self.bindings_message = message;
+        for (list) |binding| {
+            const bound = Bound.of(binding) orelse {
+                if (notify_errors) {
+                    const msg = try self.gpa.print("the TUI cannot read the key {s}", .{binding.key});
+                    defer self.gpa.free(msg);
+                    try self.notify(msg);
+                }
+                continue;
+            };
+            if (bound.action) |action_name| if (ownAction(action_name)) |wanted| {
+                if (!isKnownUiAction(wanted)) {
+                    if (notify_errors) {
+                        const msg = try self.gpa.print("the TUI has no action {s}", .{wanted});
+                        defer self.gpa.free(msg);
+                        try self.notify(msg);
+                    }
+                    continue;
+                }
+            };
+            self.bindings.appendAssumeCapacity(bound);
+        }
     }
 
     /// Whether the core said that the action `name` can run now.
@@ -1918,8 +1952,6 @@ pub const Tui = struct {
     /// Routes `key` to the newest active matching binding, or to the editor if
     /// none matches.
     fn pressKey(self: *Tui, key: vaxis.Key) !KeyResult {
-        // Before the core sent its bindings, a way out.
-        if (self.bindings_message == null and key.matches('c', .{ .ctrl = true })) return .quit;
         // A dialog gets the key first, and a key it has no use for never reaches the editor.
         const outcome = try self.dialogs.handleKey(key);
         switch (outcome) {
@@ -1941,14 +1973,15 @@ pub const Tui = struct {
             index -= 1;
             const bound = self.bindings.items[index];
             if (!key.matches(bound.codepoint, bound.mods)) continue;
-            if (ownAction(bound.action)) |name| {
+            const action_name = bound.action orelse return .handled;
+            if (ownAction(action_name)) |name| {
                 const result = try self.runUiAction(name, bound.args);
                 if (result == .passed) continue;
                 return result;
             }
             if (dialog_open) continue;
-            if (!self.canRun(bound.action)) continue;
-            try self.runCoreAction(bound.action, bound.args);
+            if (!self.canRun(action_name)) continue;
+            try self.runCoreAction(action_name, bound.args);
             return .handled;
         }
         if (outcome == .none) _ = try self.editor.handleKey(key, self.width);
@@ -2134,12 +2167,12 @@ pub const Tui = struct {
     }
 
     fn keyForAction(self: *const Tui, action_name: []const u8) ?[]const u8 {
-        const message = self.bindings_message orelse return null;
-        var index = message.bindings.len;
+        var index = self.bindings.items.len;
         while (index > 0) {
             index -= 1;
-            const binding = message.bindings[index];
-            if (std.mem.eql(u8, binding.action, action_name)) return binding.key;
+            const binding = self.bindings.items[index];
+            const name = binding.action orelse continue;
+            if (std.mem.eql(u8, name, action_name)) return binding.key_text;
         }
         return null;
     }
@@ -3047,7 +3080,6 @@ const Harness = struct {
         try self.tui.attach(self.sent.sink());
         try self.respond(.{ .attach = .{ .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } } });
         try self.respond(.ok);
-        try self.apply(try defaultBindings());
     }
 
     fn startRun(self: *Harness) !void {
@@ -3083,6 +3115,26 @@ const Harness = struct {
 
     fn apply(self: *Harness, message: protocol.Message) !void {
         try testing.expect(try self.tui.handle(.{ .core = message }));
+    }
+
+    fn setKeys(self: *Harness, list: []const tui_options.KeyBinding) !void {
+        const json = try std.json.Stringify.valueAlloc(testing.allocator, .{ .keys = list }, .{});
+        defer testing.allocator.free(json);
+        try self.tui.useOptions(json);
+    }
+
+    fn withKey(self: *Harness, oldest: bool, key_text: []const u8, action: ?[]const u8, args: []const u8) !void {
+        const defaults = tui_options.default_keys;
+        var list: [defaults.len + 1]tui_options.KeyBinding = undefined;
+        const extra: tui_options.KeyBinding = .{ .key = key_text, .action = action, .args = args };
+        if (oldest) {
+            list[0] = extra;
+            @memcpy(list[1..], &defaults);
+        } else {
+            @memcpy(list[0..defaults.len], &defaults);
+            list[defaults.len] = extra;
+        }
+        try self.setKeys(&list);
     }
 
     fn setOptions(self: *Harness, json: []const u8) !void {
@@ -3143,22 +3195,6 @@ const Harness = struct {
 
 fn dupe(text: []const u8) ![]const u8 {
     return testing.allocator.dupe(u8, text);
-}
-
-/// The bindings that the core sends after the TUI attaches: the default
-/// keys of the TUI, then the defaults of the core.
-fn defaultBindings() !protocol.Message {
-    var list: std.ArrayList(protocol.Binding) = .empty;
-    for (own_actions) |action| {
-        for (action.keys) |key| {
-            const name = try testing.allocator.print("tui:{s}", .{action.name});
-            try list.append(testing.allocator, .{ .key = try dupe(key), .action = name });
-        }
-    }
-    for (actions.defaults) |entry| {
-        try list.append(testing.allocator, .{ .key = try dupe(entry[0]), .action = try dupe(entry[1]) });
-    }
-    return .{ .bindings = try list.toOwnedSlice(testing.allocator) };
 }
 
 fn ctrl(codepoint: u21) Event {
@@ -3245,12 +3281,12 @@ test "core bindings replace prior ones and the newest that can run sends its act
     defer harness.deinit();
     const tui = harness.tui;
 
-    const list = try testing.allocator.alloc(protocol.Binding, 4);
-    list[0] = .{ .key = try dupe("ctrl+g"), .action = try dupe("tui:pick_model") };
-    list[1] = .{ .key = try dupe("ctrl+g"), .action = try dupe("mine.go") };
-    list[2] = .{ .key = try dupe("f5"), .action = try dupe("mine.go"), .args = try dupe("{\"n\":1}") };
-    list[3] = .{ .key = try dupe("ctrl+k"), .action = try dupe("mine.go") };
-    try harness.apply(.{ .bindings = list });
+    try harness.setKeys(&.{
+        .{ .key = "ctrl+g", .action = "tui:pick_model" },
+        .{ .key = "ctrl+g", .action = "mine.go" },
+        .{ .key = "f5", .action = "mine.go", .args = "{\"n\":1}" },
+        .{ .key = "ctrl+k", .action = "mine.go" },
+    });
 
     // ctrl+c is bound no more, so it goes to the editor.
     try tui.editor.insert("x");
@@ -3362,7 +3398,7 @@ test "open modal dialogs block global bindings except allowlisted TUI actions" {
     const tui = harness.tui;
     try appendTool(tui);
 
-    try harness.apply(try withBinding(false, "ctrl+g", "", ""));
+    try harness.withKey(false, "ctrl+g", "mine.go", "");
     try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .input = .{ .value = "x" } } }));
 
     // Global Lua binding and restart are blocked while the dialog is open.
@@ -3372,7 +3408,7 @@ test "open modal dialogs block global bindings except allowlisted TUI actions" {
     try testing.expectEqual(0, harness.sent.count(.restart));
 
     // Quit on an unbound-by-dialog key is also blocked while a dialog is open.
-    try harness.apply(try withBinding(false, "ctrl+q", "tui:quit", ""));
+    try harness.withKey(false, "ctrl+q", "tui:quit", "");
     try testing.expect(try tui.handle(ctrl('q')));
 
     // Allowlisted view inspection and suspend actions still work.
@@ -4019,11 +4055,7 @@ test "without rows from the core, the footer and the editor borders show the ses
         .cwd = try dupe("/home/u/src"),
         .models = choices,
     } } });
-    var bindings = try defaultBindings();
-    bindings.bindings = try testing.allocator.realloc(@constCast(bindings.bindings), bindings.bindings.len + 1);
-    const last = bindings.bindings.len - 1;
-    @constCast(bindings.bindings)[last] = .{ .key = try dupe("ctrl+g"), .action = try dupe("git.status") };
-    try harness.apply(bindings);
+    try harness.withKey(false, "ctrl+g", "git.status", "");
 
     try expectChrome(arena, harness.tui, &.{ &.{"~/src"}, &.{ "", "fake/model" } }, &.{ "", "" });
 
@@ -4120,9 +4152,9 @@ test "toggle_timestamps flips the timestamps, which start at the timestamps opti
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
-    const list = try testing.allocator.alloc(protocol.Binding, 1);
-    list[0] = .{ .key = try dupe("f1"), .action = try dupe("tui:toggle_timestamps") };
-    try harness.apply(.{ .bindings = list });
+    try harness.setKeys(&.{
+        .{ .key = "f1", .action = "tui:toggle_timestamps" },
+    });
 
     try testing.expect(!tui.view.timestamps);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f1 } }));
@@ -4152,19 +4184,11 @@ test "set_view sets the thinking and tools display, also while a dialog is open"
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
-    const list = try testing.allocator.alloc(protocol.Binding, 3);
-    list[0] = .{
-        .key = try dupe("f1"),
-        .action = try dupe("tui:set_view"),
-        .args = try dupe("{\"tools\":\"expanded\"}"),
-    };
-    list[1] = .{
-        .key = try dupe("f2"),
-        .action = try dupe("tui:set_view"),
-        .args = try dupe("{\"thinking\":\"collapsed\",\"tools\":\"collapsed\"}"),
-    };
-    list[2] = .{ .key = try dupe("f3"), .action = try dupe("tui:set_view"), .args = try dupe("{\"tools\":\"open\"}") };
-    try harness.apply(.{ .bindings = list });
+    try harness.setKeys(&.{
+        .{ .key = "f1", .action = "tui:set_view", .args = "{\"tools\":\"expanded\"}" },
+        .{ .key = "f2", .action = "tui:set_view", .args = "{\"thinking\":\"collapsed\",\"tools\":\"collapsed\"}" },
+        .{ .key = "f3", .action = "tui:set_view", .args = "{\"tools\":\"open\"}" },
+    });
 
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f1 } }));
     try testing.expectEqual(.expanded, tui.transcript.tools);
@@ -4536,14 +4560,12 @@ test "TUI attaches with default options and renders with core-returned options" 
         try std.json.Stringify.valueAlloc(tui.look_arena.allocator(), tui_options.Options{}, .{}),
         attach.options.text,
     );
-    // Oldest first, so that clear_prompt on the same key comes before quit.
     try testing.expectEqualStrings("quit", attach.actions[0].name);
     try testing.expectEqualStrings("clear_prompt", attach.actions[1].name);
-    try testing.expectEqualStrings("ctrl+c", attach.actions[1].keys[0]);
-    const suspends = for (attach.actions) |action| {
-        if (std.mem.eql(u8, action.name, "suspend")) break action;
-    } else return error.TestUnexpectedResult;
-    try testing.expectEqualStrings("ctrl+z", suspends.keys[0]);
+    const has_suspend = for (attach.actions) |action| {
+        if (std.mem.eql(u8, action.name, "suspend")) break true;
+    } else false;
+    try testing.expect(has_suspend);
 
     try tui.attach(harness.sent.sink());
     try harness.respond(
@@ -5374,26 +5396,6 @@ test "tool action key triggers action when offered and goes to editor otherwise"
     try testing.expectEqual(@as(usize, 0), harness.tui.transcript.items.items.len);
 }
 
-/// The default bindings with one more, the oldest or the newest.
-fn withBinding(oldest: bool, key: []const u8, action: []const u8, args: []const u8) !protocol.Message {
-    const defaults = (try defaultBindings()).bindings;
-    defer testing.allocator.free(defaults);
-    const list = try testing.allocator.alloc(protocol.Binding, defaults.len + 1);
-    const extra: protocol.Binding = .{
-        .key = try dupe(key),
-        .action = try dupe(action),
-        .args = try dupe(args),
-    };
-    if (oldest) {
-        list[0] = extra;
-        @memcpy(list[1..], defaults);
-    } else {
-        @memcpy(list[0..defaults.len], defaults);
-        list[defaults.len] = extra;
-    }
-    return .{ .bindings = list };
-}
-
 /// Shows a reply of two paragraphs and selects both.
 fn selectReply(tui: *Tui, screen: *Fixture) !void {
     const md = "First **bold** line\r\n\r\nSecond `code` line";
@@ -5447,7 +5449,7 @@ test "copy_to_prompt passes the key to an older binding without a selection" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
-    try harness.apply(try withBinding(true, "ctrl+y", "recall", ""));
+    try harness.withKey(true, "ctrl+y", "recall", "");
     try harness.allow(&.{"recall"});
     var screen: Fixture = undefined;
     try screen.init(14, 50);
@@ -5490,7 +5492,7 @@ test "copy_to_prompt with as rendered quotes the text as displayed" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
-    try harness.apply(try withBinding(false, "ctrl+y", "tui:copy_to_prompt", "{\"as\":\"rendered\"}"));
+    try harness.withKey(false, "ctrl+y", "tui:copy_to_prompt", "{\"as\":\"rendered\"}");
     var screen: Fixture = undefined;
     try screen.init(14, 50);
     defer screen.deinit();
@@ -5504,7 +5506,7 @@ test "copy_to_prompt with unknown arguments says so" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
-    try harness.apply(try withBinding(false, "ctrl+y", "tui:copy_to_prompt", "{\"as\":\"renderd\"}"));
+    try harness.withKey(false, "ctrl+y", "tui:copy_to_prompt", "{\"as\":\"renderd\"}");
     var screen: Fixture = undefined;
     try screen.init(14, 50);
     defer screen.deinit();
@@ -5566,4 +5568,23 @@ test "useOptions updates syntax styles and reloads grammar directories" {
     try testing.expect(kw.bold);
     const ranges = try tui.languages.highlight(arena, "lua", "return 1");
     try testing.expect(ranges.len > 0);
+}
+
+test "useOptions reports invalid keys and unknown TUI actions as notices" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try harness.setKeys(&.{
+        .{ .key = "not-a-key", .action = "tui:quit" },
+        .{ .key = "f1", .action = "tui:fly" },
+        .{ .key = "f2", .action = "tui:toggle_timestamps" },
+    });
+    try testing.expectEqual(@as(usize, 2), tui.transcript.items.items.len);
+    try testing.expectEqualStrings("the TUI cannot read the key not-a-key", tui.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings("the TUI has no action fly", tui.transcript.items.items[1].notice.text);
+    // Valid entries still apply.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f2 } }));
+    try testing.expect(tui.view.timestamps);
 }

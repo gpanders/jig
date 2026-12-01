@@ -321,15 +321,12 @@ fn loadSettings(
     };
 
     var builder: Registry.Builder = try .init(arena);
-    var bindings: actions.Bindings = try .init(gpa, io);
-    defer bindings.deinit();
 
     const lua_host = try extension.Host.create(gpa, io, &builder, .{});
     defer lua_host.destroy();
 
     lua_host.cwd = cwd;
     lua_host.environ = env;
-    lua_host.bindings = &bindings;
 
     const modules_dir: ?[]const u8 = config.modulesDir(arena, env) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1139,14 +1136,11 @@ pub fn main(init: std.process.Init) !void {
     var builder: Registry.Builder = try .init(arena);
     var agent_kinds: tools.agent.Agents = .{};
     try builder.register(agent_kinds.tool());
-    var bindings: actions.Bindings = try .init(gpa, io);
-    defer bindings.deinit();
     var host: ?*extension.Host = null;
     defer if (host) |lua_host| lua_host.destroy();
     if (init_source) |source| {
         const lua_host = try extension.Host.create(gpa, io, &builder, .{});
         host = lua_host;
-        lua_host.bindings = &bindings;
         lua_host.cwd = cwd;
         lua_host.environ = init.environ_map;
         const modules_dir: ?[]const u8 = config.modulesDir(arena, init.environ_map) catch |err| switch (err) {
@@ -1457,7 +1451,6 @@ pub fn main(init: std.process.Init) !void {
         .providers = table.items,
         .registry = &registry,
         .host = host,
-        .bindings = &bindings,
         .shim_set = shim_set,
         .runtime = runtime,
         .stdio = flags.stdio,
@@ -2093,7 +2086,6 @@ const CoreSetup = struct {
     registry: *const Registry,
     /// The Lua of the user, when there is an `init.lua`.
     host: ?*extension.Host,
-    bindings: *actions.Bindings,
     /// The shims of the commands with command rules, when there are any.
     shim_set: ?*shims.Shims = null,
     /// The core's runtime directory, where it listens for UIs and shims.
@@ -2161,7 +2153,6 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .restart = options.replacer.hook(),
         .problems = options.problems,
         .events = options.events,
-        .bindings = options.bindings,
         .vars = if (options.host) |host| &host.vars else null,
         .caller = if (options.host) |host| host.caller() else null,
         .compaction = options.compaction,
@@ -3207,7 +3198,7 @@ test {
     _ = @import("library.zig");
     _ = @import("tui/spinner.zig");
     _ = @import("ui/status.zig");
-    _ = @import("ui/keys.zig");
+    _ = @import("tui/keys.zig");
     _ = @import("ui/actions.zig");
     _ = @import("ui/Vars.zig");
     _ = @import("ui/dialog.zig");
@@ -3705,12 +3696,9 @@ test "fetched catalog updates running agent and caches copy for next start" {
 
     var script: helpers.Scripted = .init(&.{});
     defer script.deinit();
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
     const core = try Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = "mock", .provider = script.asProvider() }},
-        .bindings = &bindings,
         .registry = &.empty,
         .base_prompt = "",
         .models = loaded.models,
@@ -3749,7 +3737,6 @@ const CatalogTest = struct {
     loaded: config.Config,
     script: helpers.Scripted,
     log: helpers.EventLog(protocol.Message),
-    bindings: actions.Bindings,
     core: *Core,
     link: *Connection = undefined,
 
@@ -3788,11 +3775,9 @@ const CatalogTest = struct {
         try self.catalogs.addPending(arena, &self.loaded, name);
         self.script = .init(&.{});
         self.log = .{ .skip = helpers.isState };
-        self.bindings = try .init(testing.allocator, testing.io);
         self.core = try Core.init(testing.allocator, testing.io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "mock", .provider = self.script.asProvider() }},
-            .bindings = &self.bindings,
             .registry = &.empty,
             .base_prompt = "",
             .models = self.loaded.models,
@@ -3808,7 +3793,6 @@ const CatalogTest = struct {
     fn deinit(self: *CatalogTest) void {
         self.link.close();
         self.core.deinit();
-        self.bindings.deinit();
         self.log.deinit();
         self.script.deinit();
         self.catalogs.deinit();
@@ -3948,12 +3932,9 @@ test "catalog refresh waits for async auth command and clears pending wait on au
 
         var script: helpers.Scripted = .init(&.{});
         defer script.deinit();
-        var bindings = try actions.Bindings.init(testing.allocator, testing.io);
-        defer bindings.deinit();
         const core = try Core.init(testing.allocator, testing.io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "mock", .provider = script.asProvider() }},
-            .bindings = &bindings,
             .registry = &.empty,
             .base_prompt = "",
             .models = loaded.models,
@@ -4029,12 +4010,9 @@ test "catalog refresh waits for async auth command and clears pending wait on au
 
         var script: helpers.Scripted = .init(&.{});
         defer script.deinit();
-        var bindings = try actions.Bindings.init(testing.allocator, testing.io);
-        defer bindings.deinit();
         const core = try Core.init(testing.allocator, testing.io, .{
             .environ = .empty,
             .providers = &.{.{ .name = "mock", .provider = script.asProvider() }},
-            .bindings = &bindings,
             .registry = &.empty,
             .base_prompt = "",
             .models = loaded.models,
@@ -4126,12 +4104,9 @@ test "the tools prompt shows its tool calls as one done group and then the answe
     defer dir.deinit();
 
     var fake: providers.fake.Fake = .{ .io = testing.io, .cwd = dir.root };
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
     const core = try Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = config.fake_provider, .provider = fake.asProvider() }},
-        .bindings = &bindings,
         .registry = &dir.registry,
         .base_prompt = "system",
         .models = (&fake_model)[0..1],
@@ -4147,7 +4122,7 @@ test "the tools prompt shows its tool calls as one done group and then the answe
     defer link.close();
     try ui.attach(link.requests().mayBlock());
     defer ui.detach();
-    try ui.awaitBindings();
+    try ui.awaitAttach();
 
     try ui.editor.insert("tools");
     try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
@@ -4209,7 +4184,7 @@ fn shownRows(arena: std.mem.Allocator, core: *Core, prompt: ?[]const u8) ![]cons
     try ui.attach(link.requests().mayBlock());
     defer ui.detach();
     if (prompt) |text| {
-        try ui.awaitBindings();
+        try ui.awaitAttach();
         try ui.editor.insert(text);
         try testing.expect(try ui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     }
@@ -4252,12 +4227,9 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
     const id = "20260102T030405-0123abcd";
 
     var fake: providers.fake.Fake = .{ .io = testing.io, .cwd = dir.root };
-    var bindings: actions.Bindings = try .init(testing.allocator, testing.io);
-    defer bindings.deinit();
     var options: Core.Options = .{
         .environ = .empty,
         .providers = &.{.{ .name = config.fake_provider, .provider = fake.asProvider() }},
-        .bindings = &bindings,
         .registry = &.empty,
         .base_prompt = "system",
         .models = (&fake_model)[0..1],
@@ -4415,14 +4387,13 @@ test "resolveShims collects resolved executable paths for shimmed commands and s
     try testing.expectEqual(@as(usize, 2), problems.items.len);
 }
 
-test "loadSettings runs init.lua with jig.paths and jig.bind available" {
+test "loadSettings runs init.lua with jig.paths available" {
     var temp = try tools.TestDir.init();
     defer temp.deinit();
     const arena = temp.arena();
     const io = testing.io;
     _ = try temp.write("cfg/jig/init.lua",
         \\assert(type(jig.paths.config) == "string")
-        \\jig.bind("alt+x", "interrupt")
         \\jig.mcp["work"] = { url = "https://mcp.example.com/mcp" }
         \\jig.providers["acme"] = { url = "https://llm.example/${TENANT}/v1/" }
     );

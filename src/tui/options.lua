@@ -13,6 +13,8 @@
 ---@field footer jig.Segment[][]? Rows below the editor. Defaults to template rows for directory, usage, and model. Strings expand `$var` and conditional `(...)` groups.
 ---@field editor jig.ui.TuiEditor? Editor borders. Defaults to template rows for activity and action hints. Strings expand `$var` and conditional `(...)` groups.
 ---@field syntax jig.ui.TuiSyntax Syntax highlighting grammar directories and token styles.
+---@field keys jig.ui.TuiKeyBinding[] Key bindings, oldest first (newer bindings take precedence). Defaults are pre-populated.
+---@field modes table<string, jig.ui.TuiMode> Named key modes keyed by mode name.
 
 ---@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. Only `running` animates a spinner.
 ---@field user jig.Span User prompt.
@@ -50,6 +52,14 @@
 ---@field bold boolean?
 ---@field italic boolean?
 ---@field dim boolean?
+
+---@class jig.ui.TuiKeyBinding One key binding entry.
+---@field key string Key or sequence spelling (such as `"ctrl+g"` or `"ctrl+s>t"`), optionally prefixed with `mode/`.
+---@field action string? Action name (such as `"tui:quit"` or `"interrupt"`), or nil to block the key in its mode.
+---@field args table? Optional arguments passed to the action.
+
+---@class jig.ui.TuiMode Named key mode settings.
+---@field exclusive boolean? When true, unbound keys do not fall through to outside bindings or the editor.
 
 ---@class jig.ui.TuiAttrs: jig.Attrs
 ---@field spinner? number Seconds from `0.05` to `60`. The TUI shows each line of the text as a frame, and a new frame every `spinner` seconds.

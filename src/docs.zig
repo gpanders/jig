@@ -128,7 +128,7 @@ const Prefix = struct {
         );
         try tmp.dir.writeFile(
             testing.io,
-            .{ .sub_path = below_prefix ++ "/guide/keys.md", .data = "Bind a key with jig.bind.\n" },
+            .{ .sub_path = below_prefix ++ "/guide/keys.md", .data = "Register an action with jig.action.\n" },
         );
         try tmp.dir.writeFile(testing.io, .{ .sub_path = below_prefix ++ "/notes.txt", .data = "sandbox\n" });
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
@@ -201,8 +201,11 @@ test "jig docs prints the path, or the lines that hold the text in every page, w
     , .{root}), out.written());
 
     out.clearRetainingCapacity();
-    try testing.expectEqual(@as(u8, 0), try command(arena, testing.io, root, &.{"jig.bind"}, &out.writer, &err.writer));
-    try testing.expect(std.mem.endsWith(u8, out.written(), "/guide/keys.md:1: Bind a key with jig.bind.\n"));
+    try testing.expectEqual(
+        @as(u8, 0),
+        try command(arena, testing.io, root, &.{"jig.action"}, &out.writer, &err.writer),
+    );
+    try testing.expect(std.mem.endsWith(u8, out.written(), "/guide/keys.md:1: Register an action with jig.action.\n"));
 
     try testing.expectEqual(@as(u8, 1), try command(arena, testing.io, root, &.{"missing"}, &out.writer, &err.writer));
     try testing.expectEqualStrings("jig: no line of the docs holds \"missing\"\n", err.written());
