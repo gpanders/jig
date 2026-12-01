@@ -924,8 +924,7 @@ const Job = struct {
         var listener: ?Jobs.Ended = null;
         var seconds: f64 = 0;
         var final_status: Jobs.Status = undefined;
-        var inline_text: []const u8 = owned_text;
-        var truncated = false;
+        var preview: EventText = .{ .text = owned_text };
         {
             jobs.mutex.lockUncancelable(io);
             defer jobs.mutex.unlock(io);
@@ -934,10 +933,11 @@ const Job = struct {
                 jobs.sending += 1;
                 self.notifying = true;
                 if (owned_text.len == 0 and self.kept.items.len > 0) {
-                    const trimmed = std.mem.trim(u8, self.kept.items, &std.ascii.whitespace);
-                    const cap = @min(trimmed.len, max_event_result + 1);
-                    inline_text = event_arena.allocator().dupe(u8, trimmed[0..cap]) catch "";
-                    truncated = self.total > self.kept.items.len;
+                    const tail = tailPreview(self.kept.items, self.total);
+                    preview = .{
+                        .text = event_arena.allocator().dupe(u8, tail.text) catch "",
+                        .cut = tail.cut,
+                    };
                 }
             }
             self.ended = self.started.untilNow(io, .awake);
@@ -956,8 +956,7 @@ const Job = struct {
             self.label,
             final_status,
             seconds,
-            inline_text,
-            truncated,
+            preview,
             outcome.incomplete,
             outcome.command_event,
             outcome.event_header,
@@ -1014,6 +1013,34 @@ fn snapshotCall(io: Io, target: *CallState, ctx: tools.Context, args_json: []con
     target.ctx = copy;
 }
 
+const EventText = struct {
+    text: []const u8 = "",
+    cut: Cut = .none,
+
+    const Cut = enum { none, head, tail };
+};
+
+fn tailPreview(kept: []const u8, total: u64) EventText {
+    const trimmed = std.mem.trim(u8, kept, &std.ascii.whitespace);
+    if (trimmed.len == 0) return .{};
+    const dropped = total > kept.len;
+    if (!dropped and trimmed.len <= max_event_result) {
+        return .{ .text = trimmed, .cut = .none };
+    }
+    var start = trimmed.len -| max_event_result;
+    const utf8_start = start;
+    while (start < trimmed.len and start - utf8_start < 3 and trimmed[start] & 0xC0 == 0x80) {
+        start += 1;
+    }
+    const at_line_start = start > 0 and trimmed[start - 1] == '\n';
+    if (!at_line_start) {
+        if (std.mem.findScalarPos(u8, trimmed, start, '\n')) |nl| {
+            if (nl + 1 < trimmed.len) start = nl + 1;
+        }
+    }
+    return .{ .text = trimmed[start..], .cut = .head };
+}
+
 fn formatEvent(
     arena: Allocator,
     id: u32,
@@ -1021,8 +1048,7 @@ fn formatEvent(
     label: []const u8,
     status: Jobs.Status,
     seconds: f64,
-    result_text: []const u8,
-    truncated: bool,
+    preview: EventText,
     incomplete: bool,
     command_event: bool,
     event_header: ?[]const u8,
@@ -1044,9 +1070,16 @@ fn formatEvent(
             .{ id, tool, verb, seconds },
         ) catch "job ended";
     };
-    const trimmed = std.mem.trim(u8, result_text, &std.ascii.whitespace);
+    if (preview.cut == .head) {
+        if (preview.text.len == 0) return arena.dupe(u8, header) catch "";
+        return arena.print(
+            "{s}\n\n[earlier output omitted; use job output to read more]\n\n{s}",
+            .{ header, preview.text },
+        ) catch "";
+    }
+    const trimmed = std.mem.trim(u8, preview.text, &std.ascii.whitespace);
     if (trimmed.len == 0) return arena.dupe(u8, header) catch "";
-    if (!truncated and trimmed.len <= max_event_result) {
+    if (preview.cut == .none and trimmed.len <= max_event_result) {
         return arena.print("{s}\n\n{s}", .{ header, trimmed }) catch "";
     }
     const cut = content.cut(trimmed, max_event_result);
@@ -1444,4 +1477,29 @@ test "per-agent job cap reaps oldest ended job and refuses when all are running"
     try testing.expect(std.mem.find(u8, stopped.text, "was stopped") != null);
 
     slow_gate.gate.set(testing.io);
+}
+
+test "tailPreview keeps the end of kept output on UTF-8 and line boundaries" {
+    const testing = std.testing;
+    // Short output with nothing dropped stays uncut.
+    const short = tailPreview("  alpha\nbeta\n", 13);
+    try testing.expectEqual(EventText.Cut.none, short.cut);
+    try testing.expectEqualStrings("alpha\nbeta", short.text);
+
+    // When earlier output was dropped from kept, starts at the next full line.
+    const dropped = tailPreview("partial\n  indented\nlast\n", 100);
+    try testing.expectEqual(EventText.Cut.head, dropped.cut);
+    try testing.expectEqualStrings("  indented\nlast", dropped.text);
+
+    // Single long line with multi-byte UTF-8 skips continuation bytes cleanly.
+    var utf8_line: [max_event_result + 10]u8 = undefined;
+    var pos: usize = 0;
+    while (pos + 2 <= utf8_line.len) : (pos += 2) {
+        utf8_line[pos] = 0xC3;
+        utf8_line[pos + 1] = 0xA9; // 'é'
+    }
+    const long_utf8 = tailPreview(utf8_line[0..pos], pos);
+    try testing.expectEqual(EventText.Cut.head, long_utf8.cut);
+    try testing.expect(long_utf8.text.len <= max_event_result);
+    try testing.expect(std.unicode.utf8ValidateSlice(long_utf8.text));
 }

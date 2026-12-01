@@ -2383,7 +2383,11 @@ test "background bash end events include short output inline and truncate long o
     _ = dir.call("bash", .{ .command = "echo short-bash-output", .cwd = dir.root, .background = true });
     _ = dir.call(
         "bash",
-        .{ .command = "head -c 3000 /dev/zero | tr '\\0' z", .cwd = dir.root, .background = true },
+        .{
+            .command = "awk 'BEGIN { for (i = 1; i <= 200; i++) printf \"line-%03d-zzzzzzzzzzzz\\n\", i }'",
+            .cwd = dir.root,
+            .background = true,
+        },
     );
     cap.done.waitUncancelable(testing.io);
 
@@ -2393,14 +2397,18 @@ test "background bash end events include short output inline and truncate long o
         if (std.mem.find(u8, line, "job 1 (`echo short-bash-output`) ended with exit code 0") != null) {
             saw_short = true;
             try testing.expect(std.mem.endsWith(u8, line, "\n\nshort-bash-output"));
-            try testing.expect(std.mem.find(u8, line, "output truncated") == null);
+            try testing.expect(std.mem.find(u8, line, "omitted") == null);
+            try testing.expect(std.mem.find(u8, line, "truncated") == null);
         }
         if (std.mem.find(u8, line, "job 2 (") != null) {
             saw_long = true;
-            try testing.expect(
-                std.mem.endsWith(u8, line, "\n\n[output truncated; use job output to read the rest]"),
-            );
-            try testing.expect(line.len < 2400);
+            const marker = "\n\n[earlier output omitted; use job output to read more]\n\n";
+            const pos = std.mem.find(u8, line, marker) orelse return error.TestUnexpectedResult;
+            const body = line[pos + marker.len ..];
+            try testing.expect(std.mem.startsWith(u8, body, "line-"));
+            try testing.expect(std.mem.endsWith(u8, body, "line-200-zzzzzzzzzzzz"));
+            try testing.expect(std.mem.find(u8, body, "line-001-") == null);
+            try testing.expect(body.len <= 2048);
         }
     }
     try testing.expect(saw_short);
@@ -2409,5 +2417,6 @@ test "background bash end events include short output inline and truncate long o
     // Full output of job 2 is still readable via `job output`.
     const full = dir.call("job", .{ .action = "output", .id = 2 });
     try testing.expect(!full.is_error);
-    try testing.expectEqual(@as(usize, 3000), std.mem.countScalar(u8, full.text, 'z'));
+    try testing.expect(std.mem.find(u8, full.text, "line-001-zzzzzzzzzzzz") != null);
+    try testing.expect(std.mem.find(u8, full.text, "line-200-zzzzzzzzzzzz") != null);
 }
