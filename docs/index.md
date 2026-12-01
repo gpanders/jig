@@ -9,7 +9,8 @@ Jig is a coding agent for the terminal. Configure Jig and add extensions in `~/.
 | [Tools and hooks](tools-and-hooks.md) | Custom tools, built-in tools, tool replacement, hooks, notices, usage, and JSON helpers. |
 | [Library](library.md) | Files, paths, commands, and hashes for extensions. |
 | [Keys and actions](keys.md) | Key bindings, key syntax, UI and core actions, and triggering actions from Lua. |
-| [User interface](ui.md) | Styled text, TUI options, footer, editor borders, and dialogs. |
+| [User interface](ui.md) | Styled text, UI options, and dialogs. |
+| [Terminal UI](tui.md) | TUI options, footer and editor templates, dialog keys, and syntax highlighting. |
 | [Sandbox](sandbox.md) | File access rules, environment filtering, network limits, and per-command policies. |
 | [Changing Jig with Jig](changing-jig.md) | Editing and verifying a configuration from a running session. |
 
