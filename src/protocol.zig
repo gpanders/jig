@@ -264,8 +264,8 @@ pub const Job = struct {
     status: ?Job.Status = null,
     /// Exit code or signal number when `status` is `.exited` or `.signal`.
     code: ?u32 = null,
-    /// Capped final result text once ended.
-    result: []const u8 = "",
+    /// Rendered final result body once ended.
+    result: Body = &.{},
     /// Unix milliseconds when the job ended, or null while running.
     ended_ms: ?i64 = null,
 
@@ -277,7 +277,7 @@ pub const Job = struct {
         gpa.free(self.call);
         gpa.free(self.tool);
         gpa.free(self.summary);
-        gpa.free(self.result);
+        ui_content.deinitBody(gpa, self.result);
     }
 };
 
@@ -549,7 +549,7 @@ pub const Message = union(enum) {
         id: []const u8,
         status: Job.Status,
         code: ?u32 = null,
-        result: []const u8 = "",
+        result: Body = &.{},
         ended_ms: i64,
     },
     /// A background job was removed from the job table (closed or reaped).
@@ -585,7 +585,7 @@ pub const Message = union(enum) {
             .job_start => |job| job.deinit(gpa),
             .job_end => |ended| {
                 gpa.free(ended.id);
-                gpa.free(ended.result);
+                ui_content.deinitBody(gpa, ended.result);
             },
             .job_output => |output| {
                 gpa.free(output.id);

@@ -704,7 +704,12 @@ test "every message is one line and reads back as the same message" {
             .id = "s/1",
             .status = .exited,
             .code = 0,
-            .result = "ok",
+            .result = &.{.{
+                .bundle = .{ .entries = &.{
+                    .{ .mime = "text/plain", .value = .{ .text = "ok" } },
+                    .{ .mime = "text/markdown", .value = .{ .text = "**ok**" } },
+                } },
+            }},
             .ended_ms = 1_700_000_002_000,
         } },
         .{ .job_remove = "s/1" },

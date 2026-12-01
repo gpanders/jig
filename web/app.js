@@ -698,9 +698,8 @@ function applyJobToTool(job) {
     tool.mark.className = `mark ${failed ? "failed" : "done"}`;
     tool.state = failed ? "failed" : "done";
     tool.result.textContent = jobStatusText(job.status, job.code);
-    if (!tool.outputText && job.result) {
-      tool.outputText = job.result;
-      tool.output.textContent = job.result;
+    if (!tool.outputText && job.result?.length) {
+      tool.output.replaceChildren(renderBody(job.result));
     }
   }
   if (tool.group) renderGroup(tool.group);
@@ -1065,7 +1064,7 @@ function handle(message) {
       if (job) {
         job.status = params.status;
         job.code = params.code ?? null;
-        job.result = params.result ?? "";
+        job.result = params.result ?? [];
         job.ended_ms = params.ended_ms;
         applyJobToTool(job);
         renderJobs();

@@ -2462,7 +2462,7 @@ pub const Tui = struct {
         defer self.gpa.free(ended.id);
         for (self.jobs.items) |*job| {
             if (!std.mem.eql(u8, job.id, ended.id)) continue;
-            self.gpa.free(job.result);
+            content.deinitBody(self.gpa, job.result);
             job.status = ended.status;
             job.code = ended.code;
             job.result = ended.result;
@@ -2470,7 +2470,7 @@ pub const Tui = struct {
             self.transcript.endJob(job.call, ended.status, ended.code, job.result);
             return;
         }
-        self.gpa.free(ended.result);
+        content.deinitBody(self.gpa, ended.result);
     }
 
     fn onJobRemove(self: *Tui, id: []const u8) void {

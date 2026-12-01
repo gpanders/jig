@@ -431,6 +431,14 @@ pub const Bundle = struct {
         };
     }
 
+    pub fn markdown(self: Bundle) ?[]const u8 {
+        const value = self.get(mime_markdown) orelse return null;
+        return switch (value) {
+            .text => |t| t,
+            else => null,
+        };
+    }
+
     pub fn dupe(self: Bundle, gpa: std.mem.Allocator) std.mem.Allocator.Error!Bundle {
         const entries = try gpa.alloc(Entry, self.entries.len);
         var built: usize = 0;
@@ -710,6 +718,31 @@ pub fn codePart(
             }),
         },
     };
+}
+
+/// Builds a `Part` carrying `text/markdown` and `text/plain`.
+pub fn markdownPart(
+    arena: std.mem.Allocator,
+    markdown_text: []const u8,
+) std.mem.Allocator.Error!Part {
+    const clean = try normalizeText(arena, markdown_text);
+    return .{
+        .bundle = .{
+            .entries = try arena.dupe(Bundle.Entry, &.{
+                .{ .mime = mime_plain, .value = .{ .text = clean } },
+                .{ .mime = mime_markdown, .value = .{ .text = clean } },
+            }),
+        },
+    };
+}
+
+/// Builds a single-part `text/markdown` body, or empty body when `markdown_text` is empty.
+pub fn markdownBody(
+    arena: std.mem.Allocator,
+    markdown_text: []const u8,
+) std.mem.Allocator.Error!Body {
+    if (markdown_text.len == 0) return &.{};
+    return try arena.dupe(Part, &.{try markdownPart(arena, markdown_text)});
 }
 
 /// Builds a `Part` carrying `text/x-diff` and `text/plain`.

@@ -260,7 +260,7 @@ pub const Jobs = struct {
             ctx: *anyopaque,
             id: u32,
             status: Status,
-            result: []const u8,
+            result: tools.content.Body,
             ended_ms: i64,
         ) void = null,
         on_remove: ?*const fn (ctx: *anyopaque, id: u32) void = null,
@@ -274,7 +274,7 @@ pub const Jobs = struct {
         label: []const u8,
         started_ms: i64,
         status: ?Status = null,
-        result: []const u8 = "",
+        result: tools.content.Body = &.{},
         ended_ms: ?i64 = null,
     };
 
@@ -322,6 +322,8 @@ pub const Jobs = struct {
         status: Status,
         /// Optional final result text (shown in end event and `job output`).
         text: []const u8 = "",
+        /// Optional MIME-bundled body for UI display once ended.
+        body: tools.content.Body = &.{},
         /// True when output may be incomplete (for example, pipe left open).
         incomplete: bool = false,
         /// True to format the end event using the command/label style (`describe`).
@@ -764,7 +766,7 @@ pub const Jobs = struct {
                 .label = try arena.dupe(u8, job.label),
                 .started_ms = job.started_ms,
                 .status = job.status,
-                .result = try arena.dupe(u8, job.end_preview),
+                .result = try tools.content.dupeBody(arena, job.end_body),
                 .ended_ms = job.ended_ms,
             };
         }
@@ -908,7 +910,7 @@ const CallState = struct {
             .failed
         else
             .completed;
-        return .{ .status = status, .text = result.text };
+        return .{ .status = status, .text = result.text, .body = result.body };
     }
 
     fn deinit(gpa: Allocator, _: Io, raw: *anyopaque) void {
@@ -955,8 +957,8 @@ const Job = struct {
     read_to: u64 = 0,
     /// Final result text returned by the task, owned by `jobs.gpa`.
     result_text: []const u8 = "",
-    /// Capped end-event preview text for protocol snapshots, owned by `jobs.gpa`.
-    end_preview: []const u8 = "",
+    /// Rendered final result body for protocol snapshots, owned by `jobs.gpa`.
+    end_body: tools.content.Body = &.{},
     result_read: bool = false,
     incomplete: bool = false,
     status: ?Jobs.Status = null,
@@ -980,7 +982,7 @@ const Job = struct {
         gpa.free(self.tool);
         gpa.free(self.label);
         if (self.result_text.len > 0) gpa.free(self.result_text);
-        if (self.end_preview.len > 0) gpa.free(self.end_preview);
+        tools.content.deinitBody(gpa, self.end_body);
         self.kept.deinit(gpa);
         gpa.destroy(self);
     }
@@ -1111,8 +1113,12 @@ const Job = struct {
                 };
             }
             short_preview = previewSlice(preview);
-            if (short_preview.len > 0) {
-                self.end_preview = jobs.gpa.dupe(u8, short_preview) catch "";
+            if (outcome.body.len > 0) {
+                self.end_body = tools.content.dupeBody(jobs.gpa, outcome.body) catch &.{};
+            } else if (short_preview.len > 0) {
+                if (tools.content.plainBody(event_arena.allocator(), short_preview)) |plain_body| {
+                    self.end_body = tools.content.dupeBody(jobs.gpa, plain_body) catch &.{};
+                } else |_| {}
             }
             listener = jobs.ended;
             if (listener != null) {
@@ -1131,7 +1137,7 @@ const Job = struct {
         }
         const ended = listener orelse return;
         if (ended.on_end) |notify_end| {
-            notify_end(ended.ctx, self.id, final_status, short_preview, ended_ms);
+            notify_end(ended.ctx, self.id, final_status, self.end_body, ended_ms);
         }
         const text = formatEvent(
             event_arena.allocator(),

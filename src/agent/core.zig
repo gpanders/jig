@@ -1208,8 +1208,8 @@ pub const Core = struct {
         errdefer gpa.free(tool);
         const summary = try gpa.print("{f}", .{std.unicode.fmtUtf8(entry.label)});
         errdefer gpa.free(summary);
-        const result = try gpa.print("{f}", .{std.unicode.fmtUtf8(entry.result)});
-        errdefer gpa.free(result);
+        const result = try tools.content.dupeBody(gpa, entry.result);
+        errdefer tools.content.deinitBody(gpa, result);
         const mapped: MappedJobStatus = if (entry.status) |st| mapJobStatus(st) else .{};
         return .{
             .id = id,
@@ -1261,17 +1261,23 @@ pub const Core = struct {
         } }) catch unreachable;
     }
 
-    fn jobFinished(ctx: *anyopaque, id: u32, status: Jobs.Status, result: []const u8, ended_ms: i64) void {
+    fn jobFinished(
+        ctx: *anyopaque,
+        id: u32,
+        status: Jobs.Status,
+        result: tools.content.Body,
+        ended_ms: i64,
+    ) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const wire_id = self.gpa.print("{s}/{d}", .{ self.id, id }) catch return;
         errdefer self.gpa.free(wire_id);
-        const clean = self.gpa.print("{f}", .{std.unicode.fmtUtf8(result)}) catch return;
+        const body = tools.content.dupeBody(self.gpa, result) catch return;
         const mapped = mapJobStatus(status);
         self.events.putUncancelable(self.io, .{ .message = .{ .job_end = .{
             .id = wire_id,
             .status = mapped.status.?,
             .code = mapped.code,
-            .result = clean,
+            .result = body,
             .ended_ms = ended_ms,
         } } }) catch unreachable;
     }
@@ -1726,6 +1732,7 @@ pub const Core = struct {
         status: Jobs.Status = .completed,
         header: []const u8 = "",
         reply: []const u8 = "",
+        body: tools.content.Body = &.{},
 
         pub fn create(core: *Core, agent_id: []const u8) std.mem.Allocator.Error!*SubagentWaiter {
             const self = try core.gpa.create(SubagentWaiter);
@@ -1761,6 +1768,7 @@ pub const Core = struct {
             core.gpa.free(self.agent_id);
             if (self.header.len > 0) core.gpa.free(self.header);
             if (self.reply.len > 0) core.gpa.free(self.reply);
+            tools.content.deinitBody(core.gpa, self.body);
             core.gpa.destroy(self);
         }
 
@@ -1792,9 +1800,17 @@ pub const Core = struct {
         fn runJob(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
             const self: *SubagentWaiter = @ptrCast(@alignCast(raw));
             self.wait(handle.abort());
+            if (self.status == .completed and self.reply.len > 0) {
+                var body_arena: std.heap.ArenaAllocator = .init(self.core.gpa);
+                defer body_arena.deinit();
+                if (tools.content.markdownBody(body_arena.allocator(), self.reply)) |md_body| {
+                    self.body = tools.content.dupeBody(self.core.gpa, md_body) catch &.{};
+                } else |_| {}
+            }
             return .{
                 .status = self.status,
                 .text = self.reply,
+                .body = self.body,
                 .event_header = if (self.header.len > 0) self.header else null,
             };
         }
@@ -2040,7 +2056,14 @@ pub const Core = struct {
             waiter.wait(tool_ctx.abort);
             const text = arena.dupe(u8, if (waiter.reply.len > 0) waiter.reply else waiter.header) catch "";
             const is_err = waiter.status != .completed;
+            const has_reply = !is_err and waiter.reply.len > 0;
             waiter.release();
+            if (has_reply) {
+                return .{
+                    .text = text,
+                    .body = tools.content.markdownBody(arena, text) catch &.{},
+                };
+            }
             return tools.plainResult(arena, text, is_err);
         }
 
@@ -8628,7 +8651,7 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
             saw_end1 = true;
             try testing.expectEqual(protocol.Job.Status.exited, ended.status);
             try testing.expectEqual(@as(?u32, 0), ended.code);
-            try testing.expect(std.mem.find(u8, ended.result, "hello-stream") != null);
+            try testing.expect(std.mem.find(u8, ended.result[0].bundle.plain().?, "hello-stream") != null);
         },
         .job_remove => |removed| if (std.mem.eql(u8, removed, "s/1")) {
             saw_remove1 = true;
@@ -8713,7 +8736,12 @@ test "background jobs use the tool call summary for generic tools and bash, and 
         }
 
         fn exec(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
-            return tools.plainResult(arena, "ok", false);
+            const part = tools.content.diffPart(arena, "-old\n+new\n", "diff text") catch
+                return tools.plainResult(arena, "diff text", false);
+            return .{
+                .text = "diff text",
+                .body = arena.dupe(tools.content.Part, &.{part}) catch &.{},
+            };
         }
     };
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -8762,37 +8790,64 @@ test "background jobs use the tool call summary for generic tools and bash, and 
             },
             .finish = .tool_calls,
         },
-        .{ .text = &.{"started"} },
+        .{ .text = &.{"started"}, .prompt = "go" },
         .{ .text = &.{"sub reply"}, .prompt = "check" },
-        .{ .text = &.{"after1"} },
-        .{ .text = &.{"after2"} },
-        .{ .text = &.{"after3"} },
+        .{ .text = &.{"after1"}, .prompt = "go" },
+        .{ .text = &.{"after2"}, .prompt = "go" },
+        .{ .text = &.{"after3"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
+    var second: EventLog = .{};
+    defer second.deinit();
+    const accept = try testing.allocator.alloc([]const u8, 2);
+    accept[0] = try testing.allocator.dupe(u8, tools.content.mime_diff);
+    accept[1] = try testing.allocator.dupe(u8, tools.content.mime_markdown);
+    try harness.sendFrom(second.sink(), .{ .attach = .{ .accept = accept } });
+    try second.waitFor(.response, 1);
+
     try harness.submit("go");
-    try harness.log.waitFor(.job_end, 3);
+    try second.waitFor(.job_end, 3);
     try harness.log.waitForRunEnds(2);
+    try harness.sendFrom(second.sink(), .detach);
+    try second.waitFor(.response, 2);
 
     var saw_build = false;
     var saw_bash = false;
     var saw_agent = false;
-    for (harness.log.events.items) |ev| {
+    var build_job_id: []const u8 = "";
+    var agent_job_id: []const u8 = "";
+    for (second.events.items) |ev| {
         if (ev != .job_start) continue;
         const job = ev.job_start;
         if (std.mem.eql(u8, job.call, "c1")) {
             try testing.expectEqualStrings("build release artifact", job.summary);
+            build_job_id = job.id;
             saw_build = true;
         } else if (std.mem.eql(u8, job.call, "c2")) {
             try testing.expectEqualStrings("echo hi  in sub", job.summary);
             saw_bash = true;
         } else if (std.mem.eql(u8, job.call, "c3")) {
             try testing.expectEqualStrings("Audit protocol framing", job.summary);
+            agent_job_id = job.id;
             saw_agent = true;
         }
     }
     try testing.expect(saw_build and saw_bash and saw_agent);
+    var saw_build_diff = false;
+    var saw_agent_md = false;
+    for (second.events.items) |ev| {
+        if (ev != .job_end) continue;
+        if (std.mem.eql(u8, ev.job_end.id, build_job_id)) {
+            try testing.expectEqualStrings("-old\n+new\n", ev.job_end.result[0].bundle.diff().?);
+            saw_build_diff = true;
+        } else if (std.mem.eql(u8, ev.job_end.id, agent_job_id)) {
+            try testing.expectEqualStrings("sub reply", ev.job_end.result[0].bundle.markdown().?);
+            saw_agent_md = true;
+        }
+    }
+    try testing.expect(saw_build_diff and saw_agent_md);
 }
 
 test "a nested subagent's reply goes to the agent that started it, whatever its call id" {

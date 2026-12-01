@@ -850,6 +850,8 @@ const Item = struct {
                                 .place = place,
                                 .whole = self.whole,
                                 .children = self.place.children,
+                                .languages = self.transcript.languages,
+                                .sources = self.sources,
                             },
                         ),
                     ),

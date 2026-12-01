@@ -15,6 +15,8 @@ const transcripts = @import("../transcript.zig");
 const Look = @import("../options.zig").Look;
 const Memo = @import("Memo.zig");
 const selections = @import("selection.zig");
+const syntax = @import("../syntax.zig");
+const view_markdown = @import("markdown.zig");
 const view_text = @import("text.zig");
 const gutters = @import("gutter.zig");
 const Prefixed = view_text.Prefixed;
@@ -53,7 +55,12 @@ pub fn widget(
         const most = std.math.maxInt(u16) / Region.columns;
         const call = try arena.create(OpenCall);
         call.* = .{ .header = header, .region = .{
-            .body = .{ .tool = tool, .theme = theme },
+            .body = .{
+                .tool = tool,
+                .theme = theme,
+                .languages = options.languages,
+                .sources = options.sources,
+            },
             .rows = if (options.rows == 0) 0 else @min(options.rows, most),
             .scroll = tool.scroll,
             .full = tool.full or options.whole or options.rows == 0,
@@ -98,6 +105,10 @@ pub const Options = struct {
     whole: bool = false,
     /// Direct nested calls under this tool call.
     children: u32 = 0,
+    /// Optional syntax highlighting languages for Markdown code fences.
+    languages: ?*syntax.Languages = null,
+    /// Whether rendered Markdown records source spans for copy-as-source selection.
+    sources: bool = false,
 };
 
 /// Visible row slice of a boxed body: starting row offset and count.
@@ -147,17 +158,19 @@ const Body = struct {
     tool: *const transcripts.ToolResult,
     theme: *const Theme,
     part: Part = .both,
+    languages: ?*syntax.Languages = null,
+    sources: bool = false,
 
     const Part = enum { call, result, both };
 
     fn append(
+        self: *const Body,
         arena: std.mem.Allocator,
-        tool: *const transcripts.ToolResult,
-        theme: *const Theme,
-        part: Part,
         out: *std.ArrayList(vxfw.Widget),
     ) std.mem.Allocator.Error!void {
-        if (part != .result) {
+        const tool = self.tool;
+        const theme = self.theme;
+        if (self.part != .result) {
             if (tool.call_expanded.runs.len > 0) {
                 if (try view_text.layoutStyled(
                     arena,
@@ -170,8 +183,18 @@ const Body = struct {
                 if (try view_text.layout(arena, tool.call, theme)) |call| try out.append(arena, call);
             }
         }
-        if (part != .call) {
-            if (try view_text.layoutStyled(
+        if (self.part != .call) {
+            if (!tool.streams() and tool.markdown and tool.expanded.text.len > 0) {
+                try out.append(arena, try view_markdown.widget(
+                    arena,
+                    tool.expanded.text,
+                    theme,
+                    self.languages,
+                    .{},
+                    .join,
+                    self.sources,
+                ));
+            } else if (try view_text.layoutStyled(
                 arena,
                 try shownResult(arena, tool),
                 if (tool.streams()) &.{} else tool.tokens,
@@ -200,7 +223,7 @@ const Body = struct {
         _: ?Memo.Scope,
     ) std.mem.Allocator.Error!vxfw.Surface {
         var children: std.ArrayList(vxfw.Widget) = .empty;
-        try append(ctx.arena, self.tool, self.theme, self.part, &children);
+        try self.append(ctx.arena, &children);
         const column = try ctx.arena.create(Column);
         column.* = .{ .children = children.items };
         return column.widget().draw(ctx.withConstraints(
@@ -382,7 +405,13 @@ const Region = struct {
         texts: [3][]const u8,
     ) std.mem.Allocator.Error!vxfw.Surface {
         const body = try ctx.arena.create(Body);
-        body.* = .{ .tool = self.body.tool, .theme = self.body.theme, .part = part };
+        body.* = .{
+            .tool = self.body.tool,
+            .theme = self.body.theme,
+            .part = part,
+            .languages = self.body.languages,
+            .sources = self.body.sources,
+        };
         const scope = self.scope orelse return body.layout(ctx, width, null);
         return scope.memo.memoize(
             .{ .item = scope.id.item, .part = id },
@@ -1127,4 +1156,29 @@ test "a parent call shows its nested call count and stays expandable even with e
         context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
     );
     try testing.expectEqualStrings("  lua  run() \u{25b8}  2s \u{b7} 2 calls", try rowText(arena, running, 0));
+}
+
+test "markdown tool result renders formatted markdown inside the box" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tool: transcripts.ToolResult = .{
+        .id = "c1",
+        .name = "agent",
+        .call = .{ .text = "check" },
+        .state = .ok,
+        .open = true,
+        .expanded = try Block.init(arena, &.{.{ .text = "**Answer:** `ok`" }}),
+        .markdown = true,
+    };
+    const w = try widget(arena, &tool, default_theme, 0, .{});
+    const surface = try w.draw(
+        context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
+    );
+    // Row 0 is header, row 1 is top border, row 2 is rendered markdown without raw ** or backticks.
+    const line = try rowText(arena, surface, 2);
+    try testing.expect(std.mem.find(u8, line, "Answer: ok") != null);
+    try testing.expect(std.mem.find(u8, line, "**") == null);
+    try testing.expect(std.mem.find(u8, line, "`") == null);
 }

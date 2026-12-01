@@ -15,6 +15,7 @@ const Role = content.Role;
 pub const Rendered = struct {
     block: Block = .{},
     tokens: []const ?syntax.Kind = &.{},
+    markdown: bool = false,
 
     pub fn deinit(self: Rendered, gpa: Allocator) void {
         self.block.deinit(gpa);
@@ -47,6 +48,16 @@ const Out = struct {
 /// has no displayable content.
 pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body) Allocator.Error!Rendered {
     if (body.len == 0) return .{};
+    if (body.len == 1 and (body[0].title == null or body[0].title.?.len == 0)) {
+        if (body[0].bundle.markdown()) |md| {
+            if (md.len > 0) {
+                return .{
+                    .block = try Block.init(gpa, &.{.{ .text = md }}),
+                    .markdown = true,
+                };
+            }
+        }
+    }
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -898,4 +909,16 @@ test "body.render keeps UTF-8 boundaries valid in intra-line diff emphasis" {
         @as([]const []const u8, &.{"X"}),
         try bolds(arena, "@@ -1,1 +1,1 @@\n-fXo\n+fXXo"),
     );
+}
+
+test "single untitled text/markdown part marks Rendered.markdown" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const body = try content.markdownBody(arena, "**Answer:** `ok`\n");
+    const rendered = try render(testing.allocator, null, body);
+    defer rendered.deinit(testing.allocator);
+    try testing.expect(rendered.markdown);
+    try testing.expectEqualStrings("**Answer:** `ok`\n", rendered.block.text);
 }

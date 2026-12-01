@@ -327,7 +327,7 @@ const Clients = struct {
             if (wanted) self.sendBefore(gpa, &last, subscription.peer, message);
         };
         const peer = last orelse return false;
-        peer.send(message, self.budget);
+        peer.send(self.filterForPeer(gpa, peer, message), self.budget);
         return true;
     }
 
@@ -348,7 +348,7 @@ const Clients = struct {
         return sent;
     }
 
-    /// Filters a `tool_call` or `tool_result` body in place for one peer.
+    /// Filters a `tool_call`, `tool_result`, `job_start`, or `job_end` body in place for one peer.
     fn filterForPeer(self: *const Clients, gpa: Allocator, peer: Peer, message: protocol.Message) protocol.Message {
         var out = message;
         const accept = self.acceptOf(peer.serial);
@@ -362,6 +362,16 @@ const Clients = struct {
                 const filtered = tools.content.filterBody(gpa, result.body, accept) catch return out;
                 tools.content.deinitBody(gpa, result.body);
                 result.body = filtered;
+            },
+            .job_start => |*job| {
+                const filtered = tools.content.filterBody(gpa, job.result, accept) catch return out;
+                tools.content.deinitBody(gpa, job.result);
+                job.result = filtered;
+            },
+            .job_end => |*ended| {
+                const filtered = tools.content.filterBody(gpa, ended.result, accept) catch return out;
+                tools.content.deinitBody(gpa, ended.result);
+                ended.result = filtered;
             },
             else => {},
         }
@@ -407,13 +417,32 @@ const Clients = struct {
                     .time = result.time,
                 } };
             },
+            .job_start => |job| {
+                var copy = try wire.own(protocol.Job, gpa, job);
+                errdefer copy.deinit(gpa);
+                const filtered = try tools.content.filterBody(gpa, copy.result, accept);
+                tools.content.deinitBody(gpa, copy.result);
+                copy.result = filtered;
+                return .{ .job_start = copy };
+            },
+            .job_end => |ended| {
+                const id = try gpa.dupe(u8, ended.id);
+                errdefer gpa.free(id);
+                return .{ .job_end = .{
+                    .id = id,
+                    .status = ended.status,
+                    .code = ended.code,
+                    .result = try tools.content.filterBody(gpa, ended.result, accept),
+                    .ended_ms = ended.ended_ms,
+                } };
+            },
             else => return wire.own(protocol.Message, gpa, message),
         }
     }
 
     /// Sends a copy of `message` to `last.*` and makes `peer` the last client.
     fn sendBefore(self: *Clients, gpa: Allocator, last: *?Peer, peer: Peer, message: protocol.Message) void {
-        if (last.*) |before| before.send(wire.own(protocol.Message, gpa, message) catch return, self.budget);
+        if (last.*) |before| before.send(self.cloneFiltered(gpa, before, message) catch return, self.budget);
         last.* = peer;
     }
 
@@ -1268,7 +1297,7 @@ fn status(self: *Loop) error{OutOfMemory}!protocol.Status {
 
 /// The state of the session for a UI that attaches. Leaves out what memory
 /// does not hold.
-fn snapshot(self: *Loop) protocol.Attached {
+fn snapshot(self: *Loop, accept: []const []const u8) protocol.Attached {
     const gpa = self.core.gpa;
     var attached: protocol.Attached = .{ .session = self.describeSession() };
     attached.status = self.status() catch .{};
@@ -1276,7 +1305,7 @@ fn snapshot(self: *Loop) protocol.Attached {
     attached.usage = self.core.usageReport();
     attached.dialogs = self.open_dialogs.copies(gpa);
     attached.agents = self.describeAgents() catch &.{};
-    attached.jobs = self.describeJobs() catch &.{};
+    attached.jobs = self.describeJobs(accept) catch &.{};
     attached.queue = queue: {
         const list = gpa.alloc([]const u8, self.rootAgent().queued.items.len) catch break :queue &.{};
         var copied: usize = 0;
@@ -1289,7 +1318,7 @@ fn snapshot(self: *Loop) protocol.Attached {
     return attached;
 }
 
-fn describeJobs(self: *Loop) Allocator.Error![]const protocol.Job {
+fn describeJobs(self: *Loop, accept: []const []const u8) Allocator.Error![]const protocol.Job {
     const jobs = self.core.jobs orelse return &.{};
     var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer arena_state.deinit();
@@ -1302,7 +1331,12 @@ fn describeJobs(self: *Loop) Allocator.Error![]const protocol.Job {
         gpa.free(list);
     }
     for (raw) |entry| {
-        list[made] = try self.core.protocolJob(gpa, entry);
+        var job = try self.core.protocolJob(gpa, entry);
+        errdefer job.deinit(gpa);
+        const filtered = try tools.content.filterBody(gpa, job.result, accept);
+        tools.content.deinitBody(gpa, job.result);
+        job.result = filtered;
+        list[made] = job;
         made += 1;
     }
     return list;
@@ -2070,7 +2104,7 @@ fn greet(self: *Loop, ui: Peer) void {
         self.replayTo(ui, self.agentWith(self.clients.subscriptions.items[index].agent).?);
     }
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
-    if (self.describeJobs()) |list| {
+    if (self.describeJobs(self.clients.acceptOf(ui.serial))) |list| {
         defer gpa.free(list);
         for (list) |job| self.send(.{ .job_start = job });
     } else |_| {}
@@ -2099,7 +2133,7 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
         pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .busy } } } }, .exempt);
         return;
     };
-    var reply = self.snapshot();
+    var reply = self.snapshot(pending.accept);
     reply.options = .{ .text = gpa.dupe(u8, attached.options) catch "" };
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = reply } };
     pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = outcome } }, .exempt);

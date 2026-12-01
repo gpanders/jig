@@ -51,6 +51,8 @@ pub const ToolResult = struct {
     job_status: ?protocol.Job.Status = null,
     /// Exit code or signal of the background job when `job_status` is `.exited`/`.signal`.
     job_code: ?u32 = null,
+    /// True when `expanded.text` should render as formatted Markdown.
+    markdown: bool = false,
     /// Counts the changes of `output`.
     revision: u32 = 0,
 
@@ -215,6 +217,7 @@ pub const Transcript = struct {
                 self.drainSyntaxNotice();
                 tool.expanded = rendered.block;
                 tool.tokens = rendered.tokens;
+                tool.markdown = rendered.markdown;
             },
             .event => |happened| self.addAside(.{ .event = .{ .source = happened.source, .text = happened.text } }),
             .notice => |notice| self.addAside(.{ .notice = notice }),
@@ -572,7 +575,7 @@ pub const Transcript = struct {
         call_id: []const u8,
         status: ?protocol.Job.Status,
         code: ?u32,
-        result: []const u8,
+        result: ui_content.Body,
     ) void {
         if (call_id.len == 0) return;
         const tool = self.findToolResult(call_id) orelse return;
@@ -580,7 +583,7 @@ pub const Transcript = struct {
         tool.job_status = status;
         tool.job_code = code;
         if (status != null and result.len > 0) {
-            self.setJobExpanded(tool, result);
+            self.setJobBody(tool, result);
         }
         tool.revision +%= 1;
     }
@@ -603,25 +606,39 @@ pub const Transcript = struct {
         call_id: []const u8,
         status: protocol.Job.Status,
         code: ?u32,
-        result: []const u8,
+        result: ui_content.Body,
     ) void {
         if (call_id.len == 0) return;
         const tool = self.findToolResult(call_id) orelse return;
         tool.job_running = false;
         tool.job_status = status;
         tool.job_code = code;
-        const final_text = if (result.len > 0) result else tool.output.items;
-        if (final_text.len > 0) self.setJobExpanded(tool, final_text);
+        if (result.len > 0) {
+            self.setJobBody(tool, result);
+        } else if (tool.output.items.len > 0) {
+            self.setJobPlain(tool, tool.output.items);
+        }
         tool.output.clearAndFree(self.gpa);
         tool.revision +%= 1;
     }
 
-    fn setJobExpanded(self: *Transcript, tool: *ToolResult, text: []const u8) void {
+    fn setJobBody(self: *Transcript, tool: *ToolResult, body: ui_content.Body) void {
+        const rendered = body_view.render(self.gpa, self.languages, body) catch return;
+        self.drainSyntaxNotice();
+        tool.expanded.deinit(self.gpa);
+        if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
+        tool.expanded = rendered.block;
+        tool.tokens = rendered.tokens;
+        tool.markdown = rendered.markdown;
+    }
+
+    fn setJobPlain(self: *Transcript, tool: *ToolResult, text: []const u8) void {
         const block = ui_content.Block.init(self.gpa, &.{.{ .text = text }}) catch return;
         tool.expanded.deinit(self.gpa);
         if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
         tool.tokens = &.{};
         tool.expanded = block;
+        tool.markdown = false;
     }
 
     /// Finds the call with `call_id`, opens its enclosing tool group (if any)
