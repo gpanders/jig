@@ -253,6 +253,7 @@ function renderBundle(bundle) {
     if (mime.startsWith("image/") && typeof value === "string") {
       const img = el("img", "tool-image");
       img.src = `data:${mime};base64,${value}`;
+      if (typeof bundle["text/plain"] === "string") img.alt = bundle["text/plain"];
       return img;
     }
   }

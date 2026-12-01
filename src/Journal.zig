@@ -1752,18 +1752,18 @@ test "invalid complete record fails open with line number without altering file"
         .{
             3,
             header ++ prompt ++ "{\"type\":\"tool_result\",\"id\":1,\"parent\":0,\"time\":3,\"call_id\":\"c1\"," ++
-                "\"is_error\":false,\"text\":\"\",\"expanded\":{}}\n",
+                "\"is_error\":false,\"text\":\"\",\"body\":[]}\n",
         },
         .{
             5,
             header ++ prompt ++ calls ++ used ++ "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3," ++
-                "\"call_id\":\"c2\",\"is_error\":false,\"text\":\"\",\"expanded\":{}}\n",
+                "\"call_id\":\"c2\",\"is_error\":false,\"text\":\"\",\"body\":[]}\n",
         },
         .{ 6, header ++ prompt ++ calls ++ used ++
             "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3,\"call_id\":\"c1\",\"is_error\":false," ++
-            "\"text\":\"\",\"expanded\":{}}\n" ++
+            "\"text\":\"\",\"body\":[]}\n" ++
             "{\"type\":\"tool_result\",\"id\":4,\"parent\":3,\"time\":3,\"call_id\":\"c1\",\"is_error\":false," ++
-            "\"text\":\"\",\"expanded\":{}}\n" },
+            "\"text\":\"\",\"body\":[]}\n" },
     };
     for (cases) |case| {
         var tmp = testing.tmpDir(.{});
@@ -1876,7 +1876,7 @@ test "a failed allocation while a session loads leaks nothing" {
         "\"thinking\":\"t\",\"calls\":[{\"id\":\"c1\",\"name\":\"read\",\"args\":\"{}\"},{\"id\":\"c2\"," ++
         "\"name\":\"read\",\"args\":\"{}\"}]}\n" ++
         "{\"type\":\"tool_result\",\"id\":3,\"parent\":2,\"time\":3,\"call_id\":\"c1\",\"is_error\":false," ++
-        "\"text\":\"r\",\"summary\":{\"text\":\"r\",\"runs\":[]},\"expanded\":{\"text\":\"r\",\"runs\":[]}}\n" ++
+        "\"text\":\"r\",\"summary\":{\"text\":\"r\",\"runs\":[]},\"body\":[{\"bundle\":{\"text/plain\":\"r\"}}]}\n" ++
         \\
     ;
     try testing.checkAllAllocationFailures(testing.allocator, parseAndFree, .{text});

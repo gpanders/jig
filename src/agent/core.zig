@@ -11082,25 +11082,27 @@ test "attach accept lists filter tool bodies per connection on live messages and
         }
     }.find;
 
-    // Live UI A: gets code for text read, uncaptioned image for shot, image + plain for png read.
+    // Live UI A: gets code for text read, image + placeholder for shot, image + plain for png read.
     const a_txt = checkEvents(log_a.events.items, "c-txt").?;
     try testing.expect(a_txt.body[0].bundle.code() != null);
     try testing.expectEqualStrings("hello", a_txt.body[0].bundle.code().?.lines[0].text);
     const a_shot = checkEvents(log_a.events.items, "c-shot").?;
     try testing.expectEqual(@as(usize, 1), a_shot.body.len);
-    try testing.expectEqual(null, a_shot.body[0].bundle.plain());
+    try testing.expectEqualStrings("[image: png]", a_shot.body[0].bundle.plain().?);
     try testing.expectEqualStrings("AAAA", a_shot.body[0].bundle.get("image/png").?.text);
     const a_png = checkEvents(log_a.events.items, "c-png").?;
     try testing.expect(a_png.body[0].bundle.plain() != null);
     try testing.expect(a_png.body[0].bundle.get("image/png") != null);
 
-    // Live UI B (empty accept) and unattached Client C: get text/plain only, and empty body for uncaptioned image.
+    // Live UI B (empty accept) and unattached Client C: get text/plain only, including image placeholder.
     for ([_][]const protocol.Message{ log_b.events.items, log_c.events.items }) |events| {
         const txt = checkEvents(events, "c-txt").?;
         try testing.expectEqual(null, txt.body[0].bundle.code());
         try testing.expectEqualStrings("hello\nworld\n", txt.body[0].bundle.plain().?);
         const shot = checkEvents(events, "c-shot").?;
-        try testing.expectEqual(@as(usize, 0), shot.body.len);
+        try testing.expectEqual(@as(usize, 1), shot.body.len);
+        try testing.expectEqualStrings("[image: png]", shot.body[0].bundle.plain().?);
+        try testing.expectEqual(null, shot.body[0].bundle.get("image/png"));
         const png = checkEvents(events, "c-png").?;
         try testing.expectEqual(null, png.body[0].bundle.get("image/png"));
         try testing.expect(png.body[0].bundle.plain() != null);
@@ -11138,5 +11140,8 @@ test "attach accept lists filter tool bodies per connection on live messages and
     try replay_c.waitFor(.replay_end, 1);
     replay_c.collect();
     try testing.expectEqual(null, checkEvents(replay_c.events.items, "c-txt").?.body[0].bundle.code());
-    try testing.expectEqual(@as(usize, 0), checkEvents(replay_c.events.items, "c-shot").?.body.len);
+    const replay_shot = checkEvents(replay_c.events.items, "c-shot").?;
+    try testing.expectEqual(@as(usize, 1), replay_shot.body.len);
+    try testing.expectEqualStrings("[image: png]", replay_shot.body[0].bundle.plain().?);
+    try testing.expectEqual(null, replay_shot.body[0].bundle.get("image/png"));
 }

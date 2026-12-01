@@ -667,8 +667,8 @@ pub fn plainResult(arena: Allocator, text: []const u8, is_error: bool) Result {
 }
 
 /// Appends image parts for `images` onto `body`. When `body` is empty and
-/// `text` is non-empty, the first image part carries `text` as `text/plain`;
-/// when `text` is empty, image parts get no caption.
+/// `text` is non-empty, the first image part carries `text` as its `text/plain`
+/// entry; otherwise each image part carries a short `[image: <subtype>]` fallback.
 pub fn withImages(
     arena: Allocator,
     body: content.Body,

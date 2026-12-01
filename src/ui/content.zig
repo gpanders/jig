@@ -728,32 +728,32 @@ pub fn diffPart(
     };
 }
 
-/// Builds an image `Part` carrying `<media_type>` (base64 data) and optional `text/plain` caption.
+/// Builds an image `Part` carrying `<media_type>` (base64 data) and a `text/plain`
+/// fallback (the given `caption`, or a short `[image: <subtype>]` placeholder).
 pub fn imagePart(
     arena: std.mem.Allocator,
     media_type: []const u8,
     base64_data: []const u8,
     caption: ?[]const u8,
 ) std.mem.Allocator.Error!Part {
-    if (caption) |text_caption| {
-        if (text_caption.len > 0) {
-            return .{
-                .bundle = .{
-                    .entries = try arena.dupe(Bundle.Entry, &.{
-                        .{ .mime = mime_plain, .value = .{ .text = try normalizeText(arena, text_caption) } },
-                        .{ .mime = media_type, .value = .{ .text = base64_data } },
-                    }),
-                },
-            };
-        }
-    }
+    const fallback = if (caption) |text_caption|
+        if (text_caption.len > 0) try normalizeText(arena, text_caption) else try imagePlaceholder(arena, media_type)
+    else
+        try imagePlaceholder(arena, media_type);
     return .{
         .bundle = .{
             .entries = try arena.dupe(Bundle.Entry, &.{
+                .{ .mime = mime_plain, .value = .{ .text = fallback } },
                 .{ .mime = media_type, .value = .{ .text = base64_data } },
             }),
         },
     };
+}
+
+fn imagePlaceholder(arena: std.mem.Allocator, media_type: []const u8) std.mem.Allocator.Error![]const u8 {
+    const subtype = if (std.mem.startsWith(u8, media_type, "image/")) media_type["image/".len..] else media_type;
+    if (subtype.len == 0) return "[image]";
+    return arena.print("[image: {s}]", .{subtype});
 }
 
 const testing = std.testing;
@@ -838,6 +838,11 @@ test "Part and Bundle round-trip text, segments, code, diff, image, and custom J
             } },
         },
         try imagePart(arena, "image/png", "AAAA", null),
+        .{
+            .bundle = .{ .entries = &.{
+                .{ .mime = "application/x-only+json", .value = .{ .json = "{\"x\":1}" } },
+            } },
+        },
     };
 
     var out: std.Io.Writer.Allocating = .init(arena);
@@ -853,15 +858,17 @@ test "Part and Bundle round-trip text, segments, code, diff, image, and custom J
     try testing.expectEqual(null, parsed[1].title);
     try testing.expect(parsed[1].bundle.segments().?.runs[0].style.bold);
     try testing.expectEqualStrings("{\"k\":1}", parsed[1].bundle.get("application/x-custom+json").?.json);
-    try testing.expectEqual(null, parsed[2].bundle.plain());
+    try testing.expectEqualStrings("[image: png]", parsed[2].bundle.plain().?);
     try testing.expectEqualStrings("AAAA", parsed[2].bundle.get("image/png").?.text);
 
-    // Filter with empty accept list keeps text/plain only (dropping image-only part).
+    // Filter with empty accept list keeps text/plain only (image keeps placeholder, custom-only part drops).
     const plain_only = try filterBody(testing.allocator, &parts, &.{});
     defer deinitBody(testing.allocator, plain_only);
-    try testing.expectEqual(@as(usize, 2), plain_only.len);
+    try testing.expectEqual(@as(usize, 3), plain_only.len);
     try testing.expectEqual(@as(usize, 1), plain_only[0].bundle.entries.len);
     try testing.expectEqualStrings(mime_plain, plain_only[0].bundle.entries[0].mime);
+    try testing.expectEqualStrings("[image: png]", plain_only[2].bundle.plain().?);
+    try testing.expectEqual(null, plain_only[2].bundle.get("image/png"));
 
     // Filter with exact type + image/* wildcard keeps code and image/png, drops segments and custom JSON.
     const filtered = try filterBody(testing.allocator, &parts, &.{ mime_code, "image/*" });
