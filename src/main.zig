@@ -3031,7 +3031,7 @@ test "the default TUI options round-trip through ui_attach and expand to the def
     }
 }
 
-test "examples/tui add the cache hit rate and the time of the run to the defaults of the TUI" {
+test "examples/tui set the footer with cache hit rate and add run time to the editor border" {
     var t: extension.TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -3043,13 +3043,16 @@ test "examples/tui add the cache hit rate and the time of the run to the default
 
     const options = try tuiOptions(&t, ui);
     const cached = options.footer.?;
-    const footer = try tui_chrome.footer(arena, sample_status);
-    try expectSameRow(arena, footer[0], try tui_chrome.expandRow(arena, cached[0], sample_status));
+    try testing.expectEqual(@as(usize, 2), cached.len);
+    const top_row = try tui_chrome.expandRow(arena, cached[0], sample_status);
+    try testing.expectEqualStrings("/work", try tui_row.plain(arena, top_row[0]));
     const bottom = try tui_chrome.expandRow(arena, cached[1], sample_status);
-    try testing.expectEqual(3, bottom.len);
+    try testing.expectEqual(@as(usize, 3), bottom.len);
+    try testing.expectEqualStrings("↑12k ↓1.2k R8.3k $0.012 95.4%/1M", try tui_row.plain(arena, bottom[0]));
+    try testing.expectEqual(content.Role.err, bottom[0][bottom[0].len - 1].style.role);
     try testing.expectEqualStrings("cache 40%", bottom[1][0].text);
     try testing.expectEqual(content.Role.muted, bottom[1][0].style.role);
-    try expectSameRow(arena, footer[1], try std.mem.concat(arena, tui_row.Segment, &.{ bottom[0..1], bottom[2..] }));
+    try testing.expectEqualStrings("fake/model • high", try tui_row.plain(arena, bottom[2]));
     const empty_status: ui_status.Status = .{ .model = "m", .cwd = "/" };
     const uncached_bottom = try tui_chrome.expandRow(arena, cached[1], empty_status);
     try testing.expectEqualStrings("", try tui_row.plain(arena, uncached_bottom[1]));

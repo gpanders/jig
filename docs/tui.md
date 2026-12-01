@@ -31,8 +31,8 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `tools` | `"coalesced"` | How tool calls show: `"coalesced"` shows the calls between two replies as one row, `"collapsed"` shows one row for each call, and `"expanded"` opens every call. `tui:cycle_tools` changes it until the option changes. |
 | `divider` | `900` | Seconds. A prompt that comes more than this long after the latest time above it has a dim rule with its local time, and the date when the day changed. `0` shows no rules. |
 | `timestamps` | `false` | Whether each prompt, reply and tool call shows its local time at the right edge of its first row. A group of calls shows its first call's time. `tui:toggle_timestamps` changes it until the option changes. |
-| `footer` | Template rows | Rows below the editor. Defaults to directory, usage, and model. `nil` resets to the default. |
-| `editor` | Template borders | Editor borders. Defaults to activity and action hints on top, active mode and pending keys on bottom. `nil` resets to the default. |
+| `footer` | `{}` | Rows below the editor. Empty by default. `nil` resets to the default. |
+| `editor` | Activity on top | Editor borders. Defaults to activity and spinner on top, empty bottom. `nil` resets to the default. |
 | `syntax.grammars` | `{}` | List of grammar directories searched before installed defaults. An empty list searches `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig/grammars`) first. |
 | `syntax.styles` | 16-color defaults | Table of `{ fg?, bg?, bold?, italic?, dim? }` styles keyed by `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, and `punctuation`. `fg` and `bg` accept a `0` to `255` color index or `#rrggbb` hex string. |
 | `keys` | Default TUI and core bindings | Ordered list (oldest first) of `{ key, action?, args? }` entries. Omit `action` or set it to `nil` to block a key. |
@@ -92,18 +92,24 @@ jig.var.since = os.time() * 1000
 
 The footer can then show `(${var.since|elapsed})`.
 
-Edit `event.options.footer` or `event.options.editor` directly to extend the defaults:
+Set `event.options.footer` or `event.options.editor` in a `ui_attach` hook:
 
 ```lua
 jig.on("ui_attach", function(_, event)
   if event.name ~= "tui" then return end
-  table.insert(event.options.footer[2], 2, { "(cache $usage.cache_hit%)", { role = "muted" } })
+  event.options.footer = {
+    { "$cwd", "$model( • $thinking)" },
+  }
+  event.options.editor.bottom = {
+    { "( $mode )", { role = "accent", bold = true } },
+    { "( $keys )", { role = "hint" } },
+  }
 end)
 ```
 
 More examples:
 
-- [examples/tui/footer.lua](../examples/tui/footer.lua) adds the cache hit rate to the footer.
+- [examples/tui/footer.lua](../examples/tui/footer.lua) sets a two-row footer with directory, usage, cache hit rate, and model.
 - [examples/tui/editor.lua](../examples/tui/editor.lua) adds the run time to the editor's top border.
 
 ## Dialogs

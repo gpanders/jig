@@ -400,13 +400,13 @@ fn tildePath(arena: Allocator, path: []const u8, home: ?[]const u8) Allocator.Er
 
 const testing = std.testing;
 
-fn expectRows(expected: []const []const []const u8, status: Status) !void {
+fn expectTemplateRows(expected: []const []const []const u8, templates: []const tui_options.Row, status: Status) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const rows = try footer(arena, status);
-    try testing.expectEqual(expected.len, rows.len);
-    for (expected, rows) |expected_row, row| {
+    try testing.expectEqual(expected.len, templates.len);
+    for (expected, templates) |expected_row, template_row| {
+        const row = try expandRow(arena, template_row, status);
         try testing.expectEqual(expected_row.len, row.len);
         for (expected_row, row) |text, segment| {
             try testing.expectEqualStrings(text, try row_view.plain(arena, segment));
@@ -422,32 +422,90 @@ const sample: Status = .{
     .context = .{ .tokens = 45_000, .window = 1_048_576 },
 };
 
-test "the footer shows cwd, usage, context fullness, model and level" {
-    try expectRows(&.{ &.{"/work"}, &.{ "", "fake/model" } }, .{ .model = "fake/model", .cwd = "/work" });
+const full_footer: []const tui_options.Row = &.{
+    .{ .segments = &.{&.{.{ .span = .{ .text = "$cwd" } }}} },
+    .{ .segments = &.{
+        &.{
+            .{ .span = .{
+                .text = "(↑$usage.input )(↓$usage.output )(R$usage.cache_read )" ++
+                    "(W$usage.cache_write )(\\$$usage.cost )",
+            } },
+            .{
+                .span = .{ .text = "($usage.context.percent%/$usage.context.window)" },
+                .role_template = "$usage.context.role",
+            },
+        },
+        &.{.{ .span = .{ .text = "$model( • $thinking)" } }},
+    } },
+};
+
+test "the default footer is empty and default borders show only activity and spinner" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var status = sample;
+    status.actions = &.{.{ .name = "interrupt", .label = "interrupt", .key = "esc" }};
+    status.mode = "transcript";
+    status.keys = "ctrl+s";
+
+    try testing.expectEqual(@as(usize, 0), (try footer(arena, status)).len);
+    try expectEditor(&.{""}, &.{}, status);
+
+    status.activity = .{ .text = "Working" };
+    try expectEditor(&.{"  Working "}, &.{}, status);
+    const working = (try borders(arena, status))[0][0];
+    try testing.expectEqual(@as(usize, 3), working.len);
+    try testing.expect(working[1].spinner_ms != null and working[0].spinner_ms == null);
+
+    status.activity = .{ .text = "Downloading model catalog", .progress = 45 };
+    try expectEditor(&.{"  Downloading model catalog (45%) "}, &.{}, status);
+}
+
+test "templates expand cwd, usage, context fullness, model and level" {
+    try expectTemplateRows(
+        &.{ &.{"/work"}, &.{ "", "fake/model" } },
+        full_footer,
+        .{ .model = "fake/model", .cwd = "/work" },
+    );
     var acting = sample;
     acting.actions = &.{.{ .name = "interrupt", .label = "interrupt", .key = "esc" }};
-    try expectRows(&.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } }, acting);
-    try expectRows(
+    try expectTemplateRows(
+        &.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } },
+        full_footer,
+        acting,
+    );
+    try expectTemplateRows(
         &.{ &.{"/work"}, &.{ "", "fake/model • high" } },
+        full_footer,
         .{ .model = "fake/model", .level = .high, .cwd = "/work" },
     );
-    try expectRows(&.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } }, sample);
+    try expectTemplateRows(
+        &.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012 4.3%/1M", "fake/model" } },
+        full_footer,
+        sample,
+    );
 
     var status = sample;
     status.cost.unpriced = 2;
-    try expectRows(&.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012+ 4.3%/1M", "fake/model" } }, status);
+    try expectTemplateRows(
+        &.{ &.{"/work"}, &.{ "↑12k ↓1.2k R8.3k $0.012+ 4.3%/1M", "fake/model" } },
+        full_footer,
+        status,
+    );
 
     status.usage = .{ .output = 7, .cache_write = 2_000_000 };
     status.cost = .{ .unpriced = 1 };
     status.context = null;
-    try expectRows(&.{ &.{"/work"}, &.{ "↓7 W2M ", "fake/model" } }, status);
+    try expectTemplateRows(&.{ &.{"/work"}, &.{ "↓7 W2M ", "fake/model" } }, full_footer, status);
     status.usage = .{};
     status.cost = .{};
     status.context = sample.context;
-    try expectRows(&.{ &.{"/work"}, &.{ "4.3%/1M", "fake/model" } }, status);
+    try expectTemplateRows(&.{ &.{"/work"}, &.{ "4.3%/1M", "fake/model" } }, full_footer, status);
 }
 
-test "the footer shows the home directory as ~" {
+test "cwd template shows the home directory as ~" {
+    const cwd_row: []const tui_options.Row = &.{.{ .segments = &.{&.{.{ .span = .{ .text = "$cwd" } }}} }};
     const cases = [_]struct { ?[]const u8, []const u8, []const u8 }{
         .{ "/home/u", "/home/u", "~" },
         .{ "/home/u", "/home/u/src/jig", "~/src/jig" },
@@ -457,8 +515,9 @@ test "the footer shows the home directory as ~" {
         .{ "", "/home/u", "/home/u" },
     };
     for (cases) |case| {
-        try expectRows(
-            &.{ &.{case[2]}, &.{ "", "fake/model" } },
+        try expectTemplateRows(
+            &.{&.{case[2]}},
+            cwd_row,
             .{ .model = "fake/model", .cwd = case[1], .home = case[0] },
         );
     }
@@ -479,48 +538,44 @@ fn expectEditor(top: []const []const u8, bottom: []const []const u8, status: Sta
     }
 }
 
-test "the top border shows a spinner with activity on left and bound actions on right" {
-    try expectEditor(&.{ "", "" }, &.{ "", "" }, sample);
+test "templates expand hints, mode, and keys" {
+    const hints_row: tui_options.Row = .{ .segments = &.{
+        &.{.{ .span = .{ .text = "( $hints )", .style = .{ .role = .hint } } }},
+    } };
+    const status_row: tui_options.Row = .{ .segments = &.{
+        &.{.{ .span = .{ .text = "( $mode )", .style = .{ .role = .accent, .bold = true } } }},
+        &.{.{ .span = .{ .text = "( $keys )", .style = .{ .role = .hint } } }},
+    } };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    try expectTemplateRows(&.{&.{""}}, &.{hints_row}, sample);
+    try expectTemplateRows(&.{&.{ "", "" }}, &.{status_row}, sample);
+
     var status = sample;
-    status.activity = .{ .text = "Working" };
     status.actions = &.{
         .{ .name = "bash.stop", .label = "stop", .key = "alt+x" },
         .{ .name = "bash.background", .label = "run in background" },
         .{ .name = "interrupt", .label = "interrupt", .key = "esc" },
     };
-    try expectEditor(&.{ "  Working ", " alt+x stop · esc interrupt " }, &.{ "", "" }, status);
-
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const working = (try borders(arena_state.allocator(), status))[0][0];
-    try testing.expectEqual(@as(usize, 3), working.len);
-    try testing.expect(working[1].spinner_ms != null and working[0].spinner_ms == null);
-    const hints = (try borders(arena_state.allocator(), status))[0][1];
-    for (hints) |span| try testing.expectEqual(content.Role.hint, span.style.role);
-
-    status.activity = .{ .text = "Downloading model catalog", .progress = 45 };
-    try expectEditor(
-        &.{ "  Downloading model catalog (45%) ", " alt+x stop · esc interrupt " },
-        &.{ "", "" },
-        status,
-    );
-
     status.mode = "transcript";
     status.keys = "ctrl+s";
-    try expectEditor(
-        &.{ "  Downloading model catalog (45%) ", " alt+x stop · esc interrupt " },
-        &.{ " transcript ", " ctrl+s " },
-        status,
-    );
+
+    const hints = try expandRow(arena, hints_row, status);
+    try testing.expectEqualStrings(" alt+x stop · esc interrupt ", try row_view.plain(arena, hints[0]));
+    for (hints[0]) |span| try testing.expectEqual(content.Role.hint, span.style.role);
+
+    try expectTemplateRows(&.{&.{ " transcript ", " ctrl+s " }}, &.{status_row}, status);
 }
 
-test "the footer warns about a context that is nearly full with the role of the percent" {
+test "role template warns about a context that is nearly full" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     for ([_]struct { u64, content.Role }{ .{ 45_000, .normal }, .{ 800_000, .warning }, .{ 1_000_000, .err } }) |case| {
         var status = sample;
         status.context.?.tokens = case[0];
-        const used = (try footer(arena_state.allocator(), status))[1][0];
+        const used = (try expandRow(arena_state.allocator(), full_footer[1], status))[0];
         try testing.expectEqual(case[1], used[used.len - 1].style.role);
         try testing.expectEqual(content.Role.normal, used[0].style.role);
     }

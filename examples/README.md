@@ -7,7 +7,7 @@ Copy any module to the configuration directory (`$XDG_CONFIG_HOME/jig`, default 
 | File | Demonstrates |
 | --- | --- |
 | [sandbox.lua](sandbox.lua) | Enabling the sandbox with a starter policy. |
-| [tui/footer.lua](tui/footer.lua) | Adding the cache hit rate to the TUI's default footer. |
+| [tui/footer.lua](tui/footer.lua) | Setting a TUI footer with directory, usage, cache hit rate, and model. |
 | [tui/editor.lua](tui/editor.lua) | Adding the run time to the TUI's default editor borders with `${run.started\|elapsed}`. |
 | [providers.lua](providers.lua) | Adding a custom provider and a credential command. |
 | [tools/now.lua](tools/now.lua) | A minimal tool with no arguments. |

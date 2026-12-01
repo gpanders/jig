@@ -12,34 +12,15 @@ const transcripts = @import("transcript.zig");
 /// UI identifier exposed as `ui.name` in Lua.
 pub const name = "tui";
 
-/// Default footer template rows: cwd on row 1, usage and model on row 2.
-pub const default_footer: []const Row = &.{
-    .{ .segments = &.{&.{.{ .span = .{ .text = "$cwd" } }}} },
-    .{ .segments = &.{
-        &.{
-            .{ .span = .{
-                .text = "(↑$usage.input )(↓$usage.output )(R$usage.cache_read )" ++
-                    "(W$usage.cache_write )(\\$$usage.cost )",
-            } },
-            .{
-                .span = .{ .text = "($usage.context.percent%/$usage.context.window)" },
-                .role_template = "$usage.context.role",
-            },
-        },
-        &.{.{ .span = .{ .text = "$model( • $thinking)" } }},
-    } },
-};
+/// Default footer template rows.
+pub const default_footer: []const Row = &.{};
 
-/// Default editor border templates: activity and action hints on top, empty bottom.
+/// Default editor border templates: activity and spinner on top, empty bottom.
 pub const default_editor: Editor = .{
     .top = .{ .segments = &.{
         &.{.{ .span = .{ .text = "( $spinner $activity.text( \\($activity.progress%\\)) )" } }},
-        &.{.{ .span = .{ .text = "( $hints )", .style = .{ .role = .hint } } }},
     } },
-    .bottom = .{ .segments = &.{
-        &.{.{ .span = .{ .text = "( $mode )", .style = .{ .role = .accent, .bold = true } } }},
-        &.{.{ .span = .{ .text = "( $keys )", .style = .{ .role = .hint } } }},
-    } },
+    .bottom = .{},
 };
 
 pub const Options = struct {
@@ -840,7 +821,7 @@ test "the footer and the borders of the editor read as rows of segments" {
     const top = options.editor.?.top.segments;
     try testing.expectEqual(1, top.len);
     try testing.expectEqual(100, top[0][1].spinner_ms.?);
-    try testing.expectEqual(2, options.editor.?.bottom.segments.len);
+    try testing.expectEqual(0, options.editor.?.bottom.segments.len);
 
     const written = try std.json.Stringify.valueAlloc(arena, options, .{});
     try testing.expectEqualDeep(options, try read(arena, written, &problem));

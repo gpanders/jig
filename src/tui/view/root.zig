@@ -617,7 +617,7 @@ pub const View = struct {
             return surface;
         }
 
-        const footer_height: u16 = @intCast(std.math.clamp(self.footer_rows.len, 1, size.height - 4));
+        const footer_height: u16 = @intCast(@min(self.footer_rows.len, size.height - 4));
         const prompt_rows: u16 = @intCast(
             @min(try self.prompt.editor.height(ctx.arena, size.width), size.height - 3 - footer_height),
         );
@@ -677,7 +677,6 @@ pub const View = struct {
             .surface = try row_view.row(ctx, self.widget(), theme, size.width, self.borders[1], border),
         });
         for (0..footer_height) |index| {
-            const segments = if (index < self.footer_rows.len) self.footer_rows[index] else &.{};
             try children.append(ctx.arena, .{
                 .origin = .{ .row = @intCast(bottom_row + 1 + index), .col = 0 },
                 .surface = try row_view.row(
@@ -685,7 +684,7 @@ pub const View = struct {
                     self.widget(),
                     theme,
                     size.width,
-                    segments,
+                    self.footer_rows[index],
                     .{ .now_ms = self.builder.now_ms, .style = theme.footer },
                 ),
             });
@@ -1652,7 +1651,7 @@ test "prompt borders render segments over a rule with spinner frames" {
     );
 }
 
-test "a footer without content is one empty row" {
+test "an empty footer takes no rows" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1660,11 +1659,13 @@ test "a footer without content is one empty row" {
     var draw_state: Draw = undefined;
     try draw_state.init(10, 40);
     defer draw_state.deinit();
+    draw_state.editor.insert("hi") catch unreachable;
     draw_state.view.footer_rows = &.{};
 
     try draw_state.redraw();
-    try testing.expectEqualStrings("", std.mem.trimEnd(u8, try draw_state.fixture.row(9, arena), " "));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(8, arena), "────"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(9, arena), "────"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(8, arena), "hi"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(7, arena), "────"));
 }
 
 test "footer distributes one, two or three segments evenly across a row" {

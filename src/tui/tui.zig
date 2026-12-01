@@ -4609,7 +4609,7 @@ test "a new selection shows as a notice" {
     try testing.expectEqualStrings("plain", tui.transcript.items.items[1].notice.text);
 }
 
-test "without rows from the core, the footer and the editor borders show the session" {
+test "default chrome shows only activity and spinner, and options expand session templates" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4630,7 +4630,8 @@ test "without rows from the core, the footer and the editor borders show the ses
     } } });
     try harness.withKey(false, "ctrl+g", "git.status", "");
 
-    try expectChrome(arena, harness.tui, &.{ &.{"~/src"}, &.{ "", "fake/model" } }, &.{ "", "" });
+    try expectChrome(arena, harness.tui, &.{}, &.{""});
+    try testing.expectEqual(@as(usize, 0), harness.tui.view.borders[1].len);
 
     var used: protocol.Used = .{};
     try used.map.put(
@@ -4653,6 +4654,17 @@ test "without rows from the core, the footer and the editor borders show the ses
     list[1] = .{ .name = try dupe("git.status"), .label = try dupe("status"), .source = .extension };
     try harness.apply(.{ .actions = list });
 
+    try expectChrome(arena, harness.tui, &.{}, &.{"  Working "});
+    try testing.expectEqual(@as(usize, 0), harness.tui.view.borders[1].len);
+
+    try harness.setOptions(
+        \\{"footer":[["$cwd"],[
+        \\  ["(↑$usage.input )(↓$usage.output )(R$usage.cache_read )(\\$$usage.cost )",
+        \\   "($usage.context.percent%/$usage.context.window)"],
+        \\  "$model"
+        \\]],
+        \\ "editor":{"top":["( $spinner $activity.text )","( $hints )"]}}
+    );
     try expectChrome(
         arena,
         harness.tui,
@@ -4898,7 +4910,7 @@ test "the footer option takes the place of the footer of the TUI, and unknown op
     try screen.init(6, 20);
     defer screen.deinit();
     try harness.tui.draw(screen.win);
-    try testing.expectEqualStrings("fake", std.mem.trim(u8, try screen.row(5, arena), " "));
+    try testing.expect(std.mem.startsWith(u8, try screen.row(5, arena), "────"));
 
     try harness.setOptions("{\"footer\":[[\"fake · /tmp\",\"1%\"]]}");
     try harness.tui.draw(screen.win);
@@ -5256,6 +5268,8 @@ test "a resync clears stale usage from the footer while later usage restores it"
     defer harness.deinit();
     const tui = harness.tui;
 
+    try harness.setOptions("{\"footer\":[[\"(↑$usage.input)\"]]}");
+
     var used: models.Used = .{};
     try used.map.put(testing.allocator, try dupe("fake/model"), .{ .input = 1000, .output = 200 });
     try harness.apply(.{ .usage = .{
@@ -5265,12 +5279,12 @@ test "a resync clears stale usage from the footer while later usage restores it"
         .context_tokens = 1000,
         .context_window = 100_000,
     } });
-    try testing.expect(tui.view.footer_rows[1][0].len > 0);
+    try testing.expect(tui.view.footer_rows[0][0].len > 0);
 
     try harness.apply(.resync);
     try harness.apply(.replay_start);
     try harness.apply(.replay_end);
-    try testing.expectEqual(@as(usize, 0), tui.view.footer_rows[1][0].len);
+    try testing.expectEqual(@as(usize, 0), tui.view.footer_rows[0][0].len);
 
     var restored: models.Used = .{};
     try restored.map.put(testing.allocator, try dupe("fake/model"), .{ .input = 500 });
@@ -5281,7 +5295,7 @@ test "a resync clears stale usage from the footer while later usage restores it"
         .context_tokens = 500,
         .context_window = 100_000,
     } });
-    try testing.expect(tui.view.footer_rows[1][0].len > 0);
+    try testing.expect(tui.view.footer_rows[0][0].len > 0);
 }
 
 test "a replay brings back the prompts that wait and the run that goes on" {
@@ -5728,9 +5742,9 @@ test "pointer shape switches between hand, text cursor and arrow by target" {
     const cases = [_]struct { i16, i16, vaxis.Mouse.Shape }{
         .{ 0, 2, .pointer },
         .{ 1, 4, .text },
-        // The footer, then the prompt.
+        // The bottom border, then the prompt.
         .{ 11, 4, .default },
-        .{ 9, 4, .text },
+        .{ 10, 4, .text },
     };
     for (cases) |case| {
         try testing.expect(
@@ -5745,7 +5759,7 @@ test "pointer shape switches between hand, text cursor and arrow by target" {
     }
     // Motion that keeps the shape needs no frame.
     try testing.expect(
-        try tui.handle(.{ .mouse = .{ .row = 9, .col = 6, .button = .none, .mods = .{}, .type = .motion } }),
+        try tui.handle(.{ .mouse = .{ .row = 10, .col = 6, .button = .none, .mods = .{}, .type = .motion } }),
     );
     try testing.expect(!tui.dirty);
 }
@@ -5794,22 +5808,22 @@ test "the wheel scrolls the transcript" {
     var screen: Fixture = undefined;
     try screen.init(12, 40);
     defer screen.deinit();
-    // The transcript shows seven rows above the padding and the prompt.
+    // The transcript shows eight rows above the padding and the prompt.
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  9 "));
+    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  8 "));
 
     try testing.expect(
         try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_up, .mods = .{}, .type = .press } }),
     );
     try testing.expect(tui.dirty);
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  6 "));
+    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  5 "));
 
     try testing.expect(
         try tui.handle(.{ .mouse = .{ .col = 2, .row = 1, .button = .wheel_down, .mods = .{}, .type = .press } }),
     );
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  9 "));
+    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  8 "));
 }
 
 test "a turn of the wheel scrolls what it started on: an open call that can move, or else the transcript" {
@@ -5835,7 +5849,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
         .open = true,
     } });
     var screen: Fixture = undefined;
-    try screen.init(14, 40);
+    try screen.init(13, 40);
     defer screen.deinit();
     // The reply ends at the top, and the four rows of the call fill rows 4 to 7.
     try tui.draw(screen.win);
@@ -6349,7 +6363,7 @@ test "modes shadow outside keys, enforce exclusive, support once and nested stac
     try testing.expectEqual(@as(u8, 0), tui.mode_depth);
 }
 
-test "default editor bottom border displays pending $keys and active $mode" {
+test "editor bottom border displays pending $keys and active $mode" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6360,6 +6374,12 @@ test "default editor bottom border displays pending $keys and active $mode" {
 
     try harness.setOptions(
         \\{
+        \\  "editor": {
+        \\    "bottom": [
+        \\      ["( $mode )", { "role": "accent", "bold": true }],
+        \\      ["( $keys )", { "role": "hint" }]
+        \\    ]
+        \\  },
         \\  "modes": { "transcript": { "exclusive": true } },
         \\  "keys": [
         \\    { "key": "ctrl+s>t", "action": "tui:enter_mode", "args": { "name": "transcript" } },
