@@ -1392,6 +1392,7 @@ pub const Core = struct {
         const self: *Core = @ptrCast(@alignCast(ctx));
         self.sendNotice(switch (level) {
             .info => .info,
+            .warning => .warning,
             .err => .err,
         }, text);
     }
@@ -1851,7 +1852,12 @@ const Notes = struct {
 
     fn send(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
         const self: *Notes = @ptrCast(@alignCast(ctx));
-        self.add(if (level == .info) .info else .err, self.arena.dupe(u8, text) catch return);
+        const kind: Notice.Kind = switch (level) {
+            .info => .info,
+            .warning => .warning,
+            .err => .err,
+        };
+        self.add(kind, self.arena.dupe(u8, text) catch return);
     }
 
     fn add(self: *Notes, kind: Notice.Kind, text: []const u8) void {
@@ -9084,7 +9090,7 @@ test "an interrupt while streaming keeps the partial text without the thinking" 
         protocol.Response{ .id = 2, .outcome = .{ .result = .interrupt } },
         harness.log.events.items[6].response,
     );
-    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[7].notice.kind);
+    try testing.expectEqual(Notice.Kind.warning, harness.log.events.items[7].notice.kind);
 
     try harness.run("second");
     try expectMessages(
@@ -9131,7 +9137,7 @@ test "an interrupt that the provider does not report keeps the text and drops th
         try harness.log.tags(arena),
     );
     try testing.expect(harness.log.events.items[7].tool_result.is_error);
-    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[8].notice.kind);
+    try testing.expectEqual(Notice.Kind.warning, harness.log.events.items[8].notice.kind);
     try testing.expectError(error.FileNotFound, dir.read("out.txt"));
 
     try harness.run("second");
@@ -9197,7 +9203,7 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
         },
         try harness.log.tags(arena),
     );
-    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[11].notice.kind);
+    try testing.expectEqual(Notice.Kind.warning, harness.log.events.items[11].notice.kind);
     const first = harness.log.events.items[9].tool_result;
     try testing.expect(!first.is_error);
     try testing.expectStringStartsWith(first.body[0].bundle.plain().?, "partial\n");
@@ -9598,7 +9604,7 @@ test "attaching after a detached interrupt delivers the notice once and returns 
     const got = second.events.items;
     try testing.expectEqual(0, got[1].prompts_returned.count);
     try testing.expectEqualStrings("two", got[1].prompts_returned.text);
-    try testing.expectEqual(.interrupted, got[2].notice.kind);
+    try testing.expectEqual(.warning, got[2].notice.kind);
 }
 
 test "the calls of a reply that failed show as not run" {
@@ -11072,7 +11078,7 @@ test "stopping the agent during a run ends the run" {
     try harness.log.waitFor(.text_delta, 1);
     harness.core.stop();
     try harness.log.waitForRunEnds(1);
-    try testing.expectEqual(Notice.Kind.interrupted, harness.log.events.items[5].notice.kind);
+    try testing.expectEqual(Notice.Kind.warning, harness.log.events.items[5].notice.kind);
 }
 
 test "an event with bytes that are not UTF-8 reaches the user, the provider and the session file as text" {
@@ -11361,7 +11367,9 @@ test "interrupt during retry wait cancels immediately" {
     try testing.expectEqual(@as(usize, 1), harness.script.count());
     var saw_interrupted = false;
     for (harness.log.events.items) |ev| {
-        if (ev == .notice and ev.notice.kind == .interrupted) saw_interrupted = true;
+        if (ev == .notice and ev.notice.kind == .warning and std.mem.eql(u8, ev.notice.text, "interrupted")) {
+            saw_interrupted = true;
+        }
     }
     try testing.expect(saw_interrupted);
 }

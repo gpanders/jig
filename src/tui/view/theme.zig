@@ -41,7 +41,7 @@ pub const Theme = struct {
     /// The mark of an event from outside the conversation.
     event: vaxis.Style,
     notice_error: vaxis.Style,
-    notice_interrupted: vaxis.Style,
+    notice_warning: vaxis.Style,
     notice_info: vaxis.Style,
     /// The border of the prompt.
     editor_border: vaxis.Style,
@@ -124,7 +124,7 @@ pub const default: Theme = .{
     .tool_name = .{ .bold = true },
     .event = .{ .fg = color(5) },
     .notice_error = .{ .fg = color(1) },
-    .notice_interrupted = .{ .fg = color(3) },
+    .notice_warning = .{ .fg = color(3) },
     .notice_info = .{ .dim = true },
     .editor_border = .{ .fg = color(5) },
     .spinner = .{},

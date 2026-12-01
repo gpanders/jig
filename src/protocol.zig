@@ -56,7 +56,7 @@ pub const Notice = struct {
     kind: Kind,
     text: []const u8,
 
-    pub const Kind = enum { err, interrupted, info };
+    pub const Kind = enum { err, warning, info };
 };
 
 /// Conversation history was compacted.

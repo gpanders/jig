@@ -5612,7 +5612,7 @@ test "the TUI tells the terminal whether it works, waits for an answer, failed o
     try testing.expect(Tui.sameStatus(tui.programStatus(), .{ .state = .@"error", .msg = "rate limited" }));
 
     try harness.startRun();
-    try harness.apply(.{ .notice = .{ .kind = .interrupted, .text = try testing.allocator.dupe(u8, "interrupted") } });
+    try harness.apply(.{ .notice = .{ .kind = .warning, .text = try testing.allocator.dupe(u8, "interrupted") } });
     try harness.endRun();
     try testing.expectEqual(ProgramStatus.State.idle, tui.programStatus().state);
 

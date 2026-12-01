@@ -217,7 +217,7 @@ function jig.emit(namespace, name, event) end
 
 ---Shows a notice to the user.
 ---@param text string
----@param level? "info"|"error" The default is "info".
+---@param level? "info"|"warning"|"error" The default is "info".
 function jig.notify(text, level) end
 
 ---@class jig.Levels Provider values for each thinking level. Omit unsupported levels. For "anthropic_messages", non-`off` values set adaptive thinking effort; `off` is not sent.

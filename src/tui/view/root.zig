@@ -1531,7 +1531,7 @@ test "notices are red for errors and yellow when interrupted" {
     try draw_state.init(12, 20);
     defer draw_state.deinit();
     draw_state.notice(.err, "bad");
-    draw_state.notice(.interrupted, "stop");
+    draw_state.notice(.warning, "stop");
 
     try draw_state.redraw();
 

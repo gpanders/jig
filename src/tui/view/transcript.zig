@@ -812,7 +812,7 @@ const Item = struct {
             .notice => |notice| {
                 const style: vaxis.Style = switch (notice.kind) {
                     .err => theme.notice_error,
-                    .interrupted => theme.notice_interrupted,
+                    .warning => theme.notice_warning,
                     .info => theme.notice_info,
                 };
                 const segments = try view_text.linkSegments(

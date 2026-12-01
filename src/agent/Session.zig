@@ -1046,7 +1046,7 @@ fn firstLine(raw: []const u8, max_bytes: usize) []const u8 {
 fn showProblem(self: *Session, ctx: *const RunContext, problem: Run.Problem) void {
     const detail = if (ctx.stream) |*stream| stream.diagnostics.message() else "";
     switch (problem) {
-        .interrupted => self.notify(.interrupted, "interrupted"),
+        .interrupted => self.notify(.warning, "interrupted"),
         .model_unavailable => {
             var buffer: [256]u8 = undefined;
             const text = "the prompt did not run: the model {s} is not available";

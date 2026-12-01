@@ -5188,9 +5188,10 @@ fn notify(state_or_null: ?State) callconv(.c) c_int {
         state,
         2,
         "info",
-        &[_:null][*c]const u8{ "info", "error" },
+        &[_:null][*c]const u8{ "info", "warning", "error" },
     )) {
         0 => .info,
+        1 => .warning,
         else => .err,
     };
     if (host.sink) |sink| {
@@ -6870,20 +6871,25 @@ test "jig.notify buffers notices during init and sends immediately once running"
     defer notices.deinit();
     try t.load(
         \\jig.notify("loaded")
+        \\jig.notify("heads up", "warning")
         \\jig.notify("careful", "error")
-        \\jig.tool { name = "tell", execute = function(_, args) jig.notify("running " .. args.what) return "told" end }
+        \\jig.tool {
+        \\  name = "tell",
+        \\  execute = function(_, args) jig.notify("running " .. args.what, "warning") return "told" end,
+        \\}
     );
-    try testing.expectEqual(2, t.host.notices.items.len);
+    try testing.expectEqual(3, t.host.notices.items.len);
     try testing.expectEqualStrings("loaded", t.host.notices.items[0].text);
     try testing.expectEqual(tools.Notify.Level.info, t.host.notices.items[0].level);
-    try testing.expectEqual(tools.Notify.Level.err, t.host.notices.items[1].level);
+    try testing.expectEqual(tools.Notify.Level.warning, t.host.notices.items[1].level);
+    try testing.expectEqual(tools.Notify.Level.err, t.host.notices.items[2].level);
 
     t.host.sink = notices.sink();
     try testing.expectEqualStrings("told", t.call("tell", "{\"what\":\"now\"}").text);
-    try testing.expectEqual(2, t.host.notices.items.len);
+    try testing.expectEqual(3, t.host.notices.items.len);
     try testing.expectEqual(1, notices.lines.items.len);
     try testing.expectEqualStrings("running now", notices.lines.items[0].text);
-    try testing.expectEqual(tools.Notify.Level.info, notices.lines.items[0].level);
+    try testing.expectEqual(tools.Notify.Level.warning, notices.lines.items[0].level);
 }
 
 test "jig.providers seeds core defaults and lets Lua add, edit or remove entries" {

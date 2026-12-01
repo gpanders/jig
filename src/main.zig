@@ -1200,6 +1200,7 @@ pub fn main(init: std.process.Init) !void {
     if (known.notice) |text| try problems.append(arena, .{ .source = .credentials, .text = text });
     if (host) |lua_host| for (lua_host.notices.items) |notice| switch (notice.level) {
         .info => try events.append(arena, .{ .kind = .info, .text = notice.text }),
+        .warning => try problems.append(arena, .{ .source = .init, .kind = .warning, .text = notice.text }),
         .err => try problems.append(arena, .{ .source = .init, .text = notice.text }),
     };
     for (loaded.notices) |text| try problems.append(arena, .{ .source = .config, .text = text });

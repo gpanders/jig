@@ -2500,7 +2500,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                 );
                 self.sendNotice(.info, msg);
             },
-            .interrupted => agent.session.?.notify(.interrupted, "interrupted"),
+            .interrupted => agent.session.?.notify(.warning, "interrupted"),
             .out_of_memory => {
                 // The root goes on with the next prompt. A subagent ends, and its
                 // reply says why.
@@ -2769,7 +2769,7 @@ fn compacted(self: *Loop, event: Run.Event) void {
     if (oom) {
         self.sendNotice(.err, "out of memory");
     } else if (aborted) {
-        self.sendNotice(.interrupted, "interrupted");
+        self.sendNotice(.warning, "interrupted");
     }
     root.session.?.release();
     root.streaming.clear(self.core.gpa);

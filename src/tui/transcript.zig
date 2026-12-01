@@ -1058,11 +1058,11 @@ test "a failed result marks the tool failed and notices are kept" {
 
     transcript.apply(try makeCall(gpa, "call-1"));
     transcript.apply(try makeResult(gpa, "call-1", "bad", "bad", true));
-    transcript.apply(.{ .notice = .{ .kind = .interrupted, .text = try gpa.dupe(u8, "interrupted") } });
+    transcript.apply(.{ .notice = .{ .kind = .warning, .text = try gpa.dupe(u8, "interrupted") } });
 
     try testing.expectEqual(State.failed, transcript.items.items[0].tool.state);
     try testing.expectEqual(@as(usize, 2), transcript.items.items.len);
-    try testing.expectEqual(protocol.Notice.Kind.interrupted, transcript.items.items[1].notice.kind);
+    try testing.expectEqual(protocol.Notice.Kind.warning, transcript.items.items[1].notice.kind);
 }
 
 test "the tools display opens or closes every call, and later calls follow it" {

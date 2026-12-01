@@ -179,7 +179,7 @@ pub const Notify = struct {
     ctx: *anyopaque,
     send: *const fn (ctx: *anyopaque, level: Level, text: []const u8) void,
 
-    pub const Level = enum { info, err };
+    pub const Level = enum { info, warning, err };
 };
 
 /// Result of a tool call. `text` goes to the model. `summary`, `expanded` and
