@@ -63,6 +63,10 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(action);
         },
+        .stop_job => |job| {
+            try json.objectField("params");
+            try json.write(job);
+        },
         .dialog_reply => |reply| {
             try json.objectField("params");
             try json.write(reply);
@@ -171,6 +175,13 @@ pub fn readRequest(
                 @FieldType(Request.Method, "run_action"),
                 gpa,
                 try fromValue(@FieldType(Request.Method, "run_action"), arena, envelope.params),
+            ),
+        },
+        .stop_job => .{
+            .stop_job = try own(
+                @FieldType(Request.Method, "stop_job"),
+                gpa,
+                try fromValue(@FieldType(Request.Method, "stop_job"), arena, envelope.params),
             ),
         },
         .dialog_reply => .{
@@ -670,6 +681,23 @@ test "every message is one line and reads back as the same message" {
         .{ .agent_start = .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "" } },
         .{ .agent_update = .{ .id = "s", .parent = "", .call = "", .name = "default", .title = tricky } },
         .{ .agent_end = "s/2" },
+        .{ .job_start = .{
+            .id = "s/1",
+            .agent = "s",
+            .call = "c1",
+            .tool = "bash",
+            .summary = "zig build test",
+            .started_ms = 1_700_000_000_000,
+        } },
+        .{ .job_output = .{ .id = "s/1", .call = "c1", .text = "building...\n" } },
+        .{ .job_end = .{
+            .id = "s/1",
+            .status = .exited,
+            .code = 0,
+            .result = "ok",
+            .ended_ms = 1_700_000_002_000,
+        } },
+        .{ .job_remove = "s/1" },
         .{ .stream_discard = .{ .text = 12, .thinking = 7 } },
         .{ .prompt_start = .{ .text = "one", .time = -1 } },
         .{ .subscription_end = "20260102T030405-0123abcd" },
@@ -781,6 +809,7 @@ test "every request is one line and reads back as the same request" {
         },
         .{ .id = 21, .method = .{ .change_dir = "../work dir" } },
         .{ .id = 22, .method = .status },
+        .{ .id = 23, .method = .{ .stop_job = .{ .id = "s/1" } } },
         .{ .id = std.math.maxInt(protocol.RequestId), .method = .{ .interrupt = "" } },
     };
     for (requests) |request| {
@@ -804,6 +833,7 @@ test "every request is one line and reads back as the same request" {
             .interrupt => |id| try testing.expectEqualStrings(request.method.interrupt, id),
             .change_dir => |path| try testing.expectEqualStrings(request.method.change_dir, path),
             .run_action => |action| try testing.expectEqualDeep(request.method.run_action, action),
+            .stop_job => |job| try testing.expectEqualDeep(request.method.stop_job, job),
             .sandbox_run => |check| try testing.expectEqualDeep(request.method.sandbox_run, check),
             .dialog_reply => |reply| try testing.expectEqualDeep(request.method.dialog_reply, reply),
             .set_thinking => |selected| try testing.expectEqualDeep(request.method.set_thinking, selected),

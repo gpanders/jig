@@ -5,6 +5,7 @@
 const std = @import("std");
 const bash = @import("bash.zig");
 const content = @import("../ui/content.zig");
+const protocol = @import("../protocol.zig");
 const Latch = @import("../Latch.zig");
 const schema = @import("schema.zig");
 const tools = @import("../tools.zig");
@@ -239,14 +240,48 @@ pub const Jobs = struct {
     /// How many end reports are on their way to `ended`.
     sending: usize = 0,
 
-    /// Callback invoked with the starting agent id, tool name, job id, and
-    /// completion summary text. Must copy any retained data.
+    /// Callbacks invoked on job lifecycle events. Callbacks must copy any
+    /// retained data and never block on `Jobs`.
     pub const Ended = struct {
         ctx: *anyopaque,
         send: *const fn (ctx: *anyopaque, agent_id: []const u8, tool: []const u8, id: u32, text: []const u8) void,
         /// When true, the receiver clears `notifying` via `markNotified(id)`
         /// when it handles the delivered event.
         ack_on_deliver: bool = false,
+        on_start: ?*const fn (ctx: *anyopaque, entry: Snapshot) void = null,
+        on_output: ?*const fn (
+            ctx: *anyopaque,
+            agent_id: []const u8,
+            id: u32,
+            call_id: []const u8,
+            text: []const u8,
+        ) void = null,
+        on_end: ?*const fn (
+            ctx: *anyopaque,
+            id: u32,
+            status: Status,
+            result: []const u8,
+            ended_ms: i64,
+        ) void = null,
+        on_remove: ?*const fn (ctx: *anyopaque, id: u32) void = null,
+    };
+
+    pub const Snapshot = struct {
+        id: u32,
+        agent_id: []const u8,
+        call_id: []const u8,
+        tool: []const u8,
+        label: []const u8,
+        started_ms: i64,
+        status: ?Status = null,
+        result: []const u8 = "",
+        ended_ms: ?i64 = null,
+    };
+
+    pub const OutputTail = struct {
+        id: u32,
+        call_id: []const u8,
+        text: []const u8,
     };
 
     pub const incomplete_note = "; output may be incomplete";
@@ -299,6 +334,7 @@ pub const Jobs = struct {
     pub const Task = struct {
         tool: []const u8,
         label: []const u8,
+        call_id: []const u8 = "",
         started: Io.Timestamp,
         /// Output already produced before detaching into the background.
         seen: []const u8 = "",
@@ -455,6 +491,7 @@ pub const Jobs = struct {
         return self.startTask(agent_id, .{
             .tool = tool.name,
             .label = tool.name,
+            .call_id = ctx.call_id,
             .started = Io.Clock.awake.now(self.io),
             .state = state,
             .run = CallState.run,
@@ -469,17 +506,24 @@ pub const Jobs = struct {
         errdefer self.gpa.destroy(job);
         const owner = try self.gpa.dupe(u8, agent_id);
         errdefer self.gpa.free(owner);
+        const call_id = try self.gpa.dupe(u8, task.call_id);
+        errdefer self.gpa.free(call_id);
         const tool_name = try self.gpa.dupe(u8, task.tool);
         errdefer self.gpa.free(tool_name);
         const label = try self.gpa.dupe(u8, task.label);
         errdefer self.gpa.free(label);
+        const elapsed_ns = @max(task.started.untilNow(self.io, .awake).nanoseconds, 0);
+        const elapsed_ms: i64 = @intCast(@divTrunc(elapsed_ns, std.time.ns_per_ms));
+        const started_ms = Io.Clock.real.now(self.io).toMilliseconds() - elapsed_ms;
         job.* = .{
             .jobs = self,
             .id = undefined,
             .agent_id = owner,
+            .call_id = call_id,
             .tool = tool_name,
             .label = label,
             .started = task.started,
+            .started_ms = started_ms,
             .sandbox_call = task.sandbox_call,
             .spill_fn = task.spill_fn,
             .state = task.state,
@@ -492,14 +536,42 @@ pub const Jobs = struct {
         job.total = initial_total;
         job.read_to = initial_total - content.partialEnd(task.seen);
 
-        const reaped = try self.reserveSlot(agent_id, job, task.reuse_id);
-        if (reaped) |old| old.awaitAndDeinit(self.gpa, self.io);
+        const reserved = try self.reserveSlot(agent_id, job, task.reuse_id);
+        if (reserved.listener) |listener| {
+            if (reserved.reaped) |old| {
+                if (old.id != job.id) {
+                    if (listener.on_remove) |notify_remove| notify_remove(listener.ctx, old.id);
+                }
+            }
+            if (listener.on_start) |notify_start| {
+                notify_start(listener.ctx, .{
+                    .id = job.id,
+                    .agent_id = job.agent_id,
+                    .call_id = job.call_id,
+                    .tool = job.tool,
+                    .label = job.label,
+                    .started_ms = job.started_ms,
+                });
+            }
+            job.ready.set(self.io);
+            self.finishSending();
+        } else {
+            job.ready.set(self.io);
+        }
+        if (reserved.reaped) |old| old.awaitAndDeinit(self.gpa, self.io);
         return job.id;
     }
 
+    const Reserved = struct {
+        reaped: ?*Job = null,
+        listener: ?Ended = null,
+    };
+
     /// Reserves a slot for `job` under `agent_id`, reaping the oldest ended
     /// entry for that agent if the cap is reached, and starts its task.
-    fn reserveSlot(self: *Jobs, agent_id: []const u8, job: *Job, reuse_id: ?u32) Error!?*Job {
+    /// Leaves `job.ready` unset so `startTask` notifies observers before the
+    /// worker task can emit output or finish.
+    fn reserveSlot(self: *Jobs, agent_id: []const u8, job: *Job, reuse_id: ?u32) Error!Reserved {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         if (self.max_per_agent == 0) return error.JobsDisabled;
@@ -537,8 +609,20 @@ pub const Jobs = struct {
         job.has_task = true;
         if (self.next_id <= job.id) self.next_id = job.id + 1;
         self.entries.putAssumeCapacity(job.id, job);
-        job.ready.set(self.io);
-        return reaped;
+        const listener: ?Ended = if (self.ended) |ended| blk: {
+            if (ended.on_start != null or (reaped != null and ended.on_remove != null)) {
+                self.sending += 1;
+                break :blk ended;
+            }
+            break :blk null;
+        } else null;
+        return .{ .reaped = reaped, .listener = listener };
+    }
+
+    fn finishSending(self: *Jobs) void {
+        self.mutex.lockUncancelable(self.io);
+        self.sending -= 1;
+        self.mutex.unlock(self.io);
     }
 
     fn findFor(self: *Jobs, agent_id: []const u8, id: u32) ?*Job {
@@ -666,6 +750,60 @@ pub const Jobs = struct {
         if (self.entries.get(id)) |job| job.notifying = false;
     }
 
+    /// Snapshots every job currently in the table (running and ended), oldest first.
+    pub fn snapshot(self: *Jobs, arena: Allocator) Allocator.Error![]Snapshot {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const items = try arena.alloc(Snapshot, self.entries.count());
+        for (self.entries.values(), items) |job, *slot| {
+            slot.* = .{
+                .id = job.id,
+                .agent_id = try arena.dupe(u8, job.agent_id),
+                .call_id = try arena.dupe(u8, job.call_id),
+                .tool = try arena.dupe(u8, job.tool),
+                .label = try arena.dupe(u8, job.label),
+                .started_ms = job.started_ms,
+                .status = job.status,
+                .result = try arena.dupe(u8, job.end_preview),
+                .ended_ms = job.ended_ms,
+            };
+        }
+        return items;
+    }
+
+    /// Returns the buffered output tail for every running job started by `agent_id`.
+    pub fn runningOutputs(
+        self: *Jobs,
+        arena: Allocator,
+        agent_id: []const u8,
+        max_bytes: usize,
+    ) Allocator.Error![]OutputTail {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        var items: std.ArrayList(OutputTail) = .empty;
+        for (self.entries.values()) |job| {
+            if (job.status != null or !std.mem.eql(u8, job.agent_id, agent_id)) continue;
+            if (job.kept.items.len == 0) continue;
+            const tail = job.kept.items[protocol.outputTail(job.kept.items, max_bytes)..];
+            try items.append(arena, .{
+                .id = job.id,
+                .call_id = try arena.dupe(u8, job.call_id),
+                .text = try arena.dupe(u8, tail),
+            });
+        }
+        return items.items;
+    }
+
+    /// Stops job `id` regardless of which agent started it.
+    pub fn stopById(self: *Jobs, id: u32) StopResult {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const job = self.entries.get(id) orelse return .not_found;
+        if (job.status != null) return .not_running;
+        stopLocked(self.io, job);
+        return .stopped;
+    }
+
     /// Stops job `id` if it belongs to `agent_id` and is still running.
     pub fn stop(self: *Jobs, agent_id: []const u8, id: u32) StopResult {
         self.mutex.lockUncancelable(self.io);
@@ -678,13 +816,25 @@ pub const Jobs = struct {
 
     /// Removes and frees ended job `id` if it belongs to `agent_id`.
     pub fn close(self: *Jobs, agent_id: []const u8, id: u32) CloseResult {
+        var listener: ?Ended = null;
         const job = removed: {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             const found = self.findFor(agent_id, id) orelse return .not_found;
             if (found.status == null or found.waiters > 0) return .still_running;
-            break :removed self.entries.fetchOrderedRemove(id).?.value;
+            const entry = self.entries.fetchOrderedRemove(id).?.value;
+            if (self.ended) |ended| {
+                if (ended.on_remove != null) {
+                    self.sending += 1;
+                    listener = ended;
+                }
+            }
+            break :removed entry;
         };
+        if (listener) |ended| {
+            ended.on_remove.?(ended.ctx, id);
+            self.finishSending();
+        }
         job.awaitAndDeinit(self.gpa, self.io);
         return .closed;
     }
@@ -772,9 +922,11 @@ const Job = struct {
     jobs: *Jobs,
     id: u32,
     agent_id: []const u8,
+    call_id: []const u8,
     tool: []const u8,
     label: []const u8,
     started: Io.Timestamp,
+    started_ms: i64,
     sandbox_call: u64 = 0,
     spill_fn: ?*const fn (
         state: *anyopaque,
@@ -803,11 +955,15 @@ const Job = struct {
     read_to: u64 = 0,
     /// Final result text returned by the task, owned by `jobs.gpa`.
     result_text: []const u8 = "",
+    /// Capped end-event preview text for protocol snapshots, owned by `jobs.gpa`.
+    end_preview: []const u8 = "",
     result_read: bool = false,
     incomplete: bool = false,
     status: ?Jobs.Status = null,
     /// How long the job ran, once it ended.
     ended: ?Io.Duration = null,
+    /// Wall-clock Unix milliseconds when the job ended.
+    ended_ms: ?i64 = null,
     /// True while `ended.send` is delivering this job's end event.
     notifying: bool = false,
     stopping: bool = false,
@@ -820,9 +976,11 @@ const Job = struct {
     fn deinit(self: *Job, gpa: Allocator, io: Io) void {
         if (self.deinit_fn) |drop| drop(gpa, io, self.state);
         gpa.free(self.agent_id);
+        gpa.free(self.call_id);
         gpa.free(self.tool);
         gpa.free(self.label);
         if (self.result_text.len > 0) gpa.free(self.result_text);
+        if (self.end_preview.len > 0) gpa.free(self.end_preview);
         self.kept.deinit(gpa);
         gpa.destroy(self);
     }
@@ -893,13 +1051,28 @@ const Job = struct {
 
     fn append(self: *Job, bytes: []const u8) void {
         const jobs = self.jobs;
-        jobs.mutex.lockUncancelable(jobs.io);
-        defer jobs.mutex.unlock(jobs.io);
-        self.kept.appendSlice(jobs.gpa, bytes) catch return;
-        self.total += bytes.len;
-        if (self.kept.items.len > max_kept) {
-            @memmove(self.kept.items[0..max_read], self.kept.items[self.kept.items.len - max_read ..]);
-            self.kept.shrinkRetainingCapacity(max_read);
+        var listener: ?Jobs.Ended = null;
+        {
+            jobs.mutex.lockUncancelable(jobs.io);
+            defer jobs.mutex.unlock(jobs.io);
+            self.kept.appendSlice(jobs.gpa, bytes) catch return;
+            self.total += bytes.len;
+            if (self.kept.items.len > max_kept) {
+                @memmove(self.kept.items[0..max_read], self.kept.items[self.kept.items.len - max_read ..]);
+                self.kept.shrinkRetainingCapacity(max_read);
+            }
+            if (bytes.len > 0) {
+                if (jobs.ended) |ended| {
+                    if (ended.on_output != null) {
+                        jobs.sending += 1;
+                        listener = ended;
+                    }
+                }
+            }
+        }
+        if (listener) |ended| {
+            ended.on_output.?(ended.ctx, self.agent_id, self.id, self.call_id, bytes);
+            jobs.finishSending();
         }
     }
 
@@ -924,23 +1097,31 @@ const Job = struct {
         var listener: ?Jobs.Ended = null;
         var seconds: f64 = 0;
         var final_status: Jobs.Status = undefined;
+        var ended_ms: i64 = 0;
         var preview: EventText = .{ .text = owned_text };
+        var short_preview: []const u8 = "";
         {
             jobs.mutex.lockUncancelable(io);
             defer jobs.mutex.unlock(io);
+            if (owned_text.len == 0 and self.kept.items.len > 0) {
+                const tail = tailPreview(self.kept.items, self.total);
+                preview = .{
+                    .text = event_arena.allocator().dupe(u8, tail.text) catch "",
+                    .cut = tail.cut,
+                };
+            }
+            short_preview = previewSlice(preview);
+            if (short_preview.len > 0) {
+                self.end_preview = jobs.gpa.dupe(u8, short_preview) catch "";
+            }
             listener = jobs.ended;
             if (listener != null) {
                 jobs.sending += 1;
                 self.notifying = true;
-                if (owned_text.len == 0 and self.kept.items.len > 0) {
-                    const tail = tailPreview(self.kept.items, self.total);
-                    preview = .{
-                        .text = event_arena.allocator().dupe(u8, tail.text) catch "",
-                        .cut = tail.cut,
-                    };
-                }
             }
             self.ended = self.started.untilNow(io, .awake);
+            ended_ms = Io.Clock.real.now(io).toMilliseconds();
+            self.ended_ms = ended_ms;
             final_status = if (self.stopping) .stopped else outcome.status;
             self.status = final_status;
             self.incomplete = outcome.incomplete;
@@ -949,6 +1130,9 @@ const Job = struct {
             seconds = @as(f64, @floatFromInt(self.ended.?.nanoseconds)) / std.time.ns_per_s;
         }
         const ended = listener orelse return;
+        if (ended.on_end) |notify_end| {
+            notify_end(ended.ctx, self.id, final_status, short_preview, ended_ms);
+        }
         const text = formatEvent(
             event_arena.allocator(),
             self.id,
@@ -1041,6 +1225,14 @@ fn tailPreview(kept: []const u8, total: u64) EventText {
     return .{ .text = trimmed[start..], .cut = .head };
 }
 
+fn previewSlice(preview: EventText) []const u8 {
+    if (preview.cut == .head) return preview.text;
+    const trimmed = std.mem.trim(u8, preview.text, &std.ascii.whitespace);
+    if (trimmed.len == 0) return "";
+    if (preview.cut == .none and trimmed.len <= max_event_result) return trimmed;
+    return trimmed[0..content.cut(trimmed, max_event_result)];
+}
+
 fn formatEvent(
     arena: Allocator,
     id: u32,
@@ -1131,9 +1323,11 @@ test "job output compacts without losing readable bytes or changing the omitted 
         .jobs = &jobs,
         .id = 1,
         .agent_id = "",
+        .call_id = "",
         .tool = "bash",
         .label = "",
         .started = Io.Clock.awake.now(testing.io),
+        .started_ms = 0,
     };
     defer job.kept.deinit(testing.allocator);
     try jobs.entries.put(testing.allocator, 1, &job);

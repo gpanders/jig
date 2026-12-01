@@ -429,6 +429,9 @@ const Clients = struct {
             .agent_start,
             .agent_update,
             .agent_end,
+            .job_start,
+            .job_end,
+            .job_remove,
             .session,
             => true,
             else => false,
@@ -450,6 +453,7 @@ const Clients = struct {
             .tool_start,
             .tool_output,
             .tool_result,
+            .job_output,
             .event,
             .compaction,
             => true,
@@ -953,6 +957,15 @@ pub fn main(core: *Core, root: *Session) void {
                 self.send(message);
             },
             .agent_message => |tagged| self.received(tagged.agent, tagged.message),
+            .job_output => |out| {
+                defer core.gpa.free(out.agent);
+                const target = if (out.agent.len > 0) self.agentWith(out.agent) else self.rootAgent();
+                if (target) |agent| {
+                    self.clients.send(core.gpa, agent.id, null, out.message);
+                } else {
+                    out.message.deinit(core.gpa);
+                }
+            },
             .attached => |attached| {
                 defer attached.deinit(core.gpa);
                 self.workers.ended();
@@ -1233,6 +1246,7 @@ fn snapshot(self: *Loop) protocol.Attached {
     attached.usage = self.core.usageReport();
     attached.dialogs = self.open_dialogs.copies(gpa);
     attached.agents = self.describeAgents() catch &.{};
+    attached.jobs = self.describeJobs() catch &.{};
     attached.queue = queue: {
         const list = gpa.alloc([]const u8, self.rootAgent().queued.items.len) catch break :queue &.{};
         var copied: usize = 0;
@@ -1243,6 +1257,25 @@ fn snapshot(self: *Loop) protocol.Attached {
         break :queue gpa.realloc(list, copied) catch list[0..copied];
     };
     return attached;
+}
+
+fn describeJobs(self: *Loop) Allocator.Error![]const protocol.Job {
+    const jobs = self.core.jobs orelse return &.{};
+    var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
+    defer arena_state.deinit();
+    const raw = try jobs.snapshot(arena_state.allocator());
+    const gpa = self.core.gpa;
+    const list = try gpa.alloc(protocol.Job, raw.len);
+    var made: usize = 0;
+    errdefer {
+        for (list[0..made]) |item| item.deinit(gpa);
+        gpa.free(list);
+    }
+    for (raw) |entry| {
+        list[made] = try self.core.protocolJob(gpa, entry);
+        made += 1;
+    }
+    return list;
 }
 
 /// Copies of what UIs learn of every agent in the tree, the root first and
@@ -1261,6 +1294,14 @@ fn describeAgents(self: *Loop) Allocator.Error![]const protocol.Agent {
         made += 1;
     }
     return list;
+}
+
+fn parseJobId(session_id: []const u8, raw: []const u8) ?u32 {
+    if (!std.mem.startsWith(u8, raw, session_id)) return null;
+    const rest = raw[session_id.len..];
+    if (rest.len < 2 or rest[0] != '/') return null;
+    const num = std.fmt.parseInt(u32, rest[1..], 10) catch return null;
+    return if (num == 0) null else num;
 }
 
 /// Tells the UI that a run of `agent` started now.
@@ -1598,6 +1639,16 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             if (self.open_dialogs.blocked() != before) self.sendStatus();
             self.deliver(handler, dialog_reply);
         },
+        .stop_job => |req| {
+            defer self.core.gpa.free(req.id);
+            if (!self.clients.isAttached(reply.to)) return self.fail(reply, .not_attached);
+            const num = parseJobId(self.core.id, req.id) orelse return self.fail(reply, .invalid);
+            const jobs = self.core.jobs orelse return self.fail(reply, .unknown_job);
+            switch (jobs.stopById(num)) {
+                .not_found => return self.fail(reply, .unknown_job),
+                .stopped, .not_running => self.answer(reply, .stop_job),
+            }
+        },
         .change_dir => |path| self.changeDir(reply, path),
         // Only the shims ask, on the socket of the core.
         .sandbox_run => {
@@ -1822,6 +1873,24 @@ fn replay(self: *Loop, agent: *Node) void {
         const output: @FieldType(protocol.Message, "tool_output") = .{ .call_id = call.id, .text = call.tail() };
         self.send(.{ .tool_output = wire.own(@TypeOf(output), gpa, output) catch return });
     }
+    if (self.core.jobs) |jobs| {
+        var tail_arena: std.heap.ArenaAllocator = .init(gpa);
+        defer tail_arena.deinit();
+        const tails = jobs.runningOutputs(tail_arena.allocator(), agent.id, tools.max_output_bytes) catch &.{};
+        for (tails) |entry| {
+            const id = gpa.print("{s}/{d}", .{ self.core.id, entry.id }) catch continue;
+            const call = gpa.dupe(u8, entry.call_id) catch {
+                gpa.free(id);
+                continue;
+            };
+            const text = gpa.print("{f}", .{std.unicode.fmtUtf8(entry.text)}) catch {
+                gpa.free(id);
+                gpa.free(call);
+                continue;
+            };
+            self.send(.{ .job_output = .{ .id = id, .call = call, .text = text } });
+        }
+    }
 }
 
 fn cannotReplay(self: *Loop, err: anyerror) void {
@@ -1971,6 +2040,10 @@ fn greet(self: *Loop, ui: Peer) void {
         self.replayTo(ui, self.agentWith(self.clients.subscriptions.items[index].agent).?);
     }
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
+    if (self.describeJobs()) |list| {
+        defer gpa.free(list);
+        for (list) |job| self.send(.{ .job_start = job });
+    } else |_| {}
     self.sendEvents();
     self.sendActions();
 }

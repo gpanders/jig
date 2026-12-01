@@ -152,9 +152,20 @@ pub const Core = struct {
         }
     };
 
+    pub const JobOutput = struct {
+        agent: []const u8,
+        message: protocol.Message,
+
+        pub fn deinit(self: JobOutput, gpa: std.mem.Allocator) void {
+            gpa.free(self.agent);
+            self.message.deinit(gpa);
+        }
+    };
+
     const Event = union(enum) {
         message: protocol.Message,
         agent_message: Loop.AgentMessage,
+        job_output: JobOutput,
         /// The `run_end` hooks of this agent's run ran.
         done: *Loop.Node,
         /// A worker's answer to a command.
@@ -581,7 +592,15 @@ pub const Core = struct {
     pub fn start(self: *Core) !void {
         errdefer self.stop();
         self.loop_task = try self.io.concurrent(Loop.main, .{ self, &self.root });
-        if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded, .ack_on_deliver = true });
+        if (self.jobs) |jobs| jobs.listen(.{
+            .ctx = self,
+            .send = jobEnded,
+            .ack_on_deliver = true,
+            .on_start = jobStarted,
+            .on_output = jobOutput,
+            .on_end = jobFinished,
+            .on_remove = jobRemoved,
+        });
     }
 
     /// Whether the session is written to disk.
@@ -1176,6 +1195,91 @@ pub const Core = struct {
         return .{ .source = clean_source, .text = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) };
     }
 
+    pub fn protocolJob(self: *const Core, gpa: std.mem.Allocator, entry: Jobs.Snapshot) !protocol.Job {
+        const id = try gpa.print("{s}/{d}", .{ self.id, entry.id });
+        errdefer gpa.free(id);
+        const agent = try gpa.dupe(u8, if (entry.agent_id.len > 0) entry.agent_id else self.id);
+        errdefer gpa.free(agent);
+        const call = try gpa.dupe(u8, entry.call_id);
+        errdefer gpa.free(call);
+        const tool = try gpa.dupe(u8, entry.tool);
+        errdefer gpa.free(tool);
+        const summary = try gpa.print("{f}", .{std.unicode.fmtUtf8(entry.label)});
+        errdefer gpa.free(summary);
+        const result = try gpa.print("{f}", .{std.unicode.fmtUtf8(entry.result)});
+        errdefer gpa.free(result);
+        const mapped: MappedJobStatus = if (entry.status) |st| mapJobStatus(st) else .{};
+        return .{
+            .id = id,
+            .agent = agent,
+            .call = call,
+            .tool = tool,
+            .summary = summary,
+            .started_ms = entry.started_ms,
+            .status = mapped.status,
+            .code = mapped.code,
+            .result = result,
+            .ended_ms = entry.ended_ms,
+        };
+    }
+
+    const MappedJobStatus = struct {
+        status: ?protocol.Job.Status = null,
+        code: ?u32 = null,
+    };
+
+    fn mapJobStatus(status: Jobs.Status) MappedJobStatus {
+        return switch (status) {
+            .completed => .{ .status = .completed, .code = null },
+            .failed => .{ .status = .failed, .code = null },
+            .stopped => .{ .status = .stopped, .code = null },
+            .exited => |code| .{ .status = .exited, .code = code },
+            .signal => |sig| .{ .status = .signal, .code = sig },
+        };
+    }
+
+    fn jobStarted(ctx: *anyopaque, entry: Jobs.Snapshot) void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        const job = self.protocolJob(self.gpa, entry) catch return;
+        self.events.putUncancelable(self.io, .{ .message = .{ .job_start = job } }) catch unreachable;
+    }
+
+    fn jobOutput(ctx: *anyopaque, agent_id: []const u8, id: u32, call_id: []const u8, text: []const u8) void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        const owner = self.gpa.dupe(u8, agent_id) catch return;
+        errdefer self.gpa.free(owner);
+        const wire_id = self.gpa.print("{s}/{d}", .{ self.id, id }) catch return;
+        errdefer self.gpa.free(wire_id);
+        const call = self.gpa.dupe(u8, call_id) catch return;
+        errdefer self.gpa.free(call);
+        const clean = self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return;
+        self.events.putUncancelable(self.io, .{ .job_output = .{
+            .agent = owner,
+            .message = .{ .job_output = .{ .id = wire_id, .call = call, .text = clean } },
+        } }) catch unreachable;
+    }
+
+    fn jobFinished(ctx: *anyopaque, id: u32, status: Jobs.Status, result: []const u8, ended_ms: i64) void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        const wire_id = self.gpa.print("{s}/{d}", .{ self.id, id }) catch return;
+        errdefer self.gpa.free(wire_id);
+        const clean = self.gpa.print("{f}", .{std.unicode.fmtUtf8(result)}) catch return;
+        const mapped = mapJobStatus(status);
+        self.events.putUncancelable(self.io, .{ .message = .{ .job_end = .{
+            .id = wire_id,
+            .status = mapped.status.?,
+            .code = mapped.code,
+            .result = clean,
+            .ended_ms = ended_ms,
+        } } }) catch unreachable;
+    }
+
+    fn jobRemoved(ctx: *anyopaque, id: u32) void {
+        const self: *Core = @ptrCast(@alignCast(ctx));
+        const wire_id = self.gpa.print("{s}/{d}", .{ self.id, id }) catch return;
+        self.events.putUncancelable(self.io, .{ .message = .{ .job_remove = wire_id } }) catch unreachable;
+    }
+
     fn jobEnded(ctx: *anyopaque, agent_id: []const u8, tool: []const u8, id: u32, text: []const u8) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const event = self.textEvent(tool, text) catch {
@@ -1254,6 +1358,7 @@ pub const Core = struct {
         while (self.events.take(self.io)) |unread| switch (unread) {
             .message => |message| message.deinit(self.gpa),
             .agent_message => |tagged| tagged.message.deinit(self.gpa),
+            .job_output => |out| out.deinit(self.gpa),
             .wake => |given| given.deinit(self.gpa),
             .trigger, .activity => |text| self.gpa.free(text),
             .dialog_open => |open| open.dialog.deinit(self.gpa),
@@ -1928,6 +2033,7 @@ pub const Core = struct {
         _ = jobs.startTask(caller_id, .{
             .tool = tools.agent.tool_name,
             .label = title,
+            .call_id = tool_ctx.call_id,
             .started = std.Io.Clock.awake.now(self.io),
             .reuse_id = number,
             .state = waiter,
@@ -2329,6 +2435,7 @@ const Answered = enum {
     refused,
     unknown_model,
     unknown_agent,
+    unknown_job,
     no_model,
     busy,
     restart_failed,
@@ -4733,10 +4840,12 @@ test "the calls of a subagent that a call shown as nothing starts show nothing e
             .prompt_start,
             .reply_start,
             .agent_start,
+            .job_start,
             .reply_start,
             .text_delta,
             .status,
             .agent_end,
+            .job_end,
             .event,
             .status,
             .reply_start,
@@ -8391,6 +8500,168 @@ test "job and agent ids share one counter that advances past existing agent jour
     // Bash gets job 6 (past existing agents/5.jsonl) and subagent gets job/agent 7.
     try testing.expect(std.mem.find(u8, bash_result orelse "", "job 6") != null);
     try testing.expect(std.mem.find(u8, agent_result orelse "", "agent 7") != null);
+}
+
+test "background jobs emit lifecycle messages, attach snapshots, replay tails, and reap notices" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    jobs.max_per_agent = 1;
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.cwd = dir.root;
+    options.environ = testing.environ;
+    options.jobs = &jobs;
+    options.limits.jobs = 1;
+
+    const first_bash = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = "echo hello-stream; read < gate", .cwd = dir.root, .background = true },
+        .{},
+    );
+    const second_bash = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = "echo second-job", .cwd = dir.root, .background = true },
+        .{},
+    );
+
+    var second: EventLog = .{};
+    defer second.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("b1", "bash", first_bash)}, .finish = .tool_calls },
+        .{ .text = &.{"started first"} },
+        .{ .calls = &.{toolCall("b2", "bash", second_bash)}, .finish = .tool_calls },
+        .{ .text = &.{"started second"} },
+        .{ .text = &.{"all done"} },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.job_start, 1);
+    try harness.log.waitFor(.job_output, 1);
+    try harness.log.waitForRunEnds(1);
+
+    // A UI attaching mid-job sees the running job in Attached.jobs and its output tail on subscribe.
+    try harness.sendFrom(second.sink(), .{ .attach = .{} });
+    try second.waitFor(.response, 1);
+    const attached = second.events.items[0].response.outcome.result.attach;
+    try testing.expectEqual(@as(usize, 1), attached.jobs.len);
+    try testing.expectEqualStrings("s/1", attached.jobs[0].id);
+    try testing.expectEqualStrings("s", attached.jobs[0].agent);
+    try testing.expectEqualStrings("b1", attached.jobs[0].call);
+    try testing.expectEqualStrings("bash", attached.jobs[0].tool);
+    try testing.expect(attached.jobs[0].status == null);
+    try testing.expect(attached.jobs[0].ended_ms == null);
+
+    try harness.sendFrom(second.sink(), .{ .subscribe = try testing.allocator.dupe(u8, "s") });
+    try second.waitFor(.replay_end, 1);
+    var saw_replay_output = false;
+    for (second.events.items) |ev| {
+        if (ev == .job_output and std.mem.eql(u8, ev.job_output.id, "s/1") and
+            std.mem.find(u8, ev.job_output.text, "hello-stream") != null)
+        {
+            saw_replay_output = true;
+        }
+    }
+    try testing.expect(saw_replay_output);
+
+    // Release gate so job 1 ends; root wakes and starts job 2, reaping job 1 (max_per_agent = 1).
+    const gate = try dir.tmp.dir.openFile(testing.io, "gate", .{ .mode = .write_only });
+    try gate.writeStreamingAll(testing.io, "\n");
+    gate.close(testing.io);
+
+    try harness.log.waitFor(.job_end, 2);
+    try harness.log.waitFor(.job_remove, 1);
+    try harness.script.waitForCount(5);
+
+    var saw_end1 = false;
+    var saw_remove1 = false;
+    for (harness.log.events.items) |ev| switch (ev) {
+        .job_end => |ended| if (std.mem.eql(u8, ended.id, "s/1")) {
+            saw_end1 = true;
+            try testing.expectEqual(protocol.Job.Status.exited, ended.status);
+            try testing.expectEqual(@as(?u32, 0), ended.code);
+            try testing.expect(std.mem.find(u8, ended.result, "hello-stream") != null);
+        },
+        .job_remove => |removed| if (std.mem.eql(u8, removed, "s/1")) {
+            saw_remove1 = true;
+        },
+        else => {},
+    };
+    try testing.expect(saw_end1);
+    try testing.expect(saw_remove1);
+}
+
+test "stop_job stops a running job and validates job ids" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.cwd = dir.root;
+    options.environ = testing.environ;
+    options.jobs = &jobs;
+
+    const bg_bash = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = "read < gate", .cwd = dir.root, .background = true },
+        .{},
+    );
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("b1", "bash", bg_bash)}, .finish = .tool_calls },
+        .{ .text = &.{"started"} },
+        .{ .text = &.{"stopped"} },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.job_start, 1);
+    try harness.log.waitForRunEnds(1);
+
+    try testing.expectEqual(
+        Answered.invalid,
+        try harness.roundTrip(.{ .stop_job = .{ .id = try testing.allocator.dupe(u8, "bad") } }),
+    );
+    try testing.expectEqual(
+        Answered.unknown_job,
+        try harness.roundTrip(.{ .stop_job = .{ .id = try testing.allocator.dupe(u8, "s/99") } }),
+    );
+    try testing.expectEqual(
+        Answered.ok,
+        try harness.roundTrip(.{ .stop_job = .{ .id = try testing.allocator.dupe(u8, "s/1") } }),
+    );
+
+    try harness.log.waitFor(.job_end, 1);
+    try harness.log.waitForRunEnds(2);
+
+    var saw_stopped = false;
+    for (harness.log.events.items) |ev| {
+        if (ev == .job_end and std.mem.eql(u8, ev.job_end.id, "s/1")) {
+            try testing.expectEqual(protocol.Job.Status.stopped, ev.job_end.status);
+            saw_stopped = true;
+        }
+    }
+    try testing.expect(saw_stopped);
 }
 
 test "a nested subagent's reply goes to the agent that started it, whatever its call id" {

@@ -648,6 +648,7 @@ const DetachedProcess = struct {
     fn start(
         jobs: *Jobs,
         agent_id: []const u8,
+        call_id: []const u8,
         command: []const u8,
         spawned: Spawned,
         seen: []const u8,
@@ -676,6 +677,7 @@ const DetachedProcess = struct {
         return jobs.startTask(agent_id, .{
             .tool = "bash",
             .label = command,
+            .call_id = call_id,
             .started = started,
             .seen = seen,
             .total = total,
@@ -832,6 +834,7 @@ fn startJob(
     const id = DetachedProcess.start(
         jobs,
         ctx.metadata.agent_id orelse "",
+        ctx.call_id,
         command,
         spawned,
         "",
@@ -1004,6 +1007,7 @@ fn runCommand(
         const id = try DetachedProcess.start(
             ctx.jobs.?,
             ctx.metadata.agent_id orelse "",
+            ctx.call_id,
             command,
             spawned,
             seen,
@@ -2038,6 +2042,7 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
     const id = try DetachedProcess.start(
         &jobs,
         "",
+        "",
         "echo one",
         .{ .pid = child.id.?, .output = output, .call = .{} },
         "",
@@ -2226,6 +2231,7 @@ test "a job reads again the start of a character that the output before it ends 
     const started = std.Io.Clock.awake.now(testing.io);
     const id = try DetachedProcess.start(
         &jobs,
+        "",
         "",
         "true",
         .{ .pid = child.id.?, .output = output, .call = .{} },

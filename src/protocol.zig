@@ -225,6 +225,41 @@ pub const Agent = struct {
     }
 };
 
+/// A background job managed by the core (a backgrounded tool call or subagent).
+pub const Job = struct {
+    /// `<session id>/<number>`. Matches the agent's id for a subagent job.
+    id: []const u8,
+    /// Id of the agent that started this job.
+    agent: []const u8,
+    /// Tool call id that started this job.
+    call: []const u8 = "",
+    /// Tool name that started this job.
+    tool: []const u8,
+    /// Short one-line description for display.
+    summary: []const u8 = "",
+    /// Unix milliseconds when the job started.
+    started_ms: i64,
+    /// Terminal state, or null while running.
+    status: ?Job.Status = null,
+    /// Exit code or signal number when `status` is `.exited` or `.signal`.
+    code: ?u32 = null,
+    /// Capped final result text once ended.
+    result: []const u8 = "",
+    /// Unix milliseconds when the job ended, or null while running.
+    ended_ms: ?i64 = null,
+
+    pub const Status = enum { completed, failed, stopped, exited, signal };
+
+    pub fn deinit(self: Job, gpa: std.mem.Allocator) void {
+        gpa.free(self.id);
+        gpa.free(self.agent);
+        gpa.free(self.call);
+        gpa.free(self.tool);
+        gpa.free(self.summary);
+        gpa.free(self.result);
+    }
+};
+
 /// The response to `attach`: the state of the session when the UI
 /// attached. The messages after it change that state.
 pub const Attached = struct {
@@ -238,6 +273,8 @@ pub const Attached = struct {
     /// The agents in the tree, the root first and each subagent after the
     /// agent that started it.
     agents: []const Agent = &.{},
+    /// Background jobs currently in the job table (running and ended), oldest first.
+    jobs: []const Job = &.{},
     actions: []const Available = &.{},
     /// Null before the first request of the session.
     usage: ?UsageReport = null,
@@ -252,6 +289,8 @@ pub const Attached = struct {
         gpa.free(self.dialogs);
         for (self.agents) |agent| agent.deinit(gpa);
         gpa.free(self.agents);
+        for (self.jobs) |job| job.deinit(gpa);
+        gpa.free(self.jobs);
         actions.freeList(gpa, self.actions);
         if (self.usage) |usage| (Message{ .usage = usage }).deinit(gpa);
         for (self.queue) |prompt| gpa.free(prompt);
@@ -283,6 +322,7 @@ pub const Response = struct {
         set_thinking,
         set_title,
         run_action,
+        stop_job,
         dialog_reply,
         change_dir,
         /// Verdict and optional profile for a shimmed command.
@@ -340,6 +380,8 @@ pub const Response = struct {
             /// this id. To `submit` and `run_action`: the agent is not the
             /// root agent.
             unknown_agent,
+            /// To `stop_job`: no job of this session has this id.
+            unknown_job,
             /// The method is not offered here.
             unsupported,
             /// The params do not fit the method. To `change_dir`: the path
@@ -479,6 +521,25 @@ pub const Message = union(enum) {
     /// The agent with this id left the tree. Sent to every UI. A UI
     /// ignores an id that it does not know.
     agent_end: []const u8,
+    /// A background job started (or was re-activated). Sent to every UI.
+    job_start: Job,
+    /// A background job ended. Sent to every UI.
+    job_end: struct {
+        id: []const u8,
+        status: Job.Status,
+        code: ?u32 = null,
+        result: []const u8 = "",
+        ended_ms: i64,
+    },
+    /// A background job was removed from the job table (closed or reaped).
+    job_remove: []const u8,
+    /// Streamed output chunk from a running background job. Sent to subscribers
+    /// of the agent that started the job.
+    job_output: struct {
+        id: []const u8,
+        call: []const u8 = "",
+        text: []const u8,
+    },
     /// Values that extensions published, by name, which take the place of
     /// the ones before. A null value removes one. Values not named stay.
     vars: Json,
@@ -497,9 +558,19 @@ pub const Message = union(enum) {
         switch (self) {
             .response => |response| response.deinit(gpa),
             .user_message, .prompt_start => |prompt| gpa.free(prompt.text),
-            .queued_prompt, .subscription_end, .agent_end => |text| gpa.free(text),
+            .queued_prompt, .subscription_end, .agent_end, .job_remove => |text| gpa.free(text),
             .reply_start => {},
             .agent_start, .agent_update => |agent| agent.deinit(gpa),
+            .job_start => |job| job.deinit(gpa),
+            .job_end => |ended| {
+                gpa.free(ended.id);
+                gpa.free(ended.result);
+            },
+            .job_output => |output| {
+                gpa.free(output.id);
+                gpa.free(output.call);
+                gpa.free(output.text);
+            },
             .session => |info| {
                 gpa.free(info.id);
                 gpa.free(info.cwd);
@@ -636,6 +707,8 @@ pub const Request = struct {
         /// arguments for the agent with this id. Only the root agent runs
         /// actions.
         run_action: struct { agent: []const u8, name: []const u8, args: Json = .{} },
+        /// Stops the running background job with this `<session>/<n>` id.
+        stop_job: struct { id: []const u8 },
         /// The user answered or cancelled an open dialog.
         dialog_reply: dialogs.Reply,
         /// Moves the root agent to this directory while it does not run. A
@@ -685,6 +758,7 @@ pub const Request = struct {
                 gpa.free(action.name);
                 gpa.free(action.args.text);
             },
+            .stop_job => |job| gpa.free(job.id),
             .sandbox_run => |check| {
                 gpa.free(check.command);
                 for (check.args) |arg| gpa.free(arg);

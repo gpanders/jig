@@ -1257,6 +1257,7 @@ pub const Tui = struct {
                             break;
                         };
                     },
+                    .job_start, .job_end, .job_remove, .job_output => update.deinit(self.gpa),
                     .actions => {
                         if (self.available) |old| old.deinit(self.gpa);
                         self.available = update;
@@ -1389,7 +1390,14 @@ pub const Tui = struct {
                     .unreadable => try self.notify("the core sent an answer that this UI cannot read"),
                     .invalid => try self.notify("the core cannot read a request from this UI"),
                     // The action, the dialog or the agent ended before the request reached the core.
-                    .unknown_action, .unknown_model, .unknown_agent, .unsupported, .detached, .not_attached => {},
+                    .unknown_action,
+                    .unknown_model,
+                    .unknown_agent,
+                    .unknown_job,
+                    .unsupported,
+                    .detached,
+                    .not_attached,
+                    => {},
                 }
             },
             .result => |result| switch (result) {
@@ -1418,6 +1426,7 @@ pub const Tui = struct {
                 .set_thinking,
                 .set_title,
                 .run_action,
+                .stop_job,
                 .dialog_reply,
                 .change_dir,
                 .stop,
