@@ -108,6 +108,7 @@ pub const Command = union(enum) {
 pub const Problem = enum {
     /// "before_run_end hooks continued a run 8 times in a row, so it ends"
     continue_limit,
+    interrupted,
     out_of_memory,
 };
 
@@ -147,8 +148,11 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
         .hooks_ran => |hooks| switch (hooks) {
             .start => {
                 assert(self.state == .starting);
-                if (self.interrupted or self.stopping) return self.settle(out);
-                self.begin(out);
+                if (self.interrupted or self.stopping) {
+                    out.appendAssumeCapacity(.{ .notice = .interrupted });
+                    return self.runEndHooks(out);
+                }
+                self.begin(false, out);
             },
             .before_end => |count| self.continueWith(count, out),
             .end => {
@@ -175,7 +179,15 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
             self.queued = 0;
             self.interrupt(out);
         },
-        .out_of_memory => self.forward(.out_of_memory, out),
+        .out_of_memory => switch (self.state) {
+            .starting => {
+                self.out_of_memory = true;
+                out.appendAssumeCapacity(.{ .notice = .out_of_memory });
+                self.runEndHooks(out);
+            },
+            .running => self.forward(.out_of_memory, out),
+            else => unreachable,
+        },
     }
 }
 
@@ -189,19 +201,24 @@ fn hasInput(self: *const Agent) bool {
     return self.queued > 0 or (self.events > 0 and !self.waiting_for_user);
 }
 
-/// Starts a run after the `run_start` hooks.
+/// Starts a run with the input that waits, then runs the `run_start` hooks.
 fn start(self: *Agent, out: *Commands) void {
     self.continues = 0;
     self.state = .starting;
-    out.appendAssumeCapacity(.{ .run_hooks = .start });
-}
-
-/// Starts a run with the input that waits.
-fn begin(self: *Agent, out: *Commands) void {
-    self.state = .{ .running = .{ .max_retries = self.max_retries } };
     out.appendAssumeCapacity(.take_input);
     self.tookPrompts();
     self.events = 0;
+    out.appendAssumeCapacity(.{ .run_hooks = .start });
+}
+
+/// Starts a run, optionally taking queued input first.
+fn begin(self: *Agent, take: bool, out: *Commands) void {
+    self.state = .{ .running = .{ .max_retries = self.max_retries } };
+    if (take) {
+        out.appendAssumeCapacity(.take_input);
+        self.tookPrompts();
+        self.events = 0;
+    }
     self.forwardRun(null, out);
 }
 
@@ -241,7 +258,7 @@ fn runEnded(self: *Agent, outcome: Run.Outcome, out: *Commands) void {
         self.out_of_memory = true;
         out.appendAssumeCapacity(.{ .notice = .out_of_memory });
     }
-    if (self.hasInput()) return self.begin(out);
+    if (self.hasInput()) return self.begin(true, out);
     if (self.mayRunAgain()) {
         if (self.continues < max_continues) {
             self.state = .before_end;
@@ -259,9 +276,9 @@ fn continueWith(self: *Agent, count: u32, out: *Commands) void {
     if (count > 0 and self.mayRunAgain()) {
         self.continues += 1;
         out.appendAssumeCapacity(.show_prompts);
-        return self.begin(out);
+        return self.begin(true, out);
     }
-    if (self.hasInput()) return self.begin(out);
+    if (self.hasInput()) return self.begin(true, out);
     self.runEndHooks(out);
 }
 
@@ -314,6 +331,8 @@ fn expectSteps(agent: *Agent, steps: []const Step) !void {
     }
 }
 
+const started = [_]Command{ .take_input, .{ .run_hooks = .start } };
+const begun_first = [_]Command{ .{ .run = .add_events }, .{ .run = .check_model } };
 const begun = [_]Command{ .take_input, .{ .run = .add_events }, .{ .run = .check_model } };
 const ended = [_]Command{ .{ .notify_parent = .last_reply }, .remove };
 const unavailable: Event = .{ .run = .{ .model = .unavailable } };
@@ -321,8 +340,8 @@ const run_unavailable = [_]Command{ .{ .run = .{ .notice = .model_unavailable } 
 
 /// The steps from a prompt to a streaming request.
 const to_stream = [_]Step{
-    .{ .{ .prompted = 1 }, &.{.{ .run_hooks = .start }} },
-    .{ .{ .hooks_ran = .start }, &begun },
+    .{ .{ .prompted = 1 }, &started },
+    .{ .{ .hooks_ran = .start }, &begun_first },
     .{
         .{ .run = .{ .model = .{ .ready = .{ .over_limit = false } } } },
         &.{ .{ .run = .record_selection }, .{ .run = .wait_tools } },
@@ -357,8 +376,8 @@ test "prompts during a run wait and start the next run without the run_end hooks
 test "before_run_end prompts continue a run at most max_continues times in a row" {
     var agent: Agent = .{};
     try expectSteps(&agent, &.{
-        .{ .{ .prompted = 1 }, &.{.{ .run_hooks = .start }} },
-        .{ .{ .hooks_ran = .start }, &begun },
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
     });
     for (0..max_continues) |_| try expectSteps(&agent, &.{
         .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
@@ -371,8 +390,8 @@ test "before_run_end prompts continue a run at most max_continues times in a row
 
     var prompted: Agent = .{ .continues = max_continues };
     try expectSteps(&prompted, &.{
-        .{ .{ .prompted = 1 }, &.{.{ .run_hooks = .start }} },
-        .{ .{ .hooks_ran = .start }, &begun },
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
         .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
     });
 }
@@ -384,15 +403,17 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
 
     var starting: Agent = .{};
     try expectSteps(&starting, &.{
-        .{ .{ .prompted = 1 }, &.{.{ .run_hooks = .start }} },
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .prompted = 1 }, &.{} },
         .{ .interrupt, &.{} },
-        .{ .{ .hooks_ran = .start }, &([_]Command{.return_prompts} ++ ended) },
+        .{ .{ .hooks_ran = .start }, &.{ .{ .notice = .interrupted }, .{ .run_hooks = .end } } },
+        .{ .{ .hooks_ran = .end }, &([_]Command{.return_prompts} ++ ended) },
     });
 
     var running: Agent = .{};
     try expectSteps(&running, &.{
-        .{ .{ .prompted = 1 }, &.{.{ .run_hooks = .start }} },
-        .{ .{ .hooks_ran = .start }, &begun },
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
         .{ .{ .run = .{ .model = .pending } }, &.{} },
         .{ .{ .prompted = 1 }, &.{} },
         .{
@@ -404,8 +425,8 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
 
     var before_end: Agent = .{};
     try expectSteps(&before_end, &.{
-        .{ .{ .prompted = 1 }, &.{.{ .run_hooks = .start }} },
-        .{ .{ .hooks_ran = .start }, &begun },
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
         .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .interrupt, &.{} },
         .{ .{ .hooks_ran = .{ .before_end = 2 } }, &.{.{ .run_hooks = .end }} },
@@ -414,8 +435,8 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
 
     var ending: Agent = .{};
     try expectSteps(&ending, &.{
-        .{ .{ .prompted = 1 }, &.{.{ .run_hooks = .start }} },
-        .{ .{ .hooks_ran = .start }, &begun },
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
         .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
         .{ .{ .prompted = 1 }, &.{} },
@@ -427,21 +448,21 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
 test "an event wakes an idle agent, but not one that waits for the user" {
     var awake: Agent = .{};
     try expectSteps(&awake, &.{
-        .{ .{ .prompted = 1 }, &.{.{ .run_hooks = .start }} },
-        .{ .{ .hooks_ran = .start }, &begun },
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
         .{ .child_started, &.{} },
         .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
         .{ .{ .hooks_ran = .end }, &.{} },
-        .{ .event_added, &.{.{ .run_hooks = .start }} },
-        .{ .{ .hooks_ran = .start }, &begun },
+        .{ .event_added, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
     });
     try testing.expectEqual(0, awake.events);
 
     var waiting: Agent = .{};
     try expectSteps(&waiting, &.{
-        .{ .{ .prompted = 1 }, &.{.{ .run_hooks = .start }} },
-        .{ .{ .hooks_ran = .start }, &begun },
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
         .{ .child_started, &.{} },
         .{
             .interrupt,
@@ -449,8 +470,8 @@ test "an event wakes an idle agent, but not one that waits for the user" {
         },
         .{ .{ .hooks_ran = .end }, &.{} },
         .{ .event_added, &.{} },
-        .{ .{ .prompted = 1 }, &.{.{ .run_hooks = .start }} },
-        .{ .{ .hooks_ran = .start }, &begun },
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
     });
     try testing.expectEqual(0, waiting.events);
 }
@@ -458,8 +479,8 @@ test "an event wakes an idle agent, but not one that waits for the user" {
 test "an idle agent with subagents ends once the last one ends" {
     var silent: Agent = .{};
     try expectSteps(&silent, &.{
-        .{ .{ .prompted = 1 }, &.{.{ .run_hooks = .start }} },
-        .{ .{ .hooks_ran = .start }, &begun },
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
         .{ .child_started, &.{} },
         .{ .child_started, &.{} },
         .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
@@ -472,21 +493,21 @@ test "an idle agent with subagents ends once the last one ends" {
 
     var replied: Agent = .{};
     try expectSteps(&replied, &.{
-        .{ .{ .prompted = 1 }, &.{.{ .run_hooks = .start }} },
-        .{ .{ .hooks_ran = .start }, &begun },
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
         .{ .child_started, &.{} },
         .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
         .{ .{ .hooks_ran = .end }, &.{} },
-        .{ .{ .child_ended = .{ .replied = true } }, &.{.{ .run_hooks = .start }} },
+        .{ .{ .child_ended = .{ .replied = true } }, &started },
     });
 }
 
 test "out of memory ends the run, and the agent ends and says so" {
     var agent: Agent = .{};
     try expectSteps(&agent, &.{
-        .{ .{ .prompted = 1 }, &.{.{ .run_hooks = .start }} },
-        .{ .{ .hooks_ran = .start }, &begun },
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
         .{ .{ .prompted = 1 }, &.{} },
         .{ .event_added, &.{} },
         .{
@@ -503,8 +524,8 @@ test "out of memory ends the run, and the agent ends and says so" {
 test "stop ends the run, and the agent ends without a reply" {
     var agent: Agent = .{};
     try expectSteps(&agent, &.{
-        .{ .{ .prompted = 1 }, &.{.{ .run_hooks = .start }} },
-        .{ .{ .hooks_ran = .start }, &begun },
+        .{ .{ .prompted = 1 }, &started },
+        .{ .{ .hooks_ran = .start }, &begun_first },
         .{ .{ .prompted = 1 }, &.{} },
         .{
             .stop,

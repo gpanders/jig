@@ -27,6 +27,7 @@ const connection = @import("connection.zig");
 const Peer = connection.Peer;
 const Session = @import("Session.zig");
 const Place = @import("Place.zig");
+const Agent = @import("Agent.zig");
 const Run = @import("Run.zig");
 
 const Loop = @This();
@@ -58,7 +59,7 @@ reported: ?Reported = null,
 catalog: Core.CatalogState = .idle,
 
 /// How many times in a row `before_run_end` hooks can continue a run.
-pub const max_continues = 8;
+pub const max_continues = Agent.max_continues;
 
 pub const Reply = struct { id: protocol.RequestId, to: Peer };
 
@@ -530,7 +531,7 @@ const Calls = struct {
     /// The calls that have not started, and their agents.
     pending: std.ArrayList(Pending) = .empty,
 
-    const Pending = struct { id: []const u8, agent: *const Agent };
+    const Pending = struct { id: []const u8, agent: *const Node };
 
     const Running = struct {
         id: []const u8,
@@ -538,7 +539,7 @@ const Calls = struct {
         /// Named `tool.action`.
         actions: []const actions.Available,
         /// The agent that makes the call.
-        agent: *const Agent,
+        agent: *const Node,
         /// The end of the call's output, for a replay.
         output: std.ArrayList(u8) = .empty,
 
@@ -579,7 +580,7 @@ const Calls = struct {
     }
 
     /// Drops the calls of `agent`, once its run ended.
-    fn endRun(self: *Calls, gpa: Allocator, agent: *const Agent) void {
+    fn endRun(self: *Calls, gpa: Allocator, agent: *const Node) void {
         var at: usize = 0;
         while (at < self.running.items.len) {
             if (self.running.items[at].agent != agent) {
@@ -600,7 +601,7 @@ const Calls = struct {
     }
 
     /// The newest call of `agent`.
-    fn newest(self: *const Calls, agent: *const Agent) ?Running {
+    fn newest(self: *const Calls, agent: *const Node) ?Running {
         var at = self.running.items.len;
         while (at > 0) {
             at -= 1;
@@ -610,7 +611,7 @@ const Calls = struct {
     }
 
     /// Adds the call `id` of `agent` to the calls that have not started.
-    fn addPending(self: *Calls, gpa: Allocator, id: []const u8, agent: *const Agent) void {
+    fn addPending(self: *Calls, gpa: Allocator, id: []const u8, agent: *const Node) void {
         const copy = gpa.dupe(u8, id) catch return;
         self.pending.append(gpa, .{ .id = copy, .agent = agent }) catch gpa.free(copy);
     }
@@ -620,7 +621,7 @@ const Calls = struct {
         self: *Calls,
         gpa: Allocator,
         started: @FieldType(protocol.Message, "tool_start"),
-        fallback: *const Agent,
+        fallback: *const Node,
     ) Allocator.Error!void {
         const id = try gpa.dupe(u8, started.call_id);
         errdefer gpa.free(id);
@@ -688,11 +689,11 @@ const Reported = struct {
     }
 };
 
-/// One agent of the tree: its session and the state of its run.
-pub const Agent = struct {
+/// One agent of the tree: its session, lifecycle state machine, and display state.
+pub const Node = struct {
     /// Null while a worker holds the session.
     session: ?*Session,
-    run: ?Run = null,
+    machine: Agent = .{},
     /// Its id, as `Session.id` holds it.
     id: []const u8,
     /// The wire id of the call that started it. Empty for the root.
@@ -707,26 +708,21 @@ pub const Agent = struct {
     /// so that it cannot fail.
     end: ?protocol.Message = null,
     /// The agent that started it. Null for the root.
-    parent: ?*Agent = null,
-    /// How many of the subagents that it started have not ended.
-    children: u32 = 0,
+    parent: ?*Node = null,
     /// Events for its model. They go into the history before its next request.
     events: std.ArrayList(provider.Event) = .empty,
-    /// The user interrupted its last run, so events wait for their next prompt.
-    waiting_for_user: bool = false,
     /// Prompts for its next request. Only the root's take prompts, from UIs.
     queued: std.ArrayList([]const u8) = .empty,
-    out_of_memory: bool = false,
-    /// Whether a worker runs its run hooks.
-    in_hooks: bool = false,
-    /// How many times in a row `before_run_end` hooks continued its run.
-    continues: u8 = 0,
-    /// It runs or compacts.
-    running: bool = false,
+    /// Prompts returned by `before_run_end` hooks, waiting for `show_prompts` and `take_input`.
+    hook_prompts: Core.Prompts = .{},
+    /// Set when a subagent reaches `.ended` and awaits removal outside `agents.all()` walks.
+    pending_reply: ?Agent.Reply = null,
     /// When its run started, in Unix milliseconds. Null while idle.
     run_started_ms: ?i64 = null,
-    /// A worker writes its summary.
+    /// A worker writes its summary (activity display).
     compacting: bool = false,
+    /// A worker runs a manual compaction outside the `Agent` machine.
+    manual_compact: bool = false,
     /// The text of its run's activity, as a tool set it. Null for "Working".
     activity_text: ?[]const u8 = null,
     /// Transient retry activity shown ahead of `activity_text` while retrying.
@@ -737,8 +733,20 @@ pub const Agent = struct {
     /// changes with the session.
     journal: ?*Journal = null,
 
+    /// Whether its run, hooks, or manual compaction is active.
+    fn isActive(self: *const Node) bool {
+        return self.machine.busy() or self.manual_compact;
+    }
+
+    fn currentRunConst(self: *const Node) ?*const Run {
+        return switch (self.machine.state) {
+            .running => |*run| run,
+            else => null,
+        };
+    }
+
     /// What UIs learn of a subagent. Borrows from it.
-    fn describe(self: *const Agent) protocol.Agent {
+    fn describe(self: *const Node) protocol.Agent {
         const parent = self.parent.?;
         return .{
             .id = self.id,
@@ -776,10 +784,10 @@ const Streaming = struct {
 };
 
 /// A session that a worker gives back, and the agent it belongs to.
-pub const Returned = struct { agent: *Agent, session: *Session };
+pub const Returned = struct { agent: *Node, session: *Session };
 
 /// A message from the session of `agent`, which a worker holds.
-pub const AgentMessage = struct { agent: *Agent, message: protocol.Message };
+pub const AgentMessage = struct { agent: *Node, message: protocol.Message };
 
 /// A worker's answer to one of the returned session's jobs.
 pub const Answer = struct { returned: Returned, event: Run.Event };
@@ -789,16 +797,16 @@ pub const Answer = struct { returned: Returned, event: Run.Event };
 const Agents = struct {
     const inline_count = 8;
 
-    first: [inline_count]*Agent,
+    first: [inline_count]*Node,
     storage: std.heap.BufferFirstAllocator,
-    list: std.ArrayList(*Agent),
+    list: std.ArrayList(*Node),
     /// The list's memory can be in `first`, so the value must stay where `init`
     /// put it.
     pinned: *const Agents,
 
     /// Starts the list with the root, `first_agent`. The list takes more memory from `fallback`
     /// once it holds more than fit inline.
-    fn init(self: *Agents, fallback: Allocator, first_agent: *Agent) void {
+    fn init(self: *Agents, fallback: Allocator, first_agent: *Node) void {
         self.* = .{ .first = undefined, .storage = undefined, .list = .empty, .pinned = self };
         self.storage = .init(std.mem.sliceAsBytes(&self.first), fallback);
         self.list.ensureTotalCapacityPrecise(self.allocator(), inline_count) catch unreachable;
@@ -812,20 +820,20 @@ const Agents = struct {
     }
 
     /// All agents in the order that they started.
-    fn all(self: *const Agents) []const *Agent {
+    fn all(self: *const Agents) []const *Node {
         assert(self.pinned == self);
         assert(self.list.items.len > 0);
         return self.list.items;
     }
 
-    fn add(self: *Agents, agent: *Agent) Allocator.Error!void {
-        assert(std.mem.findScalar(*Agent, self.list.items, agent) == null);
+    fn add(self: *Agents, agent: *Node) Allocator.Error!void {
+        assert(std.mem.findScalar(*Node, self.list.items, agent) == null);
         try self.list.append(self.allocator(), agent);
     }
 
-    fn remove(self: *Agents, agent: *Agent) void {
+    fn remove(self: *Agents, agent: *Node) void {
         assert(self.pinned == self);
-        const index = std.mem.findScalar(*Agent, self.list.items, agent).?;
+        const index = std.mem.findScalar(*Node, self.list.items, agent).?;
         _ = self.list.orderedRemove(index);
     }
 
@@ -929,8 +937,9 @@ const Dialogs = struct {
 
 pub fn main(core: *Core, root: *Session) void {
     var buffer: [Core.max_queued][]const u8 = undefined;
-    var root_agent: Agent = .{
+    var root_agent: Node = .{
         .session = root,
+        .machine = .{ .max_retries = core.retry.max_retries },
         .id = root.id,
         .abort = &root.abort,
         .queued = .initBuffer(&buffer),
@@ -972,20 +981,23 @@ pub fn main(core: *Core, root: *Session) void {
                 self.workers.ended();
                 self.finishAttach(attached);
             },
-            .done => |agent| {
+            .done => |member| {
                 self.workers.ended();
-                agent.in_hooks = false;
-                self.ranEndHooks(agent);
+                self.advanceAgent(member, .{ .hooks_ran = .end });
             },
-            .started => |agent| {
+            .started => |member| {
                 self.workers.ended();
-                agent.in_hooks = false;
-                self.beginRun(agent);
+                self.advanceAgent(member, .{ .hooks_ran = .start });
             },
             .ending => |ending| {
                 self.workers.ended();
-                ending.agent.in_hooks = false;
-                self.continueWith(ending.agent, ending.prompts);
+                const member = ending.agent;
+                assert(member.hook_prompts.len == 0);
+                member.hook_prompts = ending.prompts;
+                self.advanceAgentOnly(member, .{ .hooks_ran = .{ .before_end = @intCast(ending.prompts.len) } });
+                for (member.hook_prompts.items()) |prompt| core.gpa.free(prompt);
+                member.hook_prompts.len = 0;
+                self.applyTreeChanges();
             },
             .run => |answered| {
                 self.workers.ended();
@@ -1043,7 +1055,7 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .activity => |text| {
                 const shown = self.rootAgent();
-                if (!shown.running or text.len == 0) {
+                if (!shown.isActive() or text.len == 0) {
                     self.setActivityText(shown, null);
                     core.gpa.free(text);
                 } else {
@@ -1052,7 +1064,7 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .retry_status => |maybe| {
                 const shown = self.rootAgent();
-                if (!shown.running) {
+                if (!shown.isActive()) {
                     self.setRetryText(shown, null);
                     if (maybe) |text| core.gpa.free(text);
                 } else {
@@ -1107,6 +1119,7 @@ pub fn main(core: *Core, root: *Session) void {
     self.calls.deinit(core.gpa);
     for (root_agent.events.items) |event| event.deinit(core.gpa);
     root_agent.events.deinit(core.gpa);
+    for (root_agent.hook_prompts.items()) |prompt| core.gpa.free(prompt);
     if (root_agent.activity_text) |text| core.gpa.free(text);
     if (root_agent.retry_text) |text| core.gpa.free(text);
     self.clients.deinit(core.gpa);
@@ -1176,9 +1189,9 @@ pub const Inspect = struct {
 fn inspect(self: *Loop, seen: *Inspect) void {
     defer seen.done.set(self.core.io);
     const agent = self.agentWith(seen.agent) orelse return;
-    seen.running = agent.running;
+    seen.running = agent.isActive();
     seen.started = agent.run_started_ms != null;
-    seen.waiting_model = if (agent.run) |run| run.state == .waiting_model else false;
+    seen.waiting_model = if (agent.currentRunConst()) |run| run.state == .waiting_model else false;
     const text = agent.streaming.text.items;
     seen.text_len = @min(text.len, seen.text.len);
     @memcpy(seen.text[0..seen.text_len], text[0..seen.text_len]);
@@ -1187,20 +1200,20 @@ fn inspect(self: *Loop, seen: *Inspect) void {
 /// Whether any agent runs or compacts.
 fn anyRuns(self: *const Loop) bool {
     for (self.agents.all()) |agent| {
-        if (agent.running) return true;
+        if (agent.isActive()) return true;
     }
     return false;
 }
 
 /// Takes ownership of `text` and displays it instead of "Working".
-fn setActivityText(self: *Loop, agent: *Agent, text: ?[]const u8) void {
+fn setActivityText(self: *Loop, agent: *Node, text: ?[]const u8) void {
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = text;
     self.showActivity();
 }
 
 /// Takes ownership of `text` and displays it ahead of `activity_text`.
-fn setRetryText(self: *Loop, agent: *Agent, text: ?[]const u8) void {
+fn setRetryText(self: *Loop, agent: *Node, text: ?[]const u8) void {
     if (agent.retry_text) |old| self.core.gpa.free(old);
     agent.retry_text = text;
     self.showActivity();
@@ -1213,7 +1226,7 @@ fn showActivity(self: *Loop) void {
         .loading => |progress| .{ .text = "Downloading model catalog", .progress = progress },
         .idle => if (root.compacting) .{
             .text = "Compacting",
-        } else if (root.running) .{
+        } else if (root.isActive()) .{
             .text = root.retry_text orelse root.activity_text orelse "Working",
         } else null,
     };
@@ -1278,7 +1291,7 @@ fn describeAgents(self: *Loop) Allocator.Error![]const protocol.Agent {
 }
 
 /// Tells the UI that a run of `agent` started now.
-fn showRun(self: *Loop, agent: *Agent) void {
+fn showRun(self: *Loop, agent: *Node) void {
     const now = std.Io.Clock.real.now(self.core.io).toMilliseconds();
     agent.run_started_ms = now;
     self.sendStatus();
@@ -1299,7 +1312,7 @@ fn observe(self: *Loop, message: protocol.Message) void {
 }
 
 /// Handles `message` from the session of `agent`, which a worker holds.
-fn received(self: *Loop, agent: *Agent, message: protocol.Message) void {
+fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
     self.keep(agent, message);
     if (message == .tool_call) self.calls.addPending(self.core.gpa, message.tool_call.id, agent);
     const shown = reachesUis(agent, message);
@@ -1309,7 +1322,7 @@ fn received(self: *Loop, agent: *Agent, message: protocol.Message) void {
 }
 
 /// Keeps a copy of `message` when it is part of the reply of `agent`.
-fn keep(self: *Loop, agent: *Agent, message: protocol.Message) void {
+fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
     const gpa = self.core.gpa;
     const streaming = &agent.streaming;
     switch (message) {
@@ -1330,7 +1343,7 @@ fn keep(self: *Loop, agent: *Agent, message: protocol.Message) void {
 // TODO(jig-ui T-34): not the final design. UIs show a subagent's calls in
 // the root's transcript, but not its text or prompts, until they
 // subscribe to subagents.
-fn reachesUis(agent: *const Agent, kind: std.meta.Tag(protocol.Message)) bool {
+fn reachesUis(agent: *const Node, kind: std.meta.Tag(protocol.Message)) bool {
     if (agent.parent == null) return true;
     return switch (kind) {
         .reply_start, .text_delta, .thinking_delta, .user_message => false,
@@ -1416,7 +1429,7 @@ fn coreAvailable(self: *Loop, buffer: []actions.Available) []const actions.Avail
         buffer[count] = actions.recall;
         count += 1;
     }
-    buffer[count] = if (self.rootAgent().running or self.functions > 0) actions.interrupt else actions.compact;
+    buffer[count] = if (self.rootAgent().isActive() or self.functions > 0) actions.interrupt else actions.compact;
     count += 1;
     return buffer[0..count];
 }
@@ -1492,13 +1505,15 @@ fn runAction(self: *Loop, name: []const u8, args_json: []const u8) bool {
         return self.interrupt(self.rootAgent()) or stopped;
     }
     if (std.mem.eql(u8, name, actions.recall.name)) {
-        if (self.rootAgent().queued.items.len == 0) return false;
-        self.returnQueued(self.rootAgent());
+        const root = self.rootAgent();
+        if (root.queued.items.len == 0) return false;
+        self.returnQueued(root);
+        root.machine.queued = 0;
         self.publish();
         return true;
     }
     if (std.mem.eql(u8, name, actions.compact.name)) {
-        if (self.rootAgent().running or self.stopping or self.selection().isNone()) return false;
+        if (self.rootAgent().isActive() or self.stopping or self.selection().isNone()) return false;
         return self.startCompact(args_json);
     }
     const call = self.calls.newest(self.rootAgent()) orelse return false;
@@ -1510,7 +1525,7 @@ fn runAction(self: *Loop, name: []const u8, args_json: []const u8) bool {
     return false;
 }
 
-fn rootAgent(self: *const Loop) *Agent {
+fn rootAgent(self: *const Loop) *Node {
     for (self.agents.all()) |agent| {
         if (agent.parent == null) return agent;
     }
@@ -1524,16 +1539,16 @@ fn subagentCount(self: *const Loop) usize {
 }
 
 /// Whether `agent` runs, runs hooks or compacts.
-fn isBusy(agent: *const Agent) bool {
-    return agent.run != null or agent.in_hooks or agent.session == null;
+fn isBusy(agent: *const Node) bool {
+    return agent.isActive() or agent.session == null;
 }
 
 /// Ends the run of `agent`. The agents below it keep running. False when
 /// it does not run.
-fn interrupt(self: *Loop, agent: *Agent) bool {
+fn interrupt(self: *Loop, agent: *Node) bool {
     if (!isBusy(agent)) return false;
     agent.abort.set(self.core.io);
-    self.interruptOne(agent);
+    if (agent.session != null) self.advanceAgent(agent, .interrupt);
     return true;
 }
 
@@ -1805,7 +1820,7 @@ fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
 }
 
 /// Replays the history and the run state of `agent`.
-fn replay(self: *Loop, agent: *Agent) void {
+fn replay(self: *Loop, agent: *Node) void {
     self.send(.replay_start);
     defer self.send(.replay_end);
     self.replayFile(agent) catch |err| self.cannotReplay(err);
@@ -1849,7 +1864,7 @@ fn cannotReplay(self: *Loop, err: anyerror) void {
     self.sendNotice(.err, std.mem.print(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
 }
 
-fn replayFile(self: *Loop, agent: *const Agent) !void {
+fn replayFile(self: *Loop, agent: *const Node) !void {
     const span = trace.begin("session.replay");
     defer span.end();
     var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
@@ -2105,8 +2120,10 @@ fn wake(self: *Loop, event: provider.Event) void {
         self.send(.{ .event = .{ .source = shown.source, .text = shown.text } });
     } else |_| {}
     if (self.stopping) return event.deinit(gpa);
-    self.rootAgent().events.append(gpa, event) catch return event.deinit(gpa);
-    self.wakeHeld();
+    const root = self.rootAgent();
+    root.events.append(gpa, event) catch return event.deinit(gpa);
+    if (root.manual_compact or self.restarting != null or self.selection().isNone()) return;
+    self.advanceAgent(root, .event_added);
 }
 
 /// Starts a run for the events that wait, when the core is free. Events
@@ -2114,57 +2131,34 @@ fn wake(self: *Loop, event: provider.Event) void {
 /// the core idle.
 fn wakeHeld(self: *Loop) void {
     const root = self.rootAgent();
-    if (root.events.items.len == 0 or root.running or root.waiting_for_user) return;
-    if (self.restarting != null or self.selection().isNone()) return;
-    self.showRun(root);
-    self.startRun(self.rootAgent(), .{}, false);
+    if (root.events.items.len == 0 or root.isActive() or root.machine.waiting_for_user) return;
+    if (self.stopping or self.restarting != null or self.selection().isNone()) return;
+    root.machine.events = @intCast(root.events.items.len - 1);
+    self.advanceAgent(root, .event_added);
 }
 
-/// Starts a run of `agent` with `prompts`. A run that `continues` the one
-/// before skips the `run_start` hooks. Takes ownership of `prompts`.
-fn startRun(self: *Loop, agent: *Agent, prompts: Core.Prompts, continues: bool) void {
-    assert(agent.run == null);
-    const core = self.core;
-    const session = agent.session.?;
-    agent.abort.reset();
-    session.run_context = .{ .waited = null, .prompt_arena = .init(core.gpa) };
-    if (agent.run_started_ms == null) self.showRun(agent);
-    self.setActivityText(agent, null);
-    self.setRetryText(agent, null);
-    agent.running = true;
-    self.publish();
-    self.showActivity();
-    if (!continues) agent.continues = 0;
-    self.addInput(agent, prompts) catch return self.endRun(agent, .out_of_memory);
-    if (!continues and core.registry.hasRunStart()) {
-        if (self.workers.start(core.io, workStart, .{ core, agent, session.metadata() })) {
-            agent.in_hooks = true;
-            return;
-        } else |_| {}
-    }
-    self.beginRun(agent);
-}
-
-/// Sends the first request of the run that `startRun` set up.
-fn beginRun(self: *Loop, agent: *Agent) void {
-    const session = agent.session.?;
-    agent.run = .{ .max_retries = self.core.retry.max_retries };
-    session.out = self.ownSink();
-    _ = self.advance(agent, if (agent.abort.isSet()) .interrupt else null);
-}
-
-/// Adds the events that wait for `agent`, then `prompts`, to its history.
-/// Takes ownership of `prompts`.
-fn addInput(self: *Loop, agent: *Agent, prompts: Core.Prompts) !void {
+/// Adds the events that wait for `agent`, then `hook_prompts` and `queued`, to its history.
+/// Takes ownership of both prompt lists.
+fn takeInput(self: *Loop, agent: *Node, hook_prompts: Core.Prompts, queued: Core.Prompts) !void {
+    const gpa = self.core.gpa;
     self.addEvents(agent) catch |err| {
-        for (prompts.items()) |prompt| self.core.gpa.free(prompt);
+        for (hook_prompts.items()) |prompt| gpa.free(prompt);
+        for (queued.items()) |prompt| gpa.free(prompt);
         return err;
     };
-    try agent.session.?.addPrompts(prompts.items(), prompts.time);
+    if (hook_prompts.len > 0) {
+        agent.session.?.addPrompts(hook_prompts.items(), hook_prompts.time) catch |err| {
+            for (queued.items()) |prompt| gpa.free(prompt);
+            return err;
+        };
+    }
+    if (queued.len > 0) {
+        try agent.session.?.addPrompts(queued.items(), queued.time);
+    }
 }
 
 /// Adds the events that wait for `agent` to its session's history.
-fn addEvents(self: *Loop, agent: *Agent) !void {
+fn addEvents(self: *Loop, agent: *Node) !void {
     const gpa = self.core.gpa;
     const waiting = &agent.events;
     defer waiting.clearRetainingCapacity();
@@ -2183,11 +2177,12 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     if (self.stopping) return answerSpawn(core, spawn, .stopping);
     if (self.subagentCount() >= core.limits.subagents) return answerSpawn(core, spawn, .full);
     const session = spawn.session;
-    const child = core.gpa.create(Agent) catch return answerSpawn(core, spawn, .out_of_memory);
+    const child = core.gpa.create(Node) catch return answerSpawn(core, spawn, .out_of_memory);
     const id = session.id;
     const parent = if (session.caller) |caller| self.agentWith(caller).? else self.rootAgent();
     child.* = .{
         .session = session,
+        .machine = .{ .max_retries = core.retry.max_retries },
         .id = id,
         .call = session.call_id,
         .name = session.agent.?.name,
@@ -2212,10 +2207,10 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
     };
-    child.parent.?.children += 1;
+    self.advanceAgentOnly(parent, .child_started);
     self.send(.{ .agent_start = added });
     answerSpawn(core, spawn, .started);
-    self.startRun(child, .{}, false);
+    self.advanceAgent(child, .{ .prompted = 0 });
 }
 
 fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) void {
@@ -2224,7 +2219,7 @@ fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) voi
 }
 
 /// The agent with the id `id`.
-fn agentWith(self: *Loop, id: []const u8) ?*Agent {
+fn agentWith(self: *Loop, id: []const u8) ?*Node {
     const bare = Session.bareId(id);
     for (self.agents.all()) |agent| {
         if (std.mem.eql(u8, agent.id, bare)) return agent;
@@ -2232,41 +2227,32 @@ fn agentWith(self: *Loop, id: []const u8) ?*Agent {
     return null;
 }
 
-/// Whether `agent` may run again.
-fn mayRunAgain(self: *const Loop, agent: *const Agent) bool {
-    return !self.stopping and !agent.out_of_memory and !agent.abort.isSet();
-}
-
-/// Runs `agent` again for the input that waits, or leaves it idle.
-fn settle(self: *Loop, agent: *Agent) void {
-    if (agent.run != null or agent.in_hooks) return;
-    if (agent.abort.isSet()) {
-        self.returnQueued(agent);
-        agent.waiting_for_user = true;
+/// Applies all pending child removals outside any walk over `agents.all()`.
+fn applyTreeChanges(self: *Loop) void {
+    while (self.nextEndedChild()) |child| {
+        const reply = child.pending_reply.?;
+        child.pending_reply = null;
+        self.endChild(child, reply);
     }
-    agent.running = false;
-    self.setActivityText(agent, null);
-    self.setRetryText(agent, null);
-    if (self.nextInput(agent)) |prompts| return self.startRun(agent, prompts, false);
-    agent.run_started_ms = null;
-    self.sendStatus();
-    self.showActivity();
-    self.publish();
-    // TODO(jig-core-loop T-21): not the final design. A parent is to reap
-    // its children, so that it can send them follow-up prompts. Until then
-    // a subagent ends once it is idle and the agents that it started ended.
-    if (agent.parent != null and agent.children == 0) self.endChild(agent);
 }
 
-fn endChild(self: *Loop, agent: *Agent) void {
+fn nextEndedChild(self: *const Loop) ?*Node {
+    for (self.agents.all()) |member| {
+        if (member.parent != null and member.pending_reply != null) return member;
+    }
+    return null;
+}
+
+fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     const gpa = self.core.gpa;
     const parent = agent.parent.?;
-    const reply: ?provider.Event = if (self.stopping) null else replyEvent(gpa, agent) catch reply: {
+    const reply: ?provider.Event = if (reply_kind == .none) null else replyEvent(gpa, agent, reply_kind) catch reply: {
         self.sendNotice(.err, "out of memory; the reply of a subagent was lost");
         break :reply null;
     };
     for (agent.events.items) |event| event.deinit(gpa);
     agent.events.deinit(gpa);
+    for (agent.hook_prompts.items()) |prompt| gpa.free(prompt);
     self.send(agent.end.?);
     self.clients.endSubscriptions(agent.id);
     self.agents.remove(agent);
@@ -2275,23 +2261,30 @@ fn endChild(self: *Loop, agent: *Agent) void {
     agent.streaming.deinit(gpa);
     agent.session.?.destroy();
     gpa.destroy(agent);
-    parent.children -= 1;
-    if (reply) |event| return self.wakeAgent(parent, event);
-    if (parent.parent != null) self.settle(parent);
-}
 
-/// Gives `event` to the model of `agent`. Takes ownership of it.
-fn wakeAgent(self: *Loop, agent: *Agent, event: provider.Event) void {
-    if (agent.parent == null) return self.wake(event);
-    agent.events.append(self.core.gpa, event) catch {
-        event.deinit(self.core.gpa);
-        self.sendNotice(.err, "out of memory; the reply of a subagent was lost");
-    };
-    self.settle(agent);
+    var replied = false;
+    if (reply) |event| {
+        if (parent.parent == null) {
+            if (event.dupe(gpa)) |shown| {
+                self.send(.{ .event = .{ .source = shown.source, .text = shown.text } });
+            } else |_| {}
+        }
+        if (self.stopping) {
+            event.deinit(gpa);
+        } else if (parent.events.append(gpa, event)) {
+            const held = parent.parent == null and
+                (parent.manual_compact or self.restarting != null or self.selection().isNone());
+            if (!held) replied = true;
+        } else |_| {
+            event.deinit(gpa);
+            self.sendNotice(.err, "out of memory; the reply of a subagent was lost");
+        }
+    }
+    self.advanceAgentOnly(parent, .{ .child_ended = .{ .replied = replied } });
 }
 
 /// The event that tells the parent of `agent` that it ended, with its last reply.
-fn replyEvent(gpa: Allocator, agent: *const Agent) Allocator.Error!provider.Event {
+fn replyEvent(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) Allocator.Error!provider.Event {
     const session = agent.session.?;
     var reply: []const u8 = "";
     const messages = session.history.items(.message);
@@ -2306,7 +2299,7 @@ fn replyEvent(gpa: Allocator, agent: *const Agent) Allocator.Error!provider.Even
             else => {},
         }
     }
-    const ending: []const u8 = if (agent.out_of_memory)
+    const ending: []const u8 = if (reply_kind == .out_of_memory)
         "the subagent ran out of memory"
     else if (session.abort.isSet())
         "the subagent was stopped"
@@ -2323,72 +2316,198 @@ fn replyEvent(gpa: Allocator, agent: *const Agent) Allocator.Error!provider.Even
     return .{ .source = try gpa.dupe(u8, "agent"), .text = text };
 }
 
-const Step = union(enum) {
-    next: Run.Event,
-    ended,
-};
-
-/// Advances `agent` through `initial` (or `begin` when null). Returns false
-/// if the run ended (and `agent` was freed for a subagent).
-fn advance(self: *Loop, agent: *Agent, initial: ?Run.Event) bool {
-    var buffer: [Run.max_commands]Run.Command = undefined;
-    var out: Run.Commands = .initBuffer(&buffer);
-    if (initial) |event| agent.run.?.handle(event, &out) else agent.run.?.begin(&out);
-    while (self.execute(agent, out.items)) |step| {
-        switch (step) {
-            .next => |event| {
-                out.clearRetainingCapacity();
-                agent.run.?.handle(event, &out);
-            },
-            .ended => return false,
-        }
-    }
-    return true;
+/// Advances `agent` through `initial` and applies any pending tree changes.
+fn advanceAgent(self: *Loop, agent: *Node, initial: Agent.Event) void {
+    self.advanceAgentOnly(agent, initial);
+    self.applyTreeChanges();
 }
 
-fn execute(self: *Loop, agent: *Agent, commands: []const Run.Command) ?Step {
-    for (commands) |command| switch (command) {
+/// Advances `agent` through `initial` without removing any agent from `agents`.
+fn advanceAgentOnly(self: *Loop, agent: *Node, initial: Agent.Event) void {
+    var buffer: [Agent.max_commands]Agent.Command = undefined;
+    var out: Agent.Commands = .initBuffer(&buffer);
+    var next: ?Agent.Event = initial;
+    while (next) |event| {
+        const was_busy = agent.machine.busy();
+        out.clearRetainingCapacity();
+        agent.machine.handle(event, &out);
+        if (!was_busy and agent.machine.busy()) self.startActivity(agent);
+        next = self.executeAgent(agent, out.items);
+        if (was_busy and !agent.machine.busy()) self.stopActivity(agent);
+    }
+}
+
+fn startActivity(self: *Loop, agent: *Node) void {
+    if (agent.activity_text) |old| self.core.gpa.free(old);
+    agent.activity_text = null;
+    if (agent.retry_text) |old| self.core.gpa.free(old);
+    agent.retry_text = null;
+    self.publish();
+    if (agent.run_started_ms == null) self.showRun(agent);
+    self.showActivity();
+}
+
+fn stopActivity(self: *Loop, agent: *Node) void {
+    self.calls.endRun(self.core.gpa, agent);
+    if (agent.session) |session| {
+        if (session.run_context != null) session.release();
+        session.out = null;
+    }
+    self.setActivityText(agent, null);
+    self.setRetryText(agent, null);
+    agent.run_started_ms = null;
+    self.sendStatus();
+    self.showActivity();
+    self.publish();
+}
+
+fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Agent.Event {
+    const core = self.core;
+    for (commands, 0..) |command, index| switch (command) {
+        .run_hooks => |hooks| switch (hooks) {
+            .start => {
+                if (!core.registry.hasRunStart()) return .{ .hooks_ran = .start };
+                const run = agent.session.?.metadata();
+                self.workers.start(core.io, workStart, .{ core, agent, run }) catch return .{ .hooks_ran = .start };
+                return null;
+            },
+            .before_end => {
+                if (agent.machine.out_of_memory or !core.registry.hasBeforeRunEnd()) {
+                    return .{ .hooks_ran = .{ .before_end = 0 } };
+                }
+                const run = agent.session.?.metadata();
+                self.workers.start(core.io, workBeforeEnd, .{ core, agent, run }) catch {
+                    return .{ .hooks_ran = .{ .before_end = 0 } };
+                };
+                return null;
+            },
+            .end => {
+                if (!core.registry.hasRunEnd()) return .{ .hooks_ran = .end };
+                const run = agent.session.?.metadata();
+                self.workers.start(core.io, workEnd, .{ core, agent, run }) catch return .{ .hooks_ran = .end };
+                return null;
+            },
+        },
+        .show_prompts => {
+            agent.hook_prompts.time = self.clock();
+            if (reachesUis(agent, .user_message)) for (agent.hook_prompts.items()) |prompt| {
+                const shown = core.gpa.dupe(u8, prompt) catch continue;
+                self.send(.{ .user_message = .{ .text = shown, .time = agent.hook_prompts.time } });
+            };
+        },
+        .take_input => {
+            const hook_prompts = agent.hook_prompts;
+            agent.hook_prompts.len = 0;
+            const session = agent.session.?;
+            agent.abort.reset();
+            if (session.run_context == null) {
+                session.run_context = .{ .waited = null, .prompt_arena = .init(core.gpa) };
+            }
+            session.out = self.ownSink();
+            if (agent.machine.out_of_memory) {
+                for (hook_prompts.items()) |prompt| core.gpa.free(prompt);
+                return .out_of_memory;
+            }
+            const queued = self.takeQueued(agent);
+            self.takeInput(agent, hook_prompts, queued) catch return .out_of_memory;
+        },
+        .return_prompts => {
+            self.returnQueued(agent);
+            self.publish();
+        },
+        .notice => |problem| switch (problem) {
+            .continue_limit => {
+                const msg = std.fmt.comptimePrint(
+                    "before_run_end hooks continued a run {d} times in a row, so it ends",
+                    .{max_continues},
+                );
+                self.sendNotice(.info, msg);
+            },
+            .interrupted => agent.session.?.notify(.interrupted, "interrupted"),
+            .out_of_memory => {
+                // The root goes on with the next prompt. A subagent ends, and its
+                // reply says why.
+                if (agent.parent == null) self.sendNotice(.err, "out of memory");
+            },
+        },
+        .notify_parent => |reply| {
+            if (agent.parent != null) agent.pending_reply = reply;
+        },
+        .remove => {
+            if (agent.parent != null) assert(agent.pending_reply != null);
+        },
+        .run => |run_cmd| {
+            if (self.executeRun(agent, run_cmd, commands[index + 1 ..])) |event| return event;
+        },
+    };
+    return null;
+}
+
+fn executeRun(
+    self: *Loop,
+    agent: *Node,
+    command: Run.Command,
+    remaining: []const Agent.Command,
+) ?Agent.Event {
+    switch (command) {
         .compact, .wait_tools, .prepare, .stream, .wait_retry => {
-            if (self.runCommand(agent, command)) |event| return .{ .next = event };
+            if (self.runCommand(agent, command)) |event| return .{ .run = event };
             return null;
         },
         .end_turn => {
-            if (!self.core.registry.hasTurnEnd()) return .{ .next = .turn_ended };
-            if (self.runCommand(agent, command)) |event| return .{ .next = event };
+            if (!self.core.registry.hasTurnEnd()) return .{ .run = .turn_ended };
+            if (self.runCommand(agent, command)) |event| return .{ .run = event };
             return null;
         },
         .check => |index| {
-            if (self.startCalls(agent, index)) |event| return .{ .next = event };
+            if (self.startCalls(agent, index)) |event| return .{ .run = event };
             return null;
         },
         .call => {
-            if (self.continueCalls(agent, .run)) |event| return .{ .next = event };
+            if (self.continueCalls(agent, .run)) |event| return .{ .run = event };
             return null;
         },
         .change => {
-            if (self.continueCalls(agent, .change)) |event| return .{ .next = event };
+            if (self.continueCalls(agent, .change)) |event| return .{ .run = event };
             return null;
         },
         .add_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
             if (!agent.abort.isSet()) {
                 const taken = self.takeQueued(agent);
-                agent.session.?.addPrompts(taken.items(), taken.time) catch return .{ .next = .out_of_memory };
+                agent.session.?.addPrompts(taken.items(), taken.time) catch
+                    return self.runOutOfMemory(agent, remaining);
             }
         },
-        .add_events => self.addEvents(agent) catch return .{ .next = .out_of_memory },
-        .end => |outcome| {
-            self.endRun(agent, outcome);
-            return .ended;
+        .add_events => self.addEvents(agent) catch return self.runOutOfMemory(agent, remaining),
+        .end => {
+            agent.session.?.release();
+            agent.session.?.out = null;
+            agent.streaming.clear(self.core.gpa);
         },
-        else => if (agent.session.?.execute(command) catch return .{ .next = .out_of_memory }) |event| {
-            return .{ .next = event };
+        else => {
+            const event = agent.session.?.execute(command) catch return self.runOutOfMemory(agent, remaining);
+            if (event) |answered| return .{ .run = answered };
         },
-    };
+    }
     return null;
 }
 
-fn runCommand(self: *Loop, agent: *Agent, command: Run.Command) ?Run.Event {
+/// Handles `OutOfMemory` from a `Run.Command`. When the current run already
+/// emitted `.end` later in `remaining`, marks `out_of_memory` so `.end` still
+/// releases the session and hooks wind down without panicking on state.
+fn runOutOfMemory(self: *Loop, agent: *Node, remaining: []const Agent.Command) ?Agent.Event {
+    for (remaining) |later| {
+        if (later == .run and later.run == .end) {
+            agent.machine.out_of_memory = true;
+            if (agent.parent == null) self.sendNotice(.err, "out of memory");
+            return null;
+        }
+    }
+    return .{ .run = .out_of_memory };
+}
+
+fn runCommand(self: *Loop, agent: *Node, command: Run.Command) ?Run.Event {
     const io = self.core.io;
     const session = handOff(agent);
     self.workers.start(io, worker, .{ agent, session, command }) catch {
@@ -2401,7 +2520,7 @@ fn runCommand(self: *Loop, agent: *Agent, command: Run.Command) ?Run.Event {
 
 /// Moves `agent`'s session to a worker. The loop cannot reach it until
 /// `restore` puts it back.
-fn handOff(agent: *Agent) *Session {
+fn handOff(agent: *Node) *Session {
     const session = agent.session.?;
     agent.session = null;
     // The loop's sink is for the loop's task. The worker gives the session its own.
@@ -2418,7 +2537,7 @@ fn restore(self: *Loop, returned: Returned) void {
 /// Tags each message that a worker's session sends with its agent.
 const Post = struct {
     core: *Core,
-    agent: *Agent,
+    agent: *Node,
 
     fn sink(self: *Post) ClientSink {
         return .{ .ctx = self, .sendFn = tagged };
@@ -2432,7 +2551,7 @@ const Post = struct {
     }
 };
 
-fn worker(agent: *Agent, session: *Session, command: Run.Command) void {
+fn worker(agent: *Node, session: *Session, command: Run.Command) void {
     const core = session.core;
     var post: Post = .{ .core = core, .agent = agent };
     session.out = post.sink();
@@ -2446,7 +2565,7 @@ fn worker(agent: *Agent, session: *Session, command: Run.Command) void {
     core.events.putUncancelable(core.io, .{ .run = answered }) catch unreachable;
 }
 
-fn workBatch(agent: *Agent, session: *Session) void {
+fn workBatch(agent: *Node, session: *Session) void {
     const core = session.core;
     var post: Post = .{ .core = core, .agent = agent };
     session.out = post.sink();
@@ -2456,12 +2575,12 @@ fn workBatch(agent: *Agent, session: *Session) void {
     core.events.putUncancelable(core.io, .{ .batch = returned }) catch unreachable;
 }
 
-fn workStart(core: *Core, agent: *Agent, run: tools.Context.Metadata) void {
+fn workStart(core: *Core, agent: *Node, run: tools.Context.Metadata) void {
     core.registry.runStart(run, agent.abort, core.notifier());
     core.events.putUncancelable(core.io, .{ .started = agent }) catch unreachable;
 }
 
-fn workBeforeEnd(core: *Core, agent: *Agent, run: tools.Context.Metadata) void {
+fn workBeforeEnd(core: *Core, agent: *Node, run: tools.Context.Metadata) void {
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
     defer arena_state.deinit();
     var returned: std.ArrayList([]const u8) = .empty;
@@ -2482,7 +2601,7 @@ fn workBeforeEnd(core: *Core, agent: *Agent, run: tools.Context.Metadata) void {
     core.events.putUncancelable(core.io, .{ .ending = .{ .agent = agent, .prompts = prompts } }) catch unreachable;
 }
 
-fn workEnd(core: *Core, agent: *Agent, run: tools.Context.Metadata) void {
+fn workEnd(core: *Core, agent: *Node, run: tools.Context.Metadata) void {
     core.registry.runEnd(run, agent.abort, core.notifier());
     core.events.putUncancelable(core.io, .{ .done = agent }) catch unreachable;
 }
@@ -2494,29 +2613,7 @@ fn abortAll(self: *Loop) void {
     for (core.sessions.items) |session| session.abort.set(core.io);
 }
 
-/// Gives each run an interrupt. While a worker holds a session, its run gets
-/// the interrupt with the worker's answer. The abort makes the worker end early.
-fn interruptRun(self: *Loop) void {
-    self.interruptOne(self.rootAgent());
-    // Ending an agent can end its idle parent too, so each one is looked up again.
-    while (self.nextToInterrupt()) |agent| _ = self.advance(agent, .interrupt);
-}
-
-fn nextToInterrupt(self: *Loop) ?*Agent {
-    for (self.agents.all()) |agent| {
-        if (agent.parent == null) continue;
-        const run = agent.run orelse continue;
-        if (agent.session != null and !run.interrupted) return agent;
-    }
-    return null;
-}
-
-fn interruptOne(self: *Loop, agent: *Agent) void {
-    if (agent.run == null or agent.session == null) return;
-    _ = self.advance(agent, .interrupt);
-}
-
-fn startCalls(self: *Loop, agent: *Agent, index: u32) ?Run.Event {
+fn startCalls(self: *Loop, agent: *Node, index: u32) ?Run.Event {
     const session = agent.session.?;
     assert(session.batch == null);
     assert(index < session.run_context.?.stream.?.kept_calls.len);
@@ -2524,7 +2621,7 @@ fn startCalls(self: *Loop, agent: *Agent, index: u32) ?Run.Event {
     return self.startStep(agent);
 }
 
-fn continueCalls(self: *Loop, agent: *Agent, step: Session.Batch.Step) ?Run.Event {
+fn continueCalls(self: *Loop, agent: *Node, step: Session.Batch.Step) ?Run.Event {
     const core = self.core;
     const session = agent.session.?;
     const batch = &session.batch.?;
@@ -2548,7 +2645,7 @@ fn continueCalls(self: *Loop, agent: *Agent, step: Session.Batch.Step) ?Run.Even
 
 /// Hands the batch's current step to a worker. Answers at once when the
 /// step has no work.
-fn startStep(self: *Loop, agent: *Agent) ?Run.Event {
+fn startStep(self: *Loop, agent: *Node) ?Run.Event {
     const core = self.core;
     const session = agent.session.?;
     const batch = &session.batch.?;
@@ -2568,7 +2665,7 @@ fn startStep(self: *Loop, agent: *Agent) ?Run.Event {
     return null;
 }
 
-fn stepEnded(agent: *Agent) Run.Event {
+fn stepEnded(agent: *Node) Run.Event {
     const session = agent.session.?;
     var batch = session.batch.?;
     switch (batch.step) {
@@ -2582,115 +2679,69 @@ fn stepEnded(agent: *Agent) Run.Event {
     return .{ .called = @intCast(batch.calls.len) };
 }
 
-fn workerAnswered(self: *Loop, agent: *Agent, event: Run.Event) void {
+fn workerAnswered(self: *Loop, agent: *Node, event: Run.Event) void {
     // The reply goes to the session file in this step, or is dropped.
     if (event == .streamed) agent.streaming.clear(self.core.gpa);
-    if (agent.run == null) return self.compacted(event);
-    if (agent.session.?.abort.isSet() and !agent.run.?.interrupted and event != .out_of_memory) {
-        if (!self.advance(agent, .interrupt)) return;
+    if (agent.manual_compact) return self.compacted(event);
+    if (self.stopping and !agent.machine.stopping) {
+        if (event == .out_of_memory) {
+            agent.machine.stopping = true;
+            agent.machine.queued = 0;
+        } else {
+            self.advanceAgentOnly(agent, .stop);
+            if (agent.machine.state != .running) return self.applyTreeChanges();
+        }
+    } else if (agent.session.?.abort.isSet() and !agent.machine.interrupted and event != .out_of_memory) {
+        self.advanceAgentOnly(agent, .interrupt);
+        if (agent.machine.state != .running) return self.applyTreeChanges();
     }
     var next = event;
     if (next == .streamed and next.streamed == .finished) {
         next.streamed.finished.events_pending = agent.events.items.len > 0;
     }
-    _ = self.advance(agent, next);
+    self.advanceAgent(agent, .{ .run = next });
 }
 
 /// Ends a manual compaction.
 fn compacted(self: *Loop, event: Run.Event) void {
     const root = self.rootAgent();
-    if (event == .out_of_memory) return self.endRun(root, .out_of_memory);
-    _ = root.session.?.execute(.record_summary) catch return self.endRun(root, .out_of_memory);
-    if (self.core.tree.root.abort.isSet()) self.sendNotice(.interrupted, "interrupted");
-    self.endRun(root, .done);
+    root.manual_compact = false;
+    var oom = event == .out_of_memory;
+    if (!oom) {
+        _ = root.session.?.execute(.record_summary) catch {
+            oom = true;
+        };
+    }
+    const aborted = root.session.?.abort.isSet();
+    if (oom) {
+        self.sendNotice(.err, "out of memory");
+    } else if (aborted) {
+        self.sendNotice(.interrupted, "interrupted");
+    }
+    root.session.?.release();
+    root.session.?.out = null;
+    root.streaming.clear(self.core.gpa);
+    self.stopActivity(root);
+    if (aborted or oom) {
+        self.returnQueued(root);
+        root.machine.waiting_for_user = true;
+        return;
+    }
+    if (self.stopping) return;
+    if (root.queued.items.len > 0) {
+        self.advanceAgent(root, .{ .prompted = @intCast(root.queued.items.len) });
+    } else {
+        self.wakeHeld();
+    }
 }
 
 fn checkModelAgain(self: *Loop) void {
-    self.checkModel(self.rootAgent());
-    var index = self.agents.all().len;
-    while (index > 0) {
-        index -= 1;
-        const agent = self.agents.all()[index];
-        if (agent.parent != null) self.checkModel(agent);
+    for (self.agents.all()) |agent| {
+        const run = agent.currentRunConst() orelse continue;
+        if (run.state != .waiting_model) continue;
+        self.advanceAgentOnly(agent, .{ .run = .{ .model = agent.session.?.checkModel() } });
     }
-}
-
-fn checkModel(self: *Loop, agent: *Agent) void {
-    const run = agent.run orelse return;
-    if (run.state != .waiting_model) return;
-    _ = self.advance(agent, .{ .model = agent.session.?.checkModel() });
-}
-
-fn endRun(self: *Loop, agent: *Agent, outcome: Run.Outcome) void {
-    const core = self.core;
-    agent.run = null;
-    agent.session.?.release();
-    agent.session.?.out = null;
-    if (outcome == .out_of_memory) {
-        // The root goes on with the next prompt. A subagent ends, and its
-        // reply says why.
-        if (agent.parent == null) self.sendNotice(.err, "out of memory") else agent.out_of_memory = true;
-    }
-    agent.streaming.clear(core.gpa);
-    if (self.continueRun(agent)) return;
-    if (self.askBeforeEnd(agent)) return;
-    self.runEndHooks(agent);
-}
-
-/// Runs the `run_end` hooks on a worker, then ends the run of `agent`.
-fn runEndHooks(self: *Loop, agent: *Agent) void {
-    const core = self.core;
-    if (!core.registry.hasRunEnd()) return self.ranEndHooks(agent);
-    const run = agent.session.?.metadata();
-    if (self.workers.start(core.io, workEnd, .{ core, agent, run })) {
-        agent.in_hooks = true;
-    } else |_| self.ranEndHooks(agent);
-}
-
-/// Ends the run of `agent` once its `run_end` hooks ran.
-fn ranEndHooks(self: *Loop, agent: *Agent) void {
-    self.calls.endRun(self.core.gpa, agent);
-    self.settle(agent);
-}
-
-/// Runs the `before_run_end` hooks on a worker. False when they do not run:
-/// after an interrupt, or once they continued the run too often in a row.
-fn askBeforeEnd(self: *Loop, agent: *Agent) bool {
-    const core = self.core;
-    if (!core.registry.hasBeforeRunEnd() or !self.mayRunAgain(agent)) return false;
-    if (agent.continues >= max_continues) {
-        const msg = std.fmt.comptimePrint(
-            "before_run_end hooks continued a run {d} times in a row, so it ends",
-            .{max_continues},
-        );
-        self.sendNotice(.info, msg);
-        return false;
-    }
-    const run = agent.session.?.metadata();
-    self.workers.start(core.io, workBeforeEnd, .{ core, agent, run }) catch return false;
-    agent.in_hooks = true;
-    return true;
-}
-
-/// Continues the run of `agent` with the prompts of `before_run_end` hooks,
-/// or with the input that waits. Ends the run when there is none. Takes
-/// ownership of `prompts`.
-fn continueWith(self: *Loop, agent: *Agent, given: Core.Prompts) void {
-    var prompts = given;
-    const gpa = self.core.gpa;
-    if (prompts.len == 0 or !self.mayRunAgain(agent)) {
-        for (prompts.items()) |prompt| gpa.free(prompt);
-        if (self.continueRun(agent)) return;
-        return self.runEndHooks(agent);
-    }
-
-    agent.continues += 1;
-    prompts.time = self.clock();
-    if (reachesUis(agent, .user_message)) for (prompts.items()) |prompt| {
-        const shown = gpa.dupe(u8, prompt) catch continue;
-        self.send(.{ .user_message = .{ .text = shown, .time = prompts.time } });
-    };
-    self.startRun(agent, prompts, true);
+    self.applyTreeChanges();
 }
 
 fn ownSink(self: *Loop) ClientSink {
@@ -2711,7 +2762,7 @@ fn clock(self: *const Loop) i64 {
 
 fn startCompact(self: *Loop, args_json: []const u8) bool {
     const root = self.rootAgent();
-    assert(!root.running);
+    assert(!root.isActive());
     assert(root.session.?.run_context == null);
     const core = self.core;
     const Args = struct { instructions: []const u8 = "" };
@@ -2725,16 +2776,14 @@ fn startCompact(self: *Loop, args_json: []const u8) bool {
     ) catch .{};
     const instructions = core.gpa.dupe(u8, args.instructions) catch return false;
     core.tree.root.abort.reset();
-    self.rootAgent().session.?.run_context = .{
+    root.session.?.run_context = .{
         .waited = null,
-        .now = self.rootAgent().session.?.chosen(),
+        .now = root.session.?.chosen(),
         .prompt_arena = .init(core.gpa),
         .instructions = instructions,
     };
-    self.showRun(root);
-    root.running = true;
-    self.publish();
-    self.showActivity();
+    root.manual_compact = true;
+    self.startActivity(root);
     if (self.runCommand(root, .{ .compact = .manual })) |event| self.compacted(event);
     return true;
 }
@@ -2748,28 +2797,23 @@ fn submit(self: *Loop, reply: Reply, prompt: []const u8) void {
         self.core.gpa.free(prompt);
         return self.fail(reply, .no_model);
     }
-    self.rootAgent().waiting_for_user = false;
-    self.rootAgent().queued.appendBounded(prompt) catch {
+    const root = self.rootAgent();
+    root.queued.appendBounded(prompt) catch {
         self.core.gpa.free(prompt);
         return self.fail(reply, .refused);
     };
     if (self.core.gpa.dupe(u8, prompt)) |copy| self.send(.{ .queued_prompt = copy }) else |_| {}
-    const root = self.rootAgent();
-    if (root.running) self.publish();
+    if (root.isActive()) self.publish();
     self.answer(reply, .submit);
-    if (!root.running) {
-        self.showRun(root);
-        self.startRun(root, self.takeQueued(root), false);
-    }
+    if (!root.manual_compact) self.advanceAgent(root, .{ .prompted = 1 });
 }
 
 /// Drains all queued prompts and sends `prompt_start` for each.
-fn takeQueued(self: *Loop, agent: *Agent) Core.Prompts {
+fn takeQueued(self: *Loop, agent: *Node) Core.Prompts {
     if (agent.queued.items.len == 0) return .{};
     var taken: Core.Prompts = .{ .len = agent.queued.items.len, .time = self.clock() };
     @memcpy(taken.buffer[0..taken.len], agent.queued.items);
     agent.queued.clearRetainingCapacity();
-    agent.continues = 0;
     for (taken.items()) |prompt| {
         const text = self.core.gpa.dupe(u8, prompt) catch "";
         self.send(.{ .prompt_start = .{ .text = text, .time = taken.time } });
@@ -2778,38 +2822,27 @@ fn takeQueued(self: *Loop, agent: *Agent) Core.Prompts {
     return taken;
 }
 
-/// Starts the next run at once when prompts or events wait, so the run goes
-/// on without `run_end`. False after an interrupt.
-fn continueRun(self: *Loop, agent: *Agent) bool {
-    const prompts = self.nextInput(agent) orelse return false;
-    self.startRun(agent, prompts, true);
-    return true;
-}
-
-/// The input of the next run of `agent`: its queued prompts, else the events
-/// that wait. Null when it may not run again or nothing waits.
-fn nextInput(self: *Loop, agent: *Agent) ?Core.Prompts {
-    if (!self.mayRunAgain(agent)) return null;
-    if (agent.queued.items.len > 0) return self.takeQueued(agent);
-    if (agent.events.items.len > 0 and !agent.waiting_for_user) return .{};
-    return null;
-}
-
 /// Ends the run and stops running action functions. The loop keeps running
 /// until its workers are done, because they can still send to it.
 fn stop(self: *Loop) void {
     const core = self.core;
     self.stopping = true;
-    for (self.rootAgent().queued.items) |prompt| core.gpa.free(prompt);
-    self.rootAgent().queued.clearRetainingCapacity();
+    for (self.agents.all()) |agent| {
+        for (agent.queued.items) |prompt| core.gpa.free(prompt);
+        agent.queued.clearRetainingCapacity();
+    }
     self.cancelDialogs();
     self.abortAll();
     if (core.caller) |caller| caller.stop(caller.ctx);
-    self.interruptRun();
+    for (self.agents.all()) |agent| {
+        if (agent.session == null) continue;
+        self.advanceAgentOnly(agent, .stop);
+    }
+    self.applyTreeChanges();
 }
 
 /// Sends the text of every queued prompt back and takes them off the queue.
-fn returnQueued(self: *Loop, agent: *Agent) void {
+fn returnQueued(self: *Loop, agent: *Node) void {
     const gpa = self.core.gpa;
     const taken = agent.queued.items;
     if (taken.len == 0) {
@@ -3288,7 +3321,7 @@ fn resetSession(
     const gpa = core.gpa;
     const root_agent = self.rootAgent();
     const root = root_agent.session.?;
-    assert(root_agent.run == null);
+    assert(!root_agent.isActive());
     {
         core.status_lock.lockUncancelable(core.io);
         defer core.status_lock.unlock(core.io);
@@ -3315,7 +3348,7 @@ fn resetSession(
     const root_events = &self.rootAgent().events;
     for (root_events.items) |event| event.deinit(gpa);
     root_events.clearRetainingCapacity();
-    self.rootAgent().waiting_for_user = false;
+    self.rootAgent().machine = .{ .max_retries = core.retry.max_retries };
     self.clients.dropKept(gpa);
     self.cancelDialogs();
 }
@@ -3359,7 +3392,7 @@ fn respond(self: *Loop, reply: Reply, outcome: protocol.Response.Outcome) void {
 }
 
 /// Replays the transcript of `agent` to `peer` only.
-fn replayTo(self: *Loop, peer: Peer, agent: *Agent) void {
+fn replayTo(self: *Loop, peer: Peer, agent: *Node) void {
     const before = self.clients.focus(peer);
     defer self.clients.unfocus(before);
     self.replay(agent);
@@ -3378,7 +3411,7 @@ fn subscribe(self: *Loop, reply: Reply, id: []const u8) void {
 
 /// Sends the transcript of `agent` to `peer` only, after the tree's state
 /// when `peer` is not a UI, which has the state from its attach.
-fn catchUp(self: *Loop, peer: Peer, agent: *Agent) void {
+fn catchUp(self: *Loop, peer: Peer, agent: *Node) void {
     const gpa = self.core.gpa;
     const before = self.clients.focus(peer);
     defer self.clients.unfocus(before);
@@ -3437,7 +3470,7 @@ const testing = std.testing;
 var test_abort: Latch = .{};
 
 test "the root takes no heap memory" {
-    var root_agent: Agent = .{ .session = null, .id = "", .abort = &test_abort };
+    var root_agent: Node = .{ .session = null, .id = "", .abort = &test_abort };
     var agents: Agents = undefined;
     agents.init(testing.failing_allocator, &root_agent);
     defer agents.deinit();
@@ -3445,7 +3478,7 @@ test "the root takes no heap memory" {
 }
 
 test "agents keep the order that they started in when some are removed" {
-    var nodes: [20]Agent = @splat(.{ .session = null, .id = "", .abort = &test_abort });
+    var nodes: [20]Node = @splat(.{ .session = null, .id = "", .abort = &test_abort });
     var agents: Agents = undefined;
     agents.init(testing.allocator, &nodes[0]);
     defer agents.deinit();
@@ -3462,7 +3495,7 @@ test "agents keep the order that they started in when some are removed" {
 }
 
 test "a full inline list reports running out of memory" {
-    var nodes: [9]Agent = @splat(.{ .session = null, .id = "", .abort = &test_abort });
+    var nodes: [9]Node = @splat(.{ .session = null, .id = "", .abort = &test_abort });
     var agents: Agents = undefined;
     agents.init(testing.failing_allocator, &nodes[0]);
     defer agents.deinit();

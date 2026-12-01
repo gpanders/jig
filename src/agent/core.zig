@@ -130,7 +130,7 @@ pub const Core = struct {
         message: protocol.Message,
         agent_message: Loop.AgentMessage,
         /// The `run_end` hooks of this agent's run ran.
-        done: *Loop.Agent,
+        done: *Loop.Node,
         /// A worker's answer to a command.
         run: Loop.Answer,
         /// A worker ran the current step of a session's batch of calls.
@@ -147,10 +147,10 @@ pub const Core = struct {
         /// Extensions published values.
         published,
         /// The `run_start` hooks of this agent's run ran.
-        started: *Loop.Agent,
+        started: *Loop.Node,
         /// The `before_run_end` hooks of the agent's run ran and gave these
         /// prompts. The loop owns them.
-        ending: struct { agent: *Loop.Agent, prompts: Prompts },
+        ending: struct { agent: *Loop.Node, prompts: Prompts },
         /// A tool set the text of the activity of the run. The loop owns it.
         activity: []const u8,
         /// Transient retry text shown ahead of tool activity. Null clears it. The loop owns it.
