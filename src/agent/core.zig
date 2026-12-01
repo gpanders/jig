@@ -8329,11 +8329,12 @@ test "job and agent ids share one counter that advances past existing agent jour
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
     const sid = "20260102T030405-0123abcd";
     var pre: Journal = undefined;
-    try pre.createAgent(testing.io, tmp.dir, sid, 5, "/work", .{ .parent = sid });
+    try pre.createAgent(testing.io, dir.tmp.dir, sid, 5, "/work", .{ .parent = sid });
     pre.close();
 
     var jobs: Jobs = .init(testing.allocator, testing.io);
@@ -8343,13 +8344,13 @@ test "job and agent ids share one counter that advances past existing agent jour
     var options = testOptions(&.{});
     options.registry = &registry;
     options.session_id = sid;
-    options.session_dir = tmp.dir;
-    options.cwd = tmp.path();
+    options.session_dir = dir.tmp.dir;
+    options.cwd = dir.root;
     options.environ = testing.environ;
     options.jobs = &jobs;
     const bg_bash = try std.json.Stringify.valueAlloc(
         arena,
-        .{ .command = "true", .cwd = tmp.path(), .background = true },
+        .{ .command = "read < gate", .cwd = dir.root, .background = true },
         .{},
     );
 
@@ -8364,20 +8365,32 @@ test "job and agent ids share one counter that advances past existing agent jour
             .prompt = "go",
         },
         .{ .text = &.{"ok"}, .prompt = "go" },
-        .{ .text = &.{"from 7"}, .prompt = "hi" },
+        .{ .text = &.{"from 7"}, .hold = true, .prompt = "hi" },
         .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
+    try harness.script.waitForCount(3);
+    try harness.log.waitForRunEnds(1);
+    harness.script.release();
     try harness.script.waitForCount(4);
     try harness.log.waitForRunEnds(2);
 
     const step1 = harness.script.answered(1).?.messages;
+    var bash_result: ?[]const u8 = null;
+    var agent_result: ?[]const u8 = null;
+    for (step1) |msg| switch (msg) {
+        .tool_result => |res| {
+            if (std.mem.eql(u8, res.call_id, "b1")) bash_result = res.text;
+            if (std.mem.eql(u8, res.call_id, "a1")) agent_result = res.text;
+        },
+        else => {},
+    };
     // Bash gets job 6 (past existing agents/5.jsonl) and subagent gets job/agent 7.
-    try testing.expect(std.mem.find(u8, step1[step1.len - 2].tool_result.text, "job 6") != null);
-    try testing.expect(std.mem.find(u8, step1[step1.len - 1].tool_result.text, "agent 7") != null);
+    try testing.expect(std.mem.find(u8, bash_result orelse "", "job 6") != null);
+    try testing.expect(std.mem.find(u8, agent_result orelse "", "agent 7") != null);
 }
 
 test "a nested subagent's reply goes to the agent that started it, whatever its call id" {
