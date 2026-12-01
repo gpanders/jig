@@ -1077,6 +1077,28 @@ fn hides(self: *const Session, stream: *const Stream, call_id: []const u8) bool 
     return false;
 }
 
+fn callSummary(stream: *const Stream, call_id: []const u8) []const u8 {
+    for (stream.kept_calls, 0..) |kept, index| {
+        if (!std.mem.eql(u8, kept.id, call_id)) continue;
+        if (index >= stream.shown.items.len) return "";
+        const shown = stream.shown.items[index] orelse return "";
+        return switch (shown) {
+            .nothing => "",
+            .view => |view| trimJobSummary(view.summary.text),
+        };
+    }
+    return "";
+}
+
+fn trimJobSummary(raw: []const u8) []const u8 {
+    var text = std.mem.trim(u8, std.mem.sliceTo(raw, '\n'), " \t\r");
+    const suffix = "  in the background";
+    if (std.mem.endsWith(u8, text, suffix)) {
+        text = std.mem.trimEnd(u8, text[0 .. text.len - suffix.len], " \t");
+    }
+    return text;
+}
+
 /// Upper bound on concurrent tool calls executed in one batch.
 pub const max_concurrent_calls: u32 = 16;
 
@@ -1125,6 +1147,7 @@ fn callContext(
         .jobs = core.jobs,
         .cd = .{ .ctx = self, .change = changeDir },
         .call_id = scoped_id,
+        .call_summary = callSummary(batch.stream, call.id),
         .hidden = hidden,
         .depth = self.depth,
         .tools = .{ .registry = core.registry, .ctx = batch, .allows = batchAllows },

@@ -2032,7 +2032,7 @@ pub const Core = struct {
         const jobs = self.jobs.?;
         _ = jobs.startTask(caller_id, .{
             .tool = tools.agent.tool_name,
-            .label = title,
+            .label = if (title.len > 0) title else tool_ctx.call_summary,
             .call_id = tool_ctx.call_id,
             .started = std.Io.Clock.awake.now(self.io),
             .reuse_id = number,
@@ -8662,6 +8662,100 @@ test "stop_job stops a running job and validates job ids" {
         }
     }
     try testing.expect(saw_stopped);
+}
+
+test "background jobs use the tool call summary for generic tools and bash, and title for agents" {
+    const Custom = struct {
+        fn render(
+            _: *const tools.Tool,
+            _: tools.RenderContext,
+            arena: std.mem.Allocator,
+            _: []const u8,
+        ) std.mem.Allocator.Error!?tools.RenderedCall {
+            return .{ .summary = try tools.content.text(arena, "build release artifact  in the background") };
+        }
+
+        fn exec(_: *const tools.Tool, _: tools.Context, arena: std.mem.Allocator, _: []const u8) tools.Result {
+            return tools.plainResult(arena, "ok", false);
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const sub = try dir.write("sub/marker.txt", "ok");
+    const sub_dir = std.Io.Dir.path.dirname(sub).?;
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(kinds.tool());
+    var default_agent = agents.default;
+    default_agent.prompt = "sub system";
+    kinds.definitions = try arena.dupe(agents.Definition, &.{default_agent});
+    try builder.register(.{
+        .name = "build",
+        .description = "build",
+        .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+        .execute = Custom.exec,
+        .render_call = Custom.render,
+        .background = .allowed,
+    });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.cwd = dir.root;
+    options.environ = testing.environ;
+    options.jobs = &jobs;
+
+    const bg_bash = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = "echo hi", .cwd = sub_dir, .background = true },
+        .{},
+    );
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{
+                toolCall("c1", "build", "{\"background\":true}"),
+                toolCall("c2", "bash", bg_bash),
+                toolCall("c3", "agent", "{\"description\":\"Audit protocol framing\",\"prompt\":\"check\"}"),
+            },
+            .finish = .tool_calls,
+        },
+        .{ .text = &.{"started"} },
+        .{ .text = &.{"sub reply"}, .prompt = "check" },
+        .{ .text = &.{"after1"} },
+        .{ .text = &.{"after2"} },
+        .{ .text = &.{"after3"} },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.job_end, 3);
+    try harness.log.waitForRunEnds(2);
+
+    var saw_build = false;
+    var saw_bash = false;
+    var saw_agent = false;
+    for (harness.log.events.items) |ev| {
+        if (ev != .job_start) continue;
+        const job = ev.job_start;
+        if (std.mem.eql(u8, job.call, "c1")) {
+            try testing.expectEqualStrings("build release artifact", job.summary);
+            saw_build = true;
+        } else if (std.mem.eql(u8, job.call, "c2")) {
+            try testing.expectEqualStrings("echo hi  in sub", job.summary);
+            saw_bash = true;
+        } else if (std.mem.eql(u8, job.call, "c3")) {
+            try testing.expectEqualStrings("Audit protocol framing", job.summary);
+            saw_agent = true;
+        }
+    }
+    try testing.expect(saw_build and saw_bash and saw_agent);
 }
 
 test "a nested subagent's reply goes to the agent that started it, whatever its call id" {

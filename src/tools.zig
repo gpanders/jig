@@ -66,6 +66,8 @@ pub const Context = struct {
     cd: ?Cd = null,
     /// The id of the call. Empty when the caller is not a model.
     call_id: []const u8 = "",
+    /// Rendered one-line summary of the call, for background job labels. Empty when none.
+    call_summary: []const u8 = "",
     /// Whether a UI shows nothing of the call.
     hidden: bool = false,
     /// The depth of the calling agent in the agent tree. The root agent is at 0.

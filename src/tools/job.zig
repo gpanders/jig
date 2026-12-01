@@ -490,7 +490,7 @@ pub const Jobs = struct {
 
         return self.startTask(agent_id, .{
             .tool = tool.name,
-            .label = tool.name,
+            .label = if (ctx.call_summary.len > 0) ctx.call_summary else tool.name,
             .call_id = ctx.call_id,
             .started = Io.Clock.awake.now(self.io),
             .state = state,

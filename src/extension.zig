@@ -3249,6 +3249,7 @@ fn executeTool(state_or_null: ?State) callconv(.c) c_int {
     };
     nested.ctx.tools = available;
     nested.ctx.hidden = true;
+    if (!replaced) nested.ctx.call_summary = "";
     return host.lua_actor.wait(state, &nested.wait, executedTool, @intCast(@intFromPtr(nested)));
 }
 
