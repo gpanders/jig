@@ -10,13 +10,16 @@ one, and the proxy detaches a UI whose connection closes.
 """
 
 import argparse
+import fcntl
 import json
 import os
 import queue
 import secrets
+import socket
 import subprocess
 import sys
 import threading
+import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -173,9 +176,14 @@ def handler(bridge, token, port):
             checked = self.allowed()
             if checked is None:
                 return
-            path, _ = checked
+            path, query = checked
             if path == "/events":
                 return self.events()
+            if path == "/sessions":
+                show_all = query.get("all", ["0"])[0] in ("1", "true")
+                cwd = query.get("cwd", [""])[0]
+                body = json.dumps(list_sessions(show_all=show_all, cwd=cwd)).encode()
+                return self.reply(200, body, "application/json; charset=utf-8")
             if path in FILES:
                 name, kind = FILES[path]
                 with open(os.path.join(HERE, name), "rb") as file:
@@ -269,6 +277,156 @@ def main():
 def default_jig():
     built = os.path.join(HERE, "..", "zig-out", "bin", "jig")
     return built if os.path.exists(built) else "jig"
+
+
+def _sessions_root():
+    state = os.environ.get("XDG_STATE_HOME")
+    if state:
+        return os.path.join(state, "jig", "sessions")
+    home = os.environ.get("HOME")
+    return os.path.join(home, ".local", "state", "jig", "sessions") if home else None
+
+
+def _runtime_parent():
+    base = os.environ.get("XDG_RUNTIME_DIR") or os.environ.get("TMPDIR") or "/tmp"
+    return os.path.join(base.rstrip("/") or "/", f"jig-{os.getuid()}")
+
+
+def _format_preview(text):
+    collapsed = " ".join(text.split())
+    return collapsed[:80]
+
+
+def _read_journal_summary(path, sid):
+    locked = False
+    cwd = ""
+    preview = ""
+    try:
+        st = os.stat(path)
+        mtime_ms = int(st.st_mtime * 1000)
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            try:
+                fcntl.flock(f.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+            except BlockingIOError:
+                locked = True
+            for i, line in enumerate(f):
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if i == 0 and isinstance(obj, dict) and obj.get("type") == "session":
+                    cwd = obj.get("cwd") or ""
+                elif isinstance(obj, dict) and obj.get("type") == "user":
+                    preview = _format_preview(obj.get("text") or "")
+                    break
+    except OSError:
+        return None
+    return {
+        "id": sid,
+        "cwd": cwd,
+        "mtime_ms": mtime_ms,
+        "preview": preview,
+        "locked": locked,
+        "live": None,
+        "older_core": False,
+    }
+
+
+def _probe_socket(sock_path):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        s.connect(sock_path)
+        s.sendall(b'{"id":0,"method":"status"}\n')
+        buf = b""
+        while b"\n" not in buf and len(buf) < 65536:
+            chunk = s.recv(4096)
+            if not chunk:
+                return None
+            buf += chunk
+        line = buf.split(b"\n", 1)[0]
+        msg = json.loads(line.decode("utf-8", errors="replace"))
+        result = msg.get("result")
+        if not isinstance(result, dict):
+            return None
+        return result
+    except (OSError, ValueError):
+        return None
+    finally:
+        s.close()
+
+
+def _live_label(status):
+    if not isinstance(status, dict):
+        return "idle"
+    if status.get("blocked"):
+        return "waiting on a dialog"
+    if status.get("running"):
+        return "running"
+    return "idle"
+
+
+def list_sessions(show_all=False, cwd=""):
+    entries = {}
+    root = _sessions_root()
+    if root and os.path.isdir(root):
+        try:
+            for sub in os.scandir(root):
+                if not sub.is_dir():
+                    continue
+                for f in os.scandir(sub.path):
+                    if not f.name.endswith(".jsonl") or not f.is_file():
+                        continue
+                    sid = f.name[:-6]
+                    entry = _read_journal_summary(f.path, sid)
+                    if entry:
+                        entries[sid] = entry
+        except OSError:
+            pass
+
+    parent = _runtime_parent()
+    now_ms = int(time.time() * 1000)
+    if os.path.isdir(parent):
+        try:
+            for sub in os.scandir(parent):
+                if not sub.is_dir():
+                    continue
+                sock_path = os.path.join(sub.path, "core.sock")
+                if not os.path.exists(sock_path):
+                    continue
+                info = _probe_socket(sock_path)
+                if not info or not info.get("id"):
+                    continue
+                sid = info["id"]
+                live = _live_label(info.get("status"))
+                if sid in entries:
+                    entries[sid]["live"] = live
+                    if not entries[sid]["preview"] and info.get("preview"):
+                        entries[sid]["preview"] = info["preview"]
+                    if not entries[sid]["cwd"] and info.get("cwd"):
+                        entries[sid]["cwd"] = info["cwd"]
+                else:
+                    entries[sid] = {
+                        "id": sid,
+                        "cwd": info.get("cwd") or "",
+                        "mtime_ms": now_ms,
+                        "preview": info.get("preview") or "",
+                        "locked": False,
+                        "live": live,
+                        "older_core": False,
+                    }
+        except OSError:
+            pass
+
+    result = []
+    for entry in entries.values():
+        if not show_all and cwd and entry["cwd"] != cwd:
+            continue
+        entry["older_core"] = bool(entry["locked"] and entry["live"] is None)
+        result.append(entry)
+    result.sort(key=lambda e: e["mtime_ms"], reverse=True)
+    return result
 
 
 if __name__ == "__main__":

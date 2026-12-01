@@ -76,11 +76,8 @@ pub const Core = struct {
     /// The sessions that run or can run, the root first. Guarded by
     /// `status_lock`.
     sessions: std.ArrayList(*Session) = .empty,
-    /// Root directory holding per-project session subdirectories. Null when unavailable.
-    sessions_root: ?[]const u8,
     /// The agent tree.
     tree: *Tree,
-    on_session: ?SessionChange = null,
     ends_alone: bool,
     on_ending: ?connection.Hangup,
     /// Set once the core should end: after a `stop`, or when the last
@@ -162,14 +159,6 @@ pub const Core = struct {
         catalog: CatalogState,
         /// `trigger` asks for an action by name. The loop owns the name.
         trigger: []const u8,
-        /// A worker listed the saved sessions.
-        sessions_listed: struct {
-            reply: Loop.Reply,
-            result: union(enum) {
-                ok: []session_dirs.Summary,
-                err: []const u8,
-            },
-        },
         /// The loop owns the dialog.
         dialog_open: struct { dialog: dialogs.Dialog, handler: DialogHandler },
         dialog_close: u32,
@@ -285,12 +274,8 @@ pub const Core = struct {
         /// level that the model supports.
         level: models.Level = models.default_level,
         cwd: []const u8,
-        /// Root directory holding per-project session subdirectories. Must outlive the core.
-        sessions_root: ?[]const u8 = null,
         /// The root agent's id. Empty for a new id. Copied by `init`.
         session_id: []const u8 = "",
-        /// Called when the active session ID changes in-process.
-        on_session: ?SessionChange = null,
         /// The core got its first client when it started, so it ends once
         /// no client is left.
         ends_alone: bool = false,
@@ -385,24 +370,6 @@ pub const Core = struct {
             agents,
             skills,
             sandbox_rules,
-        };
-    };
-
-    pub const SessionChange = struct {
-        ctx: *anyopaque,
-        changed: *const fn (
-            ctx: *anyopaque,
-            session_id: []const u8,
-            cwd: []const u8,
-            spill_path: ?[]const u8,
-        ) anyerror!Changed,
-
-        pub const Changed = struct {
-            /// The sources that the change read again.
-            read: std.EnumSet(Problem.Source) = .empty,
-            /// The problems of the sources in `read`, which replace their
-            /// earlier problems. Valid until the next change.
-            problems: []const Problem = &.{},
         };
     };
 
@@ -505,9 +472,7 @@ pub const Core = struct {
             .models = options.models,
             .full_names = full_names,
             .own_names = full_names,
-            .sessions_root = options.sessions_root,
             .tree = tree,
-            .on_session = options.on_session,
             .ends_alone = options.ends_alone,
             .on_ending = options.on_ending,
             .restart = options.restart,
@@ -867,10 +832,6 @@ pub const Core = struct {
             .spawn => |spawned| {
                 spawned.outcome = .stopping;
                 spawned.answered.set(self.io);
-            },
-            .sessions_listed => |listed| switch (listed.result) {
-                .ok => |list| session_dirs.freeSummaries(self.gpa, list),
-                .err => |msg| self.gpa.free(msg),
             },
             .dialog_close, .catalog, .models, .compacting => {},
             .action_ended, .delivered, .stale, .marked, .root_moved, .worked => {},
@@ -1654,7 +1615,6 @@ const Answered = enum {
     no_model,
     busy,
     restart_failed,
-    session_failed,
     unknown_action,
     unsupported,
     unreadable,
@@ -2830,35 +2790,6 @@ test "only the first UI that attaches gets the startup events" {
     }
 }
 
-test "a session change replaces the problems of the sources it reads again" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const Change = struct {
-        fn changed(_: *anyopaque, _: []const u8, _: []const u8, _: ?[]const u8) anyerror!Core.SessionChange.Changed {
-            return .{ .read = .initOne(.agents), .problems = &.{.{ .source = .agents, .text = "new agent" }} };
-        }
-    };
-    var options = testOptions(&.{});
-    options.problems = &.{ .{ .source = .config, .text = "config" }, .{ .source = .agents, .text = "old agent" } };
-    var unused: u8 = 0;
-    options.on_session = .{ .ctx = &unused, .changed = Change.changed };
-    var harness: Harness = undefined;
-    try harness.initOptions(&.{}, options);
-    defer harness.deinit();
-
-    _ = try harness.call(.new_session);
-    try expectNotice(&harness, "new agent");
-    var next: EventLog = .{ .skip = helpers.isState };
-    defer next.deinit();
-    try harness.sendFrom(next.sink(), .{ .attach = .{} });
-    try next.waitFor(.notice, 2);
-    var texts: std.ArrayList([]const u8) = .empty;
-    for (next.events.items) |event| if (event == .notice) try texts.append(arena_state.allocator(), event.notice.text);
-    try testing.expectEqual(2, texts.items.len);
-    try testing.expectEqualStrings("config", texts.items[0]);
-    try testing.expectEqualStrings("new agent", texts.items[1]);
-}
-
 test "the attach response carries the id of the session" {
     var log: EventLog = .{ .skip = helpers.isState };
     defer log.deinit();
@@ -3197,8 +3128,6 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
     try testing.expectEqual(2, second.count(.text_delta));
     try harness.sendFrom(second.sink(), .{ .unsubscribe = try testing.allocator.dupe(u8, harness.core.tree.id) });
     try second.waitFor(.response, 6);
-    try harness.sendFrom(second.sink(), .new_session);
-    try second.waitFor(.response, 7);
     try testing.expectEqual(0, second.count(.subscription_end));
 }
 
@@ -3407,20 +3336,6 @@ test "status returns live session info and state without attaching" {
     try harness.log.waitForRunEnds(1);
 }
 
-test "a new session ends the subscription of each subscriber" {
-    var watcher: EventLog = .{ .skip = helpers.isState };
-    defer watcher.deinit();
-    var harness: Harness = undefined;
-    try harness.init(&.{});
-    defer harness.deinit();
-    try harness.subscribeFrom(watcher.sink());
-    try watcher.waitFor(.replay_end, 1);
-
-    try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
-    try harness.log.waitFor(.subscription_end, 1);
-    try watcher.waitFor(.subscription_end, 1);
-}
-
 /// What a UI shows of a transcript: prompts, text and thinking with their
 /// deltas joined, and calls with their results, in order.
 const Shown = struct {
@@ -3527,22 +3442,7 @@ test "a UI that attaches during a run shows what a UI attached all along shows" 
     try expectSameWhenAttached(.text_delta, 2);
 }
 
-test "a new session ends the subscription to the old root agent" {
-    var harness: Harness = undefined;
-    try harness.init(&.{});
-    defer harness.deinit();
-    try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
-    try harness.log.waitFor(.subscription_end, 1);
-    var ended: ?[]const u8 = null;
-    for (harness.log.events.items) |event| switch (event) {
-        .subscription_end => |id| ended = id,
-        .replay_start => return error.TestUnexpectedResult,
-        else => {},
-    };
-    try testing.expectEqualStrings("s", ended.?);
-}
-
-test "a session without a file replays its conversation until a new session starts" {
+test "a session without a file replays its conversation" {
     const journal = try testing.allocator.create(Journal);
     try journal.createMemory(testing.allocator, testing.io, "/work");
     var options = testOptions(&.{});
@@ -3564,15 +3464,6 @@ test "a session without a file replays its conversation until a new session star
         .text_delta => |text| try testing.expectEqualStrings("done", text),
         else => {},
     };
-
-    try harness.sendFrom(second.sink(), .new_session);
-    try second.waitFor(.response, 2);
-    try harness.sendFrom(second.sink(), .detach);
-    try second.waitFor(.response, 3);
-    try harness.sendFrom(second.sink(), .{ .attach = .{} });
-    try harness.subscribeFrom(second.sink());
-    try second.waitFor(.replay_end, 2);
-    try testing.expectEqual(1, second.count(.user_message));
 }
 
 test "an attach during a streaming reply replays the reply so far" {
@@ -5369,14 +5260,6 @@ test "a dialog reply reaches its handler once and closes the dialog in every UI"
         try harness.roundTrip(.{ .dialog_reply = .{ .id = second, .answer = .cancel } }),
     );
     try testing.expectEqual(@as(usize, 1), received.replies.items.len);
-
-    // A new session cancels the dialog and closes it.
-    const third = try harness.core.openDialog(picked_dialog, received.handler());
-    try harness.log.waitFor(.dialog_open, 3);
-    try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
-    try testing.expectEqual(dialogs.Answer.cancel, (try received.waitFor(2)).answer);
-    try harness.log.waitFor(.dialog_close, 3);
-    try testing.expectEqual(third, lastDialogClose(&harness.log));
 }
 
 /// The id of the last `dialog_close` in `log`.
@@ -5417,245 +5300,6 @@ test "core reports blocked status for open dialogs and restores status on close"
     try expectStatus(&harness.log, .{});
 }
 
-test "list_sessions, new_session and switch_session manage sessions in-process" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const base = buf[0..try tmp.dir.realPath(io, &buf)];
-    try tmp.dir.createDirPath(io, "work");
-    try tmp.dir.createDirPath(io, "other");
-    const root_path = try std.Io.Dir.path.join(arena, &.{ base, "sessions" });
-    const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
-    const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
-
-    const work_dir = try session_dirs.openDir(io, root_path, work);
-    defer work_dir.close(io);
-    const other_dir = try session_dirs.openDir(io, root_path, other);
-    defer other_dir.close(io);
-
-    // Pre-create one saved session in `work` and one in `other`.
-    const saved_work_id = "20260102T010000-aaaaaaaa";
-    {
-        var j: Journal = undefined;
-        try j.create(io, work_dir, saved_work_id, work);
-        _ = try j.user("saved work question", 0);
-        _ = try j.assistant("fake", .{ .text = "saved work answer", .tool_calls = &.{} }, &.{}, 0);
-        j.close();
-    }
-    const saved_other_id = "20260102T020000-bbbbbbbb";
-    {
-        var j: Journal = undefined;
-        try j.create(io, other_dir, saved_other_id, other);
-        _ = try j.user("other dir question", 0);
-        _ = try j.assistant("fake", .{ .text = "other dir answer", .tool_calls = &.{} }, &.{}, 0);
-        j.close();
-    }
-    // Locked session held by another writer.
-    const locked_id = "20260102T030000-cccccccc";
-    var locked_journal: Journal = undefined;
-    try locked_journal.create(io, work_dir, locked_id, work);
-    defer locked_journal.close();
-    _ = try locked_journal.user("locked prompt", 0);
-
-    // Start the core on initial session in `work`.
-    const initial_id = "20260102T040000-dddddddd";
-    const initial_journal = try testing.allocator.create(Journal);
-    try initial_journal.create(io, work_dir, initial_id, work);
-
-    const Tracker = struct {
-        const Self = @This();
-        last: [Journal.id_len]u8 = @splat(0),
-        len: usize = 0,
-        cwd: [std.fs.max_path_bytes]u8 = undefined,
-        cwd_len: usize = 0,
-        fn changed(
-            ctx: *anyopaque,
-            id: []const u8,
-            cwd: []const u8,
-            _: ?[]const u8,
-        ) anyerror!Core.SessionChange.Changed {
-            const self: *Self = @ptrCast(@alignCast(ctx));
-            self.len = @min(id.len, self.last.len);
-            @memcpy(self.last[0..self.len], id[0..self.len]);
-            self.cwd_len = @min(cwd.len, self.cwd.len);
-            @memcpy(self.cwd[0..self.cwd_len], cwd[0..self.cwd_len]);
-            return .{};
-        }
-
-        fn build(_: *anyopaque, cwd: []const u8) anyerror!*Place {
-            const place = try testing.allocator.create(Place);
-            place.* = .{
-                .cwd = try testing.allocator.dupe(u8, cwd),
-                .read = .initOne(.agents),
-                .problems = &.{.{ .source = .agents, .text = "an agent in other is broken" }},
-                .model = "fake/narrow",
-                .level = .low,
-            };
-            return place;
-        }
-
-        fn free(_: *anyopaque, place: *Place) void {
-            testing.allocator.free(place.cwd);
-            testing.allocator.destroy(place);
-        }
-    };
-    var tracker: Tracker = .{};
-
-    var options = testOptions(&.{});
-    options.cwd = work;
-    options.sessions_root = root_path;
-    options.session_id = initial_id;
-    options.journal = initial_journal;
-    options.session_dir = work_dir;
-    options.on_session = .{ .ctx = &tracker, .changed = Tracker.changed };
-    options.places = .{ .ctx = &tracker, .build = Tracker.build, .free = Tracker.free };
-    options.models = &choices;
-
-    var harness: Harness = undefined;
-    try harness.initOptions(&.{
-        .{ .text = &.{"first reply"} },
-        .{ .text = &.{"fresh reply"} },
-    }, options);
-    defer harness.deinit();
-
-    // Run one turn on initial session.
-    try testing.expectEqual(
-        .ok,
-        try harness.roundTrip(try harness.rootPrompt("initial prompt")),
-    );
-    try harness.log.waitForRunEnds(1);
-
-    // list_sessions(all=false) returns work sessions, marking active session unlocked and other lock locked.
-    {
-        const resp = try harness.call(.{ .list_sessions = .{ .all = false } });
-        const list = resp.outcome.result.list_sessions;
-        try testing.expectEqual(@as(usize, 3), list.len);
-        var saw_initial = false;
-        var saw_locked = false;
-        for (list) |item| {
-            if (std.mem.eql(u8, item.id, initial_id)) {
-                saw_initial = true;
-                try testing.expect(!item.locked);
-            }
-            if (std.mem.eql(u8, item.id, locked_id)) {
-                saw_locked = true;
-                try testing.expect(item.locked);
-            }
-        }
-        try testing.expect(saw_initial and saw_locked);
-    }
-
-    // list_sessions(all=true) includes `other` dir too.
-    {
-        const resp = try harness.call(.{ .list_sessions = .{ .all = true } });
-        try testing.expectEqual(@as(usize, 4), resp.outcome.result.list_sessions.len);
-    }
-
-    // Switching to a locked session fails cleanly without disturbing current session.
-    {
-        const resp = try harness.call(.{ .switch_session = .{ .id = try testing.allocator.dupe(u8, locked_id) } });
-        try testing.expectEqual(protocol.Response.Error.Code.session_failed, resp.outcome.err.code);
-        try testing.expectEqualStrings("session is already in use", resp.outcome.err.message);
-        try testing.expectEqualStrings(initial_id, harness.core.tree.id);
-    }
-
-    // Switching to saved_work_id loads its history, replays to UI, updates tracker, and releases old lock.
-    {
-        const resp = try harness.call(.{ .switch_session = .{ .id = try testing.allocator.dupe(u8, saved_work_id) } });
-        try testing.expectEqual(
-            std.meta.Tag(protocol.Response.Result).switch_session,
-            std.meta.activeTag(resp.outcome.result),
-        );
-        try testing.expectEqualStrings(saved_work_id, harness.core.tree.id);
-        try testing.expectEqualStrings(saved_work_id, tracker.last[0..tracker.len]);
-        // Old initial_journal was closed so another writer can open it now.
-        var check: Journal = undefined;
-        const reopened = try check.open(testing.allocator, io, work_dir, initial_id, null);
-        reopened.deinit(testing.allocator);
-        check.close();
-        try harness.log.waitFor(.subscription_end, 1);
-        try harness.subscribeFrom(harness.log.sink());
-        try harness.log.waitFor(.replay_end, 1);
-        var saw_replayed = false;
-        for (harness.log.events.items) |ev| {
-            if (ev == .user_message and std.mem.eql(
-                u8,
-                ev.user_message.text,
-                "saved work question",
-            )) saw_replayed = true;
-        }
-        try testing.expect(saw_replayed);
-    }
-
-    // Switching to a session in another directory updates cwd and notifies tracker and UI.
-    {
-        const resp = try harness.call(.{ .switch_session = .{
-            .id = try testing.allocator.dupe(u8, saved_other_id),
-            .cwd = try testing.allocator.dupe(u8, other),
-        } });
-        try testing.expectEqual(
-            std.meta.Tag(protocol.Response.Result).switch_session,
-            std.meta.activeTag(resp.outcome.result),
-        );
-        try testing.expectEqualStrings(saved_other_id, harness.core.tree.id);
-        try testing.expectEqualStrings(other, harness.core.tree.root.place.cwd);
-        try testing.expectEqualStrings(other, tracker.cwd[0..tracker.cwd_len]);
-        var saw_session_cwd = false;
-        for (harness.log.events.items) |ev| {
-            if (ev == .session and std.mem.eql(
-                u8,
-                ev.session.id,
-                saved_other_id,
-            ) and std.mem.eql(u8, ev.session.cwd, other)) {
-                saw_session_cwd = true;
-            }
-        }
-        try testing.expect(saw_session_cwd);
-        try testing.expectEqualStrings("fake/narrow", harness.selection().?.model);
-        try testing.expectEqual(.low, harness.selection().?.level);
-        try expectNotice(&harness, "an agent in other is broken");
-        const events = harness.log.events.items;
-        const notice = for (events, 0..) |ev, index| {
-            if (ev == .notice and std.mem.eql(u8, ev.notice.text, "an agent in other is broken")) break index;
-        } else unreachable;
-        const session = for (events, 0..) |ev, index| {
-            if (ev == .session and std.mem.eql(u8, ev.session.id, saved_other_id)) break index;
-        } else unreachable;
-        try testing.expect(session < notice);
-    }
-
-    // new_session starts a brand-new empty session under `work` and clears history.
-    // Its journal file is not created on disk until the first prompt is sent.
-    var fresh_name_buf: [Journal.id_len + Journal.extension.len]u8 = undefined;
-    var fresh_name: []const u8 = "";
-    {
-        const resp = try harness.call(.new_session);
-        try testing.expectEqual(
-            std.meta.Tag(protocol.Response.Result).new_session,
-            std.meta.activeTag(resp.outcome.result),
-        );
-        try testing.expect(!std.mem.eql(u8, saved_other_id, harness.core.tree.id));
-        try testing.expectEqual(@as(usize, Journal.id_len), harness.core.tree.id.len);
-        try testing.expectEqualStrings(harness.core.tree.id, tracker.last[0..tracker.len]);
-        fresh_name = try std.mem.print(&fresh_name_buf, "{s}" ++ Journal.extension, .{harness.core.tree.id});
-        try testing.expectError(error.FileNotFound, other_dir.statFile(io, fresh_name, .{}));
-    }
-
-    // A prompt on the new session has empty prior history (only the new prompt)
-    // and materializes the journal file on disk.
-    try testing.expectEqual(.ok, try harness.roundTrip(try harness.rootPrompt("fresh prompt")));
-    try harness.log.waitForRunEnds(2);
-    _ = try other_dir.statFile(io, fresh_name, .{});
-    const last_req = harness.request(harness.script.requests.items.len - 1);
-    try testing.expectEqual(@as(usize, 1), last_req.messages.len);
-    try testing.expectEqualStrings("fresh prompt", last_req.messages[0].user);
-}
-
 test "a root and its subagent read the place of the root's directory" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -5673,14 +5317,6 @@ test "a root and its subagent read the place of the root's directory" {
     const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
     const work_dir = try session_dirs.openDir(io, root_path, work);
     defer work_dir.close(io);
-    const other_dir = try session_dirs.openDir(io, root_path, other);
-    defer other_dir.close(io);
-    const saved_id = "20260102T020000-bbbbbbbb";
-    {
-        var j: Journal = undefined;
-        try j.create(io, other_dir, saved_id, other);
-        j.close();
-    }
     const first_id = "20260102T040000-dddddddd";
     const first_journal = try testing.allocator.create(Journal);
     try first_journal.create(io, work_dir, first_id, work);
@@ -5739,7 +5375,6 @@ test "a root and its subagent read the place of the root's directory" {
 
     var options = testOptions(&.{});
     options.cwd = work;
-    options.sessions_root = root_path;
     options.session_id = first_id;
     options.journal = first_journal;
     options.session_dir = work_dir;
@@ -5755,26 +5390,20 @@ test "a root and its subagent read the place of the root's directory" {
                 toolCall("call-1", "agent", "{\"description\":\"help\",\"prompt\":\"help\",\"agent\":\"helper\"}"),
             },
             .finish = .tool_calls,
-            .prompt = "in other",
+            .prompt = "in work",
         },
-        .{ .text = &.{"waiting"}, .prompt = "in other" },
+        .{ .text = &.{"waiting"}, .prompt = "in work" },
         .{ .text = &.{"helped"}, .hold = true, .prompt = "help" },
-        .{ .text = &.{"done"}, .prompt = "in other" },
+        .{ .text = &.{"done"}, .prompt = "in work" },
     }, options);
-    defer harness.deinit();
+    var harness_deinited = false;
+    defer if (!harness_deinited) harness.deinit();
     kinds.spawner = harness.core.spawner();
 
     try harness.run("in work");
     try testing.expect(std.mem.find(u8, harness.script.answered(0).?.system, work) != null);
 
-    const resp = try harness.call(.{ .switch_session = .{
-        .id = try testing.allocator.dupe(u8, saved_id),
-        .cwd = try testing.allocator.dupe(u8, other),
-    } });
-    try testing.expectEqual(
-        std.meta.Tag(protocol.Response.Result).switch_session,
-        std.meta.activeTag(resp.outcome.result),
-    );
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, "../other") }));
     try testing.expectEqual(1, places.built);
     try harness.run("in other");
     // A reply that came before the root's next request would join it.
@@ -5790,14 +5419,8 @@ test "a root and its subagent read the place of the root's directory" {
     try testing.expect(std.mem.find(u8, helper, "Helper of other.") != null);
     try testing.expectEqual(0, places.freed);
 
-    const back = try harness.call(.{ .switch_session = .{
-        .id = try testing.allocator.dupe(u8, first_id),
-        .cwd = try testing.allocator.dupe(u8, work),
-    } });
-    try testing.expectEqual(
-        std.meta.Tag(protocol.Response.Result).switch_session,
-        std.meta.activeTag(back.outcome.result),
-    );
+    harness.deinit();
+    harness_deinited = true;
     try testing.expectEqual(1, places.freed);
 }
 
@@ -5999,91 +5622,6 @@ test "a cd out of the writable directories asks, and an allow for the session as
     try testing.expect(std.mem.find(u8, resultText(last, "call-5"), "/other") != null);
 }
 
-test "a resumed session puts the root back in the directory of its last cd" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    var buf: [std.fs.max_path_bytes]u8 = undefined;
-    const base = buf[0..try tmp.dir.realPath(io, &buf)];
-    try tmp.dir.createDirPath(io, "work");
-    try tmp.dir.createDirPath(io, "other");
-    const root_path = try std.Io.Dir.path.join(arena, &.{ base, "sessions" });
-    const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
-    const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
-    const gone = try std.Io.Dir.path.join(arena, &.{ base, "gone" });
-    const work_dir = try session_dirs.openDir(io, root_path, work);
-    defer work_dir.close(io);
-    const gone_id = "20260102T020000-bbbbbbbb";
-    {
-        var j: Journal = undefined;
-        try j.create(io, work_dir, gone_id, work);
-        _ = try j.user("x", 0);
-        try j.changeDir(gone);
-        j.close();
-    }
-    const first_id = "20260102T040000-dddddddd";
-    const first_journal = try testing.allocator.create(Journal);
-    try first_journal.create(io, work_dir, first_id, work);
-
-    const Places = struct {
-        fn build(ctx: *anyopaque, cwd: []const u8) anyerror!*Place {
-            const a: *const std.mem.Allocator = @ptrCast(@alignCast(ctx));
-            const place = try a.create(Place);
-            place.* = .{ .cwd = try testing.allocator.dupe(u8, cwd) };
-            return place;
-        }
-
-        fn free(_: *anyopaque, place: *Place) void {
-            testing.allocator.free(place.cwd);
-        }
-    };
-    const registry = try Registry.builtin(arena);
-    var options = testOptions(&.{});
-    options.cwd = work;
-    options.sessions_root = root_path;
-    options.session_id = first_id;
-    options.journal = first_journal;
-    options.session_dir = work_dir;
-    options.registry = &registry;
-    options.places = .{ .ctx = @constCast(&arena), .build = Places.build, .free = Places.free };
-    var harness: Harness = undefined;
-    try harness.initOptions(&.{
-        .{ .calls = &.{toolCall("call-1", "cd", "{\"path\":\"../other\"}")}, .finish = .tool_calls, .prompt = "go" },
-        .{ .text = &.{"done"}, .prompt = "go" },
-    }, options);
-    defer harness.deinit();
-
-    try harness.run("go");
-    try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
-    const back = try harness.call(.{ .switch_session = .{
-        .id = try testing.allocator.dupe(u8, first_id),
-        .cwd = try testing.allocator.dupe(u8, work),
-    } });
-    try testing.expectEqual(
-        std.meta.Tag(protocol.Response.Result).switch_session,
-        std.meta.activeTag(back.outcome.result),
-    );
-    try testing.expectEqualStrings(other, harness.core.tree.root.place.cwd);
-
-    const missing = try harness.call(.{ .switch_session = .{
-        .id = try testing.allocator.dupe(u8, gone_id),
-        .cwd = try testing.allocator.dupe(u8, work),
-    } });
-    try testing.expectEqual(
-        std.meta.Tag(protocol.Response.Result).switch_session,
-        std.meta.activeTag(missing.outcome.result),
-    );
-    try testing.expectEqualStrings(work, harness.core.tree.root.place.cwd);
-    harness.log.collect();
-    for (harness.log.events.items) |event| {
-        if (event == .notice and std.mem.find(u8, event.notice.text, gone) != null) break;
-    } else return error.TestUnexpectedResult;
-}
-
 test "a UI cd moves the root agent and changes the header of a session with no file yet" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
@@ -6120,7 +5658,6 @@ test "a UI cd moves the root agent and changes the header of a session with no f
     };
     var options = testOptions(&.{});
     options.cwd = work;
-    options.sessions_root = root_path;
     options.session_id = first_id;
     options.journal = first_journal;
     options.session_dir = work_dir;
@@ -6266,14 +5803,6 @@ test "the tools of an agent use the limits of its place" {
     const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
     const work_dir = try session_dirs.openDir(io, root_path, work);
     defer work_dir.close(io);
-    const other_dir = try session_dirs.openDir(io, root_path, other);
-    defer other_dir.close(io);
-    const saved_id = "20260102T020000-bbbbbbbb";
-    {
-        var j: Journal = undefined;
-        try j.create(io, other_dir, saved_id, other);
-        j.close();
-    }
     const first_id = "20260102T040000-dddddddd";
     const first_journal = try testing.allocator.create(Journal);
     try first_journal.create(io, work_dir, first_id, work);
@@ -6309,7 +5838,6 @@ test "the tools of an agent use the limits of its place" {
 
     var options = testOptions(&.{});
     options.cwd = work;
-    options.sessions_root = root_path;
     options.session_id = first_id;
     options.journal = first_journal;
     options.session_dir = work_dir;
@@ -6338,21 +5866,14 @@ test "the tools of an agent use the limits of its place" {
                 toolCall("call-4", "write", try writes.of(arena, work, "from_other")),
             },
             .finish = .tool_calls,
-            .prompt = "in other",
+            .prompt = "in work",
         },
-        .{ .text = &.{"done"}, .prompt = "in other" },
+        .{ .text = &.{"done"}, .prompt = "in work" },
     }, options);
     defer harness.deinit();
 
     try harness.run("in work");
-    const switched = try harness.call(.{ .switch_session = .{
-        .id = try testing.allocator.dupe(u8, saved_id),
-        .cwd = try testing.allocator.dupe(u8, other),
-    } });
-    try testing.expectEqual(
-        std.meta.Tag(protocol.Response.Result).switch_session,
-        std.meta.activeTag(switched.outcome.result),
-    );
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, "../other") }));
     try harness.run("in other");
 
     _ = try tmp.dir.statFile(io, "work/from_work", .{});
@@ -6361,31 +5882,18 @@ test "the tools of an agent use the limits of its place" {
     try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "work/from_other", .{}));
 }
 
-test "an unrecorded root has a session id, and new_session makes a root with another" {
+test "an unrecorded root has a session id" {
     var options = testOptions(&.{});
     options.session_id = "";
     var harness: Harness = undefined;
-    try harness.initOptions(&.{
-        .{ .text = &.{"one"} },
-        .{ .text = &.{"two"} },
-    }, options);
+    try harness.initOptions(&.{.{ .text = &.{"one"} }}, options);
     defer harness.deinit();
 
-    const first = try testing.allocator.dupe(u8, harness.core.tree.id);
-    defer testing.allocator.free(first);
-    try testing.expectEqual(Journal.id_len, first.len);
+    try testing.expectEqual(Journal.id_len, harness.core.tree.id.len);
+    try testing.expectEqualStrings(harness.core.tree.id, harness.core.tree.root.id);
 
     try testing.expectEqual(.ok, try harness.roundTrip(try harness.rootPrompt("hello")));
     try harness.log.waitForRunEnds(1);
-
-    try testing.expectEqual(.ok, try harness.roundTrip(.new_session));
-    try testing.expectEqual(Journal.id_len, harness.core.tree.id.len);
-    try testing.expect(!std.mem.eql(u8, first, harness.core.tree.id));
-    try testing.expectEqualStrings(harness.core.tree.id, harness.core.tree.root.id);
-
-    try testing.expectEqual(.ok, try harness.roundTrip(try harness.rootPrompt("again")));
-    try harness.log.waitForRunEnds(2);
-    try testing.expectEqual(1, harness.request(1).messages.len);
 }
 
 test "run_action invokes core and custom extension actions by name" {

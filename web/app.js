@@ -774,11 +774,20 @@ function showSessions(list) {
   close.onclick = () => node.replaceChildren();
   header.append(el("strong", "", "Sessions"), all, close);
   const entries = el("div", "items");
-  for (const summary of list) {
-    const button = el("button", "", JSON.stringify(summary));
+  for (const entry of list) {
+    const parts = [entry.preview || entry.id];
+    if (sessionsAll && entry.cwd) parts.push(entry.cwd);
+    if (entry.live) parts.push(entry.live);
+    else if (entry.older_core) parts.push("held by an older core");
+    if (session?.id && entry.id === session.id) parts.push("current");
+    const button = el("button", "", parts.join(" · "));
     button.onclick = () => {
       node.replaceChildren();
-      request("switch_session", { id: summary.id, cwd: summary.cwd ?? "" });
+      if (entry.older_core) {
+        notice("err", "cannot open session: it is held by an older jig");
+      } else if (session?.id !== entry.id) {
+        notice("info", "start jig with --session " + entry.id + " to open another session in the web UI");
+      }
     };
     entries.append(button);
   }
@@ -787,8 +796,15 @@ function showSessions(list) {
   node.replaceChildren(panel);
 }
 
-function listSessions() {
-  request("list_sessions", { all: sessionsAll }, (result) => result && showSessions(result));
+async function listSessions() {
+  const params = new URLSearchParams({
+    token,
+    all: sessionsAll ? "1" : "0",
+    cwd: session?.cwd ?? "",
+  });
+  const response = await fetch(`/sessions?${params}`);
+  if (!response.ok) return notice("err", `cannot list sessions (${response.status})`);
+  showSessions(await response.json());
 }
 
 function handle(message) {
@@ -927,7 +943,6 @@ $("level").onchange = (event) => request("set_thinking", { agent: session.id ?? 
 $("timestamps").onclick = () => setTimestamps(!options.timestamps);
 $("tools").onclick = () => setTools(nextTools[options.tools]);
 $("thinking").onclick = () => setThinking(nextThinking[options.thinking]);
-$("new-session").onclick = () => request("new_session");
 $("list-sessions").onclick = listSessions;
 $("restart").onclick = () => request("restart", undefined, (result, error) => !error && attach());
 

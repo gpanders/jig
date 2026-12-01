@@ -24,7 +24,6 @@ const ProgramStatus = vaxis.Vaxis.ProgramStatus;
 const dialog_view = @import("view/dialog.zig");
 const Dialogs = dialog_view.Dialogs;
 const dialogs_ui = @import("../ui/dialog.zig");
-const session_dirs = @import("../session_dirs.zig");
 const session_list = @import("../session_list.zig");
 
 pub const Event = union(enum) {
@@ -1227,9 +1226,6 @@ pub const Tui = struct {
                     .busy => try self.notify(busy),
                     // The core sent a notice with the reason.
                     .restart_failed => {},
-                    .session_failed => try self.notify(
-                        if (err.message.len > 0) err.message else "session operation failed",
-                    ),
                     .unreadable => try self.notify("the core sent an answer that this UI cannot read"),
                     .invalid => try self.notify("the core cannot read a request from this UI"),
                     // The action, the dialog or the agent ended before the request reached the core.
@@ -1253,7 +1249,6 @@ pub const Tui = struct {
                 .submit => self.gpa.free(sent.prompt.?),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
                 .status => |info| info.deinit(self.gpa),
-                .list_sessions => |list| session_dirs.freeSummaries(self.gpa, list),
                 .restart => return true,
                 .detach,
                 .subscribe,
@@ -1263,8 +1258,6 @@ pub const Tui = struct {
                 .set_thinking,
                 .run_action,
                 .dialog_reply,
-                .new_session,
-                .switch_session,
                 .change_dir,
                 .stop,
                 => {},

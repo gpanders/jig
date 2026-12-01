@@ -172,6 +172,20 @@ class ServeTest(unittest.TestCase):
         self.assertEqual("end", event)
         self.assertEqual(0, self.proxy.process.wait(timeout=10))
 
+    def test_sessions_lists_the_live_core(self):
+        client = self.proxy.connect()
+        self.addCleanup(client.close)
+        attached = client.attach()["result"]
+        sid = attached["session"]["id"]
+        url = f"{self.proxy.base}/sessions?token={self.proxy.token}&all=1"
+        with urllib.request.urlopen(url, timeout=5) as response:
+            self.assertEqual(200, response.status)
+            sessions = json.loads(response.read().decode())
+        matching = [s for s in sessions if s["id"] == sid]
+        self.assertEqual(1, len(matching))
+        self.assertEqual("idle", matching[0]["live"])
+        self.assertFalse(matching[0]["older_core"])
+
 
 if __name__ == "__main__":
     unittest.main()

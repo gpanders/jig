@@ -66,14 +66,6 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(reply);
         },
-        .list_sessions => |params| {
-            try json.objectField("params");
-            try json.write(params);
-        },
-        .switch_session => |params| {
-            try json.objectField("params");
-            try json.write(params);
-        },
         .sandbox_run => |check| {
             try json.objectField("params");
             try json.write(check);
@@ -82,7 +74,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
             try json.objectField("params");
             try json.write(selected);
         },
-        .detach, .new_session, .restart, .status, .stop => {},
+        .detach, .restart, .status, .stop => {},
     }
     try json.endObject();
     try writer.writeByte('\n');
@@ -169,17 +161,6 @@ pub fn readRequest(
         },
         .dialog_reply => .{
             .dialog_reply = try (try fromValue(dialogs.Reply, arena, envelope.params)).dupe(gpa),
-        },
-        .list_sessions => .{
-            .list_sessions = try fromValue(@FieldType(Request.Method, "list_sessions"), arena, envelope.params),
-        },
-        .new_session => .new_session,
-        .switch_session => .{
-            .switch_session = try own(
-                @FieldType(Request.Method, "switch_session"),
-                gpa,
-                try fromValue(@FieldType(Request.Method, "switch_session"), arena, envelope.params),
-            ),
         },
         .sandbox_run => .{
             .sandbox_run = try own(
@@ -472,9 +453,6 @@ fn testMethodOf(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Me
         1, 3, 7, 8 => .attach,
         2 => .submit,
         12, 13 => .sandbox_run,
-        14 => .list_sessions,
-        15 => .new_session,
-        16 => .switch_session,
         17 => .status,
         20 => .run_action,
         std.math.maxInt(protocol.RequestId) => .interrupt,
@@ -582,18 +560,6 @@ test "every message is one line and reads back as the same message" {
                 .outcome = .{ .result = .{ .sandbox_run = .{ .verdict = .deny, .reason = tricky } } },
             },
         },
-        .{ .response = .{ .id = 14, .outcome = .{ .result = .{ .list_sessions = &.{
-            .{
-                .id = "20260102T030405-0123abcd",
-                .cwd = "/work dir",
-                .mtime_ms = 1_794_000_000_000,
-                .preview = tricky,
-                .locked = false,
-            },
-            .{ .id = "20260102T030406-00000000", .cwd = "/", .mtime_ms = 0, .preview = "", .locked = true },
-        } } } } },
-        .{ .response = .{ .id = 15, .outcome = .{ .result = .new_session } } },
-        .{ .response = .{ .id = 16, .outcome = .{ .result = .switch_session } } },
         .{ .response = .{ .id = 17, .outcome = .{ .result = .{ .status = .{
             .id = "20260102T030405-0123abcd",
             .cwd = "/work dir",
@@ -800,12 +766,6 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 10, .method = .{ .dialog_reply = .{ .id = 5, .answer = .{ .select = 1 } } } },
         .{ .id = 12, .method = .{ .dialog_reply = .{ .id = 6, .answer = .{ .input = tricky } } } },
         .{ .id = 13, .method = .{ .dialog_reply = .{ .id = 7, .answer = .cancel } } },
-        .{ .id = 17, .method = .{ .list_sessions = .{ .all = true } } },
-        .{ .id = 18, .method = .new_session },
-        .{
-            .id = 19,
-            .method = .{ .switch_session = .{ .id = "20260102T030405-0123abcd", .cwd = "/work dir" } },
-        },
         .{
             .id = 11,
             .method = .{ .sandbox_run = .{ .command = "jj", .args = &.{ "log", tricky }, .cwd = "/work dir" } },
@@ -835,12 +795,10 @@ test "every request is one line and reads back as the same request" {
             .interrupt => |id| try testing.expectEqualStrings(request.method.interrupt, id),
             .change_dir => |path| try testing.expectEqualStrings(request.method.change_dir, path),
             .run_action => |action| try testing.expectEqualDeep(request.method.run_action, action),
-            .switch_session => |target| try testing.expectEqualDeep(request.method.switch_session, target),
             .sandbox_run => |check| try testing.expectEqualDeep(request.method.sandbox_run, check),
             .dialog_reply => |reply| try testing.expectEqualDeep(request.method.dialog_reply, reply),
-            .list_sessions => |params| try testing.expectEqual(request.method.list_sessions.all, params.all),
             .set_thinking => |selected| try testing.expectEqualDeep(request.method.set_thinking, selected),
-            .detach, .new_session, .restart, .status, .stop => {},
+            .detach, .restart, .status, .stop => {},
         }
     }
 }

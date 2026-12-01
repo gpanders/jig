@@ -26,7 +26,6 @@ const Outbox = @import("Outbox.zig");
 const connection = @import("connection.zig");
 const Peer = connection.Peer;
 const Session = @import("Session.zig");
-const Place = @import("Place.zig");
 const Agent = @import("Agent.zig");
 const Run = @import("Run.zig");
 
@@ -34,7 +33,6 @@ const Loop = @This();
 
 core: *Core,
 clients: Clients = .{},
-problems: Problems,
 /// The connection that gets the response to a restart. The restart runs
 /// once that response went to its UI.
 restarting: ?u32 = null,
@@ -192,16 +190,16 @@ const Clients = struct {
         try self.subscriptions.append(gpa, .{ .peer = peer, .agent = id });
     }
 
-    /// Tells each subscriber of the agent `id`, or of any agent when `id`
-    /// is null, that its subscription ended, then drops those subscriptions.
-    fn endSubscriptions(self: *Clients, id: ?[]const u8) void {
+    /// Tells each subscriber of the agent `id` that its subscription ended,
+    /// then drops those subscriptions.
+    fn endSubscriptions(self: *Clients, id: []const u8) void {
         var index: usize = 0;
         while (index < self.subscriptions.items.len) {
             const subscription = self.subscriptions.items[index];
-            if (id) |agent| if (!std.mem.eql(u8, agent, subscription.agent)) {
+            if (!std.mem.eql(u8, id, subscription.agent)) {
                 index += 1;
                 continue;
-            };
+            }
             _ = self.subscriptions.orderedRemove(index);
             subscription.peer.send(.{ .subscription_end = subscription.agent }, .limited);
         }
@@ -237,14 +235,6 @@ const Clients = struct {
             .{ .response = .{ .id = pending.id, .outcome = .{ .err = .{ .code = .detached } } } },
             .exempt,
         );
-    }
-
-    /// Frees the notices and the returned prompts kept for the next UI.
-    fn dropKept(self: *Clients, gpa: Allocator) void {
-        for (self.unseen.items) |notice| gpa.free(notice.text);
-        self.unseen.clearRetainingCapacity();
-        if (self.returned) |text| gpa.free(text);
-        self.returned = null;
     }
 
     /// Whether `ui` is attached or attaches now.
@@ -483,45 +473,6 @@ const Clients = struct {
             if (self.unseen.append(gpa, notice)) return else |_| {}
         }
         gpa.free(notice.text);
-    }
-};
-
-/// The problems that hold now, which each UI gets when it attaches.
-const Problems = struct {
-    items: []const Core.Problem,
-    /// Holds the items after the first replace.
-    arena: ?std.heap.ArenaAllocator = null,
-
-    fn deinit(self: *Problems) void {
-        if (self.arena) |*arena| arena.deinit();
-        self.* = undefined;
-    }
-
-    /// Replaces the problems of the sources in `read` with `found`.
-    fn replace(
-        self: *Problems,
-        gpa: Allocator,
-        read: std.EnumSet(Core.Problem.Source),
-        found: []const Core.Problem,
-    ) error{OutOfMemory}!void {
-        var next: std.heap.ArenaAllocator = .init(gpa);
-        errdefer next.deinit();
-        const arena = next.allocator();
-        var items: std.ArrayList(Core.Problem) = .empty;
-        for (self.items) |problem| {
-            if (!read.contains(problem.source)) try items.append(arena, try copies(arena, problem));
-        }
-        for (found) |problem| {
-            assert(read.contains(problem.source));
-            try items.append(arena, try copies(arena, problem));
-        }
-        if (self.arena) |*old| old.deinit();
-        self.arena = next;
-        self.items = items.items;
-    }
-
-    fn copies(arena: Allocator, problem: Core.Problem) error{OutOfMemory}!Core.Problem {
-        return .{ .source = problem.source, .kind = problem.kind, .text = try arena.dupe(u8, problem.text) };
     }
 };
 
@@ -962,10 +913,7 @@ const Dialogs = struct {
 
 pub fn main(core: *Core, root: *Session) void {
     var buffer: [Core.max_queued][]const u8 = undefined;
-    var self: Loop = .{
-        .core = core,
-        .problems = .{ .items = core.problems },
-    };
+    var self: Loop = .{ .core = core };
     var root_agent: Node = .{
         .loop = &self,
         .session = root,
@@ -977,7 +925,6 @@ pub fn main(core: *Core, root: *Session) void {
     root.out = root_agent.directSink();
     self.agents.init(core.gpa, &root_agent);
     defer self.agents.deinit();
-    defer self.problems.deinit();
     for (core.startup_events) |event| self.sendNotice(event.kind, event.text);
     defer root_agent.streaming.deinit(core.gpa);
     defer self.open_dialogs.deinit(core.gpa);
@@ -1114,23 +1061,6 @@ pub fn main(core: *Core, root: *Session) void {
             .trigger => |name| {
                 defer core.gpa.free(name);
                 _ = self.runNamedAction(name, "");
-            },
-            .sessions_listed => |listed| {
-                self.workers.ended();
-                switch (listed.result) {
-                    .ok => |list| {
-                        if (core.tree.recorded()) {
-                            for (list) |*entry| {
-                                if (std.mem.eql(u8, entry.id, core.tree.id)) entry.locked = false;
-                            }
-                        }
-                        self.answer(listed.reply, .{ .list_sessions = list });
-                    },
-                    .err => |msg| {
-                        defer core.gpa.free(msg);
-                        self.failMessage(listed.reply, .session_failed, msg);
-                    },
-                }
             },
             .dialog_open => |open| self.openDialog(open.dialog, open.handler),
             .dialog_close => |id| if (self.open_dialogs.index(id)) |index| {
@@ -1707,10 +1637,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             if (self.open_dialogs.blocked() != before) self.sendStatus();
             self.deliver(handler, dialog_reply);
         },
-        .list_sessions => |params| self.listSessions(reply, params.all),
-        .new_session => self.newSession(reply),
         .change_dir => |path| self.changeDir(reply, path),
-        .switch_session => |target| self.switchSession(reply, target.id, target.cwd),
         // Only the shims ask, on the socket of the core.
         .sandbox_run => {
             request.deinit(self.core.gpa);
@@ -2065,7 +1992,7 @@ fn sendEvents(self: *Loop) void {
         self.clients.returned = null;
         self.send(.{ .prompts_returned = .{ .count = 0, .text = text } });
     }
-    for (self.problems.items) |problem| self.sendNotice(problem.kind, problem.text);
+    for (self.core.problems) |problem| self.sendNotice(problem.kind, problem.text);
     for (self.clients.unseen.items) |notice| self.send(.{ .notice = notice });
     self.clients.unseen.clearRetainingCapacity();
 }
@@ -2905,264 +2832,16 @@ fn sendSession(self: *Loop) void {
     self.send(.{ .session = .{ .id = id, .cwd = cwd } });
 }
 
-fn listSessions(self: *Loop, reply: Reply, all: bool) void {
-    if (self.ending) return self.fail(reply, .busy);
-    const core = self.core;
-    const root = core.sessions_root orelse return self.answer(reply, .{ .list_sessions = &.{} });
-    const root_copy = core.gpa.dupe(u8, root) catch return self.fail(reply, .busy);
-    const cwd_copy: ?[]u8 = if (all) null else core.gpa.dupe(u8, core.tree.root.place.cwd) catch {
-        core.gpa.free(root_copy);
-        return self.fail(reply, .busy);
-    };
-    self.workers.start(core.io, listSessionsWorker, .{ core, reply, root_copy, cwd_copy }) catch {
-        core.gpa.free(root_copy);
-        if (cwd_copy) |path| core.gpa.free(path);
-        return self.fail(reply, .busy);
-    };
-}
-
-fn listSessionsWorker(core: *Core, reply: Reply, root: []u8, cwd: ?[]u8) void {
-    defer core.gpa.free(root);
-    defer if (cwd) |path| core.gpa.free(path);
-    const list = session_dirs.list(core.gpa, core.io, root, cwd) catch |err| {
-        const msg = core.gpa.print("cannot list sessions: {t}", .{err}) catch core.gpa.dupe(u8, "") catch "";
-        core.events.putUncancelable(core.io, .{ .sessions_listed = .{
-            .reply = reply,
-            .result = .{ .err = msg },
-        } }) catch unreachable;
-        return;
-    };
-    core.events.putUncancelable(core.io, .{ .sessions_listed = .{
-        .reply = reply,
-        .result = .{ .ok = list },
-    } }) catch unreachable;
-}
-
-fn canSwitchSession(self: *Loop) bool {
+fn canChangeDir(self: *Loop) bool {
     return !self.busy() and self.functions == 0 and self.deliveries == 0 and self.workers.idle() and
         self.clients.pending.items.len == 0 and self.restarting == null;
-}
-
-const PreparedSession = struct {
-    id: []const u8,
-    cwd: []const u8,
-    journal: *Journal,
-    dir: std.Io.Dir,
-    own_dir: ?std.Io.Dir,
-    spill: tools.Context.Spill,
-    loaded: ?Journal.Loaded = null,
-
-    fn deinit(self: *PreparedSession, gpa: Allocator, io: std.Io) void {
-        if (self.loaded) |loaded| loaded.deinit(gpa);
-        gpa.free(self.spill.sub_path);
-        gpa.free(self.spill.path);
-        self.journal.close();
-        gpa.destroy(self.journal);
-        if (self.own_dir) |dir| dir.close(io);
-        gpa.free(self.cwd);
-        gpa.free(self.id);
-        self.* = undefined;
-    }
-};
-
-fn prepareNewSession(self: *Loop, err_buf: *[192]u8, err_msg: *[]const u8) !PreparedSession {
-    const core = self.core;
-    const gpa = core.gpa;
-    var own_dir: ?std.Io.Dir = null;
-    errdefer if (own_dir) |dir| dir.close(core.io);
-    const dir: std.Io.Dir = if (core.sessions_root) |root| blk: {
-        const opened = session_dirs.openDir(core.io, root, core.tree.root.place.cwd) catch |err| {
-            err_msg.* = std.mem.print(
-                err_buf,
-                "cannot open sessions directory: {t}",
-                .{err},
-            ) catch "cannot open sessions directory";
-            return err;
-        };
-        own_dir = opened;
-        break :blk opened;
-    } else core.tree.session_dir.?;
-
-    const id_buf = Journal.newId(core.io);
-    const new_id = try gpa.dupe(u8, &id_buf);
-    errdefer gpa.free(new_id);
-    const new_cwd = try gpa.dupe(u8, core.tree.root.place.cwd);
-    errdefer gpa.free(new_cwd);
-
-    const new_journal = try gpa.create(Journal);
-    errdefer gpa.destroy(new_journal);
-    new_journal.createDeferred(gpa, core.io, dir, new_id, new_cwd) catch |err| {
-        err_msg.* = std.mem.print(
-            err_buf,
-            "cannot start a session file: {t}",
-            .{err},
-        ) catch "cannot start a session file";
-        return err;
-    };
-    errdefer new_journal.close();
-
-    const new_spill = try spillFor(gpa, core.io, dir, new_id);
-    return .{
-        .id = new_id,
-        .cwd = new_cwd,
-        .journal = new_journal,
-        .dir = dir,
-        .own_dir = own_dir,
-        .spill = new_spill,
-    };
-}
-
-fn prepareSwitchSession(
-    self: *Loop,
-    id: []const u8,
-    target_cwd: []const u8,
-    err_buf: *[192]u8,
-    err_msg: *[]const u8,
-) !PreparedSession {
-    const core = self.core;
-    const gpa = core.gpa;
-
-    const new_cwd: []const u8 = if (target_cwd.len > 0 and !std.mem.eql(
-        u8,
-        target_cwd,
-        core.tree.root.place.cwd,
-    )) blk: {
-        const opened = std.Io.Dir.cwd().openDir(core.io, target_cwd, .{}) catch |err| {
-            err_msg.* = std.mem.print(
-                err_buf,
-                "cannot open directory {s}: {t}",
-                .{ target_cwd, err },
-            ) catch "cannot open session directory";
-            return err;
-        };
-        defer opened.close(core.io);
-        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const real = real_buf[0 .. opened.realPath(core.io, &real_buf) catch |err| {
-            err_msg.* = std.mem.print(
-                err_buf,
-                "cannot resolve directory {s}: {t}",
-                .{ target_cwd, err },
-            ) catch "cannot resolve session directory";
-            return err;
-        }];
-        break :blk try gpa.dupe(u8, real);
-    } else try gpa.dupe(u8, core.tree.root.place.cwd);
-    errdefer gpa.free(new_cwd);
-
-    var own_dir: ?std.Io.Dir = null;
-    errdefer if (own_dir) |dir| dir.close(core.io);
-    const dir: std.Io.Dir = if (core.sessions_root) |root| blk: {
-        const opened = session_dirs.openDirExisting(core.io, root, new_cwd) catch |err| {
-            err_msg.* = switch (err) {
-                error.FileNotFound, error.NotDir => "session not found",
-                else => std.mem.print(
-                    err_buf,
-                    "cannot open sessions directory: {t}",
-                    .{err},
-                ) catch "cannot open sessions directory",
-            };
-            return err;
-        };
-        own_dir = opened;
-        break :blk opened;
-    } else if (target_cwd.len == 0 and core.tree.session_dir != null)
-        core.tree.session_dir.?
-    else {
-        err_msg.* = "sessions are not available";
-        return error.FileNotFound;
-    };
-
-    const new_id = try gpa.dupe(u8, id);
-    errdefer gpa.free(new_id);
-
-    const new_journal = try gpa.create(Journal);
-    errdefer gpa.destroy(new_journal);
-    var damage: Journal.Damage = .{};
-    const loaded = new_journal.open(gpa, core.io, dir, id, &damage) catch |err| {
-        err_msg.* = switch (err) {
-            error.WouldBlock => "session is already in use",
-            error.FileNotFound, error.InvalidSessionId => "session not found",
-            error.Invalid => std.mem.print(
-                err_buf,
-                "session file is not valid (line {d})",
-                .{damage.line},
-            ) catch "session file is not valid",
-            error.UnsupportedVersion => "session file is from a newer jig",
-            else => std.mem.print(err_buf, "cannot open session: {t}", .{err}) catch "cannot open session",
-        };
-        return err;
-    };
-    errdefer new_journal.close();
-    errdefer loaded.deinit(gpa);
-
-    const new_spill = try spillFor(gpa, core.io, dir, new_id);
-    return .{
-        .id = new_id,
-        .cwd = new_cwd,
-        .journal = new_journal,
-        .dir = dir,
-        .own_dir = own_dir,
-        .spill = new_spill,
-        .loaded = loaded,
-    };
-}
-
-fn newSession(self: *Loop, reply: Reply) void {
-    const core = self.core;
-    if (!self.canSwitchSession()) return self.fail(reply, .busy);
-
-    const keeps_file = if (core.tree.root.journal) |journal| journal.memory == null else false;
-    if (!keeps_file and core.tree.session_dir == null) {
-        const id_buf = Journal.newId(core.io);
-        const new_id = core.gpa.dupe(u8, &id_buf) catch {
-            return self.failMessage(reply, .session_failed, "out of memory");
-        };
-        const place = core.placeFor(core.tree.root.place.cwd) catch |err| {
-            core.gpa.free(new_id);
-            return self.failMessage(reply, .session_failed, @errorName(err));
-        };
-        self.useSessionId(new_id);
-        const changed: Core.SessionChange.Changed = if (core.on_session) |hook|
-            hook.changed(hook.ctx, "", core.tree.root.place.cwd, null) catch .{}
-        else
-            .{};
-        if (core.tree.root.journal) |journal| journal.clear();
-        self.resetSession(place, .empty, core.tree.root.journal, 0, .{}, null);
-        self.finishSessionSwitch(null, null, changed, place);
-        return self.answer(reply, .new_session);
-    }
-
-    var err_buf: [192]u8 = undefined;
-    var err_msg: []const u8 = "out of memory";
-    var prepared = self.prepareNewSession(&err_buf, &err_msg) catch {
-        return self.failMessage(reply, .session_failed, err_msg);
-    };
-    var changed: Core.SessionChange.Changed = .{};
-    if (core.on_session) |hook| {
-        changed = hook.changed(hook.ctx, prepared.id, prepared.cwd, prepared.spill.path) catch |err| {
-            prepared.deinit(core.gpa, core.io);
-            const msg = std.mem.print(
-                &err_buf,
-                "cannot update session environment: {t}",
-                .{err},
-            ) catch "cannot update session environment";
-            return self.failMessage(reply, .session_failed, msg);
-        };
-    }
-    const place = core.placeFor(prepared.cwd) catch |err| {
-        prepared.deinit(core.gpa, core.io);
-        return self.failMessage(reply, .session_failed, @errorName(err));
-    };
-    self.commitSession(prepared, place, .empty, 0, .{}, null);
-    self.finishSessionSwitch(null, null, changed, place);
-    self.answer(reply, .new_session);
 }
 
 fn changeDir(self: *Loop, reply: Reply, path: []const u8) void {
     const core = self.core;
     const gpa = core.gpa;
     defer gpa.free(path);
-    if (!self.canSwitchSession()) return self.fail(reply, .busy);
+    if (!self.canChangeDir()) return self.fail(reply, .busy);
     const root = &core.tree.root;
     const cwd = std.Io.Dir.path.resolveAlloc(gpa, &.{ root.place.cwd, path }) catch {
         return self.fail(reply, .busy);
@@ -3188,213 +2867,11 @@ fn changeDir(self: *Loop, reply: Reply, path: []const u8) void {
     };
 }
 
-/// Runs the `change_directory` hooks for the root agent's move. A session cannot
-/// switch until they end, so `change` stays valid.
+/// Runs the `change_directory` hooks for the root agent's move. Another `change_dir`
+/// cannot run until they end, so `change` stays valid.
 fn workChangeDirectory(core: *Core, root: *Session, change: DirectoryChange) void {
     core.registry.changeDirectory(root.metadata(), change, &root.abort, core.notifier());
     core.events.putUncancelable(core.io, .worked) catch unreachable;
-}
-
-fn switchSession(self: *Loop, reply: Reply, id: []const u8, target_cwd: []const u8) void {
-    const core = self.core;
-    const gpa = core.gpa;
-    defer gpa.free(id);
-    defer gpa.free(target_cwd);
-    if (!self.canSwitchSession()) return self.fail(reply, .busy);
-    if (id.len > 0 and std.mem.eql(u8, id, core.tree.id)) {
-        return self.answer(reply, .switch_session);
-    }
-
-    var err_buf: [192]u8 = undefined;
-    var err_msg: []const u8 = "out of memory";
-    var prepared = self.prepareSwitchSession(id, target_cwd, &err_buf, &err_msg) catch {
-        return self.failMessage(reply, .session_failed, err_msg);
-    };
-    var changed: Core.SessionChange.Changed = .{};
-    if (core.on_session) |hook| {
-        changed = hook.changed(hook.ctx, prepared.id, prepared.cwd, prepared.spill.path) catch |err| {
-            prepared.deinit(gpa, core.io);
-            const msg = std.mem.print(
-                &err_buf,
-                "cannot switch to directory {s}: {t}",
-                .{ prepared.cwd, err },
-            ) catch "cannot switch directory";
-            return self.failMessage(reply, .session_failed, msg);
-        };
-    }
-    const place = core.placeFor(prepared.cwd) catch |err| {
-        prepared.deinit(gpa, core.io);
-        const msg = std.mem.print(
-            &err_buf,
-            "cannot switch to directory {s}: {t}",
-            .{ prepared.cwd, err },
-        ) catch "cannot switch directory";
-        return self.failMessage(reply, .session_failed, msg);
-    };
-    const loaded = prepared.loaded.?;
-
-    // Ownership of `loaded.history` and `loaded.used` transfers to the core.
-    gpa.free(loaded.id);
-    const context_tokens: u64 = if (loaded.last_request) |last| last.usage.total() else 0;
-    self.commitSession(prepared, place, loaded.history, context_tokens, loaded.used, loaded.last_request);
-    if (loaded.last_request) |last| gpa.free(last.model);
-    var gone: ?[]const u8 = null;
-    defer if (gone) |text| gpa.free(text);
-    if (loaded.cwd) |cwd| {
-        defer gpa.free(cwd);
-        core.tree.root.restoreCwd(cwd) catch |err| {
-            gone = gpa.print("cannot work in {s}, the last directory of the session: {t}", .{ cwd, err }) catch null;
-        };
-    }
-
-    var unknown: ?[]const u8 = null;
-    defer if (unknown) |text| gpa.free(text);
-    var new_selection: ?Core.Selection = null;
-    const now = self.selection();
-    const wanted: ?struct { model: []const u8, level: models.Level } = if (loaded.selection) |saved|
-        .{ .model = saved.model, .level = saved.level }
-    else if (place.model != null or (place.level != null and !now.isNone()))
-        .{
-            .model = place.model orelse core.full_names[now.model],
-            .level = place.level orelse now.wanted,
-        }
-    else
-        null;
-    defer if (loaded.selection) |saved| gpa.free(saved.model);
-    if (wanted) |saved| {
-        core.status_lock.lockUncancelable(core.io);
-        defer core.status_lock.unlock(core.io);
-        const usable_index: ?usize = if (models.indexOf(core.models, saved.model)) |index|
-            if (core.usable(&core.models[index])) index else null
-        else
-            null;
-        if (usable_index) |index| {
-            const picked: Core.Selection = .{
-                .model = @intCast(index),
-                .level = models.clamp(&core.models[index], saved.level),
-                .wanted = saved.level,
-            };
-            core.tree.root.selection = picked;
-            new_selection = picked;
-        } else {
-            const of = if (loaded.selection != null) "the session" else "the default agent";
-            unknown = gpa.print("the model {s} of {s} is not known", .{ saved.model, of }) catch null;
-        }
-    }
-
-    self.finishSessionSwitch(new_selection, unknown, changed, core.tree.root.place);
-    if (gone) |text| self.sendNotice(.err, text);
-    self.answer(reply, .switch_session);
-}
-
-fn commitSession(
-    self: *Loop,
-    prepared: PreparedSession,
-    place: *Place,
-    history: Journal.History.Slice,
-    context_tokens: u64,
-    used: models.Used,
-    last_request: ?Journal.Request,
-) void {
-    const core = self.core;
-    const gpa = core.gpa;
-    core.tree.releaseOwnSession();
-    core.tree.own_session_dir = prepared.own_dir;
-    core.tree.session_dir = prepared.dir;
-    core.tree.own_spill = prepared.spill;
-    core.tree.spill = prepared.spill;
-    self.useSessionId(prepared.id);
-    gpa.free(prepared.cwd);
-    core.tree.next_agent.store(1, .monotonic);
-    self.resetSession(place, history, prepared.journal, context_tokens, used, last_request);
-}
-
-/// Makes `id` the session id, which a new root takes. Takes ownership of `id`.
-fn useSessionId(self: *Loop, id: []const u8) void {
-    const core = self.core;
-    core.status_lock.lockUncancelable(core.io);
-    defer core.status_lock.unlock(core.io);
-    core.gpa.free(core.tree.id);
-    core.tree.id = id;
-    core.tree.forgetEnterable();
-}
-
-/// Puts a new root with the core's session id in the place of the idle
-/// root. Takes a user of `place`.
-fn resetSession(
-    self: *Loop,
-    place: *Place,
-    history: Journal.History.Slice,
-    journal: ?*Journal,
-    context_tokens: u64,
-    used: models.Used,
-    last_request: ?Journal.Request,
-) void {
-    const core = self.core;
-    const gpa = core.gpa;
-    const root_agent = self.rootAgent();
-    const root = root_agent.session.?;
-    assert(!root_agent.isActive());
-    {
-        core.status_lock.lockUncancelable(core.io);
-        defer core.status_lock.unlock(core.io);
-        const kept = root.selection;
-        if (root.journal == journal) root.journal = null;
-        root.deinit();
-        root.* = .{
-            .core = core,
-            .id = core.tree.id,
-            .history = history.toMultiArrayList(),
-            .next_id = Session.nextId(history, journal),
-            .context_tokens = context_tokens,
-            .selection = kept,
-            .seen = .init(gpa, place.cwd),
-            .memory = .init(gpa),
-            .place = place,
-            .tree = core.tree,
-        };
-        root.useFile(journal);
-        root.out = root_agent.directSink();
-        root_agent.id = root.id;
-    }
-    core.tree.resetUsage(used, last_request);
-
-    const root_events = &self.rootAgent().events;
-    for (root_events.items) |event| event.deinit(gpa);
-    root_events.clearRetainingCapacity();
-    self.rootAgent().machine = .{ .max_retries = core.retry.max_retries };
-    self.clients.dropKept(gpa);
-    self.cancelDialogs();
-}
-
-fn finishSessionSwitch(
-    self: *Loop,
-    selection_changed: ?Core.Selection,
-    unknown: ?[]const u8,
-    changed: Core.SessionChange.Changed,
-    place: *const Place,
-) void {
-    const gpa = self.core.gpa;
-    self.problems.replace(gpa, changed.read, changed.problems) catch self.sendNotice(.err, "out of memory");
-    self.problems.replace(gpa, place.read, place.problems) catch self.sendNotice(.err, "out of memory");
-    self.sendSession();
-    if (self.clients.uis.items.len > 0) {
-        for (changed.problems) |problem| self.sendNotice(problem.kind, problem.text);
-        for (place.problems) |problem| self.sendNotice(problem.kind, problem.text);
-    }
-    if (selection_changed) |picked| self.announce(self.core.tree.id, picked);
-    self.clients.endSubscriptions(null);
-    if (self.core.tree.usageReport()) |report| self.send(.{ .usage = report });
-    if (unknown) |text| self.sendNotice(.err, text);
-    self.publish();
-}
-
-fn spillFor(gpa: Allocator, io: std.Io, dir: std.Io.Dir, id: []const u8) !tools.Context.Spill {
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const sub_path = try std.Io.Dir.path.join(gpa, &.{ id, "output" });
-    errdefer gpa.free(sub_path);
-    const path = try std.Io.Dir.path.join(gpa, &.{ buffer[0..try dir.realPath(io, &buffer)], sub_path });
-    return .{ .dir = dir, .sub_path = sub_path, .path = path };
 }
 
 fn send(self: *Loop, message: protocol.Message) void {

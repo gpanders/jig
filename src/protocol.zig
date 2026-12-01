@@ -9,7 +9,6 @@ const provider = @import("provider.zig");
 const dialogs = @import("ui/dialog.zig");
 const actions = @import("ui/actions.zig");
 pub const ui_content = @import("ui/content.zig");
-const session_dirs = @import("session_dirs.zig");
 
 /// Picked by the client. The response to a request carries the same id.
 pub const RequestId = u32;
@@ -128,7 +127,6 @@ pub const Status = struct {
 pub const Level = models.Level;
 pub const Action = tools.Action;
 pub const Dialog = dialogs.Dialog;
-pub const SessionSummary = session_dirs.Summary;
 /// An action of the core that can run now.
 pub const Available = actions.Available;
 pub const UiAction = actions.UiAction;
@@ -295,9 +293,6 @@ pub const Response = struct {
         set_thinking,
         run_action,
         dialog_reply,
-        list_sessions: []const SessionSummary,
-        new_session,
-        switch_session,
         change_dir,
         /// Verdict and optional profile for a shimmed command.
         sandbox_run: Checked,
@@ -346,8 +341,6 @@ pub const Response = struct {
             busy,
             /// To `restart`: this core cannot restart.
             restart_failed,
-            /// To `list_sessions`, `new_session`, or `switch_session`: the session operation failed.
-            session_failed,
             /// To `run_action`: no action has this name, or it cannot run
             /// now. To `dialog_reply`: the dialog is not open.
             unknown_action,
@@ -369,7 +362,6 @@ pub const Response = struct {
         switch (self.outcome) {
             .result => |result| switch (result) {
                 .attach => |attached| attached.deinit(gpa),
-                .list_sessions => |list| session_dirs.freeSummaries(gpa, list),
                 .sandbox_run => |checked| checked.deinit(gpa),
                 .status => |info| info.deinit(gpa),
                 else => {},
@@ -462,9 +454,8 @@ pub const Message = union(enum) {
     compaction: Compaction,
     /// Something happened outside the conversation. The model gets it as an event, not as a prompt.
     event: struct { source: []const u8, text: []const u8 },
-    /// The active session ID or the root agent's working directory changed:
-    /// after `new_session`, `switch_session` or `change_dir`, or after the
-    /// root agent's cd.
+    /// The root agent's working directory changed, after `change_dir` or the
+    /// root agent's `cd` tool call.
     session: struct { id: []const u8, cwd: []const u8 },
     /// The model or the reasoning level changed. Requests that already
     /// run keep the selection they started with. Arrives before the
@@ -661,12 +652,6 @@ pub const Request = struct {
         run_action: struct { agent: []const u8, name: []const u8, args: Json = .{} },
         /// The user answered or cancelled an open dialog.
         dialog_reply: dialogs.Reply,
-        /// Lists saved sessions for the current directory or all directories.
-        list_sessions: struct { all: bool = false },
-        /// Starts a fresh session in-process.
-        new_session,
-        /// Switches to an existing saved session in-process.
-        switch_session: struct { id: []const u8, cwd: []const u8 = "" },
         /// Moves the root agent to this directory while it does not run. A
         /// relative path starts at the root agent's working directory.
         change_dir: []const u8,
@@ -710,10 +695,6 @@ pub const Request = struct {
                 gpa.free(action.name);
                 gpa.free(action.args.text);
             },
-            .switch_session => |target| {
-                gpa.free(target.id);
-                gpa.free(target.cwd);
-            },
             .sandbox_run => |check| {
                 gpa.free(check.command);
                 for (check.args) |arg| gpa.free(arg);
@@ -731,8 +712,6 @@ pub const Request = struct {
             .restart,
             .status,
             .stop,
-            .list_sessions,
-            .new_session,
             => {},
         }
     }
