@@ -8845,7 +8845,7 @@ test "Lua tool and hook participate in an agent run" {
     });
     defer core.deinit();
     t.host.sink = core.notifier();
-    t.host.abort = &core.tree.root.abort;
+    t.host.abort = &core.root.abort;
     try core.start();
     const link = try core.connect(log.sink(), null);
     defer link.close();
@@ -9353,7 +9353,7 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and subagent
         }
     };
     t.host.sink = core.notifier();
-    t.host.abort = &core.tree.root.abort;
+    t.host.abort = &core.root.abort;
     t.host.history = .{ .ctx = core, .read = Reader.read };
     try core.start();
     const link = try core.connect(log.sink(), null);
@@ -9481,7 +9481,7 @@ test "turn_start event.events appends ephemeral events to one request without en
         }
     };
     t.host.sink = core.notifier();
-    t.host.abort = &core.tree.root.abort;
+    t.host.abort = &core.root.abort;
     t.host.history = .{ .ctx = core, .read = Reader.read };
     try core.start();
     const link = try core.connect(log.sink(), null);
@@ -9597,7 +9597,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         });
         defer core.deinit();
         t.host.sink = core.notifier();
-        t.host.abort = &core.tree.root.abort;
+        t.host.abort = &core.root.abort;
         t.host.history = .{ .ctx = core, .read = Reader.read };
         try core.start();
         const link = try core.connect(log.sink(), null);
@@ -9684,7 +9684,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         });
         defer core.deinit();
         t.host.sink = core.notifier();
-        t.host.abort = &core.tree.root.abort;
+        t.host.abort = &core.root.abort;
         t.host.history = .{ .ctx = core, .read = Reader.read };
         try core.start();
         const link = try core.connect(log.sink(), null);
@@ -9773,7 +9773,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         defer core.deinit();
         kinds.spawner = core.spawner();
         t.host.sink = core.notifier();
-        t.host.abort = &core.tree.root.abort;
+        t.host.abort = &core.root.abort;
         t.host.history = .{ .ctx = core, .read = Reader.read };
         try core.start();
         const link = try core.connect(log.sink(), null);

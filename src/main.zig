@@ -633,7 +633,7 @@ fn triggerFor(ctx: *anyopaque, name: []const u8) bool {
 
 fn fillUsage(ctx: *anyopaque, arena: std.mem.Allocator, status: *ui_status.Status) std.mem.Allocator.Error!void {
     const core: *Core = @ptrCast(@alignCast(ctx));
-    return core.tree.fillUsage(arena, status);
+    return core.fillUsage(arena, status);
 }
 
 fn chooseFor(
@@ -2170,7 +2170,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .ends_alone = options.stdio,
     });
     defer core.deinit();
-    if (options.root_cwd) |cwd| core.tree.root.restoreCwd(cwd) catch |err| {
+    if (options.root_cwd) |cwd| core.root.restoreCwd(cwd) catch |err| {
         const text = try init.arena.allocator().print(
             "cannot work in {s}, the last directory of the session: {t}",
             .{ cwd, err },
@@ -2193,7 +2193,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     };
     if (options.host) |host| {
         host.sink = core.notifier();
-        host.abort = &core.tree.root.abort;
+        host.abort = &core.root.abort;
         host.selector = .{ .ctx = core, .get = currentOf, .set = chooseFor };
         host.history = .{ .ctx = core, .read = historyOf };
         host.reporter = .{ .ctx = core, .fill = fillUsage };
@@ -2234,7 +2234,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     defer if (options.auth_commands) |commands| commands.stop();
     var socket_ui: remote.SocketUi = .{ .core = core };
     const socket: ?*shims.Socket = if (options.runtime) |runtime| socket: {
-        runtime.writeSession(io, core.tree.id) catch |err| core.sendNotice(
+        runtime.writeSession(io, core.id) catch |err| core.sendNotice(
             .err,
             try init.arena.allocator().print("other UIs cannot find this core: {t}", .{err}),
         );

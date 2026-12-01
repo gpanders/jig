@@ -37,7 +37,7 @@ clients: Clients = .{},
 /// once that response went to its UI.
 restarting: ?u32 = null,
 /// Every agent of the tree, the root first.
-agents: Agents = undefined,
+tree: Tree = undefined,
 stopping: bool = false,
 /// The core stops. The loop ends once its work ended.
 ending: bool = false,
@@ -667,7 +667,7 @@ pub const Node = struct {
     queued: std.ArrayList([]const u8) = .empty,
     /// Prompts returned by `before_run_end` hooks, waiting for `show_prompts` and `take_input`.
     hook_prompts: Core.Prompts = .{},
-    /// Set when a subagent reaches `.ended` and awaits removal outside `agents.all()` walks.
+    /// Set when a subagent reaches `.ended` and awaits removal outside `tree.all()` walks.
     pending_reply: ?Agent.Reply = null,
     /// When its run started, in Unix milliseconds. Null while idle.
     run_started_ms: ?i64 = null,
@@ -770,7 +770,7 @@ pub const Answer = struct { returned: Returned, event: Run.Event };
 
 /// The agents of a tree, the root first. The first few take no heap memory,
 /// so the list can always hold the root.
-const Agents = struct {
+const Tree = struct {
     const inline_count = 8;
 
     first: [inline_count]*Node,
@@ -778,11 +778,11 @@ const Agents = struct {
     list: std.ArrayList(*Node),
     /// The list's memory can be in `first`, so the value must stay where `init`
     /// put it.
-    pinned: *const Agents,
+    pinned: *const Tree,
 
     /// Starts the list with the root, `first_agent`. The list takes more memory from `fallback`
     /// once it holds more than fit inline.
-    fn init(self: *Agents, fallback: Allocator, first_agent: *Node) void {
+    fn init(self: *Tree, fallback: Allocator, first_agent: *Node) void {
         self.* = .{ .first = undefined, .storage = undefined, .list = .empty, .pinned = self };
         self.storage = .init(std.mem.sliceAsBytes(&self.first), fallback);
         self.list.ensureTotalCapacityPrecise(self.allocator(), inline_count) catch unreachable;
@@ -790,24 +790,24 @@ const Agents = struct {
         self.list.appendAssumeCapacity(first_agent);
     }
 
-    fn deinit(self: *Agents) void {
+    fn deinit(self: *Tree) void {
         self.list.deinit(self.allocator());
         self.* = undefined;
     }
 
     /// All agents in the order that they started.
-    fn all(self: *const Agents) []const *Node {
+    fn all(self: *const Tree) []const *Node {
         assert(self.pinned == self);
         assert(self.list.items.len > 0);
         return self.list.items;
     }
 
-    fn add(self: *Agents, agent: *Node) Allocator.Error!void {
+    fn add(self: *Tree, agent: *Node) Allocator.Error!void {
         assert(std.mem.findScalar(*Node, self.list.items, agent) == null);
         try self.list.append(self.allocator(), agent);
     }
 
-    fn remove(self: *Agents, agent: *Node) void {
+    fn remove(self: *Tree, agent: *Node) void {
         assert(self.pinned == self);
         const index = std.mem.findScalar(*Node, self.list.items, agent).?;
         _ = self.list.orderedRemove(index);
@@ -815,7 +815,7 @@ const Agents = struct {
 
     /// The only allocator for `list`. Passing any other allocator would free
     /// memory in `first` on the heap.
-    fn allocator(self: *Agents) Allocator {
+    fn allocator(self: *Tree) Allocator {
         assert(self.pinned == self);
         return self.storage.allocator();
     }
@@ -923,8 +923,8 @@ pub fn main(core: *Core, root: *Session) void {
         .queued = .initBuffer(&buffer),
     };
     root.out = root_agent.directSink();
-    self.agents.init(core.gpa, &root_agent);
-    defer self.agents.deinit();
+    self.tree.init(core.gpa, &root_agent);
+    defer self.tree.deinit();
     for (core.startup_events) |event| self.sendNotice(event.kind, event.text);
     defer root_agent.streaming.deinit(core.gpa);
     defer self.open_dialogs.deinit(core.gpa);
@@ -1114,7 +1114,7 @@ fn resync(self: *Loop, serial: u32) void {
     self.sendBindings();
     self.sendSession();
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
-    self.announce(self.core.tree.id, self.selection());
+    self.announce(self.core.id, self.selection());
     if (self.core.vars) |vars| if (vars.snapshot(self.core.gpa)) |all| {
         if (all.len > 0) self.send(.{ .vars = .{ .text = all } }) else self.core.gpa.free(all);
     } else |_| {};
@@ -1156,7 +1156,7 @@ fn inspect(self: *Loop, seen: *Inspect) void {
 
 /// Whether any agent runs or compacts.
 fn anyRuns(self: *const Loop) bool {
-    for (self.agents.all()) |agent| {
+    for (self.tree.all()) |agent| {
         if (agent.isActive()) return true;
     }
     return false;
@@ -1200,13 +1200,13 @@ fn sendStatus(self: *Loop) void {
 
 fn sessionInfo(self: *Loop) protocol.SessionInfo {
     const gpa = self.core.gpa;
-    const id = gpa.dupe(u8, self.core.tree.id) catch return .{};
+    const id = gpa.dupe(u8, self.core.id) catch return .{};
     const cwd = self.core.rootCwd(gpa) catch {
         gpa.free(id);
         return .{};
     };
     var preview: []u8 = &.{};
-    for (self.core.tree.root.history.items(.message)) |message| {
+    for (self.core.root.history.items(.message)) |message| {
         if (message == .user and message.user.len > 0) {
             preview = session_dirs.formatPreview(gpa, message.user) catch &.{};
             break;
@@ -1236,7 +1236,7 @@ fn snapshot(self: *Loop) protocol.Attached {
     var attached: protocol.Attached = .{ .session = self.describeSession() };
     attached.status = self.status() catch .{};
     attached.actions = actions.copyList(gpa, self.core.available) catch &.{};
-    attached.usage = self.core.tree.usageReport();
+    attached.usage = self.core.usageReport();
     attached.dialogs = self.open_dialogs.copies(gpa);
     attached.agents = self.describeAgents() catch &.{};
     attached.queue = queue: {
@@ -1261,7 +1261,7 @@ fn describeAgents(self: *Loop) Allocator.Error![]const protocol.Agent {
         for (list[0..made]) |agent| agent.deinit(gpa);
         gpa.free(list);
     }
-    for (self.agents.all()) |agent| {
+    for (self.tree.all()) |agent| {
         if (agent.parent == null) continue;
         list[made] = try wire.own(protocol.Agent, gpa, agent.describe());
         made += 1;
@@ -1505,7 +1505,7 @@ fn runAction(self: *Loop, name: []const u8, args_json: []const u8) bool {
 }
 
 fn rootAgent(self: *const Loop) *Node {
-    for (self.agents.all()) |agent| {
+    for (self.tree.all()) |agent| {
         if (agent.parent == null) return agent;
     }
     unreachable;
@@ -1513,7 +1513,7 @@ fn rootAgent(self: *const Loop) *Node {
 
 fn subagentCount(self: *const Loop) usize {
     var count: usize = 0;
-    for (self.agents.all()) |agent| count += @intFromBool(agent.parent != null);
+    for (self.tree.all()) |agent| count += @intFromBool(agent.parent != null);
     return count;
 }
 
@@ -1682,14 +1682,14 @@ fn restart(self: *Loop) void {
     }
     const current = self.selection();
     const model = if (current.isNone()) null else self.core.full_names[current.model];
-    const has_file = if (self.core.tree.root.journal) |journal| journal.hasFile() else false;
-    const kept = if (self.core.tree.recorded() and has_file) self.core.tree.id else "";
+    const has_file = if (self.core.root.journal) |journal| journal.hasFile() else false;
+    const kept = if (self.core.recorded() and has_file) self.core.id else "";
     const err = replace.run(replace.ctx, kept, model, current.wanted);
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
 }
 
 fn selection(self: *Loop) Core.Selection {
-    return self.core.selectionOf(&self.core.tree.root);
+    return self.core.selectionOf(&self.core.root);
 }
 
 fn selectable(self: *Loop, index: usize) bool {
@@ -1712,7 +1712,7 @@ fn replaceModels(
         const usable = given orelse for (entries, 0..) |*entry, at| {
             if (core.usable(entry)) break at;
         } else null;
-        const root_name = nameOf(core, core.tree.root.selection);
+        const root_name = nameOf(core, core.root.selection);
         const kept = keptIndex(core, entries, full_names, root_name);
         const root_index = kept orelse usable orelse break :swap .{ root_name, kept, null };
         for (core.sessions.items) |session| {
@@ -1726,7 +1726,7 @@ fn replaceModels(
         }
         core.models = entries;
         core.full_names = full_names;
-        break :swap .{ root_name, kept, core.tree.root.selection };
+        break :swap .{ root_name, kept, core.root.selection };
     };
     const now = selected orelse return self.sendNotice(.err, "the new list of models has none that can be used");
     if (kept == null and old_name.len > 0) {
@@ -1741,8 +1741,8 @@ fn replaceModels(
         );
     }
     if (self.choices()) |list| self.send(.{ .models = list }) else |_| {}
-    if (self.core.tree.usageReport()) |report| self.send(.{ .usage = report });
-    self.announce(core.tree.id, now);
+    if (self.core.usageReport()) |report| self.send(.{ .usage = report });
+    self.announce(core.id, now);
     self.publish();
 }
 
@@ -1847,7 +1847,7 @@ fn replayFile(self: *Loop, agent: *const Node) !void {
     var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const journal = if (agent.parent == null) self.core.tree.root.journal else agent.journal;
+    const journal = if (agent.parent == null) self.core.root.journal else agent.journal;
     const file = try Journal.read(arena, try (journal orelse return).snapshot(arena));
     try self.replayRecords(arena, file);
 }
@@ -1981,7 +1981,7 @@ fn greet(self: *Loop, ui: Peer) void {
     if (self.clients.subscriberIndex(ui.serial)) |index| {
         self.replayTo(ui, self.agentWith(self.clients.subscriptions.items[index].agent).?);
     }
-    if (self.core.tree.usageReport()) |report| self.send(.{ .usage = report });
+    if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     self.sendEvents();
     self.sendActions();
 }
@@ -2036,7 +2036,7 @@ fn describeSession(self: *Loop) protocol.Session {
         gpa.free(model);
         return .{ .model = "", .cwd = "" };
     };
-    const id = gpa.dupe(u8, self.core.tree.id) catch "";
+    const id = gpa.dupe(u8, self.core.id) catch "";
     return .{
         .id = id,
         .model = model,
@@ -2180,7 +2180,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         return answerSpawn(core, spawn, .out_of_memory);
     };
     child.end = .{ .agent_end = end_id };
-    self.agents.add(child) catch {
+    self.tree.add(child) catch {
         added.deinit(core.gpa);
         core.gpa.free(end_id);
         core.gpa.destroy(child);
@@ -2200,13 +2200,13 @@ fn answerSpawn(core: *Core, spawn: *Core.Spawn, outcome: Core.Spawn.Outcome) voi
 /// The agent with the id `id`.
 fn agentWith(self: *Loop, id: []const u8) ?*Node {
     const bare = Session.bareId(id);
-    for (self.agents.all()) |agent| {
+    for (self.tree.all()) |agent| {
         if (std.mem.eql(u8, agent.id, bare)) return agent;
     }
     return null;
 }
 
-/// Applies all pending child removals outside any walk over `agents.all()`.
+/// Applies all pending child removals outside any walk over `tree.all()`.
 fn applyTreeChanges(self: *Loop) void {
     while (self.nextEndedChild()) |child| {
         const reply = child.pending_reply.?;
@@ -2216,7 +2216,7 @@ fn applyTreeChanges(self: *Loop) void {
 }
 
 fn nextEndedChild(self: *const Loop) ?*Node {
-    for (self.agents.all()) |member| {
+    for (self.tree.all()) |member| {
         if (member.parent != null and member.pending_reply != null) return member;
     }
     return null;
@@ -2234,7 +2234,7 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     for (agent.hook_prompts.items()) |prompt| gpa.free(prompt);
     self.send(agent.end.?);
     self.clients.endSubscriptions(agent.id);
-    self.agents.remove(agent);
+    self.tree.remove(agent);
     assert(agent.activity_text == null);
     assert(agent.retry_text == null);
     agent.streaming.deinit(gpa);
@@ -2687,7 +2687,7 @@ fn compacted(self: *Loop, event: Run.Event) void {
 }
 
 fn checkModelAgain(self: *Loop) void {
-    for (self.agents.all()) |agent| {
+    for (self.tree.all()) |agent| {
         const run = agent.currentRunConst() orelse continue;
         if (run.state != .waiting_model) continue;
         self.advanceAgentOnly(agent, .{ .run = .{ .model = agent.session.?.checkModel() } });
@@ -2715,7 +2715,7 @@ fn startCompact(self: *Loop, args_json: []const u8) bool {
         .{ .ignore_unknown_fields = true },
     ) catch .{};
     const instructions = core.gpa.dupe(u8, args.instructions) catch return false;
-    core.tree.root.abort.reset();
+    core.root.abort.reset();
     root.session.?.run_context = .{
         .waited = null,
         .now = root.session.?.chosen(),
@@ -2767,14 +2767,14 @@ fn takeQueued(self: *Loop, agent: *Node) Core.Prompts {
 fn stop(self: *Loop) void {
     const core = self.core;
     self.stopping = true;
-    for (self.agents.all()) |agent| {
+    for (self.tree.all()) |agent| {
         for (agent.queued.items) |prompt| core.gpa.free(prompt);
         agent.queued.clearRetainingCapacity();
     }
     self.cancelDialogs();
     self.abortAll();
     if (core.caller) |caller| caller.stop(caller.ctx);
-    for (self.agents.all()) |agent| {
+    for (self.tree.all()) |agent| {
         if (agent.session == null) continue;
         self.advanceAgentOnly(agent, .stop);
     }
@@ -2824,7 +2824,7 @@ fn failMessage(self: *Loop, reply: Reply, code: protocol.Response.Error.Code, me
 
 fn sendSession(self: *Loop) void {
     const gpa = self.core.gpa;
-    const id = gpa.dupe(u8, self.core.tree.id) catch return;
+    const id = gpa.dupe(u8, self.core.id) catch return;
     const cwd = self.core.rootCwd(gpa) catch {
         gpa.free(id);
         return;
@@ -2842,7 +2842,7 @@ fn changeDir(self: *Loop, reply: Reply, path: []const u8) void {
     const gpa = core.gpa;
     defer gpa.free(path);
     if (!self.canChangeDir()) return self.fail(reply, .busy);
-    const root = &core.tree.root;
+    const root = &core.root;
     const cwd = std.Io.Dir.path.resolveAlloc(gpa, &.{ root.place.cwd, path }) catch {
         return self.fail(reply, .busy);
     };
@@ -2909,9 +2909,9 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node) void {
     if (self.clients.uiIndex(peer.serial) != null) return self.replay(agent);
     self.sendStatus();
     for (self.rootAgent().queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
-    if (self.core.tree.usageReport()) |report| self.send(.{ .usage = report });
-    self.announce(self.core.tree.id, self.selection());
-    for (self.agents.all()) |each| {
+    if (self.core.usageReport()) |report| self.send(.{ .usage = report });
+    self.announce(self.core.id, self.selection());
+    for (self.tree.all()) |each| {
         if (each.parent == null) continue;
         self.send(.{ .agent_start = wire.own(protocol.Agent, gpa, each.describe()) catch continue });
     }
@@ -2940,14 +2940,14 @@ fn replayEnded(self: *Loop, reply: Reply, id: []const u8) void {
 /// The file of the agent `id` of this tree. Null when the tree has no
 /// such file.
 fn endedAgentText(self: *Loop, arena: Allocator, id: []const u8) ?[]const u8 {
-    const tree = self.core.tree;
-    const dir = tree.session_dir orelse return null;
-    if (!std.mem.startsWith(u8, id, tree.id)) return null;
-    const rest = id[tree.id.len..];
+    const core = self.core;
+    const dir = core.session_dir orelse return null;
+    if (!std.mem.startsWith(u8, id, core.id)) return null;
+    const rest = id[core.id.len..];
     if (rest.len < 2 or rest[0] != '/') return null;
     const number = std.fmt.parseInt(u32, rest[1..], 10) catch return null;
     if (number == 0) return null;
-    const path = arena.print("{s}/agents/{d}.jsonl", .{ tree.id, number }) catch return null;
+    const path = arena.print("{s}/agents/{d}.jsonl", .{ core.id, number }) catch return null;
     return dir.readFileAlloc(self.core.io, path, arena, .unlimited) catch null;
 }
 
@@ -2962,37 +2962,37 @@ var test_abort: Latch = .{};
 
 test "the root takes no heap memory" {
     var root_agent: Node = .{ .loop = undefined, .session = null, .id = "", .abort = &test_abort };
-    var agents: Agents = undefined;
-    agents.init(testing.failing_allocator, &root_agent);
-    defer agents.deinit();
-    try testing.expectEqual(&root_agent, agents.all()[0]);
+    var tree: Tree = undefined;
+    tree.init(testing.failing_allocator, &root_agent);
+    defer tree.deinit();
+    try testing.expectEqual(&root_agent, tree.all()[0]);
 }
 
 test "agents keep the order that they started in when some are removed" {
     var nodes: [20]Node = @splat(.{ .loop = undefined, .session = null, .id = "", .abort = &test_abort });
-    var agents: Agents = undefined;
-    agents.init(testing.allocator, &nodes[0]);
-    defer agents.deinit();
-    for (nodes[1..]) |*node| try agents.add(node);
-    try testing.expectEqual(nodes.len, agents.all().len);
+    var tree: Tree = undefined;
+    tree.init(testing.allocator, &nodes[0]);
+    defer tree.deinit();
+    for (nodes[1..]) |*node| try tree.add(node);
+    try testing.expectEqual(nodes.len, tree.all().len);
 
-    agents.remove(&nodes[1]);
-    agents.remove(&nodes[19]);
-    agents.remove(&nodes[7]);
-    try testing.expectEqual(nodes.len - 3, agents.all().len);
-    try testing.expectEqual(&nodes[0], agents.all()[0]);
-    try testing.expectEqual(&nodes[2], agents.all()[1]);
-    try testing.expectEqual(&nodes[18], agents.all()[agents.all().len - 1]);
+    tree.remove(&nodes[1]);
+    tree.remove(&nodes[19]);
+    tree.remove(&nodes[7]);
+    try testing.expectEqual(nodes.len - 3, tree.all().len);
+    try testing.expectEqual(&nodes[0], tree.all()[0]);
+    try testing.expectEqual(&nodes[2], tree.all()[1]);
+    try testing.expectEqual(&nodes[18], tree.all()[tree.all().len - 1]);
 }
 
 test "a full inline list reports running out of memory" {
     var nodes: [9]Node = @splat(.{ .loop = undefined, .session = null, .id = "", .abort = &test_abort });
-    var agents: Agents = undefined;
-    agents.init(testing.failing_allocator, &nodes[0]);
-    defer agents.deinit();
-    for (nodes[1..8]) |*node| try agents.add(node);
-    try testing.expectError(error.OutOfMemory, agents.add(&nodes[8]));
-    try testing.expectEqual(8, agents.all().len);
+    var tree: Tree = undefined;
+    tree.init(testing.failing_allocator, &nodes[0]);
+    defer tree.deinit();
+    for (nodes[1..8]) |*node| try tree.add(node);
+    try testing.expectError(error.OutOfMemory, tree.add(&nodes[8]));
+    try testing.expectEqual(8, tree.all().len);
 }
 
 fn work(done: *std.Io.Event) void {

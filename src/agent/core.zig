@@ -31,7 +31,6 @@ const compaction = @import("../compaction.zig");
 const agents = @import("../agents.zig");
 const FileCache = @import("../FileCache.zig");
 const Place = @import("Place.zig");
-const Tree = @import("Tree.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
 pub const ClientSink = protocol.Sink(protocol.Message, .blocking);
@@ -76,8 +75,24 @@ pub const Core = struct {
     /// The sessions that run or can run, the root first. Guarded by
     /// `status_lock`.
     sessions: std.ArrayList(*Session) = .empty,
-    /// The agent tree.
-    tree: *Tree,
+    /// The root session.
+    root: Session = undefined,
+    /// The root agent's id, owned by `gpa`. A session file has this name
+    /// when the session is recorded.
+    id: []const u8,
+    /// Where the files of subagents go. Null when the session is not recorded.
+    session_dir: ?std.Io.Dir,
+    spill: ?tools.Context.Spill,
+    /// The id that the next subagent gets, unless a file holds it.
+    next_agent: std.atomic.Value(u32) = .init(1),
+    /// Per-model usage for this session. Guarded by `usage_lock` along with `last`.
+    used: models.Used = .{},
+    /// The last request that reported usage. Null until one did.
+    last: ?Last = null,
+    usage_lock: std.Io.Mutex = .init,
+    /// The directories, with those below them, that the user let agents cd to
+    /// for this session. Guarded by `status_lock`.
+    enterable: std.ArrayList([]const u8) = .empty,
     ends_alone: bool,
     on_ending: ?connection.Hangup,
     /// Set once the core should end: after a `stop`, or when the last
@@ -445,8 +460,6 @@ pub const Core = struct {
         const new_id = Journal.newId(io);
         const sid = try gpa.dupe(u8, if (options.session_id.len > 0) options.session_id else &new_id);
         errdefer gpa.free(sid);
-        const tree = try gpa.create(Tree);
-        errdefer gpa.destroy(tree);
         const place_cwd = try gpa.dupe(u8, options.cwd);
         errdefer gpa.free(place_cwd);
         var sessions: std.ArrayList(*Session) = try .initCapacity(gpa, 1);
@@ -472,7 +485,10 @@ pub const Core = struct {
             .models = options.models,
             .full_names = full_names,
             .own_names = full_names,
-            .tree = tree,
+            .id = sid,
+            .session_dir = options.session_dir,
+            .spill = options.spill,
+            .used = used,
             .ends_alone = options.ends_alone,
             .on_ending = options.on_ending,
             .restart = options.restart,
@@ -490,37 +506,29 @@ pub const Core = struct {
             .vars = options.vars,
             .caller = options.caller,
         };
-        tree.* = .{
+        self.root = .{
             .core = self,
             .id = sid,
-            .session_dir = options.session_dir,
-            .spill = options.spill,
-            .used = used,
-            .root = .{
-                .core = self,
-                .tree = tree,
-                .id = sid,
-                .place = &self.first_place,
-                .history = options.history.toMultiArrayList(),
-                .next_id = Session.nextId(options.history, options.journal),
-                .journal = options.journal,
-                .seen = .init(gpa, place_cwd),
-                .memory = .init(gpa),
-                .selection = if (options.model) |index| .{
-                    .model = @intCast(index),
-                    .level = models.clamp(&options.models[index], options.level),
-                    .wanted = options.level,
-                } else .{ .model = Selection.none, .level = options.level, .wanted = options.level },
-            },
+            .place = &self.first_place,
+            .history = options.history.toMultiArrayList(),
+            .next_id = Session.nextId(options.history, options.journal),
+            .journal = options.journal,
+            .seen = .init(gpa, place_cwd),
+            .memory = .init(gpa),
+            .selection = if (options.model) |index| .{
+                .model = @intCast(index),
+                .level = models.clamp(&options.models[index], options.level),
+                .wanted = options.level,
+            } else .{ .model = Selection.none, .level = options.level, .wanted = options.level },
         };
-        self.sessions.appendAssumeCapacity(&tree.root);
+        self.sessions.appendAssumeCapacity(&self.root);
         self.bindings.changed = .{ .ctx = self, .notify = rebound };
         if (self.vars) |vars| vars.changed = .{ .ctx = self, .notify = published };
         if (options.last_request) |last| {
             const total = last.usage.total();
             const index = models.indexOf(options.models, last.model);
-            tree.root.context_tokens = total;
-            tree.keepLast(last.model, last.usage, .{
+            self.root.context_tokens = total;
+            self.keepLast(last.model, last.usage, .{
                 .tokens = total,
                 .window = if (index) |at| options.models[at].context_window else 0,
             });
@@ -532,12 +540,138 @@ pub const Core = struct {
     /// the prompts they submit. No UI is attached yet.
     pub fn start(self: *Core) !void {
         errdefer self.stop();
-        self.loop_task = try self.io.concurrent(Loop.main, .{ self, &self.tree.root });
+        self.loop_task = try self.io.concurrent(Loop.main, .{ self, &self.root });
         if (self.jobs) |jobs| jobs.listen(.{ .ctx = self, .send = jobEnded });
     }
 
+    /// Whether the session is written to disk.
+    pub fn recorded(self: *const Core) bool {
+        return self.session_dir != null;
+    }
+
+    /// Whether the user let agents cd to `cwd` for this session.
+    pub fn mayEnter(self: *Core, cwd: []const u8) bool {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        for (self.enterable.items) |dir| if (Core.within(cwd, dir)) return true;
+        return false;
+    }
+
+    /// Lets agents cd to `cwd` and below it for this session.
+    pub fn allowEntering(self: *Core, cwd: []const u8) std.mem.Allocator.Error!void {
+        const owned = try self.gpa.dupe(u8, cwd);
+        errdefer self.gpa.free(owned);
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        try self.enterable.append(self.gpa, owned);
+    }
+
+    /// Whether `path` is `dir` or below it.
+    pub fn within(path: []const u8, dir: []const u8) bool {
+        const trimmed = std.mem.trimEnd(u8, dir, "/");
+        if (!std.mem.startsWith(u8, path, trimmed)) return false;
+        return path.len == trimmed.len or path[trimmed.len] == '/';
+    }
+
+    /// Keeps the last request. The caller holds `usage_lock`.
+    pub fn keepLast(self: *Core, model: []const u8, request: provider.Usage, context: ?ContextSize) void {
+        const name = self.gpa.dupe(u8, model) catch return;
+        const kept: ContextSize = context orelse if (self.last) |old|
+            .{ .tokens = old.context_tokens, .window = old.context_window }
+        else
+            .{ .tokens = 0, .window = 0 };
+        if (self.last) |old| self.gpa.free(old.model);
+        self.last = .{
+            .model = name,
+            .request = request,
+            .context_tokens = kept.tokens,
+            .context_window = kept.window,
+        };
+    }
+
+    /// Populates `status` with session usage priced at current model rates.
+    /// Callable from any task.
+    pub fn fillUsage(self: *Core, arena: std.mem.Allocator, status: *ui_status.Status) std.mem.Allocator.Error!void {
+        const entries = entries: {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            break :entries self.models;
+        };
+        self.usage_lock.lockUncancelable(self.io);
+        defer self.usage_lock.unlock(self.io);
+        status.usage = models.totalOf(self.used);
+        status.cost = .of(entries, self.used);
+        const list = try arena.alloc(ui_status.ModelUse, self.used.map.count());
+        for (list, self.used.map.keys(), self.used.map.values()) |*item, name, usage| {
+            const prices = if (models.indexOf(entries, name)) |index| entries[index].cost else null;
+            item.* = .{
+                .name = try arena.dupe(u8, name),
+                .usage = usage,
+                .cost = if (prices) |known| models.cost(known, usage) else null,
+            };
+        }
+        status.models = list;
+        const last = self.last orelse return;
+        if (last.context_window > 0) status.context = .{ .tokens = last.context_tokens, .window = last.context_window };
+    }
+
+    /// A report of the last request and of the session so far, from any
+    /// task. Null before the first request, or when memory runs out.
+    pub fn usageReport(self: *Core) ?protocol.UsageReport {
+        const entries = entries: {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            break :entries self.models;
+        };
+        self.usage_lock.lockUncancelable(self.io);
+        defer self.usage_lock.unlock(self.io);
+        const last = self.last orelse return null;
+        var report: protocol.UsageReport = .{
+            .model = self.gpa.dupe(u8, last.model) catch return null,
+            .request = last.request,
+            .session = models.cloneUsed(self.gpa, self.used) catch .{},
+            .cost = .of(entries, self.used),
+            .context_tokens = last.context_tokens,
+            .context_window = last.context_window,
+        };
+        if (report.session.map.count() != self.used.map.count()) {
+            (protocol.Message{ .usage = report }).deinit(self.gpa);
+            return null;
+        }
+        for (self.used.map.keys(), self.used.map.values()) |name, usage| {
+            const index = models.indexOf(entries, name) orelse continue;
+            const prices = entries[index].cost orelse continue;
+            const key = self.gpa.dupe(u8, name) catch break;
+            report.costs.map.put(self.gpa, key, models.cost(prices, usage)) catch {
+                self.gpa.free(key);
+                break;
+            };
+        } else return report;
+        (protocol.Message{ .usage = report }).deinit(self.gpa);
+        return null;
+    }
+
+    /// Adds request usage to the session's totals. Returns the report for
+    /// the UI. A null `context` keeps the last request's context size.
+    /// Callable from any task.
+    pub fn addUsage(
+        self: *Core,
+        name: []const u8,
+        usage: provider.Usage,
+        context: ?ContextSize,
+    ) ?protocol.UsageReport {
+        {
+            self.usage_lock.lockUncancelable(self.io);
+            defer self.usage_lock.unlock(self.io);
+            // ziglint-ignore: Z026
+            models.addUsed(self.gpa, &self.used, name, usage) catch {};
+            self.keepLast(name, usage, context);
+        }
+        return self.usageReport();
+    }
+
     pub fn readEarlier(self: *Core, arena: std.mem.Allocator) anyerror!?Journal.File {
-        const journal = self.tree.root.journal orelse return null;
+        const journal = self.root.journal orelse return null;
         return try Journal.read(arena, try journal.snapshot(arena));
     }
 
@@ -553,8 +687,8 @@ pub const Core = struct {
     /// The model and the level of the root session's next request. From
     /// any task.
     pub fn current(self: *Core) Current {
-        const now = self.chosen(&self.tree.root) orelse {
-            return .{ .model = "", .level = self.selectionOf(&self.tree.root).level, .reasons = false };
+        const now = self.chosen(&self.root) orelse {
+            return .{ .model = "", .level = self.selectionOf(&self.root).level, .reasons = false };
         };
         return .{
             .model = now.name,
@@ -567,7 +701,7 @@ pub const Core = struct {
     pub fn rootCwd(self: *Core, arena: std.mem.Allocator) std.mem.Allocator.Error![]const u8 {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
-        return arena.dupe(u8, self.tree.root.place.cwd);
+        return arena.dupe(u8, self.root.place.cwd);
     }
 
     pub const Chosen = struct { entry: *const models.Entry, name: []const u8, selection: Selection };
@@ -624,7 +758,7 @@ pub const Core = struct {
         const id = id: {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
-            const found = if (agent.len == 0) &self.tree.root else self.sessionWith(agent);
+            const found = if (agent.len == 0) &self.root else self.sessionWith(agent);
             const session = found orelse return error.UnknownAgent;
             _ = try self.pickFor(session, model, level);
             break :id self.gpa.dupe(u8, session.agentId()) catch return;
@@ -841,8 +975,12 @@ pub const Core = struct {
         self.bindings.changed = null;
         if (self.vars) |vars| vars.changed = null;
         actions.freeList(self.gpa, self.available);
-        self.tree.deinit();
-        self.gpa.destroy(self.tree);
+        self.root.deinit();
+        self.gpa.free(self.id);
+        models.freeUsed(self.gpa, &self.used);
+        if (self.last) |last| self.gpa.free(last.model);
+        for (self.enterable.items) |dir| self.gpa.free(dir);
+        self.enterable.deinit(self.gpa);
         std.debug.assert(self.places.items.len == 0);
         self.places.deinit(self.gpa);
         self.gpa.free(self.first_place.cwd);
@@ -1182,6 +1320,15 @@ pub const Core = struct {
 
     pub const ContextSize = struct { tokens: u64, window: u32 };
 
+    pub const Last = struct {
+        /// `provider/name`, which the core owns.
+        model: []const u8,
+        request: provider.Usage,
+        /// Context size of the root session and its model window.
+        context_tokens: u64,
+        context_window: u32,
+    };
+
     /// Starts the subagents that the `agent` tool asks for.
     pub fn spawner(self: *Core) tools.agent.Spawner {
         return .{ .ctx = self, .run = spawn };
@@ -1200,7 +1347,7 @@ pub const Core = struct {
     ) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const out_of_memory = "the subagent ran out of memory";
-        const caller = self.enterSessionOf(parent.agent_id orelse self.tree.id) orelse
+        const caller = self.enterSessionOf(parent.agent_id orelse self.id) orelse
             return tools.plainResult(arena, "not run: the agent does not run any more", true);
         const place = caller.place;
         defer self.leave(place);
@@ -1225,7 +1372,6 @@ pub const Core = struct {
             .agent = inherited,
             .selection = selection,
             .place = place,
-            .tree = caller.tree,
             .task = task,
         }) catch return tools.plainResult(arena, out_of_memory, true);
         // The loop can free a started session as soon as it answers.
@@ -1254,7 +1400,7 @@ pub const Core = struct {
     fn selectionFor(self: *Core, definition: *const agents.Definition) ?Selection {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
-        var selected = self.tree.root.selection;
+        var selected = self.root.selection;
         if (definition.model) |name| {
             const index = models.indexOf(self.models, name) orelse return null;
             if (!self.usable(&self.models[index])) return null;
@@ -1586,11 +1732,11 @@ test "a UI that attaches later gets the selection and the usage of the session" 
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    try harness.core.tree.fillUsage(arena_state.allocator(), &status);
+    try harness.core.fillUsage(arena_state.allocator(), &status);
     try testing.expectEqual(@as(u64, 7), status.usage.input);
 
     _ = try harness.setModel("plain");
-    try harness.core.choose(harness.core.tree.id, "narrow", .low);
+    try harness.core.choose(harness.core.id, "narrow", .low);
     try harness.log.waitFor(.selection, 2);
 
     try harness.send(.detach);
@@ -1679,7 +1825,7 @@ const Harness = struct {
     fn subscribeFrom(self: *Harness, sink: ClientSink) !void {
         const message: Request = .{
             .id = std.math.maxInt(protocol.RequestId),
-            .method = .{ .subscribe = try testing.allocator.dupe(u8, self.core.tree.id) },
+            .method = .{ .subscribe = try testing.allocator.dupe(u8, self.core.id) },
         };
         if (!(try self.link(sink)).requests().send(message)) {
             message.deinit(testing.allocator);
@@ -1772,7 +1918,7 @@ const Harness = struct {
 
     /// A prompt for the root agent.
     fn rootPrompt(self: *Harness, text: []const u8) !Request.Method {
-        const agent = try testing.allocator.dupe(u8, self.core.tree.id);
+        const agent = try testing.allocator.dupe(u8, self.core.id);
         errdefer testing.allocator.free(agent);
         return .{ .submit = .{ .agent = agent, .text = try testing.allocator.dupe(u8, text) } };
     }
@@ -1862,7 +2008,7 @@ const Harness = struct {
 
     /// Selects a model for the root session.
     fn setModel(self: *Harness, name: []const u8) !Answered {
-        const agent = try testing.allocator.dupe(u8, self.core.tree.id);
+        const agent = try testing.allocator.dupe(u8, self.core.id);
         errdefer testing.allocator.free(agent);
         return self.roundTrip(.{ .set_model = .{ .agent = agent, .model = try testing.allocator.dupe(u8, name) } });
     }
@@ -1870,20 +2016,20 @@ const Harness = struct {
     /// Selects a level for the root session.
     fn setThinking(self: *Harness, level: protocol.Level) !Answered {
         return self.roundTrip(
-            .{ .set_thinking = .{ .agent = try testing.allocator.dupe(u8, self.core.tree.id), .level = level } },
+            .{ .set_thinking = .{ .agent = try testing.allocator.dupe(u8, self.core.id), .level = level } },
         );
     }
 
     /// A request to interrupt the root agent.
     fn interruptRoot(self: *Harness) !Request.Method {
-        return .{ .interrupt = try testing.allocator.dupe(u8, self.core.tree.root.agentId()) };
+        return .{ .interrupt = try testing.allocator.dupe(u8, self.core.root.agentId()) };
     }
 
     /// Interrupts the core and waits until the abort reaches the running prompt.
     fn interrupt(self: *Harness) !void {
         // A run resets the abort after the submit's response, so wait for the loop to answer first.
         _ = try self.roundTrip(try self.interruptRoot());
-        if (!self.core.tree.root.abort.wait(
+        if (!self.core.root.abort.wait(
             testing.io,
             .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } },
         )) {
@@ -3126,7 +3272,7 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
     try harness.sendFrom(second.sink(), try harness.rootPrompt("second"));
     try second.waitForRunEnds(2);
     try testing.expectEqual(2, second.count(.text_delta));
-    try harness.sendFrom(second.sink(), .{ .unsubscribe = try testing.allocator.dupe(u8, harness.core.tree.id) });
+    try harness.sendFrom(second.sink(), .{ .unsubscribe = try testing.allocator.dupe(u8, harness.core.id) });
     try second.waitFor(.response, 6);
     try testing.expectEqual(0, second.count(.subscription_end));
 }
@@ -3317,7 +3463,7 @@ test "status returns live session info and state without attaching" {
     try harness.sendFrom(probe.sink(), .status);
     try probe.waitFor(.response, 1);
     const idle = probe.events.items[0].response.outcome.result.status;
-    try testing.expectEqualStrings(harness.core.tree.id, idle.id);
+    try testing.expectEqualStrings(harness.core.id, idle.id);
     try testing.expectEqualStrings("", idle.preview);
     try testing.expectEqual(null, idle.status.run);
     try testing.expectEqual(null, idle.status.blocked);
@@ -4495,7 +4641,7 @@ test "a core that ends alone ends once its only client disconnects, and its run 
     try testing.expect(!harness.core.ending.isSet());
     try harness.unlink(harness.log.sink());
     try harness.core.ending.waitTimeout(testing.io, ending_timeout);
-    try testing.expect(harness.core.tree.root.abort.isSet());
+    try testing.expect(harness.core.root.abort.isSet());
 }
 
 test "a core that ends alone runs while a second client is connected and ends when it disconnects" {
@@ -5027,7 +5173,7 @@ test "history entries keep journal record ids across compaction and resume" {
     }, options);
 
     try harness.run("first");
-    const root = &harness.core.tree.root;
+    const root = &harness.core.root;
     const first_user_id = root.history.items(.id)[0];
     const first_assistant_id = root.history.items(.id)[1];
     try testing.expect(first_assistant_id > first_user_id);
@@ -5093,7 +5239,7 @@ test "history entries keep journal record ids across compaction and resume" {
     defer resumed.deinit();
 
     try resumed.run("again");
-    const resumed_root = &resumed.core.tree.root;
+    const resumed_root = &resumed.core.root;
     try testing.expectEqualSlices(u32, compacted_ids, resumed_root.history.items(.id)[0..compacted_ids.len]);
     try testing.expect(resumed_root.history.items(.id)[compacted_ids.len] > compacted_ids[compacted_ids.len - 1]);
 
@@ -5123,7 +5269,7 @@ test "an interrupted compact action keeps the history" {
     try harness.log.waitForRunEnds(2);
     try testing.expect(hasNotice(&harness, "interrupted"));
     try testing.expect(!hasNotice(&harness, "compact"));
-    const used = harness.core.tree.usageReport().?;
+    const used = harness.core.usageReport().?;
     defer (protocol.Message{ .usage = used }).deinit(testing.allocator);
     try testing.expectEqual(@as(u64, 10), used.request.input);
     try testing.expectEqual(@as(u64, 4), used.request.output);
@@ -5668,7 +5814,7 @@ test "a UI cd moves the root agent and changes the header of a session with no f
 
     try testing.expectEqual(.invalid, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, "nope") }));
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, "../other") }));
-    try testing.expectEqualStrings(other, harness.core.tree.root.place.cwd);
+    try testing.expectEqualStrings(other, harness.core.root.place.cwd);
     harness.log.collect();
     for (harness.log.events.items) |event| {
         if (event == .session and std.mem.eql(u8, event.session.cwd, other)) break;
@@ -5889,8 +6035,8 @@ test "an unrecorded root has a session id" {
     try harness.initOptions(&.{.{ .text = &.{"one"} }}, options);
     defer harness.deinit();
 
-    try testing.expectEqual(Journal.id_len, harness.core.tree.id.len);
-    try testing.expectEqualStrings(harness.core.tree.id, harness.core.tree.root.id);
+    try testing.expectEqual(Journal.id_len, harness.core.id.len);
+    try testing.expectEqualStrings(harness.core.id, harness.core.root.id);
 
     try testing.expectEqual(.ok, try harness.roundTrip(try harness.rootPrompt("hello")));
     try harness.log.waitForRunEnds(1);
@@ -5947,7 +6093,7 @@ test "run_action invokes core and custom extension actions by name" {
 
     // run_action invokes it with args_json.
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
-        .agent = try testing.allocator.dupe(u8, harness.core.tree.id),
+        .agent = try testing.allocator.dupe(u8, harness.core.id),
         .name = try testing.allocator.dupe(u8, "custom.greet"),
         .args = .{ .text = try testing.allocator.dupe(u8, "{\"who\":\"world\"}") },
     } }));
@@ -5955,7 +6101,7 @@ test "run_action invokes core and custom extension actions by name" {
 
     // Unknown action fails with unknown_action.
     try testing.expectEqual(.unknown_action, try harness.roundTrip(.{ .run_action = .{
-        .agent = try testing.allocator.dupe(u8, harness.core.tree.id),
+        .agent = try testing.allocator.dupe(u8, harness.core.id),
         .name = try testing.allocator.dupe(u8, "nope"),
     } }));
 
@@ -6080,14 +6226,14 @@ test "confirm outlasts the root's stop, returns false when abandoned and waits f
     var answer: ?bool = null;
     var task = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
     try harness.log.waitFor(.dialog_open, 1);
-    harness.core.tree.root.abort.set(testing.io);
+    harness.core.root.abort.set(testing.io);
     const first = lastDialog(&harness.log);
     const allowed: dialogs.Reply = .{ .id = first, .answer = .{ .confirm = true } };
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = allowed }));
     task.await(testing.io);
     try testing.expectEqual(true, answer.?);
     try harness.log.waitFor(.dialog_close, 1);
-    harness.core.tree.root.abort.reset();
+    harness.core.root.abort.reset();
 
     var gone: Latch = .{};
     var abandoned = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, &gone });
@@ -6320,7 +6466,7 @@ test "an interrupt during the tool_call hooks answers the call without running i
         .{ .calls = &.{toolCall("call-1", "echo", "{}")}, .finish = .tool_calls },
     }, options);
     defer harness.deinit();
-    held.abort = &harness.core.tree.root.abort;
+    held.abort = &harness.core.root.abort;
 
     try harness.submit("go");
     try held.entered.wait(testing.io);
@@ -7618,7 +7764,7 @@ test "each agent holds the state of its own run" {
     try testing.expect(child.running);
     try testing.expect(child.started);
     try testing.expectEqualStrings("half", child.streamed());
-    const root = harness.inspect(harness.core.tree.root.agentId());
+    const root = harness.inspect(harness.core.root.agentId());
     try testing.expect(!root.running);
     try testing.expect(!root.started);
     try testing.expectEqualStrings("", root.streamed());
@@ -7654,7 +7800,7 @@ test "an interrupt ends the run of any agent and leaves the agents below it runn
         }, options);
         defer harness.deinit();
         kinds.spawner = harness.core.spawner();
-        const id = target orelse harness.core.tree.root.agentId();
+        const id = target orelse harness.core.root.agentId();
 
         try harness.submit("go");
         try harness.script.waitForCount(5);
@@ -7901,7 +8047,7 @@ test "allocation failure during a run leaks nothing" {
 
         const prompt = gpa.dupe(u8, "go") catch continue;
         // The loop never starts, so the root session stays with the core.
-        const root = &core.tree.root;
+        const root = &core.root;
         root.out = log.sink();
         root.addPrompt(prompt, 0) catch continue;
         driveRun(root) catch |err| {
@@ -8383,7 +8529,7 @@ test "replaceModels keeps selection by full name and notifies UI of selectable m
     try testing.expectEqualStrings("fake/b", names[2]);
     try testing.expectEqualStrings("fake/b", harness.core.current().model);
     try testing.expectEqual(models.Level.high, harness.core.current().level);
-    try testing.expectError(error.UnknownModel, harness.core.choose(harness.core.tree.id, "later", null));
+    try testing.expectError(error.UnknownModel, harness.core.choose(harness.core.id, "later", null));
 
     try harness.run("go");
     try testing.expectEqualStrings("b", harness.request(0).model);
@@ -8403,7 +8549,7 @@ test "core without a model refuses work until models arrive" {
     try testing.expectEqualStrings("", harness.core.current().model);
     try testing.expectEqual(.no_model, try harness.roundTrip(try harness.rootPrompt("go")));
     try testing.expectEqual(.no_model, try harness.setThinking(.high));
-    try testing.expectError(error.NoModel, harness.core.choose(harness.core.tree.id, null, .high));
+    try testing.expectError(error.NoModel, harness.core.choose(harness.core.id, null, .high));
     try testing.expect(!harness.core.trigger(actions.compact.name));
 
     try replaceWith(arena, harness.core, &catalog_models, "fake/b");
@@ -8924,19 +9070,19 @@ test "external model choice notifies UI and applies to next request" {
     try harness.initModels(&.{.{ .text = &.{"a"} }}, &choices, .high);
     defer harness.deinit();
 
-    try harness.core.choose(harness.core.tree.id, "narrow", null);
+    try harness.core.choose(harness.core.id, "narrow", null);
     // Seen at once by the one that chose.
     try testing.expectEqualStrings("fake/narrow", harness.core.current().model);
     try testing.expectEqual(models.Level.medium, harness.core.current().level);
     try harness.log.waitFor(.selection, 1);
     try expectSelection(&harness, "fake/narrow", .medium);
 
-    try harness.core.choose(harness.core.tree.id, null, .low);
+    try harness.core.choose(harness.core.id, null, .low);
     try harness.log.waitFor(.selection, 2);
     try expectSelection(&harness, "fake/narrow", .low);
 
-    try testing.expectError(error.UnknownModel, harness.core.choose(harness.core.tree.id, "nope", null));
-    try testing.expectError(error.ProviderUnavailable, harness.core.choose(harness.core.tree.id, "away", null));
+    try testing.expectError(error.UnknownModel, harness.core.choose(harness.core.id, "nope", null));
+    try testing.expectError(error.ProviderUnavailable, harness.core.choose(harness.core.id, "away", null));
     try testing.expectEqualStrings("fake/narrow", harness.core.current().model);
 
     try harness.run("go");
@@ -9025,7 +9171,7 @@ test "each request reports its usage, what each model used in the session and it
     try testing.expectApproxEqAbs(@as(f64, 0.00622), reports[2].costs.map.get("fake/priced").?, 1e-12);
 
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    try harness.core.tree.fillUsage(arena, &status);
+    try harness.core.fillUsage(arena, &status);
     try testing.expectEqual(provider.Usage{ .input = 1210, .output = 155, .cache_read = 2250 }, status.usage);
     // 1210 * 2 + 155 * 10 + 2250 * 1 per million tokens.
     try testing.expectApproxEqAbs(@as(f64, 0.00622), status.cost.usd, 1e-12);
@@ -9121,7 +9267,7 @@ test "a model without a price leaves its use out of the cost until it has a pric
     try harness.run("go");
 
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    try harness.core.tree.fillUsage(arena, &status);
+    try harness.core.fillUsage(arena, &status);
     try testing.expectEqual(models.Spent{ .unpriced = 1 }, status.cost);
     try testing.expectEqual(null, status.models[0].cost);
     try testing.expectEqual(null, status.context);
@@ -9130,7 +9276,7 @@ test "a model without a price leaves its use out of the cost until it has a pric
     priced.cost = .{ .input = 1000, .output = 1000 };
     try replaceWith(arena, harness.core, try arena.dupe(models.Entry, &.{priced}), "");
     try harness.log.waitFor(.models, 1);
-    try harness.core.tree.fillUsage(arena, &status);
+    try harness.core.fillUsage(arena, &status);
     try testing.expectApproxEqAbs(@as(f64, 0.009), status.cost.usd, 1e-12);
     try testing.expectEqual(0, status.cost.unpriced);
     try harness.log.waitFor(.usage, 2);
@@ -9270,7 +9416,7 @@ test "the run hooks fire for each agent's run and name its agent" {
 
     try testing.expectEqual(1, runs.count("start s/1;"));
     try testing.expectEqual(1, runs.count("end s/1;"));
-    const root = harness.core.tree.id;
+    const root = harness.core.id;
     try testing.expectEqual(2, runs.count(try arena.print("start {s};", .{root})));
     try testing.expectEqual(2, runs.count(try arena.print("end {s};", .{root})));
 }
@@ -9557,7 +9703,7 @@ test "before_run_end hooks continue any agent's run a limited number of times in
         try harness.initOptions(case.steps, options);
         defer harness.deinit();
         kinds.spawner = harness.core.spawner();
-        continuer.agent = case.agent orelse harness.core.tree.root.agentId();
+        continuer.agent = case.agent orelse harness.core.root.agentId();
 
         try harness.submit("go");
         if (case.agent != null) try harness.log.waitFor(.agent_end, 1);
@@ -9615,7 +9761,7 @@ test "a new run of any agent resets how often before_run_end hooks continued it"
         try harness.initOptions(case.steps, options);
         defer harness.deinit();
         kinds.spawner = harness.core.spawner();
-        continuer.agent = case.agent orelse harness.core.tree.root.agentId();
+        continuer.agent = case.agent orelse harness.core.root.agentId();
 
         try harness.submit("go");
         try harness.log.waitFor(.notice, 1);
@@ -10437,7 +10583,7 @@ test "compaction retries transient provider failures" {
     try harness.run("first prompt with enough content to exceed keep_recent");
     try harness.run("second prompt");
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
-        .agent = try testing.allocator.dupe(u8, harness.core.tree.id),
+        .agent = try testing.allocator.dupe(u8, harness.core.id),
         .name = try testing.allocator.dupe(u8, actions.compact.name),
         .args = .{ .text = try testing.allocator.dupe(u8, "") },
     } }));
@@ -10638,25 +10784,25 @@ test "attach accept lists filter tool bodies per connection on live messages and
     accept_a[1] = try testing.allocator.dupe(u8, "image/*");
     try testing.expect(link_a.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = accept_a } } }));
     try testing.expect(
-        link_a.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.tree.id) } }),
+        link_a.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) } }),
     );
     try log_a.waitFor(.replay_end, 1);
 
     try testing.expect(link_b.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
-        link_b.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.tree.id) } }),
+        link_b.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) } }),
     );
     try log_b.waitFor(.replay_end, 1);
 
     try testing.expect(
-        link_c.requests().send(.{ .id = 0, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.tree.id) } }),
+        link_c.requests().send(.{ .id = 0, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) } }),
     );
     try log_c.waitFor(.replay_end, 1);
 
     try testing.expect(link_a.requests().send(.{
         .id = 2,
         .method = .{ .submit = .{
-            .agent = try testing.allocator.dupe(u8, core.tree.id),
+            .agent = try testing.allocator.dupe(u8, core.id),
             .text = try testing.allocator.dupe(u8, "go"),
         } },
     }));
@@ -10713,7 +10859,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
     accept_ra[1] = try testing.allocator.dupe(u8, "image/*");
     try testing.expect(link_ra.requests().send(.{ .id = 0, .method = .{ .attach = .{ .accept = accept_ra } } }));
     try testing.expect(
-        link_ra.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.tree.id) } }),
+        link_ra.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) } }),
     );
     try replay_a.waitFor(.replay_end, 1);
     replay_a.collect();
@@ -10730,7 +10876,7 @@ test "attach accept lists filter tool bodies per connection on live messages and
     const link_rc = try core.connect(replay_c.sink(), null);
     defer link_rc.close();
     try testing.expect(
-        link_rc.requests().send(.{ .id = 0, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.tree.id) } }),
+        link_rc.requests().send(.{ .id = 0, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) } }),
     );
     try replay_c.waitFor(.replay_end, 1);
     replay_c.collect();

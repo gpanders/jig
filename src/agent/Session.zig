@@ -25,7 +25,6 @@ const Message = provider.Message;
 const ToolCall = provider.ToolCall;
 const Core = @import("core.zig").Core;
 const Place = @import("Place.zig");
-const Tree = @import("Tree.zig");
 const Run = @import("Run.zig");
 const Latch = @import("../Latch.zig");
 const dialogs = @import("../ui/dialog.zig");
@@ -99,8 +98,6 @@ memory: std.heap.ArenaAllocator,
 place: *Place,
 /// The places that a cd left, which the session uses until it ends.
 left: std.ArrayList(*Place) = .empty,
-/// The tree of the session's agent.
-tree: *Tree,
 
 pub const Options = struct {
     /// The id of the agent whose call starts the session. Null when the
@@ -116,8 +113,6 @@ pub const Options = struct {
     selection: Core.Selection,
     /// The place of the caller's session.
     place: *Place,
-    /// The tree of the caller's session.
-    tree: *Tree,
     /// The first prompt.
     task: []const u8,
 };
@@ -138,7 +133,6 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
         .seen = .init(gpa, options.place.cwd),
         .memory = .init(gpa),
         .place = options.place,
-        .tree = options.tree,
     };
     errdefer self.deinit();
     const memory = self.memory.allocator();
@@ -207,24 +201,24 @@ pub fn useFile(self: *Session, file: ?*Journal) void {
 /// those of a resumed session's subagents.
 fn assignId(self: *Session) error{OutOfMemory}!void {
     self.number = self.record();
-    self.id = try self.memory.allocator().print("{s}/{d}", .{ self.tree.id, self.number });
+    self.id = try self.memory.allocator().print("{s}/{d}", .{ self.core.id, self.number });
 }
 
 /// Takes the next id and records the session in a file under it when the
 /// session is recorded. Returns the id.
 fn record(self: *Session) u32 {
     const core = self.core;
-    var id = self.tree.next_agent.fetchAdd(1, .monotonic);
-    const dir = self.tree.session_dir orelse return id;
+    var id = self.core.next_agent.fetchAdd(1, .monotonic);
+    const dir = self.core.session_dir orelse return id;
     const failed = "cannot write the session file of a subagent; its run is not recorded";
     const file = core.gpa.create(Journal) catch {
         core.sendNotice(.err, failed);
         return id;
     };
     for (0..max_taken_ids) |_| {
-        file.createAgent(core.io, dir, self.tree.id, id, self.place.cwd) catch |err| switch (err) {
+        file.createAgent(core.io, dir, self.core.id, id, self.place.cwd) catch |err| switch (err) {
             error.PathAlreadyExists => {
-                id = self.tree.next_agent.fetchAdd(1, .monotonic);
+                id = self.core.next_agent.fetchAdd(1, .monotonic);
                 continue;
             },
             else => break,
@@ -267,7 +261,7 @@ pub fn bareId(id: []const u8) []const u8 {
 /// The id of the agent that started this one. Null for the root.
 pub fn parentId(self: *const Session) ?[]const u8 {
     if (self.isRoot()) return null;
-    return self.caller orelse self.tree.id;
+    return self.caller orelse self.core.id;
 }
 
 /// The metadata of the session's hooks and calls, with the model it uses now.
@@ -279,7 +273,7 @@ pub fn metadata(self: *Session) tools.Context.Metadata {
 /// The metadata of the session's hooks and calls with `model`.
 fn metadataWith(self: *const Session, model: ?Core.Writer) tools.Context.Metadata {
     var run: tools.Context.Metadata = .{
-        .session = if (self.tree.recorded()) self.tree.id else null,
+        .session = if (self.core.recorded()) self.core.id else null,
         .cwd = self.place.cwd,
         .agent = self.agentDefinition(),
         .agent_id = self.agentId(),
@@ -800,7 +794,7 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
             .tools = ctx.prompt.tools,
             .model = now.entry,
             .level = now.selection.level,
-            .session_id = self.tree.id,
+            .session_id = self.core.id,
         },
         stream.sink(),
         &self.abort,
@@ -1058,7 +1052,7 @@ fn callContext(
         .output = if (hidden) null else core.outputSender(),
         .nested = if (hidden or self.quiet) null else self.nestedReporter(),
         .lua = core.lua,
-        .spill = self.tree.spill,
+        .spill = self.core.spill,
         .metadata = run,
     };
 }
@@ -1122,12 +1116,12 @@ pub fn moveTo(self: *Session, cwd: []const u8) !void {
 /// outside its working directory, asks the user.
 fn mayEnter(self: *Session, cwd: []const u8) !bool {
     const limits = self.place.sandbox orelse return true;
-    if (Tree.within(cwd, self.place.cwd)) return true;
+    if (Core.within(cwd, self.place.cwd)) return true;
     var scratch: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer scratch.deinit();
     const arena = scratch.allocator();
     if (limits.permits(arena, self.core.io, .write, cwd) catch false) return true;
-    if (self.tree.mayEnter(cwd)) return true;
+    if (self.core.mayEnter(cwd)) return true;
     const title = try arena.print("Let the agent work in {s}, where it may not write?", .{cwd});
     const items: []const dialogs.Item = &.{
         .{ .label = "Yes" },
@@ -1135,7 +1129,7 @@ fn mayEnter(self: *Session, cwd: []const u8) !bool {
         .{ .label = "No" },
     };
     const choice = self.core.chooseItem(title, items, &.{&self.abort}) orelse return false;
-    if (choice == 1) try self.tree.allowEntering(cwd);
+    if (choice == 1) try self.core.allowEntering(cwd);
     return choice < 2;
 }
 
@@ -1513,7 +1507,7 @@ fn reportUsage(
         .{ .tokens = context_tokens, .window = model.context_window }
     else
         null;
-    if (self.tree.addUsage(name, usage, context)) |found| self.send(.{ .usage = found });
+    if (self.core.addUsage(name, usage, context)) |found| self.send(.{ .usage = found });
 }
 
 /// Summarizes the older history and keeps the summary in `context` for
@@ -1573,7 +1567,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
                 .tools = prompt.tools,
                 .model = writer.entry,
                 .level = writer.level,
-                .session_id = self.tree.id,
+                .session_id = self.core.id,
             },
             summary.sink(),
             &self.abort,
@@ -1968,7 +1962,7 @@ pub const Stream = struct {
         const core = session.core;
         const ctx: tools.RenderContext = .{
             .cwd = session.place.cwd,
-            .session = if (session.tree.recorded()) session.tree.id else null,
+            .session = if (session.core.recorded()) session.core.id else null,
             .tools = .{ .registry = core.registry, .ctx = session, .allows = Session.allows },
         };
         const rendered = try core.registry.renderCall(arena, ctx, name, args_json) orelse return .nothing;
@@ -2035,7 +2029,6 @@ test "onState replaces an earlier state without leaking it" {
         .selection = undefined,
         .memory = undefined,
         .place = undefined,
-        .tree = undefined,
     };
     defer session.seen.deinit();
     var stream: Stream = .{
