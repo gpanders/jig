@@ -919,9 +919,13 @@ const Job = struct {
         const jobs = self.jobs;
         const io = jobs.io;
         const owned_text = if (outcome.text.len > 0) jobs.gpa.dupe(u8, outcome.text) catch "" else "";
+        var event_arena: std.heap.ArenaAllocator = .init(jobs.gpa);
+        defer event_arena.deinit();
         var listener: ?Jobs.Ended = null;
         var seconds: f64 = 0;
         var final_status: Jobs.Status = undefined;
+        var inline_text: []const u8 = owned_text;
+        var truncated = false;
         {
             jobs.mutex.lockUncancelable(io);
             defer jobs.mutex.unlock(io);
@@ -929,6 +933,12 @@ const Job = struct {
             if (listener != null) {
                 jobs.sending += 1;
                 self.notifying = true;
+                if (owned_text.len == 0 and self.kept.items.len > 0) {
+                    const trimmed = std.mem.trim(u8, self.kept.items, &std.ascii.whitespace);
+                    const cap = @min(trimmed.len, max_event_result + 1);
+                    inline_text = event_arena.allocator().dupe(u8, trimmed[0..cap]) catch "";
+                    truncated = self.total > self.kept.items.len;
+                }
             }
             self.ended = self.started.untilNow(io, .awake);
             final_status = if (self.stopping) .stopped else outcome.status;
@@ -939,8 +949,6 @@ const Job = struct {
             seconds = @as(f64, @floatFromInt(self.ended.?.nanoseconds)) / std.time.ns_per_s;
         }
         const ended = listener orelse return;
-        var event_arena: std.heap.ArenaAllocator = .init(jobs.gpa);
-        defer event_arena.deinit();
         const text = formatEvent(
             event_arena.allocator(),
             self.id,
@@ -948,7 +956,8 @@ const Job = struct {
             self.label,
             final_status,
             seconds,
-            owned_text,
+            inline_text,
+            truncated,
             outcome.incomplete,
             outcome.command_event,
             outcome.event_header,
@@ -1013,31 +1022,31 @@ fn formatEvent(
     status: Jobs.Status,
     seconds: f64,
     result_text: []const u8,
+    truncated: bool,
     incomplete: bool,
     command_event: bool,
     event_header: ?[]const u8,
 ) []const u8 {
-    if (command_event) {
-        var line_buffer: [256]u8 = undefined;
-        const line = describe(&line_buffer, id, label, status, seconds);
-        if (!incomplete) return arena.dupe(u8, line) catch "";
-        return arena.print("{s}{s}", .{ line, Jobs.incomplete_note }) catch "";
-    }
     var header_buf: [256]u8 = undefined;
-    const verb = switch (status) {
-        .completed => "completed",
-        .failed => "failed",
-        .stopped => "was stopped",
-        .exited, .signal => "ended",
+    const header = if (command_event) hdr: {
+        const line = describe(&header_buf, id, label, status, seconds);
+        break :hdr if (incomplete) arena.print("{s}{s}", .{ line, Jobs.incomplete_note }) catch line else line;
+    } else event_header orelse blk: {
+        const verb = switch (status) {
+            .completed => "completed",
+            .failed => "failed",
+            .stopped => "was stopped",
+            .exited, .signal => "ended",
+        };
+        break :blk std.mem.print(
+            &header_buf,
+            "job {d} ({s}) {s} after {d:.1}s",
+            .{ id, tool, verb, seconds },
+        ) catch "job ended";
     };
-    const header = event_header orelse (std.mem.print(
-        &header_buf,
-        "job {d} ({s}) {s} after {d:.1}s",
-        .{ id, tool, verb, seconds },
-    ) catch "job ended");
     const trimmed = std.mem.trim(u8, result_text, &std.ascii.whitespace);
     if (trimmed.len == 0) return arena.dupe(u8, header) catch "";
-    if (trimmed.len <= max_event_result) {
+    if (!truncated and trimmed.len <= max_event_result) {
         return arena.print("{s}\n\n{s}", .{ header, trimmed }) catch "";
     }
     const cut = content.cut(trimmed, max_event_result);

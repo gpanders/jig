@@ -2349,3 +2349,65 @@ test "bash renderCall emits a bash code part and keeps cwd and background notes 
     try testing.expectEqualStrings("in sub  in the background", notes.text);
     try testing.expectEqual(tools.content.Role.muted, notes.runs[0].style.role);
 }
+
+test "background bash end events include short output inline and truncate long output" {
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    const Capture = struct {
+        lock: std.Io.Mutex = .init,
+        done: std.Io.Event = .unset,
+        lines: std.ArrayList([]const u8) = .empty,
+        expected: usize = 0,
+
+        const Self = @This();
+
+        fn send(ctx: *anyopaque, _: []const u8, _: []const u8, _: u32, text: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.lock.lockUncancelable(testing.io);
+            defer self.lock.unlock(testing.io);
+            // ziglint-ignore: Z026
+            self.lines.append(testing.allocator, testing.allocator.dupe(u8, text) catch return) catch {};
+            if (self.lines.items.len >= self.expected) self.done.set(testing.io);
+        }
+    };
+    var cap: Capture = .{ .expected = 2 };
+    defer {
+        for (cap.lines.items) |line| testing.allocator.free(line);
+        cap.lines.deinit(testing.allocator);
+    }
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    jobs.listen(.{ .ctx = &cap, .send = Capture.send });
+    dir.jobs = &jobs;
+
+    _ = dir.call("bash", .{ .command = "echo short-bash-output", .cwd = dir.root, .background = true });
+    _ = dir.call(
+        "bash",
+        .{ .command = "head -c 3000 /dev/zero | tr '\\0' z", .cwd = dir.root, .background = true },
+    );
+    cap.done.waitUncancelable(testing.io);
+
+    var saw_short = false;
+    var saw_long = false;
+    for (cap.lines.items) |line| {
+        if (std.mem.find(u8, line, "job 1 (`echo short-bash-output`) ended with exit code 0") != null) {
+            saw_short = true;
+            try testing.expect(std.mem.endsWith(u8, line, "\n\nshort-bash-output"));
+            try testing.expect(std.mem.find(u8, line, "output truncated") == null);
+        }
+        if (std.mem.find(u8, line, "job 2 (") != null) {
+            saw_long = true;
+            try testing.expect(
+                std.mem.endsWith(u8, line, "\n\n[output truncated; use job output to read the rest]"),
+            );
+            try testing.expect(line.len < 2400);
+        }
+    }
+    try testing.expect(saw_short);
+    try testing.expect(saw_long);
+
+    // Full output of job 2 is still readable via `job output`.
+    const full = dir.call("job", .{ .action = "output", .id = 2 });
+    try testing.expect(!full.is_error);
+    try testing.expectEqual(@as(usize, 3000), std.mem.countScalar(u8, full.text, 'z'));
+}
