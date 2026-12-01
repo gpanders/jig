@@ -376,6 +376,8 @@ pub const Tui = struct {
     session: ?protocol.Session = null,
     /// The user's home directory, which shortens the paths that the TUI shows.
     home: ?[]const u8 = null,
+    /// Optional XDG_DATA_HOME directory used for default grammar lookup.
+    data_home: ?[]const u8 = null,
     /// Arena owning `view.look` strings.
     look_arena: std.heap.ArenaAllocator,
     /// Arena owning `options` strings and slices.
@@ -471,13 +473,52 @@ pub const Tui = struct {
     fn initLanguages(gpa: std.mem.Allocator, io: std.Io) std.mem.Allocator.Error!syntax.Languages {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
+        const arena = arena_state.allocator();
         var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
         if (std.process.executablePath(io, &exe_buf)) |len| {
-            if (try syntax.Languages.defaultDir(arena_state.allocator(), io, exe_buf[0..len])) |dir| {
+            if (try syntax.Languages.defaultDir(arena, io, exe_buf[0..len])) |dir| {
                 return syntax.Languages.init(gpa, io, &.{dir});
             }
         } else |_| {}
         return syntax.Languages.init(gpa, io, &.{});
+    }
+
+    fn reloadLanguages(self: *Tui, configured: []const []const u8) std.mem.Allocator.Error!void {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var dirs: std.ArrayList([]const u8) = .empty;
+        if (configured.len > 0) {
+            for (configured) |raw| {
+                if (std.mem.startsWith(u8, raw, "~/")) {
+                    if (self.home) |home| {
+                        try dirs.append(arena, try std.Io.Dir.path.join(arena, &.{ home, raw[2..] }));
+                        continue;
+                    }
+                }
+                try dirs.append(arena, raw);
+            }
+        } else if (self.data_home) |data_home| {
+            if (data_home.len > 0) {
+                try dirs.append(arena, try std.Io.Dir.path.join(arena, &.{ data_home, "jig", "grammars" }));
+            }
+        } else if (self.home) |home| {
+            try dirs.append(arena, try std.Io.Dir.path.join(arena, &.{ home, ".local", "share", "jig", "grammars" }));
+        }
+
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.process.executablePath(self.io, &exe_buf)) |len| {
+            if (try syntax.Languages.defaultDir(arena, self.io, exe_buf[0..len])) |dir| {
+                try dirs.append(arena, dir);
+            }
+        } else |_| {}
+
+        if (self.languages.sameDirs(dirs.items)) return;
+        const next = try syntax.Languages.init(self.gpa, self.io, dirs.items);
+        self.languages.deinit();
+        self.languages = next;
+        self.transcript.languages = &self.languages;
     }
 
     pub const Outcome = enum {
@@ -550,6 +591,8 @@ pub const Tui = struct {
         self.vx = try vaxis.init(self.io, self.gpa, env_map, .{});
         errdefer self.vx.deinit(self.gpa, self.tty.writer());
         self.home = env_map.get("HOME");
+        self.data_home = env_map.get("XDG_DATA_HOME");
+        try self.reloadLanguages(self.options.syntax.grammars);
 
         self.loop.tty = &self.tty;
         self.loop.vaxis = &self.vx;
@@ -1211,6 +1254,22 @@ pub const Tui = struct {
             protocol.ui_content.mime_code,
             protocol.ui_content.mime_diff,
             protocol.ui_content.mime_segments,
+            "text/*",
+            "application/json",
+            "application/javascript",
+            "application/x-javascript",
+            "application/ecmascript",
+            "application/x-sh",
+            "application/x-shellscript",
+            "application/x-lua",
+            "application/x-python",
+            "application/x-ruby",
+            "application/typescript",
+            "application/yaml",
+            "application/x-yaml",
+            "application/toml",
+            "application/xml",
+            "application/sql",
         };
         const accept = try self.gpa.alloc([]const u8, tui_accept.len);
         var built_accept: usize = 0;
@@ -1673,6 +1732,7 @@ pub const Tui = struct {
         if (options.thinking != self.options.thinking) self.transcript.setThinking(options.thinking);
         if (options.tools != self.options.tools) self.transcript.setTools(options.tools);
         if (options.timestamps != self.options.timestamps) self.view.timestamps = options.timestamps;
+        try self.reloadLanguages(options.syntax.grammars);
         self.options = options;
         self.options_arena.deinit();
         self.options_arena = next_arena;
@@ -5394,4 +5454,30 @@ test "mouse click after stream_discard before redraw skips stale frame surface" 
     try testing.expectEqual(0, tui.transcript.items.items.len);
 
     _ = try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .release } });
+}
+
+test "useOptions updates syntax styles and reloads grammar directories" {
+    if (!syntax.enabled) return error.SkipZigTest;
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const json = try std.json.Stringify.valueAlloc(arena, .{
+        .syntax = .{
+            .grammars = &.{helpers.grammars_dir},
+            .styles = .{ .keyword = .{ .fg = 1, .bold = true } },
+        },
+    }, .{});
+    try tui.useOptions(json);
+
+    const kw = tui.view.theme.syntaxStyle(.keyword);
+    try testing.expectEqual(vaxis.Color{ .index = 1 }, kw.fg);
+    try testing.expect(kw.bold);
+    const ranges = try tui.languages.highlight(arena, "lua", "return 1");
+    try testing.expect(ranges.len > 0);
 }

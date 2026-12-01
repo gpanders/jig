@@ -12,6 +12,7 @@
 ---@field timestamps boolean Whether each prompt, reply and tool call shows its time at the right edge. Defaults to `false`.
 ---@field footer jig.Segment[][]? Rows below the editor. Defaults to template rows for directory, usage, and model. Strings expand `$var` and conditional `(...)` groups.
 ---@field editor jig.ui.TuiEditor? Editor borders. Defaults to template rows for activity and action hints. Strings expand `$var` and conditional `(...)` groups.
+---@field syntax jig.ui.TuiSyntax Syntax highlighting grammar directories and token styles.
 
 ---@class jig.ui.TuiMarks Gutter marks, each one cell wide. Each mark uses its kind's default color unless `role` is set. Only `running` animates a spinner.
 ---@field user jig.Span User prompt.
@@ -28,6 +29,27 @@
 ---@class jig.ui.TuiCursor Editor cursor.
 ---@field style "block"|"beam"|"underline"
 ---@field blink boolean
+
+---@class jig.ui.TuiSyntax Syntax highlighting options.
+---@field grammars string[] Grammar directories searched before installed defaults. Empty uses `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig/grammars`).
+---@field styles jig.ui.TuiSyntaxStyles Token styles by highlight category.
+
+---@class jig.ui.TuiSyntaxStyles Token styles by highlight category.
+---@field keyword jig.ui.TuiSyntaxStyle
+---@field string jig.ui.TuiSyntaxStyle
+---@field comment jig.ui.TuiSyntaxStyle
+---@field number jig.ui.TuiSyntaxStyle
+---@field type jig.ui.TuiSyntaxStyle
+---@field function jig.ui.TuiSyntaxStyle
+---@field operator jig.ui.TuiSyntaxStyle
+---@field punctuation jig.ui.TuiSyntaxStyle
+
+---@class jig.ui.TuiSyntaxStyle Terminal style for one syntax token category.
+---@field fg integer|string? Palette color index `0` to `255` or `#rrggbb` hex string.
+---@field bg integer|string? Palette color index `0` to `255` or `#rrggbb` hex string.
+---@field bold boolean?
+---@field italic boolean?
+---@field dim boolean?
 
 ---@class jig.ui.TuiAttrs: jig.Attrs
 ---@field spinner? number Seconds from `0.05` to `60`. The TUI shows each line of the text as a frame, and a new frame every `spinner` seconds.

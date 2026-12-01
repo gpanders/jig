@@ -60,6 +60,8 @@ Each hook gets the changes made by earlier hooks. Unknown option keys emit a not
 | `timestamps` | `false` | Whether each prompt, reply and tool call shows its local time at the right edge of its first row. A group of calls shows its first call's time. `tui:toggle_timestamps` changes it until the option changes. |
 | `footer` | Template rows | Rows below the editor. Defaults to directory, usage, and model. `nil` resets to the default. |
 | `editor` | Template borders | Editor borders. Defaults to activity and action hints on top. `nil` resets to the default. |
+| `syntax.grammars` | `{}` | List of grammar directories searched before installed defaults. An empty list searches `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig/grammars`) first. |
+| `syntax.styles` | 16-color defaults | Table of `{ fg?, bg?, bold?, italic?, dim? }` styles keyed by `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, and `punctuation`. `fg` and `bg` accept a `0` to `255` color index or `#rrggbb` hex string. |
 
 Each mark is a span one cell wide and uses the default color for its kind unless `role` is set. Only `marks.running` animates a spinner.
 
@@ -163,3 +165,39 @@ Each UI shows a dialog in its own way. In the TUI, the arrow keys, `tab`, `shift
 Each function returns a handle. `handle:close()` closes the dialog without an answer.
 
 A `tool_call` hook may return a dialog handle. The tool call waits for the response. The callback's return value becomes the hook's result. A cancelled dialog blocks the call. See [Hooks](tools-and-hooks.md#hooks).
+
+## Syntax highlighting
+
+The TUI highlights `read`, `write`, `edit`, `bash`, and `lua` tool bodies (plus code parts from Lua tools) using tree-sitter grammars loaded dynamically at run time.
+
+Installed builds ship default grammars for `bash`, `json`, `javascript`, `lua`, and `zig` under `share/jig/grammars/` next to the `jig` binary. Each language lives in `<dir>/<language>/` with two files:
+
+- `parser.dylib` on macOS or `parser.so` on Linux (exporting `tree_sitter_<language>`)
+- `highlights.scm` (tree-sitter highlight queries)
+
+### Adding or overriding grammars
+
+By default, the TUI checks `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig/grammars`) before the installed `share/jig/grammars` directory. The first matching directory wins. To search additional directories, set `event.options.syntax.grammars` in a `ui_attach` hook:
+
+```lua
+jig.on("ui_attach", function(_, event)
+  if event.name ~= "tui" then return end
+  event.options.syntax.grammars = { "~/grammars", "/opt/tree-sitter-grammars" }
+  event.options.syntax.styles.keyword = { fg = 5, bold = true }
+end)
+```
+
+To build a grammar from its upstream repository (for example `tree-sitter-rust` or `tree-sitter-python`):
+
+```sh
+mkdir -p ~/.local/share/jig/grammars/rust
+zig cc -O2 -shared -I src src/parser.c src/scanner.c -o ~/.local/share/jig/grammars/rust/parser.dylib
+codesign -s - ~/.local/share/jig/grammars/rust/parser.dylib  # macOS only
+cp queries/highlights.scm ~/.local/share/jig/grammars/rust/highlights.scm
+```
+
+Omit `src/scanner.c` if the grammar has no external scanner. On Linux, name the shared library `parser.so` and skip `codesign`.
+
+Compiled parsers from Neovim work directly. Neovim's query files often use `#lua-match?`. Patterns with unsupported predicates are skipped while the rest of the query still runs.
+
+The grammar folder has no default sandbox write restriction, so agents can install grammars there. To keep the folder read-only for sandboxed commands, add a deny rule for it in your [sandbox configuration](sandbox.md).

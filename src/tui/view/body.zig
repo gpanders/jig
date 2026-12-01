@@ -126,8 +126,9 @@ fn renderCode(
         if (line.change != null) has_changes = true;
     }
     const width = if (has_numbers) std.fmt.count("{d}", .{max_number}) else 0;
-    if (has_changes) return renderCodeDiff(arena, out, code.lines, has_numbers, width);
+    if (has_changes) return renderCodeDiff(arena, languages, out, code, has_numbers, width);
 
+    const bash_prompt = !has_numbers and std.mem.eql(u8, code.language, "bash");
     const ranges = try highlightLines(arena, languages, code.language, code.lines);
     var range_idx: usize = 0;
     var line_start: usize = 0;
@@ -143,6 +144,11 @@ fn renderCode(
             else
                 try spaces(arena, width + 2);
             try out.append(arena, .{ .text = prefix, .style = .{ .role = .muted, .prefix = true } }, null);
+        } else if (bash_prompt) {
+            try out.append(arena, .{
+                .text = if (idx == 0) "$ " else "  ",
+                .style = .{ .role = .muted, .prefix = true },
+            }, null);
         }
         const line_end = line_start + line.text.len;
         try appendHighlightedLine(arena, out, line.text, line_start, line_end, ranges, &range_idx);
@@ -219,13 +225,54 @@ fn appendHighlightedLine(
     }
 }
 
+fn highlightSide(
+    arena: Allocator,
+    languages: ?*syntax.Languages,
+    language: []const u8,
+    lines: []const content.Code.Line,
+    skip: content.Code.Line.Change,
+) Allocator.Error![]const syntax.Range {
+    const langs = languages orelse return &.{};
+    if (language.len == 0) return &.{};
+
+    var total: usize = 0;
+    var count: usize = 0;
+    for (lines) |line| {
+        if (line.change == skip) continue;
+        if (count > 0) total += 1;
+        total += line.text.len;
+        count += 1;
+    }
+    if (total == 0) return &.{};
+
+    const joined = try arena.alloc(u8, total);
+    var pos: usize = 0;
+    var written: usize = 0;
+    for (lines) |line| {
+        if (line.change == skip) continue;
+        if (written > 0) {
+            joined[pos] = '\n';
+            pos += 1;
+        }
+        @memcpy(joined[pos .. pos + line.text.len], line.text);
+        pos += line.text.len;
+        written += 1;
+    }
+    return langs.highlight(arena, language, joined) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidQuery, error.ParserLanguage => return &.{},
+    };
+}
+
 fn renderCodeDiff(
     arena: Allocator,
+    languages: ?*syntax.Languages,
     out: *Out,
-    lines: []const content.Code.Line,
+    code: content.Code,
     has_numbers: bool,
     width: usize,
 ) Allocator.Error!void {
+    const lines = code.lines;
     const raw = try arena.alloc([]const u8, lines.len);
     for (lines, raw) |line, *dst| {
         const sign: u8 = if (line.change) |ch| switch (ch) {
@@ -235,6 +282,17 @@ fn renderCodeDiff(
         dst.* = try arena.print("{c}{s}", .{ sign, line.text });
     }
     const partners = try partnersOf(arena, raw);
+    const old_ranges = try highlightSide(arena, languages, code.language, lines, .added);
+    const new_ranges = try highlightSide(arena, languages, code.language, lines, .removed);
+    const highlighted = old_ranges.len > 0 or new_ranges.len > 0;
+
+    var old_pos: usize = 0;
+    var old_seen: usize = 0;
+    var old_ridx: usize = 0;
+    var new_pos: usize = 0;
+    var new_seen: usize = 0;
+    var new_ridx: usize = 0;
+
     for (lines, partners, 0..) |line, partner, idx| {
         if (idx > 0) try out.append(arena, .{ .text = "\n" }, null);
         const role: Role, const sign: u8 = if (line.change) |ch| switch (ch) {
@@ -252,9 +310,134 @@ fn renderCodeDiff(
             .text = try arena.print("{c} ", .{sign}),
             .style = .{ .role = role, .prefix = true },
         }, null);
+
+        var old_start: usize = 0;
+        var new_start: usize = 0;
+        if (line.change != .added) {
+            if (old_seen > 0) old_pos += 1;
+            old_start = old_pos;
+            old_pos += line.text.len;
+            old_seen += 1;
+        }
+        if (line.change != .removed) {
+            if (new_seen > 0) new_pos += 1;
+            new_start = new_pos;
+            new_pos += line.text.len;
+            new_seen += 1;
+        }
+
         const other = if (partner) |at| lines[at].text else "";
-        try appendDiffText(arena, out, line.text, other, partner != null, role);
+        if (!highlighted) {
+            try appendDiffText(arena, out, line.text, other, partner != null, role);
+            continue;
+        }
+        const same = if (partner != null) shared(line.text, other) else .{ 0, 0 };
+        const bold_start = same[0];
+        const bold_end = if (same[0] + same[1] > 0) line.text.len - same[1] else 0;
+        if (line.change == .removed) {
+            try appendHighlightedDiffLine(
+                arena,
+                out,
+                line.text,
+                old_start,
+                old_start + line.text.len,
+                old_ranges,
+                &old_ridx,
+                bold_start,
+                bold_end,
+            );
+        } else {
+            try appendHighlightedDiffLine(
+                arena,
+                out,
+                line.text,
+                new_start,
+                new_start + line.text.len,
+                new_ranges,
+                &new_ridx,
+                bold_start,
+                bold_end,
+            );
+        }
     }
+}
+
+fn appendHighlightedDiffLine(
+    arena: Allocator,
+    out: *Out,
+    text: []const u8,
+    line_start: usize,
+    line_end: usize,
+    ranges: []const syntax.Range,
+    range_idx: *usize,
+    bold_start: usize,
+    bold_end: usize,
+) Allocator.Error!void {
+    if (text.len == 0) return;
+    while (range_idx.* < ranges.len and ranges[range_idx.*].end <= line_start) {
+        range_idx.* += 1;
+    }
+    var cursor = line_start;
+    while (range_idx.* < ranges.len and ranges[range_idx.*].start < line_end) {
+        const r = ranges[range_idx.*];
+        const seg_start = @max(r.start, cursor);
+        const seg_end = @min(r.end, line_end);
+        if (seg_start > cursor) {
+            try emitBoldSplit(
+                arena,
+                out,
+                text,
+                cursor - line_start,
+                seg_start - line_start,
+                null,
+                bold_start,
+                bold_end,
+            );
+        }
+        if (seg_end > seg_start) {
+            try emitBoldSplit(
+                arena,
+                out,
+                text,
+                seg_start - line_start,
+                seg_end - line_start,
+                r.kind,
+                bold_start,
+                bold_end,
+            );
+            cursor = seg_end;
+        }
+        if (r.end <= line_end) {
+            range_idx.* += 1;
+        } else {
+            break;
+        }
+    }
+    if (cursor < line_end) {
+        try emitBoldSplit(arena, out, text, cursor - line_start, text.len, null, bold_start, bold_end);
+    }
+}
+
+fn emitBoldSplit(
+    arena: Allocator,
+    out: *Out,
+    text: []const u8,
+    start: usize,
+    end: usize,
+    token: ?syntax.Kind,
+    bold_start: usize,
+    bold_end: usize,
+) Allocator.Error!void {
+    if (start >= end) return;
+    if (bold_end <= bold_start or end <= bold_start or start >= bold_end) {
+        try out.append(arena, .{ .text = text[start..end] }, token);
+        return;
+    }
+    const b0 = @max(start, bold_start);
+    const b1 = @min(end, bold_end);
+    if (b0 > start) try out.append(arena, .{ .text = text[start..b0] }, token);
+    if (b1 > b0) try out.append(arena, .{ .text = text[b0..b1], .style = .{ .bold = true } }, token);
+    if (end > b1) try out.append(arena, .{ .text = text[b1..end] }, token);
 }
 
 const DiffHunk = struct {
@@ -538,6 +721,85 @@ test "body.render highlights lua code parts and keeps line-number prefixes uncol
     try testing.expect(saw_keyword);
     try testing.expect(saw_string);
     try testing.expect(saw_comment);
+}
+
+test "body.render highlights lua diff lines and multi-line strings across context and added lines" {
+    if (!syntax.enabled) return error.SkipZigTest;
+    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    defer languages.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const lines = [_]content.Code.Line{
+        .{ .number = 1, .text = "local s = [[hello" },
+        .{ .number = 2, .text = "old line]]", .change = .removed },
+        .{ .number = 2, .text = "new line]]", .change = .added },
+        .{ .number = 3, .text = "local x = 1", .change = .removed },
+        .{ .number = 3, .text = "local y = 2", .change = .added },
+    };
+    const parts = [_]content.Part{
+        try content.codePart(arena, .{ .language = "lua", .lines = &lines }, "edited"),
+    };
+    const rendered = try render(testing.allocator, &languages, &parts);
+    defer rendered.deinit(testing.allocator);
+
+    var saw_removed_sign = false;
+    var saw_added_sign = false;
+    var saw_context_str = false;
+    var saw_added_str = false;
+    var saw_removed_local = false;
+    for (rendered.block.runs, rendered.tokens) |run, token| {
+        const text = rendered.block.slice(run);
+        if (std.mem.eql(u8, text, "- ") and run.style.prefix and run.style.role == .removed and token == null) {
+            saw_removed_sign = true;
+        }
+        if (std.mem.eql(u8, text, "+ ") and run.style.prefix and run.style.role == .added and token == null) {
+            saw_added_sign = true;
+        }
+        if (std.mem.eql(u8, text, "[[hello") and token == .string) saw_context_str = true;
+        if (std.mem.find(u8, text, "new") != null and token == .string) saw_added_str = true;
+        if (std.mem.eql(u8, text, "local") and token == .keyword) saw_removed_local = true;
+    }
+    try testing.expect(saw_removed_sign);
+    try testing.expect(saw_added_sign);
+    try testing.expect(saw_context_str);
+    try testing.expect(saw_added_str);
+    try testing.expect(saw_removed_local);
+}
+
+test "body.render prefixes unnumbered bash code part with $ and highlights bash tokens" {
+    if (!syntax.enabled) return error.SkipZigTest;
+    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    defer languages.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parts = [_]content.Part{
+        try content.codePart(
+            arena,
+            .{ .language = "bash", .lines = try content.codeLines(arena, "if true; then echo \"hi\"; fi", null) },
+            "if true; then echo \"hi\"; fi",
+        ),
+    };
+    const rendered = try render(testing.allocator, &languages, &parts);
+    defer rendered.deinit(testing.allocator);
+
+    try testing.expectEqualStrings("$ ", rendered.block.slice(rendered.block.runs[0]));
+    try testing.expect(rendered.block.runs[0].style.prefix);
+    try testing.expectEqual(null, rendered.tokens[0]);
+    var saw_if = false;
+    var saw_str = false;
+    for (rendered.block.runs, rendered.tokens) |run, token| {
+        const text = rendered.block.slice(run);
+        if (std.mem.eql(u8, text, "if") and token == .keyword) saw_if = true;
+        if (std.mem.eql(u8, text, "\"hi\"") and token == .string) saw_str = true;
+    }
+    try testing.expect(saw_if);
+    try testing.expect(saw_str);
 }
 
 test "body.render formats text/x-diff with aligned numbers, signs, and intra-line bold" {

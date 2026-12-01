@@ -77,6 +77,10 @@ const DisabledLanguages = struct {
     pub fn defaultDir(_: Allocator, _: Io, _: []const u8) Allocator.Error!?[]const u8 {
         return null;
     }
+
+    pub fn sameDirs(_: *const Languages, _: []const []const u8) bool {
+        return true;
+    }
 };
 
 const CompiledQuery = if (enabled) struct {
@@ -360,6 +364,15 @@ const DynamicLanguages = if (enabled) struct {
         var dir = Io.Dir.cwd().openDir(io, path, .{}) catch return null;
         defer dir.close(io);
         return path;
+    }
+
+    /// Returns whether this highlighter already searches the exact `dirs` list.
+    pub fn sameDirs(self: *const Languages, dirs: []const []const u8) bool {
+        if (self.dirs.len != dirs.len) return false;
+        for (self.dirs, dirs) |a, b| {
+            if (!mem.eql(u8, a, b)) return false;
+        }
+        return true;
     }
 
     /// Returns and clears the most recent load-failure notice, if any.

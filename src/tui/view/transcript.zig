@@ -33,6 +33,7 @@ pub const Builder = struct {
     /// The time of the frame, in Unix milliseconds, for running calls.
     now_ms: i64 = 0,
     look: *const Look = &Look.default,
+    theme: *const Theme = &view_theme.default,
     /// Where each item shows. An item past the end shows at no depth.
     places: []const transcripts.Place = &.{},
     /// Whether each open call shows all of its body.
@@ -67,6 +68,7 @@ pub const Builder = struct {
             .memo = self.memo,
             .now_ms = self.now_ms,
             .look = self.look,
+            .theme = self.theme,
             .whole = self.whole,
             .sources = self.sources,
             .divider = if (index < self.dividers.len) self.dividers[index] else null,
@@ -358,6 +360,7 @@ const Item = struct {
     /// The time of the frame, in Unix milliseconds.
     now_ms: i64 = 0,
     look: *const Look = &Look.default,
+    theme: *const Theme = &view_theme.default,
     /// Whether an open call shows all of its body.
     whole: bool = false,
     sources: bool = false,
@@ -758,7 +761,7 @@ const Item = struct {
                         try view_tool.widget(
                             arena,
                             tool,
-                            theme,
+                            self.theme,
                             self.now_ms,
                             .{
                                 .rows = self.look.open_call_rows,

@@ -311,6 +311,8 @@ pub const View = struct {
             .style = theme.scrollbar_drag,
         },
     },
+    /// Active TUI theme, updated when `look` changes syntax token styles.
+    theme: themes.Theme = themes.default,
     builder: transcript_view.Builder,
     memo: Memo,
     look: Look = .default,
@@ -370,6 +372,7 @@ pub const View = struct {
     /// Draws what follows with `look`.
     pub fn setLook(self: *View, look: Look) void {
         self.look = look;
+        self.theme.syntax = look.syntax;
         self.last = null;
         self.memo.clear();
         self.unselect();
@@ -717,6 +720,7 @@ pub const View = struct {
         self.builder.arena = arena;
         self.builder.memo = &self.memo;
         self.builder.look = &self.look;
+        self.builder.theme = &self.theme;
         self.builder.places = try transcript.places(arena);
         self.builder.timestamps = self.timestamps;
         self.builder.dividers = try transcript_view.dividers(

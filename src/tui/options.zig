@@ -4,6 +4,7 @@ const std = @import("std");
 const vaxis = @import("vaxis");
 
 const content = @import("../ui/content.zig");
+const syntax = @import("syntax.zig");
 const gutters = @import("view/gutter.zig");
 const themes = @import("view/theme.zig");
 const transcripts = @import("transcript.zig");
@@ -57,6 +58,85 @@ pub const Options = struct {
     footer: ?[]const Row = default_footer,
     /// Editor borders. Null falls back to `default_editor`.
     editor: ?Editor = default_editor,
+    /// Syntax highlighting grammar search paths and token styles.
+    syntax: Syntax = .{},
+};
+
+/// Terminal color: a 0-255 palette index or an RGB hex color `#rrggbb`.
+pub const SyntaxColor = union(enum) {
+    index: u8,
+    rgb: [3]u8,
+
+    pub fn toVaxis(self: SyntaxColor) vaxis.Color {
+        return switch (self) {
+            .index => |idx| .{ .index = idx },
+            .rgb => |c| .{ .rgb = c },
+        };
+    }
+
+    pub fn jsonStringify(self: SyntaxColor, jws: anytype) !void {
+        switch (self) {
+            .index => |idx| try jws.write(idx),
+            .rgb => |c| {
+                var buf: [7]u8 = undefined;
+                const hex = std.mem.print(&buf, "#{x:0>2}{x:0>2}{x:0>2}", .{ c[0], c[1], c[2] }) catch unreachable;
+                try jws.write(hex);
+            },
+        }
+    }
+};
+
+/// Style attributes for one syntax token category.
+pub const SyntaxStyle = struct {
+    fg: ?SyntaxColor = null,
+    bg: ?SyntaxColor = null,
+    bold: bool = false,
+    italic: bool = false,
+    dim: bool = false,
+
+    pub fn toVaxis(self: SyntaxStyle) vaxis.Style {
+        return .{
+            .fg = if (self.fg) |c| c.toVaxis() else .default,
+            .bg = if (self.bg) |c| c.toVaxis() else .default,
+            .bold = self.bold,
+            .italic = self.italic,
+            .dim = self.dim,
+        };
+    }
+};
+
+/// Per-category styles for syntax highlighting.
+pub const SyntaxStyles = struct {
+    keyword: SyntaxStyle = .{ .fg = .{ .index = 5 } },
+    string: SyntaxStyle = .{ .fg = .{ .index = 2 } },
+    comment: SyntaxStyle = .{ .dim = true },
+    number: SyntaxStyle = .{ .fg = .{ .index = 6 } },
+    type: SyntaxStyle = .{ .fg = .{ .index = 3 } },
+    function: SyntaxStyle = .{ .fg = .{ .index = 4 } },
+    operator: SyntaxStyle = .{},
+    punctuation: SyntaxStyle = .{},
+
+    pub fn toEnumArray(self: SyntaxStyles) std.EnumArray(syntax.Kind, vaxis.Style) {
+        return .init(.{
+            .keyword = self.keyword.toVaxis(),
+            .string = self.string.toVaxis(),
+            .comment = self.comment.toVaxis(),
+            .number = self.number.toVaxis(),
+            .type = self.type.toVaxis(),
+            .function = self.function.toVaxis(),
+            .operator = self.operator.toVaxis(),
+            .punctuation = self.punctuation.toVaxis(),
+        });
+    }
+};
+
+/// Syntax highlighting options.
+pub const Syntax = struct {
+    /// Additional grammar directories searched before installed defaults.
+    /// Empty uses `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig/grammars`).
+    grammars: []const []const u8 = &.{},
+    /// Style overrides per syntax token category.
+    styles: SyntaxStyles = .{},
 };
 
 /// Styled span with an optional `$var` role template resolved at render time.
@@ -219,6 +299,16 @@ fn readInto(
             }
             out.* = .{ .segments = segments };
         },
+        SyntaxColor => {
+            out.* = parseColor(value) orelse
+                return bad.at(arena, problem, path, "a color index from 0 to 255 or a hex color such as \"#ff00aa\"");
+        },
+        []const u8 => {
+            out.* = switch (value) {
+                .string => |text| try arena.dupe(u8, text),
+                else => return bad.at(arena, problem, path, "a string"),
+            };
+        },
         bool => out.* = switch (value) {
             .bool => |flag| flag,
             else => return bad.at(arena, problem, path, "true or false"),
@@ -261,6 +351,20 @@ fn readInto(
             else => comptime unreachable,
         },
     }
+}
+
+fn parseColor(value: std.json.Value) ?SyntaxColor {
+    return switch (value) {
+        .integer => |n| .{ .index = std.math.cast(u8, n) orelse return null },
+        .string => |s| blk: {
+            if (s.len != 7 or s[0] != '#') break :blk null;
+            const r = std.fmt.parseInt(u8, s[1..3], 16) catch break :blk null;
+            const g = std.fmt.parseInt(u8, s[3..5], 16) catch break :blk null;
+            const b = std.fmt.parseInt(u8, s[5..7], 16) catch break :blk null;
+            break :blk .{ .rgb = .{ r, g, b } };
+        },
+        else => null,
+    };
 }
 
 const row_shape = "a list of segments, each a string, a span or a list of spans";
@@ -361,6 +465,8 @@ pub const Look = struct {
     /// The pause before a prompt that shows a rule, in milliseconds. 0
     /// shows none.
     divider_ms: i64,
+    /// Terminal styles for each syntax token category.
+    syntax: std.EnumArray(syntax.Kind, vaxis.Style),
 
     pub const default: Look = of(.{}, &themes.default);
 
@@ -383,11 +489,12 @@ pub const Look = struct {
             .cursor = options.cursor.shape(),
             .open_call_rows = options.open_call_rows,
             .divider_ms = @as(i64, options.divider) * std.time.ms_per_s,
+            .syntax = options.syntax.styles.toEnumArray(),
         };
     }
 
     pub fn eql(a: Look, b: Look) bool {
-        return markEql(a.user, b.user) and
+        if (!(markEql(a.user, b.user) and
             markEql(a.assistant, b.assistant) and
             markEql(a.event, b.event) and
             markEql(a.done, b.done) and
@@ -397,7 +504,11 @@ pub const Look = struct {
             a.running.style.eql(b.running.style) and
             a.cursor == b.cursor and
             a.open_call_rows == b.open_call_rows and
-            a.divider_ms == b.divider_ms;
+            a.divider_ms == b.divider_ms)) return false;
+        for (a.syntax.values, b.syntax.values) |sa, sb| {
+            if (!sa.eql(sb)) return false;
+        }
+        return true;
     }
 
     pub fn clone(self: Look, arena: std.mem.Allocator) std.mem.Allocator.Error!Look {
@@ -415,6 +526,7 @@ pub const Look = struct {
             .cursor = self.cursor,
             .open_call_rows = self.open_call_rows,
             .divider_ms = self.divider_ms,
+            .syntax = self.syntax,
         };
     }
 
@@ -447,8 +559,13 @@ test "the Lua annotations name each option" {
         .{ Marks, "jig.ui.TuiMarks" },
         .{ Cursor, "jig.ui.TuiCursor" },
         .{ Editor, "jig.ui.TuiEditor" },
+        .{ Syntax, "jig.ui.TuiSyntax" },
+        .{ SyntaxStyles, "jig.ui.TuiSyntaxStyles" },
+        .{ SyntaxStyle, "jig.ui.TuiSyntaxStyle" },
     }) |pair| {
-        const start = std.mem.find(u8, annotations, "---@class " ++ pair[1]) orelse return error.TestUnexpectedResult;
+        const start = std.mem.find(u8, annotations, "---@class " ++ pair[1] ++ " ") orelse
+            std.mem.find(u8, annotations, "---@class " ++ pair[1] ++ "\n") orelse
+            return error.TestUnexpectedResult;
         const rest = annotations[start..];
         const block = rest[0 .. std.mem.find(u8, rest, "\n\n") orelse rest.len];
         const names = @typeInfo(pair[0]).@"struct".field_names;
@@ -588,4 +705,33 @@ test "an option of the wrong kind or a mark that is not one cell wide names the 
         try testing.expectError(error.Invalid, read(arena, case[0], &problem));
         try testing.expectEqualStrings(case[1], problem);
     }
+}
+
+test "syntax option parses grammar directories and token styles" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var problem: []const u8 = "";
+    const parsed = try read(
+        arena,
+        "{\"syntax\":{\"grammars\":[\"/opt/grammars\",\"~/grammars\"]," ++
+            "\"styles\":{\"keyword\":{\"fg\":\"#ff8800\",\"bold\":true}," ++
+            "\"comment\":{\"fg\":8,\"italic\":true,\"dim\":false}}}}",
+        &problem,
+    );
+    try testing.expectEqual(@as(usize, 2), parsed.syntax.grammars.len);
+    try testing.expectEqualStrings("/opt/grammars", parsed.syntax.grammars[0]);
+    try testing.expectEqualStrings("~/grammars", parsed.syntax.grammars[1]);
+
+    const look = Look.of(parsed, &themes.default);
+    const kw = look.syntax.get(.keyword);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0xff, 0x88, 0x00 } }, kw.fg);
+    try testing.expect(kw.bold);
+    const cm = look.syntax.get(.comment);
+    try testing.expectEqual(vaxis.Color{ .index = 8 }, cm.fg);
+    try testing.expect(cm.italic);
+    try testing.expect(!cm.dim);
+    // Unspecified categories keep defaults.
+    try testing.expectEqual(vaxis.Color{ .index = 2 }, look.syntax.get(.string).fg);
 }
