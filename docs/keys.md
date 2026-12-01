@@ -75,6 +75,7 @@ table.insert(event.options.keys, {
 - `tui:enter_mode` (`ctrl+s>t` for `transcript`): pushes a named mode onto the mode stack. Accepts `{ name = "mode", once = false }`. With `once = true`, the mode exits automatically after one action runs.
 - `tui:exit_mode` (`transcript/esc`): pops the top mode from the mode stack. `esc` also pops the top mode unless the mode binds `esc`.
 - `tui:exit_all_modes` (unbound): clears the mode stack.
+- `tui:show_keys` (unbound globally; `?` in any exclusive mode or pending key prefix, also in the command palette): toggles the non-modal key-bindings popup for the current prefix, active mode, or global bindings.
 - `tui:focus_next` (`transcript/j`, `transcript/down`), `tui:focus_prev` (`transcript/k`, `transcript/up`), `tui:focus_first` (`transcript/g`), `tui:focus_last` (`transcript/G`): move the transcript focus cursor across messages, thinking blocks, coalesced groups, and tool calls.
 - `tui:toggle_focused` (`transcript/enter`, `transcript/space`): expand or collapse the focused tool call, thinking block, or coalesced group.
 - `tui:copy_focused` (`transcript/y`): quote the focused item into the prompt. Accepts `{ as = "source" | "rendered" }` like `tui:copy_to_prompt`.

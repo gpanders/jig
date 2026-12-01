@@ -130,6 +130,7 @@ const TuiActionSpec = struct {
     name: []const u8,
     keys: []const []const u8 = &.{},
     label: []const u8 = "",
+    hint: []const u8 = "",
     description: []const u8 = "",
     when: enum { always, has_models, multi_models, has_levels, multi_levels, has_agents } = .always,
 };
@@ -138,22 +139,22 @@ const TuiActionSpec = struct {
 /// first so a newer one is tried first) and optional command palette metadata.
 const tui_actions = [_]TuiActionSpec{
     .{ .name = "quit", .keys = &.{"ctrl+c"}, .label = "Quit", .description = "Exit jig" },
-    .{ .name = "clear_prompt", .keys = &.{"ctrl+c"} },
-    .{ .name = "submit", .keys = &.{"enter"} },
-    .{ .name = "newline", .keys = &.{ "shift+enter", "alt+enter" } },
-    .{ .name = "cursor_home" },
-    .{ .name = "cursor_end" },
-    .{ .name = "cursor_left" },
-    .{ .name = "cursor_right" },
-    .{ .name = "word_left" },
-    .{ .name = "word_right" },
-    .{ .name = "delete_word_back" },
-    .{ .name = "delete_word_forward" },
-    .{ .name = "delete_to_start" },
-    .{ .name = "delete_to_end" },
-    .{ .name = "delete_forward" },
-    .{ .name = "page_up", .keys = &.{"pageup"} },
-    .{ .name = "page_down", .keys = &.{"pagedown"} },
+    .{ .name = "clear_prompt", .keys = &.{"ctrl+c"}, .hint = "Clear prompt" },
+    .{ .name = "submit", .keys = &.{"enter"}, .hint = "Submit prompt" },
+    .{ .name = "newline", .keys = &.{ "shift+enter", "alt+enter" }, .hint = "Insert newline" },
+    .{ .name = "cursor_home", .hint = "Line start" },
+    .{ .name = "cursor_end", .hint = "Line end" },
+    .{ .name = "cursor_left", .hint = "Cursor left" },
+    .{ .name = "cursor_right", .hint = "Cursor right" },
+    .{ .name = "word_left", .hint = "Word left" },
+    .{ .name = "word_right", .hint = "Word right" },
+    .{ .name = "delete_word_back", .hint = "Delete word back" },
+    .{ .name = "delete_word_forward", .hint = "Delete word forward" },
+    .{ .name = "delete_to_start", .hint = "Delete to start" },
+    .{ .name = "delete_to_end", .hint = "Delete to end" },
+    .{ .name = "delete_forward", .hint = "Delete char" },
+    .{ .name = "page_up", .keys = &.{"pageup"}, .hint = "Page up" },
+    .{ .name = "page_down", .keys = &.{"pagedown"}, .hint = "Page down" },
     .{ .name = "new_session", .label = "New session", .description = "Start a fresh conversation" },
     .{ .name = "resume_session", .label = "Resume session", .description = "Switch to a saved session" },
     .{
@@ -211,21 +212,22 @@ const tui_actions = [_]TuiActionSpec{
         .description = "Switch to next reasoning level",
         .when = .multi_levels,
     },
-    .{ .name = "command_palette", .keys = &.{"ctrl+shift+p"} },
+    .{ .name = "command_palette", .keys = &.{"ctrl+shift+p"}, .hint = "Command palette" },
     .{ .name = "restart", .keys = &.{"ctrl+shift+r"}, .label = "Restart", .description = "Restart the core process" },
     .{ .name = "suspend", .keys = &.{"ctrl+z"}, .label = "Suspend", .description = "Background jig" },
-    .{ .name = "copy_to_prompt", .keys = &.{"ctrl+y"} },
-    .{ .name = "enter_mode" },
-    .{ .name = "exit_mode" },
-    .{ .name = "exit_all_modes" },
-    .{ .name = "focus_next" },
-    .{ .name = "focus_prev" },
-    .{ .name = "focus_first" },
-    .{ .name = "focus_last" },
-    .{ .name = "toggle_focused" },
-    .{ .name = "copy_focused" },
-    .{ .name = "scroll_focused_down" },
-    .{ .name = "scroll_focused_up" },
+    .{ .name = "copy_to_prompt", .keys = &.{"ctrl+y"}, .hint = "Copy selection" },
+    .{ .name = "enter_mode", .hint = "Enter mode" },
+    .{ .name = "exit_mode", .hint = "Exit mode" },
+    .{ .name = "exit_all_modes", .hint = "Exit all modes" },
+    .{ .name = "show_keys", .label = "Show key bindings", .description = "Show active key bindings" },
+    .{ .name = "focus_next", .hint = "Next item" },
+    .{ .name = "focus_prev", .hint = "Previous item" },
+    .{ .name = "focus_first", .hint = "First item" },
+    .{ .name = "focus_last", .hint = "Last item" },
+    .{ .name = "toggle_focused", .hint = "Toggle item" },
+    .{ .name = "copy_focused", .hint = "Copy to prompt" },
+    .{ .name = "scroll_focused_down", .hint = "Scroll call down" },
+    .{ .name = "scroll_focused_up", .hint = "Scroll call up" },
 };
 
 const max_mode_depth: u8 = 16;
@@ -1064,11 +1066,13 @@ pub const Tui = struct {
                 self.unseen = false;
                 const prev_keys_len = self.pending_keys_len;
                 const prev_mode_depth = self.mode_depth;
+                const prev_hints_visible = self.key_hints_visible;
                 const prev_top_mode = if (self.mode_depth > 0) self.mode_stack[self.mode_depth - 1].name else "";
                 const key_result = try self.pressKey(key);
                 const top_mode = if (self.mode_depth > 0) self.mode_stack[self.mode_depth - 1].name else "";
                 if (self.pending_keys_len != prev_keys_len or
                     self.mode_depth != prev_mode_depth or
+                    self.key_hints_visible != prev_hints_visible or
                     !std.mem.eql(u8, prev_top_mode, top_mode))
                 {
                     try self.showChrome();
@@ -1678,8 +1682,13 @@ pub const Tui = struct {
             try chrome.expandRow(arena, editor.top, status),
             try chrome.expandRow(arena, editor.bottom, status),
         };
-        if (self.key_hints_visible and self.pending_keys_len > 0 and self.dialogs.isEmpty()) {
-            self.view.key_hints_prefix = status.keys;
+        if (self.key_hints_visible and self.dialogs.isEmpty()) {
+            self.view.key_hints_prefix = if (self.pending_keys_len > 0)
+                status.keys
+            else if (self.mode_depth > 0)
+                status.mode
+            else
+                "keys";
             self.view.key_hints = try self.collectKeyHints(arena);
         } else {
             self.view.key_hints_prefix = "";
@@ -1787,7 +1796,9 @@ pub const Tui = struct {
             }
             for (tui_actions) |spec| {
                 if (std.mem.eql(u8, spec.name, name)) {
-                    return if (spec.label.len > 0) spec.label else spec.name;
+                    if (spec.label.len > 0) return spec.label;
+                    if (spec.hint.len > 0) return spec.hint;
+                    return spec.name;
                 }
             }
             return name;
@@ -2344,7 +2355,12 @@ pub const Tui = struct {
                     self.pending_keys_len = saved_len;
                     continue;
                 }
-                self.cancelPendingKeys();
+                if (std.mem.eql(u8, name, "show_keys")) {
+                    self.pending_keys_len = 0;
+                    self.key_hints_due_ms = null;
+                } else {
+                    self.cancelPendingKeys();
+                }
                 return .{ .done = result };
             }
             if (dialog_open or !self.canRun(action_name)) {
@@ -2372,8 +2388,13 @@ pub const Tui = struct {
         }
         const dialog_open = outcome == .ignored;
         const had_pending = self.pending_keys_len > 0;
+        const was_help_open = self.key_hints_visible and !had_pending;
         if (had_pending and key.matches(vaxis.Key.escape, .{})) {
             self.cancelPendingKeys();
+            return .handled;
+        }
+        if (was_help_open and key.matches(vaxis.Key.escape, .{})) {
+            self.key_hints_visible = false;
             return .handled;
         }
         var exclusive = false;
@@ -2386,6 +2407,7 @@ pub const Tui = struct {
                 const depth_before = self.mode_depth;
                 switch (try self.matchInScope(key, active.name, false)) {
                     .prefix => |step| {
+                        if (was_help_open) self.key_hints_visible = false;
                         self.pending_keys[self.pending_keys_len] = step;
                         self.pending_keys_len += 1;
                         try self.armKeyHints();
@@ -2410,7 +2432,13 @@ pub const Tui = struct {
             }
         }
         if (exclusive) {
+            if (key.matches('?', .{})) {
+                self.key_hints_due_ms = null;
+                self.key_hints_visible = !self.key_hints_visible;
+                return .handled;
+            }
             if (had_pending) self.cancelPendingKeys();
+            if (was_help_open) self.key_hints_visible = false;
             return .handled;
         }
         if (!had_pending and !dialog_open and key.matches(vaxis.Key.escape, .{})) {
@@ -2425,6 +2453,7 @@ pub const Tui = struct {
         }
         switch (try self.matchInScope(key, null, dialog_open)) {
             .prefix => |step| {
+                if (was_help_open) self.key_hints_visible = false;
                 self.pending_keys[self.pending_keys_len] = step;
                 self.pending_keys_len += 1;
                 try self.armKeyHints();
@@ -2435,9 +2464,15 @@ pub const Tui = struct {
             .none => {},
         }
         if (had_pending) {
+            if (key.matches('?', .{})) {
+                self.key_hints_due_ms = null;
+                self.key_hints_visible = !self.key_hints_visible;
+                return .handled;
+            }
             self.cancelPendingKeys();
             return .handled;
         }
+        if (was_help_open) self.key_hints_visible = false;
         if (outcome == .none) _ = try self.editor.handleUnboundKey(key, self.width);
         return .handled;
     }
@@ -3008,6 +3043,7 @@ pub const Tui = struct {
             enter_mode,
             exit_mode,
             exit_all_modes,
+            show_keys,
             focus_next,
             focus_prev,
             focus_first,
@@ -3097,6 +3133,10 @@ pub const Tui = struct {
                 const was_transcript = self.hasActiveMode("transcript");
                 self.mode_depth = 0;
                 self.syncTranscriptFocus(was_transcript);
+            },
+            .show_keys => {
+                self.key_hints_due_ms = null;
+                self.key_hints_visible = !self.key_hints_visible;
             },
             .focus_next => _ = try self.view.focusMove(&self.transcript, .next),
             .focus_prev => _ = try self.view.focusMove(&self.transcript, .prev),
@@ -6567,4 +6607,75 @@ test "pending key sequence shows next-key popup after delay, closes on finish, a
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expectEqual(@as(?i64, null), tui.key_hints_due_ms);
     try testing.expectEqual(@as(usize, 0), tui.view.key_hints.len);
+}
+
+test "pressing ? shows active bindings in exclusive modes and pending prefixes, and tui:show_keys toggles globally" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    var screen: Fixture = undefined;
+    try screen.init(80, 14);
+    defer screen.deinit();
+
+    // 1. Pressing ? while a prefix is pending opens its hints immediately without cancelling the prefix.
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expectEqual(@as(usize, 0), tui.view.key_hints.len);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '?', .text = "?" } }));
+    try testing.expect(tui.key_hints_visible);
+    try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
+    try testing.expectEqualStrings("ctrl+s", tui.view.key_hints_prefix);
+    try testing.expectEqual(@as(usize, 1), tui.view.key_hints.len);
+    try testing.expectEqualStrings("t", tui.view.key_hints[0].key);
+
+    // Completing the sequence enters transcript mode and closes the popup.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
+    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
+    try testing.expect(!tui.key_hints_visible);
+
+    // 2. Pressing ? in transcript mode (exclusive) opens the mode's bindings popup (multi-column on short screen).
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '?', .text = "?" } }));
+    try testing.expect(tui.key_hints_visible);
+    try testing.expectEqualStrings("transcript", tui.view.key_hints_prefix);
+    try testing.expect(tui.view.key_hints.len >= 10);
+    try tui.draw(screen.win);
+
+    // First esc closes the help popup without leaving transcript mode; second esc exits the mode.
+    try harness.key(vaxis.Key.escape);
+    try testing.expect(!tui.key_hints_visible);
+    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
+
+    // Opening help again and pressing a bound key runs the key and closes the popup.
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '?', .text = "?" } }));
+    try testing.expect(tui.key_hints_visible);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'j', .text = "j" } }));
+    try testing.expect(!tui.key_hints_visible);
+    try testing.expectEqual(@as(u8, 1), tui.mode_depth);
+
+    // Second esc leaves transcript mode.
+    try harness.key(vaxis.Key.escape);
+    try testing.expectEqual(@as(u8, 0), tui.mode_depth);
+
+    // 3. Non-exclusive mode still types ? into the editor, while global tui:show_keys shows "keys".
+    try harness.setOptions(
+        \\{
+        \\  "modes": { "soft": { "exclusive": false } },
+        \\  "keys": [
+        \\    { "key": "f1", "action": "tui:show_keys" },
+        \\    { "key": "f2", "action": "tui:enter_mode", "args": { "name": "soft" } }
+        \\  ]
+        \\}
+    );
+    try harness.key(vaxis.Key.f2);
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '?', .text = "?" } }));
+    try testing.expectEqualStrings("?", tui.editor.slice());
+    try testing.expect(!tui.key_hints_visible);
+    try harness.key(vaxis.Key.escape);
+
+    try harness.key(vaxis.Key.f1);
+    try testing.expect(tui.key_hints_visible);
+    try testing.expectEqualStrings("keys", tui.view.key_hints_prefix);
+    try testing.expectEqual(@as(usize, 2), tui.view.key_hints.len);
+    try harness.key(vaxis.Key.f1);
+    try testing.expect(!tui.key_hints_visible);
 }

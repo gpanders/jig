@@ -705,7 +705,7 @@ pub const View = struct {
     }
 
     /// Draws a compact non-modal overlay above the editor listing the next
-    /// keys of a pending sequence.
+    /// keys of a pending sequence or the bindings of the active mode.
     fn drawKeyHints(
         self: *View,
         ctx: vxfw.DrawContext,
@@ -713,31 +713,66 @@ pub const View = struct {
         max_rows: u16,
     ) std.mem.Allocator.Error!?vxfw.SubSurface {
         if (total_width < 8 or max_rows < 3 or self.key_hints.len == 0) return null;
-        const max_entries = @min(self.key_hints.len, @as(usize, max_rows - 2));
-        if (max_entries == 0) return null;
-        var key_w: u16 = 0;
-        var label_w: u16 = 0;
-        for (self.key_hints[0..max_entries]) |entry| {
-            key_w = @max(key_w, @as(u16, @intCast(ctx.stringWidth(entry.key))));
-            label_w = @max(label_w, @as(u16, @intCast(ctx.stringWidth(entry.label))));
+        const max_col_rows: usize = max_rows - 2;
+        if (max_col_rows == 0) return null;
+        const max_cols: usize = 3;
+        var num_cols: usize = @min((self.key_hints.len + max_col_rows - 1) / max_col_rows, max_cols);
+        var key_ws: [max_cols]u16 = .{ 0, 0, 0 };
+        var col_ws: [max_cols]u16 = .{ 0, 0, 0 };
+        var rows: usize = 0;
+        var shown_count: usize = 0;
+        while (num_cols > 0) : (num_cols -= 1) {
+            rows = @min((self.key_hints.len + num_cols - 1) / num_cols, max_col_rows);
+            shown_count = @min(self.key_hints.len, rows * num_cols);
+            key_ws = .{ 0, 0, 0 };
+            col_ws = .{ 0, 0, 0 };
+            for (0..num_cols) |c| {
+                const start = c * rows;
+                const end = @min(start + rows, shown_count);
+                var kw: u16 = 0;
+                var lw: u16 = 0;
+                for (self.key_hints[start..end]) |entry| {
+                    kw = @max(kw, @as(u16, @intCast(ctx.stringWidth(entry.key))));
+                    lw = @max(lw, @as(u16, @intCast(ctx.stringWidth(entry.label))));
+                }
+                key_ws[c] = kw;
+                col_ws[c] = kw + 2 + lw;
+            }
+            var total_inner: u16 = 0;
+            for (0..num_cols) |c| {
+                if (c > 0) total_inner += 3;
+                total_inner += col_ws[c];
+            }
+            if (num_cols == 1 or total_inner + 4 <= total_width) break;
+        }
+        var total_inner: u16 = 0;
+        for (0..num_cols) |c| {
+            if (c > 0) total_inner += 3;
+            total_inner += col_ws[c];
         }
         const title_w: u16 = @intCast(ctx.stringWidth(self.key_hints_prefix));
-        const inner_w = @max(key_w + 2 + label_w, title_w + 2);
-        const box_w = @min(total_width, inner_w + 4);
-        const box_h: u16 = @intCast(max_entries + 2);
+        const box_w = @min(total_width, @max(total_inner, title_w + 2) + 4);
+        const box_h: u16 = @intCast(rows + 2);
         var box = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = box_w, .height = box_h });
         const border_style = theme.editor_border;
         for (0..box_h) |r| for (0..box_w) |c| {
             box.writeCell(@intCast(c), @intCast(r), .{ .char = .{ .grapheme = " ", .width = 1 } });
         };
         writePopupBorders(&box, self.key_hints_prefix, border_style);
-        for (self.key_hints[0..max_entries], 0..) |entry, idx| {
-            const row: u16 = @intCast(idx + 1);
-            const inner_max = box_w - 2;
-            writeClipped(&box, ctx, 2, row, inner_max, entry.key, self.theme.focus);
-            const label_col: u16 = @min(2 + key_w + 2, inner_max);
-            const label_style: vaxis.Style = if (entry.more) theme.role(.muted) else .{};
-            writeClipped(&box, ctx, label_col, row, inner_max, entry.label, label_style);
+        const inner_max = box_w - 2;
+        var col_x: u16 = 2;
+        for (0..num_cols) |c| {
+            const start = c * rows;
+            const end = @min(start + rows, shown_count);
+            const col_limit = @min(col_x + col_ws[c], inner_max);
+            for (self.key_hints[start..end], 0..) |entry, r_idx| {
+                const row: u16 = @intCast(r_idx + 1);
+                writeClipped(&box, ctx, col_x, row, col_limit, entry.key, self.theme.focus);
+                const label_col: u16 = @min(col_x + key_ws[c] + 2, col_limit);
+                const label_style: vaxis.Style = if (entry.more) theme.role(.muted) else .{};
+                writeClipped(&box, ctx, label_col, row, col_limit, entry.label, label_style);
+            }
+            col_x = @min(col_x + col_ws[c] + 3, inner_max);
         }
         return .{
             .origin = .{ .row = @intCast(max_rows - box_h), .col = @intCast(total_width - box_w) },
