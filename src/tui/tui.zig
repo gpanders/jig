@@ -141,6 +141,17 @@ const tui_actions = [_]TuiActionSpec{
     .{ .name = "clear_prompt", .keys = &.{"ctrl+c"} },
     .{ .name = "submit", .keys = &.{"enter"} },
     .{ .name = "newline", .keys = &.{ "shift+enter", "alt+enter" } },
+    .{ .name = "cursor_home" },
+    .{ .name = "cursor_end" },
+    .{ .name = "cursor_left" },
+    .{ .name = "cursor_right" },
+    .{ .name = "word_left" },
+    .{ .name = "word_right" },
+    .{ .name = "delete_word_back" },
+    .{ .name = "delete_word_forward" },
+    .{ .name = "delete_to_start" },
+    .{ .name = "delete_to_end" },
+    .{ .name = "delete_forward" },
     .{ .name = "page_up", .keys = &.{"pageup"} },
     .{ .name = "page_down", .keys = &.{"pagedown"} },
     .{ .name = "new_session", .label = "New session", .description = "Start a fresh conversation" },
@@ -2298,7 +2309,7 @@ pub const Tui = struct {
             self.cancelPendingKeys();
             return .handled;
         }
-        if (outcome == .none) _ = try self.editor.handleKey(key, self.width);
+        if (outcome == .none) _ = try self.editor.handleUnboundKey(key, self.width);
         return .handled;
     }
 
@@ -2835,6 +2846,17 @@ pub const Tui = struct {
         const Name = enum {
             submit,
             newline,
+            cursor_home,
+            cursor_end,
+            cursor_left,
+            cursor_right,
+            word_left,
+            word_right,
+            delete_word_back,
+            delete_word_forward,
+            delete_to_start,
+            delete_to_end,
+            delete_forward,
             clear_prompt,
             quit,
             page_up,
@@ -2881,6 +2903,17 @@ pub const Tui = struct {
             },
             .submit => try self.submit(),
             .newline => try self.editor.newline(),
+            .cursor_home => try self.editor.cursorHome(self.width),
+            .cursor_end => try self.editor.cursorEnd(self.width),
+            .cursor_left => self.editor.left(),
+            .cursor_right => self.editor.right(),
+            .word_left => self.editor.wordLeft(),
+            .word_right => self.editor.wordRight(),
+            .delete_word_back => self.editor.deleteWordBack(),
+            .delete_word_forward => self.editor.deleteWordForward(),
+            .delete_to_start => self.editor.deleteToStart(),
+            .delete_to_end => self.editor.deleteToEnd(),
+            .delete_forward => self.editor.delete(),
             .cycle_tools => {
                 self.transcript.cycleTools();
                 self.view.unselect();
@@ -6295,4 +6328,48 @@ test "default transcript mode navigates, toggles, scrolls open calls, copies, an
     try testing.expectEqual(@as(?transcript_view.Focus, null), tui.view.focus);
     try testing.expect(tui.transcript.items.items[1].tool.group_open);
     try testing.expect(tui.transcript.items.items[1].tool.open);
+}
+
+test "editor keys work via default TUI actions and can be rebound or unbound" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try tui.editor.insert("one two three");
+    // Default ctrl+a jumps to start, ctrl+f moves right, ctrl+e jumps to end.
+    try testing.expect(try tui.handle(ctrl('a')));
+    try testing.expectEqual(@as(usize, 0), tui.editor.cursor);
+    try testing.expect(try tui.handle(ctrl('f')));
+    try testing.expectEqual(@as(usize, 1), tui.editor.cursor);
+    try testing.expect(try tui.handle(ctrl('d')));
+    try testing.expectEqualStrings("oe two three", tui.editor.slice());
+    try testing.expect(try tui.handle(ctrl('e')));
+    try testing.expectEqual(@as(usize, "oe two three".len), tui.editor.cursor);
+    // Default ctrl+w deletes last word, ctrl+b moves left, alt+b moves word left, alt+d deletes word forward.
+    try testing.expect(try tui.handle(ctrl('w')));
+    try testing.expectEqualStrings("oe two ", tui.editor.slice());
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'b', .mods = .{ .alt = true } } }));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'd', .mods = .{ .alt = true } } }));
+    try testing.expectEqualStrings("oe  ", tui.editor.slice());
+    // Default ctrl+k kills to end of line, ctrl+u kills to start.
+    try testing.expect(try tui.handle(ctrl('a')));
+    try testing.expect(try tui.handle(ctrl('f')));
+    try testing.expect(try tui.handle(ctrl('k')));
+    try testing.expectEqualStrings("o", tui.editor.slice());
+    try testing.expect(try tui.handle(ctrl('u')));
+    try testing.expectEqualStrings("", tui.editor.slice());
+
+    // Rebinding ctrl+a moves cursor_home to f1; blocking ctrl+k makes ctrl+k do nothing.
+    try harness.setKeys(&.{
+        .{ .key = "f1", .action = "tui:cursor_home" },
+        .{ .key = "ctrl+k", .action = null },
+    });
+    try tui.editor.insert("hello");
+    try testing.expect(try tui.handle(ctrl('a')));
+    try testing.expectEqual(@as(usize, 5), tui.editor.cursor);
+    try harness.key(vaxis.Key.f1);
+    try testing.expectEqual(@as(usize, 0), tui.editor.cursor);
+    try testing.expect(try tui.handle(ctrl('k')));
+    try testing.expectEqualStrings("hello", tui.editor.slice());
 }

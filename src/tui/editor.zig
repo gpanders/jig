@@ -57,8 +57,55 @@ pub const Editor = struct {
         return self.pastes.items.len;
     }
 
-    /// Applies `key` to the editor and returns whether `key` was handled.
+    pub fn cursorHome(self: *Editor, width: u16) !void {
+        _ = self.arena.reset(.retain_capacity);
+        try self.home(self.arena.allocator(), width);
+    }
+
+    pub fn cursorEnd(self: *Editor, width: u16) !void {
+        _ = self.arena.reset(.retain_capacity);
+        try self.endOfLine(self.arena.allocator(), width);
+    }
+
+    pub fn wordLeft(self: *Editor) void {
+        self.cursor = wordStart(self.text.items, self.cursor);
+        self.leavePaste(false);
+    }
+
+    pub fn wordRight(self: *Editor) void {
+        self.cursor = wordEnd(self.text.items, self.cursor);
+        self.leavePaste(true);
+    }
+
+    pub fn deleteWordBack(self: *Editor) void {
+        self.deleteRange(spacedWordStart(self.text.items, self.cursor), self.cursor);
+    }
+
+    pub fn deleteWordForward(self: *Editor) void {
+        self.deleteRange(self.cursor, wordEnd(self.text.items, self.cursor));
+    }
+
+    pub fn deleteToStart(self: *Editor) void {
+        const start = lineStart(self.text.items, self.cursor);
+        self.deleteRange(if (start == self.cursor) self.cursor -| 1 else start, self.cursor);
+    }
+
+    pub fn deleteToEnd(self: *Editor) void {
+        const end = lineEnd(self.text.items, self.cursor);
+        const joined = end == self.cursor and end < self.text.items.len;
+        self.deleteRange(self.cursor, if (joined) end + 1 else end);
+    }
+
+    /// Applies `key` with the full built-in editor key set (used by dialogs
+    /// and standalone editor instances).
     pub fn handleKey(self: *Editor, key: vaxis.Key, width: u16) !bool {
+        if (try self.handleEmacsKey(key, width)) return true;
+        return self.handleUnboundKey(key, width);
+    }
+
+    /// Applies hardware navigation, deletion, and printable input that are not
+    /// bound as named TUI actions.
+    pub fn handleUnboundKey(self: *Editor, key: vaxis.Key, width: u16) !bool {
         _ = self.arena.reset(.retain_capacity);
         const arena = self.arena.allocator();
 
@@ -66,86 +113,98 @@ pub const Editor = struct {
             self.backspace();
             return true;
         }
-
-        if (key.matches(vaxis.Key.delete, .{}) or key.matches('d', .{ .ctrl = true })) {
+        if (key.matches(vaxis.Key.delete, .{})) {
             self.delete();
             return true;
         }
-
-        if (key.matches(vaxis.Key.left, .{}) or key.matches('b', .{ .ctrl = true })) {
+        if (key.matches(vaxis.Key.left, .{})) {
             self.left();
             return true;
         }
-
-        if (key.matches(vaxis.Key.right, .{}) or key.matches('f', .{ .ctrl = true })) {
+        if (key.matches(vaxis.Key.right, .{})) {
             self.right();
             return true;
         }
-
-        if (key.matches(vaxis.Key.home, .{}) or key.matches('a', .{ .ctrl = true })) {
+        if (key.matches(vaxis.Key.home, .{})) {
             try self.home(arena, width);
             return true;
         }
-
-        if (key.matches(vaxis.Key.end, .{}) or key.matches('e', .{ .ctrl = true })) {
+        if (key.matches(vaxis.Key.end, .{})) {
             try self.endOfLine(arena, width);
             return true;
         }
-
-        if (key.matches('b', .{ .alt = true }) or key.matches(vaxis.Key.left, .{ .alt = true })) {
-            self.cursor = wordStart(self.text.items, self.cursor);
-            self.leavePaste(false);
+        if (key.matches(vaxis.Key.left, .{ .alt = true })) {
+            self.wordLeft();
             return true;
         }
-
-        if (key.matches('f', .{ .alt = true }) or key.matches(vaxis.Key.right, .{ .alt = true })) {
-            self.cursor = wordEnd(self.text.items, self.cursor);
-            self.leavePaste(true);
+        if (key.matches(vaxis.Key.right, .{ .alt = true })) {
+            self.wordRight();
             return true;
         }
-
         if (key.matches(vaxis.Key.backspace, .{ .alt = true })) {
             self.deleteRange(wordStart(self.text.items, self.cursor), self.cursor);
             return true;
         }
-
-        if (key.matches('w', .{ .ctrl = true })) {
-            self.deleteRange(spacedWordStart(self.text.items, self.cursor), self.cursor);
-            return true;
-        }
-
-        if (key.matches('d', .{ .alt = true })) {
-            self.deleteRange(self.cursor, wordEnd(self.text.items, self.cursor));
-            return true;
-        }
-
-        if (key.matches('u', .{ .ctrl = true })) {
-            const start = lineStart(self.text.items, self.cursor);
-            self.deleteRange(if (start == self.cursor) self.cursor -| 1 else start, self.cursor);
-            return true;
-        }
-
-        if (key.matches('k', .{ .ctrl = true })) {
-            const end = lineEnd(self.text.items, self.cursor);
-            const joined = end == self.cursor and end < self.text.items.len;
-            self.deleteRange(self.cursor, if (joined) end + 1 else end);
-            return true;
-        }
-
         if (key.matches(vaxis.Key.up, .{})) {
             try self.up(arena, width);
             return true;
         }
-
         if (key.matches(vaxis.Key.down, .{})) {
             try self.down(arena, width);
             return true;
         }
-
         if (key.text) |text| if (!key.mods.ctrl) {
             try self.insert(text);
             return true;
         };
+        return false;
+    }
+
+    fn handleEmacsKey(self: *Editor, key: vaxis.Key, width: u16) !bool {
+        if (key.matches('d', .{ .ctrl = true })) {
+            self.delete();
+            return true;
+        }
+        if (key.matches('b', .{ .ctrl = true })) {
+            self.left();
+            return true;
+        }
+        if (key.matches('f', .{ .ctrl = true })) {
+            self.right();
+            return true;
+        }
+        if (key.matches('a', .{ .ctrl = true })) {
+            try self.cursorHome(width);
+            return true;
+        }
+        if (key.matches('e', .{ .ctrl = true })) {
+            try self.cursorEnd(width);
+            return true;
+        }
+        if (key.matches('b', .{ .alt = true })) {
+            self.wordLeft();
+            return true;
+        }
+        if (key.matches('f', .{ .alt = true })) {
+            self.wordRight();
+            return true;
+        }
+        if (key.matches('w', .{ .ctrl = true })) {
+            self.deleteWordBack();
+            return true;
+        }
+        if (key.matches('d', .{ .alt = true })) {
+            self.deleteWordForward();
+            return true;
+        }
+        if (key.matches('u', .{ .ctrl = true })) {
+            self.deleteToStart();
+            return true;
+        }
+        if (key.matches('k', .{ .ctrl = true })) {
+            self.deleteToEnd();
+            return true;
+        }
         return false;
     }
 
