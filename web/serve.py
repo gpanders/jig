@@ -301,6 +301,7 @@ def _read_journal_summary(path, sid):
     locked = False
     cwd = ""
     preview = ""
+    title = ""
     try:
         st = os.stat(path)
         mtime_ms = int(st.st_mtime * 1000)
@@ -315,11 +316,15 @@ def _read_journal_summary(path, sid):
                     obj = json.loads(line)
                 except ValueError:
                     continue
-                if i == 0 and isinstance(obj, dict) and obj.get("type") == "session":
+                if not isinstance(obj, dict):
+                    continue
+                kind = obj.get("type")
+                if i == 0 and kind == "session":
                     cwd = obj.get("cwd") or ""
-                elif isinstance(obj, dict) and obj.get("type") == "user":
+                elif kind == "user" and not preview:
                     preview = _format_preview(obj.get("text") or "")
-                    break
+                elif kind == "title":
+                    title = obj.get("title") or ""
     except OSError:
         return None
     return {
@@ -327,6 +332,7 @@ def _read_journal_summary(path, sid):
         "cwd": cwd,
         "mtime_ms": mtime_ms,
         "preview": preview,
+        "title": title,
         "locked": locked,
         "live": None,
         "older_core": False,
@@ -404,6 +410,8 @@ def list_sessions(show_all=False, cwd=""):
                     entries[sid]["live"] = live
                     if not entries[sid]["preview"] and info.get("preview"):
                         entries[sid]["preview"] = info["preview"]
+                    if "title" in info:
+                        entries[sid]["title"] = info.get("title") or ""
                     if not entries[sid]["cwd"] and info.get("cwd"):
                         entries[sid]["cwd"] = info["cwd"]
                 else:
@@ -412,6 +420,7 @@ def list_sessions(show_all=False, cwd=""):
                         "cwd": info.get("cwd") or "",
                         "mtime_ms": now_ms,
                         "preview": info.get("preview") or "",
+                        "title": info.get("title") or "",
                         "locked": False,
                         "live": live,
                         "older_core": False,

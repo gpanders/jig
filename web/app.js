@@ -10,6 +10,7 @@ let nextId = 1;
 const pending = new Map();
 
 let session = null;
+let sessionTitle = "";
 let models = [];
 let selection = { model: "", level: null };
 let usage = null;
@@ -647,6 +648,22 @@ function renderQueue() {
   $("queue").replaceChildren(...queued.map((text) => el("div", "queued", `queued: ${text}`)));
 }
 
+function cwdBase(cwd) {
+  if (!cwd) return "";
+  const trimmed = cwd.replace(/\/+$/, "");
+  if (!trimmed) return cwd;
+  const slash = trimmed.lastIndexOf("/");
+  return slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
+}
+
+function renderTitle() {
+  const button = $("title");
+  button.textContent = sessionTitle || "Untitled";
+  button.classList.toggle("muted", !sessionTitle);
+  const label = sessionTitle || cwdBase(session?.cwd ?? "");
+  document.title = label ? `${label} · jig` : "jig";
+}
+
 function renderHeader() {
   const model = $("model");
   model.replaceChildren(...models.map((choice) => {
@@ -663,6 +680,7 @@ function renderHeader() {
     return option;
   }));
   $("session").textContent = session ? `${session.cwd}${session.id ? ` · ${session.id}` : ""}` : "";
+  renderTitle();
   renderUsage();
 }
 
@@ -775,7 +793,7 @@ function showSessions(list) {
   header.append(el("strong", "", "Sessions"), all, close);
   const entries = el("div", "items");
   for (const entry of list) {
-    const parts = [entry.preview || entry.id];
+    const parts = [entry.title || entry.preview || entry.id];
     if (sessionsAll && entry.cwd) parts.push(entry.cwd);
     if (entry.live) parts.push(entry.live);
     else if (entry.older_core) parts.push("held by an older core");
@@ -862,6 +880,12 @@ function handle(message) {
     case "dialog_open": openDialog(params); break;
     case "dialog_close": closeDialog(params); break;
     case "agent_start": case "agent_end": break;
+    case "agent_update":
+      if (!params.parent) {
+        sessionTitle = params.title ?? "";
+        renderTitle();
+      }
+      break;
     default: console.warn("unknown message", message);
   }
 }
@@ -905,6 +929,8 @@ function attach() {
     setTools(options.tools);
     setTimestamps(options.timestamps);
     session = result.session;
+    const root = (result.agents ?? []).find((a) => !a.parent);
+    sessionTitle = root?.title ?? "";
     models = session.models;
     selection = { model: session.model, level: session.level };
     renderHeader();
@@ -953,6 +979,33 @@ $("level").onchange = (event) => request("set_thinking", { agent: session.id ?? 
 $("timestamps").onclick = () => setTimestamps(!options.timestamps);
 $("tools").onclick = () => setTools(nextTools[options.tools]);
 $("thinking").onclick = () => setThinking(nextThinking[options.thinking]);
+function closeTitleInput() {
+  $("title-input").hidden = true;
+  $("title").hidden = false;
+}
+
+$("title").onclick = () => {
+  if (!session) return;
+  const input = $("title-input");
+  $("title").hidden = true;
+  input.hidden = false;
+  input.value = sessionTitle;
+  input.focus();
+  input.select();
+};
+$("title-input").addEventListener("keydown", (event) => {
+  if (event.key === "Escape") {
+    event.preventDefault();
+    closeTitleInput();
+  } else if (event.key === "Enter" && !event.isComposing) {
+    event.preventDefault();
+    const title = $("title-input").value.trim();
+    closeTitleInput();
+    request("set_title", { agent: session?.id ?? "", title });
+  }
+});
+$("title-input").addEventListener("blur", closeTitleInput);
+
 $("list-sessions").onclick = listSessions;
 $("restart").onclick = () => request("restart", undefined, (result, error) => !error && attach());
 

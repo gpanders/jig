@@ -91,11 +91,16 @@
   button { font: inherit; }
   #status.working { color: var(--accent); }
   #status.blocked { color: var(--warning); }
+  #title { background: transparent; border: 1px solid transparent; border-radius: 4px; padding: 2px 6px; cursor: pointer; }
+  #title:hover { border-color: var(--line); }
+  #title-input { font: inherit; padding: 2px 6px; min-width: 14em; }
 </style>
 </head>
 <body>
 <header>
   <strong>jig</strong>
+  <button id="title" class="muted" title="Click to rename session">Untitled</button>
+  <input id="title-input" hidden placeholder="Session title (empty clears)">
   <select id="model" title="Model"></select>
   <select id="level" title="Thinking"></select>
   <span id="session" class="muted"></span>

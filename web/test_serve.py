@@ -2,11 +2,14 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 import urllib.error
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import serve
 JIG = os.environ.get("JIG", os.path.join(HERE, "..", "zig-out", "bin", "jig"))
 
 
@@ -185,6 +188,64 @@ class ServeTest(unittest.TestCase):
         self.assertEqual(1, len(matching))
         self.assertEqual("idle", matching[0]["live"])
         self.assertFalse(matching[0]["older_core"])
+        self.assertEqual("", matching[0]["title"])
+
+    def test_set_title_broadcasts_agent_update_and_updates_sessions(self):
+        client = self.proxy.connect()
+        self.addCleanup(client.close)
+        attached = client.attach()["result"]
+        sid = attached["session"]["id"]
+        self.assertEqual(1, len(attached["agents"]))
+        self.assertEqual("", attached["agents"][0]["parent"])
+        self.assertEqual("", attached["agents"][0]["title"])
+
+        def set_and_wait(title):
+            req_id = client.send("set_title", {"agent": sid, "title": title})
+            response = None
+            updated = None
+            while response is None or updated is None:
+                _, msg = client.event()
+                if msg.get("id") == req_id:
+                    response = msg
+                elif msg.get("method") == "agent_update":
+                    updated = msg
+            self.assertIsNone(response["result"])
+            return updated
+
+        updated = set_and_wait("Ship web titles")
+        self.assertEqual("Ship web titles", updated["params"]["title"])
+
+        url = f"{self.proxy.base}/sessions?token={self.proxy.token}&all=1"
+        with urllib.request.urlopen(url, timeout=5) as response:
+            sessions = json.loads(response.read().decode())
+        matching = [s for s in sessions if s["id"] == sid]
+        self.assertEqual("Ship web titles", matching[0]["title"])
+
+        cleared = set_and_wait("")
+        self.assertEqual("", cleared["params"]["title"])
+
+
+class JournalSummaryTest(unittest.TestCase):
+    def test_reads_latest_title_and_clearing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "s1.jsonl")
+            lines = [
+                {"type": "session", "version": 1, "id": "s1", "cwd": "/work/app"},
+                {"type": "user", "id": "u1", "parent": None, "time": 1, "text": "hello world"},
+                {"type": "title", "id": "t1", "parent": "u1", "time": 2, "title": "First"},
+                {"type": "title", "id": "t2", "parent": "t1", "time": 3, "title": "Latest"},
+            ]
+            with open(path, "w", encoding="utf-8") as f:
+                for line in lines:
+                    f.write(json.dumps(line) + "\n")
+            summary = serve._read_journal_summary(path, "s1")
+            self.assertEqual("hello world", summary["preview"])
+            self.assertEqual("Latest", summary["title"])
+
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(json.dumps({"type": "title", "id": "t3", "parent": "t2", "time": 4, "title": ""}) + "\n")
+            cleared = serve._read_journal_summary(path, "s1")
+            self.assertEqual("", cleared["title"])
 
 
 if __name__ == "__main__":
