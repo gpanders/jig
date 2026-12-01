@@ -15,6 +15,8 @@ let models = [];
 let selection = { model: "", level: null };
 let usage = null;
 let queued = [];
+let jobs = new Map();
+let jobsTimer = null;
 let items = [];
 let tools = new Map();
 let open = null;
@@ -632,16 +634,138 @@ function toolOutput(output) {
 function toolResult(result) {
   const tool = tools.get(result.call_id);
   if (!tool) return;
-  tool.mark.textContent = result.is_error ? "✗" : "✓";
-  tool.mark.className = `mark ${result.is_error ? "failed" : "done"}`;
-  tool.state = result.is_error ? "failed" : "done";
   tool.time ||= result.time;
   seen(result.time);
   stamp(tool.summary, tool.time);
-  if (tool.group) renderGroup(tool.group);
   tool.actions.replaceChildren();
+  if (tool.jobRunning) {
+    tool.result.textContent = "background";
+    if (!tool.outputText && result.body?.length) tool.output.replaceChildren(renderBody(result.body));
+    return;
+  }
+  tool.mark.textContent = result.is_error ? "✗" : "✓";
+  tool.mark.className = `mark ${result.is_error ? "failed" : "done"}`;
+  tool.state = result.is_error ? "failed" : "done";
+  if (tool.group) renderGroup(tool.group);
   tool.result.replaceChildren(renderBlock(result.summary));
   tool.output.replaceChildren(renderBody(result.body));
+}
+
+function shortJobSuffix(id) {
+  const slash = id.lastIndexOf("/");
+  return slash >= 0 ? id.slice(slash + 1) : id;
+}
+
+function formatElapsed(ms) {
+  const seconds = Math.max(0, Math.floor(ms / 1000));
+  if (seconds < 60) return `${seconds}s`;
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
+  const hours = Math.floor(minutes / 60);
+  return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+function jobStatusText(status, code) {
+  switch (status) {
+    case "completed": return "completed";
+    case "failed": return "failed";
+    case "stopped": return "stopped";
+    case "exited": return code === 0 ? "completed" : code != null ? `exit ${code}` : "exited";
+    case "signal": return code != null ? `signal ${code}` : "killed";
+    default: return status;
+  }
+}
+
+function jobStatusFailed(status, code) {
+  return status === "failed" || status === "signal" || (status === "exited" && (code ?? 0) !== 0);
+}
+
+function applyJobToTool(job) {
+  const tool = tools.get(job.call);
+  if (!tool) return;
+  if (!job.status) {
+    tool.jobRunning = true;
+    tool.mark.textContent = "●";
+    tool.mark.className = "mark running";
+    tool.state = "running";
+    tool.result.textContent = "background";
+  } else {
+    tool.jobRunning = false;
+    const failed = jobStatusFailed(job.status, job.code);
+    tool.mark.textContent = failed ? "✗" : "✓";
+    tool.mark.className = `mark ${failed ? "failed" : "done"}`;
+    tool.state = failed ? "failed" : "done";
+    tool.result.textContent = jobStatusText(job.status, job.code);
+    if (!tool.outputText && job.result) {
+      tool.outputText = job.result;
+      tool.output.textContent = job.result;
+    }
+  }
+  if (tool.group) renderGroup(tool.group);
+}
+
+function jobOutput(output) {
+  const tool = tools.get(output.call);
+  if (!tool) return;
+  tool.outputText += output.text;
+  follow(() => (tool.output.textContent = tool.outputText));
+}
+
+function clearJobs() {
+  jobs.clear();
+  if (jobsTimer) {
+    clearInterval(jobsTimer);
+    jobsTimer = null;
+  }
+  $("jobs").replaceChildren();
+}
+
+function renderJobs() {
+  const list = [...jobs.values()];
+  list.sort((a, b) => Number(Boolean(a.status)) - Number(Boolean(b.status)));
+  const now = Date.now();
+  const hasRunning = list.some((job) => !job.status);
+  if (hasRunning && !jobsTimer) jobsTimer = setInterval(renderJobs, 1000);
+  if (!hasRunning && jobsTimer) {
+    clearInterval(jobsTimer);
+    jobsTimer = null;
+  }
+  const nodes = list.map((job) => {
+    const row = el("div", "job-row");
+    const running = !job.status;
+    const failed = !running && jobStatusFailed(job.status, job.code);
+    const glyph = running ? "●" : failed ? "✗" : job.status === "stopped" ? "■" : "✓";
+    row.append(el("span", `mark ${running ? "running" : failed ? "failed" : "done"}`, glyph));
+    row.append(el("span", "muted", `#${shortJobSuffix(job.id)}`));
+    if (session?.id && job.agent && job.agent !== session.id) {
+      row.append(el("span", "muted", `agent ${shortJobSuffix(job.agent)} ·`));
+    }
+    row.append(el("span", "bold", job.tool));
+    const firstLine = (job.summary || "").split("\n")[0];
+    if (firstLine && firstLine !== job.tool) row.append(el("span", "summary", firstLine));
+    else row.append(el("span", "summary", ""));
+    const elapsed = formatElapsed((job.ended_ms ?? now) - job.started_ms);
+    const meta = running ? elapsed : `${jobStatusText(job.status, job.code)} · ${elapsed}`;
+    row.append(el("span", failed ? "elapsed error" : "elapsed", meta));
+    if (tools.has(job.call)) {
+      const openBtn = el("button", "", "Open");
+      openBtn.onclick = () => {
+        const tool = tools.get(job.call);
+        if (!tool) return;
+        if (tool.group) tool.group.node.open = true;
+        tool.node.open = true;
+        tool.node.scrollIntoView({ block: "nearest" });
+      };
+      row.append(openBtn);
+    }
+    if (running) {
+      const stopBtn = el("button", "", "Stop");
+      stopBtn.onclick = () => request("stop_job", { id: job.id });
+      row.append(stopBtn);
+    }
+    return row;
+  });
+  $("jobs").replaceChildren(...nodes);
 }
 
 function renderQueue() {
@@ -828,9 +952,13 @@ async function listSessions() {
 function handle(message) {
   const params = message.params;
   switch (message.method) {
-    case "resync": clearTranscript(); break;
+    case "resync": clearTranscript(); clearJobs(); break;
     case "subscription_end": clearTranscript(); subscribe(); break;
-    case "replay_start": case "replay_end": break;
+    case "replay_start": break;
+    case "replay_end":
+      for (const job of jobs.values()) applyJobToTool(job);
+      renderJobs();
+      break;
     case "reply_start": replyTime = params.time; seen(replyTime); break;
     case "user_message": user(params.text, params.time); break;
     case "queued_prompt": queued.push(params); renderQueue(); break;
@@ -886,6 +1014,30 @@ function handle(message) {
         renderTitle();
       }
       break;
+    case "job_start":
+      jobs.set(params.id, { ...params });
+      applyJobToTool(params);
+      renderJobs();
+      break;
+    case "job_end": {
+      const job = jobs.get(params.id);
+      if (job) {
+        job.status = params.status;
+        job.code = params.code ?? null;
+        job.result = params.result ?? "";
+        job.ended_ms = params.ended_ms;
+        applyJobToTool(job);
+        renderJobs();
+      }
+      break;
+    }
+    case "job_remove":
+      jobs.delete(params);
+      renderJobs();
+      break;
+    case "job_output":
+      jobOutput(params);
+      break;
     default: console.warn("unknown message", message);
   }
 }
@@ -935,6 +1087,9 @@ function attach() {
     selection = { model: session.model, level: session.level };
     renderHeader();
     queued = [];
+    clearJobs();
+    for (const job of result.jobs ?? []) jobs.set(job.id, { ...job });
+    renderJobs();
     handle({ method: "status", params: result.status ?? {} });
     handle({ method: "actions", params: result.actions ?? [] });
     if (result.usage) handle({ method: "usage", params: result.usage });

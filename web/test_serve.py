@@ -224,6 +224,15 @@ class ServeTest(unittest.TestCase):
         cleared = set_and_wait("")
         self.assertEqual("", cleared["params"]["title"])
 
+    def test_attach_reports_jobs_and_stop_job_rejects_unknown_id(self):
+        client = self.proxy.connect()
+        self.addCleanup(client.close)
+        attached = client.attach()["result"]
+        sid = attached["session"]["id"]
+        self.assertEqual([], attached["jobs"])
+        self.assertEqual("invalid", client.call("stop_job", {"id": "bad"})["error"]["code"])
+        self.assertEqual("unknown_job", client.call("stop_job", {"id": f"{sid}/99"})["error"]["code"])
+
 
 class JournalSummaryTest(unittest.TestCase):
     def test_reads_latest_title_and_clearing(self):
