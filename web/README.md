@@ -19,9 +19,10 @@ The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow` and `$ 
 
 - The browser reads core messages from `/events` as server-sent events.
 - The browser sends each request as a POST to `/rpc`.
+- The browser reads saved and live sessions from `/sessions`.
 - One browser connection is the UI at a time. A new connection replaces the old one, and the proxy detaches a UI whose connection closes.
 - The proxy changes request IDs, so IDs from different page loads do not collide in the core.
-- `/events` and `/rpc` need the token. All requests need a `Host` of `127.0.0.1` or `localhost`. Without these checks, any web page could send prompts to the agent.
+- `/events`, `/rpc`, and `/sessions` need the token. All requests need a `Host` of `127.0.0.1` or `localhost`. Without these checks, any web page could send prompts to the agent.
 
 ## Vendored libraries
 

@@ -49,20 +49,34 @@ jig --model workers-ai/deepseek-v4.1-flash
 
 ## Sessions and restarts
 
-Jig stores sessions under `$XDG_STATE_HOME/jig/sessions` (default: `~/.local/state/jig/sessions`). Only one Jig process can write to a session at a time. When the TUI closes a saved session, Jig prints the `jig --session <id>` command to resume it.
+Each Jig core runs one session. Jig stores sessions under `$XDG_STATE_HOME/jig/sessions` (default: `~/.local/state/jig/sessions`). Only one core writes to a session file at a time. When the TUI closes a saved session, Jig prints the `jig --session <id>` command to resume it.
 
-Inside the TUI, open the command palette (`ctrl+shift+p`) to start a new session or resume a saved one without leaving Jig. The session picker defaults to the current working directory. Press `alt+a` inside the picker to toggle between the current directory and all directories.
+Inside the TUI, open the command palette (`ctrl+shift+p`) to start a new session or switch to another session without leaving Jig. Switching happens in the TUI by opening or attaching to another core process, so an active run never stops when you switch away. The TUI keeps connections to opened cores alive until you quit.
 
-Press `ctrl+shift+r` while Jig is idle to restart it. Both the TUI and the core restart from the binary on disk, reloading `init.lua`. Restarting preserves a saved session. A session started with `--no-session` is lost on restart, along with any unsent text in the editor.
+The session picker lists saved sessions and live cores with their state (`running`, `idle`, or `waiting on a dialog`). A saved session locked by an older core without a socket is marked `held by an older core`. The picker defaults to the current working directory. Press `alt+a` inside the picker to toggle between the current directory and all directories.
+
+Changing directories with the `cd` tool moves the root agent inside its current core.
+
+Press `ctrl+shift+r` while Jig is idle to restart it. Both the TUI and the active core restart from the binary on disk, reloading `init.lua`. Restarting preserves a saved session. A session started with `--no-session` is lost on restart, along with any unsent text in the editor.
 
 Each core listens on a socket in a private runtime directory:
 
 - On Linux: `$XDG_RUNTIME_DIR/jig/<pid>/core.sock`, or `/tmp/jig-<uid>/<pid>/core.sock` without `XDG_RUNTIME_DIR`.
 - On macOS: `$TMPDIR/jig-<uid>/<pid>/core.sock`.
 
-The `session` file next to the socket holds the id of the core's session. More than one UI can attach to the core through the socket. Commands in the sandbox cannot reach the socket.
+The `session` file next to the socket holds the core's session id. Multiple UIs can connect to the same core through the socket. Commands in the sandbox cannot reach the socket.
 
-The TUI starts its core with `jig serve --stdio`. That core ends when no client is connected: when the TUI and every UI on the socket closed their connections. A UI on the socket keeps the core running after the TUI quits. The session file keeps the session, so `jig --session <id>` resumes it later.
+Clients interact with a core through `attach` and `subscribe`:
+
+- `attach` registers an interactive UI so it receives session state, actions, and dialogs.
+- `subscribe` streams one agent's transcript after replaying its history.
+
+Core lifetime depends on how the core started:
+
+- `jig serve --stdio` (used by the TUI) exits once every connected client disconnects.
+- Standalone `jig serve` runs until an attached client sends `stop`.
+
+Quitting the TUI closes its core connections without sending `stop`. Any core with another connected client stays running. Any core started with `--stdio` and no remaining clients exits. Its session file stays on disk, so `jig --session <id>` resumes it later.
 
 If the core stops unexpectedly during a saved session, the terminal UI starts a new core and resumes from the session file. Any unfinished tool call receives the result `result unknown: the core stopped` and does not run again. If the core stops twice in quick succession, or stops under `--no-session`, Jig exits.
 

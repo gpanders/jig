@@ -64,7 +64,7 @@ jig has three main "big ideas":
 
 2. Agent trees as a first class feature
 
-   jig's core handles one or more "agent trees" (sessions). Each tree has a root agent, which is usually the agent that user interacts with. The root agent can spawn child agents, and those in turn can spawn child agents, creating an agent tree. UIs can subscribe to events to any agent node in any agent tree, allowing UIs to view multiple sessions concurrently. This also means multiple sessions can run at the same time in a single jig instance, allowing users to jump between sessions in a single instance.
+   Each jig core runs one session as an agent tree. Each tree has a root agent, which is usually the agent the user interacts with. The root agent can spawn child agents, and those in turn can spawn child agents, creating an agent tree. UIs can subscribe to events from any agent node in the tree, and connect to multiple cores at once to switch between concurrent sessions without stopping a run.
 
 3. First class sandboxing
 
