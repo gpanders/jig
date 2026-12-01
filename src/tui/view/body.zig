@@ -802,6 +802,35 @@ test "body.render prefixes unnumbered bash code part with $ and highlights bash 
     try testing.expect(saw_str);
 }
 
+test "body.render highlights markdown read preserving text and coloring headings" {
+    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    defer languages.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const parts = [_]content.Part{
+        try content.codePart(
+            arena,
+            .{ .language = "md", .lines = try content.codeLines(arena, "# Hello\n\nUse `zig`.", 1) },
+            "# Hello\n\nUse `zig`.",
+        ),
+    };
+    const rendered = try render(testing.allocator, &languages, &parts);
+    defer rendered.deinit(testing.allocator);
+
+    var saw_heading = false;
+    var saw_code = false;
+    for (rendered.block.runs, rendered.tokens) |run, token| {
+        const text = rendered.block.slice(run);
+        if (std.mem.eql(u8, text, "# Hello") and token == .keyword) saw_heading = true;
+        if (std.mem.eql(u8, text, "`zig`") and token == .string) saw_code = true;
+    }
+    try testing.expect(saw_heading);
+    try testing.expect(saw_code);
+}
+
 test "body.render formats text/x-diff with aligned numbers, signs, and intra-line bold" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

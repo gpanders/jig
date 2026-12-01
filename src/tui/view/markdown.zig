@@ -7,8 +7,10 @@ const vxfw = vaxis.vxfw;
 const Allocator = std.mem.Allocator;
 
 const CountingAllocator = @import("../../CountingAllocator.zig");
+const helpers = @import("../../testing.zig");
 const markdown = @import("../markdown.zig");
 const source = @import("../source.zig");
+const syntax = @import("../syntax.zig");
 const Block = markdown.Block;
 const Inline = markdown.Inline;
 const Theme = @import("theme.zig").Theme;
@@ -26,12 +28,13 @@ pub fn widget(
     arena: Allocator,
     text: []const u8,
     theme: *const Theme,
+    languages: ?*syntax.Languages,
     base: vaxis.Style,
     breaks: Breaks,
     sources: bool,
 ) Allocator.Error!vxfw.Widget {
     const document = try markdown.parse(arena, text, .{ .sources = sources });
-    var ctx: Context = .{ .theme = theme, .base = base, .breaks = breaks };
+    var ctx: Context = .{ .theme = theme, .languages = languages, .base = base, .breaks = breaks };
     if (sources) {
         const origin = try arena.create(source.Origin);
         origin.* = .{ .text = text, .nodes = document.nodes };
@@ -47,11 +50,12 @@ pub fn memoized(
     scope: Memo.Scope,
     text: []const u8,
     theme: *const Theme,
+    languages: ?*syntax.Languages,
     base: vaxis.Style,
     breaks: Breaks,
 ) Allocator.Error!vxfw.Widget {
     const blocks = try scope.parse.blocks(arena, text);
-    const ctx: Context = .{ .theme = theme, .base = base, .breaks = breaks };
+    const ctx: Context = .{ .theme = theme, .languages = languages, .base = base, .breaks = breaks };
     var children: std.ArrayList(vxfw.Widget) = .empty;
     for (blocks, 0..) |block, index| {
         if (index > 0) try children.append(arena, try blank(arena));
@@ -119,6 +123,7 @@ pub const Breaks = enum {
 
 const Context = struct {
     theme: *const Theme,
+    languages: ?*syntax.Languages = null,
     base: vaxis.Style,
     breaks: Breaks = .join,
     /// How many lists hold this one.
@@ -179,6 +184,39 @@ fn shown(
     );
 }
 
+fn shownCode(
+    arena: Allocator,
+    text: source.Text,
+    info: []const u8,
+    base: vaxis.Style,
+    ctx: Context,
+) Allocator.Error!vxfw.Widget {
+    const langs = ctx.languages orelse return shown(arena, text, base, true, ctx);
+    if (info.len == 0 or text.text.len == 0) return shown(arena, text, base, true, ctx);
+    const ranges = langs.highlight(arena, info, text.text) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.InvalidQuery, error.ParserLanguage => return shown(arena, text, base, true, ctx),
+    };
+    if (ranges.len == 0) return shown(arena, text, base, true, ctx);
+
+    var segments: std.ArrayList(vaxis.Segment) = .empty;
+    var cursor: usize = 0;
+    for (ranges) |r| {
+        if (r.start > cursor) {
+            try segments.append(arena, .{ .text = text.text[cursor..r.start], .style = base });
+        }
+        try segments.append(arena, .{
+            .text = text.text[r.start..r.end],
+            .style = merge(base, ctx.theme.syntaxStyle(r.kind)),
+        });
+        cursor = r.end;
+    }
+    if (cursor < text.text.len) {
+        try segments.append(arena, .{ .text = text.text[cursor..], .style = base });
+    }
+    return textWidget(arena, segments.items, text.pieces, true, ctx);
+}
+
 fn column(arena: Allocator, blocks: []const Block, ctx: Context, spaced: bool) Allocator.Error!vxfw.Widget {
     var children: std.ArrayList(vxfw.Widget) = .empty;
     for (blocks, 0..) |block, index| {
@@ -211,7 +249,7 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
                 .text = " ",
                 .pieces = &.{},
             } else try code.text.slice(arena, 0, end);
-            const body = try shown(arena, text, merge(ctx.base, theme.code_block), true, ctx);
+            const body = try shownCode(arena, text, code.info.text, merge(ctx.base, theme.code_block), ctx);
             const indented = try arena.create(vxfw.Padding);
             indented.* = .{ .child = body, .padding = .{ .left = 2 } };
             if (code.info.text.len == 0) return indented.widget();
@@ -640,7 +678,7 @@ fn rowText(arena: Allocator, surface: vxfw.Surface, row: u16) ![]const u8 {
 const default_theme = &themes.default;
 
 fn drawText(arena: Allocator, text: []const u8, width: u16) !vxfw.Surface {
-    return (try widget(arena, text, default_theme, .{}, .join, false)).draw(testContext(arena, width));
+    return (try widget(arena, text, default_theme, null, .{}, .join, false)).draw(testContext(arena, width));
 }
 
 test "markup shows as styles, not as its characters" {
@@ -892,4 +930,32 @@ test "a streamed reply finishes each block once the next one starts" {
 
 fn toHtmlOf(arena: Allocator, text: []const u8) ![]const u8 {
     return markdown.toHtml(arena, (try markdown.parse(arena, text, .{})).blocks);
+}
+
+test "fenced lua block highlights keywords and unknown info string stays plain" {
+    if (!syntax.enabled) return error.SkipZigTest;
+    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    defer languages.deinit();
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const lua_md = "```lua\nlocal x = 1\n```";
+    const lua_surface = try (try widget(arena, lua_md, default_theme, &languages, .{}, .join, false)).draw(
+        testContext(arena, 40),
+    );
+    // Row 0 is the "lua" info label; row 1 is "  local x = 1" (indented by 2).
+    const kw_cell = cellAt(lua_surface, 2, 1).?;
+    try testing.expectEqualStrings("l", kw_cell.char.grapheme);
+    try testing.expectEqual(default_theme.syntaxStyle(.keyword).fg, kw_cell.style.fg);
+
+    const unknown_md = "```unknownlang\nlocal x = 1\n```";
+    const plain_surface = try (try widget(arena, unknown_md, default_theme, &languages, .{}, .join, false)).draw(
+        testContext(arena, 40),
+    );
+    const plain_cell = cellAt(plain_surface, 2, 1).?;
+    try testing.expectEqualStrings("l", plain_cell.char.grapheme);
+    try testing.expectEqual(default_theme.code_block.fg, plain_cell.style.fg);
 }

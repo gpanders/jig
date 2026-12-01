@@ -8,6 +8,8 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const ts = @import("treesitter_c");
 const helpers = @import("../testing.zig");
+const markdown = @import("markdown.zig");
+const md_source = @import("source.zig");
 
 /// Whether this build includes the tree-sitter runtime.
 pub const enabled = build_options.tree_sitter;
@@ -62,11 +64,13 @@ const DisabledLanguages = struct {
     }
 
     pub fn highlight(
-        _: *Languages,
-        _: Allocator,
-        _: []const u8,
-        _: []const u8,
+        self: *Languages,
+        arena: Allocator,
+        language: []const u8,
+        code: []const u8,
     ) Error![]const Range {
+        const canonical = resolve(language) orelse return &.{};
+        if (mem.eql(u8, canonical, "markdown")) return highlightMarkdown(self, arena, code);
         return &.{};
     }
 
@@ -394,6 +398,7 @@ const DynamicLanguages = if (enabled) struct {
     ) Error![]const Range {
         if (code.len == 0 or code.len > std.math.maxInt(u32)) return &.{};
         const canonical = resolve(language) orelse return &.{};
+        if (mem.eql(u8, canonical, "markdown")) return highlightMarkdown(self, arena, code);
         if (!isSafeName(canonical)) return &.{};
 
         const entry = try self.getOrLoad(canonical);
@@ -828,6 +833,169 @@ fn nodeSlice(node: ts.TSNode, code: []const u8) []const u8 {
     const end = ts.ts_node_end_byte(node);
     if (start >= end or end > code.len) return "";
     return code[start..end];
+}
+
+fn highlightMarkdown(langs: *Languages, arena: Allocator, code: []const u8) Error![]const Range {
+    if (code.len == 0 or code.len > std.math.maxInt(u32) / 4) return &.{};
+    const document = try markdown.parse(arena, code, .{ .sources = true });
+    var raw: std.ArrayList(RawCapture) = .empty;
+    var order: u32 = 0;
+    try collectMarkdownBlocks(langs, arena, code, document.blocks, document.starts, &raw, &order);
+    if (raw.items.len == 0) return &.{};
+    return flattenCaptures(arena, arena, raw.items);
+}
+
+fn pushRawRange(
+    arena: Allocator,
+    raw: *std.ArrayList(RawCapture),
+    order: *u32,
+    start: usize,
+    end: usize,
+    kind: Kind,
+    limit: usize,
+) Allocator.Error!void {
+    const s = @min(start, limit);
+    const e = @min(end, limit);
+    if (s >= e) return;
+    try raw.append(arena, .{ .start = @intCast(s), .end = @intCast(e), .kind = kind, .pattern = 0, .order = order.* });
+    order.* += 1;
+}
+
+fn collectMarkdownBlocks(
+    langs: *Languages,
+    arena: Allocator,
+    code: []const u8,
+    blocks: []const markdown.Block,
+    starts: ?[]const usize,
+    raw: *std.ArrayList(RawCapture),
+    order: *u32,
+) Error!void {
+    for (blocks, 0..) |block, idx| {
+        switch (block) {
+            .heading => |h| {
+                const start = if (starts) |s| s[idx] else (inlinesSpan(h.content) orelse continue).start;
+                const end = mem.findScalarPos(u8, code, start, '\n') orelse code.len;
+                try pushRawRange(arena, raw, order, start, end, .keyword, code.len);
+            },
+            .paragraph => |inlines| try collectMarkdownInlines(arena, code, inlines, raw, order),
+            .quote => |inner| try collectMarkdownBlocks(langs, arena, code, inner, null, raw, order),
+            .list => |list| {
+                for (list.items) |item| {
+                    try collectMarkdownBlocks(langs, arena, code, item, null, raw, order);
+                }
+            },
+            .table => |table| {
+                for (table.head) |cell| try collectMarkdownInlines(arena, code, cell, raw, order);
+                for (table.rows) |row| {
+                    for (row) |cell| try collectMarkdownInlines(arena, code, cell, raw, order);
+                }
+            },
+            .code => |block_code| try collectMarkdownCode(langs, arena, code, block_code, raw, order),
+            .rule => {},
+        }
+    }
+}
+
+fn collectMarkdownCode(
+    langs: *Languages,
+    arena: Allocator,
+    code: []const u8,
+    block: markdown.Block.Code,
+    raw: *std.ArrayList(RawCapture),
+    order: *u32,
+) Error!void {
+    if (textSpan(block.info)) |info_span| {
+        try pushRawRange(arena, raw, order, info_span.start, info_span.end, .comment, code.len);
+    }
+    const info = block.info.text;
+    const nested = info.len > 0 and !mem.eql(u8, resolve(info) orelse "", "markdown");
+    if (nested and block.text.text.len > 0 and block.text.pieces.len > 0) {
+        const inner = langs.highlight(arena, info, block.text.text) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidQuery, error.ParserLanguage => &.{},
+        };
+        if (inner.len > 0) {
+            for (inner) |r| {
+                const s = block.text.startOf(r.start);
+                const e = block.text.endOf(r.end);
+                try pushRawRange(arena, raw, order, s, e, r.kind, code.len);
+            }
+            return;
+        }
+    }
+    for (block.text.pieces) |piece| {
+        try pushRawRange(arena, raw, order, piece.src.start, piece.src.end, .string, code.len);
+    }
+}
+
+fn collectMarkdownInlines(
+    arena: Allocator,
+    code: []const u8,
+    inlines: []const markdown.Inline,
+    raw: *std.ArrayList(RawCapture),
+    order: *u32,
+) Allocator.Error!void {
+    for (inlines) |item| {
+        switch (item) {
+            .code => |t| {
+                const span = textSpan(t) orelse continue;
+                const s = if (span.start > 0 and code[span.start - 1] == '`') span.start - 1 else span.start;
+                const e = if (span.end < code.len and code[span.end] == '`') span.end + 1 else span.end;
+                try pushRawRange(arena, raw, order, s, e, .string, code.len);
+            },
+            .strong => |children| {
+                if (inlinesSpan(children)) |span| {
+                    try pushRawRange(arena, raw, order, span.start, span.end, .keyword, code.len);
+                }
+                try collectMarkdownInlines(arena, code, children, raw, order);
+            },
+            .emphasis => |children| {
+                if (inlinesSpan(children)) |span| {
+                    try pushRawRange(arena, raw, order, span.start, span.end, .type, code.len);
+                }
+                try collectMarkdownInlines(arena, code, children, raw, order);
+            },
+            .strike => |children| {
+                if (inlinesSpan(children)) |span| {
+                    try pushRawRange(arena, raw, order, span.start, span.end, .comment, code.len);
+                }
+                try collectMarkdownInlines(arena, code, children, raw, order);
+            },
+            .link => |link| {
+                if (inlinesSpan(link.content)) |span| {
+                    try pushRawRange(arena, raw, order, span.start, span.end, .function, code.len);
+                }
+                try collectMarkdownInlines(arena, code, link.content, raw, order);
+            },
+            .text, .soft_break, .hard_break => {},
+        }
+    }
+}
+
+fn textSpan(text: md_source.Text) ?md_source.Span {
+    if (text.pieces.len == 0) return null;
+    return .{
+        .start = text.pieces[0].src.start,
+        .end = text.pieces[text.pieces.len - 1].src.end,
+    };
+}
+
+fn inlinesSpan(inlines: []const markdown.Inline) ?md_source.Span {
+    var start: ?u32 = null;
+    var end: u32 = 0;
+    for (inlines) |item| {
+        const span: ?md_source.Span = switch (item) {
+            .text, .code => |t| textSpan(t),
+            .strong, .emphasis, .strike => |children| inlinesSpan(children),
+            .link => |link| inlinesSpan(link.content),
+            .soft_break, .hard_break => |s| if (s.start < s.end) s else null,
+        };
+        if (span) |s| {
+            start = if (start) |cur| @min(cur, s.start) else s.start;
+            end = @max(end, s.end);
+        }
+    }
+    return if (start) |s| .{ .start = s, .end = end } else null;
 }
 
 fn flattenCaptures(gpa: Allocator, arena: Allocator, raw: []RawCapture) Error![]const Range {
@@ -1346,4 +1514,38 @@ test "syntax: resolve maps aliases, filenames, and MIME types" {
     try testing.expectEqual(null, resolve("notes.txt"));
     try testing.expectEqual(null, resolve(""));
     try testing.expectEqual(null, resolve("   "));
+}
+
+test "markdown source highlighting colors headings, inline code, links, and fenced lua blocks" {
+    var languages = try Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    defer languages.deinit();
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    const doc =
+        \\# Title
+        \\
+        \\Use `code` and [link](https://example.com) with *em*.
+        \\
+        \\```lua
+        \\local x = 1
+        \\```
+    ;
+    const ranges = try languages.highlight(arena_state.allocator(), "md", doc);
+    var saw_heading = false;
+    var saw_code = false;
+    var saw_link = false;
+    var saw_lua_kw = false;
+    for (ranges) |r| {
+        const slice = doc[r.start..r.end];
+        if (mem.eql(u8, slice, "# Title") and r.kind == .keyword) saw_heading = true;
+        if (mem.eql(u8, slice, "`code`") and r.kind == .string) saw_code = true;
+        if (mem.eql(u8, slice, "link") and r.kind == .function) saw_link = true;
+        if (mem.eql(u8, slice, "local") and r.kind == .keyword) saw_lua_kw = true;
+    }
+    try testing.expect(saw_heading);
+    try testing.expect(saw_code);
+    try testing.expect(saw_link);
+    if (enabled) try testing.expect(saw_lua_kw);
 }

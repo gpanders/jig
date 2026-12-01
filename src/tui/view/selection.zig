@@ -609,7 +609,7 @@ test "prefix spans indent wrapped rows and stay excluded from selection" {
 }
 
 fn markdownWidget(arena: Allocator, text: []const u8) !vxfw.Widget {
-    return view_markdown.widget(arena, text, &themes.default, .{}, .join, true);
+    return view_markdown.widget(arena, text, &themes.default, null, .{}, .join, true);
 }
 
 test "a table cell that fits is a separate region" {

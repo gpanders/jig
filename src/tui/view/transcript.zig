@@ -15,6 +15,7 @@ const view_tool = @import("tool.zig");
 const view_text = @import("text.zig");
 const gutters = @import("gutter.zig");
 const view_markdown = @import("markdown.zig");
+const syntax = @import("../syntax.zig");
 const ui_spinner = @import("../spinner.zig");
 const view_theme = @import("theme.zig");
 const Theme = view_theme.Theme;
@@ -709,16 +710,43 @@ const Item = struct {
             .user => |prompt| return try gutters.gutter(
                 arena,
                 self.look.user,
-                try markdownWidget(arena, prompt.text, null, theme.user, .keep, self.sources),
+                try markdownWidget(
+                    arena,
+                    prompt.text,
+                    null,
+                    self.theme,
+                    self.transcript.languages,
+                    theme.user,
+                    .keep,
+                    self.sources,
+                ),
             ),
             .assistant => |reply| return try gutters.gutter(
                 arena,
                 self.look.assistant,
-                try markdownWidget(arena, reply.text.items, scope, .{}, .join, self.sources),
+                try markdownWidget(
+                    arena,
+                    reply.text.items,
+                    scope,
+                    self.theme,
+                    self.transcript.languages,
+                    .{},
+                    .join,
+                    self.sources,
+                ),
             ),
             .thinking => |thinking| {
                 const body = if (thinking.open)
-                    try markdownWidget(arena, thinking.text.items, scope, theme.thinking, .join, self.sources)
+                    try markdownWidget(
+                        arena,
+                        thinking.text.items,
+                        scope,
+                        self.theme,
+                        self.transcript.languages,
+                        theme.thinking,
+                        .join,
+                        self.sources,
+                    )
                 else
                     try textWidget(arena, "Thinking...", theme.thinking, true);
                 return try gutters.gutter(arena, null, body);
@@ -798,15 +826,17 @@ fn markdownWidget(
     arena: std.mem.Allocator,
     text: []const u8,
     scope: ?Memo.Scope,
+    active_theme: *const Theme,
+    languages: ?*syntax.Languages,
     base: vaxis.Style,
     breaks: view_markdown.Breaks,
     sources: bool,
 ) std.mem.Allocator.Error!vxfw.Widget {
     if (scope) |kept| {
         assert(!sources);
-        return view_markdown.memoized(arena, kept, text, theme, base, breaks);
+        return view_markdown.memoized(arena, kept, text, active_theme, languages, base, breaks);
     }
-    return view_markdown.widget(arena, text, theme, base, breaks, sources);
+    return view_markdown.widget(arena, text, active_theme, languages, base, breaks, sources);
 }
 
 fn textWidget(
