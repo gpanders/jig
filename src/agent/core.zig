@@ -380,8 +380,8 @@ pub const Core = struct {
         last_request: ?Journal.Request = null,
         /// Makes `restart` possible.
         restart: ?Restart = null,
-        /// The problems at the start, which each UI gets when it attaches
-        /// until their source is read again. Must outlive the core.
+        /// The problems at the start, which each client gets when it
+        /// first subscribes until their source is read again. Must outlive the core.
         problems: []const Problem = &.{},
         /// What happened at the start, for the first UI that attaches.
         events: []const Notice = &.{},
@@ -2823,6 +2823,14 @@ const Harness = struct {
         return self.sendFrom(self.log.deliveries(), method);
     }
 
+    /// Attaches the log again and subscribes it to the root agent.
+    fn attachAgain(self: *Harness) !void {
+        try testing.expectEqual(.ok, try self.roundTrip(.{ .attach = .{} }));
+        const ends = self.log.count(.replay_end);
+        try self.subscribeFrom(self.log.deliveries());
+        try self.log.waitFor(.replay_end, ends + 1);
+    }
+
     /// Sends a request from `from` and takes ownership of its method.
     fn sendFrom(self: *Harness, from: DeliverySink, method: Request.Method) !void {
         const message: Request = .{ .id = self.next_id, .method = method };
@@ -3194,15 +3202,17 @@ test "attach applies ui_attach hooks and warns on unknown options" {
         .name = try testing.allocator.dupe(u8, "tui"),
         .options = .{ .text = try testing.allocator.dupe(u8, "{\"cursor\":{\"blink\":true}}") },
     } });
+    try next.waitFor(.response, 1);
+    try harness.subscribeFrom(next.deliveries());
     try next.waitFor(.notice, 2);
     const arena = arena_state.allocator();
-    try testing.expectEqualSlices(Tag, &.{ .response, .notice, .notice }, try next.tags(arena));
+    try testing.expectEqualSlices(Tag, &.{ .response, .response, .notice, .notice }, (try next.tags(arena))[0..4]);
     try testing.expectEqualStrings(
         "{\"cursor\":{\"blink\":false,\"shape\":1},\"color\":2}",
         next.events.items[0].response.outcome.result.attach.options.text,
     );
-    try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[1].notice.text);
-    try testing.expectEqualStrings("the UI tui has no option color", next.events.items[2].notice.text);
+    try testing.expectEqualStrings("the UI tui has no option cursor.shape", next.events.items[2].notice.text);
+    try testing.expectEqualStrings("the UI tui has no option color", next.events.items[3].notice.text);
 }
 
 /// A ui_attach hook that waits until the test lets it go on.
@@ -3249,13 +3259,14 @@ test "core stays responsive during ui_attach hooks and delivers queued events af
     harness.core.notifier().send(harness.core, .info, "meanwhile");
 
     gate.open.set(testing.io);
+    try next.waitFor(.response, 1);
+    try harness.subscribeFrom(next.deliveries());
     try next.waitFor(.notice, 1);
     try testing.expectEqualStrings(
         "{\"cursor\":{\"blink\":false}}",
         next.events.items[0].response.outcome.result.attach.options.text,
     );
-    const last = next.events.items[next.events.items.len - 1];
-    try testing.expectEqualStrings("meanwhile", last.notice.text);
+    try testing.expectEqualStrings("meanwhile", next.events.items[2].notice.text);
 }
 
 test "detaching during attach fails attach, answers pending requests, allows next UI" {
@@ -3301,8 +3312,9 @@ test "detaching during attach fails attach, answers pending requests, allows nex
     });
     try next.waitFor(.response, 1);
     try testing.expect(next.events.items[0].response.outcome == .result);
+    try harness.subscribeFrom(next.deliveries());
     try harness.sendFrom(next.deliveries(), try harness.interruptRoot());
-    try next.waitFor(.response, 2);
+    try next.waitFor(.response, 3);
     var started: u32 = 0;
     for (next.events.items) |event| {
         if (event == .notice and std.mem.eql(u8, event.notice.text, "started")) started += 1;
@@ -3518,7 +3530,7 @@ fn isLayout(message: protocol.Message) bool {
     return message != .status and helpers.isState(message);
 }
 
-test "a UI whose ui_attach hooks run gets the notices of meanwhile after its attach response" {
+test "a UI whose ui_attach hooks run gets the notices of meanwhile when it subscribes" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var gate: Gate = .{};
@@ -3542,11 +3554,13 @@ test "a UI whose ui_attach hooks run gets the notices of meanwhile after its att
     for (0..3) |_| harness.core.notifier().send(harness.core, .info, "meanwhile");
 
     gate.open.set(testing.io);
+    try next.waitFor(.response, 1);
+    try harness.subscribeFrom(next.deliveries());
     try next.waitFor(.notice, 4);
     try testing.expect(next.events.items[0] == .response);
     var meanwhile: u32 = 0;
     for (next.events.items[1..]) |event| {
-        if (std.mem.eql(u8, event.notice.text, "meanwhile")) meanwhile += 1;
+        if (event == .notice and std.mem.eql(u8, event.notice.text, "meanwhile")) meanwhile += 1;
     }
     try testing.expectEqual(3, meanwhile);
 }
@@ -3638,7 +3652,7 @@ test "agent resumes earlier history and usage on next request" {
     try testing.expectEqual(provider.Usage{ .output = 1 }, report.session.map.get("fake/gone").?);
 }
 
-test "each UI that attaches gets the current problems after the response" {
+test "each client that subscribes gets the current problems" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var script: Scripted = .init(&.{});
@@ -3658,9 +3672,11 @@ test "each UI that attaches gets the current problems after the response" {
         defer log.deinit();
         const link = try core.connect(log.deliveries(), null);
         defer link.close();
-        try testing.expect(link.requests().send(.{ .id = round * 2, .method = .{ .attach = .{} } }));
+        const root = try testing.allocator.dupe(u8, core.id);
+        try testing.expect(link.requests().send(.{ .id = round * 2, .method = .{ .subscribe = root } }));
         try log.waitFor(.notice, 2);
-        try testing.expectEqualSlices(Tag, &.{ .response, .notice, .notice }, try log.tags(arena_state.allocator()));
+        const tags = try log.tags(arena_state.allocator());
+        try testing.expectEqualSlices(Tag, &.{ .response, .notice, .notice }, tags[0..3]);
         try testing.expectEqualStrings("first", log.events.items[1].notice.text);
         try testing.expectEqualStrings("second", log.events.items[2].notice.text);
         try testing.expectEqual(Notice.Kind.err, log.events.items[1].notice.kind);
@@ -3670,7 +3686,7 @@ test "each UI that attaches gets the current problems after the response" {
     }
 }
 
-test "only the first UI that attaches gets the startup events" {
+test "only the first client that subscribes gets the startup events" {
     var script: Scripted = .init(&.{});
     defer script.deinit();
     var options = testOptions(&.{named(script.asProvider())});
@@ -3685,7 +3701,8 @@ test "only the first UI that attaches gets the startup events" {
         defer log.deinit();
         const link = try core.connect(log.deliveries(), null);
         defer link.close();
-        try testing.expect(link.requests().send(.{ .id = round * 2, .method = .{ .attach = .{} } }));
+        const root = try testing.allocator.dupe(u8, core.id);
+        try testing.expect(link.requests().send(.{ .id = round * 2, .method = .{ .subscribe = root } }));
         try testing.expect(link.requests().send(.{ .id = round * 2 + 1, .method = .detach }));
         try log.waitFor(.response, 2);
         try testing.expectEqual(1 - count, log.count(.notice));
@@ -4050,7 +4067,25 @@ test "each subscriber gets the transcript, also one that is not attached" {
     try testing.expectEqual(1, watcher.count(.prompt_start));
 }
 
-test "a client that only subscribes gets the transcript and the status but no dialogs" {
+test "a new subscriber gets the dialogs that are open" {
+    var received: DialogReplies = .{};
+    defer received.deinit();
+    var watcher: EventLog = .{ .skip = helpers.isState };
+    defer watcher.deinit();
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+    const open = try harness.core.openDialog(picked_dialog, received.handler());
+    try harness.log.waitFor(.dialog_open, 1);
+
+    try harness.subscribeFrom(watcher.deliveries());
+    try watcher.waitFor(.replay_end, 1);
+    try testing.expectEqual(1, watcher.count(.dialog_open));
+    try testing.expectEqual(open, lastDialog(&watcher));
+    try testing.expectEqual(1, harness.log.count(.dialog_open));
+}
+
+test "a client that only subscribes gets dialogs but cannot answer them" {
     var received: DialogReplies = .{};
     defer received.deinit();
     var watcher: EventLog = .{};
@@ -4067,7 +4102,7 @@ test "a client that only subscribes gets the transcript and the status but no di
     try harness.run("go");
     try watcher.waitForRunEnds(1);
     try testing.expectEqual(1, watcher.count(.text_delta));
-    try testing.expectEqual(0, watcher.count(.dialog_open));
+    try testing.expectEqual(1, watcher.count(.dialog_open));
     try testing.expectEqual(1, harness.log.count(.text_delta));
 
     const answer: dialogs.Reply = .{ .id = open, .answer = .{ .select = 0 } };
@@ -5315,9 +5350,7 @@ test "idle restart runs hook with selection and reports failure" {
     try testing.expectEqual(models.default_level, restart.level.?);
     // After a restart result no UI is attached.
     try testing.expectEqual(.not_attached, try harness.roundTrip(.restart));
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
-    // Its response follows what the attach sent.
-    try testing.expectEqual(.ok, try harness.roundTrip(try harness.interruptRoot()));
+    try harness.attachAgain();
     try testing.expect(hasNotice(&harness, "cannot restart: FileNotFound"));
 }
 
@@ -5397,7 +5430,7 @@ test "restart and stop are busy while a restart waits for its UI" {
     defer harness.deinit();
     defer valve.open.set(testing.io);
     try valve.attach(&harness);
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
+    try harness.attachAgain();
 
     try harness.sendFrom(valve.sink(), .restart);
     try testing.expectEqual(.busy, try harness.roundTrip(.restart));
@@ -6938,7 +6971,7 @@ test "a dialog stays open while no UI is attached and opens again in the next UI
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
     const alone = try harness.core.openDialog(picked_dialog, received.handler());
 
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
+    try harness.attachAgain();
     const attached = for (harness.log.events.items) |event| switch (event) {
         .response => |response| switch (response.outcome) {
             .result => |result| if (result == .attach) break result.attach,
@@ -7060,7 +7093,7 @@ test "confirm outlasts the root's stop, returns false when abandoned and waits f
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
     answer = null;
     var waiting = try testing.io.concurrent(ConfirmAsk.run, .{ harness.core, &answer, null });
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
+    try harness.attachAgain();
     // A dialog that opens before the attach comes only in its snapshot.
     const snapshot = lastAttach(&harness.log).dialogs;
     try testing.expect(snapshot.len <= 1);
@@ -8044,6 +8077,27 @@ test "a prompt to an ended child agent runs it with its history and its parent g
         "agent 1 ended with this reply:\n\nsecond",
         root_messages[root_messages.len - 1].event.text,
     );
+}
+
+test "a core notice goes to every subscriber, attached or not, and to no UI without a subscription" {
+    var harness: Harness = undefined;
+    try harness.init(&.{});
+    defer harness.deinit();
+    var watcher: EventLog = .{ .skip = helpers.isState };
+    defer watcher.deinit();
+    var idle: EventLog = .{ .skip = helpers.isState };
+    defer idle.deinit();
+    try harness.subscribeFrom(watcher.deliveries());
+    try watcher.waitFor(.replay_end, 1);
+    try testing.expectEqual(.ok, try harness.roundTripOn(&idle, .{ .attach = .{} }));
+
+    harness.log.collect();
+    const seen = harness.log.count(.notice);
+    harness.core.sendNotice(.info, "hello");
+    try watcher.waitFor(.notice, 1);
+    try harness.log.waitFor(.notice, seen + 1);
+    try testing.expectEqual(.ok, try harness.roundTripOn(&idle, .status));
+    try testing.expectEqual(0, idle.count(.notice));
 }
 
 test "a connection subscribed to two agents gets both transcripts, each tagged with its agent" {
@@ -9722,6 +9776,7 @@ test "UIs learn when an agent joins and leaves the tree" {
     try harness.script.waitForCount(5);
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
     try second.waitFor(.response, 1);
+    try harness.subscribeFrom(second.deliveries());
     const listed = second.events.items[0].response.outcome.result.attach.agents;
     try testing.expectEqualDeep(&[_]protocol.Agent{
         .{ .id = "s", .parent = "", .call = "", .name = "default", .title = "" },
@@ -9767,6 +9822,7 @@ test "set_title updates an agent's title for every UI, updates status, persists 
         // Attach a second UI and check that the root agent appears in Attached.agents.
         try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
         try second.waitFor(.response, 1);
+        try harness.subscribeFrom(second.deliveries());
         const attached = second.events.items[0].response.outcome.result.attach;
         try testing.expectEqual(@as(usize, 1), attached.agents.len);
         try testing.expectEqualStrings(sid, attached.agents[0].id);
@@ -10732,7 +10788,7 @@ test "stop ends a child agent that waits for a pending model along with its idle
     try testing.expectEqual(.ok, try harness.roundTrip(.stop));
 }
 
-test "attaching after a detached interrupt delivers the notice once and returns queued prompts" {
+test "subscribing after a detached interrupt delivers the notice once and returns queued prompts" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10754,12 +10810,12 @@ test "attaching after a detached interrupt delivers the notice once and returns 
     try second.waitFor(.replay_end, 1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response, .prompts_returned, .notice, .response, .replay_start, .replay_end,
+        .response, .response, .prompts_returned, .notice, .replay_start, .replay_end,
     }, try second.tags(arena));
     const got = second.events.items;
-    try testing.expectEqual(0, got[1].prompts_returned.count);
-    try testing.expectEqualStrings("two", got[1].prompts_returned.text);
-    try testing.expectEqual(.warning, got[2].notice.kind);
+    try testing.expectEqual(0, got[2].prompts_returned.count);
+    try testing.expectEqualStrings("two", got[2].prompts_returned.text);
+    try testing.expectEqual(.warning, got[3].notice.kind);
 }
 
 test "the calls of a reply that failed show as not run" {
@@ -10886,7 +10942,7 @@ test "stop cancels open dialogs and waits for the functions of actions" {
     try testing.expectEqual(dialogs.Answer.cancel, received.replies.items[0].answer);
 }
 
-test "notices that come while no UI is attached reach the next UI that attaches" {
+test "notices that come while no client subscribes reach the next client that subscribes" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10911,7 +10967,7 @@ test "notices that come while no UI is attached reach the next UI that attaches"
         try testing.io.sleep(.fromMilliseconds(1), .awake);
     }
 
-    try harness.sendFrom(next.deliveries(), .{ .attach = .{} });
+    try harness.subscribeFrom(next.deliveries());
     try next.waitFor(.notice, 2);
     var texts: std.ArrayList([]const u8) = .empty;
     for (next.events.items) |event| if (event == .notice) try texts.append(arena, event.notice.text);
@@ -10967,8 +11023,7 @@ test "attach reports model catalog and reasoning level, and selection validates 
     // Reattach harness log to exercise agent id validation and root /0 alias.
     try harness.sendFrom(log.deliveries(), .detach);
     try log.waitFor(.response, 2);
-    try harness.send(.{ .attach = .{} });
-    try harness.log.waitFor(.response, 2);
+    try harness.attachAgain();
 
     try testing.expectEqual(
         .unknown_agent,

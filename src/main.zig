@@ -3782,8 +3782,9 @@ const CatalogTest = struct {
         });
         try self.core.start();
         self.link = try self.core.connect(self.log.deliveries(), null);
-        _ = self.link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } });
-        try self.log.waitFor(.response, 1);
+        const root = try testing.allocator.dupe(u8, self.core.id);
+        _ = self.link.requests().send(.{ .id = 0, .method = .{ .subscribe = root } });
+        try self.log.waitFor(.replay_end, 1);
     }
 
     fn deinit(self: *CatalogTest) void {
@@ -3944,8 +3945,8 @@ test "catalog refresh waits for async auth command and clears pending wait on au
         defer core.stop();
         const link = try core.connect(log.deliveries(), null);
         defer link.close();
-        _ = link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } });
-        try log.waitFor(.response, 1);
+        _ = link.requests().send(.{ .id = 0, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) } });
+        try log.waitFor(.replay_end, 1);
         commands.start(authFailure(core));
         defer commands.stop();
 
@@ -4025,8 +4026,8 @@ test "catalog refresh waits for async auth command and clears pending wait on au
         defer core.stop();
         const link = try core.connect(log.deliveries(), null);
         defer link.close();
-        _ = link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } });
-        try log.waitFor(.response, 1);
+        _ = link.requests().send(.{ .id = 0, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) } });
+        try log.waitFor(.replay_end, 1);
 
         commands.start(authFailure(core));
         defer commands.stop();

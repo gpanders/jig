@@ -1187,27 +1187,27 @@ test "built jig starts without key, reports notice and refuses prompts" {
     const core = child.sink();
 
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try messages.waitFor(.notice, 2);
+    try subscribeRoot(core, &messages);
     try testing.expectEqualStrings("", messages.events.items[0].response.outcome.result.attach.session.model);
     try testing.expectEqualStrings(
         "no model can be used; give a provider its key, or add a provider in init.lua",
-        messages.events.items[1].notice.text,
+        messages.events.items[2].notice.text,
     );
     try testing.expectEqualStrings(
         "the model hosted/big cannot be used: the provider hosted is not available: " ++
             "HOSTED_API_KEY is not set; set it or run `jig auth login hosted`",
-        messages.events.items[2].notice.text,
+        messages.events.items[3].notice.text,
     );
     try testing.expect(
         core.send(
             .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
         ),
     );
-    try messages.waitFor(.response, 2);
-    try testing.expectEqual(
-        protocol.Response.Error.Code.no_model,
-        messages.events.items[3].response.outcome.err.code,
-    );
+    try messages.waitFor(.response, 3);
+    const refused = for (messages.events.items) |event| {
+        if (event == .response and event.response.outcome == .err) break event.response.outcome.err.code;
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqual(protocol.Response.Error.Code.no_model, refused);
 }
 
 test "a child whose reader cannot start is stopped before start fails" {
@@ -1399,16 +1399,15 @@ test "built jig reports unusable provider while working with another" {
     const core = tc.child.?.sink();
 
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try tc.messages.waitFor(.notice, 1);
+    try subscribeRoot(core, &tc.messages);
     try testing.expectEqualStrings(
         "fake/fake",
         tc.messages.events.items[0].response.outcome.result.attach.session.model,
     );
     try testing.expectEqualStrings(
         "the provider hosted is not available: HOSTED_ACCOUNT is not set",
-        tc.messages.events.items[1].notice.text,
+        tc.messages.events.items[2].notice.text,
     );
-    try subscribeRoot(core, &tc.messages);
     try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try promptFor(&tc.messages, "ping") } }));
     try tc.messages.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try tc.messages.text(tc.arena()));
@@ -1509,16 +1508,15 @@ test "built jig runs init.lua defaults, notices and hooks" {
     const core = tc.child.?.sink();
 
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try tc.messages.waitFor(.notice, 2);
+    try subscribeRoot(core, &tc.messages);
     try testing.expectEqualStrings(
         "fake/fake",
         tc.messages.events.items[0].response.outcome.result.attach.session.model,
     );
-    try testing.expectEqualStrings("init.lua:7: the rest is skipped", tc.messages.events.items[1].notice.text);
-    try testing.expectEqualStrings("loaded", tc.messages.events.items[2].notice.text);
-    try testing.expectEqual(.info, tc.messages.events.items[2].notice.kind);
+    try testing.expectEqualStrings("init.lua:7: the rest is skipped", tc.messages.events.items[2].notice.text);
+    try testing.expectEqualStrings("loaded", tc.messages.events.items[3].notice.text);
+    try testing.expectEqual(.info, tc.messages.events.items[3].notice.kind);
 
-    try subscribeRoot(core, &tc.messages);
     try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try promptFor(&tc.messages, "tools") } }));
     try tc.messages.waitForRunEnds(1);
     tc.messages.collect();

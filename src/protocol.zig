@@ -480,7 +480,8 @@ pub const Message = union(enum) {
         elapsed_ms: ?u64 = null,
     },
     /// A line for the user. An agent's notice goes to its subscribers. A
-    /// notice of the core goes to every UI.
+    /// notice of the core goes to each subscriber. A notice that comes
+    /// while there is no subscriber waits for the next one.
     notice: Notice,
     /// Conversation history was compacted.
     compaction: Compaction,
@@ -504,22 +505,22 @@ pub const Message = union(enum) {
     /// place of the ones before. Sent before a replay and when they change.
     actions: []const Available,
     /// A semantic dialog opens and requests one reply from the user. Sent
-    /// again for each open dialog after the response to `attach`. A UI
-    /// ignores an id that is already open.
+    /// to each subscriber, and again for each open dialog when a client
+    /// first subscribes. A client ignores an id that is already open.
     dialog_open: Dialog,
-    /// A dialog ended: it was answered, cancelled or closed. Sent to every
-    /// UI. A UI ignores an id that is not open.
+    /// A dialog ended: it was answered, cancelled or closed. Sent to each
+    /// subscriber. A client ignores an id that is not open.
     dialog_close: u32,
-    /// An agent joined the tree. Sent to every UI.
+    /// An agent joined the tree. Sent to each subscriber.
     agent_start: Agent,
-    /// An agent's metadata (such as its title) changed. Sent to every UI.
+    /// An agent's metadata (such as its title) changed. Sent to each subscriber.
     agent_update: Agent,
-    /// The agent with this id left the tree. Sent to every UI. A UI
-    /// ignores an id that it does not know.
+    /// The agent with this id left the tree. Sent to each subscriber. A
+    /// client ignores an id that it does not know.
     agent_end: []const u8,
-    /// A background job started (or was re-activated). Sent to every UI.
+    /// A background job started (or was re-activated). Sent to each subscriber.
     job_start: Job,
-    /// A background job ended. Sent to every UI.
+    /// A background job ended. Sent to each subscriber.
     job_end: struct {
         id: []const u8,
         status: Job.Status,
@@ -573,9 +574,9 @@ pub const Request = struct {
     method: Method,
 
     pub const Method = union(enum) {
-        /// Tells the core that a UI is present. An attached UI gets dialogs and
-        /// option updates. It gets an agent's transcript only while it
-        /// subscribes to that agent.
+        /// Tells the core that a UI is present. An attached UI can answer
+        /// dialogs, run actions, and restart or stop the core. Like any
+        /// client, it gets messages only while it subscribes.
         /// `version` is the sender's protocol version. `name` names the UI.
         /// `options` holds the UI's default options, modified by
         /// `ui_attach` hooks. `actions` lists UI-handled actions and their
@@ -598,6 +599,8 @@ pub const Request = struct {
         /// of the agent's transcript, then its live messages. An attached
         /// UI has the session's state already and gets the replay first.
         /// An agent that ended gets its replay, then `subscription_end`.
+        /// A client with a subscription is a subscriber. It gets each
+        /// message for the whole session once, whichever agents it follows.
         /// A sender can follow several agents. Each message of a transcript
         /// names the subscribed agent in its `agent` field, and a sender
         /// that follows two agents gets a copy for each. A subscription to

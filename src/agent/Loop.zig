@@ -89,11 +89,19 @@ const Clients = struct {
         peer: Peer,
         /// MIME types accepted by this UI in tool bodies (`text/plain` is always included). Owned.
         accept: []const []const u8 = &.{},
+        /// Notices from its attach, for its first subscription. Owned.
+        notes: []const Notice = &.{},
 
         fn deinit(self: Ui, gpa: Allocator) void {
             freeAccept(gpa, self.accept);
+            freeNotes(gpa, self.notes);
         }
     };
+
+    fn freeNotes(gpa: Allocator, notes: []const Notice) void {
+        for (notes) |note| gpa.free(note.text);
+        gpa.free(notes);
+    }
 
     /// A client that gets an agent's transcript.
     const Subscription = struct {
@@ -116,12 +124,11 @@ const Clients = struct {
 
     /// The clients that a message goes to.
     const Audience = union(enum) {
-        /// The subscribers of an agent, and the root's subscribers too when
-        /// `root` is set.
+        /// The subscriptions to an agent, and to its root too when `root`
+        /// is set.
         transcript: Route,
-        /// The UIs and the subscribers.
-        tree,
-        uis,
+        /// Each connection with a subscription, once.
+        session,
     };
 
     /// An attach that waits on `ui_attach` hooks. Its UI gets nothing else
@@ -318,17 +325,18 @@ const Clients = struct {
         reply.to.send(message, self.budget);
     }
 
-    /// Sends a message of the agent `agent`. Its transcript goes to its
-    /// subscribers, the tree's state to the UIs and the subscribers, and
-    /// other messages to the UIs. Without a UI, keeps recent notices and
-    /// returned prompts for the next UI and drops other messages.
+    /// Sends a message of the agent `agent`. Its transcript goes to the
+    /// subscriptions to it, and any other message once to each subscribed
+    /// connection. Without a subscriber, keeps recent notices and returned
+    /// prompts for the next one and drops other messages.
     fn send(self: *Clients, gpa: Allocator, agent: []const u8, root: ?[]const u8, message: protocol.Message) void {
         if (self.only) |peer| {
             return self.sendOnly(gpa, peer, if (forAgent(message)) self.only_agent else null, message);
         }
         const audience: Audience = if (forAgent(message))
             .{ .transcript = .{ .agent = agent, .root = root } }
-        else if (forTree(message)) .tree else .uis;
+        else
+            .session;
         self.sendOrKeep(gpa, audience, message);
     }
 
@@ -359,20 +367,13 @@ const Clients = struct {
             return self.sendFiltered(gpa, audience, message);
         }
         var last: ?Target = null;
-        if (audience != .transcript) {
-            self.uis.lockPointers();
-            defer self.uis.unlockPointers();
-            for (self.uis.items) |ui| self.sendBefore(gpa, &last, .{ .peer = ui.peer }, message);
-        }
-        if (audience != .uis) {
+        {
             self.subscriptions.lockPointers();
             defer self.subscriptions.unlockPointers();
             for (self.subscriptions.items, 0..) |subscription, index| {
                 const wanted = switch (audience) {
                     .transcript => |route| route.wants(subscription.agent),
-                    .tree => self.uiIndex(subscription.peer.serial) == null and
-                        !self.subscribedBefore(subscription.peer.serial, index),
-                    .uis => unreachable,
+                    .session => !self.subscribedBefore(subscription.peer.serial, index),
                 };
                 const agent = if (audience == .transcript) subscription.agent else null;
                 if (wanted) self.sendBefore(gpa, &last, .{ .peer = subscription.peer, .agent = agent }, message);
@@ -485,23 +486,6 @@ const Clients = struct {
         last.* = target;
     }
 
-    /// Whether `message` is part of the tree's state, which the UIs and
-    /// the subscribers get.
-    fn forTree(message: protocol.Message) bool {
-        return switch (message) {
-            .usage,
-            .selection,
-            .agent_start,
-            .agent_update,
-            .agent_end,
-            .job_start,
-            .job_end,
-            .job_remove,
-            .session,
-            => true,
-            else => false,
-        };
-    }
 
     /// Whether `message` belongs to an agent's transcript, which only its
     /// subscribers get.
@@ -531,7 +515,7 @@ const Clients = struct {
         };
     }
 
-    /// Keeps returned prompts, which it owns, for the next UI.
+    /// Keeps returned prompts, which it owns, for the next subscriber.
     fn keepReturned(self: *Clients, gpa: Allocator, text: []const u8) void {
         const old = self.returned orelse {
             self.returned = text;
@@ -542,7 +526,7 @@ const Clients = struct {
         gpa.free(old);
     }
 
-    /// Keeps a notice, which it owns, for the next UI, or frees it.
+    /// Keeps a notice, which it owns, for the next subscriber, or frees it.
     fn keepUnseen(self: *Clients, gpa: Allocator, notice: Notice) void {
         if (self.unseen.items.len < max_unseen) {
             if (self.unseen.append(gpa, notice)) return else |_| {}
@@ -960,7 +944,7 @@ const Workers = struct {
 const Dialogs = struct {
     open: std.ArrayList(Open) = .empty,
 
-    /// `dialog` is a copy for the next UI that attaches.
+    /// `dialog` is a copy for each new subscriber.
     const Open = struct { dialog: dialogs.Dialog, handler: Core.DialogHandler };
 
     fn deinit(self: *Dialogs, gpa: Allocator) void {
@@ -2338,11 +2322,46 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
     reply.options = .{ .text = gpa.dupe(u8, attached.options) catch "" };
     const outcome: protocol.Response.Outcome = .{ .result = .{ .attach = reply } };
     pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = outcome } }, .exempt);
-    self.clients.uis.appendAssumeCapacity(.{ .peer = pending.peer, .accept = pending.accept });
-    const before = self.clients.focus(pending.peer, null);
+    const notes = copyNotes(gpa, attached.notes) catch &.{};
+    self.clients.uis.appendAssumeCapacity(.{ .peer = pending.peer, .accept = pending.accept, .notes = notes });
+    if (self.clients.isSubscriber(pending.peer.serial)) self.welcome(pending.peer);
+}
+
+fn copyNotes(gpa: Allocator, notes: @FieldType(Core.Attached, "notes")) Allocator.Error![]const Notice {
+    const copies = try gpa.alloc(Notice, notes.len);
+    var done: usize = 0;
+    errdefer {
+        for (copies[0..done]) |copy| gpa.free(copy.text);
+        gpa.free(copies);
+    }
+    for (notes, copies) |note, *copy| {
+        copy.* = .{ .kind = note.kind, .text = try gpa.dupe(u8, note.text) };
+        done += 1;
+    }
+    return copies;
+}
+
+/// Sends `peer` the open dialogs, and the notices and returned prompts
+/// that wait for it: the core's problems, those that came while no client
+/// subscribed, and the notes of its attach.
+fn welcome(self: *Loop, peer: Peer) void {
+    const gpa = self.core.gpa;
+    const before = self.clients.focus(peer, null);
     defer self.clients.unfocus(before);
+    {
+        self.open_dialogs.open.lockPointers();
+        defer self.open_dialogs.open.unlockPointers();
+        for (self.open_dialogs.open.items) |open| {
+            self.send(.{ .dialog_open = wire.own(dialogs.Dialog, gpa, open.dialog) catch continue });
+        }
+    }
     self.sendEvents();
-    for (attached.notes) |note| self.sendNotice(note.kind, note.text);
+    const index = self.clients.uiIndex(peer.serial) orelse return;
+    const ui = &self.clients.uis.items[index];
+    const notes = ui.notes;
+    ui.notes = &.{};
+    defer Clients.freeNotes(gpa, notes);
+    for (notes) |note| self.sendNotice(note.kind, note.text);
 }
 
 /// A copy of the session for a UI. Empty when memory runs out, because
@@ -3350,11 +3369,12 @@ fn subscribe(self: *Loop, reply: Reply, id: []const u8) void {
     self.catchUp(reply.to, agent, fresh);
 }
 
-/// Sends the transcript of `agent` to `peer` only. Sends the tree's state
-/// first when `fresh` and `peer` is not a UI, which has the state from its
-/// attach.
+/// Sends the transcript of `agent` to `peer` only. When `fresh`, first
+/// welcomes `peer`, then sends the tree's state unless `peer` is a UI,
+/// which has the state from its attach.
 fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
     const gpa = self.core.gpa;
+    if (fresh) self.welcome(peer);
     const before = self.clients.focus(peer, agent.id);
     defer self.clients.unfocus(before);
     if (self.clients.uiIndex(peer.serial) != null) return self.replay(agent);
