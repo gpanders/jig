@@ -3,11 +3,17 @@
 //!
 //! `zig build bench` runs every benchmark. `--filter text` runs the ones whose
 //! name holds `text`.
+//!
+//! `--write-session STATE CWD MB` runs no benchmark. It writes a synthetic
+//! session of about MB megabytes for the project in CWD, under the state
+//! directory STATE (the value of `XDG_STATE_HOME` that jig then reads).
 
 const std = @import("std");
 
 const bench_harness = @import("bench/harness.zig");
 const workloads = @import("bench/workloads.zig");
+const session = @import("bench/session.zig");
+const session_dirs = @import("src/session_dirs.zig");
 
 const Entry = struct {
     name: []const u8,
@@ -48,6 +54,15 @@ pub fn main(init: std.process.Init) !void {
             index += 1;
             if (index == argv.len) return error.MissingFilter;
             filter = argv[index];
+        } else if (std.mem.eql(u8, arg, "--write-session")) {
+            if (index + 3 >= argv.len) return error.MissingArgument;
+            const megabytes = try std.fmt.parseInt(usize, argv[index + 3], 10);
+            const root = try std.Io.Dir.path.join(arena, &.{ argv[index + 1], "jig", "sessions" });
+            var dir = try session_dirs.openDir(init.io, root, argv[index + 2]);
+            defer dir.close(init.io);
+            try session.write(init.gpa, init.io, dir, megabytes << 20);
+            try out.print("wrote session {s}\n", .{session.id});
+            return out.flush();
         } else {
             return error.UnknownArgument;
         }
