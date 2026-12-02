@@ -10,7 +10,7 @@ Always keep the following design goals and principles in mind when evaluating tr
 
 2. Cross platform
 
-   Use conditional compilation with `comptime` to create generic cross platform interfaces. Use cross platform `std` APIs instead of `std.c` or `std.posix` wherever possible.
+   Use conditional compilation with `comptime` to create generic cross platform interfaces. Use cross platform `std` APIs instead of `std.c` or `std.posix` wherever possible. Any use of platform specific APIs MUST be behind a cross platform interface.
 
 3. Extensible
 
