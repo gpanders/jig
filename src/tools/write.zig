@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 
 const tools = @import("../tools.zig");
 const Registry = @import("../registry.zig").Registry;
@@ -75,7 +74,7 @@ fn makeParents(ctx: tools.Context, arena: std.mem.Allocator, path: []const u8) !
     var dir = if (root_len > 0) try std.Io.Dir.openDirAbsolute(io, path[0..root_len], .{}) else std.Io.Dir.cwd();
     var owned = root_len > 0;
     defer if (owned) dir.close(io);
-    var parts = std.mem.tokenizeAny(u8, path[root_len..], if (builtin.os.tag == .windows) "/\\" else "/");
+    var parts = std.mem.tokenizeScalar(u8, path[root_len..], '/');
     while (parts.next()) |part| {
         if (std.mem.eql(u8, part, ".")) continue;
         const next = dir.openDir(io, part, .{}) catch |err| switch (err) {

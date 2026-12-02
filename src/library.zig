@@ -1,7 +1,6 @@
 //! The standard library of jig for Lua: files, paths, commands and hashes.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const lua = @import("lua.zig");
 const extension = @import("extension.zig");
 const LuaActor = @import("LuaActor.zig");
@@ -772,7 +771,7 @@ const CommandRun = struct {
             .stdin = .pipe,
             .stdout = if (self.keep[0]) .pipe else .ignore,
             .stderr = if (self.keep[1]) .pipe else .ignore,
-            .pgid = if (builtin.os.tag == .windows) null else 0,
+            .pgid = 0,
         }) catch |err| return .{ .err = err };
         const stdin = child.stdin.?;
         const outputs: [2]?std.Io.File = .{ child.stdout, child.stderr };

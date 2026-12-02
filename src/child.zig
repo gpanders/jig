@@ -125,9 +125,6 @@ pub const Child = struct {
             return;
         }
         const pid = std.math.cast(std.process.Child.Id, id) orelse return;
-        if (builtin.os.tag == .windows) {
-            return;
-        }
         if (pid <= 0) {
             return;
         }
@@ -370,7 +367,6 @@ fn readTail(io: Io, tail: *Tail, path: []const u8) void {
 
 /// Immediately kills and reaps `process` (including processes ignoring SIGTERM).
 pub fn killNow(process: *std.process.Child, io: Io) void {
-    if (builtin.os.tag == .windows) return process.kill(io);
     const protection = io.swapCancelProtection(.blocked);
     defer _ = io.swapCancelProtection(protection);
     // ziglint-ignore: Z026
@@ -513,7 +509,6 @@ const Ending = struct {
 };
 
 test "a core that does not end after its input closed is killed and reaped once its time is up" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var messages: Messages = .{};
     defer messages.deinit();
     var ending: Ending = .{};
@@ -564,7 +559,6 @@ const LimitedIo = struct {
 };
 
 test "a core whose stop cannot start a timer is killed and reaped at once" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var messages: Messages = .{};
     defer messages.deinit();
     var ending: Ending = .{};
@@ -598,7 +592,6 @@ fn killListed(dir: Io.Dir, path: []const u8) !void {
 }
 
 test "exited core reports stderr even while child keeps stderr open" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var messages: Messages = .{};
@@ -623,7 +616,6 @@ test "exited core reports stderr even while child keeps stderr open" {
 }
 
 test "stop gives up on held stdout without reporting an unexpected end" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var messages: Messages = .{};
@@ -777,7 +769,6 @@ fn waitForSocket(arena: Allocator, environ: *const std.process.Environ.Map) ![]c
 }
 
 test "a second client finds a core by its session and gets its transcript through the core's socket" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -821,7 +812,6 @@ test "a second client finds a core by its session and gets its transcript throug
 }
 
 test "a core spawned with a client runs for a UI on its socket after that client hangs up" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -935,7 +925,6 @@ test "Child.disconnect leaves a core running for another attached client" {
 }
 
 test "the built jig serve runs without a client until a stop" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -985,7 +974,6 @@ test "the built jig serve runs without a client until a stop" {
 }
 
 test "a core runs in a new process group" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     var messages: Messages = .{};
     defer messages.deinit();
     var ending: Ending = .{};

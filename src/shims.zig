@@ -165,7 +165,7 @@ pub fn verifyPrivateDir(io: Io, path: []const u8) !void {
         if ((st.mode & 0o077) != 0) {
             try dir.setPermissions(io, .fromMode(0o700));
         }
-    } else if (builtin.os.tag != .windows) {
+    } else {
         var st: std.c.Stat = undefined;
         if (std.c.fstat(dir.handle, &st) != 0) {
             return error.Unexpected;

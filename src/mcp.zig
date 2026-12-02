@@ -3,7 +3,6 @@
 //! `<server>__<tool>`.
 
 const std = @import("std");
-const builtin = @import("builtin");
 const auth = @import("auth.zig");
 const config = @import("config.zig");
 const http_client = @import("http.zig");
@@ -407,7 +406,7 @@ const StdioClient = struct {
             .stdin = .pipe,
             .stdout = .pipe,
             .stderr = .pipe,
-            .pgid = if (builtin.os.tag == .windows) null else 0,
+            .pgid = 0,
         });
     }
 
@@ -741,13 +740,8 @@ const StdioClient = struct {
     }
 
     fn signalGroup(pid: std.process.Child.Id, sig: std.posix.SIG) void {
-        if (builtin.os.tag == .windows) {
-            // ziglint-ignore: Z026
-            std.os.windows.TerminateProcess(pid, 1) catch {};
-        } else {
-            // ziglint-ignore: Z026
-            std.posix.kill(-pid, sig) catch {};
-        }
+        // ziglint-ignore: Z026
+        std.posix.kill(-pid, sig) catch {};
     }
 };
 
@@ -2909,7 +2903,6 @@ test "MCP OAuth serializes concurrent refreshes across sessions and adopts disk 
 }
 
 test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart, and shutdown" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const script =
         "while IFS= read -r line; do\n" ++
         "  case \"$line\" in\n" ++
@@ -2994,7 +2987,6 @@ test "MCP stdio server handles handshake, ping, calls, abort, crash auto-restart
 }
 
 test "MCP stdio shutdown escalates to SIGKILL when server ignores stdin EOF and SIGTERM" {
-    if (builtin.os.tag == .windows) return error.SkipZigTest;
     const stubborn =
         "trap '' TERM\n" ++
         "while IFS= read -r line; do\n" ++

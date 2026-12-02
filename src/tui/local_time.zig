@@ -52,7 +52,7 @@ pub fn utc(ms: i64) Time {
     };
 }
 
-const has_localtime = builtin.link_libc and builtin.os.tag != .windows;
+const has_localtime = builtin.link_libc;
 
 /// The fields of `struct tm` on the C libraries of macOS, the BSDs, glibc
 /// and musl.

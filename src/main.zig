@@ -1,5 +1,4 @@
 const std = @import("std");
-const builtin = @import("builtin");
 const vaxis = @import("vaxis");
 
 const Core = @import("agent/core.zig").Core;
@@ -393,10 +392,8 @@ fn docsCommand(arena: std.mem.Allocator, io: std.Io, args: []const []const u8) !
 }
 
 const Terminal = struct {
-    const Echo = if (builtin.os.tag == .windows) void else std.posix.termios;
-
     io: std.Io,
-    saved: ?Echo = null,
+    saved: ?std.posix.termios = null,
 
     fn echo(ctx: *anyopaque, on: bool) void {
         const self: *Terminal = @ptrCast(@alignCast(ctx));
@@ -407,10 +404,9 @@ const Terminal = struct {
         }
     }
 
-    /// Disables terminal echo on stdin and returns the previous termios to restore.
-    /// Returns null if stdin is not a terminal.
+    /// Disables terminal echo on stdin and saves the previous termios in
+    /// `self.saved`. No-op if stdin is not a terminal.
     fn hideInput(self: *Terminal) void {
-        if (builtin.os.tag == .windows) return;
         const stdin = std.Io.File.stdin();
         if (!(stdin.isTty(self.io) catch false)) return;
         const saved = std.posix.tcgetattr(stdin.handle) catch return;
@@ -424,7 +420,6 @@ const Terminal = struct {
     }
 
     fn showInput(self: *Terminal) void {
-        if (builtin.os.tag == .windows) return;
         const saved = self.saved orelse return;
         // ziglint-ignore: Z026
         std.posix.tcsetattr(std.Io.File.stdin().handle, .FLUSH, saved) catch {};
@@ -1139,11 +1134,9 @@ pub fn main(init: std.process.Init) !void {
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
     // Any session runtime directory owned by this PID is from a core that a
     // restart replaced via `execve`.
-    if (builtin.os.tag != .windows) {
-        if (shims.runtimeParent(arena, io, init.environ_map)) |parent| {
-            shims.removeOwned(gpa, io, parent);
-        } else |_| {}
-    }
+    if (shims.runtimeParent(arena, io, init.environ_map)) |parent| {
+        shims.removeOwned(gpa, io, parent);
+    } else |_| {}
 
     const docs_dir = try docs.dir(arena, io, exe);
     // The settings on `jig` before `init.lua` changes them, and all there is without one.
@@ -1353,7 +1346,7 @@ pub fn main(init: std.process.Init) !void {
     }
 
     const sandboxed = sandbox.supported and settings.sandbox != null;
-    const runtime: ?shims.Runtime = if (builtin.os.tag == .windows) null else shims.Runtime.create(
+    const runtime: ?shims.Runtime = shims.Runtime.create(
         gpa,
         arena,
         io,
@@ -2889,7 +2882,7 @@ fn liveCore(
     env: *const std.process.Environ.Map,
     session: Flags.Session,
 ) std.mem.Allocator.Error!?Adopted {
-    if (session != .id or builtin.os.tag == .windows) return null;
+    if (session != .id) return null;
     const parent = shims.runtimeParent(arena, io, env) catch return null;
     const path = try shims.liveSocket(arena, io, parent, session.id) orelse return null;
     const attach: Attach = .{ .address = .{ .unix = path }, .args = &.{} };

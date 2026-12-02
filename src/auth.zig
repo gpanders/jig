@@ -3,7 +3,6 @@
 //! variable or command stdout.
 
 const std = @import("std");
-const builtin = @import("builtin");
 
 const Latch = @import("Latch.zig");
 const oauth = @import("oauth.zig");
@@ -585,11 +584,7 @@ fn runCommand(
     vars: std.array_hash_map.String([]const u8),
     line: []const u8,
 ) error{ OutOfMemory, Canceled }!config.Credential {
-    const argv: []const []const u8 = if (builtin.os.tag == .windows) &.{
-        "cmd.exe",
-        "/c",
-        line,
-    } else &.{ "/bin/sh", "-c", line };
+    const argv: []const []const u8 = &.{ "/bin/sh", "-c", line };
 
     const Done = union(enum) {
         ran: std.process.RunError!std.process.RunResult,
