@@ -28,6 +28,10 @@ let run = null;
 let replyTime = 0;
 let latest = 0;
 let sessionsAll = false;
+let sessionsTimer = null;
+let runSince = 0;
+let statusTimer = null;
+let running = false;
 
 const defaults = { thinking: "hidden", tools: "coalesced", divider: 900, timestamps: false };
 const choices = {
@@ -35,6 +39,25 @@ const choices = {
   tools: ["coalesced", "collapsed", "expanded"],
 };
 let options = { ...defaults };
+
+const lookChoices = { theme: ["neutral", "warm"], font: ["sans", "serif"], scheme: ["system", "light", "dark"] };
+const lookLabels = {
+  neutral: "Neutral", warm: "Warm", sans: "Sans", serif: "Serif",
+  system: "System", light: "Light", dark: "Dark",
+  hidden: "Hidden", collapsed: "Collapsed", expanded: "Expanded", coalesced: "Grouped",
+  false: "Hidden", true: "Shown",
+};
+const look = { theme: "neutral", font: "sans", scheme: "system", sidebar: true };
+try {
+  const saved = JSON.parse(localStorage.getItem("jig.web.look") ?? "{}");
+  for (const name of Object.keys(look)) {
+    const fits = name in lookChoices ? lookChoices[name].includes(saved[name]) : typeof saved[name] === typeof look[name];
+    if (fits) look[name] = saved[name];
+  }
+} catch {}
+const darkQuery = matchMedia("(prefers-color-scheme: dark)");
+const narrowQuery = matchMedia("(max-width: 760px)");
+let sidebarOpen = look.sidebar && !narrowQuery.matches;
 
 function readOptions(given) {
   const result = { ...defaults };
@@ -170,6 +193,12 @@ function appendHtml(parent, html) {
   parent.append(span);
 }
 
+function codeLine(node, change) {
+  const line = el("span", change ? `line ${change}` : "line");
+  node.append(line);
+  return line;
+}
+
 function renderCode(code) {
   const lines = code.lines || [];
   if (lines.length === 0) return null;
@@ -194,15 +223,15 @@ function renderCode(code) {
     const newHtml = highlightLines(newText, code.language);
     let oldIdx = 0;
     let newIdx = 0;
-    lines.forEach((line, idx) => {
-      if (idx > 0) node.append("\n");
+    lines.forEach((line) => {
+      const change = line.change === "added" || line.change === "removed" ? line.change : null;
+      const row = codeLine(node, change);
       if (hasNumbers) {
         const num = line.number != null ? String(line.number).padStart(width, " ") : " ".repeat(width);
-        node.append(el("span", "muted prefix", `${num} `));
+        row.append(el("span", "muted prefix", `${num} `));
       }
-      const change = line.change;
       const sign = change === "added" ? "+ " : change === "removed" ? "- " : "  ";
-      node.append(el("span", `${change ? `${change} ` : ""}prefix`, sign));
+      row.append(el("span", `${change ? `${change} ` : ""}prefix`, sign));
       let html = null;
       if (change === "removed") {
         html = oldHtml ? oldHtml[oldIdx] : null;
@@ -215,9 +244,9 @@ function renderCode(code) {
         oldIdx += 1;
         newIdx += 1;
       }
-      if (html != null) appendHtml(node, html);
-      else if (change) node.append(el("span", change, line.text || ""));
-      else node.append(line.text || "");
+      if (html != null) appendHtml(row, html);
+      else if (change) row.append(el("span", change, line.text || ""));
+      else row.append(line.text || "");
     });
     return node;
   }
@@ -244,13 +273,12 @@ function renderBundle(bundle) {
   if (bundle["text/x-diff"] != null) {
     const node = el("span", "block");
     const lines = String(bundle["text/x-diff"]).split("\n");
-    lines.forEach((line, idx) => {
-      if (idx > 0) node.append("\n");
-      if (line.startsWith("@@")) node.append(el("span", "muted", line));
-      else if (line.startsWith("-")) node.append(el("span", "removed", line));
-      else if (line.startsWith("+")) node.append(el("span", "added", line));
-      else node.append(line);
-    });
+    for (const line of lines) {
+      if (line.startsWith("@@")) codeLine(node, null).append(el("span", "muted", line));
+      else if (line.startsWith("-")) codeLine(node, "removed").append(el("span", "removed", line));
+      else if (line.startsWith("+")) codeLine(node, "added").append(el("span", "added", line));
+      else codeLine(node, null).append(line);
+    }
     return node;
   }
   if (bundle["application/vnd.jig.segments+json"]) {
@@ -496,12 +524,36 @@ function appendDelta(kind, text) {
   });
 }
 
-const nextThinking = { hidden: "collapsed", collapsed: "expanded", expanded: "hidden" };
+function segmented(name, values, current, choose) {
+  const node = document.querySelector(`[data-setting="${name}"]`);
+  node.replaceChildren(...values.map((value) => {
+    const button = el("button", value === current ? "on" : "", lookLabels[value] ?? String(value));
+    button.type = "button";
+    button.onclick = () => choose(value);
+    return button;
+  }));
+}
+
+function applyLook() {
+  const root = document.body;
+  root.dataset.theme = look.theme;
+  root.dataset.font = look.font;
+  const dark = look.scheme === "dark" || (look.scheme === "system" && darkQuery.matches);
+  root.classList.toggle("dark", dark);
+  root.classList.toggle("no-sidebar", !sidebarOpen);
+  localStorage.setItem("jig.web.look", JSON.stringify(look));
+  for (const name of Object.keys(lookChoices)) {
+    segmented(name, lookChoices[name], look[name], (value) => {
+      look[name] = value;
+      applyLook();
+    });
+  }
+}
 
 function setThinking(thinking) {
   options.thinking = thinking;
   $("transcript").classList.toggle("hide-thinking", thinking === "hidden");
-  $("thinking").textContent = `Thinking: ${thinking}`;
+  segmented("thinking", choices.thinking, thinking, setThinking);
   if (thinking === "hidden") return;
   for (const node of $("transcript").querySelectorAll(".thinking")) node.open = thinking === "expanded";
 }
@@ -624,18 +676,16 @@ function renderGroup(known) {
   }
 }
 
-const nextTools = { coalesced: "collapsed", collapsed: "expanded", expanded: "coalesced" };
-
 function setTimestamps(on) {
   options.timestamps = on;
   $("transcript").classList.toggle("stamps", on);
-  $("timestamps").textContent = `Times: ${on ? "on" : "off"}`;
+  segmented("timestamps", [false, true], on, setTimestamps);
 }
 
 function setTools(display) {
   options.tools = display;
   $("transcript").classList.toggle("flat", display !== "coalesced");
-  $("tools").textContent = `Tools: ${display}`;
+  segmented("tools", choices.tools, display, setTools);
   for (const node of $("transcript").querySelectorAll(".tool")) node.open = display === "expanded";
   for (const node of $("transcript").querySelectorAll(".group")) node.open = display !== "coalesced";
 }
@@ -877,7 +927,7 @@ function cwdBase(cwd) {
 function renderTitle() {
   const button = $("title");
   button.textContent = sessionTitle || "Untitled";
-  button.classList.toggle("muted", !sessionTitle);
+  button.classList.toggle("untitled", !sessionTitle);
   const label = sessionTitle || cwdBase(session?.cwd ?? "");
   document.title = label ? `${label} · jig` : "jig";
 }
@@ -897,7 +947,8 @@ function renderHeader() {
     option.selected = name === selection.level;
     return option;
   }));
-  $("session").textContent = session ? `${session.cwd}${session.id ? ` · ${session.id}` : ""}` : "";
+  $("cwd").textContent = session?.cwd ?? "";
+  $("title").title = session?.id ? `Rename session ${session.id}` : "Rename session";
   renderTitle();
   renderUsage();
 }
@@ -909,7 +960,8 @@ function renderUsage() {
     input += used.input + used.cache_read + used.cache_write;
     output += used.output;
   }
-  const parts = [`↑${input} ↓${output}`];
+  const k = (n) => (n < 1000 ? String(n) : `${(n / 1000).toFixed(n < 10000 ? 1 : 0)}k`);
+  const parts = [`↑${k(input)} ↓${k(output)}`];
   if (usage.context_window) parts.push(`${Math.round(100 * usage.context_tokens / usage.context_window)}%`);
   const { usd, unpriced } = usage.cost;
   if (usd || unpriced) parts.push(`$${usd.toFixed(3)}${unpriced ? "+" : ""}`);
@@ -953,25 +1005,48 @@ function renderRetry() {
   }
 }
 
-function renderStatus(status) {
+function statusLine(text, className) {
   const node = $("status");
+  node.className = className;
+  node.replaceChildren();
+  if (className === "working") node.append(el("span", "spinner"));
+  node.append(text);
+}
+
+function renderStatus(status) {
   if (!status.run) open = null;
   retryState = status.retry ?? null;
   renderRetry();
+  if (status.run && !running) runSince = Date.now();
+  running = Boolean(status.run);
+  if (statusTimer) {
+    clearInterval(statusTimer);
+    statusTimer = null;
+  }
+  const since = () => formatElapsed(Date.now() - runSince);
   if (status.blocked) {
-    node.textContent = `waiting: ${status.blocked}`;
-    node.className = "blocked";
+    statusLine(`Waiting: ${status.blocked}`, "blocked");
   } else if (status.activity) {
     const { text, progress } = status.activity;
-    node.textContent = progress == null ? text : `${text} ${progress}%`;
-    node.className = "working";
+    statusLine(progress == null ? text : `${text} ${progress}%`, "working");
   } else if (status.run) {
-    node.textContent = "working";
-    node.className = "working";
+    statusLine(`Working · ${since()}`, "working");
+    statusTimer = setInterval(() => statusLine(`Working · ${since()}`, "working"), 1000);
   } else {
-    node.textContent = "idle";
-    node.className = "muted";
+    statusLine("Ready", "");
   }
+  renderSend();
+}
+
+function renderSend() {
+  const stop = running && !$("prompt").value.trim();
+  const button = $("send");
+  button.replaceChildren();
+  button.insertAdjacentHTML("afterbegin", stop
+    ? '<svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1" fill="currentColor"/></svg>'
+    : '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 10V2M2.5 5.5 6 2l3.5 3.5"/></svg>');
+  button.append(stop ? "Stop" : "Send");
+  button.title = stop ? "Stop the current turn" : running ? "Queue (Enter) or interrupt (Alt+Enter)" : "Send (Enter)";
 }
 
 function renderActions(list) {
@@ -1036,49 +1111,70 @@ function closeDialog(id) {
   $("dialogs").querySelector(`[data-id="${id}"]`)?.remove();
 }
 
+function sessionWhen(ms) {
+  const date = new Date(ms);
+  const now = new Date();
+  const minutes = Math.floor((now - date) / 60000);
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+  if (date.toDateString() === now.toDateString()) return `${Math.floor(minutes / 60)}h`;
+  const options = { month: "short", day: "numeric" };
+  if (date.getFullYear() !== now.getFullYear()) options.year = "numeric";
+  return date.toLocaleDateString(undefined, options);
+}
+
+function sessionGroup(ms) {
+  const day = new Date(ms).toDateString();
+  const today = new Date();
+  if (day === today.toDateString()) return "Today";
+  today.setDate(today.getDate() - 1);
+  if (day === today.toDateString()) return "Yesterday";
+  return "Earlier";
+}
+
 function showSessions(list) {
-  const node = $("sessions");
-  const header = el("div", "row");
-  const all = el("label");
-  const box = el("input");
-  box.type = "checkbox";
-  box.checked = sessionsAll;
-  box.onchange = () => { sessionsAll = box.checked; listSessions(); };
-  all.append(box, " All directories");
-  const close = el("button", "", "Close");
-  close.onclick = () => node.replaceChildren();
-  header.append(el("strong", "", "Sessions"), all, close);
-  const entries = el("div", "items");
+  const nodes = [];
+  let heading = null;
   for (const entry of list) {
-    const parts = [entry.title || entry.preview || entry.id];
-    if (sessionsAll && entry.cwd) parts.push(entry.cwd);
-    if (entry.live) parts.push(entry.live);
-    else if (entry.older_core) parts.push("held by an older core");
-    if (session?.id && entry.id === session.id) parts.push("current");
-    const button = el("button", "", parts.join(" · "));
+    const group = sessionGroup(entry.mtime_ms);
+    if (group !== heading) {
+      heading = group;
+      nodes.push(el("div", "session-group", group));
+    }
+    const current = session?.id && entry.id === session.id;
+    const button = el("button", current ? "session current" : "session");
+    button.type = "button";
+    if (entry.live) {
+      const dot = el("span", "live");
+      dot.title = `Live: ${entry.live}`;
+      button.append(dot);
+    }
+    const text = el("span", "text");
+    text.append(el("span", entry.title || entry.preview ? "name" : "name untitled", entry.title || entry.preview || "Untitled"));
+    if (sessionsAll && entry.cwd) text.append(el("span", "where", entry.cwd));
+    button.append(text, el("span", "when", sessionWhen(entry.mtime_ms)));
+    button.title = entry.older_core ? `${entry.id} (held by an older jig)` : entry.id;
     button.onclick = () => {
-      node.replaceChildren();
       if (entry.older_core) {
-        notice("err", "cannot open session: it is held by an older jig");
-      } else if (session?.id !== entry.id) {
-        notice("info", "start jig with --session " + entry.id + " to open another session in the web UI");
+        note("err", "cannot open session: it is held by an older jig");
+      } else if (!current) {
+        note("info", `start jig with --session ${entry.id} to open another session in the web UI`);
       }
     };
-    entries.append(button);
+    nodes.push(button);
   }
-  const panel = el("div", "dialog");
-  panel.append(header, entries);
-  node.replaceChildren(panel);
+  $("session-list").replaceChildren(...nodes);
 }
 
 async function listSessions() {
+  if (!sidebarOpen) return;
   const params = new URLSearchParams({
     token,
     all: sessionsAll ? "1" : "0",
     cwd: session?.cwd ?? "",
   });
-  const response = await fetch(`/sessions?${params}`);
-  if (!response.ok) return notice("err", `cannot list sessions (${response.status})`);
+  const response = await fetch(`/sessions?${params}`).catch(() => null);
+  if (!response?.ok) return;
   showSessions(await response.json());
 }
 
@@ -1100,6 +1196,7 @@ function handle(message) {
       queued.splice(0, params.count);
       renderQueue();
       if (params.text) $("prompt").value = params.text + ($("prompt").value ? `\n\n${$("prompt").value}` : "");
+      fitPrompt();
       break;
     case "text_delta": appendDelta("assistant", params); break;
     case "thinking_delta": appendDelta("thinking", params); break;
@@ -1132,7 +1229,7 @@ function handle(message) {
       }
       break;
     }
-    case "session": session = { ...session, ...params }; renderHeader(); break;
+    case "session": session = { ...session, ...params }; renderHeader(); listSessions(); break;
     case "selection":
       if (params.agent !== (session?.id ?? "")) break;
       selection = params;
@@ -1149,6 +1246,7 @@ function handle(message) {
       if (!params.parent) {
         sessionTitle = params.title ?? "";
         renderTitle();
+        listSessions();
       }
       break;
     case "job_start":
@@ -1233,6 +1331,7 @@ function attach() {
     for (const dialog of result.dialogs ?? []) handle({ method: "dialog_open", params: dialog });
     for (const prompt of result.queue ?? []) handle({ method: "queued_prompt", params: prompt });
     renderQueue();
+    listSessions();
     subscribe();
   });
 }
@@ -1248,21 +1347,25 @@ function connect() {
   events.addEventListener("end", () => {
     events.close();
     renderStatus({ idle: {} });
-    $("status").textContent = "the core ended";
+    statusLine("The core ended", "");
   });
   events.onmessage = (event) => {
     const message = JSON.parse(event.data);
     if ("method" in message) handle(message);
     else settle(message);
   };
-  events.onerror = () => ($("status").textContent = "reconnecting");
+  events.onerror = () => statusLine("Reconnecting", "");
 }
 
-$("prompt").addEventListener("keydown", (event) => {
-  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
-  event.preventDefault();
+function fitPrompt() {
+  const prompt = $("prompt");
+  prompt.style.height = "auto";
+  prompt.style.height = `${prompt.scrollHeight}px`;
+  renderSend();
+}
+
+function send(interrupt) {
   const text = $("prompt").value;
-  const interrupt = event.altKey;
   if (!text.trim()) {
     if (interrupt && queued.length > 0) request("run_action", { agent: session?.id ?? "", name: "send_now" });
     return;
@@ -1271,12 +1374,54 @@ $("prompt").addEventListener("keydown", (event) => {
   if (interrupt) params.interrupt = true;
   request("submit", params);
   $("prompt").value = "";
+  fitPrompt();
+}
+
+$("prompt").addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  send(event.altKey);
 });
+$("prompt").addEventListener("input", fitPrompt);
+$("send").onclick = () => {
+  if (running && !$("prompt").value.trim()) request("interrupt", session?.id ?? "");
+  else send(false);
+  $("prompt").focus();
+};
 $("model").onchange = (event) => request("set_model", { agent: session.id ?? "", model: event.target.value });
 $("level").onchange = (event) => request("set_thinking", { agent: session.id ?? "", level: event.target.value });
-$("timestamps").onclick = () => setTimestamps(!options.timestamps);
-$("tools").onclick = () => setTools(nextTools[options.tools]);
-$("thinking").onclick = () => setThinking(nextThinking[options.thinking]);
+$("settings-button").onclick = (event) => {
+  event.stopPropagation();
+  $("settings").hidden = !$("settings").hidden;
+};
+document.addEventListener("click", (event) => {
+  if (!$("settings").hidden && !$("settings").contains(event.target)) $("settings").hidden = true;
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape") $("settings").hidden = true;
+});
+function showSidebar(on) {
+  sidebarOpen = on;
+  if (!narrowQuery.matches) look.sidebar = on;
+  applyLook();
+  if (on) listSessions();
+}
+
+$("hide-sidebar").onclick = () => showSidebar(false);
+$("show-sidebar").onclick = (event) => {
+  event.stopPropagation();
+  showSidebar(true);
+};
+document.addEventListener("click", (event) => {
+  if (sidebarOpen && narrowQuery.matches && !$("sidebar").contains(event.target)) showSidebar(false);
+});
+narrowQuery.addEventListener("change", () => showSidebar(look.sidebar && !narrowQuery.matches));
+$("sessions-all").querySelector("input").onchange = (event) => {
+  sessionsAll = event.target.checked;
+  listSessions();
+};
+darkQuery.addEventListener("change", applyLook);
+sessionsTimer = setInterval(listSessions, 30000);
 $("transcript").addEventListener("scroll", updateJumpBottom);
 $("jump-bottom").onclick = () => {
   const view = $("transcript");
@@ -1311,7 +1456,14 @@ $("title-input").addEventListener("keydown", (event) => {
 });
 $("title-input").addEventListener("blur", closeTitleInput);
 
-$("list-sessions").onclick = listSessions;
-$("restart").onclick = () => request("restart", undefined, (result, error) => !error && attach());
+$("restart").onclick = () => {
+  $("settings").hidden = true;
+  request("restart", undefined, (result, error) => !error && attach());
+};
 
+applyLook();
+setThinking(options.thinking);
+setTools(options.tools);
+setTimestamps(options.timestamps);
+renderSend();
 connect();
