@@ -345,7 +345,9 @@
     color: var(--fg); font-size: inherit; cursor: pointer;
   }
   .composer-meta select:hover { background: var(--hover); }
-  #level { color: var(--muted); margin-left: -10px; }
+  #level, #level-label { color: var(--muted); }
+  #level-picker { margin-left: -10px; }
+  .picker-label { display: none; }
   #cost { font-variant-numeric: tabular-nums; }
   #context { width: 16px; height: 16px; transform: rotate(-90deg); fill: none; stroke-width: 2.6; }
   #context circle { stroke: var(--line); }
@@ -354,6 +356,16 @@
 
   @media (max-width: 760px) {
     #sidebar { position: absolute; z-index: 6; top: 0; bottom: 0; left: 0; box-shadow: 0 0 24px rgb(0 0 0 / 20%); }
+    /* A short label shows the choice. The select lies over it, so a tap opens the system picker. */
+    .composer-meta { gap: 8px; font-size: 12px; }
+    .picker { position: relative; display: inline-flex; min-width: 0; border-radius: 5px; }
+    .picker:active { background: var(--hover); }
+    .picker-label {
+      display: block; padding: 2px 4px; color: var(--fg);
+      max-width: 40vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .composer-meta .picker select { position: absolute; inset: 0; width: 100% !important; opacity: 0; }
+    #level-picker { margin-left: -8px; }
   }
   /* iOS zooms into a field whose text is smaller than 16px. */
   @media (pointer: coarse) {
@@ -435,8 +447,8 @@
       <button id="send" title="Send (Enter)"></button>
     </div>
     <div class="composer-meta">
-      <select id="model" title="Model"></select>
-      <select id="level" title="Thinking level"></select>
+      <span class="picker"><span id="model-label" class="picker-label"></span><select id="model" title="Model"></select></span>
+      <span id="level-picker" class="picker"><span id="level-label" class="picker-label"></span><select id="level" title="Thinking level"></select></span>
       <span id="cost"></span>
       <svg id="context" viewBox="0 0 20 20" hidden>
         <title id="context-title"></title>

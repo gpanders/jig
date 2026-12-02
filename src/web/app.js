@@ -981,7 +981,7 @@ function renderHeader() {
   }));
   const levels = models.find((choice) => choice.name === selection.model)?.levels ?? [];
   const level = $("level");
-  level.hidden = levels.length === 0;
+  $("level-picker").hidden = levels.length === 0;
   level.replaceChildren(...levels.map((name) => {
     const option = el("option", "", name);
     option.selected = name === selection.level;
@@ -989,6 +989,8 @@ function renderHeader() {
   }));
   fitSelect(model);
   fitSelect(level);
+  $("model-label").textContent = selection.model?.split("/").pop() ?? "";
+  $("level-label").textContent = levels.length > 0 ? selection.level ?? "" : "";
   $("cwd").textContent = session?.cwd ?? "";
   $("title").title = session?.id ? `Rename session ${session.id}` : "Rename session";
   renderTitle();
