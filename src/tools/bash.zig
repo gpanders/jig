@@ -72,6 +72,8 @@ pub const Output = struct {
     file: ?[]const u8 = null,
     file_bytes: u64 = 0,
     file_total: u64 = 0,
+    /// Optional MIME-bundled body forwarded from an underlying background tool.
+    body: tools.content.Body = &.{},
 };
 
 /// What `resultData` returns for a call. Fields that do not apply are null.
@@ -93,6 +95,8 @@ pub const Data = struct {
     file: ?[]const u8 = null,
     file_bytes: ?u64 = null,
     file_total: ?u64 = null,
+    /// Optional MIME-bundled body forwarded from an underlying background tool.
+    body: ?tools.content.Body = null,
 };
 
 /// Structured details for a bash/job result: output, exit/kill status,
@@ -124,6 +128,7 @@ pub fn resultData(_: std.mem.Allocator, output: Output) std.mem.Allocator.Error!
         .file = output.file,
         .file_bytes = file_bytes,
         .file_total = file_total,
+        .body = if (output.body.len > 0) output.body else null,
     };
     switch (job.state) {
         .started => {},
@@ -1659,8 +1664,10 @@ pub fn renderResult(
     text: []const u8,
     data: Data,
 ) std.mem.Allocator.Error!tools.RenderedResult {
-    const spans = try outputOf(arena, data);
-    const body = try tools.content.segmentsBody(arena, spans, if (text.len > 0) text else null);
+    const body = if (data.body) |rich| rich else blk: {
+        const spans = try outputOf(arena, data);
+        break :blk try tools.content.segmentsBody(arena, spans, if (text.len > 0) text else null);
+    };
     if (data.job) |id| {
         const active = data.running orelse
             return .{

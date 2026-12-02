@@ -192,6 +192,10 @@ fn formatReport(
         .file = if (report.file != null and file.failure == null) file.path else null,
         .file_bytes = file.bytes,
         .file_total = file.total,
+        .body = if (report.body.len > 0 and report.omitted == 0 and lines.len == 0 and report.file == null)
+            report.body
+        else
+            &.{},
         .job = .{
             .id = id,
             .state = if (report.status) |ended| .{ .ended = ended } else .running,
@@ -399,6 +403,8 @@ pub const Jobs = struct {
         call: u64,
         /// The file that keeps all of the output, or why it failed.
         file: ?bash.Spilled = null,
+        /// Optional MIME-bundled body returned by the underlying tool when finished.
+        body: tools.content.Body = &.{},
     };
 
     pub const WaitOutcome = struct {
@@ -966,6 +972,8 @@ const Job = struct {
     result_text: []const u8 = "",
     /// Rendered final result body for protocol snapshots, owned by `jobs.gpa`.
     end_body: tools.content.Body = &.{},
+    /// True when `end_body` came from `outcome.body` rather than a plain preview.
+    has_outcome_body: bool = false,
     result_read: bool = false,
     incomplete: bool = false,
     status: ?Jobs.Status = null,
@@ -1037,13 +1045,17 @@ const Job = struct {
         self.read_to = self.total - held;
 
         var text = try arena.dupe(u8, shown);
-        if (self.status != null and !self.result_read and self.result_text.len > 0) {
+        var body: tools.content.Body = &.{};
+        if (self.status != null and !self.result_read and (self.result_text.len > 0 or self.has_outcome_body)) {
             self.result_read = true;
             if (text.len == 0) {
                 text = try arena.dupe(u8, self.result_text);
+                if (self.has_outcome_body) body = try tools.content.dupeBody(arena, self.end_body);
             } else if (!std.mem.eql(u8, text, self.result_text)) {
                 const gap = if (std.mem.endsWith(u8, text, "\n")) "\n" else "\n\n";
                 text = try std.mem.concat(arena, u8, &.{ text, gap, self.result_text });
+            } else if (self.has_outcome_body) {
+                body = try tools.content.dupeBody(arena, self.end_body);
             }
         }
         return .{
@@ -1055,6 +1067,7 @@ const Job = struct {
             .elapsed_ms = self.elapsedMs(io),
             .call = self.sandbox_call,
             .file = if (self.spill_fn) |read_spill| try read_spill(self.state, arena, io, self.total) else null,
+            .body = body,
         };
     }
 
@@ -1122,6 +1135,7 @@ const Job = struct {
             short_preview = previewSlice(preview);
             if (outcome.body.len > 0) {
                 self.end_body = tools.content.dupeBody(jobs.gpa, outcome.body) catch &.{};
+                self.has_outcome_body = self.end_body.len > 0;
             } else if (short_preview.len > 0) {
                 if (tools.content.plainBody(event_arena.allocator(), short_preview)) |plain_body| {
                     self.end_body = tools.content.dupeBody(jobs.gpa, plain_body) catch &.{};
@@ -1709,4 +1723,94 @@ test "tailPreview keeps the end of kept output on UTF-8 and line boundaries" {
     try testing.expectEqual(EventText.Cut.head, long_utf8.cut);
     try testing.expect(long_utf8.text.len <= max_event_result);
     try testing.expect(std.unicode.utf8ValidateSlice(long_utf8.text));
+}
+
+test "job output and wait forward the underlying tool's rich MIME body" {
+    const testing = std.testing;
+    const Registry = @import("../registry.zig").Registry;
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const MarkdownTool = struct {
+        fn exec(_: *const tools.Tool, _: tools.Context, a: Allocator, _: []const u8) tools.Result {
+            return .{
+                .text = "**bold** reply",
+                .body = tools.content.markdownBody(a, "**bold** reply") catch &.{},
+            };
+        }
+        const tool: tools.Tool = .{
+            .name = "md",
+            .description = "returns markdown",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+            .execute = exec,
+        };
+    };
+
+    const DiffTool = struct {
+        fn exec(_: *const tools.Tool, _: tools.Context, a: Allocator, _: []const u8) tools.Result {
+            const part = tools.content.diffPart(a, "-old\n+new\n", "-old\n+new\n") catch
+                return tools.plainResult(a, "-old\n+new\n", false);
+            return .{
+                .text = "-old\n+new\n",
+                .body = a.dupe(tools.content.Part, &.{part}) catch &.{},
+            };
+        }
+        const tool: tools.Tool = .{
+            .name = "patch",
+            .description = "returns diff",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{}}",
+            .execute = exec,
+        };
+    };
+
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(MarkdownTool.tool);
+    try builder.register(DiffTool.tool);
+    const reg = builder.registry();
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var abort: Latch = .{};
+    const ctx: tools.Context = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .environ = .empty,
+        .abort = &abort,
+        .jobs = &jobs,
+        .metadata = .{ .agent_id = "s" },
+    };
+
+    try testing.expect(!reg.call(ctx, arena, "md", "{\"background\":true}").is_error);
+    try testing.expect(!reg.call(ctx, arena, "patch", "{\"background\":true}").is_error);
+
+    // Wait for job 1 so action=output reads a completed job.
+    for (0..200) |_| {
+        const info = (try jobs.statusOf(arena, "s", 1)).?;
+        if (info.status != null) break;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+
+    const out = reg.call(ctx, arena, "job", "{\"action\":\"output\",\"id\":1}");
+    try testing.expect(!out.is_error);
+    try testing.expectEqual(@as(usize, 1), out.body.len);
+    try testing.expectEqualStrings("**bold** reply", out.body[0].bundle.markdown().?);
+
+    // Journal replay via details_json preserves the rich body too.
+    const parsed = try std.json.parseFromSliceLeaky(Data, arena, out.details_json, .{ .ignore_unknown_fields = true });
+    const replayed = try renderResult(arena, out.text, parsed);
+    try testing.expectEqual(@as(usize, 1), replayed.body.len);
+    try testing.expectEqualStrings("**bold** reply", replayed.body[0].bundle.markdown().?);
+
+    // A second output read after the result was already consumed does not repeat the body.
+    const again = reg.call(ctx, arena, "job", "{\"action\":\"output\",\"id\":1}");
+    try testing.expect(!again.is_error);
+    try testing.expect(again.body.len == 0 or again.body[0].bundle.markdown() == null);
+
+    // action=wait on job 2 also preserves its diff MIME body.
+    const waited = reg.call(ctx, arena, "job", "{\"action\":\"wait\",\"id\":2,\"timeout\":5}");
+    try testing.expect(!waited.is_error);
+    try testing.expectEqual(@as(usize, 1), waited.body.len);
+    try testing.expectEqualStrings("-old\n+new\n", waited.body[0].bundle.diff().?);
 }
