@@ -469,60 +469,40 @@ pub const Host = struct {
         self.gpa.destroy(self);
     }
 
+    fn registerFunctions(state: State, self: *Host, comptime funcs: anytype) void {
+        inline for (funcs) |entry| {
+            c.lua_pushlightuserdata(state, self);
+            c.lua_pushcclosure(state, entry[1], 1);
+            c.lua_setfield(state, -2, entry[0]);
+        }
+    }
+
     fn setUp(vm: *lua.Vm, self: *Host) void {
         const state = vm.state;
         c.lua_createtable(state, 0, functions.len + 1);
-        inline for (functions) |entry| {
-            c.lua_pushlightuserdata(state, self);
-            c.lua_pushcclosure(state, entry[1], 1);
-            c.lua_setfield(state, -2, entry[0]);
-        }
+        registerFunctions(state, self, functions);
         c.lua_createtable(state, 0, json_functions.len + 1);
-        inline for (json_functions) |entry| {
-            c.lua_pushlightuserdata(state, self);
-            c.lua_pushcclosure(state, entry[1], 1);
-            c.lua_setfield(state, -2, entry[0]);
-        }
+        registerFunctions(state, self, json_functions);
         lua.pushNull(state);
         c.lua_setfield(state, -2, "null");
         c.lua_setfield(state, -2, "json");
         c.lua_createtable(state, 0, ui_functions.len);
-        inline for (ui_functions) |entry| {
-            c.lua_pushlightuserdata(state, self);
-            c.lua_pushcclosure(state, entry[1], 1);
-            c.lua_setfield(state, -2, entry[0]);
-        }
+        registerFunctions(state, self, ui_functions);
         c.lua_setfield(state, -2, "ui");
         c.lua_createtable(state, 0, library.fs_functions.len + 1);
-        inline for (library.fs_functions) |entry| {
-            c.lua_pushlightuserdata(state, self);
-            c.lua_pushcclosure(state, entry[1], 1);
-            c.lua_setfield(state, -2, entry[0]);
-        }
+        registerFunctions(state, self, library.fs_functions);
         c.lua_createtable(state, 0, library.path_functions.len);
-        inline for (library.path_functions) |entry| {
-            c.lua_pushlightuserdata(state, self);
-            c.lua_pushcclosure(state, entry[1], 1);
-            c.lua_setfield(state, -2, entry[0]);
-        }
+        registerFunctions(state, self, library.path_functions);
         c.lua_setfield(state, -2, "path");
         c.lua_setfield(state, -2, "fs");
         c.lua_pushlightuserdata(state, self);
         c.lua_pushcclosure(state, library.exec, 1);
         c.lua_setfield(state, -2, "exec");
         c.lua_createtable(state, 0, library.crypto_functions.len);
-        inline for (library.crypto_functions) |entry| {
-            c.lua_pushlightuserdata(state, self);
-            c.lua_pushcclosure(state, entry[1], 1);
-            c.lua_setfield(state, -2, entry[0]);
-        }
+        registerFunctions(state, self, library.crypto_functions);
         c.lua_setfield(state, -2, "crypto");
         c.lua_createtable(state, 0, model_functions.len);
-        inline for (model_functions) |entry| {
-            c.lua_pushlightuserdata(state, self);
-            c.lua_pushcclosure(state, entry[1], 1);
-            c.lua_setfield(state, -2, entry[0]);
-        }
+        registerFunctions(state, self, model_functions);
         c.lua_setfield(state, -2, "model");
         inline for (library.global_functions) |entry| {
             c.lua_pushlightuserdata(state, self);
@@ -612,13 +592,7 @@ pub const Host = struct {
         fn body(vm: *lua.Vm, self: *PathsRequest) void {
             const state = vm.state;
             _ = c.lua_getglobal(state, "jig");
-            c.lua_createtable(state, 0, @typeInfo(Paths).@"struct".field_names.len);
-            inline for (comptime @typeInfo(Paths).@"struct".field_names) |name| {
-                if (@field(self.paths, name)) |path| {
-                    lua.pushString(state, path);
-                    c.lua_setfield(state, -2, name);
-                }
-            }
+            lua.push(state, self.paths);
             c.lua_setfield(state, -2, "paths");
             c.lua_settop(state, 0);
         }
@@ -676,11 +650,7 @@ pub const Host = struct {
         fn body(vm: *lua.Vm, self: *SettingsWrite) void {
             const state = vm.state;
             _ = c.lua_getglobal(state, "jig");
-            c.lua_createtable(state, 0, 2);
-            pushList(state, self.settings.resources.context);
-            c.lua_setfield(state, -2, "context");
-            pushList(state, self.settings.resources.skills);
-            c.lua_setfield(state, -2, "skills");
+            lua.push(state, self.settings.resources);
             c.lua_setfield(state, -2, "resources");
             c.lua_createtable(state, 0, 1);
             c.lua_createtable(state, 0, 0);
@@ -693,54 +663,28 @@ pub const Host = struct {
             c.lua_createtable(state, 0, @intCast(self.settings.auth.len));
             for (self.settings.auth) |source| {
                 lua.pushString(state, source.provider);
-                c.lua_createtable(state, 0, 2);
-                if (source.command) |command| setString(state, "command", command);
-                if (source.env) |name| setString(state, "env", name);
+                lua.push(state, .{ .command = source.command, .env = source.env });
                 c.lua_rawset(state, -3);
             }
             c.lua_setfield(state, -2, "auth");
-            pushCompaction(state, self.settings.compaction);
+            lua.push(state, self.settings.compaction);
             c.lua_setfield(state, -2, "compaction");
-            c.lua_createtable(state, 0, 3);
-            c.lua_pushinteger(state, self.settings.limits.subagents);
-            c.lua_setfield(state, -2, "subagents");
-            c.lua_pushinteger(state, self.settings.limits.depth);
-            c.lua_setfield(state, -2, "depth");
-            c.lua_pushinteger(state, self.settings.limits.jobs);
-            c.lua_setfield(state, -2, "jobs");
+            lua.push(state, self.settings.limits);
             c.lua_setfield(state, -2, "limits");
-            pushLuaLimits(state, self.settings.lua);
+            lua.push(state, self.settings.lua);
             c.lua_setfield(state, -2, "lua");
             c.lua_createtable(state, 0, 0);
             c.lua_setfield(state, -2, "mcp");
             c.lua_settop(state, 0);
         }
 
-        fn pushCompaction(state: State, settings: compaction.Settings) void {
-            c.lua_createtable(state, 0, 6);
-            c.lua_pushboolean(state, @intFromBool(settings.auto));
-            c.lua_setfield(state, -2, "auto");
-            c.lua_pushinteger(state, settings.reserve);
-            c.lua_setfield(state, -2, "reserve");
-            c.lua_pushinteger(state, settings.keep_recent);
-            c.lua_setfield(state, -2, "keep_recent");
-            if (settings.model) |model| setString(state, "model", model);
-            if (settings.thinking) |level| setString(state, "thinking", @tagName(level));
-            if (settings.prompt) |prompt| setString(state, "prompt", prompt);
-        }
-
-        fn pushLuaLimits(state: State, limits: tools.lua.Limits) void {
-            c.lua_createtable(state, 0, 5);
-            c.lua_pushnumber(state, limits.timeout);
-            c.lua_setfield(state, -2, "timeout");
-            c.lua_pushinteger(state, @intCast(limits.memory));
-            c.lua_setfield(state, -2, "memory");
-            c.lua_pushinteger(state, @intCast(limits.output_bytes));
-            c.lua_setfield(state, -2, "output_bytes");
-            c.lua_pushinteger(state, @intCast(limits.output_lines));
-            c.lua_setfield(state, -2, "output_lines");
-            c.lua_pushinteger(state, limits.calls);
-            c.lua_setfield(state, -2, "calls");
+        fn pushHeaders(state: State, headers: []const config.Header) void {
+            c.lua_createtable(state, 0, @intCast(headers.len));
+            for (headers) |header| {
+                lua.pushString(state, header.name);
+                lua.pushString(state, header.value);
+                c.lua_rawset(state, -3);
+            }
         }
 
         fn pushProviders(state: State, providers: []const config.ProviderEntry) void {
@@ -752,20 +696,13 @@ pub const Host = struct {
                 setString(state, "url", entry.url);
                 if (entry.session_header) |header| setString(state, "session_header", header);
                 if (entry.credential_header) |placement| {
-                    c.lua_createtable(state, 0, 2);
-                    setString(state, "name", placement.name);
-                    if (placement.scheme) |scheme| setString(state, "scheme", scheme);
+                    lua.push(state, placement);
                     c.lua_setfield(state, -2, "credential_header");
                 }
                 pushOptions(state, "chat_completions", entry.chat_completions);
                 pushOptions(state, "responses", entry.responses);
                 pushOptions(state, "anthropic", entry.anthropic);
-                c.lua_createtable(state, 0, @intCast(entry.headers.len));
-                for (entry.headers) |header| {
-                    lua.pushString(state, header.name);
-                    lua.pushString(state, header.value);
-                    c.lua_rawset(state, -3);
-                }
+                pushHeaders(state, entry.headers);
                 c.lua_setfield(state, -2, "headers");
                 c.lua_createtable(state, 0, @intCast(entry.models.len));
                 for (entry.models) |model| {
@@ -777,12 +714,7 @@ pub const Host = struct {
                 if (entry.catalog) |catalog| {
                     c.lua_createtable(state, 0, 3);
                     setString(state, "url", catalog.url);
-                    c.lua_createtable(state, 0, @intCast(catalog.headers.len));
-                    for (catalog.headers) |header| {
-                        lua.pushString(state, header.name);
-                        lua.pushString(state, header.value);
-                        c.lua_rawset(state, -3);
-                    }
+                    pushHeaders(state, catalog.headers);
                     c.lua_setfield(state, -2, "headers");
                     if (catalog.credential) {
                         c.lua_pushboolean(state, 1);
@@ -799,58 +731,32 @@ pub const Host = struct {
         }
 
         fn pushModel(state: State, model: config.Model) void {
-            c.lua_createtable(state, 0, 5);
-            setString(state, "id", model.id);
-            if (model.url) |url| setString(state, "url", url);
-            if (model.shape) |shape| setString(state, "shape", @tagName(shape));
+            lua.push(state, .{
+                .id = model.id,
+                .url = model.url,
+                .shape = model.shape,
+                .levels = model.levels,
+                .context_window = model.context_window,
+                .max_output = model.max_output,
+                .images = model.images,
+                .compaction = if (model.compaction.reserve != null or model.compaction.keep_recent != null)
+                    model.compaction
+                else
+                    null,
+                .cost = model.cost,
+            });
             pushOptions(state, "chat_completions", model.chat_completions);
             pushOptions(state, "responses", model.responses);
             pushOptions(state, "anthropic", model.anthropic);
-            c.lua_createtable(state, 0, 0);
-            inline for (comptime @typeInfo(config.Levels).@"struct".field_names) |level| {
-                if (@field(model.levels, level)) |value| setString(state, level, value);
-            }
-            c.lua_setfield(state, -2, "levels");
-            c.lua_pushinteger(state, model.context_window);
-            c.lua_setfield(state, -2, "context_window");
-            c.lua_pushinteger(state, model.max_output);
-            c.lua_setfield(state, -2, "max_output");
-            c.lua_pushboolean(state, @intFromBool(model.images));
-            c.lua_setfield(state, -2, "images");
-            if (model.compaction.reserve != null or model.compaction.keep_recent != null) {
-                c.lua_createtable(state, 0, 2);
-                inline for (comptime @typeInfo(models.CompactionLimits).@"struct".field_names) |name| {
-                    if (@field(model.compaction, name)) |value| {
-                        c.lua_pushinteger(state, value);
-                        c.lua_setfield(state, -2, name);
-                    }
-                }
-                c.lua_setfield(state, -2, "compaction");
-            }
-            if (model.cost) |cost| {
-                c.lua_createtable(state, 0, 4);
-                inline for (comptime @typeInfo(models.Cost).@"struct".field_names) |name| {
-                    c.lua_pushnumber(state, @field(cost, name));
-                    c.lua_setfield(state, -2, name);
-                }
-                c.lua_setfield(state, -2, "cost");
-            }
         }
 
         /// Sets the field `name` of the table on top to `options`, unless
         /// none of its fields is set.
         fn pushOptions(state: State, comptime name: [:0]const u8, options: anytype) void {
-            const fields = comptime @typeInfo(@TypeOf(options)).@"struct".field_names;
-            inline for (fields) |field| {
+            inline for (comptime @typeInfo(@TypeOf(options)).@"struct".field_names) |field| {
                 if (@field(options, field) != null) break;
             } else return;
-            c.lua_createtable(state, 0, fields.len);
-            inline for (fields) |field| {
-                if (@field(options, field)) |value| {
-                    c.lua_pushboolean(state, @intFromBool(value));
-                    c.lua_setfield(state, -2, field);
-                }
-            }
+            lua.push(state, options);
             c.lua_setfield(state, -2, name);
         }
     };
@@ -1936,9 +1842,7 @@ pub const Host = struct {
     }
 };
 
-fn outOfMemory(state: State) noreturn {
-    lua.raise(state, "out of memory", .{});
-}
+const outOfMemory = lua.outOfMemory;
 
 /// Reads string field `key` from the table at `index` into `arena`. Raises a
 /// Lua error on type mismatch or when a required field is nil.
@@ -2168,7 +2072,7 @@ const ToolRun = struct {
         if (self.running.last) |inner| if (inner.is_error == is_error and std.mem.eql(u8, inner.text, text)) {
             result.images = inner.images;
         };
-        switch (Renderer.ofResult(self.tool)) {
+        switch (Renderer.of("render_result", self.tool)) {
             .lua => |renderer| {
                 var show: ResultShow = .{
                     .host = host,
@@ -2358,22 +2262,12 @@ const Renderer = union(enum) {
     tool: *const tools.Tool,
     none,
 
-    fn ofCall(of: *const tools.Tool) Renderer {
-        var at: ?*const tools.Tool = of;
+    fn of(comptime field: []const u8, target: *const tools.Tool) Renderer {
+        var at: ?*const tools.Tool = target;
         while (at) |found| : (at = found.previous) {
             if (luaTool(found)) |lua_tool| {
-                if (lua_tool.render_call) |function| return .{ .lua = .{ .function = function, .of = found } };
-            } else return if (found.render_call != null) .{ .tool = found } else .none;
-        }
-        return .none;
-    }
-
-    fn ofResult(of: *const tools.Tool) Renderer {
-        var at: ?*const tools.Tool = of;
-        while (at) |found| : (at = found.previous) {
-            if (luaTool(found)) |lua_tool| {
-                if (lua_tool.render_result) |function| return .{ .lua = .{ .function = function, .of = found } };
-            } else return if (found.render_result != null) .{ .tool = found } else .none;
+                if (@field(lua_tool, field)) |function| return .{ .lua = .{ .function = function, .of = found } };
+            } else return if (@field(found, field) != null) .{ .tool = found } else .none;
         }
         return .none;
     }
@@ -2826,21 +2720,18 @@ const ModelChatRun = struct {
     fn push(self: *const ModelChatRun, state: State) c_int {
         switch (self.outcome) {
             .ok => |reply| {
-                c.lua_createtable(state, 0, 5);
-                setString(state, "text", reply.text);
-                setString(state, "thinking", reply.thinking);
-                setString(state, "finish", @tagName(reply.finish));
-                setString(state, "model", reply.model);
-                c.lua_createtable(state, 0, 4);
-                c.lua_pushinteger(state, @intCast(reply.usage.input));
-                c.lua_setfield(state, -2, "input");
-                c.lua_pushinteger(state, @intCast(reply.usage.output));
-                c.lua_setfield(state, -2, "output");
-                c.lua_pushinteger(state, @intCast(reply.usage.cache_read));
-                c.lua_setfield(state, -2, "cache_read");
-                c.lua_pushinteger(state, @intCast(reply.usage.cache_write));
-                c.lua_setfield(state, -2, "cache_write");
-                c.lua_setfield(state, -2, "usage");
+                lua.push(state, .{
+                    .text = reply.text,
+                    .thinking = reply.thinking,
+                    .finish = reply.finish,
+                    .model = reply.model,
+                    .usage = .{
+                        .input = reply.usage.input,
+                        .output = reply.usage.output,
+                        .cache_read = reply.usage.cache_read,
+                        .cache_write = reply.usage.cache_write,
+                    },
+                });
                 return 1;
             },
             .err => |message| {
@@ -2988,34 +2879,20 @@ fn ctxJobsGet(state_or_null: ?State) callconv(.c) c_int {
 }
 
 fn pushJobInfo(state: State, summary: tools.Jobs.Summary, output: ?[]const u8) void {
-    c.lua_createtable(state, 0, 9);
-    c.lua_pushinteger(state, summary.id);
-    c.lua_setfield(state, -2, "id");
-    setString(state, "tool", summary.tool);
-    setString(state, "label", summary.label);
-    setBool(state, "running", summary.status == null);
-    if (summary.status) |ended| {
-        switch (ended) {
-            .exited => |code| {
-                setString(state, "status", "exited");
-                c.lua_pushinteger(state, code);
-                c.lua_setfield(state, -2, "code");
-            },
-            .signal => |sig| {
-                setString(state, "status", "signal");
-                c.lua_pushinteger(state, sig);
-                c.lua_setfield(state, -2, "signal");
-            },
-            .completed => setString(state, "status", "completed"),
-            .failed => setString(state, "status", "failed"),
-            .stopped => setString(state, "status", "stopped"),
-        }
-    } else {
-        setString(state, "status", "running");
-    }
-    c.lua_pushnumber(state, @as(f64, @floatFromInt(summary.elapsed_ms)) / std.time.ms_per_s);
-    c.lua_setfield(state, -2, "elapsed");
-    if (output) |text| setString(state, "output", text);
+    const status_name: []const u8 = if (summary.status) |ended| @tagName(ended) else "running";
+    const code: ?u32 = if (summary.status) |ended| (if (ended == .exited) ended.exited else null) else null;
+    const signal: ?u32 = if (summary.status) |ended| (if (ended == .signal) ended.signal else null) else null;
+    lua.push(state, .{
+        .id = summary.id,
+        .tool = summary.tool,
+        .label = summary.label,
+        .running = summary.status == null,
+        .status = status_name,
+        .code = code,
+        .signal = signal,
+        .elapsed = @as(f64, @floatFromInt(summary.elapsed_ms)) / std.time.ms_per_s,
+        .output = output,
+    });
 }
 
 fn parseHistoryOptions(state: State) HistoryOptions {
@@ -3225,14 +3102,7 @@ fn pushHistoryEntry(state: State, arena: Allocator, entry: Journal.Snapshot) voi
             setString(state, "call_id", result.call_id);
             setString(state, "text", result.text);
             if (result.images.len > 0) {
-                c.lua_createtable(state, @intCast(result.images.len), 0);
-                for (result.images, 1..) |image, index| {
-                    c.lua_createtable(state, 0, 2);
-                    setString(state, "media_type", image.media_type);
-                    c.lua_pushinteger(state, @intCast(image.bytes));
-                    c.lua_setfield(state, -2, "bytes");
-                    c.lua_rawseti(state, -2, @intCast(index));
-                }
+                lua.push(state, result.images);
                 c.lua_setfield(state, -2, "images");
             }
         },
@@ -3241,19 +3111,16 @@ fn pushHistoryEntry(state: State, arena: Allocator, entry: Journal.Snapshot) voi
 
 /// Pushes a new table with the fields of `agent`.
 fn pushAgent(state: State, agent: *const agents.Definition, run: tools.Context.Metadata) void {
-    c.lua_createtable(state, 0, 8);
-    if (run.agent_id) |id| setString(state, "id", id);
-    if (run.parent) |parent| setString(state, "parent", parent);
-    setString(state, "name", agent.name);
-    setString(state, "description", agent.description);
-    if (agent.tools) |names| {
-        pushList(state, names);
-        c.lua_setfield(state, -2, "tools");
-    }
-    pushList(state, agent.without);
-    c.lua_setfield(state, -2, "without");
-    if (agent.model) |model| setString(state, "model", model);
-    if (agent.thinking) |level| setString(state, "thinking", @tagName(level));
+    lua.push(state, .{
+        .id = run.agent_id,
+        .parent = run.parent,
+        .name = agent.name,
+        .description = agent.description,
+        .tools = agent.tools,
+        .without = agent.without,
+        .model = agent.model,
+        .thinking = agent.thinking,
+    });
 }
 
 /// Sets `now` of the table on top of the stack: Unix time in seconds.
@@ -3432,7 +3299,7 @@ fn renderToolCall(state_or_null: ?State) callconv(.c) c_int {
         lua.raise(state, "ctx.tools works only while the call runs or shows", .{});
     }
     const arena = work.scratch.allocator();
-    switch (Renderer.ofCall(target)) {
+    switch (Renderer.of("render_call", target)) {
         .lua => |renderer| {
             _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, renderer.function);
             pushBase(state, host, renderBase(host.renderContext()), 1);
@@ -3474,7 +3341,7 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
     }
     const arena = work.scratch.allocator();
     c.luaL_checktype(state, 1, c.LUA_TTABLE);
-    switch (Renderer.ofResult(target)) {
+    switch (Renderer.of("render_result", target)) {
         .lua => |renderer| {
             _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, renderer.function);
             pushBase(state, host, renderBase(host.renderContext()), 1);
@@ -3516,42 +3383,19 @@ fn describeTool(state_or_null: ?State) callconv(.c) c_int {
         return 1;
     };
     const parameters = jsonOrNull(state, host.jobArena(), described.parameters_json);
-    c.lua_createtable(state, 0, 9);
-    setString(state, "name", described.name);
-    setString(state, "description", described.description);
-    pushList(state, described.prompt);
-    c.lua_setfield(state, -2, "prompt");
-    c.lua_createtable(state, @intCast(described.actions.len), 0);
-    for (described.actions, 1..) |action, index| {
-        c.lua_createtable(state, 0, 2);
-        setString(state, "name", action.name);
-        setString(state, "label", action.label);
-        c.lua_rawseti(state, -2, @intCast(index));
-    }
-    c.lua_setfield(state, -2, "actions");
+    lua.push(state, .{
+        .name = described.name,
+        .description = described.description,
+        .prompt = described.prompt,
+        .actions = described.actions,
+        .read_only = described.isReadOnly(),
+        .visibility = described.visibility,
+        .background = described.background,
+        .annotations = described.annotations,
+    });
     lua.pushJson(state, parameters);
     c.lua_setfield(state, -2, "parameters");
-    c.lua_pushboolean(state, @intFromBool(described.isReadOnly()));
-    c.lua_setfield(state, -2, "read_only");
-    setString(state, "visibility", @tagName(described.visibility));
-    setString(state, "background", @tagName(described.background));
-    pushAnnotations(state, described.annotations);
-    c.lua_setfield(state, -2, "annotations");
     return 1;
-}
-
-fn pushAnnotations(state: State, annotations: tools.Annotations) void {
-    c.lua_createtable(state, 0, 5);
-    if (annotations.title) |title| setString(state, "title", title);
-    if (annotations.read_only) |v| setBool(state, "read_only", v);
-    if (annotations.destructive) |v| setBool(state, "destructive", v);
-    if (annotations.idempotent) |v| setBool(state, "idempotent", v);
-    if (annotations.open_world) |v| setBool(state, "open_world", v);
-}
-
-fn setBool(state: State, key: [:0]const u8, value: bool) void {
-    c.lua_pushboolean(state, @intFromBool(value));
-    c.lua_setfield(state, -2, key);
 }
 
 /// Pushes text as a list of spans, or nil when it is empty.
@@ -3586,19 +3430,12 @@ const SandboxRun = struct {
         const self: *SandboxRun = @ptrCast(@alignCast(ctx));
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
         pushBase(state, self.host, .{}, 0);
-        c.lua_createtable(state, 0, 4);
-        setString(state, "command", self.check.command);
-        c.lua_createtable(state, @intCast(self.check.args.len), 0);
-        for (self.check.args, 1..) |arg, index| {
-            lua.pushString(state, arg);
-            c.lua_rawseti(state, -2, @intCast(index));
-        }
-        c.lua_setfield(state, -2, "args");
-        setString(state, "cwd", self.check.cwd);
-        if (self.check.call > 0) if (std.math.cast(c.lua_Integer, self.check.call)) |call_id| {
-            c.lua_pushinteger(state, call_id);
-            c.lua_setfield(state, -2, "call");
-        };
+        lua.push(state, .{
+            .command = self.check.command,
+            .args = self.check.args,
+            .cwd = self.check.cwd,
+            .call = if (self.check.call > 0) std.math.cast(c.lua_Integer, self.check.call) else null,
+        });
         return 2;
     }
 
@@ -3685,7 +3522,7 @@ fn showCall(
     arena: Allocator,
     args_json: []const u8,
 ) Allocator.Error!?tools.RenderedCall {
-    const renderer = switch (Renderer.ofCall(self)) {
+    const renderer = switch (Renderer.of("render_call", self)) {
         .lua => |renderer| renderer,
         .tool => |found| return found.render_call.?(found, ctx, arena, args_json),
         .none => return try rawCall(arena, args_json),
@@ -3720,48 +3557,33 @@ fn rawCall(arena: Allocator, args_json: []const u8) Allocator.Error!tools.Render
     return .{ .summary = try tools.content.text(arena, args_json) };
 }
 
-const usage_fields = .{ "input", "output", "cache_read", "cache_write" };
-
 /// Pushes the `jig.usage` table onto the Lua stack.
 fn pushUsage(state: State, status: ui_status.Status) void {
-    c.lua_createtable(state, 0, 7);
-    inline for (usage_fields) |name| {
-        c.lua_pushinteger(state, @intCast(@field(status.usage, name)));
-        c.lua_setfield(state, -2, name);
-    }
-    c.lua_pushnumber(state, status.cost.usd);
-    c.lua_setfield(state, -2, "cost");
-    c.lua_pushinteger(state, status.cost.unpriced);
-    c.lua_setfield(state, -2, "unpriced");
+    lua.push(state, .{
+        .input = status.usage.input,
+        .output = status.usage.output,
+        .cache_read = status.usage.cache_read,
+        .cache_write = status.usage.cache_write,
+        .cost = status.cost.usd,
+        .unpriced = status.cost.unpriced,
+        .cache_hit = ui_status.cacheHit(status.usage),
+        .context = status.context,
+    });
     c.lua_createtable(state, 0, @intCast(@min(status.models.len, std.math.maxInt(c_int))));
     for (status.models) |model| {
         c.luaL_checkstack(state, 4, "too many models");
-        c.lua_createtable(state, 0, usage_fields.len + 1);
-        inline for (usage_fields) |name| {
-            c.lua_pushinteger(state, @intCast(@field(model.usage, name)));
-            c.lua_setfield(state, -2, name);
-        }
-        if (model.cost) |cost| {
-            c.lua_pushnumber(state, cost);
-            c.lua_setfield(state, -2, "cost");
-        }
+        lua.push(state, .{
+            .input = model.usage.input,
+            .output = model.usage.output,
+            .cache_read = model.usage.cache_read,
+            .cache_write = model.usage.cache_write,
+            .cost = model.cost,
+        });
         lua.pushString(state, model.name);
         c.lua_insert(state, -2);
         c.lua_settable(state, -3);
     }
     c.lua_setfield(state, -2, "models");
-    if (ui_status.cacheHit(status.usage)) |part| {
-        c.lua_pushnumber(state, part);
-        c.lua_setfield(state, -2, "cache_hit");
-    }
-    if (status.context) |context| {
-        c.lua_createtable(state, 0, 2);
-        c.lua_pushinteger(state, @intCast(context.tokens));
-        c.lua_setfield(state, -2, "tokens");
-        c.lua_pushinteger(state, @intCast(context.window));
-        c.lua_setfield(state, -2, "window");
-        c.lua_setfield(state, -2, "context");
-    }
 }
 
 fn usage(state_or_null: ?State) callconv(.c) c_int {
@@ -3918,10 +3740,11 @@ fn storeCustomAction(
 }
 
 fn pushHint(state: State, hint: ui_status.Hint) void {
-    c.lua_createtable(state, 0, 5);
-    setString(state, "name", hint.name);
-    setString(state, "label", hint.label);
-    if (hint.description.len > 0) setString(state, "description", hint.description);
+    lua.push(state, .{
+        .name = hint.name,
+        .label = hint.label,
+        .description = if (hint.description.len > 0) hint.description else null,
+    });
 }
 
 /// Pushes `jig.actions`: each action that can run now, at its name, with
@@ -4506,14 +4329,6 @@ fn setString(state: State, comptime key: [:0]const u8, text: []const u8) void {
     c.lua_setfield(state, -2, key);
 }
 
-fn pushList(state: State, items: []const []const u8) void {
-    c.lua_createtable(state, @intCast(items.len), 0);
-    for (items, 1..) |item, index| {
-        lua.pushString(state, item);
-        c.lua_rawseti(state, -2, @intCast(index));
-    }
-}
-
 fn pushCall(state: State, arena: Allocator, call: registry.Call) void {
     c.lua_createtable(state, 0, 2);
     setString(state, "name", call.name);
@@ -4612,24 +4427,21 @@ fn bindBeforeMap(state: State, table_index: c_int, value_index: c_int) void {
     c.lua_settop(state, -2);
 }
 
-fn lookupBeforeBox(state: State, table_index: c_int) ?*BeforeBox {
+fn lookupBefore(comptime T: type, state: State, table_index: c_int) ?*T {
     const abs_table = c.lua_absindex(state, table_index);
     _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &before_state_key);
     c.lua_pushvalue(state, abs_table);
     const kind = c.lua_rawget(state, -2);
-    const ptr: ?*BeforeBox = if (kind == c.LUA_TUSERDATA) @ptrCast(@alignCast(c.lua_touserdata(state, -1))) else null;
+    const ptr: ?*T = if (kind == c.LUA_TUSERDATA) @ptrCast(@alignCast(c.lua_touserdata(state, -1))) else null;
     c.lua_settop(state, -3);
     return ptr;
 }
 
-fn lookupToolBox(state: State, table_index: c_int) ?*ToolBox {
-    const abs_table = c.lua_absindex(state, table_index);
-    _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &before_state_key);
-    c.lua_pushvalue(state, abs_table);
-    const kind = c.lua_rawget(state, -2);
-    const ptr: ?*ToolBox = if (kind == c.LUA_TUSERDATA) @ptrCast(@alignCast(c.lua_touserdata(state, -1))) else null;
-    c.lua_settop(state, -3);
-    return ptr;
+fn pairsReturn(state: State) c_int {
+    c.lua_pushcclosure(state, luaNext, 0);
+    c.lua_pushvalue(state, 1);
+    c.lua_pushnil(state);
+    return 3;
 }
 
 fn pushLazyToolsTable(state: State, before: *BeforeState, box_index: c_int) void {
@@ -4663,19 +4475,14 @@ fn pushLazyToolEntry(state: State, before: *BeforeState, box_index: c_int, index
 
 fn beforeEventIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    const box = lookupBeforeBox(state, 1) orelse return 0;
+    const box = lookupBefore(BeforeBox, state, 1) orelse return 0;
     const before = box.state orelse return 0;
     const key = lua.string(state, 2) orelse return 0;
     if (std.mem.eql(u8, key, "prompt")) {
         if (before.prompt_touched) return 0;
         before.prompt_touched = true;
         pushSections(state, before.prompt.sections);
-        lua.pushString(state, "prompt");
-        c.lua_pushvalue(state, -2);
-        c.lua_rawset(state, 1);
-        return 1;
-    }
-    if (std.mem.eql(u8, key, "tools")) {
+    } else if (std.mem.eql(u8, key, "tools")) {
         if (before.tools_touched) return 0;
         before.tools_touched = true;
         _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &before_state_key);
@@ -4685,36 +4492,20 @@ fn beforeEventIndex(state_or_null: ?State) callconv(.c) c_int {
         pushLazyToolsTable(state, before, box_idx);
         c.lua_remove(state, box_idx);
         c.lua_remove(state, box_idx - 1);
-        lua.pushString(state, "tools");
-        c.lua_pushvalue(state, -2);
-        c.lua_rawset(state, 1);
-        return 1;
-    }
-    if (std.mem.eql(u8, key, "events")) {
+    } else if (std.mem.eql(u8, key, "events")) {
         if (before.events_touched) return 0;
         before.events_touched = true;
-        pushBeforeEvents(state, before.prompt.events);
-        lua.pushString(state, "events");
-        c.lua_pushvalue(state, -2);
-        c.lua_rawset(state, 1);
-        return 1;
-    }
-    return 0;
-}
-
-fn pushBeforeEvents(state: State, items: []const provider.Event) void {
-    c.lua_createtable(state, @intCast(items.len), 0);
-    for (items, 1..) |ev, index| {
-        c.lua_createtable(state, 0, 2);
-        setString(state, "source", ev.source);
-        setString(state, "text", ev.text);
-        c.lua_rawseti(state, -2, @intCast(index));
-    }
+        lua.push(state, before.prompt.events);
+    } else return 0;
+    lua.pushString(state, key);
+    c.lua_pushvalue(state, -2);
+    c.lua_rawset(state, 1);
+    return 1;
 }
 
 fn beforeEventNewIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    if (lookupBeforeBox(state, 1)) |box| if (box.state) |before| {
+    if (lookupBefore(BeforeBox, state, 1)) |box| if (box.state) |before| {
         if (lua.string(state, 2)) |key| {
             if (std.mem.eql(u8, key, "prompt")) {
                 before.prompt_touched = true;
@@ -4731,29 +4522,24 @@ fn beforeEventNewIndex(state_or_null: ?State) callconv(.c) c_int {
 
 fn beforeEventPairs(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    if (lookupBeforeBox(state, 1)) |box| if (box.state) |before| {
-        if (!before.prompt_touched) {
-            _ = c.lua_getfield(state, 1, "prompt");
-            c.lua_settop(state, -2);
-        }
-        if (!before.tools_touched) {
-            _ = c.lua_getfield(state, 1, "tools");
-            c.lua_settop(state, -2);
-        }
-        if (!before.events_touched) {
-            _ = c.lua_getfield(state, 1, "events");
-            c.lua_settop(state, -2);
+    if (lookupBefore(BeforeBox, state, 1)) |box| if (box.state) |before| {
+        inline for (.{
+            .{ "prompt", "prompt_touched" },
+            .{ "tools", "tools_touched" },
+            .{ "events", "events_touched" },
+        }) |pair| {
+            if (!@field(before, pair[1])) {
+                _ = c.lua_getfield(state, 1, pair[0]);
+                c.lua_settop(state, -2);
+            }
         }
     };
-    c.lua_pushcclosure(state, luaNext, 0);
-    c.lua_pushvalue(state, 1);
-    c.lua_pushnil(state);
-    return 3;
+    return pairsReturn(state);
 }
 
 fn beforeToolsIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    const box = lookupBeforeBox(state, 1) orelse return 0;
+    const box = lookupBefore(BeforeBox, state, 1) orelse return 0;
     const before = box.state orelse return 0;
     const name = lua.string(state, 2) orelse return 0;
     const index = before.prompt.tools.getIndex(name) orelse return 0;
@@ -4776,7 +4562,7 @@ fn beforeToolsIndex(state_or_null: ?State) callconv(.c) c_int {
 
 fn beforeToolsNewIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    if (lookupBeforeBox(state, 1)) |box| if (box.state) |before| {
+    if (lookupBefore(BeforeBox, state, 1)) |box| if (box.state) |before| {
         before.tools_dirty = true;
         if (lua.string(state, 2)) |name| if (before.prompt.tools.getIndex(name)) |index| {
             const slot = &before.slots[index];
@@ -4797,7 +4583,7 @@ fn beforeToolsNewIndex(state_or_null: ?State) callconv(.c) c_int {
 
 fn beforeToolsPairs(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    if (lookupBeforeBox(state, 1)) |box| if (box.state) |before| {
+    if (lookupBefore(BeforeBox, state, 1)) |box| if (box.state) |before| {
         _ = c.lua_rawgetp(state, c.LUA_REGISTRYINDEX, &before_state_key);
         c.lua_pushvalue(state, 1);
         _ = c.lua_rawget(state, -2);
@@ -4814,10 +4600,7 @@ fn beforeToolsPairs(state_or_null: ?State) callconv(.c) c_int {
         }
         c.lua_settop(state, -3);
     };
-    c.lua_pushcclosure(state, luaNext, 0);
-    c.lua_pushvalue(state, 1);
-    c.lua_pushnil(state);
-    return 3;
+    return pairsReturn(state);
 }
 
 fn materializeToolParams(state: State, before: *BeforeState, entry_index: c_int, tool_index: usize) void {
@@ -4843,7 +4626,7 @@ fn materializeToolParams(state: State, before: *BeforeState, entry_index: c_int,
 fn materializeToolPrompt(state: State, before: *BeforeState, entry_index: c_int, tool_index: usize) void {
     const definition = before.prompt.tools.values()[tool_index];
     const slot = &before.slots[tool_index];
-    pushList(state, definition.prompt);
+    lua.push(state, definition.prompt);
     slot.prompt_touched = true;
     lua.pushString(state, "prompt");
     c.lua_pushvalue(state, -2);
@@ -4852,7 +4635,7 @@ fn materializeToolPrompt(state: State, before: *BeforeState, entry_index: c_int,
 
 fn beforeToolIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    const tool_box = lookupToolBox(state, 1) orelse return 0;
+    const tool_box = lookupBefore(ToolBox, state, 1) orelse return 0;
     const before = tool_box.box.state orelse return 0;
     const slot = &before.slots[tool_box.index];
     const key = lua.string(state, 2) orelse return 0;
@@ -4871,7 +4654,7 @@ fn beforeToolIndex(state_or_null: ?State) callconv(.c) c_int {
 
 fn beforeToolNewIndex(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    if (lookupToolBox(state, 1)) |tool_box| if (tool_box.box.state) |before| {
+    if (lookupBefore(ToolBox, state, 1)) |tool_box| if (tool_box.box.state) |before| {
         const slot = &before.slots[tool_box.index];
         if (lua.string(state, 2)) |key| {
             if (std.mem.eql(u8, key, "parameters")) {
@@ -4889,7 +4672,7 @@ fn beforeToolNewIndex(state_or_null: ?State) callconv(.c) c_int {
 
 fn beforeToolPairs(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    if (lookupToolBox(state, 1)) |tool_box| if (tool_box.box.state) |before| {
+    if (lookupBefore(ToolBox, state, 1)) |tool_box| if (tool_box.box.state) |before| {
         const slot = &before.slots[tool_box.index];
         if (!slot.params_touched) {
             materializeToolParams(state, before, 1, tool_box.index);
@@ -4900,10 +4683,7 @@ fn beforeToolPairs(state_or_null: ?State) callconv(.c) c_int {
             c.lua_settop(state, -2);
         }
     };
-    c.lua_pushcclosure(state, luaNext, 0);
-    c.lua_pushvalue(state, 1);
-    c.lua_pushnil(state);
-    return 3;
+    return pairsReturn(state);
 }
 
 const HookRun = struct {
@@ -5021,7 +4801,7 @@ const HookRun = struct {
     fn readTools(self: *HookRun, state: State, before: *BeforeState) tools.Set {
         const list = c.lua_gettop(state);
         const offered = self.prompt.?.tools;
-        const is_proxy = lookupBeforeBox(state, list) == before.box;
+        const is_proxy = lookupBefore(BeforeBox, state, list) == before.box;
         if (is_proxy and !before.tools_dirty) return offered;
 
         c.lua_pushnil(state);
@@ -5046,14 +4826,14 @@ const HookRun = struct {
             if (kind != c.LUA_TTABLE) lua.raise(state, "event.tools.{s} must be a table", .{offered_name});
             const entry = c.lua_gettop(state);
             const who = self.arena.print("event.tools.{s}", .{offered_name}) catch outOfMemory(state);
-            const same_lazy = if (lookupToolBox(state, entry)) |tb|
-                tb.box == before.box and tb.index == index
+            const lazy_slot: ?*const BeforeState.ToolSlot = if (lookupBefore(ToolBox, state, entry)) |tb|
+                if (tb.box == before.box and tb.index == index) &before.slots[index] else null
             else
-                false;
+                null;
             var changed = definition;
 
             lua.pushString(state, "description");
-            const desc_kind = if (same_lazy) c.lua_rawget(state, entry) else c.lua_gettable(state, entry);
+            const desc_kind = if (lazy_slot != null) c.lua_rawget(state, entry) else c.lua_gettable(state, entry);
             if (desc_kind != c.LUA_TSTRING) {
                 lua.raise(state, "{s}.description must be a string", .{who});
             }
@@ -5063,31 +4843,22 @@ const HookRun = struct {
             }
             c.lua_settop(state, entry);
 
-            if (same_lazy) {
-                const slot = &before.slots[index];
-                lua.pushString(state, "parameters");
-                const pk = c.lua_rawget(state, entry);
-                if (pk != c.LUA_TNIL or slot.params_touched) {
-                    if (pk != c.LUA_TTABLE) lua.raise(state, "{s}.parameters must be a table", .{who});
-                    const parameters = encode(state, self.arena, -1, who);
-                    if (slot.initial_params_json == null or !std.mem.eql(u8, parameters, slot.initial_params_json.?)) {
-                        changed.parameters_json = parameters;
-                    }
-                }
-                c.lua_settop(state, entry);
+            lua.pushString(state, "parameters");
+            const pk = if (lazy_slot != null) c.lua_rawget(state, entry) else c.lua_gettable(state, entry);
+            if (lazy_slot == null or pk != c.LUA_TNIL or lazy_slot.?.params_touched) {
+                if (pk != c.LUA_TTABLE) lua.raise(state, "{s}.parameters must be a table", .{who});
+                const parameters = encode(state, self.arena, -1, who);
+                const unchanged = if (lazy_slot) |slot|
+                    slot.initial_params_json != null and std.mem.eql(u8, parameters, slot.initial_params_json.?)
+                else
+                    false;
+                if (!unchanged) changed.parameters_json = parameters;
+            }
+            c.lua_settop(state, entry);
 
-                lua.pushString(state, "prompt");
-                const prk = c.lua_rawget(state, entry);
-                if (prk != c.LUA_TNIL or slot.prompt_touched) {
-                    changed.prompt = self.readToolPrompt(state, prk, who);
-                }
-            } else {
-                if (c.lua_getfield(state, entry, "parameters") != c.LUA_TTABLE) {
-                    lua.raise(state, "{s}.parameters must be a table", .{who});
-                }
-                changed.parameters_json = encode(state, self.arena, -1, who);
-                c.lua_settop(state, entry);
-                const prk = c.lua_getfield(state, entry, "prompt");
+            lua.pushString(state, "prompt");
+            const prk = if (lazy_slot != null) c.lua_rawget(state, entry) else c.lua_gettable(state, entry);
+            if (lazy_slot == null or prk != c.LUA_TNIL or lazy_slot.?.prompt_touched) {
                 changed.prompt = self.readToolPrompt(state, prk, who);
             }
             kept.put(self.arena, offered_name, changed) catch outOfMemory(state);
