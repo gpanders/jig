@@ -707,6 +707,8 @@ pub const Node = struct {
     retry: ?protocol.Status.Retry = null,
     /// The activity that its last status reported.
     reported: ?Reported = null,
+    /// The first error of its current or last run.
+    failure: ?[]const u8 = null,
     /// The actions that its subscribers last got.
     published: []actions.Available = &.{},
     /// Its reply so far, for a replay.
@@ -1149,6 +1151,7 @@ pub fn main(core: *Core, root: *Session) void {
     root_agent.events.deinit(core.gpa);
     for (root_agent.hook_prompts.items()) |prompt| core.gpa.free(prompt);
     if (root_agent.activity_text) |text| core.gpa.free(text);
+    if (root_agent.failure) |text| core.gpa.free(text);
     if (root_agent.stop_reason) |reason| core.gpa.free(reason);
     if (root_agent.retry) |retry| retry.deinit(core.gpa);
     self.clients.deinit(core.gpa);
@@ -1272,6 +1275,14 @@ fn sendStatuses(self: *Loop) void {
     for (self.tree.all()) |agent| self.sendStatus(agent);
 }
 
+/// The first agent of the tree that runs, or the root when none runs.
+fn runningAgent(self: *Loop) *Node {
+    for (self.tree.all()) |agent| {
+        if (agent.run_started_ms != null) return agent;
+    }
+    return self.rootAgent();
+}
+
 fn sessionInfo(self: *Loop) protocol.SessionInfo {
     const gpa = self.core.gpa;
     const id = gpa.dupe(u8, self.core.id) catch return .{};
@@ -1296,7 +1307,7 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
         .cwd = cwd,
         .title = title orelse &.{},
         .preview = preview,
-        .status = self.status(self.rootAgent()) catch .{},
+        .status = self.status(self.runningAgent()) catch .{},
     };
 }
 
@@ -1308,6 +1319,7 @@ fn status(self: *Loop, agent: *const Node) error{OutOfMemory}!protocol.Status {
     if (agent.reported) |*shown| {
         now.activity = .{ .text = try gpa.dupe(u8, shown.text()), .progress = shown.progress };
     }
+    if (agent.failure) |text| now.failure = try gpa.dupe(u8, text);
     if (agent.retry) |retry| {
         now.retry = .{
             .attempt = retry.attempt,
@@ -1403,13 +1415,23 @@ fn observe(self: *Loop, message: protocol.Message) void {
     }
 }
 
+/// Keeps the first error of the run of `agent` for its status.
+fn noteFailure(self: *Loop, agent: *Node, notice: Notice) void {
+    if (notice.kind != .err or !agent.isActive() or agent.failure != null) return;
+    agent.failure = self.core.gpa.dupe(u8, notice.text) catch return;
+    self.sendStatus(agent);
+}
+
 /// Handles `message` from the session of `agent`, which a worker holds.
 fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
     self.keep(agent, message);
     if (message == .tool_call) self.calls.addPending(self.core.gpa, message.tool_call.id, agent);
     const shown = reachesUis(agent, message);
     if (shown) self.observe(message);
-    if (message == .notice) return self.clients.sendToAgent(self.core.gpa, agent.id, message);
+    if (message == .notice) {
+        self.noteFailure(agent, message.notice);
+        return self.clients.sendToAgent(self.core.gpa, agent.id, message);
+    }
     const root = self.rootAgent();
     self.clients.send(self.core.gpa, agent.id, if (shown and agent != root) root.id else null, message);
 }
@@ -2483,6 +2505,7 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     if (self.core.jobs) |jobs| jobs.stopFor(agent.id);
     assert(agent.activity_text == null);
     assert(agent.retry == null);
+    if (agent.failure) |text| gpa.free(text);
     actions.freeList(gpa, agent.published);
     agent.streaming.deinit(gpa);
     gpa.free(agent.title);
@@ -2566,6 +2589,8 @@ fn advanceAgentOnly(self: *Loop, agent: *Node, initial: Agent.Event) void {
 fn startActivity(self: *Loop, agent: *Node) void {
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = null;
+    if (agent.failure) |old| self.core.gpa.free(old);
+    agent.failure = null;
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = null;
     self.publish();

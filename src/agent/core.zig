@@ -2477,6 +2477,33 @@ fn expectActivity(log: *EventLog, text: ?[]const u8) !void {
     }
 }
 
+test "an agent's status holds the first error of its run until its next run" {
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .fail = error.Provider, .detail = "upstream overloaded" },
+        .{ .text = &.{"ok"} },
+    });
+    defer harness.deinit();
+
+    try harness.run("a");
+    const failed = lastStatus(&harness.log).?;
+    try testing.expect(failed.run == null);
+    try testing.expect(std.mem.find(u8, failed.failure.?, "upstream overloaded") != null);
+
+    try harness.run("b");
+    try testing.expectEqual(null, lastStatus(&harness.log).?.failure);
+}
+
+fn lastStatus(log: *EventLog) ?protocol.Status {
+    log.collect();
+    var last: ?protocol.Status = null;
+    for (log.events.items) |event| switch (event) {
+        .status => |status| last = status,
+        else => {},
+    };
+    return last;
+}
+
 fn expectRetry(log: *EventLog, attempt: ?u8) !?protocol.Status.Retry {
     while (true) {
         log.collect();
@@ -4233,6 +4260,45 @@ test "status returns live session info and state without attaching" {
 
     harness.script.release();
     try harness.log.waitForRunEnds(1);
+}
+
+test "status shows a session as running while any of its agents runs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.jobs = &jobs;
+    var probe: EventLog = .{};
+    defer probe.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"started"}, .prompt = "go" },
+        .{ .text = &.{"working"}, .hold = true, .prompt = "p" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitForRunEnds(1);
+    try harness.script.waitForCount(3);
+
+    try harness.sendFrom(probe.sink(), .status);
+    try probe.waitFor(.response, 1);
+    try testing.expect(probe.events.items[0].response.outcome.result.status.status.run != null);
+
+    harness.script.release();
+    try harness.log.waitForRunEnds(2);
 }
 
 /// What a UI shows of a transcript: prompts, text and thinking with their

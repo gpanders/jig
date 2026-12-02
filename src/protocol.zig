@@ -110,6 +110,9 @@ pub const Status = struct {
     blocked: ?Reason = null,
     /// Its retry state. Null when not retrying.
     retry: ?Retry = null,
+    /// The first error of its current or last run. Null when that run
+    /// had none.
+    failure: ?[]const u8 = null,
 
     pub const Run = struct {
         /// When the run started, in Unix milliseconds.
@@ -387,6 +390,8 @@ pub const SessionInfo = struct {
     cwd: []const u8 = "",
     title: []const u8 = "",
     preview: []const u8 = "",
+    /// The status of the first agent that runs, the root first. The
+    /// root's when none runs.
     status: Status = .{},
 
     pub fn deinit(self: SessionInfo, gpa: std.mem.Allocator) void {
