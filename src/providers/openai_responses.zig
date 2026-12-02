@@ -138,12 +138,7 @@ fn writeItems(
     switch (message) {
         .user => |text| if (text.len > 0) try writeMessage(json, "user", &.{text}, ""),
         // The format has no role for an event, so it goes as a marked user message.
-        .event => |event| try writeMessage(
-            json,
-            "user",
-            &.{ "<event source=\"", event.source, "\">", event.text, "</event>" },
-            "",
-        ),
+        .event => |event| try writeMessage(json, "user", &http.eventParts(event), ""),
         .summary => |text| try writeMessage(json, "user", &provider.summaryParts(text), ""),
         .tool_result => |result| {
             try json.beginObject();
@@ -160,7 +155,7 @@ fn writeItems(
                     try json.objectField("type");
                     try json.write("input_image");
                     try json.objectField("image_url");
-                    try http.writeString(json, &.{ "data:", image.media_type, ";base64,", image.data });
+                    try http.writeDataUrl(json, image);
                     try json.endObject();
                 }
                 try json.endArray();
@@ -192,26 +187,30 @@ const StateItem = union(enum) {
 
     const Message = struct {
         phase: []const u8,
-        /// A JSON array of the start and the length of each range.
-        ranges: []const u8,
+        /// Flat start/length pairs into the reply text.
+        ranges: []const std.json.Value,
         sha256: []const u8,
-
-        fn rangeList(self: Message) error{Invalid}!Ranges {
-            return .init(self.ranges);
-        }
     };
 };
 
 /// Iterates serialized state items in order, stopping on any malformed item.
 const StateItems = struct {
+    scratch: Allocator,
     json: []const u8,
     started: bool = false,
-    buffer: [256]u8 = undefined,
-    fixed: std.heap.FixedBufferAllocator = undefined,
+    failed: bool = false,
     scanner: std.json.Scanner = undefined,
 
-    fn init(json: []const u8) StateItems {
-        return .{ .json = json };
+    const RawItem = struct {
+        type: ?[]const u8 = null,
+        phase: ?[]const u8 = null,
+        ranges: std.json.Value = .{ .bool = false },
+        sha256: ?[]const u8 = null,
+        call_id: ?[]const u8 = null,
+    };
+
+    fn init(scratch: Allocator, json: []const u8) StateItems {
+        return .{ .scratch = scratch, .json = json };
     }
 
     fn deinit(self: *StateItems) void {
@@ -222,15 +221,18 @@ const StateItems = struct {
     fn next(self: *StateItems) ?StateItem {
         if (!self.started) {
             self.started = true;
-            self.fixed = .init(&self.buffer);
-            self.scanner = .initCompleteInput(self.fixed.allocator(), self.json);
+            self.scanner = .initCompleteInput(self.scratch, self.json);
             if ((self.scanner.next() catch return null) != .array_begin) return null;
         }
-        return self.read() catch null;
+        return self.read() catch {
+            self.failed = true;
+            return null;
+        };
     }
 
     /// Whether the state ends after the last item read.
     fn atEnd(self: *StateItems) bool {
+        if (self.failed) return false;
         if ((self.scanner.next() catch return false) != .array_end) return false;
         return (self.scanner.next() catch return false) == .end_of_document;
     }
@@ -242,85 +244,51 @@ const StateItems = struct {
                 return .{ .raw = "" };
             },
             .object_begin => {},
-            else => return null,
+            .array_end => return null,
+            else => {
+                self.failed = true;
+                return null;
+            },
         }
         const start = self.scanner.cursor;
-        _ = try self.scanner.next();
-        const Field = enum { type, phase, ranges, sha256, call_id };
-        var fields: std.EnumArray(Field, []const u8) = .initFill("");
-        while (true) {
-            const name = switch (try self.scanner.next()) {
-                .object_end => break,
-                .string => |name| name,
-                else => return null,
-            };
-            const field = std.meta.stringToEnum(Field, name) orelse {
-                try self.scanner.skipValue();
-                continue;
-            };
-            if (field == .ranges) {
-                if (try self.scanner.peekNextTokenType() != .array_begin) return null;
-                const at = self.scanner.cursor;
-                try self.scanner.skipValue();
-                fields.set(.ranges, self.json[at..self.scanner.cursor]);
-                continue;
-            }
-            switch (try self.scanner.next()) {
-                .string, .number => |value| fields.set(field, value),
-                .null => {},
-                else => return null,
-            }
-        }
-        const kind = fields.get(.type);
+        try self.scanner.skipValue();
+        const raw = self.json[start..self.scanner.cursor];
+        const parsed = std.json.parseFromSliceLeaky(RawItem, self.scratch, raw, .{
+            .ignore_unknown_fields = true,
+        }) catch {
+            self.failed = true;
+            return null;
+        };
+        const kind = parsed.type orelse "";
         if (std.mem.eql(u8, kind, "message")) {
-            return .{
-                .message = .{
-                    .phase = fields.get(.phase),
-                    .ranges = fields.get(.ranges),
-                    .sha256 = fields.get(.sha256),
+            const ranges: []const std.json.Value = switch (parsed.ranges) {
+                .bool => &.{},
+                .array => |a| a.items,
+                else => {
+                    self.failed = true;
+                    return null;
                 },
             };
-        } else if (std.mem.eql(u8, kind, "function_call")) {
-            return .{ .call = fields.get(.call_id) };
-        } else if (std.mem.eql(u8, kind, "response")) {
-            return .stored;
+            return .{ .message = .{
+                .phase = parsed.phase orelse "",
+                .ranges = ranges,
+                .sha256 = parsed.sha256 orelse "",
+            } };
         }
-        return .{ .raw = self.json[start..self.scanner.cursor] };
+        if (std.mem.eql(u8, kind, "function_call")) return .{ .call = parsed.call_id orelse "" };
+        if (std.mem.eql(u8, kind, "response")) return .stored;
+        return .{ .raw = raw };
     }
 };
 
-/// The ranges of a message in the text of its reply, read from a flat
-/// JSON array of start and length pairs.
-const Ranges = struct {
-    numbers: std.mem.SplitIterator(u8, .scalar),
-    empty: bool,
-
-    fn init(json: []const u8) error{Invalid}!Ranges {
-        const array = std.mem.trim(u8, json, whitespace);
-        if (array.len < 2 or array[0] != '[' or array[array.len - 1] != ']') return error.Invalid;
-        const inner = std.mem.trim(u8, array[1 .. array.len - 1], whitespace);
-        return .{ .numbers = std.mem.splitScalar(u8, inner, ','), .empty = inner.len == 0 };
-    }
-
-    /// The next range, or null after the last one.
-    fn next(self: *Ranges, text: []const u8) error{Invalid}!?[]const u8 {
-        if (self.empty) return null;
-        const first = self.numbers.next() orelse return null;
-        const start = try number(first);
-        const length = try number(self.numbers.next() orelse return error.Invalid);
-        if (length == 0 or start > text.len or length > text.len - start) return error.Invalid;
-        return text[start..][0..length];
-    }
-
-    fn number(token: []const u8) error{Invalid}!usize {
-        const digits = std.mem.trim(u8, token, whitespace);
-        if (digits.len == 0) return error.Invalid;
-        for (digits) |c| if (!std.ascii.isDigit(c)) return error.Invalid;
-        return std.fmt.parseUnsigned(usize, digits, 10) catch error.Invalid;
-    }
-
-    const whitespace = " \t\r\n";
-};
+fn rangeSlice(text: []const u8, start_val: std.json.Value, len_val: std.json.Value) ?[]const u8 {
+    if (start_val != .integer or len_val != .integer) return null;
+    if (start_val.integer < 0 or len_val.integer <= 0) return null;
+    const start = std.math.cast(usize, start_val.integer) orelse return null;
+    const length = std.math.cast(usize, len_val.integer) orelse return null;
+    if (start > text.len or length > text.len - start) return null;
+    return text[start..][0..length];
+}
 
 /// Whether the messages of the state hold exactly the original `text`,
 /// with only separators between their ranges, so that each can go back as
@@ -328,13 +296,15 @@ const Ranges = struct {
 fn splits(scratch: Allocator, state: []const u8, text: []const u8) Allocator.Error!bool {
     var found: std.ArrayList([]const u8) = .empty;
     defer found.deinit(scratch);
-    var items: StateItems = .init(state);
+    var items: StateItems = .init(scratch, state);
     defer items.deinit();
     while (items.next()) |item| switch (item) {
         .message => |message| {
+            if (message.ranges.len % 2 != 0) return false;
             var hash: Sha256 = .init(.{});
-            var ranges = message.rangeList() catch return false;
-            while (ranges.next(text) catch return false) |range| {
+            var i: usize = 0;
+            while (i < message.ranges.len) : (i += 2) {
+                const range = rangeSlice(text, message.ranges[i], message.ranges[i + 1]) orelse return false;
                 try found.append(scratch, range);
                 hash.update(range);
             }
@@ -378,7 +348,7 @@ fn writeReply(
         const state = assistant.state.?.json;
         const split = !text_written and try splits(scratch, state, assistant.text);
         if (split) text_written = true;
-        var items: StateItems = .init(state);
+        var items: StateItems = .init(scratch, state);
         defer items.deinit();
         while (items.next()) |item| switch (item) {
             .raw => |raw| if (raw.len > 0) {
@@ -400,9 +370,11 @@ fn writeReply(
             .message => |message| if (split) {
                 var parts: std.ArrayList([]const u8) = .empty;
                 defer parts.deinit(scratch);
-                // `splits` read the ranges already.
-                var ranges = message.rangeList() catch unreachable;
-                while (ranges.next(assistant.text) catch unreachable) |range| try parts.append(scratch, range);
+                // `splits` verified the ranges already.
+                var i: usize = 0;
+                while (i < message.ranges.len) : (i += 2) {
+                    try parts.append(scratch, rangeSlice(assistant.text, message.ranges[i], message.ranges[i + 1]).?);
+                }
                 if (parts.items.len == 0) {
                     pending = "";
                     continue;
@@ -438,7 +410,7 @@ fn writeCall(json: *std.json.Stringify, call: provider.ToolCall) std.Io.Writer.E
         .type = "function_call",
         .call_id = call.id,
         .name = call.name,
-        .arguments = if (http.isObject(call.args_json)) call.args_json else "{}",
+        .arguments = http.argsObject(call.args_json),
     });
 }
 
@@ -572,19 +544,8 @@ pub const Parser = struct {
 
     /// Applies the data of one event. Returns true when the reply has ended.
     pub fn apply(self: *Parser, payload: []const u8, out: provider.StreamSink) provider.StreamError!bool {
-        _ = self.arena.reset(.retain_capacity);
+        const event = try http.parseEvent(Event, &self.arena, payload, self.diagnostics);
         const arena = self.arena.allocator();
-        const event = std.json.parseFromSliceLeaky(
-            Event,
-            arena,
-            payload,
-            .{ .ignore_unknown_fields = true },
-        ) catch |err| {
-            if (err == error.OutOfMemory) {
-                return error.OutOfMemory;
-            }
-            return self.diagnostics.fail("bad event from the server: {s}", .{payload[0..@min(payload.len, 200)]});
-        };
         const Kind = enum {
             @"response.output_item.added",
             @"response.output_item.done",

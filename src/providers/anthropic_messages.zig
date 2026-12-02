@@ -236,7 +236,7 @@ fn writeBlocks(
         // The format has no role for an event, so it goes as marked user text.
         .event => |event| try writeText(
             json,
-            &.{ "<event source=\"", event.source, "\">", event.text, "</event>" },
+            &http.eventParts(event),
             cache,
         ),
         .summary => |text| try writeText(json, &provider.summaryParts(text), cache),
@@ -281,7 +281,7 @@ fn writeBlocks(
                 try json.objectField("name");
                 try json.write(call.name);
                 try json.objectField("input");
-                try json.print("{s}", .{if (http.isObject(call.args_json)) call.args_json else "{}"});
+                try json.print("{s}", .{http.argsObject(call.args_json)});
                 try cacheControl(json, cache and count == assistant.tool_calls.len);
                 try json.endObject();
             }
@@ -403,19 +403,8 @@ pub const Parser = struct {
 
     /// Applies the data of one event. Returns true when the message has stopped.
     pub fn apply(self: *Parser, payload: []const u8, out: provider.StreamSink) provider.StreamError!bool {
-        _ = self.arena.reset(.retain_capacity);
+        const event = try http.parseEvent(Event, &self.arena, payload, self.diagnostics);
         const arena = self.arena.allocator();
-        const event = std.json.parseFromSliceLeaky(
-            Event,
-            arena,
-            payload,
-            .{ .ignore_unknown_fields = true },
-        ) catch |err| {
-            if (err == error.OutOfMemory) {
-                return error.OutOfMemory;
-            }
-            return self.diagnostics.fail("bad event from the server: {s}", .{payload[0..@min(payload.len, 200)]});
-        };
         const kind = std.meta.stringToEnum(
             enum {
                 message_start,
@@ -496,11 +485,7 @@ pub const Parser = struct {
                 self.stopped = true;
                 return true;
             },
-            .@"error" => {
-                const err_val = event.@"error" orelse .null;
-                self.diagnostics.retryable = http.isRetryableErrorValue(err_val);
-                return self.diagnostics.fail("{s}", .{try http.errorMessage(arena, err_val)});
-            },
+            .@"error" => return http.failStreamError(arena, self.diagnostics, event.@"error" orelse .null),
         }
         return false;
     }

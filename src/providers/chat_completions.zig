@@ -57,7 +57,7 @@ fn writeImages(
             try json.objectField("image_url");
             try json.beginObject();
             try json.objectField("url");
-            try http.writeString(json, &.{ "data:", image.media_type, ";base64,", image.data });
+            try http.writeDataUrl(json, image);
             try json.endObject();
             try json.endObject();
         }
@@ -98,7 +98,7 @@ pub fn writeBody(writer: *std.Io.Writer, request: provider.Request) std.Io.Write
             try json.objectField("role");
             try json.write("user");
             try json.objectField("content");
-            try http.writeString(&json, &.{ "<event source=\"", event.source, "\">", event.text, "</event>" });
+            try http.writeString(&json, &http.eventParts(event));
             try json.endObject();
         },
         .summary => |text| {
@@ -240,22 +240,9 @@ pub const Parser = struct {
             return true;
         }
 
-        _ = self.arena.reset(.retain_capacity);
-        const arena = self.arena.allocator();
-        const chunk = std.json.parseFromSliceLeaky(
-            Chunk,
-            arena,
-            payload,
-            .{ .ignore_unknown_fields = true },
-        ) catch |err| {
-            if (err == error.OutOfMemory) {
-                return error.OutOfMemory;
-            }
-            return self.diagnostics.fail("bad event from the server: {s}", .{payload[0..@min(payload.len, 200)]});
-        };
+        const chunk = try http.parseEvent(Chunk, &self.arena, payload, self.diagnostics);
         if (chunk.@"error" orelse chunk.errors) |value| {
-            self.diagnostics.retryable = http.isRetryableErrorValue(value);
-            return self.diagnostics.fail("{s}", .{try http.errorMessage(arena, value)});
+            return http.failStreamError(self.arena.allocator(), self.diagnostics, value);
         }
         if (chunk.usage) |usage| {
             const cached = if (usage.prompt_tokens_details) |details| @min(

@@ -650,6 +650,50 @@ pub fn writeString(json: *std.json.Stringify, parts: []const []const u8) std.Io.
     json.endWriteRaw();
 }
 
+/// The parts of an event rendered as marked user text.
+pub fn eventParts(event: provider.Event) [5][]const u8 {
+    return .{ "<event source=\"", event.source, "\">", event.text, "</event>" };
+}
+
+/// Writes `image` as a `data:<media_type>;base64,<data>` JSON string.
+pub fn writeDataUrl(json: *std.json.Stringify, image: anytype) std.Io.Writer.Error!void {
+    return writeString(json, &.{ "data:", image.media_type, ";base64,", image.data });
+}
+
+/// `args_json` when it is one JSON object, else `{}`.
+pub fn argsObject(args_json: []const u8) []const u8 {
+    return if (isObject(args_json)) args_json else "{}";
+}
+
+/// Resets `arena` and parses one SSE JSON payload into `T`.
+pub fn parseEvent(
+    comptime T: type,
+    arena: *std.heap.ArenaAllocator,
+    payload: []const u8,
+    diagnostics: *Diagnostics,
+) provider.StreamError!T {
+    _ = arena.reset(.retain_capacity);
+    return std.json.parseFromSliceLeaky(
+        T,
+        arena.allocator(),
+        payload,
+        .{ .ignore_unknown_fields = true },
+    ) catch |err| switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        else => diagnostics.fail("bad event from the server: {s}", .{payload[0..@min(payload.len, 200)]}),
+    };
+}
+
+/// Records retryability and fails with the message from a JSON SSE error payload.
+pub fn failStreamError(
+    arena: Allocator,
+    diagnostics: *Diagnostics,
+    value: std.json.Value,
+) provider.StreamError {
+    diagnostics.retryable = isRetryableErrorValue(value);
+    return diagnostics.fail("{s}", .{try errorMessage(arena, value)});
+}
+
 /// The usage of one reply, which the sink gets once.
 pub const UsageReport = struct {
     counts: provider.Usage = .{},

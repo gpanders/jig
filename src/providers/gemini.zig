@@ -127,7 +127,7 @@ fn writeParts(json: *std.json.Stringify, request: provider.Request, at: usize) s
     switch (request.messages[at]) {
         .user => |text| try json.write(.{ .text = text }),
         // The format has no role for an event, so it goes as marked user text.
-        .event => |event| try writeText(json, &.{ "<event source=\"", event.source, "\">", event.text, "</event>" }),
+        .event => |event| try writeText(json, &http.eventParts(event)),
         .summary => |text| try writeText(json, &provider.summaryParts(text)),
         .tool_result => |result| {
             try json.beginObject();
@@ -177,7 +177,7 @@ fn writeParts(json: *std.json.Stringify, request: provider.Request, at: usize) s
                 try json.objectField("name");
                 try json.write(call.name);
                 try json.objectField("args");
-                try json.print("{s}", .{if (http.isObject(call.args_json)) call.args_json else "{}"});
+                try json.print("{s}", .{http.argsObject(call.args_json)});
                 try json.endObject();
                 // Gemini refuses a history whose first call of a turn has no signature.
                 const fallback: ?[]const u8 = if (index == 1) skip_signature_json else null;
@@ -243,34 +243,15 @@ const Signatures = struct {
     /// Returns the next non-empty JSON string literal (including quotes), or null.
     fn next(self: *Signatures) ?[]const u8 {
         if (!self.valid) return null;
-        const kind = self.scanner.peekNextTokenType() catch {
-            self.valid = false;
-            return null;
-        };
-        if (kind != .string) {
+        if ((self.scanner.peekNextTokenType() catch .end_of_document) != .string) {
             self.valid = false;
             return null;
         }
         const start = self.scanner.cursor;
-        while (true) {
-            const token = self.scanner.next() catch {
-                self.valid = false;
-                return null;
-            };
-            switch (token) {
-                .string => break,
-                .partial_string,
-                .partial_string_escaped_1,
-                .partial_string_escaped_2,
-                .partial_string_escaped_3,
-                .partial_string_escaped_4,
-                => {},
-                else => {
-                    self.valid = false;
-                    return null;
-                },
-            }
-        }
+        self.scanner.skipValue() catch {
+            self.valid = false;
+            return null;
+        };
         const raw = self.input[start..self.scanner.cursor];
         return if (raw.len > 2) raw else null;
     }
@@ -353,21 +334,8 @@ pub const Parser = struct {
 
     /// Applies the data of one event. Returns true when the stream has ended.
     pub fn apply(self: *Parser, payload: []const u8, out: provider.StreamSink) provider.StreamError!bool {
-        _ = self.arena.reset(.retain_capacity);
-        const arena = self.arena.allocator();
-        const chunk = std.json.parseFromSliceLeaky(
-            Chunk,
-            arena,
-            payload,
-            .{ .ignore_unknown_fields = true },
-        ) catch |err| {
-            if (err == error.OutOfMemory) return error.OutOfMemory;
-            return self.diagnostics.fail("bad event from the server: {s}", .{payload[0..@min(payload.len, 200)]});
-        };
-        if (chunk.@"error") |value| {
-            self.diagnostics.retryable = http.isRetryableErrorValue(value);
-            return self.diagnostics.fail("{s}", .{try http.errorMessage(arena, value)});
-        }
+        const chunk = try http.parseEvent(Chunk, &self.arena, payload, self.diagnostics);
+        if (chunk.@"error") |value| return http.failStreamError(self.arena.allocator(), self.diagnostics, value);
         if (self.response_id.items.len == 0) if (chunk.responseId) |rid| if (rid.len > 0) {
             try self.response_id.appendSlice(self.gpa, rid);
         };
