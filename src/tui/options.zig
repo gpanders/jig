@@ -46,8 +46,10 @@ pub const Options = struct {
     editor: ?Editor = default_editor,
     /// Terminal window title template (OSC 2). Empty disables title updates.
     window_title: []const u8 = "$title",
-    /// Syntax highlighting grammar search paths and token styles.
+    /// Syntax highlighting grammar search paths.
     syntax: Syntax = .{},
+    /// Colors and styles for roles, syntax tokens, markdown, and UI chrome.
+    theme: Theme = .{},
     /// Key bindings, oldest first (newer bindings take precedence).
     keys: []const KeyBinding = &default_keys,
     /// Named key modes keyed by mode name.
@@ -169,20 +171,23 @@ pub const default_keys = [_]KeyBinding{
     .{ .key = "alt+b", .action = "bash.background" },
 };
 
-/// Terminal color: a 0-255 palette index or an RGB hex color `#rrggbb`.
-pub const SyntaxColor = union(enum) {
+/// Terminal color: `"default"`, a 0-255 palette index, or an RGB hex `#rrggbb`.
+pub const Color = union(enum) {
+    default,
     index: u8,
     rgb: [3]u8,
 
-    pub fn toVaxis(self: SyntaxColor) vaxis.Color {
+    pub fn toVaxis(self: Color) vaxis.Color {
         return switch (self) {
+            .default => .default,
             .index => |idx| .{ .index = idx },
             .rgb => |c| .{ .rgb = c },
         };
     }
 
-    pub fn jsonStringify(self: SyntaxColor, jws: anytype) !void {
+    pub fn jsonStringify(self: Color, jws: anytype) !void {
         switch (self) {
+            .default => try jws.write("default"),
             .index => |idx| try jws.write(idx),
             .rgb => |c| {
                 var buf: [7]u8 = undefined;
@@ -193,47 +198,185 @@ pub const SyntaxColor = union(enum) {
     }
 };
 
-/// Style attributes for one syntax token category.
-pub const SyntaxStyle = struct {
-    fg: ?SyntaxColor = null,
-    bg: ?SyntaxColor = null,
+/// Terminal style for one theme slot. Accepts a shorthand `Color` (setting `fg`)
+/// or a table of style attributes in Lua and JSON.
+pub const Style = struct {
+    fg: ?Color = null,
+    bg: ?Color = null,
     bold: bool = false,
     italic: bool = false,
     dim: bool = false,
+    underline: bool = false,
+    strikethrough: bool = false,
+    reverse: bool = false,
 
-    pub fn toVaxis(self: SyntaxStyle) vaxis.Style {
+    pub fn toVaxis(self: Style) vaxis.Style {
         return .{
             .fg = if (self.fg) |c| c.toVaxis() else .default,
             .bg = if (self.bg) |c| c.toVaxis() else .default,
+            .ul_style = if (self.underline) .single else .off,
             .bold = self.bold,
             .italic = self.italic,
             .dim = self.dim,
+            .strikethrough = self.strikethrough,
+            .reverse = self.reverse,
         };
+    }
+
+    pub fn jsonStringify(self: Style, jws: anytype) !void {
+        try jws.beginObject();
+        if (self.fg) |fg| {
+            try jws.objectField("fg");
+            try jws.write(fg);
+        }
+        if (self.bg) |bg| {
+            try jws.objectField("bg");
+            try jws.write(bg);
+        }
+        inline for (.{ "bold", "italic", "dim", "underline", "strikethrough", "reverse" }) |field| {
+            if (@field(self, field)) {
+                try jws.objectField(field);
+                try jws.write(true);
+            }
+        }
+        try jws.endObject();
     }
 };
 
-/// Per-category styles for syntax highlighting.
-pub const SyntaxStyles = struct {
-    keyword: SyntaxStyle = .{ .fg = .{ .index = 5 } },
-    string: SyntaxStyle = .{ .fg = .{ .index = 2 } },
-    comment: SyntaxStyle = .{ .dim = true },
-    number: SyntaxStyle = .{ .fg = .{ .index = 6 } },
-    type: SyntaxStyle = .{ .fg = .{ .index = 3 } },
-    function: SyntaxStyle = .{ .fg = .{ .index = 4 } },
-    operator: SyntaxStyle = .{},
-    punctuation: SyntaxStyle = .{},
+/// Style overrides for core semantic roles.
+pub const ThemeRoles = struct {
+    normal: ?Style = null,
+    muted: ?Style = null,
+    accent: ?Style = null,
+    added: ?Style = null,
+    removed: ?Style = null,
+    warning: ?Style = null,
+    @"error": ?Style = null,
+    hint: ?Style = null,
+};
 
-    pub fn toEnumArray(self: SyntaxStyles) std.EnumArray(syntax.Kind, vaxis.Style) {
-        return .init(.{
-            .keyword = self.keyword.toVaxis(),
-            .string = self.string.toVaxis(),
-            .comment = self.comment.toVaxis(),
-            .number = self.number.toVaxis(),
-            .type = self.type.toVaxis(),
-            .function = self.function.toVaxis(),
-            .operator = self.operator.toVaxis(),
-            .punctuation = self.punctuation.toVaxis(),
-        });
+/// Style overrides for syntax highlighting token categories.
+pub const ThemeSyntax = struct {
+    keyword: ?Style = null,
+    string: ?Style = null,
+    comment: ?Style = null,
+    number: ?Style = null,
+    type: ?Style = null,
+    function: ?Style = null,
+    operator: ?Style = null,
+    punctuation: ?Style = null,
+};
+
+/// Style overrides for rendered Markdown elements.
+pub const ThemeMarkdown = struct {
+    heading: ?Style = null,
+    code: ?Style = null,
+    code_block: ?Style = null,
+    link: ?Style = null,
+    emphasis: ?Style = null,
+    strong: ?Style = null,
+    strike: ?Style = null,
+};
+
+/// Style overrides for TUI transcript and chrome elements.
+pub const ThemeUi = struct {
+    user: ?Style = null,
+    user_mark: ?Style = null,
+    assistant_mark: ?Style = null,
+    thinking: ?Style = null,
+    queued: ?Style = null,
+    decoration: ?Style = null,
+    running: ?Style = null,
+    done: ?Style = null,
+    failed: ?Style = null,
+    tool_name: ?Style = null,
+    event: ?Style = null,
+    notice_error: ?Style = null,
+    notice_warning: ?Style = null,
+    notice_info: ?Style = null,
+    editor_border: ?Style = null,
+    spinner: ?Style = null,
+    footer: ?Style = null,
+    scrollbar: ?Style = null,
+    scrollbar_drag: ?Style = null,
+    focus: ?Style = null,
+    selection: ?Style = null,
+    selected: ?Style = null,
+    match: ?Style = null,
+};
+
+/// Grouped theme configuration. Omitted `markdown` and `ui` slots derive from `roles`.
+pub const Theme = struct {
+    roles: ThemeRoles = .{},
+    syntax: ThemeSyntax = .{},
+    markdown: ThemeMarkdown = .{},
+    ui: ThemeUi = .{},
+
+    pub fn resolve(self: Theme) themes.Theme {
+        const base = themes.default;
+        var roles = base.roles;
+        inline for (.{
+            .{ "normal", content.Role.normal },
+            .{ "muted", content.Role.muted },
+            .{ "accent", content.Role.accent },
+            .{ "added", content.Role.added },
+            .{ "removed", content.Role.removed },
+            .{ "warning", content.Role.warning },
+            .{ "error", content.Role.err },
+            .{ "hint", content.Role.hint },
+        }) |entry| {
+            if (@field(self.roles, entry[0])) |s| roles.set(entry[1], s.toVaxis());
+        }
+
+        var syn = base.syntax;
+        inline for (@typeInfo(ThemeSyntax).@"struct".field_names) |field| {
+            if (@field(self.syntax, field)) |s| syn.set(@field(syntax.Kind, field), s.toVaxis());
+        }
+
+        const accent = roles.get(.accent);
+        const muted = roles.get(.muted);
+        const custom_accent = self.roles.accent != null;
+        const md = self.markdown;
+        const ui = self.ui;
+
+        return .{
+            .roles = roles,
+            .syntax = syn,
+            .heading = optStyle(md.heading, themes.merge(accent, .{ .bold = true })),
+            .code = optStyle(md.code, if (custom_accent) accent else base.code),
+            .code_block = optStyle(md.code_block, base.code_block),
+            .link = optStyle(md.link, themes.merge(accent, .{ .ul_style = .single })),
+            .emphasis = optStyle(md.emphasis, base.emphasis),
+            .strong = optStyle(md.strong, base.strong),
+            .strike = optStyle(md.strike, base.strike),
+            .user = optStyle(ui.user, base.user),
+            .user_mark = optStyle(ui.user_mark, roles.get(.warning)),
+            .assistant_mark = optStyle(ui.assistant_mark, accent),
+            .thinking = optStyle(ui.thinking, themes.merge(muted, .{ .italic = true })),
+            .queued = optStyle(ui.queued, accent),
+            .decoration = optStyle(ui.decoration, muted),
+            .running = optStyle(ui.running, accent),
+            .done = optStyle(ui.done, roles.get(.added)),
+            .failed = optStyle(ui.failed, roles.get(.err)),
+            .tool_name = optStyle(ui.tool_name, base.tool_name),
+            .event = optStyle(ui.event, if (custom_accent) accent else base.event),
+            .notice_error = optStyle(ui.notice_error, roles.get(.err)),
+            .notice_warning = optStyle(ui.notice_warning, roles.get(.warning)),
+            .notice_info = optStyle(ui.notice_info, muted),
+            .editor_border = optStyle(ui.editor_border, if (custom_accent) accent else base.editor_border),
+            .spinner = optStyle(ui.spinner, base.spinner),
+            .footer = optStyle(ui.footer, accent),
+            .scrollbar = optStyle(ui.scrollbar, muted),
+            .scrollbar_drag = optStyle(ui.scrollbar_drag, accent),
+            .focus = optStyle(ui.focus, themes.merge(accent, .{ .bold = true })),
+            .selection = optStyle(ui.selection, base.selection),
+            .selected = optStyle(ui.selected, base.selected),
+            .match = optStyle(ui.match, base.match),
+        };
+    }
+
+    fn optStyle(given: ?Style, fallback: vaxis.Style) vaxis.Style {
+        return if (given) |s| s.toVaxis() else fallback;
     }
 };
 
@@ -242,8 +385,6 @@ pub const Syntax = struct {
     /// Additional grammar directories searched before installed defaults.
     /// Empty uses `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig/grammars`).
     grammars: []const []const u8 = &.{},
-    /// Style overrides per syntax token category.
-    styles: SyntaxStyles = .{},
 };
 
 /// Styled span with an optional `$var` role template resolved at render time.
@@ -299,6 +440,8 @@ pub const Marks = struct {
     running: Mark = .{ .span = .{ .text = "\u{25d0}\n\u{25d3}\n\u{25d1}\n\u{25d2}" }, .spinner_ms = 100 },
     done: Mark = .{ .span = .{ .text = "\u{2713}" } },
     failed: Mark = .{ .span = .{ .text = "\u{2717}" } },
+    /// Focus indicator shown next to the focused transcript row.
+    focus: Mark = .{ .span = .{ .text = "\u{258e}" } },
 };
 
 pub const Cursor = struct {
@@ -420,10 +563,15 @@ fn readInto(
         },
         KeyBinding => out.* = try readKeyBinding(arena, value, problem, path),
         Modes => out.* = try readModes(arena, value, problem, path),
-        SyntaxColor => {
-            out.* = parseColor(value) orelse
-                return bad.at(arena, problem, path, "a color index from 0 to 255 or a hex color such as \"#ff00aa\"");
+        Color => {
+            out.* = parseColor(value) orelse return bad.at(
+                arena,
+                problem,
+                path,
+                "\"default\", a color index from 0 to 255, or a hex color such as \"#ff00aa\"",
+            );
         },
+        Style => out.* = try readStyle(arena, value, problem, path),
         []const u8 => {
             out.* = switch (value) {
                 .string => |text| try arena.dupe(u8, text),
@@ -463,8 +611,13 @@ fn readInto(
                 out.* = list;
             },
             .@"struct" => |info| {
-                if (value != .object) return bad.at(arena, problem, path, "a table");
-                inline for (info.field_names, info.field_types) |field, Field| if (value.object.get(field)) |inner| {
+                const obj = switch (value) {
+                    .object => |obj| obj,
+                    // Lua encodes an empty table `{}` as `[]` in JSON.
+                    .array => |arr| if (arr.items.len == 0) return else return bad.at(arena, problem, path, "a table"),
+                    else => return bad.at(arena, problem, path, "a table"),
+                };
+                inline for (info.field_names, info.field_types) |field, Field| if (obj.get(field)) |inner| {
                     const at = if (path.len == 0) field else try arena.print("{s}.{s}", .{ path, field });
                     try readInto(Field, arena, &@field(out, field), inner, at, problem);
                 };
@@ -543,10 +696,11 @@ fn readModes(
     return .{ .items = items };
 }
 
-fn parseColor(value: std.json.Value) ?SyntaxColor {
+fn parseColor(value: std.json.Value) ?Color {
     return switch (value) {
         .integer => |n| .{ .index = std.math.cast(u8, n) orelse return null },
         .string => |s| blk: {
+            if (std.mem.eql(u8, s, "default")) break :blk .default;
             if (s.len != 7 or s[0] != '#') break :blk null;
             const r = std.fmt.parseInt(u8, s[1..3], 16) catch break :blk null;
             const g = std.fmt.parseInt(u8, s[3..5], 16) catch break :blk null;
@@ -555,6 +709,37 @@ fn parseColor(value: std.json.Value) ?SyntaxColor {
         },
         else => null,
     };
+}
+
+fn readStyle(
+    arena: std.mem.Allocator,
+    value: std.json.Value,
+    problem: *[]const u8,
+    path: []const u8,
+) error{ Invalid, OutOfMemory }!Style {
+    const color_err = "\"default\", a color index from 0 to 255, or a hex color such as \"#ff00aa\"";
+    switch (value) {
+        .integer, .string => {
+            const c = parseColor(value) orelse return badAt(arena, problem, path, color_err);
+            return .{ .fg = c };
+        },
+        .array => |arr| {
+            if (arr.items.len == 0) return .{};
+            return badAt(arena, problem, path, "a color or a style table");
+        },
+        .object => |obj| {
+            var style: Style = .{};
+            const info = @typeInfo(Style).@"struct";
+            inline for (info.field_names, info.field_types) |field, Field| {
+                if (obj.get(field)) |inner| {
+                    const at = try fieldPath(arena, path, field);
+                    try readInto(Field, arena, &@field(style, field), inner, at, problem);
+                }
+            }
+            return style;
+        },
+        else => return badAt(arena, problem, path, "a color or a style table"),
+    }
 }
 
 const row_shape = "a list of segments, each a string, a span or a list of spans";
@@ -647,6 +832,7 @@ pub const Look = struct {
     event: gutters.Mark,
     done: gutters.Mark,
     failed: gutters.Mark,
+    focus: gutters.Mark,
     /// Spinner frames (one per line) and redraw interval for a running call.
     /// Static marks still redraw every second to update elapsed time.
     running: struct { text: []const u8, interval_ms: u16, style: vaxis.Style },
@@ -655,50 +841,49 @@ pub const Look = struct {
     /// The pause before a prompt that shows a rule, in milliseconds. 0
     /// shows none.
     divider_ms: i64,
-    /// Terminal styles for each syntax token category.
-    syntax: std.EnumArray(syntax.Kind, vaxis.Style),
+    /// Resolved TUI theme for roles, syntax highlighting, markdown, and chrome.
+    theme: themes.Theme,
 
-    pub const default: Look = of(.{}, &themes.default);
+    pub const default: Look = of(.{});
 
-    /// Each mark has the style of its kind in `theme`, with the role and the
-    /// attributes of its span over it.
-    pub fn of(options: Options, theme: *const themes.Theme) Look {
+    /// Resolves marks, cursor, limits, and theme from `options`.
+    pub fn of(options: Options) Look {
+        const resolved = options.theme.resolve();
         const marks = options.marks;
         const spin = marks.running.spinner_ms;
         return .{
-            .user = mark(marks.user, theme.user_mark, theme),
-            .assistant = mark(marks.assistant, theme.assistant_mark, theme),
-            .event = mark(marks.event, theme.event, theme),
-            .done = mark(marks.done, theme.done, theme),
-            .failed = mark(marks.failed, theme.failed, theme),
+            .user = mark(marks.user, resolved.user_mark, &resolved),
+            .assistant = mark(marks.assistant, resolved.assistant_mark, &resolved),
+            .event = mark(marks.event, resolved.event, &resolved),
+            .done = mark(marks.done, resolved.done, &resolved),
+            .failed = mark(marks.failed, resolved.failed, &resolved),
+            .focus = mark(marks.focus, resolved.focus, &resolved),
             .running = .{
                 .text = if (spin != null) marks.running.span.text else firstLine(marks.running.span.text),
                 .interval_ms = spin orelse std.time.ms_per_s,
-                .style = style(marks.running.span.style, theme.running, theme),
+                .style = styleOf(marks.running.span.style, resolved.running, &resolved),
             },
             .cursor = options.cursor.shape(),
             .open_call_rows = options.open_call_rows,
             .divider_ms = @as(i64, options.divider) * std.time.ms_per_s,
-            .syntax = options.syntax.styles.toEnumArray(),
+            .theme = resolved,
         };
     }
 
     pub fn eql(a: Look, b: Look) bool {
-        if (!(markEql(a.user, b.user) and
+        return markEql(a.user, b.user) and
             markEql(a.assistant, b.assistant) and
             markEql(a.event, b.event) and
             markEql(a.done, b.done) and
             markEql(a.failed, b.failed) and
+            markEql(a.focus, b.focus) and
             std.mem.eql(u8, a.running.text, b.running.text) and
             a.running.interval_ms == b.running.interval_ms and
             a.running.style.eql(b.running.style) and
             a.cursor == b.cursor and
             a.open_call_rows == b.open_call_rows and
-            a.divider_ms == b.divider_ms)) return false;
-        for (a.syntax.values, b.syntax.values) |sa, sb| {
-            if (!sa.eql(sb)) return false;
-        }
-        return true;
+            a.divider_ms == b.divider_ms and
+            a.theme.eql(b.theme);
     }
 
     pub fn clone(self: Look, arena: std.mem.Allocator) std.mem.Allocator.Error!Look {
@@ -708,6 +893,7 @@ pub const Look = struct {
             .event = .{ .glyph = try arena.dupe(u8, self.event.glyph), .style = self.event.style },
             .done = .{ .glyph = try arena.dupe(u8, self.done.glyph), .style = self.done.style },
             .failed = .{ .glyph = try arena.dupe(u8, self.failed.glyph), .style = self.failed.style },
+            .focus = .{ .glyph = try arena.dupe(u8, self.focus.glyph), .style = self.focus.style },
             .running = .{
                 .text = try arena.dupe(u8, self.running.text),
                 .interval_ms = self.running.interval_ms,
@@ -716,7 +902,7 @@ pub const Look = struct {
             .cursor = self.cursor,
             .open_call_rows = self.open_call_rows,
             .divider_ms = self.divider_ms,
-            .syntax = self.syntax,
+            .theme = self.theme,
         };
     }
 
@@ -725,10 +911,10 @@ pub const Look = struct {
     }
 
     fn mark(given: Mark, base: vaxis.Style, theme: *const themes.Theme) gutters.Mark {
-        return .{ .glyph = firstLine(given.span.text), .style = style(given.span.style, base, theme) };
+        return .{ .glyph = firstLine(given.span.text), .style = styleOf(given.span.style, base, theme) };
     }
 
-    fn style(given: content.Style, base: vaxis.Style, theme: *const themes.Theme) vaxis.Style {
+    fn styleOf(given: content.Style, base: vaxis.Style, theme: *const themes.Theme) vaxis.Style {
         var over = if (given.role == .normal) vaxis.Style{} else theme.role(given.role);
         over.bold = over.bold or given.bold;
         over.italic = over.italic or given.italic;
@@ -750,8 +936,12 @@ test "the Lua annotations name each option" {
         .{ Cursor, "jig.ui.TuiCursor" },
         .{ Editor, "jig.ui.TuiEditor" },
         .{ Syntax, "jig.ui.TuiSyntax" },
-        .{ SyntaxStyles, "jig.ui.TuiSyntaxStyles" },
-        .{ SyntaxStyle, "jig.ui.TuiSyntaxStyle" },
+        .{ Theme, "jig.ui.TuiTheme" },
+        .{ ThemeRoles, "jig.ui.TuiThemeRoles" },
+        .{ ThemeSyntax, "jig.ui.TuiThemeSyntax" },
+        .{ ThemeMarkdown, "jig.ui.TuiThemeMarkdown" },
+        .{ ThemeUi, "jig.ui.TuiThemeUi" },
+        .{ Style, "jig.ui.TuiStyleTable" },
         .{ KeyBinding, "jig.ui.TuiKeyBinding" },
         .{ Jobs, "jig.ui.TuiJobs" },
     }) |pair| {
@@ -807,7 +997,7 @@ test "mark parses string or span while omitted options keep defaults" {
     try testing.expect(std.mem.find(u8, written, "\"role\":\"error\"") != null);
     try testing.expectEqualDeep(options, try read(arena, written, &problem));
 
-    const look: Look = .of(options, &themes.default);
+    const look: Look = .of(options);
     try testing.expectEqualStrings("+", look.done.glyph);
     try testing.expectEqual(themes.default.role(.added).fg, look.done.style.fg);
     try testing.expect(look.done.style.bold);
@@ -899,7 +1089,7 @@ test "an option of the wrong kind or a mark that is not one cell wide names the 
     }
 }
 
-test "syntax option parses grammar directories and token styles" {
+test "syntax option parses grammar directories" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -907,8 +1097,8 @@ test "syntax option parses grammar directories and token styles" {
     var problem: []const u8 = "";
     const parsed = try read(
         arena,
-        "{\"syntax\":{\"grammars\":[\"/opt/grammars\",\"~/grammars\"]," ++
-            "\"styles\":{\"keyword\":{\"fg\":\"#ff8800\",\"bold\":true}," ++
+        "{\"syntax\":{\"grammars\":[\"/opt/grammars\",\"~/grammars\"]}," ++
+            "\"theme\":{\"syntax\":{\"keyword\":{\"fg\":\"#ff8800\",\"bold\":true}," ++
             "\"comment\":{\"fg\":8,\"italic\":true,\"dim\":false}}}}",
         &problem,
     );
@@ -916,14 +1106,110 @@ test "syntax option parses grammar directories and token styles" {
     try testing.expectEqualStrings("/opt/grammars", parsed.syntax.grammars[0]);
     try testing.expectEqualStrings("~/grammars", parsed.syntax.grammars[1]);
 
-    const look = Look.of(parsed, &themes.default);
-    const kw = look.syntax.get(.keyword);
+    const look = Look.of(parsed);
+    const kw = look.theme.syntaxStyle(.keyword);
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 0xff, 0x88, 0x00 } }, kw.fg);
     try testing.expect(kw.bold);
-    const cm = look.syntax.get(.comment);
+    const cm = look.theme.syntaxStyle(.comment);
     try testing.expectEqual(vaxis.Color{ .index = 8 }, cm.fg);
     try testing.expect(cm.italic);
     try testing.expect(!cm.dim);
     // Unspecified categories keep defaults.
-    try testing.expectEqual(vaxis.Color{ .index = 2 }, look.syntax.get(.string).fg);
+    try testing.expectEqual(vaxis.Color{ .index = 2 }, look.theme.syntaxStyle(.string).fg);
+}
+
+test "theme option parses grouped roles, syntax, markdown, and ui with shorthand colors and role-derived defaults" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Default empty theme resolves to the exact 16-color terminal default.
+    const default_look = Look.of(.{});
+    try testing.expect(default_look.theme.eql(themes.default));
+
+    // Role-only theme cascades roles to omitted markdown/ui slots without leaking ANSI defaults.
+    var problem: []const u8 = "";
+    const role_only = try read(
+        arena,
+        "{\"theme\":{\"roles\":{\"normal\":{\"fg\":\"#d8dee9\",\"bg\":\"#2e3440\"}," ++
+            "\"muted\":\"#4c566a\",\"accent\":\"#88c0d0\",\"added\":\"#a3be8c\"," ++
+            "\"removed\":\"#bf616a\",\"warning\":\"#ebcb8b\",\"error\":\"#bf616a\"," ++
+            "\"hint\":\"#81a1c1\"},\"syntax\":[],\"markdown\":[],\"ui\":[]}}",
+        &problem,
+    );
+    const derived = Look.of(role_only).theme;
+    const nord0: vaxis.Color = .{ .rgb = .{ 0x2e, 0x34, 0x40 } };
+    const nord3: vaxis.Color = .{ .rgb = .{ 0x4c, 0x56, 0x6a } };
+    const nord4: vaxis.Color = .{ .rgb = .{ 0xd8, 0xde, 0xe9 } };
+    const nord8: vaxis.Color = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } };
+    const nord11: vaxis.Color = .{ .rgb = .{ 0xbf, 0x61, 0x6a } };
+    const nord13: vaxis.Color = .{ .rgb = .{ 0xeb, 0xcb, 0x8b } };
+    const nord14: vaxis.Color = .{ .rgb = .{ 0xa3, 0xbe, 0x8c } };
+    try testing.expectEqual(nord4, derived.role(.normal).fg);
+    try testing.expectEqual(nord0, derived.role(.normal).bg);
+    try testing.expectEqual(nord8, derived.heading.fg);
+    try testing.expect(derived.heading.bold);
+    try testing.expectEqual(nord8, derived.link.fg);
+    try testing.expectEqual(vaxis.Style.Underline.single, derived.link.ul_style);
+    try testing.expectEqual(nord8, derived.code.fg);
+    try testing.expectEqual(nord8, derived.editor_border.fg);
+    try testing.expectEqual(nord8, derived.event.fg);
+    try testing.expectEqual(nord8, derived.footer.fg);
+    try testing.expectEqual(nord8, derived.focus.fg);
+    try testing.expect(derived.focus.bold);
+    try testing.expectEqual(nord14, derived.done.fg);
+    try testing.expectEqual(nord11, derived.failed.fg);
+    try testing.expectEqual(nord11, derived.notice_error.fg);
+    try testing.expectEqual(nord13, derived.notice_warning.fg);
+    try testing.expectEqual(nord13, derived.user_mark.fg);
+    try testing.expectEqual(nord3, derived.notice_info.fg);
+    try testing.expectEqual(nord3, derived.decoration.fg);
+    try testing.expectEqual(nord3, derived.scrollbar.fg);
+    try testing.expectEqual(nord3, derived.thinking.fg);
+    try testing.expect(derived.thinking.italic);
+
+    // Explicit syntax, markdown, and ui overrides win over role-derived defaults.
+    const full = try read(
+        arena,
+        "{\"marks\":{\"focus\":\">\"}" ++
+            ",\"theme\":{\"roles\":{\"accent\":\"#88c0d0\"}," ++
+            "\"syntax\":{\"keyword\":{\"fg\":\"#81a1c1\",\"bold\":true},\"comment\":8}," ++
+            "\"markdown\":{\"code\":\"#8fbcbb\",\"link\":{\"fg\":\"#81a1c1\",\"underline\":false}}," ++
+            "\"ui\":{\"editor_border\":\"#5e81ac\",\"selection\":{\"bg\":\"#434c5e\"}," ++
+            "\"selected\":{\"fg\":\"#eceff4\",\"bg\":\"#434c5e\"},\"match\":{\"fg\":\"#88c0d0\",\"bold\":true}}}}",
+        &problem,
+    );
+    const full_look = Look.of(full);
+    try testing.expectEqualStrings(">", full_look.focus.glyph);
+    try testing.expectEqual(nord8, full_look.focus.style.fg);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x81, 0xa1, 0xc1 } }, full_look.theme.syntaxStyle(.keyword).fg);
+    try testing.expect(full_look.theme.syntaxStyle(.keyword).bold);
+    try testing.expectEqual(vaxis.Color{ .index = 8 }, full_look.theme.syntaxStyle(.comment).fg);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x8f, 0xbc, 0xbb } }, full_look.theme.code.fg);
+    try testing.expectEqual(vaxis.Style.Underline.off, full_look.theme.link.ul_style);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x5e, 0x81, 0xac } }, full_look.theme.editor_border.fg);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x43, 0x4c, 0x5e } }, full_look.theme.selection.bg);
+    try testing.expect(!full_look.theme.selection.reverse);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0xec, 0xef, 0xf4 } }, full_look.theme.selected.fg);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x43, 0x4c, 0x5e } }, full_look.theme.selected.bg);
+    try testing.expectEqual(nord8, full_look.theme.match.fg);
+    try testing.expect(full_look.theme.match.bold);
+}
+
+test "theme option rejects invalid colors and style attributes" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cases = [_][]const u8{
+        "{\"theme\":{\"roles\":{\"accent\":256}}}",
+        "{\"theme\":{\"roles\":{\"accent\":\"#12345\"}}}",
+        "{\"theme\":{\"ui\":{\"editor_border\":{\"fg\":\"not-a-color\"}}}}",
+        "{\"theme\":{\"ui\":{\"selection\":{\"reverse\":\"yes\"}}}}",
+    };
+    for (cases) |raw| {
+        var problem: []const u8 = "";
+        try testing.expectError(error.Invalid, read(arena, raw, &problem));
+        try testing.expect(problem.len > 0);
+    }
 }

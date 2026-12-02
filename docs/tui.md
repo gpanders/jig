@@ -24,6 +24,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `marks.event` | `◆` | Gutter mark for session events. |
 | `marks.running` | Spinner | Gutter mark for running tool calls. |
 | `marks.done`, `marks.failed` | `✓`, `✗` | Gutter mark for completed or failed tool calls. |
+| `marks.focus` | `▎` | Indicator mark for the focused transcript item. |
 | `cursor.style` | `"beam"` | Editor cursor shape: `"block"`, `"beam"`, or `"underline"`. |
 | `cursor.blink` | `true` | Whether the editor cursor blinks. |
 | `open_call_rows` | `20` | Maximum rows shown in an expanded tool call body (`0` shows all). |
@@ -35,7 +36,7 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 | `editor` | Activity on top | Editor borders. Defaults to activity and spinner on top, empty bottom. `nil` resets to the default. |
 | `window_title` | `"$title"` | Terminal window title template (OSC 2). Falls back to the working directory basename when a non-empty template expands to empty. `""` disables title updates. |
 | `syntax.grammars` | `{}` | List of grammar directories searched before installed defaults. An empty list searches `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig/grammars`) first. |
-| `syntax.styles` | 16-color defaults | Table of `{ fg?, bg?, bold?, italic?, dim? }` styles keyed by `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, and `punctuation`. `fg` and `bg` accept a `0` to `255` color index or `#rrggbb` hex string. |
+| `theme` | 16-color defaults | Grouped color and style overrides (`roles`, `syntax`, `markdown`, `ui`). See [Themes](#themes). |
 | `keys` | Default TUI and core bindings | Ordered list (oldest first) of `{ key, action?, args? }` entries. Omit `action` or set it to `nil` to block a key. |
 | `modes` | `{ transcript = { exclusive = true }, jobs = { exclusive = true } }` | Map from mode name to `{ exclusive? }`. |
 | `jobs.max_rows` | `3` | Maximum running background job rows shown above the editor. Set to `0` to hide the automatic strip. |
@@ -116,6 +117,38 @@ More examples:
 - [examples/tui/footer.lua](../examples/tui/footer.lua) sets a two-row footer with directory, usage, cache hit rate, and model.
 - [examples/tui/editor.lua](../examples/tui/editor.lua) adds the run time to the editor's top border.
 
+## Themes
+
+The TUI uses a 16-color terminal-palette theme by default. Override individual slots or assign a Lua module in a `ui_attach` hook:
+
+```lua
+jig.on("ui_attach", function(_, event)
+  if event.name ~= "tui" then return end
+  event.options.theme = require("themes.nord")
+end)
+```
+
+Or tweak single slots on the default theme:
+
+```lua
+jig.on("ui_attach", function(_, event)
+  if event.name ~= "tui" then return end
+  event.options.theme.roles.accent = "#88c0d0"
+  event.options.theme.ui.editor_border = 4
+end)
+```
+
+A theme table has four optional groups:
+
+- `roles`: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`, `hint`. Setting `fg` or `bg` on `normal` paints the TUI canvas foreground and background; leaving them unset uses the terminal default.
+- `syntax`: `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, `punctuation`.
+- `markdown`: `heading`, `code`, `code_block`, `link`, `emphasis`, `strong`, `strike`.
+- `ui`: `user`, `user_mark`, `assistant_mark`, `thinking`, `queued`, `decoration`, `running`, `done`, `failed`, `tool_name`, `event`, `notice_error`, `notice_warning`, `notice_info`, `editor_border`, `spinner`, `footer`, `scrollbar`, `scrollbar_drag`, `focus`, `selection`, `selected`, `match`.
+
+Each slot accepts either a color shorthand (setting `fg`) or a style table `{ fg?, bg?, bold?, italic?, dim?, underline?, strikethrough?, reverse? }`. Colors accept a `0` to `255` palette index, a `#rrggbb` hex string, or `"default"`.
+
+Omitted `markdown` and `ui` slots derive from `roles` (for example, `done` uses `added`, `failed` and `notice_error` use `error`, `decoration` and `scrollbar` use `muted`, and `heading`, `link`, `focus`, and `footer` use `accent`). A minimal theme only needs `roles` and `syntax`.
+
 ## Dialogs
 
 In the TUI, the arrow keys, `tab`, `shift+tab`, `ctrl+p`, and `ctrl+n` move in a list, and `enter` answers. In a confirm dialog, `y` and `n` answer too. Pressing `esc` or `ctrl+c` cancels a dialog.
@@ -137,7 +170,7 @@ By default, the TUI checks `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig
 jig.on("ui_attach", function(_, event)
   if event.name ~= "tui" then return end
   event.options.syntax.grammars = { "~/grammars", "/opt/tree-sitter-grammars" }
-  event.options.syntax.styles.keyword = { fg = 5, bold = true }
+  event.options.theme.syntax.keyword = { fg = 5, bold = true }
 end)
 ```
 

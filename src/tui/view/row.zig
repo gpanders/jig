@@ -133,7 +133,11 @@ fn pieceOf(
     var text: std.ArrayList(vaxis.Segment) = try .initCapacity(ctx.arena, 2 * segment.len);
     var width: usize = 0;
     for (segment) |span| {
-        const style = merge(base, styleOf(theme, span.style));
+        const over: vaxis.Style = if (span.style.role == .normal) .{
+            .bold = span.style.bold,
+            .italic = span.style.italic,
+        } else styleOf(theme, span.style);
+        const style = merge(base, over);
         if (span.spinner_ms) |interval_ms| {
             const frames = span.text;
             const shown = ui_spinner.frameAt(frames, interval_ms, now_ms);

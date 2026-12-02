@@ -52,9 +52,14 @@ pub const Theme = struct {
     /// Transcript scrollbar thumb in resting and dragged states.
     scrollbar: vaxis.Style,
     scrollbar_drag: vaxis.Style,
-    /// Style and 1-cell mark shown on the focused transcript item.
+    /// Style shown on the focused transcript item and key-hint keys.
     focus: vaxis.Style,
-    focus_mark: []const u8 = "\u{258e}",
+    /// Style merged onto selected transcript cells.
+    selection: vaxis.Style,
+    /// Style applied to the selected row in a dialog list.
+    selected: vaxis.Style,
+    /// Style merged onto filter matches in a dialog list.
+    match: vaxis.Style,
 
     pub fn role(self: *const Theme, which: Role) vaxis.Style {
         return self.roles.get(which);
@@ -62,6 +67,22 @@ pub const Theme = struct {
 
     pub fn syntaxStyle(self: *const Theme, kind: syntax.Kind) vaxis.Style {
         return self.syntax.get(kind);
+    }
+
+    pub fn eql(a: Theme, b: Theme) bool {
+        const info = @typeInfo(Theme).@"struct";
+        inline for (info.field_names, info.field_types) |name, Field| {
+            const va = @field(a, name);
+            const vb = @field(b, name);
+            if (Field == vaxis.Style) {
+                if (!va.eql(vb)) return false;
+            } else {
+                for (va.values, vb.values) |sa, sb| {
+                    if (!sa.eql(sb)) return false;
+                }
+            }
+        }
+        return true;
     }
 };
 
@@ -79,6 +100,7 @@ pub fn merge(base: vaxis.Style, over: vaxis.Style) vaxis.Style {
     out.italic = base.italic or over.italic;
     out.dim = base.dim or over.dim;
     out.strikethrough = base.strikethrough or over.strikethrough;
+    out.reverse = base.reverse or over.reverse;
     return out;
 }
 
@@ -132,4 +154,7 @@ pub const default: Theme = .{
     .scrollbar = .{ .dim = true },
     .scrollbar_drag = .{ .fg = color(4) },
     .focus = .{ .fg = color(4), .bold = true },
+    .selection = .{ .reverse = true },
+    .selected = .{ .reverse = true },
+    .match = .{ .bold = true },
 };

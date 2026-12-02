@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const vaxis = @import("vaxis");
 
 const source_map = @import("../source.zig");
+const themes = @import("theme.zig");
 
 const vxfw = vaxis.vxfw;
 const Allocator = std.mem.Allocator;
@@ -268,7 +269,7 @@ pub const Frame = struct {
         return out.items;
     }
 
-    /// Shows the cells that `selection` takes in reverse, where they are
+    /// Layers `style` onto the cells that `selection` takes, where they are
     /// within `bounds` of `win`.
     pub fn highlight(
         self: Frame,
@@ -276,6 +277,7 @@ pub const Frame = struct {
         win: vaxis.Window,
         selection: Selection,
         bounds: Bounds,
+        style: vaxis.Style,
     ) Allocator.Error!void {
         for (try self.parts(arena, selection)) |part| {
             const placed = self.regions[part.region];
@@ -292,7 +294,7 @@ pub const Frame = struct {
                         cell.start >= part.start and cell.start < part.end;
                     if (!inside) continue;
                     var drawn = win.readCell(cell.col, @intCast(row)) orelse continue;
-                    drawn.style.reverse = true;
+                    drawn.style = themes.merge(drawn.style, style);
                     win.writeCell(cell.col, @intCast(row), drawn);
                 }
             }
@@ -461,7 +463,6 @@ const testing = std.testing;
 const Fixture = @import("testing.zig").Fixture;
 const view_text = @import("text.zig");
 const content = @import("../../ui/content.zig");
-const themes = @import("theme.zig");
 const view_markdown = @import("markdown.zig");
 
 /// Draws `widget` into a screen of `rows` by `cols` and keeps the frame.
@@ -955,6 +956,7 @@ test "the cells of a selection show in reverse" {
         drawn.fixture.win,
         .{ .anchor = .{ .row = 0, .col = 1 }, .head = .{ .row = 0, .col = 4 } },
         .{ .rows = 1, .cols = 10 },
+        themes.default.selection,
     );
     for (0..8, [_]bool{ false, true, true, true, true, false, false, false }) |col, reversed| {
         try testing.expectEqual(reversed, drawn.fixture.style(@intCast(col), 0).reverse);

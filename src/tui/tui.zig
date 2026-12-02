@@ -2194,7 +2194,7 @@ pub const Tui = struct {
                 break :blk tui_options.Options{};
             },
         };
-        const next_look = tui_options.Look.of(options, &view_theme.default);
+        const next_look = tui_options.Look.of(options);
         if (!next_look.eql(self.view.look)) {
             var next_look_arena: std.heap.ArenaAllocator = .init(self.gpa);
             errdefer next_look_arena.deinit();
@@ -6997,7 +6997,9 @@ test "useOptions updates syntax styles and reloads grammar directories" {
     const json = try std.json.Stringify.valueAlloc(arena, .{
         .syntax = .{
             .grammars = &.{helpers.grammars_dir},
-            .styles = .{ .keyword = .{ .fg = 1, .bold = true } },
+        },
+        .theme = .{
+            .syntax = .{ .keyword = .{ .fg = 1, .bold = true } },
         },
     }, .{});
     try tui.useOptions(json);
@@ -7312,12 +7314,12 @@ test "default transcript mode navigates, toggles, scrolls open calls, copies, an
     try testing.expectEqualDeep(@as(?transcript_view.Focus, .{ .index = 3, .group = false }), tui.view.focus);
     try testing.expect(!tui.view.follow);
 
-    // Drawing shows the theme focus mark in column 1 of the focused item.
+    // Drawing shows the focus mark in column 1 of the focused item.
     try tui.draw(screen.win);
     var saw_focus_mark = false;
     for (0..screen.win.height) |row| {
         if (screen.win.readCell(1, @intCast(row))) |cell| {
-            if (std.mem.eql(u8, cell.char.grapheme, tui.view.theme.focus_mark)) saw_focus_mark = true;
+            if (std.mem.eql(u8, cell.char.grapheme, tui.view.look.focus.glyph)) saw_focus_mark = true;
         }
     }
     try testing.expect(saw_focus_mark);

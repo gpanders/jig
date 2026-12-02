@@ -6,6 +6,7 @@ const Core = @import("agent/core.zig").Core;
 const Place = @import("agent/Place.zig");
 const Connection = @import("agent/connection.zig").Connection;
 const actions = @import("ui/actions.zig");
+const ui_options = @import("ui/options.zig");
 const ui_status = @import("ui/status.zig");
 const dialogs = @import("ui/dialog.zig");
 const Child = @import("child.zig").Child;
@@ -3097,6 +3098,76 @@ test "examples/tui set the footer with cache hit rate and add run time to the ed
     try testing.expect(expanded_top[0][1].spinner_ms != null);
     const idle = try tui_chrome.expandRow(arena, editor.top, sample_status);
     try expectSameRow(arena, (try tui_chrome.borders(arena, sample_status))[0], idle);
+}
+
+test "ui_attach hooks can assign a required theme module or tweak single theme slots" {
+    var t: extension.TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    _ = try t.dir.write(
+        "themes/sample.lua",
+        \\return {
+        \\  roles = {
+        \\    normal = { fg = "#d8dee9", bg = "#2e3440" },
+        \\    accent = "#88c0d0",
+        \\    error = "#bf616a",
+        \\  },
+        \\  syntax = {
+        \\    keyword = { fg = "#81a1c1", bold = true },
+        \\  },
+        \\  ui = {
+        \\    editor_border = "#5e81ac",
+        \\    selection = { bg = "#434c5e" },
+        \\  },
+        \\}
+    );
+    try t.host.setModuleDirs(&.{t.dir.root});
+    try t.loadClean(
+        \\jig.on("ui_attach", function(_, event)
+        \\  if event.name ~= "tui" then return end
+        \\  event.options.theme = require("themes.sample")
+        \\end)
+    );
+    const loaded = try tuiOptions(&t, try attachTui(&t));
+    const look: tui_options.Look = .of(loaded);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x2e, 0x34, 0x40 } }, look.theme.role(.normal).bg);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x88, 0xc0, 0xd0 } }, look.theme.heading.fg);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x5e, 0x81, 0xac } }, look.theme.editor_border.fg);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x43, 0x4c, 0x5e } }, look.theme.selection.bg);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x81, 0xa1, 0xc1 } }, look.theme.syntaxStyle(.keyword).fg);
+
+    var partial: extension.TestHost = undefined;
+    try partial.init(.{});
+    defer partial.deinit();
+    try partial.loadClean(
+        \\jig.on("ui_attach", function(_, event)
+        \\  if event.name ~= "tui" then return end
+        \\  event.options.theme.roles.accent = "#88c0d0"
+        \\  event.options.theme.ui.footer = 2
+        \\end)
+    );
+    const tweaked = try tuiOptions(&partial, try attachTui(&partial));
+    const tweaked_look: tui_options.Look = .of(tweaked);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x88, 0xc0, 0xd0 } }, tweaked_look.theme.heading.fg);
+    try testing.expectEqual(vaxis.Color{ .index = 2 }, tweaked_look.theme.footer.fg);
+
+    const defaults = try std.json.Stringify.valueAlloc(partial.dir.arena(), tui_options.Options{}, .{});
+    const valid = try ui_options.unknown(
+        partial.dir.arena(),
+        defaults,
+        "{\"theme\":{\"roles\":{\"accent\":\"#88c0d0\"},\"ui\":{\"editor_border\":\"#5e81ac\"}}}",
+        &.{"modes"},
+    );
+    try testing.expectEqual(@as(usize, 0), valid.len);
+    const typos = try ui_options.unknown(
+        partial.dir.arena(),
+        defaults,
+        "{\"theme\":{\"ui\":{\"editor_bordr\":\"#5e81ac\"}}}",
+        &.{"modes"},
+    );
+    try testing.expectEqual(@as(usize, 1), typos.len);
+    try testing.expectEqualStrings("theme.ui.editor_bordr", typos[0]);
 }
 
 const sample_status: ui_status.Status = .{

@@ -19,7 +19,6 @@ const syntax = @import("../syntax.zig");
 const ui_spinner = @import("../spinner.zig");
 const view_theme = @import("theme.zig");
 const Theme = view_theme.Theme;
-const theme: *const Theme = &view_theme.default;
 const Look = @import("../options.zig").Look;
 const local_time = @import("../local_time.zig");
 
@@ -318,6 +317,7 @@ pub fn openState(item: transcripts.Transcript.Item) ?bool {
 /// A full-width horizontal rule with a centered label.
 const Rule = struct {
     text: []const u8,
+    theme: *const Theme = &view_theme.default,
 
     fn widget(self: *const Rule) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = draw };
@@ -327,18 +327,19 @@ const Rule = struct {
         const self: *const Rule = @ptrCast(@alignCast(ptr));
         const width = ctx.max.width orelse 0;
         const label = try ctx.arena.print(" {s} ", .{self.text});
-        return drawRule(ctx.arena, self.widget(), width, label);
+        return drawRule(ctx.arena, self.widget(), self.theme, width, label);
     }
 };
 
 fn drawRule(
     arena: std.mem.Allocator,
     widget: vxfw.Widget,
+    active_theme: *const Theme,
     width: u16,
     label: []const u8,
 ) std.mem.Allocator.Error!vxfw.Surface {
     const rule = try vxfw.Surface.init(arena, widget, .{ .width = width, .height = 1 });
-    const style = theme.role(.muted);
+    const style = active_theme.role(.muted);
     const lead = (width -| label.len) / 2;
     for (0..width) |col| {
         const at = col -| lead;
@@ -540,19 +541,19 @@ const Item = struct {
         var segments: std.ArrayList(vaxis.Segment) = .empty;
         for (counts.items, 0..) |count, index| {
             if (index > 0) try segments.append(arena, .{ .text = ", " });
-            try segments.append(arena, .{ .text = count.name, .style = theme.tool_name });
+            try segments.append(arena, .{ .text = count.name, .style = self.theme.tool_name });
             if (count.calls > 1) try segments.append(arena, .{ .text = try arena.print(" \u{d7}{d}", .{count.calls}) });
         }
         if (failed > 0) {
             try segments.append(arena, .{ .text = " \u{b7} " });
             try segments.append(arena, .{
                 .text = try arena.print("{d} failed", .{failed}),
-                .style = theme.role(.err),
+                .style = self.theme.role(.err),
             });
         }
         try segments.append(arena, .{
             .text = if (group.open) " \u{25be}" else " \u{25b8}",
-            .style = theme.decoration,
+            .style = self.theme.decoration,
         });
         const mark: gutters.Mark = if (running)
             .{
@@ -602,8 +603,8 @@ const Item = struct {
         if (focus_row >= surface.size.height) return surface;
         const marker = try vxfw.Surface.init(arena, self.widget(), .{ .width = 1, .height = 1 });
         marker.writeCell(0, 0, .{
-            .char = .{ .grapheme = self.theme.focus_mark, .width = 1 },
-            .style = self.theme.focus,
+            .char = .{ .grapheme = self.look.focus.glyph, .width = 1 },
+            .style = self.look.focus.style,
         });
         const children = try arena.alloc(vxfw.SubSurface, 2);
         children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
@@ -649,7 +650,7 @@ const Item = struct {
             const label = try arena.print(" {d:0>2}:{d:0>2}", .{ time.hour, time.minute });
             assert(label.len == stamp_width);
             const cells = try vxfw.Surface.init(arena, self.widget(), .{ .width = stamp_width, .height = 1 });
-            const style = theme.role(.muted);
+            const style = self.theme.role(.muted);
             for (label, 0..) |_, col| {
                 const char: vaxis.Cell.Character = .{ .grapheme = label[col..][0..1], .width = 1 };
                 cells.writeCell(@intCast(col), 0, .{ .char = char, .style = style });
@@ -690,7 +691,7 @@ const Item = struct {
                 })
             else
                 try arena.print(" {d:0>2}:{d:0>2} ", .{ time.hour, time.minute });
-            const rule = try drawRule(arena, self.widget(), width, label);
+            const rule = try drawRule(arena, self.widget(), self.theme, width, label);
             children[1] = .{ .origin = .{ .row = 1, .col = 0 }, .surface = rule };
         }
         return .{
@@ -769,7 +770,7 @@ const Item = struct {
                     null,
                     self.theme,
                     self.transcript.languages,
-                    theme.user,
+                    self.theme.user,
                     .keep,
                     self.sources,
                 ),
@@ -796,30 +797,30 @@ const Item = struct {
                         scope,
                         self.theme,
                         self.transcript.languages,
-                        theme.thinking,
+                        self.theme.thinking,
                         .join,
                         self.sources,
                     )
                 else
-                    try textWidget(arena, "Thinking...", theme.thinking, true);
+                    try textWidget(arena, "Thinking...", self.theme.thinking, true);
                 return try gutters.gutter(arena, null, body);
             },
             .compaction => |done| {
                 const rule = try arena.create(Rule);
-                rule.* = .{ .text = try formatCompaction(arena, done) };
+                rule.* = .{ .text = try formatCompaction(arena, done), .theme = self.theme };
                 return rule.widget();
             },
             .notice => |notice| {
                 const style: vaxis.Style = switch (notice.kind) {
-                    .err => theme.notice_error,
-                    .warning => theme.notice_warning,
-                    .info => theme.notice_info,
+                    .err => self.theme.notice_error,
+                    .warning => self.theme.notice_warning,
+                    .info => self.theme.notice_info,
                 };
                 const segments = try view_text.linkSegments(
                     arena,
                     notice.text,
                     style,
-                    view_theme.merge(style, theme.link),
+                    view_theme.merge(style, self.theme.link),
                 );
                 return try gutters.gutter(
                     arena,
@@ -861,17 +862,17 @@ const Item = struct {
             .event => |event| {
                 const parts = event.parts();
                 var segments: std.ArrayList(vaxis.Segment) = .empty;
-                try segments.append(arena, .{ .text = event.source, .style = theme.tool_name });
+                try segments.append(arena, .{ .text = event.source, .style = self.theme.tool_name });
                 try segments.append(arena, .{ .text = "  " });
-                try segments.append(arena, .{ .text = parts.header, .style = theme.role(.muted) });
+                try segments.append(arena, .{ .text = parts.header, .style = self.theme.role(.muted) });
                 if (parts.body.len > 0) {
                     try segments.append(arena, .{
                         .text = if (event.open) " \u{25be}" else " \u{25b8}",
-                        .style = theme.decoration,
+                        .style = self.theme.decoration,
                     });
                     if (event.open) {
                         try segments.append(arena, .{ .text = "\n\n" });
-                        try segments.append(arena, .{ .text = parts.body, .style = theme.role(.muted) });
+                        try segments.append(arena, .{ .text = parts.body, .style = self.theme.role(.muted) });
                     }
                 }
                 return try gutters.gutter(arena, self.look.event, try view_text.text(arena, segments.items, .{}, true));
@@ -913,6 +914,8 @@ fn textWidget(
     const segments = try arena.dupe(vaxis.Segment, &.{.{ .text = text, .style = style }});
     return view_text.text(arena, segments, style, softwrap);
 }
+
+const default_theme: *const Theme = &view_theme.default;
 
 fn context(arena: std.mem.Allocator, width: u16) vxfw.DrawContext {
     return .{
@@ -974,7 +977,7 @@ test "prompts preserve line breaks behind prompt mark while replies use reply ma
     const prompt_surface = try prompt.widget().draw(context(arena, 10));
     try testing.expectEqual(@as(u16, 2), prompt_surface.size.height);
     try testing.expectEqualStrings("\u{25b6}", cellAt(prompt_surface, 0, 0).?.char.grapheme);
-    try testing.expectEqual(theme.user_mark.fg, cellAt(prompt_surface, 0, 0).?.style.fg);
+    try testing.expectEqual(default_theme.user_mark.fg, cellAt(prompt_surface, 0, 0).?.style.fg);
     // The mark is at the start of the message only.
     try testing.expect(cellAt(prompt_surface, 0, 1) == null);
     try testing.expectEqualStrings("h", cellAt(prompt_surface, 2, 0).?.char.grapheme);
@@ -993,13 +996,13 @@ test "prompts preserve line breaks behind prompt mark while replies use reply ma
     try testing.expectEqualStrings("a", cellAt(styled_surface, 2, 0).?.char.grapheme);
     try testing.expect(cellAt(styled_surface, 2, 0).?.style.bold);
     try testing.expectEqualStrings("b", cellAt(styled_surface, 4, 0).?.char.grapheme);
-    try testing.expectEqual(theme.code.fg, cellAt(styled_surface, 4, 0).?.style.fg);
+    try testing.expectEqual(default_theme.code.fg, cellAt(styled_surface, 4, 0).?.style.fg);
 
     const reply: Item = .{ .transcript = &owned, .index = 1, .separator = true };
     const reply_surface = try reply.widget().draw(context(arena, 10));
     // The separator, then the reply behind its mark.
     try testing.expectEqual(@as(u16, 2), reply_surface.size.height);
-    try testing.expectEqual(theme.assistant_mark.fg, cellAt(reply_surface, 0, 1).?.style.fg);
+    try testing.expectEqual(default_theme.assistant_mark.fg, cellAt(reply_surface, 0, 1).?.style.fg);
     try testing.expectEqualStrings("p", cellAt(reply_surface, 2, 1).?.char.grapheme);
     try testing.expect(!cellAt(reply_surface, 2, 1).?.style.bold);
 }
@@ -1106,8 +1109,8 @@ test "a closed group is one row that counts each tool in call order and the fail
         try rowOf(arena, row, 0),
     );
     const failed = "\u{2717} read \u{d7}3, edit \u{d7}2, bash \u{b7} ".len - 5;
-    try testing.expectEqual(theme.role(.err).fg, cellAt(row, @intCast(failed), 0).?.style.fg);
-    try testing.expectEqual(theme.decoration.fg, cellAt(row, 36, 0).?.style.fg);
+    try testing.expectEqual(default_theme.role(.err).fg, cellAt(row, @intCast(failed), 0).?.style.fg);
+    try testing.expectEqual(default_theme.decoration.fg, cellAt(row, 36, 0).?.style.fg);
 }
 
 test "a running call shows below a closed group only after 200 ms, while an open group shows it at once" {
@@ -1314,7 +1317,7 @@ test "with timestamps, the first row of a prompt, a reply, a call and a group sh
     const prompt = try stampedOf(arena, &transcript, 0);
     try testing.expect(std.mem.startsWith(u8, try rowOf(arena, prompt, 0), "\u{25b6} go"));
     try testing.expect(std.mem.endsWith(u8, try rowOf(arena, prompt, 0), " 14:00"));
-    try testing.expectEqual(theme.role(.muted), cellAt(prompt, 29, 0).?.style);
+    try testing.expectEqual(default_theme.role(.muted), cellAt(prompt, 29, 0).?.style);
     try testing.expect(std.mem.endsWith(u8, try rowOf(arena, try stampedOf(arena, &transcript, 1), 1), " 14:01"));
     try testing.expect(std.mem.endsWith(u8, try rowOf(arena, try stampedOf(arena, &transcript, 2), 1), " 14:02"));
     // The group's row shows the time of its first call.
@@ -1700,7 +1703,7 @@ test "an event is a row with its mark, its source and its text" {
         if (cellAt(surface, col, 0)) |cell| cell.char.grapheme else " ",
     );
     try testing.expectEqualStrings("\u{25c6} bash  job 1 ended", std.mem.trimEnd(u8, row.items, " "));
-    try testing.expectEqual(theme.event.fg, cellAt(surface, 0, 0).?.style.fg);
+    try testing.expectEqual(default_theme.event.fg, cellAt(surface, 0, 0).?.style.fg);
     try testing.expect(cellAt(surface, 2, 0).?.style.bold);
     try testing.expectEqual(@as(?bool, null), openState(owned.items.items[0]));
 }
@@ -1729,7 +1732,7 @@ test "a multi-line event starts collapsed with a muted triangle and opens to sho
         "\u{25c6} read  job 2 (read) completed after 0.0s \u{25b8}",
         try rowOf(arena, closed, 0),
     );
-    try testing.expectEqual(theme.decoration.fg, cellAt(closed, 42, 0).?.style.fg);
+    try testing.expectEqual(default_theme.decoration.fg, cellAt(closed, 42, 0).?.style.fg);
 
     owned.toggleItem(0);
     try testing.expectEqual(@as(?bool, true), openState(owned.items.items[0]));
@@ -1906,7 +1909,7 @@ test "a notice wraps across lines and links URLs with OSC 8" {
             const cell = cellAt(surface, @intCast(col), @intCast(row)) orelse continue;
             if (cell.link.uri.len == 0) continue;
             try testing.expectEqualStrings(url, cell.link.uri);
-            try testing.expectEqual(theme.link.fg, cell.style.fg);
+            try testing.expectEqual(default_theme.link.fg, cell.style.fg);
             try testing.expectEqual(vaxis.Style.Underline.single, cell.style.ul_style);
             try testing.expect(std.mem.startsWith(u8, cell.link.params, "id="));
             if (link_params) |prev| {

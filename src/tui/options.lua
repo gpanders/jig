@@ -13,7 +13,8 @@
 ---@field footer jig.Segment[][]? Rows below the editor. Defaults to empty. Strings expand `$var` (including `$keys` and `$mode`) and conditional `(...)` groups.
 ---@field editor jig.ui.TuiEditor? Editor borders. Defaults to activity and spinner on top, empty bottom. Strings expand `$var` and conditional `(...)` groups.
 ---@field window_title string Terminal window title template (OSC 2). Defaults to `"$title"`, falling back to the directory basename when empty. Empty disables title updates.
----@field syntax jig.ui.TuiSyntax Syntax highlighting grammar directories and token styles.
+---@field syntax jig.ui.TuiSyntax Syntax highlighting grammar directories.
+---@field theme jig.ui.TuiTheme Colors and styles for roles, syntax tokens, markdown, and UI chrome.
 ---@field keys jig.ui.TuiKeyBinding[] Key bindings, oldest first (newer bindings take precedence). Defaults are pre-populated.
 ---@field modes table<string, jig.ui.TuiMode> Named key modes keyed by mode name.
 ---@field jobs jig.ui.TuiJobs Background jobs strip options.
@@ -26,6 +27,7 @@
 ---@field running jig.ui.TuiSpan Running tool call.
 ---@field done jig.Span Completed tool call.
 ---@field failed jig.Span Failed tool call.
+---@field focus jig.Span Focused transcript item indicator.
 
 ---@class jig.ui.TuiEditor Editor borders.
 ---@field top jig.Segment[]?
@@ -37,24 +39,80 @@
 
 ---@class jig.ui.TuiSyntax Syntax highlighting options.
 ---@field grammars string[] Grammar directories searched before installed defaults. Empty uses `$XDG_DATA_HOME/jig/grammars` (or `~/.local/share/jig/grammars`).
----@field styles jig.ui.TuiSyntaxStyles Token styles by highlight category.
 
----@class jig.ui.TuiSyntaxStyles Token styles by highlight category.
----@field keyword jig.ui.TuiSyntaxStyle
----@field string jig.ui.TuiSyntaxStyle
----@field comment jig.ui.TuiSyntaxStyle
----@field number jig.ui.TuiSyntaxStyle
----@field type jig.ui.TuiSyntaxStyle
----@field function jig.ui.TuiSyntaxStyle
----@field operator jig.ui.TuiSyntaxStyle
----@field punctuation jig.ui.TuiSyntaxStyle
+---@class jig.ui.TuiTheme Grouped theme overrides. Omitted `markdown` and `ui` slots derive from `roles`.
+---@field roles jig.ui.TuiThemeRoles? Semantic role styles (`normal` also sets the canvas foreground and background).
+---@field syntax jig.ui.TuiThemeSyntax? Syntax highlighting token styles.
+---@field markdown jig.ui.TuiThemeMarkdown? Rendered Markdown styles.
+---@field ui jig.ui.TuiThemeUi? Transcript and UI chrome styles.
 
----@class jig.ui.TuiSyntaxStyle Terminal style for one syntax token category.
----@field fg integer|string? Palette color index `0` to `255` or `#rrggbb` hex string.
----@field bg integer|string? Palette color index `0` to `255` or `#rrggbb` hex string.
+---@class jig.ui.TuiThemeRoles Semantic role style overrides.
+---@field normal jig.ui.TuiStyle?
+---@field muted jig.ui.TuiStyle?
+---@field accent jig.ui.TuiStyle?
+---@field added jig.ui.TuiStyle?
+---@field removed jig.ui.TuiStyle?
+---@field warning jig.ui.TuiStyle?
+---@field error jig.ui.TuiStyle?
+---@field hint jig.ui.TuiStyle?
+
+---@class jig.ui.TuiThemeSyntax Syntax token style overrides.
+---@field keyword jig.ui.TuiStyle?
+---@field string jig.ui.TuiStyle?
+---@field comment jig.ui.TuiStyle?
+---@field number jig.ui.TuiStyle?
+---@field type jig.ui.TuiStyle?
+---@field function jig.ui.TuiStyle?
+---@field operator jig.ui.TuiStyle?
+---@field punctuation jig.ui.TuiStyle?
+
+---@class jig.ui.TuiThemeMarkdown Markdown style overrides.
+---@field heading jig.ui.TuiStyle?
+---@field code jig.ui.TuiStyle?
+---@field code_block jig.ui.TuiStyle?
+---@field link jig.ui.TuiStyle?
+---@field emphasis jig.ui.TuiStyle?
+---@field strong jig.ui.TuiStyle?
+---@field strike jig.ui.TuiStyle?
+
+---@class jig.ui.TuiThemeUi Transcript and UI chrome style overrides.
+---@field user jig.ui.TuiStyle?
+---@field user_mark jig.ui.TuiStyle?
+---@field assistant_mark jig.ui.TuiStyle?
+---@field thinking jig.ui.TuiStyle?
+---@field queued jig.ui.TuiStyle?
+---@field decoration jig.ui.TuiStyle?
+---@field running jig.ui.TuiStyle?
+---@field done jig.ui.TuiStyle?
+---@field failed jig.ui.TuiStyle?
+---@field tool_name jig.ui.TuiStyle?
+---@field event jig.ui.TuiStyle?
+---@field notice_error jig.ui.TuiStyle?
+---@field notice_warning jig.ui.TuiStyle?
+---@field notice_info jig.ui.TuiStyle?
+---@field editor_border jig.ui.TuiStyle?
+---@field spinner jig.ui.TuiStyle?
+---@field footer jig.ui.TuiStyle?
+---@field scrollbar jig.ui.TuiStyle?
+---@field scrollbar_drag jig.ui.TuiStyle?
+---@field focus jig.ui.TuiStyle?
+---@field selection jig.ui.TuiStyle?
+---@field selected jig.ui.TuiStyle?
+---@field match jig.ui.TuiStyle?
+
+---@alias jig.ui.TuiColor integer|string Palette index `0` to `255`, `#rrggbb` hex string, or `"default"`.
+
+---@alias jig.ui.TuiStyle jig.ui.TuiColor|jig.ui.TuiStyleTable Shorthand foreground color or full style table.
+
+---@class jig.ui.TuiStyleTable Terminal style attributes for one theme slot.
+---@field fg jig.ui.TuiColor?
+---@field bg jig.ui.TuiColor?
 ---@field bold boolean?
 ---@field italic boolean?
 ---@field dim boolean?
+---@field underline boolean?
+---@field strikethrough boolean?
+---@field reverse boolean?
 
 ---@class jig.ui.TuiKeyBinding One key binding entry.
 ---@field key string Key or sequence spelling (such as `"ctrl+g"` or `"ctrl+s>t"`), optionally prefixed with `mode/`.

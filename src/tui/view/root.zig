@@ -18,7 +18,6 @@ const view_tool = @import("tool.zig");
 const selections = @import("selection.zig");
 const gutters = @import("gutter.zig");
 const themes = @import("theme.zig");
-const theme: *const themes.Theme = &themes.default;
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
 
@@ -26,7 +25,7 @@ const Look = tui_options.Look;
 /// does. That one sorts the children with `std.mem.sort`, which in a safe
 /// build fills a buffer for 512 children on each call, for every surface of
 /// every frame.
-fn drawSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget) void {
+fn drawSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget, canvas: vaxis.Style) void {
     if (surface.buffer.len > 0) {
         // Only the cells inside the window are written, as `writeCell` drops the others.
         const width = surface.size.width;
@@ -39,7 +38,10 @@ fn drawSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget) v
             const cells = surface.buffer[row * width ..][0..width];
             var col = left;
             while (col < right) : (col += 1) {
-                win.writeCell(@intCast(col), @intCast(row), cells[col]);
+                var cell = cells[col];
+                if (cell.style.fg == .default) cell.style.fg = canvas.fg;
+                if (cell.style.bg == .default) cell.style.bg = canvas.bg;
+                win.writeCell(@intCast(col), @intCast(row), cell);
             }
         }
     }
@@ -56,7 +58,7 @@ fn drawSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget) v
             .y_off = @intCast(child.origin.row),
             .width = @intCast(child.surface.size.width),
             .height = @intCast(child.surface.size.height),
-        }), focused);
+        }), focused, canvas);
     }
 }
 
@@ -303,17 +305,20 @@ pub const View = struct {
     bars: vxfw.ScrollBars = .{
         .scroll_view = .{ .children = .{ .slice = &.{} } },
         .draw_horizontal_scrollbar = false,
-        .vertical_scrollbar_thumb = .{ .char = .{ .grapheme = scrollbar_thumb, .width = 1 }, .style = theme.scrollbar },
+        .vertical_scrollbar_thumb = .{
+            .char = .{ .grapheme = scrollbar_thumb, .width = 1 },
+            .style = themes.default.scrollbar,
+        },
         .vertical_scrollbar_hover_thumb = .{
             .char = .{ .grapheme = scrollbar_hover, .width = 1 },
-            .style = theme.scrollbar,
+            .style = themes.default.scrollbar,
         },
         .vertical_scrollbar_drag_thumb = .{
             .char = .{ .grapheme = scrollbar_hover, .width = 1 },
-            .style = theme.scrollbar_drag,
+            .style = themes.default.scrollbar_drag,
         },
     },
-    /// Active TUI theme, updated when `look` changes syntax token styles.
+    /// Active TUI theme resolved from `look`.
     theme: themes.Theme = themes.default,
     builder: transcript_view.Builder,
     memo: Memo,
@@ -400,7 +405,10 @@ pub const View = struct {
     /// Draws what follows with `look`.
     pub fn setLook(self: *View, look: Look) void {
         self.look = look;
-        self.theme.syntax = look.syntax;
+        self.theme = look.theme;
+        self.bars.vertical_scrollbar_thumb.style = self.theme.scrollbar;
+        self.bars.vertical_scrollbar_hover_thumb.style = self.theme.scrollbar;
+        self.bars.vertical_scrollbar_drag_thumb.style = self.theme.scrollbar_drag;
         self.last = null;
         self.memo.clear();
         self.unselect();
@@ -657,12 +665,12 @@ pub const View = struct {
         var retry_rows: u16 = 0;
         if (self.retry_text) |text| if (above_queued > 0) {
             const segments = try ctx.arena.dupe(vaxis.Segment, &.{
-                .{ .text = text, .style = theme.notice_warning },
+                .{ .text = text, .style = self.theme.notice_warning },
             });
             const notice = try gutters.gutter(
                 ctx.arena,
                 null,
-                try view_text.text(ctx.arena, segments, theme.notice_warning, true),
+                try view_text.text(ctx.arena, segments, self.theme.notice_warning, true),
             );
             const drawn = try notice.draw(ctx.withConstraints(
                 .{ .width = size.width, .height = 1 },
@@ -689,7 +697,7 @@ pub const View = struct {
             .fill = "─",
             .pad = 1,
             .now_ms = self.builder.now_ms,
-            .style = theme.editor_border,
+            .style = self.theme.editor_border,
         };
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
@@ -709,13 +717,16 @@ pub const View = struct {
         }
         for (self.queued[self.queued.len - queued_rows ..], queued_top..) |prompt, row| {
             const segments = try ctx.arena.dupe(vaxis.Segment, &.{
-                .{ .text = prompt[0 .. std.mem.findScalar(u8, prompt, '\n') orelse prompt.len], .style = theme.queued },
+                .{
+                    .text = prompt[0 .. std.mem.findScalar(u8, prompt, '\n') orelse prompt.len],
+                    .style = self.theme.queued,
+                },
             });
             const text: *vxfw.RichText = try ctx.arena.create(vxfw.RichText);
             text.* = .{ .text = segments, .softwrap = false, .overflow = .clip, .width_basis = .parent };
             const marked = try gutters.gutter(
                 ctx.arena,
-                .{ .glyph = "\u{21b3}", .style = theme.queued },
+                .{ .glyph = "\u{21b3}", .style = self.theme.queued },
                 text.widget(),
             );
             try children.append(ctx.arena, .{
@@ -729,7 +740,7 @@ pub const View = struct {
                 .surface = try row_view.row(
                     ctx,
                     self.widget(),
-                    theme,
+                    &self.theme,
                     size.width,
                     segments,
                     .{ .now_ms = self.builder.now_ms },
@@ -738,7 +749,7 @@ pub const View = struct {
         }
         try children.append(ctx.arena, .{
             .origin = .{ .row = top_row, .col = 0 },
-            .surface = try row_view.row(ctx, self.widget(), theme, size.width, self.borders[0], border),
+            .surface = try row_view.row(ctx, self.widget(), &self.theme, size.width, self.borders[0], border),
         });
         try children.append(ctx.arena, .{
             .origin = .{ .row = prompt_row, .col = 0 },
@@ -746,7 +757,7 @@ pub const View = struct {
         });
         try children.append(ctx.arena, .{
             .origin = .{ .row = bottom_row, .col = 0 },
-            .surface = try row_view.row(ctx, self.widget(), theme, size.width, self.borders[1], border),
+            .surface = try row_view.row(ctx, self.widget(), &self.theme, size.width, self.borders[1], border),
         });
         for (0..footer_height) |index| {
             try children.append(ctx.arena, .{
@@ -754,10 +765,10 @@ pub const View = struct {
                 .surface = try row_view.row(
                     ctx,
                     self.widget(),
-                    theme,
+                    &self.theme,
                     size.width,
                     self.footer_rows[index],
-                    .{ .now_ms = self.builder.now_ms, .style = theme.footer },
+                    .{ .now_ms = self.builder.now_ms, .style = self.theme.footer },
                 ),
             });
         }
@@ -769,7 +780,7 @@ pub const View = struct {
         }
         if (self.dialogs) |set| try children.appendSlice(
             ctx.arena,
-            try set.draw(ctx, self.widget(), theme, self.look.cursor, size),
+            try set.draw(ctx, self.widget(), &self.theme, self.look.cursor, size),
         );
         surface.children = children.items;
         return surface;
@@ -825,11 +836,11 @@ pub const View = struct {
         const box_w = @min(total_width, @max(total_inner, title_w + 2) + 4);
         const box_h: u16 = @intCast(rows + 2);
         var box = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = box_w, .height = box_h });
-        const border_style = theme.editor_border;
+        const border_style = self.theme.editor_border;
         for (0..box_h) |r| for (0..box_w) |c| {
             box.writeCell(@intCast(c), @intCast(r), .{ .char = .{ .grapheme = " ", .width = 1 } });
         };
-        writePopupBorders(&box, self.key_hints_prefix, border_style);
+        writePopupBorders(&box, self.key_hints_prefix, border_style, self.theme.role(.hint));
         const inner_max = box_w - 2;
         var col_x: u16 = 2;
         for (0..num_cols) |c| {
@@ -840,7 +851,7 @@ pub const View = struct {
                 const row: u16 = @intCast(r_idx + 1);
                 writeClipped(&box, ctx, col_x, row, col_limit, entry.key, self.theme.focus);
                 const label_col: u16 = @min(col_x + key_ws[c] + 2, col_limit);
-                const label_style: vaxis.Style = if (entry.more) theme.role(.muted) else .{};
+                const label_style: vaxis.Style = if (entry.more) self.theme.role(.muted) else .{};
                 writeClipped(&box, ctx, label_col, row, col_limit, entry.label, label_style);
             }
             col_x = @min(col_x + col_ws[c] + 3, inner_max);
@@ -895,9 +906,9 @@ pub const View = struct {
         const text_width = total_width -| 1;
         if (text_width < pill_w or list_rows == 0) return null;
         const style: vaxis.Style = if (self.unseen_below)
-            .{ .bold = true, .reverse = true }
+            themes.merge(self.theme.selected, .{ .bold = true })
         else
-            .{ .dim = true, .reverse = true };
+            self.theme.selected;
         var box = try vxfw.Surface.init(ctx.arena, self.pillWidget(), .{ .width = pill_w, .height = 1 });
         for (0..pill_w) |c| {
             box.writeCell(@intCast(c), 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
@@ -913,7 +924,12 @@ pub const View = struct {
         };
     }
 
-    fn writePopupBorders(box: *vxfw.Surface, title: []const u8, style: vaxis.Style) void {
+    fn writePopupBorders(
+        box: *vxfw.Surface,
+        title: []const u8,
+        style: vaxis.Style,
+        title_style: vaxis.Style,
+    ) void {
         const w = box.size.width;
         const h = box.size.height;
         box.writeCell(0, 0, .{ .char = .{ .grapheme = "┌", .width = 1 }, .style = style });
@@ -935,7 +951,7 @@ pub const View = struct {
                 if (col + 2 >= w) break;
                 box.writeCell(col, 0, .{
                     .char = .{ .grapheme = title[i .. i + 1], .width = 1 },
-                    .style = theme.role(.hint),
+                    .style = title_style,
                 });
                 col += 1;
             }
@@ -1040,17 +1056,28 @@ pub const View = struct {
         });
         self.memo.sweep();
         win.clear();
+        const normal = self.theme.role(.normal);
+        const canvas: vaxis.Style = .{ .fg = normal.fg, .bg = normal.bg };
+        if (canvas.fg != .default or canvas.bg != .default) {
+            win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = canvas });
+        }
         win.hideCursor();
         // When a dialog is open, its topmost input owns the terminal cursor.
         const typing = if (self.dialogs) |set| set.isEmpty() else true;
-        drawSurface(surface, win, if (typing) self.prompt.widget() else self.widget());
+        drawSurface(surface, win, if (typing) self.prompt.widget() else self.widget(), canvas);
         self.last = surface;
         if (self.selection) |selection| {
             const shown = try shownItems(arena, surface, self.builder.transcript);
             const anchor = pointOf(shown, selection.anchor) orelse return;
             const head = pointOf(shown, selection.head) orelse return;
             const frame = try selections.Frame.init(arena, &.{.{ .surface = surface }});
-            try frame.highlight(arena, win, .{ .anchor = anchor, .head = head }, self.bounds());
+            try frame.highlight(
+                arena,
+                win,
+                .{ .anchor = anchor, .head = head },
+                self.bounds(),
+                self.theme.selection,
+            );
         }
     }
 
@@ -1467,10 +1494,10 @@ test "the marks of a new look replace those drawn before" {
 
     var options: tui_options.Options = .{};
     options.marks.user = .{ .span = .{ .text = ">", .style = .{ .role = .accent } } };
-    draw_state.view.setLook(.of(options, theme));
+    draw_state.view.setLook(.of(options));
     try draw_state.redraw();
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "> hi"));
-    try testing.expectEqual(theme.role(.accent).fg, draw_state.fixture.style(0, 0).fg);
+    try testing.expectEqual(themes.default.role(.accent).fg, draw_state.fixture.style(0, 0).fg);
 }
 
 test "a prompt is plain behind its mark and a reply behind its own" {
@@ -1487,13 +1514,13 @@ test "a prompt is plain behind its mark and a reply behind its own" {
     try draw_state.redraw();
 
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25b6} hi"));
-    try testing.expectEqual(theme.user_mark.fg, draw_state.fixture.style(0, 0).fg);
+    try testing.expectEqual(themes.default.user_mark.fg, draw_state.fixture.style(0, 0).fg);
     try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(2, 0).bg);
     try testing.expect(!draw_state.fixture.style(2, 0).bold);
 
     // The reply starts after a separator row.
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "\u{25b6} pong"));
-    try testing.expectEqual(theme.assistant_mark.fg, draw_state.fixture.style(0, 2).fg);
+    try testing.expectEqual(themes.default.assistant_mark.fg, draw_state.fixture.style(0, 2).fg);
     try testing.expect(!draw_state.fixture.style(2, 2).bold);
 }
 
@@ -1511,7 +1538,7 @@ test "assistant text is plain and thinking is italic" {
     try draw_state.redraw();
 
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25b6} pong"));
-    try testing.expectEqual(theme.assistant_mark.fg, draw_state.fixture.style(0, 0).fg);
+    try testing.expectEqual(themes.default.assistant_mark.fg, draw_state.fixture.style(0, 0).fg);
     try testing.expect(!draw_state.fixture.style(2, 0).bold);
     try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(2, 0).bg);
     // the thinking item starts after a separator row
@@ -1535,9 +1562,9 @@ test "the calls of an open group take one row each, with a mark in the color of 
     try draw_state.redraw();
 
     // The group's row, then each call one gutter to the right.
-    try testing.expectEqual(theme.running.fg, draw_state.fixture.style(2, 1).fg);
-    try testing.expectEqual(theme.done.fg, draw_state.fixture.style(2, 2).fg);
-    try testing.expectEqual(theme.failed.fg, draw_state.fixture.style(2, 3).fg);
+    try testing.expectEqual(themes.default.running.fg, draw_state.fixture.style(2, 1).fg);
+    try testing.expectEqual(themes.default.done.fg, draw_state.fixture.style(2, 2).fg);
+    try testing.expectEqual(themes.default.failed.fg, draw_state.fixture.style(2, 3).fg);
     try testing.expect(draw_state.fixture.style(4, 2).bold);
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  \u{2713} read  b.txt"));
     try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, try draw_state.fixture.row(2, arena), " "), "2 lines"));
@@ -1778,8 +1805,8 @@ test "a queued prompt shows its first line behind a mark in the gutter, in the q
     var line: u16 = 0;
     while (!std.mem.startsWith(u8, try draw_state.fixture.row(line, arena), "\u{21b3} first ")) line += 1;
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(line + 1, arena), "\u{21b3} second "));
-    try testing.expectEqual(theme.queued.fg, draw_state.fixture.style(0, line + 1).fg);
-    try testing.expectEqual(theme.queued.fg, draw_state.fixture.style(2, line + 1).fg);
+    try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line + 1).fg);
+    try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(2, line + 1).fg);
 }
 
 test "the status rows show borders, the spinner and the footer" {
@@ -1799,8 +1826,8 @@ test "the status rows show borders, the spinner and the footer" {
     try testing.expectEqualStrings(try rule(arena, 40), try draw_state.fixture.row(8, arena));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(7, arena), "hi"));
     try testing.expectEqualStrings(try rule(arena, 40), try draw_state.fixture.row(6, arena));
-    try testing.expectEqual(theme.footer.fg, draw_state.fixture.style(0, 9).fg);
-    try testing.expectEqual(theme.editor_border.fg, draw_state.fixture.style(0, 8).fg);
+    try testing.expectEqual(themes.default.footer.fg, draw_state.fixture.style(0, 9).fg);
+    try testing.expectEqual(themes.default.editor_border.fg, draw_state.fixture.style(0, 8).fg);
 }
 
 test "prompt borders render segments over a rule with spinner frames" {
@@ -1828,8 +1855,8 @@ test "prompt borders render segments over a rule with spinner frames" {
         "─ * Working ──────────── esc interrupt ─",
         try draw_state.fixture.row(6, arena),
     );
-    try testing.expectEqual(theme.editor_border.fg, draw_state.fixture.style(4, 6).fg);
-    try testing.expectEqual(theme.role(.hint).fg, draw_state.fixture.style(26, 6).fg);
+    try testing.expectEqual(themes.default.editor_border.fg, draw_state.fixture.style(4, 6).fg);
+    try testing.expectEqual(themes.default.role(.hint).fg, draw_state.fixture.style(26, 6).fg);
     try testing.expectEqualStrings(
         try std.mem.concat(arena, u8, &.{ try rule(arena, 36), "[x]─" }),
         try draw_state.fixture.row(8, arena),
@@ -1938,9 +1965,9 @@ test "footer span uses its role style and segments show only their first line" {
     try draw_state.redraw();
 
     try testing.expectEqualStrings("left          $1 95%", try draw_state.fixture.row(9, arena));
-    try testing.expectEqual(theme.role(.err).fg, draw_state.fixture.style(19, 9).fg);
+    try testing.expectEqual(themes.default.role(.err).fg, draw_state.fixture.style(19, 9).fg);
     try testing.expect(draw_state.fixture.style(19, 9).bold);
-    try testing.expectEqual(theme.footer.fg, draw_state.fixture.style(15, 9).fg);
+    try testing.expectEqual(themes.default.footer.fg, draw_state.fixture.style(15, 9).fg);
 }
 
 test "a footer too narrow for its segments leaves out the last ones and cuts the first" {
@@ -2088,7 +2115,7 @@ test "a scrollbar at the right shows where the view is once the transcript is ta
     const rows = draw_state.view.viewport;
     try testing.expectEqualStrings(thumb, draw_state.fixture.win.readCell(19, rows - 1).?.char.grapheme);
     try testing.expect(!std.mem.eql(u8, thumb, draw_state.fixture.win.readCell(19, 0).?.char.grapheme));
-    try testing.expectEqual(theme.scrollbar.fg, draw_state.fixture.style(19, rows - 1).fg);
+    try testing.expectEqual(themes.default.scrollbar.fg, draw_state.fixture.style(19, rows - 1).fg);
 
     draw_state.view.scrollUp(100);
     try draw_state.redraw();
@@ -2709,4 +2736,52 @@ test "job rows sit above the editor with one empty row of padding and queued pro
     try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(0, job_row.?).fg);
     // One blank row sits above queued prompts.
     try testing.expectEqualStrings("", std.mem.trim(u8, try draw_state.fixture.row(queued_row.? - 1, arena), " "));
+}
+
+test "custom theme applies canvas bg/fg and colors chrome, transcript, selection, and dialogs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(12, 40);
+    defer draw_state.deinit();
+
+    var problem: []const u8 = "";
+    const parsed = try tui_options.read(
+        arena,
+        "{\"theme\":{\"roles\":{\"normal\":{\"fg\":\"#d8dee9\",\"bg\":\"#2e3440\"}," ++
+            "\"muted\":\"#4c566a\",\"accent\":\"#88c0d0\",\"error\":\"#bf616a\"}," ++
+            "\"ui\":{\"editor_border\":\"#5e81ac\",\"footer\":\"#81a1c1\"," ++
+            "\"selection\":{\"bg\":\"#434c5e\"}}}}",
+        &problem,
+    );
+    draw_state.view.setLook(.of(parsed));
+    draw_state.assistant("hello world");
+    draw_state.transcript.apply(.{ .notice = .{ .kind = .err, .text = try testing.allocator.dupe(u8, "boom") } });
+    draw_state.view.footer_rows = try footerRows(arena, &.{&.{"foot"}});
+    draw_state.view.selection = .{
+        .anchor = .{ .item = 0, .row = 0, .col = 0 },
+        .head = .{ .item = 0, .row = 0, .col = 4 },
+    };
+    try draw_state.redraw();
+
+    const bg: vaxis.Color = .{ .rgb = .{ 0x2e, 0x34, 0x40 } };
+    const fg: vaxis.Color = .{ .rgb = .{ 0xd8, 0xde, 0xe9 } };
+    const border: vaxis.Color = .{ .rgb = .{ 0x5e, 0x81, 0xac } };
+    const footer: vaxis.Color = .{ .rgb = .{ 0x81, 0xa1, 0xc1 } };
+    const err_fg: vaxis.Color = .{ .rgb = .{ 0xbf, 0x61, 0x6a } };
+    const sel_bg: vaxis.Color = .{ .rgb = .{ 0x43, 0x4c, 0x5e } };
+
+    // Canvas background and foreground apply to empty cells and plain text.
+    try testing.expectEqual(bg, draw_state.fixture.style(0, 5).bg);
+    try testing.expectEqual(fg, draw_state.fixture.style(8, 0).fg);
+    try testing.expectEqual(bg, draw_state.fixture.style(8, 0).bg);
+    // Selection applies custom bg without forcing reverse video.
+    try testing.expectEqual(sel_bg, draw_state.fixture.style(2, 0).bg);
+    try testing.expect(!draw_state.fixture.style(2, 0).reverse);
+    // Notice, editor border, and footer use the active theme, not themes.default.
+    try testing.expectEqual(err_fg, draw_state.fixture.style(2, 2).fg);
+    try testing.expectEqual(border, draw_state.fixture.style(0, 8).fg);
+    try testing.expectEqual(footer, draw_state.fixture.style(0, 11).fg);
 }

@@ -550,8 +550,8 @@ const Drawer = struct {
         }
         for (shown.items[first..@min(shown.items.len, first + room)]) |item| {
             const selected = item == state.selected;
-            const mark: vaxis.Style = if (selected) .{ .reverse = true } else .{};
-            const label_match: vaxis.Style = if (selected) .{ .reverse = true, .bold = true } else .{ .bold = true };
+            const mark: vaxis.Style = if (selected) self.theme.selected else .{};
+            const label_match: vaxis.Style = themes.merge(mark, self.theme.match);
             const entry = items[item];
             var segments: std.ArrayList(vaxis.Segment) = .empty;
             try segments.append(arena, .{ .text = if (selected) "› " else "  ", .style = self.theme.role(.accent) });
@@ -564,7 +564,7 @@ const Drawer = struct {
                     entry.detail,
                     filter,
                     self.theme.role(.muted),
-                    .{ .bold = true },
+                    themes.merge(self.theme.role(.muted), self.theme.match),
                 );
             }
             try rows.append(arena, .{
