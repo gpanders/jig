@@ -18,7 +18,7 @@ Place extensions in separate `.lua` modules and load them with `require`:
 require("tools.now")
 ```
 
-For `tools.now`, `require` searches for `tools/now.lua` and `tools/now/init.lua`. It checks `$XDG_DATA_HOME/jig/lua` (default: `~/.local/share/jig/lua`) before the configuration directory. To load a machine-local module only when present, test for it first:
+For `tools.now`, `require` searches for `tools/now.lua` and `tools/now/init.lua`. It checks `$XDG_DATA_HOME/jig/plugin` (default: `~/.local/share/jig/plugin`) before the configuration directory. To load a machine-local module only when present, test for it first:
 
 ```lua
 if package.searchpath("local", package.path) then
@@ -396,7 +396,7 @@ For Lua language server completion and type checking, add the installed `types` 
   "runtime.version": "Lua 5.5",
   "workspace.library": [
     "/home/you/.local/share/jig/types",
-    "/home/you/.local/share/jig/lua"
+    "/home/you/.local/share/jig/plugin"
   ]
 }
 ```

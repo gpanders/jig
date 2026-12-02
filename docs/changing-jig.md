@@ -8,7 +8,7 @@ Use this procedure to change a Jig configuration from a running session. It appl
 | --- | --- |
 | Configuration directory | `jig.paths.config` (default: `~/.config/jig`) |
 | Entry point | `init.lua` in the configuration directory |
-| Modules | `.lua` files in `$XDG_DATA_HOME/jig/lua` or the configuration directory, loaded with `require` |
+| Modules | `.lua` files in `$XDG_DATA_HOME/jig/plugin` or the configuration directory, loaded with `require` |
 | Lua API declarations | `types/jig.lua` and `types/tui.lua` beside the documentation directory |
 | Examples | `examples/` in the documentation directory |
 | Sessions | `jig.paths.sessions` |
