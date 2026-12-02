@@ -371,7 +371,7 @@ pub fn metadata(self: *Session) tools.Context.Metadata {
 }
 
 /// The metadata of the session's hooks and calls with `model`.
-fn metadataWith(self: *const Session, model: ?Core.Writer) tools.Context.Metadata {
+pub fn metadataWith(self: *const Session, model: ?Core.Writer) tools.Context.Metadata {
     var run: tools.Context.Metadata = .{
         .session = if (self.core.recorded()) self.core.id else null,
         .cwd = self.place.cwd,

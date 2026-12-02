@@ -2616,6 +2616,7 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     for (agent.hook_prompts.items()) |prompt| gpa.free(prompt);
     self.send(agent.end.?);
     self.clients.endSubscriptions(agent.id);
+    if (self.core.on_agent_end) |cb| cb.call(cb.ctx, agent.id);
     self.tree.remove(agent);
     if (self.core.jobs) |jobs| jobs.stopFor(agent.id);
     assert(agent.activity_text == null);

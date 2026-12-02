@@ -128,8 +128,10 @@ pub const Host = struct {
     /// Optional monotonic clock override in nanoseconds for timers (used by tests).
     timer_now_ns: ?*const std.atomic.Value(i64) = null,
     timers_lock: Io.Mutex = .init,
+    timers_idle: Io.Condition = .init,
     timers: std.ArrayList(Timer) = .empty,
     next_timer_id: u32 = 1,
+    running_timers: u32 = 0,
     timers_stopping: bool = false,
     /// Hash of the last UI option function error, or 0 after all functions succeed.
     const Running = struct {
@@ -151,9 +153,18 @@ pub const Host = struct {
         due: Io.Timestamp,
         /// Repeat interval in nanoseconds for `jig.every`, or null for one-shot.
         interval_ns: ?i96,
+        /// Agent ID for `ctx.after`, or null for agent-less `jig.after`/`jig.every`.
+        agent_id: ?[]u8 = null,
         state: Phase = .armed,
 
-        const Phase = enum { armed, running, canceled };
+        const Phase = enum {
+            armed,
+            running,
+            /// Canceled while armed; swept on the actor thread.
+            canceled,
+            /// Canceled while running; cleaned up when the posted tick finishes.
+            canceling,
+        };
     };
 
     const CustomAction = struct {
@@ -325,6 +336,11 @@ pub const Host = struct {
             arena: Allocator,
             status: *ui_status.Status,
         ) Allocator.Error!void = null,
+        agent_metadata: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+        ) Allocator.Error!?tools.Context.Metadata = null,
 
         pub const Current = struct {
             /// `provider/name`, empty when no model is usable. Lives as long as the core.
@@ -356,6 +372,7 @@ pub const Host = struct {
                 .open_dialog = runOpenDialog,
                 .close_dialog = closeDialog,
                 .fill_usage = fillUsage,
+                .agent_metadata = getAgentMetadata,
             };
         }
 
@@ -429,6 +446,14 @@ pub const Host = struct {
         fn fillUsage(ctx: *anyopaque, arena: Allocator, status: *ui_status.Status) Allocator.Error!void {
             return coreOf(ctx).fillUsage(arena, status);
         }
+
+        fn getAgentMetadata(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+        ) Allocator.Error!?tools.Context.Metadata {
+            return coreOf(ctx).agentMetadata(arena, agent);
+        }
     };
 
     const Wait = struct {
@@ -485,15 +510,63 @@ pub const Host = struct {
         self.builder = null;
     }
 
-    pub fn destroy(self: *Host) void {
+    /// Stops all pending and in-flight timers and waits until active timer
+    /// callbacks finish. Safe to call before detaching `core`.
+    pub fn stopTimers(self: *Host) void {
         {
             self.timers_lock.lockUncancelable(self.io);
             defer self.timers_lock.unlock(self.io);
             self.timers_stopping = true;
         }
+        self.stopPosted(.timer);
+        self.lua_actor.wake();
+        self.timers_lock.lockUncancelable(self.io);
+        defer self.timers_lock.unlock(self.io);
+        while (self.running_timers > 0) {
+            self.timers_idle.waitUncancelable(self.io, &self.timers_lock);
+        }
+    }
+
+    /// Cancels all timers bound to `agent_id`. Safe to call from any task.
+    pub fn cancelAgentTimers(self: *Host, agent_id: []const u8) void {
+        var matched = false;
+        {
+            self.timers_lock.lockUncancelable(self.io);
+            defer self.timers_lock.unlock(self.io);
+            for (self.timers.items) |*timer| {
+                const owner = timer.agent_id orelse continue;
+                if (!std.mem.eql(u8, owner, agent_id)) continue;
+                switch (timer.state) {
+                    .armed => {
+                        timer.state = .canceled;
+                        matched = true;
+                    },
+                    .running => timer.state = .canceling,
+                    .canceled, .canceling => {},
+                }
+            }
+        }
+        if (matched) self.lua_actor.wake();
+    }
+
+    /// Callback for `Core.on_agent_end` to cancel timers when an agent ends.
+    pub fn agentEndCallback(self: *Host) Core.AgentEnded {
+        return .{ .ctx = self, .call = onAgentEnd };
+    }
+
+    fn onAgentEnd(ctx: *anyopaque, agent_id: []const u8) void {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        self.cancelAgentTimers(agent_id);
+    }
+
+    pub fn destroy(self: *Host) void {
+        self.stopTimers();
         self.stopPosted(null);
         self.lua_actor.deinit();
         self.stage = .ending;
+        for (self.timers.items) |timer| {
+            if (timer.agent_id) |id| self.gpa.free(id);
+        }
         self.timers.deinit(self.gpa);
         var waits = self.waits.valueIterator();
         while (waits.next()) |wait| if (wait.reason) |reason| self.gpa.free(reason);
@@ -1656,6 +1729,7 @@ pub const Host = struct {
                 while (i < self.timers.items.len and count < refs.len) {
                     if (self.timers.items[i].state == .canceled) {
                         const removed = self.timers.swapRemove(i);
+                        if (removed.agent_id) |owner| self.gpa.free(owner);
                         if (removed.function != c.LUA_NOREF) {
                             refs[count] = removed.function;
                             count += 1;
@@ -1694,7 +1768,7 @@ pub const Host = struct {
         const self: *Host = @ptrCast(@alignCast(ctx));
         self.sweepCanceledTimers(self.vm.state);
         const now = self.timerNow();
-        const Due = struct { id: u32, function: i32 };
+        const Due = struct { id: u32, function: i32, agent_id: ?[]const u8 };
         var batch: [32]Due = undefined;
         while (true) {
             var count: usize = 0;
@@ -1707,22 +1781,36 @@ pub const Host = struct {
                     if (timer.state != .armed) continue;
                     if (timer.due.nanoseconds > now.nanoseconds) continue;
                     timer.state = .running;
-                    batch[count] = .{ .id = timer.id, .function = timer.function };
+                    self.running_timers += 1;
+                    batch[count] = .{ .id = timer.id, .function = timer.function, .agent_id = timer.agent_id };
                     count += 1;
                 }
             }
-            for (batch[0..count]) |due| self.postTimer(due.id, due.function);
+            for (batch[0..count]) |due| self.postTimer(due.id, due.function, due.agent_id);
             if (count < batch.len) break;
         }
     }
 
-    fn postTimer(self: *Host, id: u32, function: i32) void {
+    fn postTimer(self: *Host, id: u32, function: i32, agent_id: ?[]const u8) void {
         const posted = Posted.create(self, .hook, null, null) catch {
             self.showLine(.err, "out of memory");
             self.finishTimer(id);
             return;
         };
-        posted.run = .{ .timer = .{ .host = self, .id = id, .function = function } };
+        const arena = posted.work.scratch.allocator();
+        const copied_agent: ?[]const u8 = if (agent_id) |owner| arena.dupe(u8, owner) catch {
+            posted.destroy();
+            self.showLine(.err, "out of memory");
+            self.finishTimer(id);
+            return;
+        } else null;
+        posted.run = .{ .timer = .{
+            .host = self,
+            .id = id,
+            .function = function,
+            .agent_id = copied_agent,
+            .arena = arena,
+        } };
         self.post(posted, TimerRun, &posted.run.timer);
     }
 
@@ -1731,6 +1819,9 @@ pub const Host = struct {
         {
             self.timers_lock.lockUncancelable(self.io);
             defer self.timers_lock.unlock(self.io);
+            assert(self.running_timers > 0);
+            self.running_timers -= 1;
+            if (self.running_timers == 0) self.timers_idle.broadcast(self.io);
             for (self.timers.items, 0..) |*timer, idx| {
                 if (timer.id != id) continue;
                 if (timer.state == .running and !self.timers_stopping) {
@@ -1741,6 +1832,7 @@ pub const Host = struct {
                     }
                 }
                 unref = timer.function;
+                if (timer.agent_id) |owner| self.gpa.free(owner);
                 _ = self.timers.swapRemove(idx);
                 break;
             }
@@ -2600,6 +2692,11 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     if (run.agent) |agent| {
         pushAgent(state, agent, run);
         c.lua_setfield(state, -2, "agent");
+
+        c.lua_pushlightuserdata(state, @constCast(host));
+        lua.pushString(state, agent_id);
+        c.lua_pushcclosure(state, ctxAfter, 2);
+        c.lua_setfield(state, -2, "after");
     }
 
     if (run.model) |model| {
@@ -3827,12 +3924,18 @@ const TimerRun = struct {
     host: *Host,
     id: u32,
     function: i32,
+    agent_id: ?[]const u8 = null,
+    arena: Allocator,
 
     fn start(ctx: *anyopaque, state: State) ?u16 {
         const self: *TimerRun = @ptrCast(@alignCast(ctx));
         if (!self.host.isTimerRunning(self.id)) return null;
+        const meta: tools.Context.Metadata = if (self.agent_id) |owner| blk: {
+            const get = self.host.core.agent_metadata orelse return null;
+            break :blk (get(self.host.core.ctx, self.arena, owner) catch outOfMemory(state)) orelse return null;
+        } else .{};
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
-        pushBase(state, self.host, .{}, 0);
+        pushBase(state, self.host, meta, 0);
         return 1;
     }
 
@@ -3840,16 +3943,22 @@ const TimerRun = struct {
 };
 
 fn after(state_or_null: ?State) callconv(.c) c_int {
-    return createTimer(state_or_null.?, false);
+    return createTimer(state_or_null.?, false, null);
 }
 
 fn every(state_or_null: ?State) callconv(.c) c_int {
-    return createTimer(state_or_null.?, true);
+    return createTimer(state_or_null.?, true, null);
 }
 
-fn createTimer(state: State, repeating: bool) c_int {
+fn ctxAfter(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const owner = lua.string(state, c.lua_upvalueindex(2)).?;
+    return createTimer(state, false, owner);
+}
+
+fn createTimer(state: State, repeating: bool, owner_agent: ?[]const u8) c_int {
     const host = Host.of(state);
-    const who = if (repeating) "jig.every" else "jig.after";
+    const who = if (owner_agent != null) "ctx.after" else if (repeating) "jig.every" else "jig.after";
     if (c.lua_type(state, 1) != c.LUA_TNUMBER) {
         lua.raise(state, "{s}: seconds must be a number", .{who});
     }
@@ -3869,6 +3978,10 @@ fn createTimer(state: State, repeating: bool) c_int {
     const interval_ns: ?i96 = if (repeating) @max(delay_ns, 1) else null;
 
     host.sweepCanceledTimers(state);
+    const owned_agent: ?[]u8 = if (owner_agent) |owner|
+        host.gpa.dupe(u8, owner) catch outOfMemory(state)
+    else
+        null;
     c.lua_pushvalue(state, 2);
     const ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
 
@@ -3878,7 +3991,7 @@ fn createTimer(state: State, repeating: bool) c_int {
         if (host.timers_stopping) break :blk .{ .ok = 0 };
         var active_count: u32 = 0;
         for (host.timers.items) |timer| {
-            if (timer.state != .canceled) active_count += 1;
+            if (timer.state == .armed or timer.state == .running) active_count += 1;
         }
         if (active_count >= max_timers) break :blk .too_many;
         const assigned = host.next_timer_id;
@@ -3888,19 +4001,25 @@ fn createTimer(state: State, repeating: bool) c_int {
             .function = ref,
             .due = host.timerNow().addDuration(.{ .nanoseconds = delay_ns }),
             .interval_ns = interval_ns,
+            .agent_id = owned_agent,
         }) catch break :blk .oom;
         break :blk .{ .ok = assigned };
     };
     const id = switch (outcome) {
         .ok => |assigned| blk: {
-            if (assigned == 0) c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
+            if (assigned == 0) {
+                if (owned_agent) |owner| host.gpa.free(owner);
+                c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
+            }
             break :blk assigned;
         },
         .too_many => {
+            if (owned_agent) |owner| host.gpa.free(owner);
             c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
             lua.raise(state, "{s}: too many timers (limit {d})", .{ who, max_timers });
         },
         .oom => {
+            if (owned_agent) |owner| host.gpa.free(owner);
             c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
             outOfMemory(state);
         },
@@ -3948,10 +4067,11 @@ fn timerCancel(state_or_null: ?State) callconv(.c) c_int {
             switch (timer.state) {
                 .armed => {
                     unref = timer.function;
+                    if (timer.agent_id) |owner| host.gpa.free(owner);
                     _ = host.timers.swapRemove(idx);
                 },
-                .running => timer.state = .canceled,
-                .canceled => {},
+                .running => timer.state = .canceling,
+                .canceled, .canceling => {},
             }
             break;
         }
@@ -11327,5 +11447,102 @@ test "timers reject bad arguments, enforce the active cap, and stop on host dest
         \\handles[1]:cancel()
         \\local replacement = jig.after(3600, function() end)
         \\assert(replacement ~= nil)
+    );
+}
+
+test "ctx.after is absent without an agent and delivers agent context when bound" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+    t.host.timer_now_ns = &timer_clock;
+
+    var waiter: TestNoticeWaiter = .{};
+    t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+
+    const FakeAgents = struct {
+        alive_a: std.atomic.Value(bool) = .init(true),
+        alive_b: std.atomic.Value(bool) = .init(true),
+        def: agents.Definition = .{ .name = "default", .description = "root" },
+
+        const Self = @This();
+
+        fn metadata(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            if (std.mem.eql(u8, id, "sess-a")) {
+                if (!self.alive_a.load(.acquire)) return null;
+                return .{
+                    .session = try arena.dupe(u8, "sess-a"),
+                    .cwd = try arena.dupe(u8, "/work/a"),
+                    .agent = &self.def,
+                    .agent_id = try arena.dupe(u8, "sess-a"),
+                    .model = try arena.dupe(u8, "fake/model-a"),
+                };
+            }
+            if (std.mem.eql(u8, id, "sess-b")) {
+                if (!self.alive_b.load(.acquire)) return null;
+                return .{
+                    .session = try arena.dupe(u8, "sess-b"),
+                    .cwd = try arena.dupe(u8, "/work/b"),
+                    .agent = &self.def,
+                    .agent_id = try arena.dupe(u8, "sess-b"),
+                    .model = try arena.dupe(u8, "fake/model-b"),
+                };
+            }
+            return null;
+        }
+    };
+    var fake: FakeAgents = .{};
+    t.host.core = .{ .ctx = &fake, .agent_metadata = FakeAgents.metadata };
+
+    try t.loadClean(
+        \\ui_has_after = "unset"
+        \\jig_after_has_ctx_after = "unset"
+        \\seen = {}
+        \\jig.on("ui_attach", function(ctx)
+        \\  ui_has_after = ctx.after ~= nil
+        \\end)
+        \\jig.after(1, function(ctx)
+        \\  jig_after_has_ctx_after = ctx.after ~= nil
+        \\  jig.notify("plain")
+        \\end)
+        \\jig.on("run_end", function(ctx)
+        \\  assert(type(ctx.after) == "function")
+        \\  local id = ctx.agent.id
+        \\  ctx.after(10, function(tctx)
+        \\    seen[id] = {
+        \\      agent_id = tctx.agent and tctx.agent.id,
+        \\      cwd = tctx.cwd,
+        \\      model = tctx.model,
+        \\      has_after = type(tctx.after) == "function",
+        \\    }
+        \\    jig.notify("bound:" .. id)
+        \\  end)
+        \\end)
+    );
+
+    _ = try t.uiOptions();
+    const made = t.builder.registry();
+    made.runEnd(.{ .session = "sess-a", .cwd = "/work/a", .agent = &fake.def, .agent_id = "sess-a" }, t.host.sink);
+    made.runEnd(.{ .session = "sess-b", .cwd = "/work/b", .agent = &fake.def, .agent_id = "sess-b" }, t.host.sink);
+
+    // End sess-b before its timer is due.
+    fake.alive_b.store(false, .release);
+    t.host.cancelAgentTimers("sess-b");
+
+    timer_clock.store(1_000_000_000 + 20 * std.time.ns_per_s, .release);
+    t.host.lua_actor.wake();
+    try waiter.waitInfos(2);
+
+    try t.loadClean(
+        \\assert(ui_has_after == false)
+        \\assert(jig_after_has_ctx_after == false)
+        \\assert(seen["sess-a"] ~= nil)
+        \\assert(seen["sess-a"].agent_id == "sess-a")
+        \\assert(seen["sess-a"].cwd == "/work/a")
+        \\assert(seen["sess-a"].model == "fake/model-a")
+        \\assert(seen["sess-a"].has_after == true)
+        \\assert(seen["sess-b"] == nil)
     );
 }

@@ -139,6 +139,12 @@ pub const Core = struct {
     confirms: Pending(u32, dialogs.Answer) = .{},
     loop_task: ?std.Io.Future(void) = null,
     loop_running: std.atomic.Value(bool) = .init(false),
+    on_agent_end: ?AgentEnded = null,
+
+    pub const AgentEnded = struct {
+        ctx: *anyopaque,
+        call: *const fn (ctx: *anyopaque, agent: []const u8) void,
+    };
 
     pub const Wake = struct {
         /// The agent that gets `event`, or null for the root agent. Owned by
@@ -821,6 +827,34 @@ pub const Core = struct {
             .entry = &self.models[selected.model],
             .name = self.full_names[selected.model],
             .selection = selected,
+        };
+    }
+
+    /// Returns a snapshot of `agent`'s callback metadata allocated in `arena`,
+    /// or null when `agent` is not active in this core. Callable from any task.
+    pub fn agentMetadata(
+        self: *Core,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+    ) std.mem.Allocator.Error!?tools.Context.Metadata {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return null;
+        const selected = session.selection;
+        const model: ?Writer = if (selected.isNone()) null else .{
+            .entry = &self.models[selected.model],
+            .name = self.full_names[selected.model],
+            .level = selected.level,
+        };
+        const raw = session.metadataWith(model);
+        return .{
+            .session = if (raw.session) |s| try arena.dupe(u8, s) else null,
+            .cwd = if (raw.cwd) |cwd| try arena.dupe(u8, cwd) else null,
+            .agent = raw.agent,
+            .agent_id = if (raw.agent_id) |id| try arena.dupe(u8, id) else null,
+            .parent = if (raw.parent) |p| try arena.dupe(u8, p) else null,
+            .model = if (raw.model) |m| try arena.dupe(u8, m) else null,
+            .thinking = raw.thinking,
         };
     }
 

@@ -2141,6 +2141,8 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     };
     // Lua finalizers can still run when the host ends, after the core.
     defer if (options.host) |host| {
+        core.on_agent_end = null;
+        host.stopTimers();
         host.sink = null;
         host.abort = null;
         host.core = .{};
@@ -2155,6 +2157,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         host.abort = &core.root.abort;
         host.core = .from(core);
         host.jobs = &jobs;
+        core.on_agent_end = host.agentEndCallback();
     }
 
     var in_buffer: [4096]u8 = undefined;

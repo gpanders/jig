@@ -25,6 +25,7 @@ jig = {}
 ---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
 ---@field interrupt fun(options?: jig.InterruptOptions): boolean Stops or redirects this context's agent (or the root agent outside a run). Returns false if the core loop is not running or on allocation failure.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
+---@field after? fun(seconds: number, fn: fun(ctx: jig.Context)): jig.Timer Schedules `fn(ctx)` once after `seconds` with a context for this agent. Present only when `ctx.agent` is set. Canceled automatically when the agent ends.
 ---@field emit fun(namespace: string, name: string, event?: table): table Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`.
 
 ---@alias jig.JobStatus "running"|"exited"|"signal"|"completed"|"failed"|"stopped"
