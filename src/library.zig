@@ -428,6 +428,8 @@ fn byName(_: void, a: Entry, b: Entry) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
+const fs_list_max = 65_536;
+
 fn fsList(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -446,6 +448,10 @@ fn fsList(state_or_null: ?State) callconv(.c) c_int {
             read_err = err;
             break;
         } orelse break;
+        if (entries.items.len >= fs_list_max) {
+            read_err = error.TooManyEntries;
+            break;
+        }
         const name = arena.dupe(u8, next.name) catch |err| {
             read_err = err;
             break;
@@ -458,6 +464,12 @@ fn fsList(state_or_null: ?State) callconv(.c) c_int {
     dir.close(host.io);
     if (read_err) |err| {
         if (err == error.OutOfMemory) outOfMemory(state);
+        if (err == error.TooManyEntries) {
+            c.lua_pushnil(state);
+            const message = arena.print("{s}: too many directory entries", .{path}) catch outOfMemory(state);
+            lua.pushString(state, message);
+            return 2;
+        }
         return fail(state, path, err);
     }
     std.sort.heap(Entry, entries.items, {}, byName);

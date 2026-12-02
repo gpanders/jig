@@ -9,7 +9,11 @@ const FileCache = @This();
 
 gpa: Allocator,
 mutex: Io.Mutex = .init,
-entries: std.StringHashMapUnmanaged(Entry) = .empty,
+entries: std.array_hash_map.String(Entry) = .empty,
+total_bytes: usize = 0,
+
+const entries_max = 256;
+const bytes_max = 16 * 1024 * 1024;
 
 pub const Entry = struct {
     stat: Io.File.Stat,
@@ -76,6 +80,9 @@ pub fn get(
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
+    if (opened.bytes.len > bytes_max) {
+        return .{ .stat = opened.stat, .real = real, .bytes = opened.bytes };
+    }
     const owned_real = try self.gpa.dupeSentinel(u8, real, 0);
     errdefer self.gpa.free(owned_real);
     const owned_bytes = try self.gpa.dupe(u8, opened.bytes);
@@ -83,17 +90,33 @@ pub fn get(
 
     self.mutex.lockUncancelable(io);
     defer self.mutex.unlock(io);
-    const slot = try self.entries.getOrPut(self.gpa, path);
-    if (slot.found_existing) {
-        self.gpa.free(slot.value_ptr.real);
-        self.gpa.free(slot.value_ptr.bytes);
+    if (self.entries.getPtr(path)) |known| {
+        self.total_bytes -= known.bytes.len;
+        self.gpa.free(known.real);
+        self.gpa.free(known.bytes);
+        known.* = .{ .stat = opened.stat, .real = owned_real, .bytes = owned_bytes };
+        self.total_bytes += owned_bytes.len;
     } else {
-        slot.key_ptr.* = self.gpa.dupe(u8, path) catch |err| {
-            self.entries.removeByPtr(slot.key_ptr);
-            return err;
-        };
+        while (self.entries.count() >= entries_max or
+            (self.entries.count() > 0 and self.total_bytes + owned_bytes.len > bytes_max))
+        {
+            const oldest_key = self.entries.keys()[0];
+            const oldest_val = self.entries.values()[0];
+            self.total_bytes -= oldest_val.bytes.len;
+            self.gpa.free(oldest_val.real);
+            self.gpa.free(oldest_val.bytes);
+            self.entries.orderedRemoveAt(0);
+            self.gpa.free(oldest_key);
+        }
+        const owned_key = try self.gpa.dupe(u8, path);
+        errdefer self.gpa.free(owned_key);
+        try self.entries.put(self.gpa, owned_key, .{
+            .stat = opened.stat,
+            .real = owned_real,
+            .bytes = owned_bytes,
+        });
+        self.total_bytes += owned_bytes.len;
     }
-    slot.value_ptr.* = .{ .stat = opened.stat, .real = owned_real, .bytes = owned_bytes };
     return .{ .stat = opened.stat, .real = real, .bytes = opened.bytes };
 }
 

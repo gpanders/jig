@@ -155,12 +155,15 @@ fn expandTabs(arena: Allocator, text: []const u8, sources: bool) Allocator.Error
 }
 
 /// Parses blocks from lines slicing into `buffer`.
+const block_depth_max: u8 = 64;
+
 const Parser = struct {
     arena: Allocator,
     buffer: []const u8,
     /// Maps `buffer` bytes back to the input when `buffer` was tab-expanded.
     map: ?[]const Piece = null,
     sources: bool,
+    depth: u8 = 0,
     nodes: std.ArrayList(Node) = .empty,
 
     fn builder(self: *const Parser) Builder {
@@ -473,7 +476,7 @@ fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(us
             index += 1;
             continue;
         }
-        if (startsQuote(line)) {
+        if (p.depth < block_depth_max and startsQuote(line)) {
             var inner: std.ArrayList([]const u8) = .empty;
             var end = index;
             var lazy_ok = false;
@@ -490,7 +493,11 @@ fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(us
                     try inner.append(arena, quoted);
                 } else break;
             }
-            const parsed = try parseBlocks(p, inner.items, null);
+            p.depth += 1;
+            const parsed = blk: {
+                defer p.depth -= 1;
+                break :blk try parseBlocks(p, inner.items, null);
+            };
             const outer: Span = .{ .start = line_start, .end = p.lineEnd(lines[end - 1]) };
             if (parsed.extent) |found| try p.node(outer, found);
             try blocks.append(arena, .{ .quote = parsed.blocks });
@@ -498,13 +505,17 @@ fn parseBlocks(p: *Parser, lines: []const []const u8, starts: ?*std.ArrayList(us
             index = end;
             continue;
         }
-        if (listMarker(line)) |first| {
-            const list = try parseList(p, lines, index, first);
+        if (p.depth < block_depth_max) if (listMarker(line)) |first| {
+            p.depth += 1;
+            const list = blk: {
+                defer p.depth -= 1;
+                break :blk try parseList(p, lines, index, first);
+            };
             try blocks.append(arena, .{ .list = list.list });
             extent = join(extent, list.extent);
             index = list.end;
             continue;
-        }
+        };
         if (index + 1 < lines.len and std.mem.findScalar(u8, line, '|') != null) {
             if (try parseTable(p, lines, index)) |table| {
                 try blocks.append(arena, .{ .table = table.table });

@@ -415,9 +415,13 @@ const DynamicLanguages = if (enabled) struct {
         return self.runQuery(arena, grammar.language, grammar.compiled, code);
     }
 
+    const entries_max = 128;
+    var uncached_missing: Entry = .missing;
+
     fn getOrLoad(self: *DynamicLanguages, canonical: []const u8) Allocator.Error!*Entry {
         if (self.entries.getPtr(canonical)) |existing| return existing;
         const loaded = try self.loadFromDirs(canonical);
+        if (loaded == .missing and self.entries.count() >= entries_max) return &uncached_missing;
         const key = try self.gpa.dupe(u8, canonical);
         errdefer self.gpa.free(key);
         try self.entries.put(self.gpa, key, loaded);

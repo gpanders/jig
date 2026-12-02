@@ -15,9 +15,11 @@ pub fn unknown(
     const known = try parse(arena, defaults) orelse return &.{};
     const given = try parse(arena, options) orelse return &.{};
     var paths: std.ArrayList([]const u8) = .empty;
-    try walk(arena, known, given, "", maps, &paths);
+    try walk(arena, known, given, "", maps, &paths, 0);
     return paths.items;
 }
+
+const walk_depth_max: u8 = 32;
 
 fn parse(arena: std.mem.Allocator, json: []const u8) error{OutOfMemory}!?std.json.Value {
     return std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{}) catch |err| switch (err) {
@@ -40,7 +42,9 @@ fn walk(
     path: []const u8,
     maps: []const []const u8,
     paths: *std.ArrayList([]const u8),
+    depth: u8,
 ) error{OutOfMemory}!void {
+    if (depth >= walk_depth_max) return;
     if (known != .object or given != .object or (path.len > 0 and known.object.count() == 0)) return;
     if (path.len > 0 and isMap(maps, path)) {
         var sample_iter = known.object.iterator();
@@ -48,7 +52,7 @@ fn walk(
         var entries = given.object.iterator();
         while (entries.next()) |entry| {
             const at = try arena.print("{s}.{s}", .{ path, entry.key_ptr.* });
-            try walk(arena, sample, entry.value_ptr.*, at, maps, paths);
+            try walk(arena, sample, entry.value_ptr.*, at, maps, paths, depth + 1);
         }
         return;
     }
@@ -60,7 +64,7 @@ fn walk(
         else
             try arena.print("{s}.{s}", .{ path, key });
         if (known.object.get(key)) |inner| {
-            try walk(arena, inner, field.value_ptr.*, at, maps, paths);
+            try walk(arena, inner, field.value_ptr.*, at, maps, paths, depth + 1);
         } else {
             try paths.append(arena, at);
         }
