@@ -406,10 +406,10 @@ fn sendNotice(self: *const Session, kind: Notice.Kind, text: []const u8) void {
     self.send(.{ .notice = .{ .kind = kind, .text = copy } });
 }
 
-/// Tells the user, or keeps the problem of a subagent for its result.
+/// Tells the user. A subagent also keeps an error for its result.
 pub fn notify(self: *Session, kind: Notice.Kind, text: []const u8) void {
-    if (self.isRoot()) return self.sendNotice(kind, text);
-    if (kind != .err) return;
+    self.sendNotice(kind, text);
+    if (self.isRoot() or kind != .err) return;
     self.problem.clearRetainingCapacity();
     // ziglint-ignore: Z026
     self.problem.appendSlice(self.core.gpa, text) catch {};
@@ -742,7 +742,7 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
             self.recordUsage(ctx.now.entry, ctx.now.name, usage);
         },
         .drop_shown => if (ctx.stream) |*stream| self.dropShown(stream),
-        .discard_stream => if (self.isRoot()) if (ctx.stream) |*stream| {
+        .discard_stream => if (ctx.stream) |*stream| {
             if (stream.text.items.len > 0 or stream.thinking.items.len > 0) {
                 self.send(.{ .stream_discard = .{
                     .text = stream.text.items.len,

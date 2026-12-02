@@ -7985,6 +7985,46 @@ test "a subscriber to a subagent gets its actions, and its interrupt ends the su
     } }));
     try sub.waitForRunEnds(1);
     try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+    try sub.waitFor(.notice, 1);
+    try testing.expectEqual(0, harness.log.count(.notice));
+}
+
+test "a subagent's retry discards its streamed text for its subscribers only" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var gate: std.Io.Event = .unset;
+    var sub: EventLog = .{};
+    defer sub.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"half"}, .gate = &gate, .fail = error.Http, .retryable = true, .prompt = "p" },
+        .{ .text = &.{"whole"}, .prompt = "p" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer gate.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+    const id = try arena.print("{s}/1", .{harness.core.id});
+    try harness.sendFrom(sub.sink(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try sub.waitFor(.replay_end, 1);
+    gate.set(testing.io);
+    try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+    try sub.waitFor(.stream_discard, 1);
+    try testing.expectEqualStrings("halfwhole", try sub.text(arena));
+    try testing.expectEqual(0, harness.log.count(.stream_discard));
 }
 
 test "a subagent with the agent tool starts a subagent above the depth limit" {

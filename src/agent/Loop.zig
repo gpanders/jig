@@ -297,6 +297,19 @@ const Clients = struct {
         const audience: Audience = if (forAgent(message))
             .{ .transcript = .{ .agent = agent, .root = root } }
         else if (forTree(message)) .tree else .uis;
+        self.sendOrKeep(gpa, audience, message);
+    }
+
+    /// Sends `message` to the subscribers of `agent` only.
+    fn sendToAgent(self: *Clients, gpa: Allocator, agent: []const u8, message: protocol.Message) void {
+        if (self.only) |peer| {
+            const filtered = self.filterForPeer(gpa, peer, message);
+            return peer.send(filtered, self.budget);
+        }
+        self.sendOrKeep(gpa, .{ .transcript = .{ .agent = agent } }, message);
+    }
+
+    fn sendOrKeep(self: *Clients, gpa: Allocator, audience: Audience, message: protocol.Message) void {
         if (self.sendAll(gpa, audience, message)) return;
         switch (message) {
             .notice => |notice| self.keepUnseen(gpa, notice),
@@ -1389,6 +1402,7 @@ fn received(self: *Loop, agent: *Node, message: protocol.Message) void {
     if (message == .tool_call) self.calls.addPending(self.core.gpa, message.tool_call.id, agent);
     const shown = reachesUis(agent, message);
     if (shown) self.observe(message);
+    if (message == .notice) return self.clients.sendToAgent(self.core.gpa, agent.id, message);
     const root = self.rootAgent();
     self.clients.send(self.core.gpa, agent.id, if (shown and agent != root) root.id else null, message);
 }
@@ -1401,6 +1415,10 @@ fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
         .reply_start => |reply| streaming.time = reply.time,
         .thinking_delta => |delta| streaming.thinking.appendSlice(gpa, delta) catch return,
         .text_delta => |delta| streaming.text.appendSlice(gpa, delta) catch return,
+        .stream_discard => |discard| {
+            streaming.text.shrinkRetainingCapacity(streaming.text.items.len -| discard.text);
+            streaming.thinking.shrinkRetainingCapacity(streaming.thinking.items.len -| discard.thinking);
+        },
         .tool_call => |call| {
             if (call.parent != null) return;
             const copy: protocol.Message = .{ .tool_call = wire.own(@TypeOf(call), gpa, call) catch return };
@@ -1418,7 +1436,7 @@ fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
 fn reachesUis(agent: *const Node, kind: std.meta.Tag(protocol.Message)) bool {
     if (agent.parent == null) return true;
     return switch (kind) {
-        .reply_start, .text_delta, .thinking_delta, .user_message => false,
+        .reply_start, .text_delta, .thinking_delta, .stream_discard, .user_message => false,
         else => true,
     };
 }

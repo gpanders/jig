@@ -465,6 +465,8 @@ pub const Message = union(enum) {
         time: i64,
         elapsed_ms: ?u64 = null,
     },
+    /// A line for the user. An agent's notice goes to its subscribers. A
+    /// notice of the core goes to every UI.
     notice: Notice,
     /// Conversation history was compacted.
     compaction: Compaction,
