@@ -218,6 +218,8 @@ pub const Core = struct {
         actions_changed,
         /// Extensions published values.
         published,
+        /// Resumes an interrupted or paused run after startup finishes.
+        resume_run,
         /// The `run_start` hooks of this agent's run ran.
         started: *Loop.Node,
         /// The `before_run_end` hooks of the agent's run ran and gave these
@@ -465,6 +467,9 @@ pub const Core = struct {
     pub const Restart = struct {
         ctx: *anyopaque,
         run: *const fn (ctx: *anyopaque, session_id: []const u8, model: ?[]const u8, level: models.Level) anyerror,
+        /// Stops reading client input before a latched restart broadcasts
+        /// `restarting` and execs.
+        pause: ?*const fn (ctx: *anyopaque) void = null,
         /// Called instead of `run` when the restart does not happen.
         cancel: *const fn (ctx: *anyopaque) void,
     };
@@ -1483,7 +1488,7 @@ pub const Core = struct {
                 self.gpa.free(req.agent);
                 req.cause.deinit(self.gpa);
             },
-            .done, .run, .batch, .end, .actions_changed, .published, .started => {},
+            .done, .run, .batch, .end, .actions_changed, .published, .resume_run, .started => {},
             .spawn => |spawned| {
                 spawned.outcome = .stopping;
                 spawned.answered.set(self.io);
@@ -1770,6 +1775,12 @@ pub const Core = struct {
         // A provider detail can hold server text that is not UTF-8, or end inside a code point.
         const copy = self.gpa.print("{f}", .{std.unicode.fmtUtf8(text)}) catch return;
         self.send(.{ .notice = .{ .kind = kind, .text = copy } });
+    }
+
+    /// Resumes an interrupted or paused run after startup completes.
+    pub fn resumeRun(self: *Core) void {
+        // ziglint-ignore: Z026
+        self.events.put(self.io, .resume_run) catch {};
     }
 
     /// Shows the output of a running call, on any task. The tool never waits
@@ -5353,7 +5364,15 @@ const FailingRestart = struct {
     }
 };
 
-test "restart while busy returns busy without interrupting the prompt" {
+fn journalResumeRun(journal: *Journal) !bool {
+    const bytes = try journal.snapshot(testing.allocator);
+    defer testing.allocator.free(bytes);
+    var loaded = try Journal.parse(testing.allocator, bytes);
+    defer loaded.deinit(testing.allocator);
+    return loaded.resume_run;
+}
+
+test "restart during a reply latches until the turn finishes, then runs hook" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var restart: FailingRestart = .{};
@@ -5365,15 +5384,115 @@ test "restart while busy returns busy without interrupting the prompt" {
 
     try harness.submit("ping");
     try harness.log.waitFor(.text_delta, 1);
-    try testing.expectEqual(.busy, try harness.roundTrip(.restart));
-    harness.script.release();
-    try harness.log.waitForRunEnds(1);
-
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
     try testing.expect(!restart.asked);
+    harness.script.release();
+    try harness.log.waitFor(.restarting, 1);
+    try restart.called.waitTimeout(
+        testing.io,
+        .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    );
+
+    try testing.expect(restart.asked);
     try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
 }
 
-test "restart while a child agent runs returns busy" {
+test "a second restart without force does not interrupt a running turn" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var restart: FailingRestart = .{};
+    var options = testOptions(&.{});
+    options.restart = restart.hook();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"pong"}, .hold = true }}, options);
+    defer harness.deinit();
+
+    try harness.submit("ping");
+    try harness.log.waitFor(.text_delta, 1);
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .force = false } }));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .force = false } }));
+    try testing.expect(!restart.asked);
+
+    harness.script.release();
+    try harness.log.waitFor(.restarting, 1);
+    try restart.called.waitTimeout(testing.io, within);
+    try testing.expect(restart.asked);
+    try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
+}
+
+test "latched restart waits for all attached UIs to receive restarting before exec" {
+    var restart: FailingRestart = .{};
+    var options = testOptions(&.{});
+    options.restart = restart.hook();
+    var second_log: EventLog = .{ .skip = helpers.isState };
+    defer second_log.deinit();
+    var valve: Valve = .{ .log = &second_log };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"pong"}, .hold = true }}, options);
+    defer harness.deinit();
+    defer valve.open.set(testing.io);
+    try valve.attach(&harness);
+    try harness.attachAgain();
+
+    try harness.submit("ping");
+    try harness.log.waitFor(.text_delta, 1);
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+    harness.script.release();
+    try harness.log.waitFor(.restarting, 1);
+    // The second UI's valve is still closed, so exec must not run yet.
+    try testing.expectError(
+        error.Timeout,
+        restart.called.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromMilliseconds(50), .clock = .awake } }),
+    );
+    valve.open.set(testing.io);
+    try second_log.waitFor(.restarting, 1);
+    try restart.called.waitTimeout(testing.io, within);
+}
+
+test "restart during a tool-call turn waits for tool results and logs resume in journal" {
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, "20261202T190000-01234567", tmp.path());
+
+    var restart: FailingRestart = .{};
+    var options = testOptions(&.{});
+    options.session_id = "20261202T190000-01234567";
+    options.session_dir = tmp.dir;
+    options.journal = journal;
+    options.restart = restart.hook();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("c1", "echo", "{\"text\":\"hi\"}")},
+            .finish = .tool_calls,
+            .hold = true,
+        },
+        .{ .text = &.{"should not run before restart"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.reply_start, 1);
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+    try testing.expect(!restart.asked);
+    harness.script.release();
+
+    try restart.called.waitTimeout(
+        testing.io,
+        .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    );
+    try testing.expect(restart.asked);
+    try testing.expect(try journalResumeRun(harness.core.root.journal.?));
+    try testing.expect(harness.script.answered(1) == null);
+}
+
+test "restart while a child agent runs latches until the child finishes and logs resume in journal" {
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, "20261202T190001-01234567", tmp.path());
+
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5381,6 +5500,9 @@ test "restart while a child agent runs returns busy" {
     const registry = try agentRegistry(arena, &kinds);
     var restart: FailingRestart = .{};
     var options = testOptions(&.{});
+    options.session_id = "20261202T190001-01234567";
+    options.session_dir = tmp.dir;
+    options.journal = journal;
     options.registry = &registry;
     options.restart = restart.hook();
     var harness: Harness = undefined;
@@ -5398,11 +5520,90 @@ test "restart while a child agent runs returns busy" {
     kinds.spawner = harness.core.spawner();
 
     try harness.run("go");
-    try testing.expectEqual(.busy, try harness.roundTrip(.restart));
-    harness.script.release();
-    try harness.log.waitForRunEnds(2);
-
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
     try testing.expect(!restart.asked);
+    harness.script.release();
+
+    try restart.called.waitTimeout(
+        testing.io,
+        .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    );
+    try testing.expect(restart.asked);
+    try testing.expect(try journalResumeRun(harness.core.root.journal.?));
+}
+
+test "forced restart interrupts an active reply with interrupted by restart and logs resume in journal" {
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, "20261202T190002-01234567", tmp.path());
+
+    var restart: FailingRestart = .{};
+    var options = testOptions(&.{});
+    options.session_id = "20261202T190002-01234567";
+    options.session_dir = tmp.dir;
+    options.journal = journal;
+    options.restart = restart.hook();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"partial"}, .wait_for_abort = true }}, options);
+    defer harness.deinit();
+
+    try harness.submit("ping");
+    try harness.log.waitFor(.text_delta, 1);
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{ .force = true } }));
+
+    try restart.called.waitTimeout(
+        testing.io,
+        .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    );
+    try testing.expect(restart.asked);
+    try testing.expect(try journalResumeRun(harness.core.root.journal.?));
+
+    const snapshot = try harness.core.root.journal.?.snapshot(testing.allocator);
+    defer testing.allocator.free(snapshot);
+    try testing.expect(std.mem.find(u8, snapshot, "interrupted by restart") != null);
+}
+
+test "resume_run sends the next request on startup when history ends in a tool result" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var history: Journal.History = .empty;
+    errdefer Journal.deinitHistory(testing.allocator, &history);
+    try history.append(testing.allocator, .{
+        .id = 1,
+        .message = .{ .user = try testing.allocator.dupe(u8, "go") },
+    });
+    const calls = try testing.allocator.alloc(ToolCall, 1);
+    calls[0] = .{
+        .id = try testing.allocator.dupe(u8, "c1"),
+        .name = try testing.allocator.dupe(u8, "echo"),
+        .args_json = try testing.allocator.dupe(u8, "{}"),
+    };
+    try history.append(testing.allocator, .{
+        .id = 2,
+        .message = .{ .assistant = .{ .text = try testing.allocator.dupe(u8, ""), .tool_calls = calls } },
+    });
+    try history.append(testing.allocator, .{
+        .id = 3,
+        .message = .{ .tool_result = .{
+            .call_id = try testing.allocator.dupe(u8, "c1"),
+            .text = try testing.allocator.dupe(u8, "done"),
+        } },
+    });
+
+    var gate: std.Io.Event = .unset;
+    var options = testOptions(&.{});
+    options.history = history.slice();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"continued"}, .gate = &gate }}, options);
+    history = .empty;
+    defer harness.deinit();
+
+    harness.core.resumeRun();
+    gate.set(testing.io);
+    try harness.log.waitFor(.text_delta, 1);
+    try harness.log.waitFor(.status, 1);
+    try testing.expectEqualStrings("continued", try harness.log.text(arena_state.allocator()));
 }
 
 test "idle restart runs hook with selection and reports failure" {
@@ -5417,7 +5618,7 @@ test "idle restart runs hook with selection and reports failure" {
     // The model that was selected last and the level that the user asked
     // for, also when no prompt used them.
     _ = try harness.setModel("plain");
-    try testing.expectEqual(.ok, try harness.roundTrip(.restart));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
 
     try restart.called.waitTimeout(
         testing.io,
@@ -5428,7 +5629,7 @@ test "idle restart runs hook with selection and reports failure" {
     try testing.expectEqualStrings("fake/plain", restart.model.?);
     try testing.expectEqual(models.default_level, restart.level.?);
     // After a restart result no UI is attached.
-    try testing.expectEqual(.not_attached, try harness.roundTrip(.restart));
+    try testing.expectEqual(.not_attached, try harness.roundTrip(.{ .restart = .{} }));
     try harness.attachAgain();
     try testing.expect(hasNotice(&harness, "cannot restart: FileNotFound"));
 }
@@ -5446,7 +5647,7 @@ test "a wake while the answer to a restart is on its way waits for the restart" 
     defer valve.open.set(testing.io);
     try valve.attach(&harness);
 
-    try harness.sendFrom(valve.sink(), .restart);
+    try harness.sendFrom(valve.sink(), .{ .restart = .{} });
     harness.core.raise("bash", "job 1 ended");
     // Gives the wake time to start a run while the answer waits.
     const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromMilliseconds(200));
@@ -5490,7 +5691,7 @@ test "a restart whose answer the UI refused is cancelled when the UI's connectio
     try log.waitFor(.response, 1);
 
     refuser.refusing.store(true, .release);
-    try harness.sendFrom(refuser.sink(), .restart);
+    try harness.sendFrom(refuser.sink(), .{ .restart = .{} });
     try harness.unlink(refuser.sink());
 
     try restart.cancelled.waitTimeout(testing.io, within);
@@ -5511,8 +5712,8 @@ test "restart and stop are busy while a restart waits for its UI" {
     try valve.attach(&harness);
     try harness.attachAgain();
 
-    try harness.sendFrom(valve.sink(), .restart);
-    try testing.expectEqual(.busy, try harness.roundTrip(.restart));
+    try harness.sendFrom(valve.sink(), .{ .restart = .{} });
+    try testing.expectEqual(.busy, try harness.roundTrip(.{ .restart = .{} }));
     try testing.expectEqual(.busy, try harness.roundTrip(.stop));
     valve.open.set(testing.io);
 
@@ -5531,7 +5732,7 @@ test "restart from a client that is not attached is refused without running the 
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
 
-    try harness.sendFrom(other.deliveries(), .restart);
+    try harness.sendFrom(other.deliveries(), .{ .restart = .{} });
     try other.waitFor(.response, 1);
 
     try testing.expectEqual(.not_attached, other.events.items[0].response.outcome.err.code);
@@ -5625,7 +5826,7 @@ test "restart of a core that cannot restart fails" {
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
-    try testing.expectEqual(.restart_failed, try harness.roundTrip(.restart));
+    try testing.expectEqual(.restart_failed, try harness.roundTrip(.{ .restart = .{} }));
 }
 
 /// The message of the last response.
@@ -10147,7 +10348,7 @@ fn driveRun(session: *Session) !void {
         const event: Run.Event = for (out.items) |command| {
             const answer: ?Run.Event = switch (command) {
                 .end => |outcome| return switch (outcome) {
-                    .done => {},
+                    .done, .paused => {},
                     .out_of_memory => error.OutOfMemory,
                 },
                 .check => |index| callStep(session, index, .check),
@@ -10715,7 +10916,7 @@ test "core without a model restarts with null model" {
     try harness.initOptions(&.{}, options);
     defer harness.deinit();
 
-    try testing.expectEqual(.ok, try harness.roundTrip(.restart));
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
     try restart.called.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
     try testing.expect(restart.asked);
     try testing.expectEqual(null, restart.model);

@@ -6,6 +6,7 @@ const std = @import("std");
 
 const protocol = @import("protocol.zig");
 const wire = @import("wire.zig");
+const logging = @import("log.zig");
 const Hangup = @import("agent/connection.zig").Hangup;
 const Core = @import("agent/core.zig").Core;
 const shims = @import("shims.zig");
@@ -50,6 +51,9 @@ pub const CoreEnd = struct {
     /// hung up. It stays set, so `serveUntilHangup` runs once.
     ended: Io.Event = .unset,
     hung: std.atomic.Value(bool) = .init(false),
+    serving_active: std.atomic.Value(bool) = .init(false),
+    paused: std.atomic.Value(bool) = .init(false),
+    pause_ready: Io.Event = .unset,
 
     const none = std.math.maxInt(u64);
 
@@ -70,9 +74,13 @@ pub const CoreEnd = struct {
         } else |_| false;
         if (outcome) |answer| switch (answer) {
             .err => self.readOn(),
-            .result => |result| if (result == .stop) {
-                self.stopped.store(true, .release);
-                self.readOn();
+            .result => |result| switch (result) {
+                .stop => {
+                    self.stopped.store(true, .release);
+                    self.readOn();
+                },
+                .restart => |r| if (r.pending) self.readOn(),
+                else => {},
             },
         };
         // Without output, no answer to a restart can come.
@@ -87,10 +95,26 @@ pub const CoreEnd = struct {
         return true;
     }
 
-    /// Lets `serve` read again after a `restart` that did not happen.
+    /// Lets `serve` read again after a `restart` that did not happen or was
+    /// latched for later.
     pub fn readOn(self: *CoreEnd) void {
         self.waiting.store(none, .release);
+        self.paused.store(false, .release);
         self.settled.set(self.io);
+    }
+
+    /// Stops `serveUntilHangup` from reading input before a latched restart
+    /// execs so bytes written by the re-attaching UI stay buffered for the new
+    /// core. Call `readOn` if exec fails.
+    pub fn pauseReading(self: *CoreEnd) void {
+        if (!self.serving_active.load(.acquire)) return;
+        if (self.waiting.load(.acquire) != none) return;
+        if (self.paused.load(.acquire)) return;
+        self.settled.reset();
+        self.pause_ready.reset();
+        self.paused.store(true, .release);
+        self.ended.set(self.io);
+        self.pause_ready.waitUncancelable(self.io);
     }
 
     /// Forwards requests from `in` to `core` until EOF, using `sink()` as the
@@ -173,6 +197,7 @@ pub const CoreEnd = struct {
         const self: *CoreEnd = @ptrCast(@alignCast(ctx));
         self.hung.store(true, .release);
         self.ended.set(self.io);
+        self.settled.set(self.io);
     }
 
     /// Like `serve`, but also returns once `hangup` runs, even while `in`
@@ -182,12 +207,33 @@ pub const CoreEnd = struct {
         in: *Io.Reader,
         core: protocol.Sink(Request, .nonblocking),
     ) (ServeError || error{ConcurrencyUnavailable})!void {
-        var serving = try self.io.concurrent(serveThenEnd, .{ self, in, core });
-        const waited = self.ended.wait(self.io);
-        const served = serving.cancel(self.io);
-        try waited;
-        if (self.hung.load(.acquire)) return;
-        return served;
+        self.serving_active.store(true, .release);
+        defer {
+            self.serving_active.store(false, .release);
+            self.pause_ready.set(self.io);
+        }
+        while (true) {
+            self.ended.reset();
+            if (self.hung.load(.acquire)) return;
+            if (self.paused.load(.acquire)) {
+                self.pause_ready.set(self.io);
+                self.settled.wait(self.io) catch return error.Canceled;
+                if (self.hung.load(.acquire)) return;
+                continue;
+            }
+            var serving = try self.io.concurrent(serveThenEnd, .{ self, in, core });
+            const waited = self.ended.wait(self.io);
+            const served = serving.cancel(self.io);
+            try waited;
+            if (self.hung.load(.acquire)) return;
+            if (self.paused.load(.acquire)) {
+                self.pause_ready.set(self.io);
+                self.settled.wait(self.io) catch return error.Canceled;
+                if (self.hung.load(.acquire)) return;
+                continue;
+            }
+            return served;
+        }
     }
 
     fn serveThenEnd(self: *CoreEnd, in: *Io.Reader, core: protocol.Sink(Request, .nonblocking)) ServeError!void {
@@ -313,12 +359,18 @@ pub const ClientEnd = struct {
                 .{ .ctx = self, .of = methodOf },
             ) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
-                error.Invalid => return error.Untrusted,
+                error.Invalid => {
+                    logging.writeFileOnly(.err, .client, "unreadable line from core: {s}", .{
+                        text[0..@min(text.len, 200)],
+                    });
+                    return error.Untrusted;
+                },
             };
-            if (message == .response and
+            const restarting_now = message == .restarting or (message == .response and
                 message.response.outcome == .result and
-                message.response.outcome.result == .restart)
-            {
+                message.response.outcome.result == .restart and
+                !message.response.outcome.result.restart.pending);
+            if (restarting_now) {
                 self.lock.lockUncancelable(self.io);
                 defer self.lock.unlock(self.io);
                 self.waiting.clearRetainingCapacity();
@@ -620,13 +672,13 @@ test "a restart result ends the wait for the requests that the old core did not 
     var messages: Messages = .{};
     defer messages.deinit();
     try testing.expect(end.sink().send(.{ .id = 1, .method = .{ .interrupt = try testing.allocator.dupe(u8, "") } }));
-    try testing.expect(end.sink().send(.{ .id = 2, .method = .restart }));
-    try testing.expect(end.sink().send(.{ .id = 3, .method = .restart }));
+    try testing.expect(end.sink().send(.{ .id = 2, .method = .{ .restart = .{} } }));
+    try testing.expect(end.sink().send(.{ .id = 3, .method = .{ .restart = .{} } }));
 
     // A result that is not one fails only its request.
     var in: Io.Reader = .fixed(
         \\{"id":2,"result":true}
-        \\{"id":3,"result":null}
+        \\{"id":3,"result":{"pending":false,"reason":""}}
         \\{"id":1,"result":null}
         \\
     );
@@ -636,7 +688,10 @@ test "a restart result ends the wait for the requests that the old core did not 
     const got = messages.events.items;
     try testing.expectEqual(2, got.len);
     try testing.expectEqual(protocol.Response.Error.Code.unreadable, got[0].response.outcome.err.code);
-    try testing.expectEqual(protocol.Response{ .id = 3, .outcome = .{ .result = .restart } }, got[1].response);
+    try testing.expectEqualDeep(
+        protocol.Response{ .id = 3, .outcome = .{ .result = .{ .restart = .{} } } },
+        got[1].response,
+    );
     try testing.expectEqual(0, end.waiting.count());
 }
 
@@ -892,7 +947,7 @@ test "after a restart that the core refuses, the core's end reads on" {
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
     const root = try testing.allocator.dupe(u8, messages.events.items[0].response.outcome.result.attach.session.id);
-    try testing.expect(core.send(.{ .id = 1, .method = .restart }));
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .restart = .{} } }));
     try messages.waitFor(.response, 2);
     try testing.expect(core.send(.{ .id = 2, .method = .{ .interrupt = root } }));
     try messages.waitFor(.response, 3);
@@ -927,7 +982,7 @@ test "after a restart, the core's end reads nothing more until it reads on" {
 
     try pipe.write.writeStreamingAll(io, "{\"id\":1,\"method\":\"restart\"}\n");
     try requests.waitForLen(1);
-    const restarted: protocol.Response = .{ .id = 1, .outcome = .{ .result = .restart } };
+    const restarted: protocol.Response = .{ .id = 1, .outcome = .{ .result = .{ .restart = .{} } } };
     try testing.expect(fixture.end.sink().send(.{ .message = .{ .response = restarted } }));
     try pipe.write.writeStreamingAll(io, "{\"id\":2,\"method\":\"interrupt\",\"params\":\"a\"}\n");
     requests.collect();

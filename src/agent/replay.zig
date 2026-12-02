@@ -76,6 +76,6 @@ pub fn messages(gpa: Allocator, arena: Allocator, file: Journal.File, sink: anyt
             .tokens_after = done.tokens_after,
             .elapsed_ms = done.elapsed_ms,
         } }),
-        .selection, .usage, .cwd, .title => {},
+        .selection, .usage, .cwd, .title, .restart => {},
     };
 }

@@ -81,6 +81,11 @@ pub fn readRequest(
             const Payload = @FieldType(Request.Method, "attach");
             break :attach .{ .attach = try owned.dupe(gpa, try fromValue(Payload, arena, envelope.params)) };
         },
+        .restart => restart: {
+            if (envelope.params == .null) break :restart .{ .restart = .{} };
+            const Payload = @FieldType(Request.Method, "restart");
+            break :restart .{ .restart = try owned.dupe(gpa, try fromValue(Payload, arena, envelope.params)) };
+        },
         inline else => |known| blk: {
             const Payload = @FieldType(Request.Method, @tagName(known));
             if (Payload == void) break :blk @unionInit(Request.Method, @tagName(known), {});
@@ -489,6 +494,8 @@ test "every message is one line and reads back as the same message" {
         .{ .vars = .{ .text = "{\"branch\":\"main\"}" } },
         .{ .subscription_end = "20260102T030405-0123abcd" },
         .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
+        .{ .restart_pending = "end of turn" },
+        .restarting,
     };
     const MessageTag = std.meta.Tag(Message);
     var seen_messages: std.EnumSet(MessageTag) = .empty;
@@ -572,7 +579,8 @@ test "every request is one line and reads back as the same request" {
             },
             .accept = &.{ "application/vnd.jig.code+json", "text/x-diff" },
         } } },
-        .{ .id = 9, .method = .restart },
+        .{ .id = 9, .method = .{ .restart = .{} } },
+        .{ .id = 17, .method = .{ .restart = .{ .force = true } } },
         .{ .id = 16, .method = .stop },
         .{ .id = 1, .method = .detach },
         .{ .id = 2, .method = .{ .submit = .{ .agent = "20260102T030405-0123abcd", .text = tricky } } },
@@ -784,7 +792,7 @@ test "wire response settles request once and fails on unreadable result" {
         "{\"id\":1,\"result\":{\"model\":\"m\"}}",
         "{\"id\":2}",
         "{\"id\":3,\"result\":true}",
-        "{\"id\":4,\"result\":null}",
+        "{\"id\":4,\"result\":{\"pending\":false,\"reason\":\"\"}}",
         "{\"id\":5,\"error\":{\"code\":\"loud\"}}",
         "{\"id\":6,\"error\":{\"message\":\"no code\"}}",
         "{\"id\":7,\"result\":{\"model\":\"m\",\"cwd\":\"/\"},\"error\":{\"code\":\"busy\"}}",

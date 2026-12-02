@@ -314,8 +314,9 @@ pub const Response = struct {
         change_dir,
         /// Verdict and optional profile for a shimmed command.
         sandbox_run: Checked,
-        /// The new core takes the place of this one next.
-        restart,
+        /// The core restarts now (`pending = false`) or latched the restart
+        /// for the next safe point (`pending = true`, with `reason`).
+        restart: RestartResult,
         /// The core's session identity, preview, and current run/dialog status.
         status: SessionInfo,
         /// The core ends after it.
@@ -382,6 +383,22 @@ pub const Response = struct {
     pub fn deinit(self: Response, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
     }
+};
+
+/// Parameters for `restart`.
+pub const RestartRequest = struct {
+    /// Interrupt running work and restart immediately instead of waiting for
+    /// the next safe point.
+    force: bool = false,
+};
+
+/// Result of `restart`.
+pub const RestartResult = struct {
+    /// True when the restart is latched for the next safe point rather than
+    /// replacing the process right away.
+    pending: bool = false,
+    /// Why the restart is waiting when `pending` is true.
+    reason: []const u8 = "",
 };
 
 /// Lightweight summary of a live core's session and activity, returned by `status`.
@@ -551,6 +568,12 @@ pub const Message = union(enum) {
     /// joins them in queue order with blank lines. A `count` of 0 after an
     /// attach returns the prompts of an interrupt while no UI was attached.
     prompts_returned: struct { count: u32, text: []const u8 },
+    /// A restart is latched and waiting for a safe point (`reason` non-empty),
+    /// or the latch was cleared (`reason` empty). Sent to every attached UI.
+    restart_pending: []const u8,
+    /// The core is replacing itself with the binary on disk now. Attached UIs
+    /// detach and re-attach on the same connection.
+    restarting,
 
     pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
@@ -647,12 +670,12 @@ pub const Request = struct {
         /// waiting for user confirmation.
         sandbox_run: SandboxRun,
         /// Replaces the core process with the binary on disk while keeping
-        /// the session. Any attached UI may send it. The UI sends no
-        /// further requests until the response, detaches on success, then
-        /// re-attaches on the same connection. The next attach response
-        /// comes from the new core (or the old core with a notice on
-        /// failure).
-        restart,
+        /// the session. Any attached UI may send it. When the core is at a
+        /// safe point, the response has `pending = false` and the core execs
+        /// right away. Otherwise the core latches the restart (`pending = true`)
+        /// and execs at the next safe point, or interrupts live work when
+        /// `force` is true.
+        restart: RestartRequest,
         /// Queries the core's session id, cwd, preview, and status without
         /// attaching or subscribing.
         status,

@@ -194,7 +194,7 @@ pub const Child = struct {
     /// The last lines that the core wrote to its error output. Complete
     /// after `ended` got its text; call it from the task that reads that.
     pub fn lastOutput(self: *const Child) []const u8 {
-        return self.errors.lastLines(8);
+        return self.errors.summary(8);
     }
 
     /// Ends the input of the core, waits until the core ended and frees the
@@ -316,9 +316,13 @@ pub const Child = struct {
     fn report(self: *Child, reason: []const u8) void {
         var logged: Tail = .{};
         if (self.log) |path| readTail(self.io, &logged, path);
+        const full_stderr = self.errors.full();
+        if (full_stderr.len > 0) logging.writeFileOnly(.err, .child, "core stderr:\n{s}", .{full_stderr});
+        const full_log = logged.full();
+        if (full_log.len > 0) logging.writeFileOnly(.err, .child, "core log:\n{s}", .{full_log});
         var parts: [3][]const u8 = undefined;
         var count: usize = 0;
-        for ([_][]const u8{ reason, self.lastOutput(), logged.lastLines(8) }) |part| {
+        for ([_][]const u8{ reason, self.lastOutput(), logged.summary(8) }) |part| {
             if (part.len == 0) continue;
             parts[count] = part;
             count += 1;
@@ -383,7 +387,7 @@ const Tail = struct {
     buffer: [2 * keep]u8 = undefined,
     length: usize = 0,
 
-    const keep = 2048;
+    const keep = 8192;
 
     fn fill(tail: *Tail, io: Io, file: Io.File) Io.File.Reader.Error!void {
         while (true) {
@@ -399,9 +403,31 @@ const Tail = struct {
         }
     }
 
+    fn full(tail: *const Tail) []const u8 {
+        return std.mem.trim(u8, tail.buffer[0..tail.length], &std.ascii.whitespace);
+    }
+
+    /// For panic traces, returns `count` lines starting at the panic line so the
+    /// failure message and top frames are preserved; otherwise returns the last
+    /// `count` lines.
+    fn summary(tail: *const Tail, count: usize) []const u8 {
+        const text = tail.full();
+        if (std.mem.findLast(u8, text, "panic:")) |pos| {
+            const line_start = if (std.mem.findScalarLast(u8, text[0..pos], '\n')) |nl| nl + 1 else 0;
+            var end = line_start;
+            var lines: usize = 0;
+            while (end < text.len and lines < count) : (lines += 1) {
+                end = std.mem.findScalarPos(u8, text, end, '\n') orelse return text[line_start..];
+                end += 1;
+            }
+            return std.mem.trimEnd(u8, text[line_start..end], &std.ascii.whitespace);
+        }
+        return tail.lastLines(count);
+    }
+
     /// The last `count` lines, without the white space around them.
     fn lastLines(tail: *const Tail, count: usize) []const u8 {
-        const text = std.mem.trim(u8, tail.buffer[0..tail.length], &std.ascii.whitespace);
+        const text = tail.full();
         var start = text.len;
         for (0..count) |_| {
             start = std.mem.findScalarLast(u8, text[0..start], '\n') orelse return text;
@@ -463,6 +489,26 @@ test "the last lines of a tail leave out earlier lines and the white space aroun
     try testing.expectEqualStrings("one\ntwo", tailOf("one\ntwo\n").lastLines(2));
     try testing.expectEqualStrings("two\nthree", tailOf("one\ntwo\nthree\n\n").lastLines(2));
     try testing.expectEqualStrings("three", tailOf("one\ntwo\nthree").lastLines(1));
+}
+
+test "tail summary keeps panic header and top frames instead of trailing pthread lines" {
+    const trace =
+        \\2026-12-02T00:00:00.000Z info http: ok
+        \\thread 42 panic: reached unreachable code
+        \\src/foo.zig:10:5: in bar
+        \\    unreachable;
+        \\src/foo.zig:20:5: in baz
+        \\std/Io/Threaded.zig:555:22: in start
+        \\std/Io/Threaded.zig:1845:29: in worker
+        \\__pthread_exit
+    ;
+    const expected =
+        \\thread 42 panic: reached unreachable code
+        \\src/foo.zig:10:5: in bar
+        \\    unreachable;
+        \\src/foo.zig:20:5: in baz
+    ;
+    try testing.expectEqualStrings(expected, tailOf(trace).summary(4));
 }
 
 test "a tail keeps the end of a long stream" {
@@ -1128,6 +1174,67 @@ test "resuming a saved session with title and usage exits with no allocator leak
     try testing.expect(std.mem.find(u8, log_text, "core: start cwd=") != null);
 }
 
+test "serve resumes automatically when journal ends with a restart record" {
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const environ = try tmp.env(arena);
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+
+    const sessions_root = try session_dirs.root(arena, &environ);
+    const sdir = try session_dirs.openDir(testing.io, sessions_root, tmp.path());
+    defer sdir.close(testing.io);
+    const sid = "20261202T191000-01234567";
+    var journal: Journal = undefined;
+    try journal.create(testing.io, sdir, sid, tmp.path());
+    _ = try journal.user("hello", 0);
+    _ = try journal.assistant("fake/fake", .{
+        .text = "",
+        .tool_calls = &.{.{ .id = "c1", .name = "echo", .args_json = "{}" }},
+    }, &.{}, 0);
+    _ = try journal.toolResult("c1", false, "ok", &.{}, .{}, &.{}, 0);
+    try journal.restart(true);
+    journal.close();
+
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ exe, "serve", "--stdio", "--no-init", "--session", sid, "--model", "fake" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
+    defer child.stop();
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    const root = try rootId(&messages);
+    const sub_id = try testing.allocator.dupe(u8, root);
+    try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .subscribe = sub_id } }));
+    try messages.waitFor(.replay_end, 1);
+
+    // Wait for the resumed turn's reply to be recorded in the journal (either before or after replay).
+    const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
+    while (true) {
+        messages.collect();
+        const text = try messages.text(arena);
+        if (text.len > 0) break;
+        if (Io.Clock.awake.now(testing.io).nanoseconds >= deadline.nanoseconds) return error.Timeout;
+        try testing.io.sleep(.fromMilliseconds(10), .awake);
+    }
+
+    child.hangUp();
+    try testing.expectEqualStrings("", try ending.wait());
+}
+
 test "adopted core answers requests and stop reaps its PID" {
     var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
@@ -1414,12 +1521,12 @@ test "the built jig restarts into a new core that goes on with the session and s
     try tc.attachAndRun("ping");
     const first = tc.messages.events.items[0].response.outcome.result.attach.session;
 
-    try testing.expect(core.send(.{ .id = 2, .method = .restart }));
+    try testing.expect(core.send(.{ .id = 2, .method = .{ .restart = .{} } }));
     try tc.messages.waitFor(.response, 4);
     tc.messages.collect();
     const before = tc.messages.events.items.len;
-    try testing.expectEqual(
-        protocol.Response{ .id = 2, .outcome = .{ .result = .restart } },
+    try testing.expectEqualDeep(
+        protocol.Response{ .id = 2, .outcome = .{ .result = .{ .restart = .{} } } },
         tc.messages.events.items[before - 1].response,
     );
 
@@ -1502,12 +1609,12 @@ test "a core that restarts before the first prompt keeps the model that it start
 
         try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
         // A core without a session file restarts only without its conversation.
-        try testing.expect(core.send(.{ .id = 1, .method = .restart }));
+        try testing.expect(core.send(.{ .id = 1, .method = .{ .restart = .{} } }));
         try messages.waitFor(.response, 2);
         messages.collect();
         const before = messages.events.items.len;
-        try testing.expectEqual(
-            protocol.Response{ .id = 1, .outcome = .{ .result = .restart } },
+        try testing.expectEqualDeep(
+            protocol.Response{ .id = 1, .outcome = .{ .result = .{ .restart = .{} } } },
             messages.events.items[before - 1].response,
         );
 
@@ -1750,10 +1857,10 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     const old_launcher = try dir.openFile(io, launcher, .{});
     defer old_launcher.close(io);
     _ = try temp.write("jig/init.lua", "jig.sandbox = { commands = { jig_test_missing_command = {} } }\n");
-    try testing.expect(core.send(.{ .id = 1, .method = .restart }));
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .restart = .{} } }));
     try messages.waitFor(.response, 2);
-    try testing.expectEqual(
-        protocol.Response{ .id = 1, .outcome = .{ .result = .restart } },
+    try testing.expectEqualDeep(
+        protocol.Response{ .id = 1, .outcome = .{ .result = .{ .restart = .{} } } },
         messages.events.items[messages.events.items.len - 1].response,
     );
     // The new core answers the attach once it is ready.
@@ -1770,10 +1877,10 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     try expectSigned(arena, launcher2);
 
     _ = try temp.write("jig/init.lua", "jig.sandbox = nil\n");
-    try testing.expect(core.send(.{ .id = 3, .method = .restart }));
+    try testing.expect(core.send(.{ .id = 3, .method = .{ .restart = .{} } }));
     try messages.waitFor(.response, 4);
-    try testing.expectEqual(
-        protocol.Response{ .id = 3, .outcome = .{ .result = .restart } },
+    try testing.expectEqualDeep(
+        protocol.Response{ .id = 3, .outcome = .{ .result = .{ .restart = .{} } } },
         messages.events.items[messages.events.items.len - 1].response,
     );
     try testing.expect(core.send(.{ .id = 4, .method = .{ .attach = .{} } }));

@@ -535,6 +535,8 @@ pub const Tui = struct {
     core_answered: bool = false,
     /// The id of the `restart` that the core did not answer yet.
     restart_id: ?protocol.RequestId = null,
+    /// Non-null while the core latched a restart for its next safe point.
+    restart_pending: ?[]u8 = null,
     /// Why the last core ended, shown again after the replay of the next core.
     ended_notice: ?[]const u8 = null,
     /// Exit detail reported when the last core terminated.
@@ -760,6 +762,7 @@ pub const Tui = struct {
         for (self.queued.items) |prompt| self.gpa.free(prompt);
         self.queued.deinit(self.gpa);
         self.clearPending();
+        if (self.restart_pending) |reason| self.gpa.free(reason);
         if (self.ended_notice) |text| self.gpa.free(text);
         if (self.end_reason) |text| self.gpa.free(text);
         self.transcript.deinit();
@@ -1308,6 +1311,16 @@ pub const Tui = struct {
                         self.queued.replaceRangeAssumeCapacity(0, count, &.{});
                         try self.restore(returned.text);
                     },
+                    .restart_pending => |reason| {
+                        defer self.gpa.free(reason);
+                        try self.setRestartPending(reason);
+                    },
+                    .restarting => {
+                        self.clearRestartPending();
+                        self.attached = false;
+                        self.outcome = .restart;
+                        return false;
+                    },
                     .replay_start => {
                         for (self.queued.items) |prompt| self.gpa.free(prompt);
                         self.queued.clearRetainingCapacity();
@@ -1572,7 +1585,14 @@ pub const Tui = struct {
                 .submit => self.gpa.free(sent.prompt.?),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
                 .status => |info| info.deinit(self.gpa),
-                .restart => return true,
+                .restart => |r| {
+                    defer self.gpa.free(r.reason);
+                    if (!r.pending) {
+                        self.clearRestartPending();
+                        return true;
+                    }
+                    try self.setRestartPending(r.reason);
+                },
                 .detach,
                 .subscribe,
                 .unsubscribe,
@@ -1783,6 +1803,7 @@ pub const Tui = struct {
     /// Forgets the requests without a response. A detached core does not answer them.
     fn clearPending(self: *Tui) void {
         self.restart_id = null;
+        self.clearRestartPending();
         for (self.pending.items) |sent| {
             if (sent.prompt) |prompt| {
                 self.gpa.free(prompt);
@@ -1877,7 +1898,9 @@ pub const Tui = struct {
             try chrome.expandRow(arena, editor.bottom, status),
         };
         self.view.job_rows = try self.buildJobRows(arena, status.now_ms, &changes_at);
-        self.view.retry_text = if (self.core_status.retry) |retry|
+        self.view.retry_text = if (self.restart_pending) |reason|
+            try formatRestartPending(arena, reason)
+        else if (self.core_status.retry) |retry|
             try formatRetry(arena, retry, status.now_ms, &changes_at)
         else
             null;
@@ -1899,6 +1922,34 @@ pub const Tui = struct {
             // ziglint-ignore: Z026
             self.writeWindowTitle(arena, self.tty.writer(), status) catch {};
         }
+    }
+
+    fn setRestartPending(self: *Tui, reason: []const u8) !void {
+        if (reason.len == 0) {
+            self.clearRestartPending();
+            return;
+        }
+        if (self.restart_pending) |old| {
+            if (std.mem.eql(u8, old, reason)) return;
+            self.gpa.free(old);
+            self.restart_pending = null;
+        }
+        self.restart_pending = try self.gpa.dupe(u8, reason);
+    }
+
+    fn clearRestartPending(self: *Tui) void {
+        if (self.restart_pending) |old| {
+            self.gpa.free(old);
+            self.restart_pending = null;
+        }
+    }
+
+    fn formatRestartPending(arena: std.mem.Allocator, reason: []const u8) ![]const u8 {
+        if (std.mem.eql(u8, reason, "forcing restart")) return "Forcing restart…";
+        if (std.mem.eql(u8, reason, "end of turn")) {
+            return "Restarting at end of turn (Ctrl+Shift+R again to force)";
+        }
+        return arena.print("Restarting after {s} (Ctrl+Shift+R again to force)", .{reason});
     }
 
     fn formatRetry(
@@ -3535,7 +3586,8 @@ pub const Tui = struct {
             .stop_agent => if (self.hasChildren()) try self.openAgentPicker() else return .passed,
             .restart => {
                 const id = self.next_id;
-                try self.tryRequest(.restart);
+                const force = self.restart_pending != null;
+                try self.tryRequest(.{ .restart = .{ .force = force } });
                 if (self.next_id != id) self.restart_id = id;
             },
             .@"suspend" => return .@"suspend",
@@ -5595,10 +5647,36 @@ test "ctrl+shift+r requests restart and exits TUI once answered" {
     try testing.expectEqual(1, harness.sent.count(.restart));
     try testing.expect(tui.outcome != .restart);
     const sent = harness.sent.requests.items[harness.sent.requests.items.len - 1];
-    try testing.expect(
-        !try tui.handle(.{ .core = .{ .response = .{ .id = sent.id, .outcome = .{ .result = .restart } } } }),
-    );
+    const restart_ok: protocol.Response = .{
+        .id = sent.id,
+        .outcome = .{ .result = .{ .restart = .{} } },
+    };
+    try testing.expect(!try tui.handle(.{ .core = .{ .response = restart_ok } }));
     try testing.expectEqual(.restart, tui.outcome);
+
+    // Latched restart keeps TUI running, shows status, sends force on second press, and exits on .restarting.
+    var latched: Harness = undefined;
+    try latched.init();
+    defer latched.deinit();
+    try testing.expect(try latched.tui.handle(restart_key));
+    const first = latched.sent.requests.items[latched.sent.requests.items.len - 1];
+    try testing.expect(!first.method.restart.force);
+    try testing.expect(try latched.tui.handle(.{ .core = .{ .response = .{
+        .id = first.id,
+        .outcome = .{ .result = .{ .restart = .{
+            .pending = true,
+            .reason = try testing.allocator.dupe(u8, "end of turn"),
+        } } },
+    } } }));
+    try testing.expect(latched.tui.outcome != .restart);
+    try testing.expect(latched.tui.canRequest());
+    try testing.expectEqualStrings("end of turn", latched.tui.restart_pending.?);
+
+    try testing.expect(try latched.tui.handle(restart_key));
+    const second = latched.sent.requests.items[latched.sent.requests.items.len - 1];
+    try testing.expect(second.method.restart.force);
+    try testing.expect(!try latched.tui.handle(.{ .core = .restarting }));
+    try testing.expectEqual(.restart, latched.tui.outcome);
 
     // If the core dies while a restart is in flight, restart_id clears so the next core accepts requests.
     var dead: Harness = undefined;

@@ -1359,7 +1359,13 @@ pub fn main(init: std.process.Init) !void {
     };
     agent_kinds.definitions = found_agents.definitions;
     agent_kinds.root_agent = found_agents.root;
-    var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = own_args, .stdio = flags.stdio };
+    var replacer: Replacer = .{
+        .io = io,
+        .arena = arena,
+        .exe = exe,
+        .args = own_args,
+        .stdio = .init(flags.stdio),
+    };
 
     var fake: if (allow_fake) fake_provider.Fake else void = if (allow_fake) .{ .io = io, .cwd = cwd } else {};
     var session_env: SessionEnv = .{
@@ -1702,10 +1708,17 @@ const Replacer = struct {
     /// Reads on when the restart fails.
     end: ?*remote.CoreEnd = null,
     /// The core has a client on standard input and output.
-    stdio: bool = false,
+    /// Whether a live stdio peer is still connected. Cleared once `serveUntilHangup`
+    /// returns so a core kept alive by socket UIs restarts without `--stdio`.
+    stdio: std.atomic.Value(bool) = .init(false),
 
     fn hook(self: *Replacer) Core.Restart {
-        return .{ .ctx = self, .run = run, .cancel = cancel };
+        return .{ .ctx = self, .run = run, .pause = pause, .cancel = cancel };
+    }
+
+    fn pause(ctx: *anyopaque) void {
+        const self: *Replacer = @ptrCast(@alignCast(ctx));
+        if (self.end) |end| end.pauseReading();
     }
 
     fn cancel(ctx: *anyopaque) void {
@@ -1717,10 +1730,11 @@ const Replacer = struct {
         const self: *Replacer = @ptrCast(@alignCast(ctx));
         defer if (self.end) |end| end.readOn();
         const selected: ?Selected = if (model) |name| .{ .model = name, .level = level } else null;
-        const argv = if (self.stdio)
-            try coreArgs(self.arena, self.exe, self.args, session_id, selected)
+        const start: []const []const u8 = if (self.stdio.load(.acquire))
+            &.{ self.exe, "serve", "--stdio" }
         else
-            try argsOf(self.arena, &.{ self.exe, "serve" }, self.args, session_id, selected);
+            &.{ self.exe, "serve" };
+        const argv = try argsOf(self.arena, start, self.args, session_id, selected);
         return std.process.replace(self.io, .{ .argv = argv });
     }
 };
@@ -2100,6 +2114,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     var jobs: tools.Jobs = .init(init.gpa, io);
     jobs.max_per_agent = options.limits.jobs;
     defer jobs.deinit();
+    const resume_run = if (options.earlier.*) |loaded_session| loaded_session.resume_run else false;
     const core = try Core.init(init.gpa, io, .{
         .environ = options.environ,
         .sandbox = options.sandbox,
@@ -2216,14 +2231,17 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
 
     if (!options.stdio) {
         if (socket == null) return error.NoSocket;
+        if (resume_run) core.resumeRun();
         core.ending.waitUncancelable(io);
         return;
     }
     const link = try core.connect(end.sink(), end.hangup());
     var linked = true;
     defer if (linked) link.close();
+    if (resume_run) core.resumeRun();
     try end.serveUntilHangup(&in.interface, link.requests());
     // The clients on the socket keep the core until they leave too.
+    options.replacer.stdio.store(false, .release);
     link.close();
     linked = false;
     core.ending.waitUncancelable(io);

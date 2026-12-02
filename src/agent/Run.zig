@@ -18,6 +18,9 @@ const Run = @This();
 state: State = .waiting_model,
 /// Set on interrupt. The run stops or steers after the active worker replies.
 interrupted: ?Interrupt = null,
+/// Set when a restart is latched. The run finishes with `.paused` at the next
+/// safe turn boundary instead of starting another model request.
+pause_at_turn_end: bool = false,
 /// Set after emitting `.keep_reply` until the next non-OOM event so OOM in
 /// `keep_reply` still drops shown calls.
 unkept_reply: bool = false,
@@ -114,6 +117,8 @@ pub const Event = union(enum) {
     called: u32,
     /// The `turn_end` hooks ran.
     turn_ended,
+    /// Stop at the next safe turn boundary so the core can restart and resume.
+    pause_at_turn_end,
     interrupt: Interrupt,
     out_of_memory,
 };
@@ -206,7 +211,7 @@ pub const Problem = enum {
     token_limit,
 };
 
-pub const Outcome = enum { done, out_of_memory };
+pub const Outcome = enum { done, paused, out_of_memory };
 
 /// Starts the run. Give `out` room for `max_commands`.
 pub fn begin(self: *Run, out: *Commands) void {
@@ -218,10 +223,14 @@ pub fn begin(self: *Run, out: *Commands) void {
 /// `max_commands`). After `end`, only `interrupt` and `out_of_memory` are valid.
 pub fn handle(self: *Run, event: Event, out: *Commands) void {
     if (self.state == .done) {
-        assert(event == .interrupt or event == .out_of_memory);
+        assert(event == .interrupt or event == .out_of_memory or event == .pause_at_turn_end);
     }
     if (event != .out_of_memory) self.unkept_reply = false;
     switch (event) {
+        .pause_at_turn_end => {
+            self.pause_at_turn_end = true;
+            if (self.state == .waiting_model) self.finish(.paused, out);
+        },
         .interrupt => |kind| self.interrupt(kind, out),
         .out_of_memory => self.fail(out),
         .model => |model| self.modelKnown(model, out),
@@ -229,6 +238,7 @@ pub fn handle(self: *Run, event: Event, out: *Commands) void {
         .tools_ready => {
             assert(self.state == .waiting_tools);
             if (self.interrupted != null) return self.onInterrupted(out);
+            if (self.pause_at_turn_end) return self.finish(.paused, out);
             self.state = .preparing;
             out.appendAssumeCapacity(.add_prompts);
             out.appendAssumeCapacity(.prepare);
@@ -236,6 +246,7 @@ pub fn handle(self: *Run, event: Event, out: *Commands) void {
         .prepared => {
             assert(self.state == .preparing);
             if (self.interrupted != null) return self.endTurn(.stop, out);
+            if (self.pause_at_turn_end) return self.finish(.paused, out);
             self.state = .streaming;
             out.appendAssumeCapacity(.stream);
         },
@@ -243,6 +254,7 @@ pub fn handle(self: *Run, event: Event, out: *Commands) void {
         .retried => {
             assert(self.state == .retrying);
             if (self.interrupted != null) return self.endTurn(.stop, out);
+            if (self.pause_at_turn_end) return self.finish(.paused, out);
             self.state = .streaming;
             out.appendAssumeCapacity(.stream);
         },
@@ -314,6 +326,7 @@ fn compacted(self: *Run, result: @FieldType(Event, "compacted"), out: *Commands)
     // A failed or interrupted summary request was billed too.
     out.appendAssumeCapacity(.record_summary);
     if (self.interrupted != null) return self.onInterrupted(out);
+    if (self.pause_at_turn_end) return self.finish(.paused, out);
     switch (why) {
         .auto => {
             if (result == .failed) self.auto_failed = true;
@@ -439,8 +452,16 @@ fn endTurn(self: *Run, after: AfterTurn, out: *Commands) void {
 fn turnEnded(self: *Run, out: *Commands) void {
     const after = self.state.ending_turn;
     switch (after) {
-        .next_turn => if (self.interrupted != null) self.onInterrupted(out) else self.requestModel(out),
-        .compact_overflow => if (self.interrupted != null) self.onInterrupted(out) else self.compact(.overflow, out),
+        .next_turn => {
+            if (self.interrupted != null) return self.onInterrupted(out);
+            if (self.pause_at_turn_end) return self.finish(.paused, out);
+            self.requestModel(out);
+        },
+        .compact_overflow => {
+            if (self.interrupted != null) return self.onInterrupted(out);
+            if (self.pause_at_turn_end) return self.finish(.paused, out);
+            self.compact(.overflow, out);
+        },
         .stop => self.onInterrupted(out),
         .finish => if (self.interrupted == .steer) self.onInterrupted(out) else self.finish(.done, out),
     }

@@ -286,6 +286,8 @@ pub const Transcript = struct {
             .queued_prompt,
             .prompt_start,
             .prompts_returned,
+            .restart_pending,
+            .restarting,
             => event.deinit(self.gpa),
         }
     }

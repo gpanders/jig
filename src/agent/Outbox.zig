@@ -347,6 +347,8 @@ fn canDrop(message: Message) bool {
         .job_start,
         .job_end,
         .job_remove,
+        .restart_pending,
+        .restarting,
         => false,
         else => true,
     };
@@ -556,7 +558,7 @@ test "a mark is reported once the messages before it went to the client" {
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 1 << 16, reports.report());
     defer outbox.destroy();
-    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .restart } } }, .limited);
+    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .{ .restart = .{} } } } }, .limited);
     outbox.mark();
     var writer = try testing.io.concurrent(write, .{outbox});
     defer {

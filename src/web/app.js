@@ -53,6 +53,7 @@ let runSince = 0;
 let statusTimer = null;
 let running = false;
 let reloading = false;
+let restartPending = "";
 let attachments = [];
 let nextAttachmentId = 1;
 
@@ -1512,6 +1513,15 @@ function handle(message) {
     case "status": renderStatus(params); break;
     case "dialog_open": openDialog(params); break;
     case "dialog_close": closeDialog(params); break;
+    case "restart_pending":
+      restartPending = params || "";
+      renderRestartPending();
+      break;
+    case "restarting":
+      restartPending = "";
+      renderRestartPending();
+      reloadProxy();
+      break;
     case "agent_start":
     case "agent_update":
       agents.set(params.id, params);
@@ -1705,13 +1715,39 @@ function reloadProxy() {
   waitForReload();
 }
 
-function reloadAll() {
+function renderRestartPending() {
+  const box = $("restart-pending");
+  if (!restartPending) {
+    box.hidden = true;
+    return;
+  }
+  const text = $("restart-pending-text");
+  const button = $("restart-now");
+  if (restartPending === "forcing restart") {
+    text.textContent = "Restarting now…";
+    button.hidden = true;
+  } else {
+    text.textContent = `Pending restart (${restartPending})`;
+    button.hidden = false;
+  }
+  box.hidden = false;
+}
+
+function reloadAll(forceOverride) {
   if (!session || !events) {
     reloadProxy();
     return;
   }
-  request("restart", undefined, (_result, err) => {
+  const force = typeof forceOverride === "boolean" ? forceOverride : Boolean(restartPending);
+  request("restart", { force }, (result, err) => {
     if (err && err.code !== "detached") return;
+    if (result?.pending) {
+      restartPending = result.reason || "safe point";
+      renderRestartPending();
+      return;
+    }
+    restartPending = "";
+    renderRestartPending();
     reloadProxy();
   });
 }
@@ -1719,12 +1755,16 @@ function reloadAll() {
 function connect(id) {
   if (events) events.close();
   pending.clear();
+  restartPending = "";
+  renderRestartPending();
   if (id !== session?.id) viewing = null;
   const params = new URLSearchParams({ token, session: id });
   const source = new EventSource(`/events?${params}`);
   events = source;
   source.addEventListener("hello", (event) => {
     client = JSON.parse(event.data).client;
+    restartPending = "";
+    renderRestartPending();
     for (const [id] of pending) settle({ id, error: { code: "detached", message: "reconnected" } });
     $("dialogs").replaceChildren();
     attach();
@@ -2260,6 +2300,7 @@ $("restart").onclick = () => {
   $("settings").hidden = true;
   reloadAll();
 };
+$("restart-now").onclick = () => reloadAll(true);
 
 applyLook();
 setThinking(options.thinking);

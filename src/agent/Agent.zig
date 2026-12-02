@@ -30,6 +30,10 @@ interrupted: bool = false,
 waiting_for_user: bool = false,
 /// The core stops. No run starts again.
 stopping: bool = false,
+/// A restart is latched. No new turn or run starts until restart clears or execs.
+pausing: bool = false,
+/// The current run paused mid-flight for a restart and should resume after exec.
+paused_for_restart: bool = false,
 /// The last run ended for lack of memory.
 out_of_memory: bool = false,
 /// Maximum automatic retries per request, for each run.
@@ -79,6 +83,10 @@ pub const Event = union(enum) {
     interrupt: Run.Interrupt,
     /// The loop set the agent's latch and dropped its queued prompts.
     stop,
+    /// Latch a restart so the current run pauses at the next safe turn boundary.
+    pause_for_restart,
+    /// Start a run on existing journal history without a new user prompt.
+    resume_run,
     /// `take_input` failed for lack of memory. The loop skipped the commands
     /// after it.
     out_of_memory,
@@ -154,6 +162,11 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
                     out.appendAssumeCapacity(.{ .notice = .interrupted });
                     return self.runEndHooks(out);
                 }
+                if (self.pausing) {
+                    self.paused_for_restart = true;
+                    self.state = .idle;
+                    return;
+                }
                 self.begin(false, out);
             },
             .before_end => |count| self.continueWith(count, out),
@@ -180,6 +193,17 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
             self.queued = 0;
             self.interrupt(.stop, out);
         },
+        .pause_for_restart => {
+            self.pausing = true;
+            if (self.state == .running) self.forward(.pause_at_turn_end, out);
+        },
+        .resume_run => {
+            if (self.state == .idle and self.mayRunAgain()) {
+                self.waiting_for_user = false;
+                self.out_of_memory = false;
+                self.start(out);
+            }
+        },
         .out_of_memory => switch (self.state) {
             .starting => {
                 self.out_of_memory = true;
@@ -194,7 +218,7 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
 
 /// Whether the input that waits may start a run.
 fn mayRunAgain(self: *const Agent) bool {
-    return !self.stopping and !self.interrupted and !self.out_of_memory;
+    return !self.stopping and !self.pausing and !self.interrupted and !self.out_of_memory;
 }
 
 fn hasInput(self: *const Agent) bool {
@@ -255,6 +279,11 @@ fn forwardRun(self: *Agent, run_event: ?Run.Event, out: *Commands) void {
 
 /// Goes on after the run ended with `outcome`.
 fn runEnded(self: *Agent, outcome: Run.Outcome, out: *Commands) void {
+    if (outcome == .paused) {
+        self.paused_for_restart = true;
+        self.state = .idle;
+        return;
+    }
     if (outcome == .out_of_memory) {
         self.out_of_memory = true;
         out.appendAssumeCapacity(.{ .notice = .out_of_memory });
@@ -292,8 +321,10 @@ fn runEndHooks(self: *Agent, out: *Commands) void {
 fn settle(self: *Agent, out: *Commands) void {
     const stopped = self.interrupted or self.stopping;
     if (self.interrupted or self.out_of_memory) {
-        if (self.queued > 0) out.appendAssumeCapacity(.return_prompts);
-        self.queued = 0;
+        if (!self.pausing) {
+            if (self.queued > 0) out.appendAssumeCapacity(.return_prompts);
+            self.queued = 0;
+        }
         self.waiting_for_user = true;
     }
     self.interrupted = false;

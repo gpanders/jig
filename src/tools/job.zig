@@ -887,6 +887,16 @@ pub const Jobs = struct {
         }
     }
 
+    /// Stops every running background job.
+    pub fn stopAll(self: *Jobs) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.entries.values()) |job| {
+            if (job.status != null) continue;
+            stopLocked(self.io, job);
+        }
+    }
+
     fn stopLocked(io: Io, job: *Job) void {
         if (job.status != null) return;
         job.stopping = true;

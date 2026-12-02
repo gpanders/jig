@@ -34,9 +34,20 @@ const Loop = @This();
 
 core: *Core,
 clients: Clients = .{},
-/// The connection that gets the response to a restart. The restart runs
-/// once that response went to its UI.
-restarting: ?u32 = null,
+/// Connections that must finish delivering `restart` / `restarting` before exec.
+restarting_marks: std.ArrayList(u32) = .empty,
+/// The UI that requested an immediate restart; if it closes before receiving its
+/// answer, the restart is cancelled.
+restarting_requester: ?u32 = null,
+/// A restart was requested and is waiting for the next safe point.
+restart_pending: bool = false,
+/// A forced restart is interrupting live work to exec immediately.
+restart_forced: bool = false,
+/// Whether the replacement core should resume the run immediately after load.
+restart_resume: bool = false,
+/// Last `restart_pending` reason sent to attached UIs.
+restart_reason_buf: [128]u8 = undefined,
+restart_reason_len: usize = 0,
 /// Every agent of the tree, the root first.
 tree: Tree = undefined,
 stopping: bool = false,
@@ -1014,6 +1025,7 @@ pub fn main(core: *Core, root: *Session) void {
     for (core.startup_events) |event| self.sendNotice(event.kind, event.text);
     defer root_agent.streaming.deinit(core.gpa);
     defer self.open_dialogs.deinit(core.gpa);
+    defer self.restarting_marks.deinit(core.gpa);
     defer actions.freeList(core.gpa, self.custom_actions);
     defer actions.freeList(core.gpa, root_agent.published);
     self.refreshCustomActions();
@@ -1026,6 +1038,7 @@ pub fn main(core: *Core, root: *Session) void {
         const next = switch (taken) {
             .requests => |incoming| {
                 self.handle(incoming);
+                if (self.restart_pending) self.tryPendingRestart();
                 continue;
             },
             .events => |event| event,
@@ -1101,8 +1114,8 @@ pub fn main(core: *Core, root: *Session) void {
                 } else self.answer(prompted.reply, .submit);
             },
             .stale => |serial| self.resync(serial),
-            .marked => |serial| if (self.restarting == serial) {
-                self.restarting = null;
+            .marked => |serial| if (self.removeRestartMark(serial) and self.restarting_marks.items.len == 0) {
+                self.restarting_requester = null;
                 self.restart();
                 self.wakeHeld();
             },
@@ -1139,6 +1152,11 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .published => if (core.vars) |vars| {
                 if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
+            },
+            .resume_run => {
+                if (!self.stopping and self.shouldResumeHistory()) {
+                    self.advanceAgent(self.rootAgent(), .resume_run);
+                }
             },
             .activity => |set| {
                 defer core.gpa.free(set.agent);
@@ -1196,6 +1214,7 @@ pub fn main(core: *Core, root: *Session) void {
                 if (self.open_dialogs.blocked() != before) self.sendStatuses();
             },
         }
+        if (self.restart_pending) self.tryPendingRestart();
     }
     self.workers.await(core.io);
     assert(self.childCount() == 0);
@@ -1224,11 +1243,32 @@ fn shouldContinue(self: *Loop) bool {
 fn forget(self: *Loop, serial: u32) void {
     self.clients.forget(self.core.gpa, serial);
     self.endIfAlone();
-    if (self.restarting == serial) {
-        self.restarting = null;
-        self.core.restart.?.cancel(self.core.restart.?.ctx);
-        self.wakeHeld();
+    if (self.removeRestartMark(serial)) {
+        if (self.restarting_requester == serial) {
+            self.restarting_marks.clearRetainingCapacity();
+            self.restarting_requester = null;
+            self.core.restart.?.cancel(self.core.restart.?.ctx);
+            self.wakeHeld();
+        } else if (self.restarting_marks.items.len == 0) {
+            self.restarting_requester = null;
+            self.restart();
+            self.wakeHeld();
+        }
     }
+}
+
+fn isRestarting(self: *const Loop) bool {
+    return self.restarting_marks.items.len > 0;
+}
+
+fn removeRestartMark(self: *Loop, serial: u32) bool {
+    for (self.restarting_marks.items, 0..) |marked, idx| {
+        if (marked == serial) {
+            _ = self.restarting_marks.swapRemove(idx);
+            return true;
+        }
+    }
+    return false;
 }
 
 /// Gives the client of `serial` its whole state again, after it missed messages.
@@ -1805,29 +1845,17 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         },
         .restart, .stop => {
             if (self.clients.isPending(incoming.from)) return self.fail(reply, .busy);
-            if (self.clients.uiIndex(incoming.from.serial) == null) return self.fail(reply, .not_attached);
-
-            if (self.restarting != null) {
+            if (self.isRestarting()) {
                 return self.fail(reply, .busy);
             }
+            if (self.clients.uiIndex(incoming.from.serial) == null) return self.fail(reply, .not_attached);
         },
         else => {},
     }
 
     switch (request.method) {
         .attach => |ui| self.attach(reply, ui),
-        .restart => {
-            if (self.busy()) return self.fail(reply, .busy);
-            if (self.core.restart == null) return self.fail(reply, .restart_failed);
-            // The UI attaches again, to the new core or to this one when
-            // the restart fails. The restart runs once the UI has the
-            // response.
-            self.answer(reply, .restart);
-            self.clients.removeUi(self.core.gpa, reply.to.serial);
-            self.clients.unsubscribe(self.core.gpa, reply.to.serial, null);
-            self.restarting = reply.to.serial;
-            reply.to.mark();
-        },
+        .restart => |req| self.handleRestart(reply, req),
         .detach => self.detach(reply),
         .subscribe => |id| {
             defer self.core.gpa.free(id);
@@ -1921,20 +1949,228 @@ fn busy(self: *Loop) bool {
     return self.anyRuns() or self.rootAgent().queued.items.len > 0 or jobs_run or self.childCount() > 0;
 }
 
+/// Whether the core is at a safe point to exec a replacement core.
+/// Queued root prompts and waiting root events are flushed to the journal
+/// right before exec and do not block the safe point.
+fn atSafePoint(self: *const Loop) bool {
+    const jobs_run = if (self.core.jobs) |jobs| jobs.running() > 0 else false;
+    return !self.anyRuns() and
+        !self.rootAgentConst().manual_compact and
+        !jobs_run and
+        self.childCount() == 0 and
+        self.workers.idle() and
+        self.functions == 0 and
+        self.deliveries == 0 and
+        self.clients.pending.items.len == 0;
+}
+
+fn rootAgentConst(self: *const Loop) *const Node {
+    return self.tree.list.items[0];
+}
+
+fn shouldResumeHistory(self: *const Loop) bool {
+    const messages = self.core.root.history.items(.message);
+    if (messages.len == 0) return false;
+    return switch (messages[messages.len - 1]) {
+        .user, .event, .tool_result, .summary => true,
+        .assistant => |said| said.tool_calls.len > 0,
+    };
+}
+
+fn handleRestart(self: *Loop, reply: Reply, req: protocol.RestartRequest) void {
+    if (self.core.restart == null) return self.fail(reply, .restart_failed);
+    if (self.atSafePoint()) {
+        self.beginRestart(reply);
+        return;
+    }
+
+    self.restart_pending = true;
+    if (req.force) {
+        self.forceForRestart();
+    } else {
+        self.advanceAgent(self.rootAgent(), .pause_for_restart);
+    }
+
+    var reason_buf: [128]u8 = undefined;
+    const reason = self.formatRestartReason(&reason_buf);
+    const copy = self.core.gpa.dupe(u8, reason) catch "";
+    self.answer(reply, .{ .restart = .{ .pending = true, .reason = copy } });
+    self.broadcastRestartPending(reason);
+}
+
+fn forceForRestart(self: *Loop) void {
+    const core = self.core;
+    const gpa = core.gpa;
+    const root = self.rootAgent();
+    const jobs_run = if (core.jobs) |jobs| jobs.running() > 0 else false;
+    if (root.isActive() or root.queued.items.len > 0 or root.events.items.len > 0 or
+        self.childCount() > 0 or jobs_run)
+    {
+        self.restart_resume = true;
+    }
+    self.restart_forced = true;
+    self.cancelDialogs();
+    {
+        core.status_lock.lockUncancelable(core.io);
+        defer core.status_lock.unlock(core.io);
+        for (core.sessions.items) |session| {
+            session.restart_interrupted.store(true, .release);
+            session.abort.set(core.io);
+        }
+    }
+    if (core.jobs) |jobs| jobs.stopAll();
+    {
+        self.tree.list.lockPointers();
+        defer self.tree.list.unlockPointers();
+        for (self.tree.all()) |agent| {
+            if (agent.stop_reason) |old| gpa.free(old);
+            agent.stop_reason = gpa.dupe(u8, Session.restart_aborted) catch null;
+            if (agent.session != null) {
+                self.advanceAgentOnly(agent, .pause_for_restart);
+                self.advanceAgentOnly(agent, .{ .interrupt = .stop });
+            } else {
+                agent.machine.pausing = true;
+                agent.pending_interrupt = .stop;
+            }
+        }
+    }
+    self.applyTreeChanges();
+}
+
+fn tryPendingRestart(self: *Loop) void {
+    if (!self.restart_pending or self.isRestarting() or self.stopping) return;
+    if (!self.atSafePoint()) {
+        var reason_buf: [128]u8 = undefined;
+        self.broadcastRestartPending(self.formatRestartReason(&reason_buf));
+        return;
+    }
+    self.beginRestart(null);
+}
+
+fn beginRestart(self: *Loop, reply: ?Reply) void {
+    self.flushPendingForRestart();
+    self.restart_pending = false;
+    self.restart_reason_len = 0;
+
+    if (self.core.restart.?.pause) |pause| pause(self.core.restart.?.ctx);
+    if (reply) |direct| {
+        self.answer(direct, .{ .restart = .{ .pending = false } });
+        self.broadcastUis(.restarting, direct.to.serial);
+        self.restarting_requester = direct.to.serial;
+    } else {
+        self.broadcastUis(.restarting, null);
+        self.restarting_requester = null;
+    }
+
+    self.restarting_marks.clearRetainingCapacity();
+    for (self.clients.uis.items) |ui| {
+        self.restarting_marks.append(self.core.gpa, ui.peer.serial) catch continue;
+        ui.peer.mark();
+    }
+    if (reply) |direct| {
+        self.clients.removeUi(self.core.gpa, direct.to.serial);
+        self.clients.unsubscribe(self.core.gpa, direct.to.serial, null);
+    }
+    if (self.restarting_marks.items.len == 0) {
+        self.restarting_requester = null;
+        self.restart();
+    }
+}
+
+fn flushPendingForRestart(self: *Loop) void {
+    const root = self.rootAgent();
+    if (root.machine.paused_for_restart) self.restart_resume = true;
+    if (root.events.items.len == 0 and root.queued.items.len == 0) return;
+    const queued = self.takeQueued(root);
+    // ziglint-ignore: Z026
+    self.takeInput(root, .{}, queued) catch {};
+    self.restart_resume = true;
+}
+
+fn formatRestartReason(self: *const Loop, buf: *[128]u8) []const u8 {
+    if (self.restart_forced) return "forcing restart";
+    const subagents = self.childCount();
+    const total_jobs = if (self.core.jobs) |jobs| jobs.running() else 0;
+    const bg_jobs = total_jobs -| subagents;
+    const root_busy = self.rootAgentConst().isActive() or self.rootAgentConst().manual_compact;
+    if (root_busy and bg_jobs == 0 and subagents == 0) return "end of turn";
+    if (bg_jobs > 0 and subagents > 0) {
+        return std.mem.print(buf, "{d} background {s} and {d} {s}", .{
+            bg_jobs,
+            if (bg_jobs == 1) "job" else "jobs",
+            subagents,
+            if (subagents == 1) "subagent" else "subagents",
+        }) catch "background work";
+    }
+    if (bg_jobs > 0) {
+        return std.mem.print(buf, "{d} background {s}", .{
+            bg_jobs,
+            if (bg_jobs == 1) "job" else "jobs",
+        }) catch "background jobs";
+    }
+    if (subagents > 0) {
+        return std.mem.print(buf, "{d} {s}", .{
+            subagents,
+            if (subagents == 1) "subagent" else "subagents",
+        }) catch "subagents";
+    }
+    return "current operation";
+}
+
+fn broadcastRestartPending(self: *Loop, reason: []const u8) void {
+    if (std.mem.eql(u8, self.restart_reason_buf[0..self.restart_reason_len], reason)) return;
+    const len = @min(reason.len, self.restart_reason_buf.len);
+    @memcpy(self.restart_reason_buf[0..len], reason[0..len]);
+    self.restart_reason_len = len;
+    self.broadcastUis(.{ .restart_pending = reason }, null);
+}
+
+fn broadcastUis(self: *Loop, message: protocol.Message, except_serial: ?u32) void {
+    const gpa = self.core.gpa;
+    self.clients.uis.lockPointers();
+    defer self.clients.uis.unlockPointers();
+    for (self.clients.uis.items) |ui| {
+        if (except_serial != null and ui.peer.serial == except_serial.?) continue;
+        const copy = wire.own(protocol.Message, gpa, message) catch continue;
+        ui.peer.send(copy, .exempt);
+    }
+}
+
 /// Replaces the core, or tells why it cannot.
 fn restart(self: *Loop) void {
     var buffer: [128]u8 = undefined;
     const replace = self.core.restart.?;
-    if (self.busy()) {
+    if (!self.atSafePoint()) {
         replace.cancel(replace.ctx);
+        self.clearRestartState();
         return self.sendNotice(.err, "cannot restart: busy");
     }
     const current = self.selection();
     const model = if (current.isNone()) null else self.core.full_names[current.model];
     const has_file = if (self.core.root.journal) |journal| journal.hasFile() else false;
     const kept = if (self.core.recorded() and has_file) self.core.id else "";
+    if (kept.len > 0) {
+        if (self.core.root.journal) |journal| {
+            // ziglint-ignore: Z026
+            journal.restart(self.restart_resume) catch {};
+        }
+    }
     const err = replace.run(replace.ctx, kept, model, current.wanted);
+    self.clearRestartState();
     self.sendNotice(.err, std.mem.print(&buffer, "cannot restart: {t}", .{err}) catch unreachable);
+}
+
+fn clearRestartState(self: *Loop) void {
+    self.restart_pending = false;
+    self.restart_forced = false;
+    self.restart_resume = false;
+    self.restart_reason_len = 0;
+    const root = self.rootAgent();
+    root.machine.pausing = false;
+    root.machine.paused_for_restart = false;
+    self.core.status_lock.lockUncancelable(self.core.io);
+    defer self.core.status_lock.unlock(self.core.io);
+    for (self.core.sessions.items) |session| session.restart_interrupted.store(false, .release);
 }
 
 fn selection(self: *Loop) Core.Selection {
@@ -2268,6 +2504,11 @@ fn finishAttach(self: *Loop, attached: Core.Attached) void {
     pending.peer.send(.{ .response = .{ .id = pending.id, .outcome = outcome } }, .exempt);
     const notes = copyNotes(gpa, attached.notes) catch &.{};
     self.clients.uis.appendAssumeCapacity(.{ .peer = pending.peer, .accept = pending.accept, .notes = notes });
+    if (self.restart_pending and self.restart_reason_len > 0) {
+        if (gpa.dupe(u8, self.restart_reason_buf[0..self.restart_reason_len])) |copy| {
+            pending.peer.send(.{ .restart_pending = copy }, .exempt);
+        } else |_| {}
+    }
     if (self.clients.isSubscriber(pending.peer.serial)) self.welcome(pending.peer);
 }
 
@@ -2411,7 +2652,7 @@ fn wake(self: *Loop, pending: PendingEvent) void {
     if (self.stopping) return pending.deinit(gpa);
     const root = self.rootAgent();
     root.events.append(gpa, pending) catch return pending.deinit(gpa);
-    if (root.manual_compact or self.restarting != null or self.selection().isNone()) return;
+    if (root.manual_compact or self.isRestarting() or self.restart_pending or self.selection().isNone()) return;
     self.advanceAgent(root, .event_added);
 }
 
@@ -2421,7 +2662,7 @@ fn wake(self: *Loop, pending: PendingEvent) void {
 fn wakeHeld(self: *Loop) void {
     const root = self.rootAgent();
     if (root.events.items.len == 0 or root.isActive() or root.machine.waiting_for_user) return;
-    if (self.stopping or self.restarting != null or self.selection().isNone()) return;
+    if (self.stopping or self.isRestarting() or self.restart_pending or self.selection().isNone()) return;
     root.machine.events = @intCast(root.events.items.len - 1);
     self.advanceAgent(root, .event_added);
 }
@@ -2598,6 +2839,8 @@ fn childOutcome(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) Chi
     }
     const ending: []const u8 = if (reply_kind == .out_of_memory)
         "the child agent ran out of memory"
+    else if (session.restart_interrupted.load(.acquire))
+        Session.restart_aborted
     else if (session.abort.isSet())
         "the child agent was stopped"
     else
@@ -2962,7 +3205,7 @@ fn startStep(self: *Loop, agent: *Node) ?Run.Event {
     const session = agent.session.?;
     const batch = &session.batch.?;
     if (!batch.busy()) {
-        if (batch.step == .change) batch.answer(Session.Batch.aborted);
+        if (batch.step == .change) batch.answer(session.abortMessage());
         return stepEnded(agent);
     }
     _ = handOff(agent);
@@ -3246,7 +3489,7 @@ fn sendSession(self: *Loop) void {
 
 fn canChangeDir(self: *Loop) bool {
     return !self.busy() and self.functions == 0 and self.deliveries == 0 and self.workers.idle() and
-        self.clients.pending.items.len == 0 and self.restarting == null;
+        self.clients.pending.items.len == 0 and !self.isRestarting();
 }
 
 fn changeDir(self: *Loop, reply: Reply, path: []const u8) void {

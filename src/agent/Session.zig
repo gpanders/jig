@@ -91,6 +91,9 @@ title: []u8 = &.{},
 /// Whether `title` changed since it was last written to `journal`. Guarded by
 /// `core.status_lock`.
 title_dirty: bool = false,
+/// Set when a forced restart interrupts this session so tool results and
+/// interruption records say "interrupted by restart".
+restart_interrupted: std.atomic.Value(bool) = .init(false),
 /// The files whose contents went to the session's model. Only the session's
 /// calls change it, one at a time.
 seen: tools.Seen,
@@ -765,7 +768,9 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
             for (stream.kept_calls) |call| try self.recordPlain(stream, call.id, text);
         },
         .skip_calls => |index| try self.skipRemaining(&ctx.stream.?, index),
-        .record_interrupted => try self.recordInterrupted(null),
+        .record_interrupted => try self.recordInterrupted(
+            if (self.restart_interrupted.load(.acquire)) restart_aborted else null,
+        ),
         .notice => |problem| self.showProblem(ctx, problem),
         .reset_abort, .check, .call, .change, .add_prompts, .add_events, .end => unreachable,
     }
@@ -1511,6 +1516,12 @@ pub const Batch = struct {
     }
 };
 
+pub const restart_aborted = "interrupted by restart";
+
+pub fn abortMessage(self: *const Session) []const u8 {
+    return if (self.restart_interrupted.load(.acquire)) restart_aborted else Batch.aborted;
+}
+
 /// Runs `batch`'s current step for each call. Mutates only `self.seen`.
 pub fn runStep(self: *Session, batch: *Batch) void {
     const core = self.core;
@@ -1535,7 +1546,7 @@ pub fn runStep(self: *Session, batch: *Batch) void {
             .out_of_memory,
         .unchecked, .allowed, .done, .out_of_memory => {},
     };
-    batch.answer(Batch.aborted);
+    batch.answer(self.abortMessage());
 }
 
 pub fn recordBatch(self: *Session, batch: *const Batch) !void {
@@ -1592,7 +1603,11 @@ fn runCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call: 
     // The user can interrupt after the checks.
     if (ctx.abort.isSet()) return .allowed;
     const found = core.registry.find(call.name);
-    return .{ .ran = Registry.execute(ctx, arena, call.name, found, call.args_json) };
+    const result = Registry.execute(ctx, arena, call.name, found, call.args_json);
+    if (result.is_error and self.restart_interrupted.load(.acquire)) {
+        return .{ .done = tools.plainResult(arena, restart_aborted, true) };
+    }
+    return .{ .ran = result };
 }
 
 fn changeResult(
@@ -1817,7 +1832,7 @@ fn keepSummary(self: *Session, ctx: *RunContext) void {
 }
 
 fn skipRemaining(self: *Session, stream: *const Stream, index: u32) !void {
-    const skip = "not run: aborted by user";
+    const skip = self.abortMessage();
     for (stream.kept_calls[index..]) |call| try self.recordPlain(stream, call.id, skip);
 }
 

@@ -194,6 +194,16 @@ pub const Title = struct {
     title: []const u8,
 };
 
+/// The core restarted here. When `resume` is true, loading this journal
+/// continues the interrupted or paused run automatically.
+pub const Restart = struct {
+    type: []const u8 = "restart",
+    id: u32,
+    parent: ?u32,
+    time: i64,
+    @"resume": bool = false,
+};
+
 pub const Usage = struct {
     type: []const u8 = "usage",
     id: u32,
@@ -366,6 +376,8 @@ pub const Loaded = struct {
     last_request: ?Request,
     /// The id of the last record. Null when the file has no record.
     leaf: ?u32,
+    /// Whether the latest restart record asked the next core to resume the run.
+    resume_run: bool = false,
     /// How many bytes of the text are whole lines.
     valid_len: usize,
 
@@ -445,6 +457,7 @@ pub const Record = union(enum) {
     compaction: Compaction,
     cwd: Cwd,
     title: Title,
+    restart: Restart,
 };
 
 /// A session file as its records.
@@ -498,7 +511,7 @@ fn recordToMessage(arena: Allocator, record: Record) Allocator.Error!?struct { i
             .message = .{ .tool_result = .{ .call_id = r.call_id, .text = r.text, .images = r.images } },
         },
         .event => |r| .{ .id = r.id, .message = .{ .event = .{ .source = r.source, .text = r.text } } },
-        .compaction, .selection, .cwd, .title, .usage, .nested_call => null,
+        .compaction, .selection, .cwd, .title, .usage, .nested_call, .restart => null,
     };
 }
 
@@ -720,7 +733,7 @@ fn checkLastResults(path: []const Record, damage: ?*Damage) ParseError!void {
     var calls: []const Assistant.Call = &.{};
     var first = path.len;
     while (first > 0) : (first -= 1) switch (path[first - 1]) {
-        .tool_result, .nested_call, .usage, .selection, .cwd, .title => {},
+        .tool_result, .nested_call, .usage, .selection, .cwd, .title, .restart => {},
         .assistant => |record| {
             calls = record.calls;
             break;
@@ -766,14 +779,20 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: boo
     var chosen: ?Selection = null;
     var moved: ?Cwd = null;
     var renamed: ?Title = null;
+    var resume_run = false;
     for (file.path) |entry| {
         if (try recordToMessage(arena, entry)) |item| {
             try appendOwned(gpa, &history, item.id, item.message);
+            resume_run = false;
         } else switch (entry) {
-            .compaction => |record| try compact(gpa, &history, record),
+            .compaction => |record| {
+                try compact(gpa, &history, record);
+                resume_run = false;
+            },
             .selection => |record| chosen = record,
             .cwd => |record| moved = record,
             .title => |record| renamed = record,
+            .restart => |record| resume_run = record.@"resume",
             else => {},
         }
     }
@@ -816,6 +835,7 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: boo
         .title = title,
         .used = used,
         .leaf = file.leaf,
+        .resume_run = resume_run,
         .valid_len = file.valid_len,
     };
 }
@@ -1365,6 +1385,15 @@ pub fn usage(self: *Journal, model: []const u8, used: provider.Usage) Error!void
         .output = used.output,
         .cache_read = used.cache_read,
         .cache_write = used.cache_write,
+    });
+}
+
+pub fn restart(self: *Journal, resume_run: bool) Error!void {
+    _ = try self.appendRecord(Restart{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = self.now(),
+        .@"resume" = resume_run,
     });
 }
 
@@ -2296,4 +2325,47 @@ test "nested_call records round-trip and do not affect model history or result o
     try testing.expectEqual(3, loaded.history.len);
     try testing.expectEqualSlices(u32, &.{ 0, 1, 4 }, loaded.history.items(.id));
     try testing.expectEqualStrings("call-cm", loaded.history.items(.message)[2].tool_result.call_id);
+}
+
+test "restart record carries resume_run until a new message or idle restart clears it" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var journal: Journal = undefined;
+    try journal.createMemory(testing.allocator, testing.io, "/tmp");
+    defer journal.close();
+
+    _ = try journal.user("go", 0);
+    _ = try journal.assistant("fake/fake", .{
+        .text = "",
+        .tool_calls = &.{.{ .id = "c1", .name = "echo", .args_json = "{}" }},
+    }, &.{}, 0);
+    _ = try journal.toolResult("c1", false, "ok", &.{}, .{}, &.{}, 0);
+    try journal.restart(true);
+
+    {
+        const bytes = try journal.snapshot(arena);
+        var loaded = try parse(testing.allocator, bytes);
+        defer loaded.deinit(testing.allocator);
+        try testing.expect(loaded.resume_run);
+        try testing.expectEqual(3, loaded.history.len);
+    }
+
+    _ = try journal.assistant("fake/fake", .{ .text = "continued", .tool_calls = &.{} }, &.{}, 0);
+    {
+        const bytes = try journal.snapshot(arena);
+        var loaded = try parse(testing.allocator, bytes);
+        defer loaded.deinit(testing.allocator);
+        try testing.expect(!loaded.resume_run);
+    }
+
+    try journal.restart(true);
+    try journal.restart(false);
+    {
+        const bytes = try journal.snapshot(arena);
+        var loaded = try parse(testing.allocator, bytes);
+        defer loaded.deinit(testing.allocator);
+        try testing.expect(!loaded.resume_run);
+    }
 }
