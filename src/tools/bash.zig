@@ -2068,6 +2068,8 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
 
     try ends.done.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
     try testing.expect(ends.incomplete);
+    // A job counts as running until its end report is delivered.
+    jobs.listen(null);
     try testing.expectEqual(0, jobs.running());
     const result = dir.call("job", .{ .action = "output", .id = id });
     try testing.expect(std.mem.startsWith(u8, result.text, "one\n"));
