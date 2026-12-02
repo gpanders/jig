@@ -11861,3 +11861,176 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
     const last_msg = compact_req.messages[compact_req.messages.len - 1].user;
     try testing.expect(std.mem.find(u8, last_msg, "keep widget names") != null);
 }
+
+test "examples/hooks/idle-compact.lua compacts after idle delay, cancels on prompt, and skips small or child runs" {
+    // 1) Large idle context compacts after default delay (1800s); a prompt before delay cancels it.
+    {
+        var t: TestHost = undefined;
+        try t.init(.{});
+        defer t.deinit();
+        try t.host.setModuleDirs(&.{"examples"});
+
+        var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+        t.host.timer_now_ns = &timer_clock;
+
+        try t.loadClean(
+            \\local idle = require("hooks.idle-compact")
+            \\assert(idle.delay == 1800 and idle.threshold == 0.5)
+            \\idle.instructions = "preserve filenames"
+        );
+        const made = t.builder.registry();
+
+        var script: helpers.Scripted = .init(&.{
+            .{ .text = &.{"first reply"}, .usage = .{ .input = 500, .output = 100 } },
+            .{ .text = &.{"second reply"}, .usage = .{ .input = 550, .output = 100 } },
+            .{ .text = &.{"compacted summary"}, .usage = .{ .input = 100, .output = 20 } },
+        });
+        defer script.deinit();
+        var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
+        defer log.deinit();
+        const model: models.Entry = .{
+            .name = "model",
+            .id = "provider/model",
+            .provider = "fake",
+            .context_window = 1000,
+            .max_output = 0,
+        };
+        const sid = "20260102T030405-deadbeef";
+        const core = try Core.init(testing.allocator, testing.io, .{
+            .environ = .empty,
+            .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+            .base_prompt = "system",
+            .registry = &made,
+            .models = (&model)[0..1],
+            .model = 0,
+            .cwd = t.dir.root,
+            .session_id = sid,
+            .compaction = .{ .auto = false, .reserve = 100, .keep_recent = 1 },
+        });
+        defer core.deinit();
+        defer {
+            t.host.stopTimers();
+            t.host.sink = null;
+            t.host.abort = null;
+            t.host.core = .{};
+        }
+        t.host.sink = core.notifier();
+        t.host.abort = &core.root.abort;
+        t.host.core = .from(core);
+        try core.start();
+        const link = try core.connect(log.deliveries(), null);
+        defer link.close();
+
+        try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try testing.expect(
+            link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+        );
+        try testing.expect(link.requests().send(.{
+            .id = 2,
+            .method = .{ .submit = .{
+                .agent = try testing.allocator.dupe(u8, sid),
+                .text = try testing.allocator.dupe(u8, "first prompt"),
+            } },
+        }));
+        try log.waitForRunEnds(1);
+
+        // Advance halfway through the 1800s delay, then send a new prompt to cancel the timer.
+        timer_clock.store(1_000_000_000 + 1000 * std.time.ns_per_s, .release);
+        t.host.lua_actor.wake();
+        try testing.expect(link.requests().send(.{
+            .id = 3,
+            .method = .{ .submit = .{
+                .agent = try testing.allocator.dupe(u8, sid),
+                .text = try testing.allocator.dupe(u8, "second prompt"),
+            } },
+        }));
+        try log.waitForRunEnds(2);
+
+        // Another 1000s (total 2000s from first run, 1000s from second) must NOT compact yet.
+        timer_clock.store(1_000_000_000 + 2000 * std.time.ns_per_s, .release);
+        t.host.lua_actor.wake();
+        try t.loadClean("return true");
+        try testing.expectEqual(@as(usize, 0), log.count(.compaction));
+
+        // Crossing 1800s after the second run triggers compaction with custom instructions.
+        timer_clock.store(1_000_000_000 + 2800 * std.time.ns_per_s, .release);
+        t.host.lua_actor.wake();
+        try log.waitFor(.compaction, 1);
+        const compact_req = script.requests.items[2];
+        const last_msg = compact_req.messages[compact_req.messages.len - 1].user;
+        try testing.expect(std.mem.find(u8, last_msg, "preserve filenames") != null);
+    }
+
+    // 2) Small context below threshold and subagent run_end never start a compaction timer.
+    {
+        var t: TestHost = undefined;
+        try t.init(.{});
+        defer t.deinit();
+        try t.host.setModuleDirs(&.{"examples"});
+
+        var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+        t.host.timer_now_ns = &timer_clock;
+
+        const FakeCore = struct {
+            compacts: usize = 0,
+            tokens: u64 = 200,
+            def: agents.Definition = .{ .name = "default", .description = "root" },
+
+            const Self = @This();
+
+            fn fillUsage(
+                ctx: *anyopaque,
+                _: Allocator,
+                _: []const u8,
+                status: *ui_status.Status,
+            ) Allocator.Error!bool {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                status.context = .{ .tokens = self.tokens, .window = 1000 };
+                return true;
+            }
+
+            fn metadata(ctx: *anyopaque, arena: Allocator, id: []const u8) Allocator.Error!?tools.Context.Metadata {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                return .{
+                    .session = try arena.dupe(u8, "root"),
+                    .cwd = try arena.dupe(u8, "/work"),
+                    .agent = &self.def,
+                    .agent_id = try arena.dupe(u8, id),
+                };
+            }
+
+            fn compact(ctx: *anyopaque, _: []const u8, _: []const u8) bool {
+                const self: *Self = @ptrCast(@alignCast(ctx));
+                self.compacts += 1;
+                return true;
+            }
+        };
+        var fake: FakeCore = .{};
+        t.host.core = .{
+            .ctx = &fake,
+            .fill_agent_usage = FakeCore.fillUsage,
+            .agent_metadata = FakeCore.metadata,
+            .compact = FakeCore.compact,
+        };
+
+        try t.loadClean("require('hooks.idle-compact')");
+        const made = t.builder.registry();
+
+        // Small root context (200 / 1000 < 0.5): no compaction.
+        made.runEnd(.{ .session = "root", .cwd = "/work", .agent = &fake.def, .agent_id = "root" }, t.host.sink);
+        // Large context on a child agent (parent != nil): ignored.
+        fake.tokens = 900;
+        made.runEnd(.{
+            .session = "root",
+            .cwd = "/work",
+            .agent = &fake.def,
+            .agent_id = "root/1",
+            .parent = "root",
+        }, t.host.sink);
+
+        timer_clock.store(1_000_000_000 + 3600 * std.time.ns_per_s, .release);
+        t.host.lua_actor.wake();
+        try t.loadClean("return true");
+        try testing.expectEqual(@as(usize, 0), fake.compacts);
+    }
+}
