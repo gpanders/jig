@@ -8,8 +8,8 @@ jig = {}
 
 ---@class jig.InterruptOptions Options passed to `ctx.interrupt`. Set at most one field.
 ---@field reason? string Stops the active run with this warning notice and history marker instead of `"interrupted"`.
----@field prompt? string Interrupts the active turn without a notice and sends this prompt immediately in the same run (or starts a run if idle).
----@field event? { source: string, text: string } Interrupts the active turn without a notice and delivers this event immediately in the same run (or wakes the agent if idle).
+---@field prompt? string Non-empty prompt. Interrupts the active turn without a notice and sends this prompt immediately in the same run (or starts a run if idle).
+---@field event? { source: string, text: string } Non-empty `source` and `text`. Interrupts the active turn without a notice and delivers this event immediately in the same run (or wakes the agent if idle).
 
 ---@class jig.Context First argument to callbacks invoked by Jig (except `catalog.parse`).
 ---@field now number Unix time in seconds (with fraction).
@@ -23,7 +23,7 @@ jig = {}
 ---@field agent? jig.AgentView The agent of the request, call or run, or nil outside an agent's run. Changes to the table have no effect.
 ---@field set (fun(key: "title", value: string?)) | (fun(key: "model", value: string)) | (fun(key: "thinking", value: "off"|"low"|"medium"|"high"|"max")) Updates `"title"`, `"model"`, or `"thinking"` for the agent of this context, or the root agent outside a run. Does not change fields already read from `ctx`.
 ---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
----@field interrupt fun(options?: jig.InterruptOptions): boolean Stops or redirects the agent of this context (or the root agent outside a run). Returns false if no session is running.
+---@field interrupt fun(options?: jig.InterruptOptions): boolean Stops or redirects this context's agent (or the root agent outside a run). Returns false if the core loop is not running or on allocation failure.
 ---@field jobs jig.Jobs Read-only access to background jobs started by the calling agent.
 ---@field emit fun(namespace: string, name: string, event?: table): table Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`.
 

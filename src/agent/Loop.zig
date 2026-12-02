@@ -1691,13 +1691,18 @@ fn handleInterruptAgent(self: *Loop, agent_id: []const u8, cause: Core.Interrupt
         },
         .prompt => |text| {
             if (self.stopping or self.selection().isNone()) return gpa.free(text);
+            if (agent.queued.items.len >= Core.max_queued) return gpa.free(text);
             const appended = if (agent.parent == null)
                 agent.queued.appendBounded(text)
             else
                 agent.queued.append(gpa, text);
             appended catch return gpa.free(text);
             if (agent.parent == null) {
-                if (gpa.dupe(u8, text)) |copy| self.send(.{ .queued_prompt = copy }) else |_| {}
+                if (gpa.dupe(u8, text)) |copy| {
+                    self.send(.{ .queued_prompt = copy });
+                } else |_| {
+                    // Best-effort UI echo; prompt is already queued.
+                }
                 if (agent.isActive()) self.publish();
             }
             if (!agent.manual_compact) self.advanceAgent(agent, .{ .prompted = 1 });
@@ -1705,7 +1710,7 @@ fn handleInterruptAgent(self: *Loop, agent_id: []const u8, cause: Core.Interrupt
         },
         .event => |event| {
             self.wakeAgent(agent, .{ .event = event });
-            if (isBusy(agent)) _ = self.steer(agent);
+            if (agent.events.items.len > 0) _ = self.steer(agent);
         },
     }
 }
@@ -2751,7 +2756,12 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                 );
                 self.sendNotice(.info, msg);
             },
-            .interrupted => agent.session.?.notify(.warning, "interrupted"),
+            .interrupted => {
+                const reason = agent.stop_reason;
+                agent.stop_reason = null;
+                defer if (reason) |text| core.gpa.free(text);
+                agent.session.?.notify(.warning, reason orelse "interrupted");
+            },
             .out_of_memory => {
                 // The root goes on with the next prompt. A subagent ends, and its
                 // reply says why.
@@ -3053,10 +3063,13 @@ fn compacted(self: *Loop, event: Run.Event) void {
     const kind = root.pending_interrupt;
     root.pending_interrupt = null;
     const steered = aborted and kind == .steer and !self.stopping;
+    const reason = root.stop_reason;
+    root.stop_reason = null;
+    defer if (reason) |text| self.core.gpa.free(text);
     if (oom) {
         self.sendNotice(.err, "out of memory");
     } else if (aborted and !steered) {
-        self.sendNotice(.warning, "interrupted");
+        self.sendNotice(.warning, reason orelse "interrupted");
     }
     root.session.?.release();
     root.streaming.clear(self.core.gpa);
@@ -3138,7 +3151,7 @@ fn submit(self: *Loop, reply: Reply, prompt: []const u8, interrupt_now: bool) vo
     if (interrupt_now and root.queued.items.len > 0) _ = self.steer(root);
 }
 
-/// Drains queued prompts (up to `Core.Prompts.max`) and sends `prompt_start` for root.
+/// Drains queued prompts (up to `Core.max_queued`) and sends `prompt_start` for root.
 fn takeQueued(self: *Loop, agent: *Node) Core.Prompts {
     if (agent.queued.items.len == 0) return .{};
     var taken: Core.Prompts = .{ .len = 0, .time = self.clock() };
@@ -3180,7 +3193,8 @@ fn stop(self: *Loop) void {
     self.applyTreeChanges();
 }
 
-/// Sends the text of every queued prompt back and takes them off the queue.
+/// Sends the text of every queued prompt back to the UI for root, and clears
+/// queued prompts for any agent.
 fn returnQueued(self: *Loop, agent: *Node) void {
     const gpa = self.core.gpa;
     const taken = agent.queued.items;
@@ -3191,6 +3205,8 @@ fn returnQueued(self: *Loop, agent: *Node) void {
         for (taken) |prompt| gpa.free(prompt);
         agent.queued.clearRetainingCapacity();
     }
+    if (agent.parent != null) return;
+    assert(taken.len <= Core.max_queued);
     var parts: [Core.max_queued][]const u8 = undefined;
     var kept: usize = 0;
     for (taken) |prompt| {

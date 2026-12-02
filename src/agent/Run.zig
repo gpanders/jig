@@ -183,7 +183,8 @@ pub const Command = union(enum) {
     skip_calls: u32,
     /// Runs the `turn_end` hooks. Answers with `turn_ended`.
     end_turn,
-    /// Adds an "interrupted" event to history and journal for a manual stop.
+    /// Adds a stop/interrupt event to history and journal using the stop reason
+    /// or `"interrupted"`.
     record_interrupted,
     notice: Problem,
     end: Outcome,

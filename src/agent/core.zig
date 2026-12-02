@@ -137,6 +137,7 @@ pub const Core = struct {
     confirms: std.AutoHashMapUnmanaged(u32, *Reply) = .empty,
     confirms_lock: std.Io.Mutex = .init,
     loop_task: ?std.Io.Future(void) = null,
+    loop_running: std.atomic.Value(bool) = .init(false),
 
     pub const Wake = struct {
         /// The agent that gets `event`, or null for the root agent. Owned by
@@ -615,6 +616,8 @@ pub const Core = struct {
     /// the prompts they submit. No UI is attached yet.
     pub fn start(self: *Core) !void {
         errdefer self.stop();
+        self.loop_running.store(true, .release);
+        errdefer self.loop_running.store(false, .release);
         self.loop_task = try self.io.concurrent(Loop.main, .{ self, &self.root });
         if (self.jobs) |jobs| jobs.listen(.{
             .ctx = self,
@@ -1368,6 +1371,7 @@ pub const Core = struct {
         // The loop takes the queued requests before `stop`.
         self.inbox.close(self.io);
         if (self.loop_task) |*task| {
+            self.loop_running.store(false, .release);
             self.events.putUncancelable(self.io, .end) catch unreachable;
             task.await(self.io);
             self.loop_task = null;
@@ -1486,21 +1490,30 @@ pub const Core = struct {
     }
 
     /// Schedules an interrupt of `agent_id` (empty means root) with `cause`.
-    /// Safe from any task; returns false if the core has not started or on OOM.
-    pub fn interruptAgent(self: *Core, agent_id: []const u8, cause: InterruptCause) bool {
-        if (self.loop_task == null) return false;
-        const owned_agent = self.gpa.dupe(u8, agent_id) catch return false;
+    /// Safe from any task. Returns false if the core is not running or on OOM.
+    pub fn interruptAgent(self: *Core, agent_id: []const u8, cause: *const InterruptCause) bool {
+        if (!self.loop_running.load(.acquire)) return false;
+        const event = self.buildInterruptEvent(agent_id, cause) catch return false;
+        self.events.putUncancelable(self.io, event) catch unreachable;
+        return true;
+    }
+
+    fn buildInterruptEvent(
+        self: *Core,
+        agent_id: []const u8,
+        cause: *const InterruptCause,
+    ) std.mem.Allocator.Error!Event {
+        const owned_agent = try self.gpa.dupe(u8, agent_id);
         errdefer self.gpa.free(owned_agent);
-        const owned_cause: InterruptCause = switch (cause) {
-            .stop => |reason| .{ .stop = if (reason) |text| self.gpa.dupe(u8, text) catch return false else null },
-            .prompt => |text| .{ .prompt = self.gpa.dupe(u8, text) catch return false },
-            .event => |ev| .{ .event = ev.dupe(self.gpa) catch return false },
+        const owned_cause: InterruptCause = switch (cause.*) {
+            .stop => |reason| .{ .stop = if (reason) |text| try self.gpa.dupe(u8, text) else null },
+            .prompt => |text| .{ .prompt = try self.gpa.dupe(u8, text) },
+            .event => |ev| .{ .event = try ev.dupe(self.gpa) },
         };
-        self.events.putUncancelable(self.io, .{ .interrupt_agent = .{
+        return .{ .interrupt_agent = .{
             .agent = owned_agent,
             .cause = owned_cause,
-        } }) catch unreachable;
-        return true;
+        } };
     }
 
     /// Opens a dialog and returns its id. Callable from any task. Copies
@@ -11926,7 +11939,7 @@ test "interruptAgent supports stop with custom reason and urgent event steering"
 
         try harness.submit("go");
         try harness.log.waitFor(.text_delta, 1);
-        try testing.expect(harness.core.interruptAgent("", .{ .stop = "budget exceeded" }));
+        try testing.expect(harness.core.interruptAgent("", &.{ .stop = "budget exceeded" }));
         try harness.log.waitForRunEnds(1);
 
         var saw_reason = false;
@@ -11957,7 +11970,7 @@ test "interruptAgent supports stop with custom reason and urgent event steering"
 
         try harness.submit("go");
         try harness.log.waitFor(.text_delta, 1);
-        try testing.expect(harness.core.interruptAgent("", .{ .event = .{
+        try testing.expect(harness.core.interruptAgent("", &.{ .event = .{
             .source = "watcher",
             .text = "config changed",
         } }));
@@ -11970,6 +11983,27 @@ test "interruptAgent supports stop with custom reason and urgent event steering"
             .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } },
             .{ .event = .{ .source = "watcher", .text = "config changed" } },
         }, harness.request(1).messages);
+    }
+
+    // 3) Urgent event on an idle agent starts a run without immediately steering its own turn.
+    {
+        var harness: Harness = undefined;
+        try harness.init(&.{
+            .{ .text = &.{"started cleanly"} },
+        });
+        defer harness.deinit();
+
+        try testing.expect(harness.core.interruptAgent("", &.{ .event = .{
+            .source = "watcher",
+            .text = "wake up",
+        } }));
+        try harness.log.waitForRunEnds(1);
+
+        try testing.expectEqual(0, harness.log.count(.notice));
+        try testing.expectEqual(1, harness.script.count());
+        try expectMessages(&.{
+            .{ .event = .{ .source = "watcher", .text = "wake up" } },
+        }, harness.request(0).messages);
     }
 }
 

@@ -325,7 +325,7 @@ pub const Host = struct {
     /// Interrupts or steers an agent from a Lua callback. Safe from any task.
     pub const Interrupter = struct {
         ctx: *anyopaque,
-        interrupt: *const fn (ctx: *anyopaque, agent: []const u8, cause: Cause) bool,
+        interrupt: *const fn (ctx: *anyopaque, agent: []const u8, cause: *const Cause) bool,
 
         pub const Cause = union(enum) {
             stop: ?[]const u8,
@@ -2521,62 +2521,65 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     }
 }
 
-/// `ctx.interrupt(options?)`: stops or redirects the agent of this context.
+/// `ctx.interrupt(options?)`: stops or redirects this context's agent.
 fn ctxInterrupt(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
     const agent = lua.string(state, c.lua_upvalueindex(2)).?;
     const cause: Host.Interrupter.Cause = switch (c.lua_type(state, 1)) {
         c.LUA_TNIL, c.LUA_TNONE => .{ .stop = null },
-        c.LUA_TTABLE => parseInterruptCause(state),
+        c.LUA_TTABLE => parseInterruptCause(state, host.jobArena()),
         else => lua.raise(state, "ctx.interrupt: options must be a table or nil", .{}),
     };
     const interrupter = host.interrupter orelse {
         c.lua_pushboolean(state, 0);
         return 1;
     };
-    const ok = interrupter.interrupt(interrupter.ctx, agent, cause);
+    const ok = interrupter.interrupt(interrupter.ctx, agent, &cause);
     c.lua_pushboolean(state, if (ok) 1 else 0);
     return 1;
 }
 
-fn parseInterruptCause(state: State) Host.Interrupter.Cause {
+fn parseInterruptCause(state: State, arena: Allocator) Host.Interrupter.Cause {
     var count: u8 = 0;
     var reason: ?[]const u8 = null;
     var prompt: ?[]const u8 = null;
-    var ev_source: ?[]const u8 = null;
-    var ev_text: ?[]const u8 = null;
+    var event_source: ?[]const u8 = null;
+    var event_text: ?[]const u8 = null;
 
-    const reason_t = c.lua_getfield(state, 1, "reason");
-    if (reason_t != c.LUA_TNIL) {
-        if (reason_t != c.LUA_TSTRING) lua.raise(state, "ctx.interrupt: reason must be a string", .{});
-        reason = lua.string(state, -1).?;
+    const reason_type = c.lua_getfield(state, 1, "reason");
+    if (reason_type != c.LUA_TNIL) {
+        if (reason_type != c.LUA_TSTRING) lua.raise(state, "ctx.interrupt: reason must be a string", .{});
+        reason = arena.dupe(u8, lua.string(state, -1).?) catch outOfMemory(state);
         count += 1;
     }
     c.lua_pop(state, 1);
 
-    const prompt_t = c.lua_getfield(state, 1, "prompt");
-    if (prompt_t != c.LUA_TNIL) {
-        if (prompt_t != c.LUA_TSTRING) lua.raise(state, "ctx.interrupt: prompt must be a string", .{});
-        prompt = lua.string(state, -1).?;
-        if (prompt.?.len == 0) lua.raise(state, "ctx.interrupt: prompt must not be empty", .{});
+    const prompt_type = c.lua_getfield(state, 1, "prompt");
+    if (prompt_type != c.LUA_TNIL) {
+        if (prompt_type != c.LUA_TSTRING) lua.raise(state, "ctx.interrupt: prompt must be a string", .{});
+        const raw = lua.string(state, -1).?;
+        if (raw.len == 0) lua.raise(state, "ctx.interrupt: prompt must not be empty", .{});
+        prompt = arena.dupe(u8, raw) catch outOfMemory(state);
         count += 1;
     }
     c.lua_pop(state, 1);
 
-    const event_t = c.lua_getfield(state, 1, "event");
-    if (event_t != c.LUA_TNIL) {
-        if (event_t != c.LUA_TTABLE) lua.raise(state, "ctx.interrupt: event must be a table", .{});
-        const src_t = c.lua_getfield(state, -1, "source");
-        if (src_t != c.LUA_TSTRING) lua.raise(state, "ctx.interrupt: event.source must be a string", .{});
-        ev_source = lua.string(state, -1).?;
-        if (ev_source.?.len == 0) lua.raise(state, "ctx.interrupt: event.source must not be empty", .{});
+    const event_type = c.lua_getfield(state, 1, "event");
+    if (event_type != c.LUA_TNIL) {
+        if (event_type != c.LUA_TTABLE) lua.raise(state, "ctx.interrupt: event must be a table", .{});
+        const source_type = c.lua_getfield(state, -1, "source");
+        if (source_type != c.LUA_TSTRING) lua.raise(state, "ctx.interrupt: event.source must be a string", .{});
+        const raw_source = lua.string(state, -1).?;
+        if (raw_source.len == 0) lua.raise(state, "ctx.interrupt: event.source must not be empty", .{});
+        event_source = arena.dupe(u8, raw_source) catch outOfMemory(state);
         c.lua_pop(state, 1);
 
-        const txt_t = c.lua_getfield(state, -1, "text");
-        if (txt_t != c.LUA_TSTRING) lua.raise(state, "ctx.interrupt: event.text must be a string", .{});
-        ev_text = lua.string(state, -1).?;
-        if (ev_text.?.len == 0) lua.raise(state, "ctx.interrupt: event.text must not be empty", .{});
+        const text_type = c.lua_getfield(state, -1, "text");
+        if (text_type != c.LUA_TSTRING) lua.raise(state, "ctx.interrupt: event.text must be a string", .{});
+        const raw_text = lua.string(state, -1).?;
+        if (raw_text.len == 0) lua.raise(state, "ctx.interrupt: event.text must not be empty", .{});
+        event_text = arena.dupe(u8, raw_text) catch outOfMemory(state);
         c.lua_pop(state, 1);
         count += 1;
     }
@@ -2584,7 +2587,7 @@ fn parseInterruptCause(state: State) Host.Interrupter.Cause {
 
     if (count > 1) lua.raise(state, "ctx.interrupt: set at most one of reason, prompt, or event", .{});
     if (prompt) |text| return .{ .prompt = text };
-    if (ev_source) |source| return .{ .event = .{ .source = source, .text = ev_text.? } };
+    if (event_source) |source| return .{ .event = .{ .source = source, .text = event_text.? } };
     return .{ .stop = if (reason) |text| if (text.len > 0) text else null else null };
 }
 
@@ -10947,11 +10950,11 @@ test "ctx.interrupt parses stop, reason, prompt, and event causes and rejects in
 
         const Self = @This();
 
-        fn interrupt(raw: *anyopaque, agent: []const u8, cause: Host.Interrupter.Cause) bool {
+        fn interrupt(raw: *anyopaque, agent: []const u8, cause: *const Host.Interrupter.Cause) bool {
             const self: *Self = @ptrCast(@alignCast(raw));
             const a = self.arena.allocator();
             self.agent = a.dupe(u8, agent) catch "";
-            switch (cause) {
+            switch (cause.*) {
                 .stop => |r| {
                     self.kind = .stop;
                     self.reason = if (r) |s| a.dupe(u8, s) catch null else null;

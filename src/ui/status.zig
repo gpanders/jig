@@ -94,7 +94,7 @@ pub fn formatElapsed(arena: std.mem.Allocator, ms: i64) std.mem.Allocator.Error!
 }
 
 /// A duration with tenths under a minute, such as `0.3s`, `1.2s`, `1m 05s` or `2h 01m`.
-/// Rounds to the nearest tenth under a minute.
+/// Rounds to the nearest tenth before dropping tenths at one minute or above.
 pub fn formatElapsedTenths(arena: std.mem.Allocator, ms: u64) std.mem.Allocator.Error![]const u8 {
     const tenths = (ms +| 50) / 100;
     if (tenths < 600) return arena.print("{d}.{d}s", .{ tenths / 10, tenths % 10 });
