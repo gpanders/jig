@@ -437,6 +437,8 @@ pub const Parser = struct {
             out.keepState(.{ .shape = .gemini, .json = state.written() });
         }
 
+        self.calls.lockPointers();
+        defer self.calls.unlockPointers();
         for (self.calls.items) |call| {
             out.toolCall(.{ .id = call.id, .name = call.name, .args_json = call.args });
         }

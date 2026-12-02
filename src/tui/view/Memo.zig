@@ -91,7 +91,11 @@ pub fn reset(self: *Memo) void {
 
 /// Forgets every surface.
 pub fn clear(self: *Memo) void {
-    for (self.entries.values()) |entry| self.destroy(entry, false);
+    {
+        self.entries.lockPointers();
+        defer self.entries.unlockPointers();
+        for (self.entries.values()) |entry| self.destroy(entry, false);
+    }
     self.entries.clearRetainingCapacity();
 }
 

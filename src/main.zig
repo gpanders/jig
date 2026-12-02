@@ -1881,16 +1881,20 @@ const Catalogs = struct {
     fn abandon(self: *Catalogs, core: *Core, reason: []const u8) void {
         const notify = core.notifier();
         var buffer: [256]u8 = undefined;
-        for (self.pending.items) |entry| {
-            notify.send(
-                notify.ctx,
-                .err,
-                std.mem.print(
-                    &buffer,
-                    "the catalog of {s} could not be fetched: {s}; it has no models yet",
-                    .{ entry.provider, reason },
-                ) catch "a catalog could not be fetched",
-            );
+        {
+            self.pending.lockPointers();
+            defer self.pending.unlockPointers();
+            for (self.pending.items) |entry| {
+                notify.send(
+                    notify.ctx,
+                    .err,
+                    std.mem.print(
+                        &buffer,
+                        "the catalog of {s} could not be fetched: {s}; it has no models yet",
+                        .{ entry.provider, reason },
+                    ) catch "a catalog could not be fetched",
+                );
+            }
         }
         // ziglint-ignore: Z026
         self.publish(core, null) catch {};
@@ -2441,10 +2445,14 @@ const SessionPool = struct {
     }
 
     fn disconnectAll(self: *SessionPool) void {
-        for (self.slots.items) |slot| {
-            slot.setActive(false);
-            slot.child.disconnect();
-            slot.deinitFields();
+        {
+            self.slots.lockPointers();
+            defer self.slots.unlockPointers();
+            for (self.slots.items) |slot| {
+                slot.setActive(false);
+                slot.child.disconnect();
+                slot.deinitFields();
+            }
         }
         self.slots.deinit(self.gpa);
     }

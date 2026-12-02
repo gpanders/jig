@@ -2447,6 +2447,8 @@ pub const Tui = struct {
 
     fn onJobEnd(self: *Tui, ended: @FieldType(protocol.Message, "job_end")) void {
         defer self.gpa.free(ended.id);
+        self.jobs.lockPointers();
+        defer self.jobs.unlockPointers();
         for (self.jobs.items) |*job| {
             if (!std.mem.eql(u8, job.id, ended.id)) continue;
             content.deinitBody(self.gpa, job.result);
@@ -2487,6 +2489,8 @@ pub const Tui = struct {
     }
 
     fn syncTranscriptJobs(self: *Tui) void {
+        self.jobs.lockPointers();
+        defer self.jobs.unlockPointers();
         for (self.jobs.items) |job| {
             self.transcript.startJob(job.call, job.status, job.code, job.result);
         }
@@ -2772,6 +2776,8 @@ pub const Tui = struct {
     /// (or global when `mode == null`), newest first.
     fn matchInScope(self: *Tui, key: vaxis.Key, mode: ?[]const u8, dialog_open: bool) !ScopeMatch {
         const next_len: u8 = self.pending_keys_len + 1;
+        self.bindings.lockPointers();
+        defer self.bindings.unlockPointers();
         var index = self.bindings.items.len;
         while (index > 0) {
             index -= 1;
@@ -2935,6 +2941,8 @@ pub const Tui = struct {
             },
             .model_picker => {
                 defer self.dialogs.pop();
+                self.dialogs.open.lockPointers();
+                defer self.dialogs.open.unlockPointers();
                 switch (answered.reply.answer) {
                     .select => |index| {
                         const items = self.dialogs.top().?.dialog.body.select.items;
@@ -2945,6 +2953,8 @@ pub const Tui = struct {
             },
             .thinking_picker => {
                 defer self.dialogs.pop();
+                self.dialogs.open.lockPointers();
+                defer self.dialogs.open.unlockPointers();
                 switch (answered.reply.answer) {
                     .select => |index| {
                         const items = self.dialogs.top().?.dialog.body.select.items;
@@ -3619,6 +3629,12 @@ pub const Tui = struct {
 
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
         self.dirty = false;
+        self.queued.lockPointers();
+        defer self.queued.unlockPointers();
+        self.transcript.items.lockPointers();
+        defer self.transcript.items.unlockPointers();
+        self.dialogs.open.lockPointers();
+        defer self.dialogs.open.unlockPointers();
         self.view.queued = self.queued.items;
         self.view.dialogs = &self.dialogs;
         const editor = if (self.showsPaste()) preview: {

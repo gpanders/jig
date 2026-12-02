@@ -175,6 +175,8 @@ pub const Dialogs = struct {
 
     /// Gives `key` to the dialog on top.
     pub fn handleKey(self: *Dialogs, key: vaxis.Key) !Outcome {
+        self.open.lockPointers();
+        defer self.open.unlockPointers();
         const open = self.top() orelse return .none;
         if (key.matches(vaxis.Key.escape, .{}) or key.matches('c', .{ .ctrl = true })) {
             return open.answered(.cancel);
@@ -244,6 +246,8 @@ pub const Dialogs = struct {
     /// was typed, when that dialog is still on top.
     pub fn paste(self: *Dialogs, to: Focus, text: []const u8) !void {
         if (!std.meta.eql(self.focused(), to)) return;
+        self.open.lockPointers();
+        defer self.open.unlockPointers();
         const open = self.top().?;
         const raw = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
         if (raw.len == 0) return;
@@ -270,6 +274,8 @@ pub const Dialogs = struct {
         size: vxfw.Size,
     ) Allocator.Error![]vxfw.SubSurface {
         if (size.width < 2 or size.height == 0) return &.{};
+        self.open.lockPointers();
+        defer self.open.unlockPointers();
         const children = try ctx.arena.alloc(vxfw.SubSurface, self.open.items.len);
         for (self.open.items, children, 0..) |*open, *child, index| {
             const width: u16 = @max(@min(size.width -| 2, max_width), @min(size.width, 10));

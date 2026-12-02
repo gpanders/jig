@@ -314,6 +314,8 @@ pub const Parser = struct {
             "the stream ended before the reply finished",
             .{},
         );
+        self.calls.lockPointers();
+        defer self.calls.unlockPointers();
         for (self.calls.items) |call| {
             const args = if (call.args.items.len > 0) call.args.items else "{}";
             out.toolCall(.{ .id = call.id.items, .name = call.name.items, .args_json = args });

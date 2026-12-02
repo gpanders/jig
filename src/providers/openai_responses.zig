@@ -704,6 +704,8 @@ pub const Parser = struct {
     fn order(self: *Parser) Allocator.Error!void {
         std.sort.insertion(Kept, self.kept.items, {}, before(Kept));
         std.sort.insertion(Call, self.calls.items, {}, before(Call));
+        self.kept.lockPointers();
+        defer self.kept.unlockPointers();
         for (self.kept.items) |kept| try self.appendState(self.items.written()[kept.start..kept.end]);
     }
 
@@ -803,6 +805,8 @@ pub const Parser = struct {
             self.state.writer.writeByte(']') catch return error.OutOfMemory;
             out.keepState(.{ .shape = .openai_responses, .json = self.state.written() });
         }
+        self.calls.lockPointers();
+        defer self.calls.unlockPointers();
         for (self.calls.items) |known| {
             const args = if (known.arguments.items.len > 0) known.arguments.items else "{}";
             out.toolCall(.{ .id = known.id.items, .name = known.name.items, .args_json = args });

@@ -432,6 +432,8 @@ pub const Parser = struct {
                     );
                 }
                 try self.blocks.append(self.gpa, .{ .kind = kinds.get(start.type) orelse .other });
+                self.blocks.lockPointers();
+                defer self.blocks.unlockPointers();
                 const block = &self.blocks.items[event.index];
                 try block.id.appendSlice(self.gpa, start.id);
                 try block.name.appendSlice(self.gpa, start.name);
@@ -451,6 +453,8 @@ pub const Parser = struct {
                 if (event.index >= self.blocks.items.len) {
                     return self.diagnostics.fail("a delta for block {d} arrived before its start", .{event.index});
                 }
+                self.blocks.lockPointers();
+                defer self.blocks.unlockPointers();
                 const block = &self.blocks.items[event.index];
                 if (std.mem.eql(u8, delta.type, "text_delta")) {
                     self.addText(delta.text, out);
@@ -564,6 +568,8 @@ pub const Parser = struct {
         json.endArray() catch return error.OutOfMemory;
         if (kept) out.keepState(.{ .shape = .anthropic_messages, .json = state.written() });
 
+        self.blocks.lockPointers();
+        defer self.blocks.unlockPointers();
         for (self.blocks.items) |block| {
             if (block.kind != .tool_use) continue;
             const args = if (block.content.items.len > 0) block.content.items else "{}";
