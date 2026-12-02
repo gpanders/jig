@@ -11613,16 +11613,17 @@ test "before_run_end hooks continue any agent's run a limited number of times in
         .finish = .tool_calls,
         .prompt = "go",
     };
-    const looks: [Loop.max_continues + 1]Scripted.Step = @splat(.{ .text = &.{"more"}, .prompt = "find x" });
+    const first_look: Scripted.Step = .{ .text = &.{"more"}, .hold = true, .prompt = "find x" };
+    const looks: [Loop.max_continues]Scripted.Step = @splat(.{ .text = &.{"more"}, .prompt = "find x" });
     const goes: [Loop.max_continues + 1]Scripted.Step = @splat(.{ .text = &.{"more"}, .prompt = "go" });
     const waits: [2]Scripted.Step = .{
-        .{ .text = &.{"waiting"}, .hold = true, .prompt = "go" },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
         .{ .text = &.{"done"}, .prompt = "go" },
     };
-    const Case = struct { agent: ?[]const u8, steps: []const Scripted.Step };
+    const Case = struct { agent: ?[]const u8, steps: []const Scripted.Step, runs: usize };
     const cases = [_]Case{
-        .{ .agent = null, .steps = &goes },
-        .{ .agent = "s/1", .steps = &(.{call} ++ looks ++ waits) },
+        .{ .agent = null, .steps = &goes, .runs = 1 },
+        .{ .agent = "s/1", .steps = &(.{ call, first_look } ++ looks ++ waits), .runs = 2 },
     };
     for (cases) |case| {
         var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -11642,10 +11643,10 @@ test "before_run_end hooks continue any agent's run a limited number of times in
         continuer.agent = case.agent orelse harness.core.root.agentId();
 
         try harness.submit("go");
-        if (case.agent != null) try harness.log.waitFor(.agent_end, 1);
+        if (case.agent != null) try harness.log.waitForRunEnds(1);
         harness.script.release();
         try harness.script.waitForCount(case.steps.len);
-        try harness.log.waitForRunEnds(1);
+        try harness.log.waitForRunEnds(case.runs);
 
         try testing.expectEqual(case.steps.len, harness.script.count());
         try testing.expectEqual(Loop.max_continues, continuer.calls.load(.monotonic));
