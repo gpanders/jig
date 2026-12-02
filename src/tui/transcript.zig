@@ -417,8 +417,8 @@ pub const Transcript = struct {
     }
 
     /// Whether `item` takes no rows.
-    pub fn hides(self: *const Transcript, item: Item) bool {
-        return item == .thinking and self.thinking == .hidden;
+    pub fn hides(self: *const Transcript, item: *const Item) bool {
+        return item.* == .thinking and self.thinking == .hidden;
     }
 
     /// Steps the tools display from coalesced to collapsed to expanded, and

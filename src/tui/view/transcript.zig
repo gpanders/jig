@@ -109,7 +109,7 @@ pub const Builder = struct {
     }
 
     fn hides(self: *const Builder, index: usize) bool {
-        return self.placeOf(index).hidden or self.transcript.hides(self.transcript.items.items[index]);
+        return self.placeOf(index).hidden or self.transcript.hides(&self.transcript.items.items[index]);
     }
 };
 
@@ -134,9 +134,9 @@ pub fn dividers(
     @memset(out, null);
     if (gap_ms <= 0) return out;
     var latest: ?i64 = null;
-    for (items, out) |item, *divider| {
+    for (items, out) |*item, *divider| {
         const time = timeOf(item) orelse continue;
-        if (item == .user) if (latest) |last| if (time - last > gap_ms) {
+        if (item.* == .user) if (latest) |last| if (time - last > gap_ms) {
             divider.* = .{ .time = time, .new_day = !zone(last).sameDay(zone(time)) };
         };
         latest = @max(latest orelse time, time);
@@ -145,8 +145,8 @@ pub fn dividers(
 }
 
 /// The latest time of `item`, in Unix milliseconds. Null when it has none.
-fn timeOf(item: transcripts.Transcript.Item) ?i64 {
-    const time = switch (item) {
+fn timeOf(item: *const transcripts.Transcript.Item) ?i64 {
+    const time = switch (item.*) {
         .user => |prompt| prompt.time,
         .assistant => |reply| reply.time,
         .thinking => |thinking| thinking.time,
@@ -158,13 +158,13 @@ fn timeOf(item: transcripts.Transcript.Item) ?i64 {
 
 /// The inputs of the surface of `item`.
 fn keyOf(
-    item: transcripts.Transcript.Item,
+    item: *const transcripts.Transcript.Item,
     width: u16,
     width_method: vaxis.gwidth.Method,
     now_ms: i64,
 ) Memo.Key {
     var key: Memo.Key = .{ .width = width, .width_method = width_method };
-    switch (item) {
+    switch (item.*) {
         .user => |prompt| key.texts[0] = prompt.text,
         .assistant => |reply| key.texts[0] = reply.text.items,
         .thinking => |thinking| {
@@ -250,9 +250,9 @@ pub const Heights = struct {
         if (self.items.items.len > items.len) self.items.shrinkRetainingCapacity(items.len);
         try self.items.ensureTotalCapacity(self.gpa, items.len);
         var sum: u32 = 0;
-        for (items, 0..) |item, index| {
+        for (items, 0..) |*item, index| {
             const text, const open = shown(item);
-            const limit = if (item == .tool and !item.tool.full) rows else 0;
+            const limit = if (item.* == .tool and !item.tool.full) rows else 0;
             const fresh: Estimate = .{
                 .width = width,
                 .open = open,
@@ -277,24 +277,24 @@ pub const Heights = struct {
     }
 
     /// Item display text and expanded/collapsed state.
-    fn shown(item: transcripts.Transcript.Item) struct { []const u8, bool } {
-        return switch (item) {
-            .user => |prompt| .{ prompt.text, true },
-            .assistant => |reply| .{ reply.text.items, true },
-            .thinking => |thinking| .{ thinking.text.items, thinking.open },
-            .notice => |notice| .{ notice.text, true },
+    fn shown(item: *const transcripts.Transcript.Item) struct { []const u8, bool } {
+        return switch (item.*) {
+            .user => |*prompt| .{ prompt.text, true },
+            .assistant => |*reply| .{ reply.text.items, true },
+            .thinking => |*thinking| .{ thinking.text.items, thinking.open },
+            .notice => |*notice| .{ notice.text, true },
             .compaction => .{ "", true },
-            .event => |event| .{ if (event.expanded.runs.len > 0) event.expanded.text else event.text, event.open },
-            .tool => |tool| .{ if (tool.streams()) tool.output.items else tool.expanded.text, tool.open },
+            .event => |*event| .{ if (event.expanded.runs.len > 0) event.expanded.text else event.text, event.open },
+            .tool => |*tool| .{ if (tool.streams()) tool.output.items else tool.expanded.text, tool.open },
         };
     }
 
     /// Estimates item height at `width` (including top separator row), capping
     /// open tool calls at `limit` rows.
-    fn estimate(item: transcripts.Transcript.Item, width: u16, limit: u16) u32 {
+    fn estimate(item: *const transcripts.Transcript.Item, width: u16, limit: u16) u32 {
         const text, const open = shown(item);
         const lines: u32 = @intCast(std.mem.count(u8, text, "\n") + 1 + text.len / @max(width, 1));
-        const rows: u32 = switch (item) {
+        const rows: u32 = switch (item.*) {
             .thinking => if (open) lines else 1,
             .event => if (!open) 1 else if (item.event.expanded.runs.len > 0) 3 + lines else lines,
             // Open tool bodies render inside a box (2 border rows plus the call row).
@@ -306,11 +306,11 @@ pub const Heights = struct {
 };
 
 /// Whether `item` is open. Null for an item that does not open and close.
-pub fn openState(item: transcripts.Transcript.Item) ?bool {
-    return switch (item) {
+pub fn openState(item: *const transcripts.Transcript.Item) ?bool {
+    return switch (item.*) {
         .tool => |*tool| if (view_tool.expandable(tool)) tool.open else null,
-        .thinking => |thinking| thinking.open,
-        .event => |event| if (event.expandable()) event.open else null,
+        .thinking => |*thinking| thinking.open,
+        .event => |*event| if (event.expandable()) event.open else null,
         else => null,
     };
 }
@@ -341,11 +341,18 @@ fn drawRule(
 ) std.mem.Allocator.Error!vxfw.Surface {
     const rule = try vxfw.Surface.init(arena, widget, .{ .width = width, .height = 1 });
     const style = active_theme.role(.muted);
-    const lead = (width -| label.len) / 2;
     for (0..width) |col| {
-        const at = col -| lead;
-        const grapheme = if (col >= lead and at < label.len) label[at..][0..1] else "\u{2500}";
-        rule.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = grapheme, .width = 1 }, .style = style });
+        rule.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = "\u{2500}", .width = 1 }, .style = style });
+    }
+    const label_chars = std.unicode.utf8CountCodepoints(label) catch label.len;
+    var col: u16 = @intCast((width -| label_chars) / 2);
+    var offset: usize = 0;
+    while (offset < label.len and col < width) {
+        const step = std.unicode.utf8ByteSequenceLength(label[offset]) catch 1;
+        const end = @min(offset + step, label.len);
+        rule.writeCell(col, 0, .{ .char = .{ .grapheme = label[offset..end], .width = 1 }, .style = style });
+        offset = end;
+        col += 1;
     }
     return rule;
 }
@@ -396,8 +403,8 @@ const Item = struct {
     /// The cells of a time at the right edge: a space and `HH:MM`.
     const stamp_width = 6;
 
-    fn item(self: *const Item) transcripts.Transcript.Item {
-        return self.transcript.items.items[self.index];
+    fn item(self: *const Item) *const transcripts.Transcript.Item {
+        return &self.transcript.items.items[self.index];
     }
 
     pub fn widget(self: *const Item) vxfw.Widget {
@@ -623,7 +630,7 @@ const Item = struct {
     /// or the row is too narrow.
     fn stampTime(self: *const Item, width: u16) ?i64 {
         if (!self.timestamps or width < 2 * stamp_width + gutters.width) return null;
-        const time = switch (self.item()) {
+        const time = switch (self.item().*) {
             .user => |prompt| prompt.time,
             .assistant => |reply| reply.time,
             .tool => |tool| tool.started_ms orelse tool.ended_ms orelse 0,
@@ -710,8 +717,8 @@ const Item = struct {
         arena: std.mem.Allocator,
         surface: vxfw.Surface,
     ) std.mem.Allocator.Error!vxfw.Surface {
-        const tool = switch (self.item()) {
-            .tool => |tool| tool,
+        const tool = switch (self.item().*) {
+            .tool => |*tool| tool,
             else => return surface,
         };
         if (tool.state != .running or surface.size.height == 0) return surface;
@@ -1728,7 +1735,7 @@ test "an event is a row with its mark, its source and its text" {
     try testing.expectEqualStrings("\u{25c6} bash  job 1 ended", std.mem.trimEnd(u8, row.items, " "));
     try testing.expectEqual(default_theme.event.fg, cellAt(surface, 0, 0).?.style.fg);
     try testing.expect(cellAt(surface, 2, 0).?.style.bold);
-    try testing.expectEqual(@as(?bool, null), openState(owned.items.items[0]));
+    try testing.expectEqual(@as(?bool, null), openState(&owned.items.items[0]));
 }
 
 test "a multi-line event starts collapsed with a muted triangle and opens to show its body" {
@@ -1747,7 +1754,7 @@ test "a multi-line event starts collapsed with a muted triangle and opens to sho
     defer memo.deinit();
     const item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo };
 
-    try testing.expectEqual(@as(?bool, false), openState(owned.items.items[0]));
+    try testing.expectEqual(@as(?bool, false), openState(&owned.items.items[0]));
     try testing.expect(item.opens());
     const closed = try item.widget().draw(context(arena, 60));
     try testing.expectEqual(@as(u16, 1), closed.size.height);
@@ -1758,7 +1765,7 @@ test "a multi-line event starts collapsed with a muted triangle and opens to sho
     try testing.expectEqual(default_theme.decoration.fg, cellAt(closed, 42, 0).?.style.fg);
 
     owned.toggleItem(0);
-    try testing.expectEqual(@as(?bool, true), openState(owned.items.items[0]));
+    try testing.expectEqual(@as(?bool, true), openState(&owned.items.items[0]));
     const open = try item.widget().draw(context(arena, 60));
     try testing.expectEqual(@as(u16, 4), open.size.height);
     try testing.expectEqualStrings(

@@ -169,7 +169,7 @@ const tui_actions = [_]TuiActionSpec{
     .{
         .name = "stop_agent",
         .label = "Stop agent",
-        .description = "Stop a subagent and the agents that it started",
+        .description = "Stop a running subagent",
         .when = .has_agents,
     },
     .{
@@ -1553,7 +1553,6 @@ pub const Tui = struct {
             .option_maps = option_maps,
         } };
         if (!self.request(method, null)) {
-            (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
             return error.CoreStopped;
         }
         self.clearTranscript();
@@ -1872,7 +1871,7 @@ pub const Tui = struct {
         const delay = self.options.key_hints;
         if (delay == 0) return;
         if (self.key_hints_visible) return;
-        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
         self.key_hints_due_ms = now_ms + delay;
         try self.timers.arm(vxfw.Tick.in(self.io, delay, self.keyHintsWidget()).tick);
     }
@@ -1885,7 +1884,7 @@ pub const Tui = struct {
         const self: *Tui = @ptrCast(@alignCast(ptr));
         if (event != .tick) return;
         const due = self.key_hints_due_ms orelse return;
-        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
         if (now_ms < due) return;
         self.key_hints_due_ms = null;
         if (self.pending_keys_len == 0 or !self.dialogs.isEmpty()) return;
@@ -2183,7 +2182,8 @@ pub const Tui = struct {
     /// Keeps transcript memo and selection intact when only chrome options change.
     fn useOptions(self: *Tui, json: []const u8) !void {
         var next_arena: std.heap.ArenaAllocator = .init(self.gpa);
-        errdefer next_arena.deinit();
+        var arena_committed = false;
+        errdefer if (!arena_committed) next_arena.deinit();
         var problem: []const u8 = "";
         const options = if (json.len == 0) tui_options.Options{} else tui_options.read(
             next_arena.allocator(),
@@ -2213,6 +2213,7 @@ pub const Tui = struct {
         self.options = options;
         self.options_arena.deinit();
         self.options_arena = next_arena;
+        arena_committed = true;
         try self.applyBindings(self.options.keys, true);
         _ = try self.showHints(.fresh);
         try self.showChrome();
@@ -3263,17 +3264,20 @@ pub const Tui = struct {
                 if (!visible) continue;
                 var name_buf: [64]u8 = undefined;
                 const full_name = std.mem.print(&name_buf, "{s}:{s}", .{ tui_options.name, spec.name }) catch spec.name;
+                try items.ensureUnusedCapacity(self.gpa, 1);
+                try self.palette_entries.ensureUnusedCapacity(self.gpa, 1);
                 const label = try self.gpa.dupe(u8, spec.label);
                 errdefer self.gpa.free(label);
                 const detail = try formatPaletteDetail(self.gpa, self.keyForAction(full_name), spec.description);
-                errdefer self.gpa.free(detail);
-                try items.append(self.gpa, .{ .label = label, .detail = detail });
-                try self.palette_entries.append(self.gpa, .{ .tui = spec.name });
+                items.appendAssumeCapacity(.{ .label = label, .detail = detail });
+                self.palette_entries.appendAssumeCapacity(.{ .tui = spec.name });
             }
 
             if (self.available) |message| {
                 for (message.actions) |action| {
                     const is_compact = std.mem.eql(u8, action.name, actions.compact.name);
+                    try items.ensureUnusedCapacity(self.gpa, 1);
+                    try self.palette_entries.ensureUnusedCapacity(self.gpa, 1);
                     const label = try self.gpa.dupe(u8, action.label);
                     errdefer self.gpa.free(label);
                     const detail = try formatPaletteDetail(
@@ -3282,14 +3286,12 @@ pub const Tui = struct {
                         action.description,
                     );
                     errdefer self.gpa.free(detail);
-                    try items.append(self.gpa, .{ .label = label, .detail = detail });
-                    if (is_compact) {
-                        try self.palette_entries.append(self.gpa, .compact);
-                    } else {
-                        const owned = try self.gpa.dupe(u8, action.name);
-                        errdefer self.gpa.free(owned);
-                        try self.palette_entries.append(self.gpa, .{ .core = owned });
-                    }
+                    const entry: PaletteEntry = if (is_compact)
+                        .compact
+                    else
+                        .{ .core = try self.gpa.dupe(u8, action.name) };
+                    items.appendAssumeCapacity(.{ .label = label, .detail = detail });
+                    self.palette_entries.appendAssumeCapacity(entry);
                 }
             }
 

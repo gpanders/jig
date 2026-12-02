@@ -29,6 +29,7 @@ const Out = struct {
     has_tokens: bool = false,
 
     fn append(self: *Out, arena: Allocator, span: Span, token: ?syntax.Kind) Allocator.Error!void {
+        if (span.text.len == 0) return;
         try self.spans.append(arena, span);
         try self.tokens.append(arena, token);
         if (token != null) self.has_tokens = true;
@@ -85,6 +86,7 @@ pub fn render(gpa: Allocator, languages: ?*syntax.Languages, body: content.Body)
     const block = try Block.init(gpa, out.spans.items);
     errdefer block.deinit(gpa);
     if (!out.has_tokens) return .{ .block = block };
+    std.debug.assert(block.runs.len == out.tokens.items.len);
     const tokens = try gpa.dupe(?syntax.Kind, out.tokens.items);
     return .{ .block = block, .tokens = tokens };
 }

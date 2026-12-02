@@ -452,6 +452,7 @@ pub const View = struct {
             return;
         }
         const area = self.bounds();
+        if (area.rows == 0 or area.cols == 0) return;
         const point: selections.Point = .{
             .row = std.math.clamp(mouse.row, 0, @as(i32, area.rows) - 1),
             .col = @intCast(std.math.clamp(mouse.col, 0, @as(i32, area.cols) - 1)),
@@ -538,7 +539,7 @@ pub const View = struct {
                 return want;
             }
         }
-        const now = transcript_view.openState(transcript.items.items[index]) orelse return null;
+        const now = transcript_view.openState(&transcript.items.items[index]) orelse return null;
         const want = open orelse !now;
         if (want != now) transcript.toggleItem(index);
         return want;
@@ -841,7 +842,7 @@ pub const View = struct {
         for (0..box_h) |r| for (0..box_w) |c| {
             box.writeCell(@intCast(c), @intCast(r), .{ .char = .{ .grapheme = " ", .width = 1 } });
         };
-        writePopupBorders(&box, self.key_hints_prefix, border_style, self.theme.role(.hint));
+        writePopupBorders(&box, ctx, self.key_hints_prefix, border_style, self.theme.role(.hint));
         const inner_max = box_w - 2;
         var col_x: u16 = 2;
         for (0..num_cols) |c| {
@@ -927,6 +928,7 @@ pub const View = struct {
 
     fn writePopupBorders(
         box: *vxfw.Surface,
+        ctx: vxfw.DrawContext,
         title: []const u8,
         style: vaxis.Style,
         title_style: vaxis.Style,
@@ -948,13 +950,16 @@ pub const View = struct {
         if (title.len > 0 and w > 4) {
             box.writeCell(1, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
             var col: u16 = 2;
-            for (title, 0..) |_, i| {
-                if (col + 2 >= w) break;
+            var iter = ctx.graphemeIterator(title);
+            while (iter.next()) |grapheme| {
+                const bytes = grapheme.bytes(title);
+                const gw: u16 = @intCast(@max(ctx.stringWidth(bytes), 1));
+                if (col + gw + 1 >= w) break;
                 box.writeCell(col, 0, .{
-                    .char = .{ .grapheme = title[i .. i + 1], .width = 1 },
+                    .char = .{ .grapheme = bytes, .width = @intCast(gw) },
                     .style = title_style,
                 });
-                col += 1;
+                col += gw;
             }
             if (col < w - 1) box.writeCell(col, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
         }
@@ -1142,7 +1147,7 @@ pub const View = struct {
         places: []const transcripts.Place,
     ) std.mem.Allocator.Error![]const transcript_view.Focus {
         var out: std.ArrayList(transcript_view.Focus) = .empty;
-        for (transcript.items.items, 0..) |entry, idx| {
+        for (transcript.items.items, 0..) |*entry, idx| {
             const place = if (idx < places.len) places[idx] else transcripts.Place{};
             if (place.hidden or transcript.hides(entry)) continue;
             if (place.group) |group| {
@@ -1349,7 +1354,7 @@ pub const View = struct {
         }
         const now = if (max_scroll) |max| @min(tool.scroll, max) else tool.scroll;
         if (delta < 0) {
-            const amount: u32 = @intCast(-delta);
+            const amount: u32 = @abs(delta);
             tool.scroll = now -| amount;
             return true;
         }

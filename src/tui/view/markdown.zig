@@ -559,16 +559,15 @@ fn cellRow(arena: Allocator, cells: []const Placed) Allocator.Error!vxfw.Widget 
     return out.widget();
 }
 
-fn spaces(arena: Allocator, count: usize) Allocator.Error![]const u8 {
-    const out = try arena.alloc(u8, count);
-    @memset(out, ' ');
-    return out;
-}
-
 fn repeat(arena: Allocator, text: []const u8, count: usize) Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for (0..count) |_| try out.appendSlice(arena, text);
-    return out.items;
+    if (text.len == 0 or count == 0) return "";
+    const out = try arena.alloc(u8, text.len * count);
+    var offset: usize = 0;
+    for (0..count) |_| {
+        @memcpy(out[offset..][0..text.len], text);
+        offset += text.len;
+    }
+    return out;
 }
 
 /// Incrementally parses a growing reply, caching finished blocks and reparsing
@@ -584,15 +583,14 @@ pub const Parse = struct {
     known: usize = 0,
 
     /// The number of the last parse that started.
-    var last: u32 = 0;
+    var last: std.atomic.Value(u32) = .init(0);
 
     pub fn init(gpa: Allocator) Parse {
         return .{ .arena = .init(gpa), .number = next() };
     }
 
     fn next() u32 {
-        last +%= 1;
-        return last;
+        return last.fetchAdd(1, .monotonic) +% 1;
     }
 
     pub fn deinit(self: *Parse) void {

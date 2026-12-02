@@ -185,6 +185,8 @@ pub const Block = struct {
     }
 
     pub fn slice(self: Block, run: Run) []const u8 {
+        std.debug.assert(run.start <= self.text.len);
+        std.debug.assert(run.len <= self.text.len - run.start);
         return self.text[run.start..][0..run.len];
     }
 };
@@ -338,9 +340,15 @@ pub const Bundle = struct {
                 .allocated_string, .string => |s| s,
                 else => return error.UnexpectedToken,
             };
-            const parsed: Value = if (std.mem.eql(u8, mime, mime_segments))
-                .{ .segments = try std.json.innerParse(Block, arena, source, options) }
-            else if (std.mem.eql(u8, mime, mime_code))
+            const parsed: Value = if (std.mem.eql(u8, mime, mime_segments)) blk: {
+                const block = try std.json.innerParse(Block, arena, source, options);
+                for (block.runs) |run| {
+                    if (run.start > block.text.len or run.len > block.text.len - run.start) {
+                        return error.UnexpectedToken;
+                    }
+                }
+                break :blk .{ .segments = block };
+            } else if (std.mem.eql(u8, mime, mime_code))
                 .{ .code = try std.json.innerParse(Code, arena, source, options) }
             else blk: {
                 const next = try source.peekNextTokenType();

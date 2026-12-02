@@ -119,7 +119,7 @@ fn planCommas(
             .switch_case, .switch_case_inline => tree.firstToken(node),
             else => matchingToken(tree, close, .backward),
         };
-        const line = try longLineOf(tree, starts, open, close) orelse continue;
+        const line = longLineOf(tree, starts, open, close) orelse continue;
         const entry = try widest.getOrPut(arena, line);
         if (!entry.found_existing or open < entry.value_ptr[0]) entry.value_ptr.* = .{ open, close };
     }
@@ -144,7 +144,7 @@ fn planBreaks(
             else => continue,
         }
         const first = tree.firstToken(node);
-        const line = try longLineOf(tree, starts, first, tree.lastToken(node)) orelse continue;
+        const line = longLineOf(tree, starts, first, tree.lastToken(node)) orelse continue;
         if (by_line.contains(line)) continue;
         const entry = try widest.getOrPut(arena, line);
         if (!entry.found_existing or first < entry.value_ptr[0]) {
@@ -207,7 +207,10 @@ fn splitOffset(literal: []const u8, limit: u32) ?u32 {
 
 /// The bytes of the character or escape sequence at the start of `text`.
 fn escapeWidth(text: []const u8) u32 {
-    if (text[0] != '\\' or text.len < 2) return 1;
+    if (text[0] != '\\' or text.len < 2) {
+        const len = std.unicode.utf8ByteSequenceLength(text[0]) catch 1;
+        return @intCast(@min(len, text.len));
+    }
     return switch (text[1]) {
         'x' => 4,
         'u' => @intCast((std.mem.findScalar(u8, text, '}') orelse 1) + 1),
@@ -217,7 +220,7 @@ fn escapeWidth(text: []const u8) u32 {
 
 /// The 0-based line of tokens `first` through `last` when they are on one
 /// line and that line is too long, or null.
-fn longLineOf(tree: *const Ast, starts: []const u32, first: Ast.TokenIndex, last: Ast.TokenIndex) !?u32 {
+fn longLineOf(tree: *const Ast, starts: []const u32, first: Ast.TokenIndex, last: Ast.TokenIndex) ?u32 {
     const line = lineOf(starts, tree.tokenStart(first));
     if (line != lineOf(starts, tree.tokenStart(last))) return null;
     if (lineLength(tree.source, starts, line) <= line_length_max) return null;

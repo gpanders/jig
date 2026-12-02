@@ -552,7 +552,7 @@ const Region = struct {
             .surface = selections.clip(.{ .width = width - 2, .height = visible }, clipped),
         });
         const bar = try vxfw.Surface.init(ctx.arena, decoration, .{ .width = 1, .height = visible });
-        if (self.max > 0) {
+        if (visible > 0 and self.max > 0) {
             const thumb = thumbOf(visible, height, scroll);
             @memset(bar.buffer[thumb.top..][0..thumb.len], .{
                 .char = .{ .grapheme = "\u{2590}", .width = 1 },
@@ -612,6 +612,9 @@ const Region = struct {
     /// The rows of the box that mark the `visible` rows from `scroll` of
     /// `height` rows.
     fn thumbOf(visible: u16, height: u16, scroll: u16) struct { top: u16, len: u16 } {
+        std.debug.assert(visible > 0);
+        std.debug.assert(height > visible);
+        std.debug.assert(scroll <= height - visible);
         const len: u16 = @intCast(
             @max(1, std.math.divCeil(u32, @as(u32, visible) * visible, height) catch unreachable),
         );
