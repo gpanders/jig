@@ -12,13 +12,7 @@ pub const Header = struct { name: []const u8, value: []const u8 };
 pub const CredentialHeader = models.CredentialHeader;
 
 /// Provider-specific reasoning value for each level (null if unsupported).
-pub const Levels = struct {
-    off: ?[]const u8 = null,
-    low: ?[]const u8 = null,
-    medium: ?[]const u8 = null,
-    high: ?[]const u8 = null,
-    max: ?[]const u8 = null,
-};
+pub const Levels = std.enums.EnumFieldStruct(models.Level, ?[]const u8, @as(?[]const u8, null));
 
 pub const Model = struct {
     /// The short name that a user types and a UI shows.
@@ -186,28 +180,31 @@ pub const Config = struct {
     }
 };
 
-/// The directory of the user's config.
-pub fn dir(
+fn xdgDir(
     arena: Allocator,
     env: *const Environ.Map,
+    env_var: []const u8,
+    fallback: []const []const u8,
 ) error{ OutOfMemory, NoHome }![]const u8 {
-    if (env.get("XDG_CONFIG_HOME")) |home| if (home.len > 0) {
-        return std.Io.Dir.path.join(arena, &.{ home, "jig" });
+    if (env.get(env_var)) |base| if (base.len > 0) {
+        return std.Io.Dir.path.join(arena, &.{ base, "jig" });
     };
     const home = env.get("HOME") orelse return error.NoHome;
-    return std.Io.Dir.path.join(arena, &.{ home, ".config", "jig" });
+    var parts: [4][]const u8 = undefined;
+    parts[0] = home;
+    @memcpy(parts[1 .. 1 + fallback.len], fallback);
+    parts[1 + fallback.len] = "jig";
+    return std.Io.Dir.path.join(arena, parts[0 .. 2 + fallback.len]);
+}
+
+/// The directory of the user's config.
+pub fn dir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
+    return xdgDir(arena, env, "XDG_CONFIG_HOME", &.{".config"});
 }
 
 /// The directory of the user's data, for things that belong to one machine.
-pub fn dataDir(
-    arena: Allocator,
-    env: *const Environ.Map,
-) error{ OutOfMemory, NoHome }![]const u8 {
-    if (env.get("XDG_DATA_HOME")) |home| if (home.len > 0) {
-        return std.Io.Dir.path.join(arena, &.{ home, "jig" });
-    };
-    const home = env.get("HOME") orelse return error.NoHome;
-    return std.Io.Dir.path.join(arena, &.{ home, ".local", "share", "jig" });
+pub fn dataDir(arena: Allocator, env: *const Environ.Map) error{ OutOfMemory, NoHome }![]const u8 {
+    return xdgDir(arena, env, "XDG_DATA_HOME", &.{ ".local", "share" });
 }
 
 /// The directory of the user's Lua modules in the data directory.

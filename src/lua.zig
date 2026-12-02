@@ -138,29 +138,26 @@ pub const Vm = struct {
     /// On error, pushes the error message and traceback onto `main`; the
     /// thread cannot be resumed again.
     pub fn resumeThread(self: *Vm, thread: Thread, args: c_int) Error!Resumed {
-        const span = trace.begin("lua.resume");
-        defer span.end();
-        std.debug.assert(self.state == self.main);
-        self.state = thread.state;
-        defer self.state = self.main;
-        var results: c_int = 0;
-        const status = c.lua_resume(thread.state, self.main, args, &results);
-        if (status == c.LUA_OK) return .{ .finished = results };
-        if (status == c.LUA_YIELD) {
-            // Discard yielded values; callers pass results via continuation context.
-            c.lua_settop(thread.state, -results - 1);
-            return .yielded;
+        switch (self.resumeRaw(thread, args)) {
+            .finished => |results| return .{ .finished = results },
+            .yielded => |results| {
+                // Discard yielded values; callers pass results via continuation context.
+                c.lua_settop(thread.state, -results - 1);
+                return .yielded;
+            },
+            .err => {
+                c.lua_xmove(thread.state, self.main, 1);
+                c.lua_pushcclosure(self.main, threadTraceback, 0);
+                c.lua_pushvalue(self.main, -2);
+                c.lua_pushlightuserdata(self.main, thread.state);
+                // Keep the raw error if building a traceback fails.
+                if (c.lua_pcallk(self.main, 2, 1, 0, 0, null) == c.LUA_OK) {
+                    c.lua_copy(self.main, -1, -2);
+                }
+                c.lua_settop(self.main, -2);
+                return error.Lua;
+            },
         }
-        c.lua_xmove(thread.state, self.main, 1);
-        c.lua_pushcclosure(self.main, threadTraceback, 0);
-        c.lua_pushvalue(self.main, -2);
-        c.lua_pushlightuserdata(self.main, thread.state);
-        // Keep the raw error if building a traceback fails.
-        if (c.lua_pcallk(self.main, 2, 1, 0, 0, null) == c.LUA_OK) {
-            c.lua_copy(self.main, -1, -2);
-        }
-        c.lua_settop(self.main, -2);
-        return error.Lua;
     }
 
     fn threadTraceback(state: ?State) callconv(.c) c_int {
@@ -170,14 +167,33 @@ pub const Vm = struct {
         return 1;
     }
 
-    fn setUp(self: *Vm, _: *Vm) void {
+    const wrap_stop_lua =
+        \\do
+        \\  local checked = ...
+        \\  local raw_pcall, raw_xpcall, raw_resume = pcall, xpcall, coroutine.resume
+        \\  function pcall(...) return checked(raw_pcall(...)) end
+        \\  function xpcall(...) return checked(raw_xpcall(...)) end
+        \\  function coroutine.resume(...) return checked(raw_resume(...)) end
+        \\end
+    ;
+
+    fn setUpWith(self: *Vm, libs: c_int, comptime limits: []const u8) void {
         const state = self.state;
-        // Omit Lua's io library; extensions use jig.fs and jig.exec for direct access,
-        // or ctx.tools for sandboxed access.
-        c.luaL_openselectedlibs(state, ~@as(c_int, c.LUA_IOLIBK), 0);
+        c.luaL_openselectedlibs(state, libs, 0);
         _ = c.luaL_newmetatable(state, array_key);
         c.lua_settop(state, 0);
-        const limits =
+        const full = limits ++ "\n" ++ wrap_stop_lua;
+        if (c.luaL_loadbufferx(state, full, full.len, "=jig", "t") != c.LUA_OK) {
+            _ = c.lua_error(state);
+        }
+        c.lua_pushcclosure(state, raiseStop, 0);
+        c.lua_callk(state, 1, 0, 0, null);
+    }
+
+    fn setUp(self: *Vm, _: *Vm) void {
+        // Omit Lua's io library; extensions use jig.fs and jig.exec for direct access,
+        // or ctx.tools for sandboxed access.
+        self.setUpWith(~@as(c_int, c.LUA_IOLIBK),
             \\package.loadlib = nil
             \\package.cpath = ""
             \\package.searchers[4] = nil
@@ -201,29 +217,13 @@ pub const Vm = struct {
             \\    return chunk()
             \\  end
             \\end
-            \\do
-            \\  local checked = ...
-            \\  local raw_pcall, raw_xpcall, raw_resume = pcall, xpcall, coroutine.resume
-            \\  function pcall(...) return checked(raw_pcall(...)) end
-            \\  function xpcall(...) return checked(raw_xpcall(...)) end
-            \\  function coroutine.resume(...) return checked(raw_resume(...)) end
-            \\end
-        ;
-        if (c.luaL_loadbufferx(state, limits, limits.len, "=jig", "t") != c.LUA_OK) {
-            _ = c.lua_error(state);
-        }
-        c.lua_pushcclosure(state, raiseStop, 0);
-        c.lua_callk(state, 1, 0, 0, null);
+        );
     }
 
     fn setUpSandboxed(self: *Vm, _: *Vm) void {
-        const state = self.state;
         const libs =
             c.LUA_GLIBK | c.LUA_STRLIBK | c.LUA_TABLIBK | c.LUA_MATHLIBK | c.LUA_UTF8LIBK | c.LUA_COLIBK;
-        c.luaL_openselectedlibs(state, libs, 0);
-        _ = c.luaL_newmetatable(state, array_key);
-        c.lua_settop(state, 0);
-        const limits =
+        self.setUpWith(libs,
             \\dofile, loadfile, warn = nil, nil, nil
             \\do
             \\  local raw_load = load
@@ -233,19 +233,7 @@ pub const Vm = struct {
             \\    return raw_load(chunk, chunkname, "t")
             \\  end
             \\end
-            \\do
-            \\  local checked = ...
-            \\  local raw_pcall, raw_xpcall, raw_resume = pcall, xpcall, coroutine.resume
-            \\  function pcall(...) return checked(raw_pcall(...)) end
-            \\  function xpcall(...) return checked(raw_xpcall(...)) end
-            \\  function coroutine.resume(...) return checked(raw_resume(...)) end
-            \\end
-        ;
-        if (c.luaL_loadbufferx(state, limits, limits.len, "=jig", "t") != c.LUA_OK) {
-            _ = c.lua_error(state);
-        }
-        c.lua_pushcclosure(state, raiseStop, 0);
-        c.lua_callk(state, 1, 0, 0, null);
+        );
     }
 
     /// Returns its arguments, or raises the stop error again when Lua code
@@ -399,6 +387,63 @@ pub fn string(state: State, index: c_int) ?[]const u8 {
 
 pub fn pushString(state: State, text: []const u8) void {
     _ = c.lua_pushlstring(state, text.ptr, text.len);
+}
+
+pub fn checkString(state: State, index: c_int) []const u8 {
+    var len: usize = 0;
+    return c.luaL_checklstring(state, index, &len)[0..len];
+}
+
+pub fn outOfMemory(state: State) noreturn {
+    raise(state, "out of memory", .{});
+}
+
+/// Pushes a Zig value onto the Lua stack as its Lua equivalent: booleans,
+/// numbers, strings, enums (as tag names), optionals (`nil` when null),
+/// slices (1-based array tables), and structs (keyed tables omitting null
+/// optional fields).
+pub fn push(state: State, value: anytype) void {
+    const T = @TypeOf(value);
+    switch (@typeInfo(T)) {
+        .null => c.lua_pushnil(state),
+        .bool => c.lua_pushboolean(state, @intFromBool(value)),
+        .int, .comptime_int => c.lua_pushinteger(state, @intCast(value)),
+        .float, .comptime_float => c.lua_pushnumber(state, @floatCast(value)),
+        .@"enum" => pushString(state, @tagName(value)),
+        .optional => if (value) |inner| push(state, inner) else c.lua_pushnil(state),
+        .pointer => |ptr| switch (ptr.size) {
+            .slice => if (ptr.child == u8) {
+                pushString(state, value);
+            } else {
+                c.lua_createtable(state, @intCast(value.len), 0);
+                for (value, 1..) |item, index| {
+                    push(state, item);
+                    c.lua_rawseti(state, -2, @intCast(index));
+                }
+            },
+            .one => switch (@typeInfo(ptr.child)) {
+                .array => |arr| if (arr.child == u8) pushString(state, value) else push(state, value[0..]),
+                else => push(state, value.*),
+            },
+            else => @compileError("lua.push does not support " ++ @typeName(T)),
+        },
+        .@"struct" => |info| {
+            c.lua_createtable(state, 0, info.field_names.len);
+            inline for (info.field_names, info.field_types) |name, FieldType| {
+                const field_value = @field(value, name);
+                if (@typeInfo(FieldType) == .optional) {
+                    if (field_value) |inner| {
+                        push(state, inner);
+                        c.lua_setfield(state, -2, name);
+                    }
+                } else {
+                    push(state, field_value);
+                    c.lua_setfield(state, -2, name);
+                }
+            }
+        },
+        else => @compileError("lua.push does not support " ++ @typeName(T)),
+    }
 }
 
 pub fn raise(state: State, comptime format: []const u8, args: anytype) noreturn {

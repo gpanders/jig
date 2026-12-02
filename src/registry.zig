@@ -369,6 +369,47 @@ pub const Registry = struct {
         return .{ .summary = try tools.content.text(arena, args_json) };
     }
 
+    fn has(self: *const Registry, comptime field: []const u8) bool {
+        for (self.hooks) |hook| if (@field(hook, field) != null) return true;
+        return false;
+    }
+
+    fn dispatchMutate(
+        self: *const Registry,
+        comptime field: []const u8,
+        arena: Allocator,
+        initial: anytype,
+        notify: ?tools.Notify,
+    ) @TypeOf(initial) {
+        var current = initial;
+        for (self.hooks) |hook| {
+            const change = @field(hook, field) orelse continue;
+            var changed = current;
+            var diagnostics: Diagnostics = .{};
+            if (change(hook.ctx, arena, &changed, &diagnostics)) {
+                current = changed;
+            } else |err| {
+                failed(notify, hook, field, err, &diagnostics);
+            }
+        }
+        return current;
+    }
+
+    fn dispatchVoid(
+        self: *const Registry,
+        comptime field: []const u8,
+        args: anytype,
+        notify: ?tools.Notify,
+    ) void {
+        for (self.hooks) |hook| {
+            const callback = @field(hook, field) orelse continue;
+            var diagnostics: Diagnostics = .{};
+            @call(.auto, callback, .{hook.ctx} ++ args ++ .{&diagnostics}) catch |err| {
+                failed(notify, hook, field, err, &diagnostics);
+            };
+        }
+    }
+
     /// Applies all `turn_start` hooks to `prompt` and returns the result.
     pub fn turnStart(
         self: *const Registry,
@@ -376,23 +417,11 @@ pub const Registry = struct {
         prompt: Prompt,
         notify: ?tools.Notify,
     ) Prompt {
-        var current = prompt;
-        for (self.hooks) |hook| {
-            const change = hook.turn_start orelse continue;
-            var changed = current;
-            var diagnostics: Diagnostics = .{};
-            if (change(hook.ctx, arena, &changed, &diagnostics)) {
-                current = changed;
-            } else |err| {
-                failed(notify, hook, "turn_start", err, &diagnostics);
-            }
-        }
-        return current;
+        return self.dispatchMutate("turn_start", arena, prompt, notify);
     }
 
     pub fn hasTurnEnd(self: *const Registry) bool {
-        for (self.hooks) |hook| if (hook.turn_end != null) return true;
-        return false;
+        return self.has("turn_end");
     }
 
     pub fn turnEnd(
@@ -401,37 +430,16 @@ pub const Registry = struct {
         abort: ?*const Latch,
         notify: ?tools.Notify,
     ) void {
-        for (self.hooks) |hook| {
-            const on_end = hook.turn_end orelse continue;
-            var diagnostics: Diagnostics = .{};
-            on_end(
-                hook.ctx,
-                about,
-                abort,
-                &diagnostics,
-            ) catch |err| failed(notify, hook, "turn_end", err, &diagnostics);
-        }
+        self.dispatchVoid("turn_end", .{ about, abort }, notify);
     }
 
     /// Applies all `ui_attach` hooks to `ui` and returns the result.
     pub fn uiAttach(self: *const Registry, arena: Allocator, ui: Ui, notify: ?tools.Notify) Ui {
-        var current = ui;
-        for (self.hooks) |hook| {
-            const change = hook.ui_attach orelse continue;
-            var changed = current;
-            var diagnostics: Diagnostics = .{};
-            if (change(hook.ctx, arena, &changed, &diagnostics)) {
-                current = changed;
-            } else |err| {
-                failed(notify, hook, "ui_attach", err, &diagnostics);
-            }
-        }
-        return current;
+        return self.dispatchMutate("ui_attach", arena, ui, notify);
     }
 
     pub fn hasRunStart(self: *const Registry) bool {
-        for (self.hooks) |hook| if (hook.run_start != null) return true;
-        return false;
+        return self.has("run_start");
     }
 
     pub fn runStart(
@@ -440,21 +448,11 @@ pub const Registry = struct {
         abort: ?*const Latch,
         notify: ?tools.Notify,
     ) void {
-        for (self.hooks) |hook| {
-            const on_start = hook.run_start orelse continue;
-            var diagnostics: Diagnostics = .{};
-            on_start(
-                hook.ctx,
-                about,
-                abort,
-                &diagnostics,
-            ) catch |err| failed(notify, hook, "run_start", err, &diagnostics);
-        }
+        self.dispatchVoid("run_start", .{ about, abort }, notify);
     }
 
     pub fn hasBeforeRunEnd(self: *const Registry) bool {
-        for (self.hooks) |hook| if (hook.before_run_end != null) return true;
-        return false;
+        return self.has("before_run_end");
     }
 
     /// Runs every `before_run_end` hook and appends the prompts they return
@@ -479,8 +477,7 @@ pub const Registry = struct {
     }
 
     pub fn hasRunEnd(self: *const Registry) bool {
-        for (self.hooks) |hook| if (hook.run_end != null) return true;
-        return false;
+        return self.has("run_end");
     }
 
     pub fn runEnd(
@@ -489,16 +486,11 @@ pub const Registry = struct {
         abort: ?*const Latch,
         notify: ?tools.Notify,
     ) void {
-        for (self.hooks) |hook| {
-            const on_end = hook.run_end orelse continue;
-            var diagnostics: Diagnostics = .{};
-            on_end(hook.ctx, about, abort, &diagnostics) catch |err| failed(notify, hook, "run_end", err, &diagnostics);
-        }
+        self.dispatchVoid("run_end", .{ about, abort }, notify);
     }
 
     pub fn hasChangeDirectory(self: *const Registry) bool {
-        for (self.hooks) |hook| if (hook.change_directory != null) return true;
-        return false;
+        return self.has("change_directory");
     }
 
     pub fn changeDirectory(
@@ -508,13 +500,7 @@ pub const Registry = struct {
         abort: ?*const Latch,
         notify: ?tools.Notify,
     ) void {
-        for (self.hooks) |hook| {
-            const moved = hook.change_directory orelse continue;
-            var diagnostics: Diagnostics = .{};
-            moved(hook.ctx, about, change, abort, &diagnostics) catch |err| {
-                failed(notify, hook, "change_directory", err, &diagnostics);
-            };
-        }
+        self.dispatchVoid("change_directory", .{ about, change, abort }, notify);
     }
 
     /// Renders string arguments whose JSON Schema declares `contentMediaType`

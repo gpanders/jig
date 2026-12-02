@@ -54,24 +54,18 @@ pub const path_functions = .{
     .{ "join", pathJoin },
     .{ "resolve", pathResolve },
     .{ "relative", pathRelative },
-    .{ "dirname", pathDirname },
-    .{ "basename", pathBasename },
-    .{ "extname", pathExtname },
-    .{ "isabsolute", pathIsAbsolute },
+    .{ "dirname", wrapPath1(Dir.path.dirname) },
+    .{ "basename", wrapPath1(Dir.path.basename) },
+    .{ "extname", wrapPath1(Dir.path.extension) },
+    .{ "isabsolute", wrapPath1(Dir.path.isAbsolute) },
     .{ "expand", pathExpand },
     .{ "match", pathMatch },
     .{ "home", pathHome },
     .{ "temp", pathTemp },
 };
 
-fn outOfMemory(state: State) noreturn {
-    lua.raise(state, "out of memory", .{});
-}
-
-fn checkString(state: State, index: c_int) []const u8 {
-    var len: usize = 0;
-    return c.luaL_checklstring(state, index, &len)[0..len];
-}
+const outOfMemory = lua.outOfMemory;
+const checkString = lua.checkString;
 
 /// The string arguments from `first` to the last.
 fn checkStrings(state: State, arena: std.mem.Allocator, first: c_int) [][]const u8 {
@@ -144,10 +138,33 @@ fn checkMode(state: State, value_index: c_int, arg_index: c_int) Permissions {
     return .fromMode(@intCast(mode));
 }
 
-fn luaLoadfile(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
+fn readBoundedFile(state: State, path: []const u8, raise_on_error: bool) ?[]u8 {
     const host = Host.of(state);
     const arena = host.jobArena();
+    const limit = host.read_limit;
+    return Dir.cwd().readFileAlloc(host.io, fromCwd(state, path), arena, .limited(limit)) catch |err| switch (err) {
+        error.OutOfMemory => outOfMemory(state),
+        error.StreamTooLong => {
+            const size = tools.sizeText(arena, limit) catch outOfMemory(state);
+            if (raise_on_error) lua.raise(state, "{s}: larger than {s}", .{ path, size });
+            const reason = arena.print("larger than {s}", .{size}) catch outOfMemory(state);
+            _ = failWith(state, path, reason);
+            return null;
+        },
+        else => {
+            _ = fail(state, path, err);
+            if (raise_on_error) {
+                _ = c.lua_error(state);
+                unreachable;
+            }
+            return null;
+        },
+    };
+}
+
+fn luaLoadfile(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const arena = Host.of(state).jobArena();
     const path = checkString(state, 1);
     if (path.len == 0) {
         _ = c.luaL_argerror(state, 1, "loadfile requires a path");
@@ -160,21 +177,7 @@ fn luaLoadfile(state_or_null: ?State) callconv(.c) c_int {
             unreachable;
         }
     }
-    const limit = host.read_limit;
-    const data = Dir.cwd().readFileAlloc(
-        host.io,
-        fromCwd(state, path),
-        arena,
-        .limited(limit),
-    ) catch |err| switch (err) {
-        error.OutOfMemory => outOfMemory(state),
-        error.StreamTooLong => {
-            const size = tools.sizeText(arena, limit) catch outOfMemory(state);
-            const reason = arena.print("larger than {s}", .{size}) catch outOfMemory(state);
-            return failWith(state, path, reason);
-        },
-        else => return fail(state, path, err),
-    };
+    const data = readBoundedFile(state, path, false) orelse return 2;
     const chunk_name = arena.printSentinel("@{s}", .{path}, 0) catch outOfMemory(state);
     if (c.luaL_loadbufferx(state, data.ptr, data.len, chunk_name.ptr, "t") != c.LUA_OK) {
         c.lua_pushnil(state);
@@ -192,31 +195,13 @@ fn luaLoadfile(state_or_null: ?State) callconv(.c) c_int {
 
 fn luaDofile(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    const host = Host.of(state);
-    const arena = host.jobArena();
+    const arena = Host.of(state).jobArena();
     const path = checkString(state, 1);
     if (path.len == 0) {
         _ = c.luaL_argerror(state, 1, "dofile requires a path");
         unreachable;
     }
-    const limit = host.read_limit;
-    const data = Dir.cwd().readFileAlloc(
-        host.io,
-        fromCwd(state, path),
-        arena,
-        .limited(limit),
-    ) catch |err| switch (err) {
-        error.OutOfMemory => outOfMemory(state),
-        error.StreamTooLong => {
-            const size = tools.sizeText(arena, limit) catch outOfMemory(state);
-            lua.raise(state, "{s}: larger than {s}", .{ path, size });
-        },
-        else => {
-            _ = fail(state, path, err);
-            _ = c.lua_error(state);
-            unreachable;
-        },
-    };
+    const data = readBoundedFile(state, path, true).?;
     const chunk_name = arena.printSentinel("@{s}", .{path}, 0) catch outOfMemory(state);
     if (c.luaL_loadbufferx(state, data.ptr, data.len, chunk_name.ptr, "t") != c.LUA_OK) {
         _ = c.lua_error(state);
@@ -238,23 +223,7 @@ fn typeName(kind: std.Io.File.Kind) []const u8 {
 
 fn fsRead(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    const host = Host.of(state);
-    const path = checkString(state, 1);
-    const limit = host.read_limit;
-    const text = Dir.cwd().readFileAlloc(
-        host.io,
-        fromCwd(state, path),
-        host.jobArena(),
-        .limited(limit),
-    ) catch |err| switch (err) {
-        error.OutOfMemory => outOfMemory(state),
-        error.StreamTooLong => {
-            const size = tools.sizeText(host.jobArena(), limit) catch outOfMemory(state);
-            const reason = host.jobArena().print("larger than {s}", .{size}) catch outOfMemory(state);
-            return failWith(state, path, reason);
-        },
-        else => return fail(state, path, err),
-    };
+    const text = readBoundedFile(state, checkString(state, 1), false) orelse return 2;
     lua.pushString(state, text);
     return 1;
 }
@@ -399,14 +368,11 @@ fn statOf(state: State, follow: bool) c_int {
         },
         else => return fail(state, path, err),
     };
-    c.lua_createtable(state, 0, 3);
-    lua.pushString(state, typeName(found.kind));
-    c.lua_setfield(state, -2, "type");
-    c.lua_pushinteger(state, @intCast(found.size));
-    c.lua_setfield(state, -2, "size");
-    const seconds = @as(f64, @floatFromInt(found.mtime.toNanoseconds())) / std.time.ns_per_s;
-    c.lua_pushnumber(state, seconds);
-    c.lua_setfield(state, -2, "mtime");
+    lua.push(state, .{
+        .type = typeName(found.kind),
+        .size = found.size,
+        .mtime = @as(f64, @floatFromInt(found.mtime.toNanoseconds())) / std.time.ns_per_s,
+    });
     return 1;
 }
 
@@ -471,11 +437,7 @@ fn fsList(state_or_null: ?State) callconv(.c) c_int {
     std.sort.heap(Entry, entries.items, {}, byName);
     c.lua_createtable(state, @intCast(entries.items.len), 0);
     for (entries.items, 1..) |entry, index| {
-        c.lua_createtable(state, 0, 2);
-        lua.pushString(state, entry.name);
-        c.lua_setfield(state, -2, "name");
-        lua.pushString(state, typeName(entry.kind));
-        c.lua_setfield(state, -2, "type");
+        lua.push(state, .{ .name = entry.name, .type = typeName(entry.kind) });
         c.lua_rawseti(state, -2, @intCast(index));
     }
     return 1;
@@ -950,30 +912,25 @@ const CommandRun = struct {
             .oom => outOfMemory(state),
             .err => |err| return fail(state, subject, err),
             .ok => |ok| {
-                c.lua_createtable(state, 0, 6);
+                const signal_name: ?[]const u8 = switch (ok.term) {
+                    .signal => |signal| (if (std.enums.tagName(std.posix.SIG, signal)) |name|
+                        self.arena.print("SIG{s}", .{name})
+                    else
+                        self.arena.print("SIG{d}", .{@backingInt(signal)})) catch outOfMemory(state),
+                    else => null,
+                };
                 const code: c.lua_Integer = switch (ok.term) {
                     .exited => |code| code,
-                    .signal => |signal| code: {
-                        const name = if (std.enums.tagName(std.posix.SIG, signal)) |name|
-                            self.arena.print("SIG{s}", .{name})
-                        else
-                            self.arena.print("SIG{d}", .{@backingInt(signal)});
-                        lua.pushString(state, name catch outOfMemory(state));
-                        c.lua_setfield(state, -2, "signal");
-                        break :code -1;
-                    },
                     else => -1,
                 };
-                c.lua_pushinteger(state, code);
-                c.lua_setfield(state, -2, "code");
-                c.lua_pushboolean(state, @intFromBool(ok.timed_out));
-                c.lua_setfield(state, -2, "timed_out");
-                c.lua_pushboolean(state, @intFromBool(code == 0 and !ok.timed_out));
-                c.lua_setfield(state, -2, "ok");
-                lua.pushString(state, ok.stdout);
-                c.lua_setfield(state, -2, "stdout");
-                lua.pushString(state, ok.stderr);
-                c.lua_setfield(state, -2, "stderr");
+                lua.push(state, .{
+                    .signal = signal_name,
+                    .code = code,
+                    .timed_out = ok.timed_out,
+                    .ok = code == 0 and !ok.timed_out,
+                    .stdout = ok.stdout,
+                    .stderr = ok.stderr,
+                });
                 return 1;
             },
         }
@@ -1057,32 +1014,14 @@ fn pathRelative(state_or_null: ?State) callconv(.c) c_int {
     return 1;
 }
 
-fn pathDirname(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    if (Dir.path.dirname(checkString(state, 1))) |dir| {
-        lua.pushString(state, dir);
-    } else {
-        c.lua_pushnil(state);
-    }
-    return 1;
-}
-
-fn pathBasename(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    lua.pushString(state, Dir.path.basename(checkString(state, 1)));
-    return 1;
-}
-
-fn pathExtname(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    lua.pushString(state, Dir.path.extension(checkString(state, 1)));
-    return 1;
-}
-
-fn pathIsAbsolute(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    c.lua_pushboolean(state, @intFromBool(Dir.path.isAbsolute(checkString(state, 1))));
-    return 1;
+fn wrapPath1(comptime func: anytype) c.lua_CFunction {
+    return struct {
+        fn call(state_or_null: ?State) callconv(.c) c_int {
+            const state = state_or_null.?;
+            lua.push(state, func(checkString(state, 1)));
+            return 1;
+        }
+    }.call;
 }
 
 fn pathExpand(state_or_null: ?State) callconv(.c) c_int {
@@ -1105,19 +1044,19 @@ fn pathExpand(state_or_null: ?State) callconv(.c) c_int {
 
 fn pathMatch(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    c.lua_pushboolean(state, @intFromBool(sandbox.glob(checkString(state, 1), checkString(state, 2))));
+    lua.push(state, sandbox.glob(checkString(state, 1), checkString(state, 2)));
     return 1;
 }
 
 fn pathHome(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    if (homeOf(Host.of(state))) |home| lua.pushString(state, home) else c.lua_pushnil(state);
+    lua.push(state, homeOf(Host.of(state)));
     return 1;
 }
 
 fn pathTemp(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
-    lua.pushString(state, tempOf(Host.of(state)));
+    lua.push(state, tempOf(Host.of(state)));
     return 1;
 }
 

@@ -159,8 +159,7 @@ pub fn withTools(arena: Allocator, sections: []const Section, offered: tools.Set
 
 fn truncateNamespaceText(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     if (text.len <= max_namespace_bytes) return text;
-    var cut: usize = max_namespace_bytes;
-    while (cut > 0 and (text[cut] & 0xC0) == 0x80) cut -= 1;
+    var cut = tools.content.cut(text, max_namespace_bytes);
     const min_line_cut = cut -| 256;
     if (std.mem.findScalarLast(u8, text[min_line_cut..cut], '\n')) |rel| {
         if (min_line_cut + rel > 0) cut = min_line_cut + rel;

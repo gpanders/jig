@@ -303,6 +303,22 @@ fn isChange(entry: []const u8) bool {
     return entry.len > 1 and (entry[0] == '+' or entry[0] == '-');
 }
 
+fn applyToolChange(
+    arena: Allocator,
+    list: *std.ArrayList([]const u8),
+    name: []const u8,
+    add: bool,
+) Allocator.Error!void {
+    if (add) {
+        if (!contains(list.items, name)) try list.append(arena, name);
+    } else for (list.items, 0..) |other, index| {
+        if (std.mem.eql(u8, other, name)) {
+            _ = list.orderedRemove(index);
+            break;
+        }
+    }
+}
+
 /// `over` on top of `under`: a list of only `+name` and `-name` entries
 /// goes after `under`. Any other list replaces it.
 fn layerTools(
@@ -316,17 +332,7 @@ fn layerTools(
     if (below.len > 0) return std.mem.concat(arena, []const u8, &.{ below, over });
     // An empty list has no plain name to mark it as a list that replaces.
     var names: std.ArrayList([]const u8) = .empty;
-    for (over) |entry| {
-        const name = entry[1..];
-        if (entry[0] == '+') {
-            if (!contains(names.items, name)) try names.append(arena, name);
-        } else for (names.items, 0..) |other, index| {
-            if (std.mem.eql(u8, other, name)) {
-                _ = names.orderedRemove(index);
-                break;
-            }
-        }
-    }
+    for (over) |entry| try applyToolChange(arena, &names, entry[1..], entry[0] == '+');
     return names.items;
 }
 
@@ -355,16 +361,8 @@ fn editTools(
     } else try without.appendSlice(arena, base.without);
     for (entries) |entry| {
         if (!isChange(entry)) continue;
-        const name = entry[1..];
         const list = if (allowed) |*names| names else &without;
-        if ((entry[0] == '+') == (allowed != null)) {
-            if (!contains(list.items, name)) try list.append(arena, name);
-        } else for (list.items, 0..) |other, index| {
-            if (std.mem.eql(u8, other, name)) {
-                _ = list.orderedRemove(index);
-                break;
-            }
-        }
+        try applyToolChange(arena, list, entry[1..], (entry[0] == '+') == (allowed != null));
     }
     definition.tools = if (allowed) |names| names.items else null;
     definition.without = without.items;
