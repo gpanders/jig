@@ -183,6 +183,8 @@ pub const Command = union(enum) {
     skip_calls: u32,
     /// Runs the `turn_end` hooks. Answers with `turn_ended`.
     end_turn,
+    /// Adds an "interrupted" event to history and journal for a manual stop.
+    record_interrupted,
     notice: Problem,
     end: Outcome,
 };
@@ -445,6 +447,7 @@ fn onInterrupted(self: *Run, out: *Commands) void {
     const kind = self.interrupted orelse unreachable;
     switch (kind) {
         .stop => {
+            out.appendAssumeCapacity(.record_interrupted);
             out.appendAssumeCapacity(.{ .notice = .interrupted });
             self.finish(.done, out);
         },
@@ -694,12 +697,12 @@ test "a retryable failure retries up to max_retries, resets after success, and s
         .{ retryable, &.{ .record_usage, .drop_shown, .discard_stream, .{ .wait_retry = 1 } } },
         .{ .{ .interrupt = .stop }, &.{} },
         .{ .retried, &.{.end_turn} },
-        .{ .turn_ended, &.{ .{ .notice = .interrupted }, .{ .end = .done } } },
+        .{ .turn_ended, &.{ .record_interrupted, .{ .notice = .interrupted }, .{ .end = .done } } },
     });
 }
 
 test "an interrupt ends the turn at once when no worker runs" {
-    const interrupted = [_]Command{ .{ .notice = .interrupted }, .{ .end = .done } };
+    const interrupted = [_]Command{ .record_interrupted, .{ .notice = .interrupted }, .{ .end = .done } };
     var model: Run = .{};
     try expectSteps(&model, &.{
         .{ .{ .model = .pending }, &.{} },
@@ -709,7 +712,7 @@ test "an interrupt ends the turn at once when no worker runs" {
 }
 
 test "an interrupt ends the turn after the worker answers" {
-    const interrupted = [_]Command{ .{ .notice = .interrupted }, .{ .end = .done } };
+    const interrupted = [_]Command{ .record_interrupted, .{ .notice = .interrupted }, .{ .end = .done } };
     var tools: Run = .{};
     try expectSteps(&tools, &.{
         .{ ready, &.{ .record_selection, .wait_tools } },
@@ -823,7 +826,7 @@ test "a steer interrupt resets abort and requests the model again without a noti
             .{ .streamed = .{ .failed = .{ .overflow = false } } },
             &.{ .record_usage, .drop_shown, .keep_text, .end_turn },
         },
-        .{ .turn_ended, &.{ .{ .notice = .interrupted }, .{ .end = .done } } },
+        .{ .turn_ended, &.{ .record_interrupted, .{ .notice = .interrupted }, .{ .end = .done } } },
     });
 }
 

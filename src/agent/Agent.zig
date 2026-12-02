@@ -434,7 +434,12 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
         .{ .{ .prompted = 1 }, &.{} },
         .{
             .{ .interrupt = .stop },
-            &.{ .{ .run = .{ .notice = .interrupted } }, .{ .run = .{ .end = .done } }, .{ .run_hooks = .end } },
+            &.{
+                .{ .run = .record_interrupted },
+                .{ .run = .{ .notice = .interrupted } },
+                .{ .run = .{ .end = .done } },
+                .{ .run_hooks = .end },
+            },
         },
         .{ .{ .hooks_ran = .end }, &([_]Command{.return_prompts} ++ ended) },
     });
@@ -505,7 +510,12 @@ test "an event wakes an idle agent, but not one that waits for the user" {
         .{ .child_started, &.{} },
         .{
             .{ .interrupt = .stop },
-            &.{ .{ .run = .{ .notice = .interrupted } }, .{ .run = .{ .end = .done } }, .{ .run_hooks = .end } },
+            &.{
+                .{ .run = .record_interrupted },
+                .{ .run = .{ .notice = .interrupted } },
+                .{ .run = .{ .end = .done } },
+                .{ .run_hooks = .end },
+            },
         },
         .{ .{ .hooks_ran = .end }, &.{} },
         .{ .event_added, &.{} },
@@ -568,7 +578,12 @@ test "stop ends the run, and the agent ends without a reply" {
         .{ .{ .prompted = 1 }, &.{} },
         .{
             .stop,
-            &.{ .{ .run = .{ .notice = .interrupted } }, .{ .run = .{ .end = .done } }, .{ .run_hooks = .end } },
+            &.{
+                .{ .run = .record_interrupted },
+                .{ .run = .{ .notice = .interrupted } },
+                .{ .run = .{ .end = .done } },
+                .{ .run_hooks = .end },
+            },
         },
         .{ .{ .hooks_ran = .end }, &.{ .{ .notify_parent = .none }, .remove } },
     });

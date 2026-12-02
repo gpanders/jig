@@ -3491,7 +3491,11 @@ test "an interrupted prompt is recorded with the partial text" {
     const loaded = try loadSession(tmp.dir);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqualDeep(
-        @as([]const Message, &.{ .{ .user = "go" }, .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } } }),
+        @as([]const Message, &.{
+            .{ .user = "go" },
+            .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } },
+            .{ .event = .{ .source = "user", .text = "interrupted" } },
+        }),
         loaded.history.items(.message),
     );
 }
@@ -9841,7 +9845,12 @@ test "an interrupt while streaming keeps the partial text without the thinking" 
 
     try harness.run("second");
     try expectMessages(
-        &.{ .{ .user = "first" }, .{ .assistant = .{ .text = "par", .tool_calls = &.{} } }, .{ .user = "second" } },
+        &.{
+            .{ .user = "first" },
+            .{ .assistant = .{ .text = "par", .tool_calls = &.{} } },
+            .{ .event = .{ .source = "user", .text = "interrupted" } },
+            .{ .user = "second" },
+        },
         harness.request(1).messages,
     );
 }
@@ -9889,7 +9898,12 @@ test "an interrupt that the provider does not report keeps the text and drops th
 
     try harness.run("second");
     try expectMessages(
-        &.{ .{ .user = "first" }, .{ .assistant = .{ .text = "par", .tool_calls = &.{} } }, .{ .user = "second" } },
+        &.{
+            .{ .user = "first" },
+            .{ .assistant = .{ .text = "par", .tool_calls = &.{} } },
+            .{ .event = .{ .source = "user", .text = "interrupted" } },
+            .{ .user = "second" },
+        },
         harness.request(1).messages,
     );
 }
@@ -9961,10 +9975,11 @@ test "an interrupt during a tool call keeps its own result and skips the calls a
 
     try harness.run("next");
     const messages = harness.request(1).messages;
-    try testing.expectEqual(5, messages.len);
+    try testing.expectEqual(6, messages.len);
     try testing.expectStringStartsWith(messages[2].tool_result.text, "partial\n[aborted by user, elapsed ");
     try expectMessages(&.{
         .{ .tool_result = .{ .call_id = "call-2", .text = "not run: aborted by user" } },
+        .{ .event = .{ .source = "user", .text = "interrupted" } },
         .{ .user = "next" },
     }, messages[3..]);
 }
