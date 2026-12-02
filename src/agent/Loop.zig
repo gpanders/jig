@@ -744,8 +744,8 @@ pub const Node = struct {
     /// Its history, for a replay. Null for the root, whose journal
     /// changes with the session.
     journal: ?*Journal = null,
-    /// Optional completion waiter for job-backed subagents.
-    waiter: ?*Core.SubagentWaiter = null,
+    /// Optional completion waiter for job-backed agents.
+    waiter: ?*Core.AgentWaiter = null,
 
     /// Whether its run, hooks, or manual compaction is active.
     fn isActive(self: *const Node) bool {

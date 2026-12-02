@@ -1735,7 +1735,7 @@ pub const Core = struct {
 
     /// Reference-counted completion waiter shared between a running subagent
     /// in `Loop` and the blocking call or `Jobs` task that waits for it.
-    pub const SubagentWaiter = struct {
+    pub const AgentWaiter = struct {
         core: *Core,
         agent_id: []const u8,
         lock: std.Io.Mutex = .init,
@@ -1746,8 +1746,8 @@ pub const Core = struct {
         reply: []const u8 = "",
         body: tools.content.Body = &.{},
 
-        pub fn create(core: *Core, agent_id: []const u8) std.mem.Allocator.Error!*SubagentWaiter {
-            const self = try core.gpa.create(SubagentWaiter);
+        pub fn create(core: *Core, agent_id: []const u8) std.mem.Allocator.Error!*AgentWaiter {
+            const self = try core.gpa.create(AgentWaiter);
             errdefer core.gpa.destroy(self);
             self.* = .{
                 .core = core,
@@ -1757,7 +1757,7 @@ pub const Core = struct {
         }
 
         pub fn complete(
-            self: *SubagentWaiter,
+            self: *AgentWaiter,
             status: Jobs.Status,
             header: []const u8,
             reply: []const u8,
@@ -1770,7 +1770,7 @@ pub const Core = struct {
             self.release();
         }
 
-        pub fn release(self: *SubagentWaiter) void {
+        pub fn release(self: *AgentWaiter) void {
             const core = self.core;
             self.lock.lockUncancelable(core.io);
             self.refs -= 1;
@@ -1784,9 +1784,9 @@ pub const Core = struct {
             core.gpa.destroy(self);
         }
 
-        /// Blocks until the subagent finishes. If `abort` is set first,
-        /// interrupts the subagent and waits for it to wind down.
-        pub fn wait(self: *SubagentWaiter, abort: *Latch) void {
+        /// Blocks until the agent finishes. If `abort` is set first,
+        /// interrupts the agent and waits for it to wind down.
+        pub fn wait(self: *AgentWaiter, abort: *Latch) void {
             const io = self.core.io;
             var wake: std.Io.Event = .unset;
             var on_done: Latch.Listener = .{ .event = &wake };
@@ -1810,7 +1810,7 @@ pub const Core = struct {
         }
 
         fn runJob(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
-            const self: *SubagentWaiter = @ptrCast(@alignCast(raw));
+            const self: *AgentWaiter = @ptrCast(@alignCast(raw));
             self.wait(handle.abort());
             if (self.status == .completed and self.reply.len > 0) {
                 var body_arena: std.heap.ArenaAllocator = .init(self.core.gpa);
@@ -1828,7 +1828,7 @@ pub const Core = struct {
         }
 
         fn deinitJob(_: std.mem.Allocator, _: std.Io, raw: *anyopaque) void {
-            const self: *SubagentWaiter = @ptrCast(@alignCast(raw));
+            const self: *AgentWaiter = @ptrCast(@alignCast(raw));
             self.release();
         }
     };
@@ -2036,7 +2036,7 @@ pub const Core = struct {
             session.destroy();
             return tools.plainResult(arena, out_of_memory, true);
         };
-        const waiter = SubagentWaiter.create(self, agent_id) catch {
+        const waiter = AgentWaiter.create(self, agent_id) catch {
             session.destroy();
             return tools.plainResult(arena, out_of_memory, true);
         };
@@ -2087,8 +2087,8 @@ pub const Core = struct {
             .started = std.Io.Clock.awake.now(self.io),
             .reuse_id = number,
             .state = waiter,
-            .run = SubagentWaiter.runJob,
-            .deinit = SubagentWaiter.deinitJob,
+            .run = AgentWaiter.runJob,
+            .deinit = AgentWaiter.deinitJob,
         }) catch {
             if (self.gpa.dupe(u8, agent_id)) |copy| {
                 self.events.putUncancelable(self.io, .{ .stop_agent = copy }) catch unreachable;
@@ -2137,7 +2137,7 @@ pub const Core = struct {
     /// answers at once and does not touch the value after it answers.
     pub const Spawn = struct {
         session: *Session,
-        waiter: ?*SubagentWaiter = null,
+        waiter: ?*AgentWaiter = null,
         outcome: Outcome = .out_of_memory,
         answered: std.Io.Event = .unset,
 
