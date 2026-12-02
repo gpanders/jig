@@ -41,10 +41,11 @@ The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow` and `$ 
 
 ## Vendored libraries
 
-Syntax highlighting uses local copies in `examples/web/vendor/` with no network requests at run time:
+Markdown and syntax highlighting use local copies in `examples/web/vendor/` with no network requests at run time:
 
 - `examples/web/vendor/highlight.min.js` (`highlight.js` 11.11.1, BSD-3-Clause in `highlight.js.LICENSE`)
 - `examples/web/vendor/zig.min.js` (`highlightjs-zig` 1.0.2, MIT in `zig.LICENSE`)
+- `examples/web/vendor/markdown-it.min.js` (`markdown-it` 14.1.0, MIT in `markdown-it.LICENSE`)
 
 ## Test
 

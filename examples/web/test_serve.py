@@ -155,6 +155,8 @@ class ServeTest(unittest.TestCase):
             self.assertIn(b"hljs", asset.read())
         with self.proxy.get("/vendor/zig.min.js") as asset:
             self.assertIn(b"zig", asset.read())
+        with self.proxy.get("/vendor/markdown-it.min.js") as asset:
+            self.assertIn(b"markdownit", asset.read())
         with self.assertRaises(urllib.error.HTTPError) as caught:
             self.proxy.get("/vendor/highlight.min.js", host="attacker.example")
         self.assertEqual(403, caught.exception.code)

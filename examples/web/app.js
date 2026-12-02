@@ -448,7 +448,7 @@ function user(text, time) {
 function textItem(kind) {
   if (kind !== "thinking") {
     const node = el("div", `item ${kind}`);
-    const body = el("span");
+    const body = el("div");
     stamp(node, replyTime);
     node.append(body);
     return { kind, text: "", node, body };
@@ -460,58 +460,24 @@ function textItem(kind) {
   return { kind, text: "", node, body };
 }
 
+// Raw HTML in replies shows as text, and images stay off so a reply cannot
+// load anything from the network.
+const markdown = markdownit({
+  html: false,
+  linkify: true,
+  highlight(code, lang) {
+    const lines = highlightLines(code.replace(/\n$/, ""), lang);
+    return lines ? `<pre class="block code reply-code">${lines.join("\n")}</pre>` : "";
+  },
+}).disable("image");
+markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
+  tokens[index].attrSet("target", "_blank");
+  tokens[index].attrSet("rel", "noopener noreferrer");
+  return self.renderToken(tokens, index, options);
+};
+
 function renderAssistant(container, text) {
-  if (!text.includes("```")) {
-    container.textContent = text;
-    return;
-  }
-  const frag = document.createDocumentFragment();
-  const lines = text.split("\n");
-  let prose = [];
-  let fence = null;
-  let code = [];
-  const flushProse = () => {
-    if (prose.length === 0) return;
-    frag.append(prose.join("\n"));
-    prose = [];
-  };
-  const flushCode = () => {
-    const pre = el("pre", "block code reply-code");
-    const body = code.join("\n");
-    const html = highlightLines(body, fence.lang);
-    if (html) {
-      html.forEach((line, idx) => {
-        if (idx > 0) pre.append("\n");
-        appendHtml(pre, line);
-      });
-    } else {
-      pre.textContent = body;
-    }
-    frag.append(pre);
-    fence = null;
-    code = [];
-  };
-  for (const line of lines) {
-    if (!fence) {
-      const openFence = line.match(/^ {0,3}(`{3,})([^`]*)$/);
-      if (openFence) {
-        flushProse();
-        fence = { ticks: openFence[1].length, lang: openFence[2].trim().split(/\s+/)[0] || "" };
-        continue;
-      }
-      prose.push(line);
-    } else {
-      const closeFence = line.match(/^ {0,3}(`{3,})\s*$/);
-      if (closeFence && closeFence[1].length >= fence.ticks) {
-        flushCode();
-        continue;
-      }
-      code.push(line);
-    }
-  }
-  if (fence) flushCode();
-  else flushProse();
-  container.replaceChildren(frag);
+  container.innerHTML = markdown.render(text);
 }
 
 function appendDelta(kind, text) {
