@@ -51,6 +51,8 @@ mise run check
 
 - `mise run bench` runs every benchmark in `bench/`. Run some of them with `-Dfilter="<text>"`.
 - A benchmark is a release build unless you pass `-Doptimize` or `--release`. It prints the CPU time of one iteration and what one iteration allocated. The task uses `zig build` because `bs` builds a debug-mode binary.
+- `zig build bench -- --write-session STATE CWD MB` writes a synthetic session of about MB megabytes for the project in CWD. Run jig on it with `XDG_STATE_HOME=STATE`.
+- `node bench/web.mjs JIG STATE CWD SESSION` times the web UI's replay of a session in headless Chromium.
 - Tests that bound memory use `CountingAllocator` (`src/CountingAllocator.zig`), as the tests named "holds at most" do.
 
 ## Concurrency
