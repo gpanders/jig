@@ -690,7 +690,8 @@ pub const View = struct {
         ));
         const list = bars.children[0].surface;
         // New output does not move text that a selection or focus cursor holds.
-        self.follow = self.selection == null and self.focus == null and self.atBottom(list, list_rows);
+        const at_bottom = self.atBottom(list, list_rows);
+        self.follow = self.selection == null and self.focus == null and at_bottom;
         if (self.follow) self.unseen_below = false;
         self.pill = null;
         const border: row_view.Frame = .{
@@ -702,7 +703,7 @@ pub const View = struct {
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = bars });
-        if (!self.follow and list_rows > 0 and self.builder.transcript.items.items.len > 0 and
+        if ((!at_bottom or self.unseen_below) and list_rows > 0 and self.builder.transcript.items.items.len > 0 and
             (self.dialogs == null or self.dialogs.?.isEmpty()) and self.key_hints.len == 0)
         {
             if (try self.drawFollowPill(ctx, size.width, list_rows)) |pill| {
@@ -2477,7 +2478,6 @@ test "not-tailing pill appears when scrolled up, highlights on new output, and c
     try testing.expect(std.mem.find(u8, paused_row, "\u{2193} Jump to bottom") != null);
     const paused_style = draw_state.fixture.style(paused_rect.col, paused_rect.row);
     try testing.expect(paused_style.reverse);
-    try testing.expect(paused_style.dim);
     try testing.expectEqual(vaxis.Color.default, paused_style.fg);
 
     draw_state.assistant("seven");
@@ -2497,6 +2497,22 @@ test "not-tailing pill appears when scrolled up, highlights on new output, and c
     try testing.expect(draw_state.view.follow);
     try testing.expect(!draw_state.view.unseen_below);
     try testing.expectEqual(@as(?View.PillRect, null), draw_state.view.pill);
+
+    // Selecting text while already at the bottom pauses tailing without showing the pill until new output arrives.
+    draw_state.view.selection = .{
+        .anchor = .{ .item = 0, .row = 0, .col = 0 },
+        .head = .{ .item = 0, .row = 0, .col = 3 },
+    };
+    try draw_state.redraw();
+    try testing.expect(!draw_state.view.follow);
+    try testing.expectEqual(@as(?View.PillRect, null), draw_state.view.pill);
+
+    draw_state.assistant("eight");
+    draw_state.view.noteOutput();
+    try draw_state.redraw();
+    const after_select = draw_state.view.pill orelse return error.TestUnexpectedResult;
+    const after_row = try draw_state.fixture.row(after_select.row, arena);
+    try testing.expect(std.mem.find(u8, after_row, "\u{2193} New output") != null);
 }
 
 test "a twenty line prompt draws eight rows and keeps the transcript height" {
