@@ -595,15 +595,19 @@ function toolCall(call) {
   summary.append(mark, el("span", "name", call.name), renderBlock(call.summary), result, elapsed, count, actions);
   const body = el("div", "body");
   const expanded = el("pre");
-  expanded.append(call.body && call.body.length > 0 ? renderBody(call.body) : renderBlock(call.summary));
   const output = el("pre", "output");
   const children = el("div", "children");
   body.append(expanded, output, children);
   node.append(summary, body);
   const tool = {
     kind: "tool", call, state: "pending", group: null, time: 0, startedMs: null, elapsedMs: null, childCount: 0,
-    node, summary, mark, result, elapsed, count, actions, body, output, children, outputText: "",
+    node, summary, mark, result, elapsed, count, actions, body, expanded, output, children, outputText: "",
+    built: false, outputParts: null,
   };
+  node.addEventListener("toggle", () => {
+    if (node.open) buildTool(tool);
+  });
+  if (node.open) buildTool(tool);
   tools.set(call.id, tool);
   if (call.parent) {
     const parent = tools.get(call.parent);
@@ -621,6 +625,21 @@ function toolCall(call) {
   run.group.calls.push(tool);
   follow(() => run.group.list.append(node));
   renderGroup(run.group);
+}
+
+// A tool's body builds when it first opens, since most calls stay closed.
+function buildTool(tool) {
+  if (tool.built) return;
+  tool.built = true;
+  const { call } = tool;
+  tool.expanded.append(call.body && call.body.length > 0 ? renderBody(call.body) : renderBlock(call.summary));
+  if (tool.outputParts) tool.output.replaceChildren(renderBody(tool.outputParts));
+  tool.outputParts = null;
+}
+
+function showOutput(tool, parts) {
+  if (tool.built) tool.output.replaceChildren(renderBody(parts));
+  else tool.outputParts = parts;
 }
 
 const RUNNING_DELAY_MS = 200;
@@ -742,7 +761,7 @@ function toolResult(result) {
   tool.actions.replaceChildren();
   if (tool.jobRunning) {
     tool.result.textContent = "background";
-    if (!tool.outputText && result.body?.length) tool.output.replaceChildren(renderBody(result.body));
+    if (!tool.outputText && result.body?.length) showOutput(tool, result.body);
     renderToolElapsed(tool);
     syncToolsTimer();
     return;
@@ -754,7 +773,7 @@ function toolResult(result) {
   tool.result.replaceChildren(renderBlock(result.summary));
   renderToolElapsed(tool);
   syncToolsTimer();
-  tool.output.replaceChildren(renderBody(result.body));
+  showOutput(tool, result.body);
 }
 
 function renderToolElapsed(tool, now = Date.now()) {
@@ -852,7 +871,7 @@ function applyJobToTool(job) {
     tool.state = failed ? "failed" : "done";
     tool.result.textContent = jobStatusText(job.status, job.code);
     if (!tool.outputText && job.result?.length) {
-      tool.output.replaceChildren(renderBody(job.result));
+      showOutput(tool, job.result);
     }
   }
   renderToolElapsed(tool);
