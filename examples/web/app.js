@@ -1193,6 +1193,14 @@ function showSessions(list) {
     const nested = current && [...agents.values()].some((agent) => agent.parent);
     const button = el("button", current && !viewing ? "session current" : "session");
     button.type = "button";
+    const live = liveStatus.get(entry.id) ?? (entry.live ? { state: entry.live, activity: entry.activity } : null);
+    const dot = el("span", live ? `live ${live.state}` : "live none");
+    if (live) dot.title = stateTitles[live.state] ?? live.state;
+    const text = el("span", "text");
+    text.append(el("span", entry.title || entry.preview ? "name" : "name untitled", entry.title || entry.preview || "Untitled"));
+    if (live?.activity) text.append(el("span", live.state === "error" ? "activity error" : "activity", live.activity));
+    if (sessionsAll && entry.cwd) text.append(el("span", "where", entry.cwd));
+    button.append(dot, text);
     if (nested) {
       const twisty = el("span", agentsOpen ? "twisty open" : "twisty", "›");
       twisty.title = agentsOpen ? "Hide child agents" : "Show child agents";
@@ -1203,15 +1211,7 @@ function showSessions(list) {
       };
       button.append(twisty);
     }
-    if (entry.live) {
-      const dot = el("span", "live");
-      dot.title = `Live: ${entry.live}`;
-      button.append(dot);
-    }
-    const text = el("span", "text");
-    text.append(el("span", entry.title || entry.preview ? "name" : "name untitled", entry.title || entry.preview || "Untitled"));
-    if (sessionsAll && entry.cwd) text.append(el("span", "where", entry.cwd));
-    button.append(text, el("span", "when", sessionWhen(entry.mtime_ms)));
+    button.append(el("span", "when", sessionWhen(entry.mtime_ms)));
     button.title = entry.older_core ? `${entry.id} (held by an older jig)` : entry.id;
     button.onclick = () => {
       if (entry.older_core) {
@@ -1226,6 +1226,26 @@ function showSessions(list) {
     if (nested && agentsOpen) agentRows(nodes);
   }
   $("session-list").replaceChildren(...nodes);
+}
+
+const stateTitles = { working: "Working", idle: "Idle", blocked: "Waiting for you", error: "The last run failed" };
+let liveStatus = new Map();
+let polling = false;
+
+async function pollStatus() {
+  if (!sidebarOpen || document.hidden || polling) return;
+  polling = true;
+  try {
+    const response = await fetch(`/status?token=${encodeURIComponent(token)}`).catch(() => null);
+    if (!response?.ok) return;
+    const next = new Map(Object.entries(await response.json()));
+    if (JSON.stringify([...next]) === JSON.stringify([...liveStatus])) return;
+    liveStatus = next;
+    if (sessionList.some((entry) => !entry.live !== !next.has(entry.id))) listSessions();
+    else showSessions(sessionList);
+  } finally {
+    polling = false;
+  }
 }
 
 async function listSessions() {
@@ -1573,6 +1593,7 @@ $("sessions-all").querySelector("input").onchange = (event) => {
 };
 darkQuery.addEventListener("change", applyLook);
 sessionsTimer = setInterval(listSessions, 30000);
+setInterval(pollStatus, 2000);
 $("transcript").addEventListener("scroll", updateJumpBottom);
 $("jump-bottom").onclick = () => {
   const view = $("transcript");

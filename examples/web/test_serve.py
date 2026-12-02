@@ -267,6 +267,21 @@ class ServeTest(unittest.TestCase):
         self.assertFalse(matching[0]["older_core"])
         self.assertEqual("", matching[0]["title"])
 
+    def test_status_shows_whether_each_live_session_works(self):
+        client = self.proxy.connect()
+        self.addCleanup(client.close)
+        sid = client.attach()["result"]["session"]["id"]
+        url = f"{self.proxy.base}/status?token={self.proxy.token}"
+
+        def state():
+            with urllib.request.urlopen(url, timeout=5) as response:
+                return json.loads(response.read().decode()).get(sid, {})
+
+        self.assertEqual("idle", state().get("state"))
+        self.assertIsNone(client.call("submit", {"agent": sid, "text": "slow"})["result"])
+        client.until(lambda message: message.get("method") == "text_delta")
+        self.assertEqual("working", state().get("state"))
+
     def test_set_title_broadcasts_agent_update_and_updates_sessions(self):
         client = self.proxy.connect()
         self.addCleanup(client.close)

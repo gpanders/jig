@@ -25,7 +25,7 @@ python3 examples/web/serve.py --port 0 --socket /path/to/sock --background
 
 To launch the web UI from a running Jig session's command palette, copy `examples/web/init.lua` into your configuration directory as `web.lua` and add `require("web")` to `init.lua`.
 
-The sidebar lists the sessions in the current directory, or in all directories. Click a session to open it in the tab. If the session has a live core, the tab attaches to that core. If not, the proxy starts `jig serve --stdio --session ID` in the session's directory. The `+` button starts a new session in a new core. The open session's child agents show under it as a tree, which its arrow folds. Click an agent to see its transcript. Prompts, actions, Stop, the model, the thinking level and the title then go to that agent. The URL's fragment holds the session's ID, so a reload or a copied link opens the same session.
+The sidebar lists the sessions in the current directory, or in all directories. Click a session to open it in the tab. A dot shows the state of each session with a live core: blue while an agent works, orange while it waits for you, red after a run fails and green when it is idle. The current activity shows under the name. If the session has a live core, the tab attaches to that core. If not, the proxy starts `jig serve --stdio --session ID` in the session's directory. The `+` button starts a new session in a new core. The open session's child agents show under it as a tree, which its arrow folds. Click an agent to see its transcript. Prompts, actions, Stop, the model, the thinking level and the title then go to that agent. The URL's fragment holds the session's ID, so a reload or a copied link opens the same session.
 
 The settings menu (the gear icon) sets the theme, the reply font, light or dark, and how tool calls, thinking and timestamps show. The browser keeps the theme, the font and the light or dark choice.
 
@@ -42,7 +42,7 @@ The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent
 - In the prompt box, press `Enter` to send, `Shift+Enter` for a newline, and `Alt+Enter` to interrupt an active run and send immediately.
 - On a touch screen, `Enter` adds a newline. Tap the send button to send.
 - A prompt sent during a run waits in a queue and shows dimmed above the prompt box. `Send now` interrupts the run and sends it. The pencil button puts it back in the prompt box.
-- `/events`, `/rpc`, `/open` and `/sessions` need the token. All requests need a `Host` of `127.0.0.1` or `localhost`. Without these checks, any web page could send prompts to the agent.
+- `/events`, `/rpc`, `/open`, `/sessions` and `/status` need the token. All requests need a `Host` of `127.0.0.1` or `localhost`. Without these checks, any web page could send prompts to the agent.
 
 ## Vendored libraries
 

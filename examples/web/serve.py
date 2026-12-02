@@ -431,6 +431,9 @@ def handler(bridge, cores, token, port):
                 cwd = query.get("cwd", [""])[0]
                 body = json.dumps(list_sessions(show_all=show_all, cwd=cwd)).encode()
                 return self.reply(200, body, "application/json; charset=utf-8")
+            if path == "/status":
+                body = json.dumps(live_status()).encode()
+                return self.reply(200, body, "application/json; charset=utf-8")
             if path in FILES:
                 name, kind = FILES[path]
                 with open(os.path.join(HERE, name), "rb") as file:
@@ -695,6 +698,7 @@ def _read_journal_summary(path, sid):
         "title": title,
         "locked": locked,
         "live": None,
+        "activity": None,
         "older_core": False,
     }
 
@@ -723,14 +727,47 @@ def _probe_socket(sock_path):
         s.close()
 
 
-def _live_label(status):
+def _live_state(status):
+    """The state of a live session and its activity text, from its status."""
     if not isinstance(status, dict):
-        return "idle"
+        return "idle", None
+    activity = (status.get("activity") or {}).get("text")
     if status.get("blocked"):
-        return "waiting on a dialog"
-    if status.get("running"):
-        return "running"
-    return "idle"
+        return "blocked", activity
+    if status.get("run"):
+        return "working", activity
+    if status.get("failure"):
+        return "error", status["failure"]
+    return "idle", None
+
+
+def _live_cores():
+    """Yields the session info of each live core in the runtime directory."""
+    parent = _runtime_parent()
+    if not os.path.isdir(parent):
+        return
+    try:
+        subs = list(os.scandir(parent))
+    except OSError:
+        return
+    for sub in subs:
+        if not sub.is_dir():
+            continue
+        sock_path = os.path.join(sub.path, "sock")
+        if not os.path.exists(sock_path):
+            continue
+        info = _probe_socket(sock_path)
+        if info and info.get("id"):
+            yield info
+
+
+def live_status():
+    """The state and activity of each live session, by session id."""
+    result = {}
+    for info in _live_cores():
+        state, activity = _live_state(info.get("status"))
+        result[info["id"]] = {"state": state, "activity": activity}
+    return result
 
 
 def list_sessions(show_all=False, cwd=""):
@@ -751,42 +788,31 @@ def list_sessions(show_all=False, cwd=""):
         except OSError:
             pass
 
-    parent = _runtime_parent()
     now_ms = int(time.time() * 1000)
-    if os.path.isdir(parent):
-        try:
-            for sub in os.scandir(parent):
-                if not sub.is_dir():
-                    continue
-                sock_path = os.path.join(sub.path, "sock")
-                if not os.path.exists(sock_path):
-                    continue
-                info = _probe_socket(sock_path)
-                if not info or not info.get("id"):
-                    continue
-                sid = info["id"]
-                live = _live_label(info.get("status"))
-                if sid in entries:
-                    entries[sid]["live"] = live
-                    if not entries[sid]["preview"] and info.get("preview"):
-                        entries[sid]["preview"] = info["preview"]
-                    if "title" in info:
-                        entries[sid]["title"] = info.get("title") or ""
-                    if not entries[sid]["cwd"] and info.get("cwd"):
-                        entries[sid]["cwd"] = info["cwd"]
-                else:
-                    entries[sid] = {
-                        "id": sid,
-                        "cwd": info.get("cwd") or "",
-                        "mtime_ms": now_ms,
-                        "preview": info.get("preview") or "",
-                        "title": info.get("title") or "",
-                        "locked": False,
-                        "live": live,
-                        "older_core": False,
-                    }
-        except OSError:
-            pass
+    for info in _live_cores():
+        sid = info["id"]
+        live, activity = _live_state(info.get("status"))
+        if sid in entries:
+            entries[sid]["live"] = live
+            entries[sid]["activity"] = activity
+            if not entries[sid]["preview"] and info.get("preview"):
+                entries[sid]["preview"] = info["preview"]
+            if "title" in info:
+                entries[sid]["title"] = info.get("title") or ""
+            if not entries[sid]["cwd"] and info.get("cwd"):
+                entries[sid]["cwd"] = info["cwd"]
+        else:
+            entries[sid] = {
+                "id": sid,
+                "cwd": info.get("cwd") or "",
+                "mtime_ms": now_ms,
+                "preview": info.get("preview") or "",
+                "title": info.get("title") or "",
+                "locked": False,
+                "live": live,
+                "activity": activity,
+                "older_core": False,
+            }
 
     result = []
     for entry in entries.values():
