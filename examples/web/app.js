@@ -21,7 +21,7 @@ let models = [];
 let selection = { model: "", level: null };
 let usage = null;
 let queued = [];
-let available = new Set();
+let available = new Map();
 let jobs = new Map();
 let jobsTimer = null;
 let toolsTimer = null;
@@ -1072,7 +1072,7 @@ function renderSend() {
 }
 
 function renderActions(list) {
-  available = new Set(list.map((action) => action.name));
+  available = new Map(list.map((action) => [action.name, action]));
   $("compact").hidden = !available.has("compact");
   renderQueue();
 }
@@ -1625,6 +1625,146 @@ darkQuery.addEventListener("change", applyLook);
 sessionsTimer = setInterval(listSessions, 30000);
 setInterval(pollStatus, 2000);
 $("transcript").addEventListener("scroll", updateJumpBottom);
+
+function paletteCommands() {
+  const commands = [];
+  const add = (label, run, hint = "") => commands.push({ label, run, hint });
+  const pick = (label, placeholder, list) => commands.push({ label: `${label}…`, placeholder, list });
+  for (const action of available.values()) {
+    add(action.label, () => request("run_action", { agent: viewed(), name: action.name }), action.description);
+  }
+  add("New session", () => openSession("new"));
+  if (session) add("Rename session", () => $("title").onclick());
+  if (viewing) add("Show the main agent", () => view(null));
+  if (sessionList.some((entry) => entry.id !== session?.id)) {
+    pick("Open session", "Open a session", () => sessionList.filter((entry) => entry.id !== session?.id).map((entry) => ({
+      label: entry.title || entry.preview || "Untitled",
+      hint: sessionWhen(entry.mtime_ms),
+      run: () => openSession(entry.id),
+    })));
+  }
+  if (models.length > 1) {
+    pick("Switch model", "Choose a model", () => models.map((choice) => ({
+      label: choice.name,
+      hint: choice.name === selection.model ? "current" : "",
+      run: () => request("set_model", { agent: viewed(), model: choice.name }),
+    })));
+  }
+  const levels = models.find((choice) => choice.name === selection.model)?.levels ?? [];
+  if (levels.length > 1) {
+    pick("Thinking level", "Choose a thinking level", () => levels.map((level) => ({
+      label: level,
+      hint: level === selection.level ? "current" : "",
+      run: () => request("set_thinking", { agent: viewed(), level }),
+    })));
+  }
+  add(sidebarOpen ? "Hide sessions" : "Show sessions", () => showSidebar(!sidebarOpen));
+  add(options.timestamps ? "Hide timestamps" : "Show timestamps", () => setTimestamps(!options.timestamps));
+  add("Jump to bottom", () => $("jump-bottom").onclick());
+  add("Settings", () => { $("settings").hidden = false; });
+  add("Restart core", () => $("restart").onclick());
+  return commands;
+}
+
+let paletteSource = paletteCommands;
+let paletteShown = [];
+let paletteIndex = 0;
+
+function renderPalette() {
+  const words = $("palette-input").value.toLowerCase().split(/\s+/).filter(Boolean);
+  paletteShown = paletteSource().filter((command) => {
+    const text = command.label.toLowerCase();
+    return words.every((word) => text.includes(word));
+  });
+  paletteIndex = Math.min(paletteIndex, Math.max(paletteShown.length - 1, 0));
+  const list = $("palette-list");
+  if (paletteShown.length === 0) {
+    list.replaceChildren(el("div", "empty", "No matching commands"));
+    return;
+  }
+  list.replaceChildren(...paletteShown.map((command, index) => {
+    const button = el("button", index === paletteIndex ? "on" : "");
+    button.type = "button";
+    button.setAttribute("role", "option");
+    button.append(el("span", "", command.label));
+    if (command.hint) button.append(el("span", "hint", command.hint));
+    button.onmousemove = () => {
+      if (paletteIndex === index) return;
+      paletteIndex = index;
+      renderPalette();
+    };
+    button.onclick = (event) => {
+      event.stopPropagation();
+      runPalette(index);
+    };
+    return button;
+  }));
+  list.children[paletteIndex].scrollIntoView({ block: "nearest" });
+}
+
+function showPalette(on) {
+  $("palette").hidden = !on;
+  if (!on) return;
+  $("settings").hidden = true;
+  openPaletteList(paletteCommands, "Type a command");
+  $("palette-input").focus();
+}
+
+function openPaletteList(source, placeholder) {
+  paletteSource = source;
+  $("palette-input").value = "";
+  $("palette-input").placeholder = placeholder;
+  paletteIndex = 0;
+  renderPalette();
+}
+
+function runPalette(index) {
+  const command = paletteShown[index];
+  if (command?.list) {
+    openPaletteList(command.list, command.placeholder);
+    $("palette-input").focus();
+    return;
+  }
+  showPalette(false);
+  $("prompt").focus();
+  command?.run();
+}
+
+$("palette-button").onclick = (event) => {
+  event.stopPropagation();
+  showPalette(true);
+};
+$("palette").onclick = (event) => {
+  if (event.target === $("palette")) showPalette(false);
+};
+$("palette-input").addEventListener("input", () => {
+  paletteIndex = 0;
+  renderPalette();
+});
+$("palette-input").addEventListener("keydown", (event) => {
+  if (event.isComposing) return;
+  const step = { ArrowDown: 1, ArrowUp: -1 }[event.key] ?? (event.ctrlKey ? { n: 1, p: -1 }[event.key] : undefined);
+  if (step) {
+    event.preventDefault();
+    if (paletteShown.length > 0) paletteIndex = (paletteIndex + step + paletteShown.length) % paletteShown.length;
+    renderPalette();
+  } else if (event.key === "Enter") {
+    event.preventDefault();
+    runPalette(paletteIndex);
+  } else if (event.key === "Escape") {
+    event.preventDefault();
+    showPalette(false);
+    $("prompt").focus();
+  }
+});
+document.addEventListener("keydown", (event) => {
+  const mod = event.ctrlKey || event.metaKey;
+  const key = event.key.toLowerCase();
+  if (mod && !event.altKey && ((key === "k" && !event.shiftKey) || (key === "p" && event.shiftKey))) {
+    event.preventDefault();
+    showPalette($("palette").hidden);
+  }
+});
 $("jump-bottom").onclick = () => {
   const view = $("transcript");
   view.scrollTop = view.scrollHeight;

@@ -274,6 +274,17 @@
   }
   .queue-actions .link:hover { background: transparent; color: var(--fg); text-decoration: underline; }
   .queue-actions .icon-button svg, #compact svg { width: 15px; height: 15px; }
+  #palette { position: fixed; inset: 0; z-index: 8; background: rgb(0 0 0 / 15%); display: flex; justify-content: center; align-items: flex-start; }
+  #palette .panel {
+    margin-top: 12vh; width: min(560px, calc(100vw - 24px)); background: var(--bg); border: 1px solid var(--line);
+    border-radius: 10px; box-shadow: 0 12px 32px rgb(0 0 0 / 20%); display: flex; flex-direction: column; overflow: hidden;
+  }
+  #palette-input { border: 0; border-bottom: 1px solid var(--line); border-radius: 0; padding: 12px 14px; font-size: 15px; outline: none; }
+  #palette-list { max-height: 50vh; overflow-y: auto; padding: 4px; }
+  #palette-list button { display: flex; gap: 10px; width: 100%; text-align: left; border: 0; border-radius: 6px; padding: 7px 10px; }
+  #palette-list button.on { background: var(--soft); }
+  #palette-list .hint { margin-left: auto; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  #palette-list .empty { padding: 7px 10px; color: var(--muted); }
   .dialog {
     border: 1px solid var(--accent); border-radius: 10px; padding: 10px 12px;
     display: flex; flex-direction: column; gap: 8px;
@@ -360,6 +371,9 @@
     <button id="title" class="untitled" title="Rename session">Untitled</button>
     <input id="title-input" hidden placeholder="Session title (empty clears)">
     <span class="grow"></span>
+    <button id="palette-button" class="icon-button" title="Commands (Ctrl+K)" aria-label="Commands">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="m5 7 5 5-5 5M12 17h7"/></svg>
+    </button>
     <button id="settings-button" class="icon-button" title="Settings" aria-label="Settings">
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
     </button>
@@ -374,6 +388,12 @@
     <label class="setting"><span>Timestamps</span><div class="segmented" data-setting="timestamps"></div></label>
     <hr>
     <div class="row"><button id="restart">Restart core</button></div>
+  </div>
+  <div id="palette" hidden>
+    <div class="panel">
+      <input id="palette-input" placeholder="Type a command" autocomplete="off" spellcheck="false">
+      <div id="palette-list" role="listbox"></div>
+    </div>
   </div>
   <div id="transcript-wrap">
     <main id="transcript"></main>
