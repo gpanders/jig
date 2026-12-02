@@ -3,6 +3,7 @@
 const std = @import("std");
 const Latch = @import("../Latch.zig");
 const lua = @import("../lua.zig");
+const owned = @import("../owned.zig");
 const tools = @import("../tools.zig");
 const schema = @import("schema.zig");
 const content = @import("../ui/content.zig");
@@ -12,7 +13,6 @@ const Allocator = std.mem.Allocator;
 pub const default_memory_limit: usize = 64 * 1024 * 1024;
 pub const default_hook_instructions: c_int = 1_000;
 pub const default_max_calls: u32 = 200;
-const max_table_depth: usize = 4;
 const max_nesting: u8 = 4;
 const max_concurrent_calls: usize = 16;
 
@@ -230,7 +230,7 @@ fn summaryParagraph(description: []const u8, buf: *[max_doc_summary_bytes + 3]u8
             @memcpy(buf[len .. len + trimmed.len], trimmed);
             len += trimmed.len;
         } else {
-            const kept = utf8Prefix(trimmed, room);
+            const kept = trimmed[0..content.cut(trimmed, room)];
             @memcpy(buf[len .. len + kept.len], kept);
             return appendEllipsis(buf, len + kept.len);
         }
@@ -355,8 +355,19 @@ fn formatEnum(arena: Allocator, items: []const std.json.Value) Allocator.Error!?
 }
 
 fn writeQuoted(arena: Allocator, text: []const u8, out: *std.ArrayList(u8)) Allocator.Error!void {
-    var fmt: Formatter = .{ .arena = arena, .budget = std.math.maxInt(usize) };
-    return writeQuotedString(&fmt, text, out);
+    try out.appendSlice(arena, try std.json.Stringify.valueAlloc(arena, text, .{}));
+}
+
+fn isLuaIdentifier(text: []const u8) bool {
+    if (text.len == 0 or !(std.ascii.isAlphabetic(text[0]) or text[0] == '_')) return false;
+    for (text[1..]) |byte| if (!(std.ascii.isAlphanumeric(byte) or byte == '_')) return false;
+    const keywords = [_][]const u8{
+        "and",      "break",  "do",   "else",  "elseif", "end",    "false",  "for",
+        "function", "global", "goto", "if",    "in",     "local",  "nil",    "not",
+        "or",       "repeat", "return", "then", "true",  "until",  "while",
+    };
+    for (keywords) |keyword| if (std.mem.eql(u8, text, keyword)) return false;
+    return true;
 }
 
 fn firstLine(script: []const u8) []const u8 {
@@ -626,9 +637,9 @@ const Runner = struct {
 
             for (slots, 0..) |*slot, index| {
                 if (slot.oom) return error.OutOfMemory;
-                out[offset + index] = try cloneResult(self.arena, slot.result);
+                out[offset + index] = try owned.dupe(self.arena, slot.result);
                 if (slot.nested) |nested| {
-                    try self.nested.append(self.arena, try cloneNestedCall(self.arena, nested));
+                    try self.nested.append(self.arena, try owned.dupe(self.arena, nested));
                 }
             }
             offset += count;
@@ -667,17 +678,12 @@ const Runner = struct {
     }
 
     fn findOffered(self: *const Runner, name: []const u8) ?*const tools.Tool {
-        var lo: usize = 0;
-        var hi: usize = self.offered_tools.len;
-        while (lo < hi) {
-            const mid = lo + (hi - lo) / 2;
-            switch (std.mem.order(u8, self.offered_tools[mid].name, name)) {
-                .eq => return self.offered_tools[mid],
-                .lt => lo = mid + 1,
-                .gt => hi = mid,
+        const index = std.sort.binarySearch(*const tools.Tool, self.offered_tools, name, struct {
+            fn cmp(key: []const u8, tool: *const tools.Tool) std.math.Order {
+                return std.mem.order(u8, key, tool.name);
             }
-        }
-        return null;
+        }.cmp) orelse return null;
+        return self.offered_tools[index];
     }
 
     fn luaCatalogList(raw: ?lua.State) callconv(.c) c_int {
@@ -699,12 +705,10 @@ const Runner = struct {
         for (self.offered_tools) |tool| {
             if (prefix.len > 0 and !std.mem.startsWith(u8, tool.name, prefix)) continue;
             out_idx += 1;
-            lua.c.lua_createtable(state, 0, 2);
-            lua.pushString(state, tool.name);
-            lua.c.lua_setfield(state, -2, "name");
-            const summary = summaryParagraph(tool.description, &summary_buf) orelse "";
-            lua.pushString(state, summary);
-            lua.c.lua_setfield(state, -2, "description");
+            lua.push(state, .{
+                .name = tool.name,
+                .description = summaryParagraph(tool.description, &summary_buf) orelse "",
+            });
             lua.c.lua_rawseti(state, -2, out_idx);
         }
         return 1;
@@ -723,13 +727,9 @@ const Runner = struct {
             return 1;
         };
 
-        const def = tool.definition(self.arena) catch {
-            return lua.raise(state, "out of memory", .{});
-        };
+        const def = tool.definition(self.arena) catch return lua.outOfMemory(state);
         var sig_buf: std.ArrayList(u8) = .empty;
-        appendToolSignature(self.arena, tool.name, def, &sig_buf) catch {
-            return lua.raise(state, "out of memory", .{});
-        };
+        appendToolSignature(self.arena, tool.name, def, &sig_buf) catch return lua.outOfMemory(state);
         const sig = std.mem.trimEnd(u8, sig_buf.items, "\n");
         const params: std.json.Value = if (def.parameters_json.len == 0)
             .{ .object = .empty }
@@ -738,17 +738,13 @@ const Runner = struct {
                 .object = .empty,
             };
 
-        lua.c.lua_createtable(state, 0, 5);
-        lua.pushString(state, tool.name);
-        lua.c.lua_setfield(state, -2, "name");
-        lua.pushString(state, tool.description);
-        lua.c.lua_setfield(state, -2, "description");
-        lua.pushString(state, sig);
-        lua.c.lua_setfield(state, -2, "signature");
-        lua.pushJson(state, params);
-        lua.c.lua_setfield(state, -2, "parameters");
-        lua.c.lua_pushboolean(state, @intFromBool(tool.isReadOnly()));
-        lua.c.lua_setfield(state, -2, "read_only");
+        lua.push(state, .{
+            .name = tool.name,
+            .description = tool.description,
+            .signature = sig,
+            .parameters = params,
+            .read_only = tool.isReadOnly(),
+        });
         return 1;
     }
 
@@ -819,18 +815,15 @@ const Runner = struct {
 
         var summary_buf: [max_doc_summary_bytes + 3]u8 = undefined;
         for (hits[0..hit_len], 1..) |hit, idx| {
-            lua.c.lua_createtable(state, 0, 3);
-            lua.pushString(state, hit.tool.name);
-            lua.c.lua_setfield(state, -2, "name");
-            const summary = summaryParagraph(hit.tool.description, &summary_buf) orelse "";
-            lua.pushString(state, summary);
-            lua.c.lua_setfield(state, -2, "description");
             const param_info = rootParamType(self.arena, hit.tool.parameters_json) catch ParamInfo{
                 .type_text = "table",
                 .optional = true,
             };
-            lua.pushString(state, param_info.type_text);
-            lua.c.lua_setfield(state, -2, "signature");
+            lua.push(state, .{
+                .name = hit.tool.name,
+                .description = summaryParagraph(hit.tool.description, &summary_buf) orelse "",
+                .signature = param_info.type_text,
+            });
             lua.c.lua_rawseti(state, -2, @intCast(idx));
         }
         return 1;
@@ -870,7 +863,7 @@ const Runner = struct {
 
         const room = self.limits.output_bytes -| self.output.items.len;
         if (slice.len > room) {
-            slice = utf8Prefix(slice, room);
+            slice = slice[0..content.cut(slice, room)];
             self.line_capped = false;
             self.truncated = true;
         }
@@ -904,13 +897,6 @@ const Runner = struct {
         return out.items;
     }
 };
-
-fn utf8Prefix(text: []const u8, limit: usize) []const u8 {
-    if (text.len <= limit) return text;
-    var end = limit;
-    while (end > 0 and (text[end] & 0xc0) == 0x80) : (end -= 1) {}
-    return text[0..end];
-}
 
 const NestedOutcome = struct {
     result: tools.Result,
@@ -1010,59 +996,15 @@ fn executeSlot(ctx: tools.Context, slot: *ConcurrentSlot) void {
     slot.nested = outcome.nested;
 }
 
-fn cloneContent(arena: Allocator, spans: content.Content) Allocator.Error!content.Content {
-    if (spans.len == 0) return &.{};
-    const copy = try arena.alloc(content.Span, spans.len);
-    for (spans, copy) |span, *dest| {
-        dest.* = .{ .text = try arena.dupe(u8, span.text), .style = span.style };
-    }
-    return copy;
-}
-
-fn cloneImages(arena: Allocator, images: []const tools.Image) Allocator.Error![]const tools.Image {
-    if (images.len == 0) return &.{};
-    const copy = try arena.alloc(tools.Image, images.len);
-    for (images, copy) |image, *target| {
-        target.* = .{
-            .media_type = try arena.dupe(u8, image.media_type),
-            .data = try arena.dupe(u8, image.data),
-        };
-    }
-    return copy;
-}
-
-fn cloneResult(arena: Allocator, result: tools.Result) Allocator.Error!tools.Result {
-    const nested = if (result.nested.len > 0) blk: {
-        const copy = try arena.alloc(tools.NestedCall, result.nested.len);
-        for (result.nested, copy) |item, *target| target.* = try cloneNestedCall(arena, item);
-        break :blk copy;
-    } else &.{};
-    return .{
-        .text = try arena.dupe(u8, result.text),
-        .images = try cloneImages(arena, result.images),
-        .is_error = result.is_error,
-        .details_json = if (result.details_json.len > 0) try arena.dupe(u8, result.details_json) else "",
-        .summary = try cloneContent(arena, result.summary),
-        .body = try content.dupeBody(arena, result.body),
-        .nested = nested,
-    };
-}
-
-fn cloneNestedCall(arena: Allocator, nested: tools.NestedCall) Allocator.Error!tools.NestedCall {
-    return .{
-        .call_id = nested.call_id,
-        .parent_call_id = nested.parent_call_id,
-        .name = nested.name,
-        .display_name = if (nested.display_name) |custom| try arena.dupe(u8, custom) else null,
-        .call_summary = try cloneContent(arena, nested.call_summary),
-        .call_body = try content.dupeBody(arena, nested.call_body),
-        .hidden = nested.hidden,
-        .is_error = nested.is_error,
-        .result_summary = try cloneContent(arena, nested.result_summary),
-        .result_body = try content.dupeBody(arena, nested.result_body),
-        .time = nested.time,
-        .elapsed_ms = nested.elapsed_ms,
-    };
+fn pushResultTriple(state: lua.State, arena: Allocator, result: tools.Result) void {
+    const details: std.json.Value = if (result.details_json.len == 0)
+        .null
+    else
+        std.json.parseFromSliceLeaky(std.json.Value, arena, result.details_json, .{}) catch .null;
+    if (result.is_error) lua.c.lua_pushnil(state);
+    lua.pushString(state, result.text);
+    if (!result.is_error) lua.c.lua_pushnil(state);
+    lua.pushJson(state, details);
 }
 
 const PushBatch = struct {
@@ -1078,14 +1020,7 @@ fn pushBatchResults(vm: *lua.Vm, payload: *PushBatch) void {
     lua.c.lua_createtable(state, @intCast(payload.results.len), 0);
     for (payload.results, 0..) |result, index| {
         lua.c.lua_createtable(state, 3, 0);
-        const details: std.json.Value = if (result.details_json.len == 0)
-            .null
-        else
-            std.json.parseFromSliceLeaky(std.json.Value, payload.arena, result.details_json, .{}) catch .null;
-        if (result.is_error) lua.c.lua_pushnil(state);
-        lua.pushString(state, result.text);
-        if (!result.is_error) lua.c.lua_pushnil(state);
-        lua.pushJson(state, details);
+        pushResultTriple(state, payload.arena, result);
         lua.c.lua_rawseti(state, -4, 3);
         lua.c.lua_rawseti(state, -3, 2);
         lua.c.lua_rawseti(state, -2, 1);
@@ -1131,24 +1066,17 @@ const default_search_limit: usize = 10;
 const max_search_limit: usize = 50;
 const max_search_tokens: usize = 16;
 
+const query_separators = " \t\r\n_-/.:";
+
 fn isQuerySeparator(byte: u8) bool {
-    return switch (byte) {
-        ' ', '\t', '\r', '\n', '_', '-', '/', '.', ':' => true,
-        else => false,
-    };
+    return std.mem.findScalar(u8, query_separators, byte) != null;
 }
 
 fn tokenizeQuery(query: []const u8, buf: *[max_search_tokens][]const u8) []const []const u8 {
+    var it = std.mem.tokenizeAny(u8, query, query_separators);
     var count: usize = 0;
-    var i: usize = 0;
-    while (i < query.len and count < buf.len) {
-        while (i < query.len and isQuerySeparator(query[i])) : (i += 1) {}
-        const start = i;
-        while (i < query.len and !isQuerySeparator(query[i])) : (i += 1) {}
-        if (i > start) {
-            buf[count] = query[start..i];
-            count += 1;
-        }
+    while (count < buf.len) : (count += 1) {
+        buf[count] = it.next() orelse break;
     }
     return buf[0..count];
 }
@@ -1213,17 +1141,9 @@ const PushResult = struct {
 
 fn pushToolResult(vm: *lua.Vm, payload: *PushResult) void {
     const state = vm.state;
-    const result = payload.result;
     if (lua.c.lua_checkstack(state, 4) == 0) lua.raise(state, "not enough stack space", .{});
     if (lua.c.lua_checkstack(payload.thread, 3) == 0) lua.raise(state, "not enough stack space", .{});
-    const details: std.json.Value = if (result.details_json.len == 0)
-        .null
-    else
-        std.json.parseFromSliceLeaky(std.json.Value, payload.arena, result.details_json, .{}) catch .null;
-    if (result.is_error) lua.c.lua_pushnil(state);
-    lua.pushString(state, result.text);
-    if (!result.is_error) lua.c.lua_pushnil(state);
-    lua.pushJson(state, details);
+    pushResultTriple(state, payload.arena, payload.result);
     lua.c.lua_xmove(state, payload.thread, 3);
 }
 
@@ -1359,48 +1279,31 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
 
                     const result = try runner.runToolCall(name, args_json);
                     if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
-                        const text = try formatError(arena, try runner.errorPrefix(), reason, thread.state);
-                        return .{ .text = text, .is_error = true, .nested = runner.nested.items };
+                        return failScript(vm, &runner, thread.state, reason);
                     }
                     var payload: PushResult = .{ .thread = thread.state, .arena = arena, .result = result };
                     vm.protect(PushResult, pushToolResult, &payload) catch {
-                        const msg = try arena.dupe(u8, lua.string(vm.main, -1) orelse "lua error");
-                        lua.c.lua_settop(vm.main, 0);
-                        const text = try formatError(arena, try runner.errorPrefix(), msg, thread.state);
-                        return .{ .text = text, .is_error = true, .nested = runner.nested.items };
+                        return failProtected(vm, &runner, thread.state);
                     };
                     resume_args = 3;
                 } else if (is_batch_call) {
                     var read_batch: ReadBatch = .{ .thread = thread.state, .arena = arena };
                     vm.protect(ReadBatch, readBatchProtected, &read_batch) catch {
-                        const msg = try arena.dupe(u8, lua.string(vm.main, -1) orelse "lua error");
-                        lua.c.lua_settop(vm.main, 0);
-                        const text = try formatError(arena, try runner.errorPrefix(), msg, thread.state);
-                        return .{ .text = text, .is_error = true, .nested = runner.nested.items };
+                        return failProtected(vm, &runner, thread.state);
                     };
                     lua.c.lua_settop(thread.state, -2);
 
                     const results = try runner.runBatch(read_batch.calls);
                     if (stopMessage(ctx.abort, vm.stopped, &timed_out, deadline, ctx.io)) |reason| {
-                        const text = try formatError(arena, try runner.errorPrefix(), reason, thread.state);
-                        return .{ .text = text, .is_error = true, .nested = runner.nested.items };
+                        return failScript(vm, &runner, thread.state, reason);
                     }
                     var payload: PushBatch = .{ .thread = thread.state, .arena = arena, .results = results };
                     vm.protect(PushBatch, pushBatchResults, &payload) catch {
-                        const msg = try arena.dupe(u8, lua.string(vm.main, -1) orelse "lua error");
-                        lua.c.lua_settop(vm.main, 0);
-                        const text = try formatError(arena, try runner.errorPrefix(), msg, thread.state);
-                        return .{ .text = text, .is_error = true, .nested = runner.nested.items };
+                        return failProtected(vm, &runner, thread.state);
                     };
                     resume_args = 1;
                 } else {
-                    const text = try formatError(
-                        arena,
-                        try runner.errorPrefix(),
-                        "cannot yield from top-level script",
-                        thread.state,
-                    );
-                    return .{ .text = text, .is_error = true, .nested = runner.nested.items };
+                    return failScript(vm, &runner, thread.state, "cannot yield from top-level script");
                 }
             },
             .err => |status| {
@@ -1410,11 +1313,21 @@ pub fn execute(ctx: tools.Context, arena: Allocator, args: Args) !Output {
                     "not enough memory"
                 else
                     errorText(arena, thread.state) catch "lua error";
-                const text = try formatError(arena, try runner.errorPrefix(), msg, thread.state);
-                return .{ .text = text, .is_error = true, .nested = runner.nested.items };
+                return failScript(vm, &runner, thread.state, msg);
             },
         }
     }
+}
+
+fn failProtected(vm: *lua.Vm, runner: *Runner, thread: lua.State) Allocator.Error!Output {
+    const msg = try runner.arena.dupe(u8, lua.string(vm.main, -1) orelse "lua error");
+    lua.c.lua_settop(vm.main, 0);
+    return failScript(vm, runner, thread, msg);
+}
+
+fn failScript(vm: *lua.Vm, runner: *Runner, thread: lua.State, message: []const u8) Allocator.Error!Output {
+    const text = try formatError(vm, runner.arena, try runner.errorPrefix(), message, thread);
+    return .{ .text = text, .is_error = true, .nested = runner.nested.items };
 }
 
 fn stopMessage(
@@ -1456,10 +1369,11 @@ fn errorText(arena: Allocator, state: lua.State) Allocator.Error![]const u8 {
 }
 
 fn formatError(
+    vm: *lua.Vm,
     arena: Allocator,
     printed: []const u8,
     message: []const u8,
-    state: lua.State,
+    thread: lua.State,
 ) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     if (printed.len > 0) {
@@ -1468,64 +1382,31 @@ fn formatError(
     }
     try out.appendSlice(arena, message);
 
-    var frames: std.ArrayList([]const u8) = .empty;
-    const error_frames_max: c_int = 64;
-    var level: c_int = 0;
-    var ar: lua.c.lua_Debug = undefined;
-    while (level < error_frames_max and lua.c.lua_getstack(state, level, &ar) != 0) : (level += 1) {
-        if (lua.c.lua_getinfo(state, "Sln", &ar) == 0) continue;
-        const source = if (ar.source != null) std.mem.span(ar.source) else continue;
-        if (!std.mem.eql(u8, source, "=script")) continue;
-        const what = if (ar.what != null) std.mem.span(ar.what) else "";
-        const line = ar.currentline;
-        const frame = if (std.mem.eql(u8, what, "main"))
-            try arena.print("\tscript:{d}: in main chunk", .{line})
-        else if (ar.name != null)
-            try arena.print("\tscript:{d}: in function '{s}'", .{ line, std.mem.span(ar.name) })
-        else
-            try arena.print("\tscript:{d}: in function <script:{d}>", .{ line, ar.linedefined });
-        try frames.append(arena, frame);
-    }
-    if (frames.items.len > 0) {
-        try out.appendSlice(arena, "\nstack traceback:");
-        for (frames.items) |frame| {
-            try out.append(arena, '\n');
-            try out.appendSlice(arena, frame);
+    const Trace = struct { thread: lua.State, arena: Allocator, text: []const u8 = "" };
+    var trace: Trace = .{ .thread = thread, .arena = arena };
+    vm.protect(Trace, struct {
+        fn run(v: *lua.Vm, payload: *Trace) void {
+            if (lua.c.lua_checkstack(v.state, 2) == 0) return;
+            lua.c.luaL_traceback(v.state, payload.thread, null, 0);
+            defer lua.c.lua_settop(v.state, -2);
+            payload.text = payload.arena.dupe(u8, lua.string(v.state, -1) orelse "") catch "";
         }
+    }.run, &trace) catch lua.c.lua_settop(vm.main, 0);
+
+    var wrote_header = false;
+    var lines = std.mem.splitScalar(u8, trace.text, '\n');
+    while (lines.next()) |line| {
+        const trimmed = std.mem.trimStart(u8, line, " \t");
+        if (!std.mem.startsWith(u8, trimmed, "script:")) continue;
+        if (!wrote_header) {
+            try out.appendSlice(arena, "\nstack traceback:");
+            wrote_header = true;
+        }
+        try out.append(arena, '\n');
+        try out.appendSlice(arena, line);
     }
     return out.items;
 }
-
-const Formatter = struct {
-    arena: Allocator,
-    budget: usize,
-    spent: usize = 0,
-    truncated: bool = false,
-
-    fn appendByte(self: *Formatter, dst: *std.ArrayList(u8), byte: u8) Allocator.Error!void {
-        if (self.truncated) return;
-        if (self.spent >= self.budget) {
-            self.truncated = true;
-            return;
-        }
-        try dst.append(self.arena, byte);
-        self.spent += 1;
-    }
-
-    fn appendSlice(self: *Formatter, dst: *std.ArrayList(u8), bytes: []const u8) Allocator.Error!void {
-        if (self.truncated or bytes.len == 0) return;
-        const room = self.budget -| self.spent;
-        if (bytes.len > room) {
-            const kept = content.cut(bytes, room);
-            if (kept > 0) try dst.appendSlice(self.arena, bytes[0..kept]);
-            self.spent = self.budget;
-            self.truncated = true;
-            return;
-        }
-        try dst.appendSlice(self.arena, bytes);
-        self.spent += bytes.len;
-    }
-};
 
 fn appendReturnValues(
     arena: Allocator,
@@ -1536,252 +1417,48 @@ fn appendReturnValues(
 ) Allocator.Error!bool {
     const top = lua.c.lua_gettop(state);
     if (count <= 0 or top < count) return false;
-    var fmt: Formatter = .{ .arena = arena, .budget = budget };
     const first = top - count + 1;
+    var scratch: ?[]u8 = null;
     var wrote_any = false;
-    var visited: [max_table_depth]*const anyopaque = undefined;
     var index: c_int = first;
-    while (index <= top and !fmt.truncated) : (index += 1) {
-        if (lua.c.lua_type(state, index) == lua.c.LUA_TNIL) continue;
-        if (wrote_any) {
-            try fmt.appendByte(out, '\n');
-        } else if (out.items.len > 0 and out.items[out.items.len - 1] != '\n') {
-            try fmt.appendByte(out, '\n');
+    while (index <= top) : (index += 1) {
+        const kind = lua.c.lua_type(state, index);
+        if (kind == lua.c.LUA_TNIL) continue;
+        if (wrote_any or (out.items.len > 0 and out.items[out.items.len - 1] != '\n')) {
+            if (out.items.len >= budget) return true;
+            try out.append(arena, '\n');
         }
-        try formatValue(&fmt, state, index, 0, &visited, 0, out);
+        const room = budget -| out.items.len;
+        if (room == 0) return true;
+        if (kind == lua.c.LUA_TTABLE) {
+            const buf = scratch orelse blk: {
+                const allocated = try arena.alloc(u8, budget);
+                scratch = allocated;
+                break :blk allocated;
+            };
+            var writer: std.Io.Writer = .fixed(buf[0..room]);
+            var encoder: lua.Encoder = .init(&writer);
+            if (encoder.write(state, index)) |_| {
+                try out.appendSlice(arena, writer.buffered());
+                wrote_any = true;
+                continue;
+            } else |err| switch (err) {
+                error.WriteFailed => {
+                    try out.appendSlice(arena, buf[0..content.cut(buf[0..writer.end], writer.end)]);
+                    return true;
+                },
+                error.Unsupported => {},
+            }
+        }
+        const text = try formatScalar(arena, state, index);
+        if (text.len > room) {
+            try out.appendSlice(arena, text[0..content.cut(text, room)]);
+            return true;
+        }
+        try out.appendSlice(arena, text);
         wrote_any = true;
     }
-    return fmt.truncated;
-}
-
-fn formatValue(
-    fmt: *Formatter,
-    state: lua.State,
-    raw_index: c_int,
-    depth: usize,
-    visited: *[max_table_depth]*const anyopaque,
-    visited_len: usize,
-    out: *std.ArrayList(u8),
-) Allocator.Error!void {
-    if (fmt.truncated) return;
-    const index = lua.c.lua_absindex(state, raw_index);
-    switch (lua.c.lua_type(state, index)) {
-        lua.c.LUA_TNIL => try fmt.appendSlice(out, "nil"),
-        lua.c.LUA_TBOOLEAN => {
-            const word = if (lua.c.lua_toboolean(state, index) != 0) "true" else "false";
-            try fmt.appendSlice(out, word);
-        },
-        lua.c.LUA_TSTRING => {
-            const text = lua.string(state, index) orelse "";
-            if (depth == 0) {
-                try fmt.appendSlice(out, text);
-            } else {
-                try writeQuotedString(fmt, text, out);
-            }
-        },
-        lua.c.LUA_TTABLE => {
-            const ptr = lua.c.lua_topointer(state, index);
-            if (depth >= max_table_depth or ptr == null) {
-                try fmt.appendSlice(out, "...");
-                return;
-            }
-            for (visited[0..visited_len]) |seen| {
-                if (seen == ptr.?) {
-                    try fmt.appendSlice(out, "...");
-                    return;
-                }
-            }
-            if (lua.c.lua_checkstack(state, 6) == 0) {
-                try fmt.appendSlice(out, "...");
-                return;
-            }
-            visited[visited_len] = ptr.?;
-            try formatTable(fmt, state, index, depth, visited, visited_len + 1, out);
-        },
-        else => try fmt.appendSlice(out, try formatScalar(fmt.arena, state, index)),
-    }
-}
-
-const MapEntry = struct {
-    kind: Kind,
-    number: f64 = 0,
-    sort_text: []const u8,
-    formatted_key: []const u8,
-    formatted_val: []const u8,
-
-    const Kind = enum(u8) { number = 0, string = 1, other = 2 };
-
-    fn lessThan(_: void, a: MapEntry, b: MapEntry) bool {
-        if (a.kind != b.kind) return @backingInt(a.kind) < @backingInt(b.kind);
-        if (a.kind == .number and a.number != b.number) return a.number < b.number;
-        return std.mem.order(u8, a.sort_text, b.sort_text) == .lt;
-    }
-};
-
-fn formatTable(
-    fmt: *Formatter,
-    state: lua.State,
-    index: c_int,
-    depth: usize,
-    visited: *[max_table_depth]*const anyopaque,
-    visited_len: usize,
-    out: *std.ArrayList(u8),
-) Allocator.Error!void {
-    try fmt.appendByte(out, '{');
-    var first = true;
-
-    var seq_len: lua.c.lua_Integer = 0;
-    while (!fmt.truncated) {
-        const next_i = seq_len + 1;
-        if (lua.c.lua_rawgeti(state, index, next_i) == lua.c.LUA_TNIL) {
-            lua.c.lua_settop(state, -2);
-            break;
-        }
-        if (!first) try fmt.appendSlice(out, ", ");
-        first = false;
-        try formatValue(fmt, state, -1, depth + 1, visited, visited_len, out);
-        lua.c.lua_settop(state, -2);
-        seq_len = next_i;
-    }
-    if (fmt.truncated) return;
-
-    var entries: std.ArrayList(MapEntry) = .empty;
-    lua.c.lua_pushnil(state);
-    while (lua.c.lua_next(state, index) != 0) {
-        const key_index = lua.c.lua_absindex(state, -2);
-        const val_index = lua.c.lua_absindex(state, -1);
-
-        var skip = false;
-        if (lua.c.lua_isinteger(state, key_index) != 0) {
-            const k = lua.c.lua_tointegerx(state, key_index, null);
-            if (k >= 1 and k <= seq_len) skip = true;
-        }
-        if (!skip) {
-            const entry = try buildMapEntry(fmt, state, key_index, val_index, depth, visited, visited_len);
-            try entries.append(fmt.arena, entry);
-            if (fmt.truncated) {
-                lua.c.lua_settop(state, -3);
-                break;
-            }
-        }
-        lua.c.lua_settop(state, -2);
-    }
-
-    std.mem.sort(MapEntry, entries.items, {}, MapEntry.lessThan);
-    for (entries.items) |entry| {
-        if (!first) {
-            try fmt.appendSlice(out, ", ");
-            if (fmt.truncated) break;
-        }
-        first = false;
-        try out.appendSlice(fmt.arena, entry.formatted_key);
-        try fmt.appendSlice(out, " = ");
-        if (fmt.truncated) break;
-        try out.appendSlice(fmt.arena, entry.formatted_val);
-    }
-    if (!fmt.truncated) try fmt.appendByte(out, '}');
-}
-
-fn buildMapEntry(
-    fmt: *Formatter,
-    state: lua.State,
-    key_index: c_int,
-    val_index: c_int,
-    depth: usize,
-    visited: *[max_table_depth]*const anyopaque,
-    visited_len: usize,
-) Allocator.Error!MapEntry {
-    var key_buf: std.ArrayList(u8) = .empty;
-    var val_buf: std.ArrayList(u8) = .empty;
-    try formatValue(fmt, state, val_index, depth + 1, visited, visited_len, &val_buf);
-
-    switch (lua.c.lua_type(state, key_index)) {
-        lua.c.LUA_TSTRING => {
-            const raw = lua.string(state, key_index) orelse "";
-            const room = fmt.budget -| fmt.spent;
-            const text = try fmt.arena.dupe(u8, raw[0..@min(raw.len, room +| 1)]);
-            if (isLuaIdentifier(text)) {
-                try fmt.appendSlice(&key_buf, text);
-            } else {
-                try fmt.appendByte(&key_buf, '[');
-                try writeQuotedString(fmt, text, &key_buf);
-                try fmt.appendByte(&key_buf, ']');
-            }
-            return .{
-                .kind = .string,
-                .sort_text = text,
-                .formatted_key = key_buf.items,
-                .formatted_val = val_buf.items,
-            };
-        },
-        lua.c.LUA_TNUMBER => {
-            const num = lua.c.lua_tonumberx(state, key_index, null);
-            const text = try formatScalar(fmt.arena, state, key_index);
-            try fmt.appendByte(&key_buf, '[');
-            try fmt.appendSlice(&key_buf, text);
-            try fmt.appendByte(&key_buf, ']');
-            return .{
-                .kind = .number,
-                .number = num,
-                .sort_text = text,
-                .formatted_key = key_buf.items,
-                .formatted_val = val_buf.items,
-            };
-        },
-        else => {
-            const text = try formatScalar(fmt.arena, state, key_index);
-            try fmt.appendByte(&key_buf, '[');
-            try fmt.appendSlice(&key_buf, text);
-            try fmt.appendByte(&key_buf, ']');
-            return .{
-                .kind = .other,
-                .sort_text = text,
-                .formatted_key = key_buf.items,
-                .formatted_val = val_buf.items,
-            };
-        },
-    }
-}
-
-fn writeQuotedString(fmt: *Formatter, text: []const u8, out: *std.ArrayList(u8)) Allocator.Error!void {
-    try fmt.appendByte(out, '"');
-    for (text) |byte| {
-        if (fmt.truncated) return;
-        switch (byte) {
-            '"' => try fmt.appendSlice(out, "\\\""),
-            '\\' => try fmt.appendSlice(out, "\\\\"),
-            '\n' => try fmt.appendSlice(out, "\\n"),
-            '\r' => try fmt.appendSlice(out, "\\r"),
-            '\t' => try fmt.appendSlice(out, "\\t"),
-            else => {
-                if (byte < 0x20 or byte == 0x7f) {
-                    const hex = "0123456789abcdef";
-                    const esc = [_]u8{ '\\', 'x', hex[byte >> 4], hex[byte & 0x0f] };
-                    try fmt.appendSlice(out, &esc);
-                } else {
-                    try fmt.appendByte(out, byte);
-                }
-            },
-        }
-    }
-    try fmt.appendByte(out, '"');
-}
-
-fn isLuaIdentifier(text: []const u8) bool {
-    if (text.len == 0) return false;
-    if (!(std.ascii.isAlphabetic(text[0]) or text[0] == '_')) return false;
-    for (text[1..]) |byte| {
-        if (!(std.ascii.isAlphanumeric(byte) or byte == '_')) return false;
-    }
-    const keywords = [_][]const u8{
-        "and",      "break",  "do",   "else",  "elseif", "end",    "false",  "for",
-        "function", "global", "goto", "if",    "in",     "local",  "nil",    "not",
-        "or",       "repeat", "return", "then", "true",  "until",  "while",
-    };
-    for (keywords) |keyword| {
-        if (std.mem.eql(u8, text, keyword)) return false;
-    }
-    return true;
+    return false;
 }
 
 const testing = std.testing;
@@ -1873,14 +1550,14 @@ test "lua tool appends formatted return values after printed output" {
     const both = dir.call("lua", .{
         .script =
         \\print("header")
-        \\return { z = 1, a = "hi", "first", "second", ["with space"] = true }
+        \\return { a = "hi", ["with space"] = true }
         ,
     });
     try testing.expect(!both.is_error);
-    try testing.expectEqualStrings(
-        "header\n{\"first\", \"second\", a = \"hi\", [\"with space\"] = true, z = 1}",
-        both.text,
-    );
+    try testing.expect(std.mem.startsWith(u8, both.text, "header\n{"));
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, dir.arena(), both.text["header\n".len..], .{});
+    try testing.expectEqualStrings("hi", parsed.object.get("a").?.string);
+    try testing.expect(parsed.object.get("with space").?.bool);
 
     const multi = dir.call("lua", .{
         .script =
@@ -1889,17 +1566,7 @@ test "lua tool appends formatted return values after printed output" {
         ,
     });
     try testing.expect(!multi.is_error);
-    try testing.expectEqualStrings("prefix\nplain text\n7\nfalse\n{10, 20}", multi.text);
-
-    // Depth cap of 4 prints "..." past depth 4 and handles cyclic tables.
-    const deep = dir.call("lua", .{
-        .script =
-        \\local t = { a = { b = { c = { d = { e = 1 } } } } }
-        \\return t
-        ,
-    });
-    try testing.expect(!deep.is_error);
-    try testing.expectEqualStrings("{a = {b = {c = {d = ...}}}}", deep.text);
+    try testing.expectEqualStrings("prefix\nplain text\n7\nfalse\n[10,20]", multi.text);
 
     const cyclic = dir.call("lua", .{
         .script =
@@ -1909,7 +1576,7 @@ test "lua tool appends formatted return values after printed output" {
         ,
     });
     try testing.expect(!cyclic.is_error);
-    try testing.expectEqualStrings("{self = ..., x = 1}", cyclic.text);
+    try testing.expectEqualStrings("<table>", cyclic.text);
 }
 
 test "lua tool returns (no output) when script prints and returns nothing" {

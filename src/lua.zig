@@ -404,6 +404,10 @@ pub fn outOfMemory(state: State) noreturn {
 /// optional fields).
 pub fn push(state: State, value: anytype) void {
     const T = @TypeOf(value);
+    if (T == std.json.Value) {
+        pushJson(state, value);
+        return;
+    }
     switch (@typeInfo(T)) {
         .null => c.lua_pushnil(state),
         .bool => c.lua_pushboolean(state, @intFromBool(value)),
