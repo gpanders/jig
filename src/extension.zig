@@ -1360,7 +1360,7 @@ pub const Host = struct {
         if (c.lua_type(state, index) != c.LUA_TTABLE) {
             lua.raise(state, "jig.auth must be a table of providers by name", .{});
         }
-        const Fields = struct { command: ?[]const u8 = null, env: ?[]const u8 = null };
+        const Fields = struct { command: ?[]const []const u8 = null, env: ?[]const u8 = null };
         var sources: std.ArrayList(auth.Source) = .empty;
         c.lua_pushnil(state);
         while (c.lua_next(state, index) != 0) {
@@ -1369,6 +1369,9 @@ pub const Host = struct {
             const who = arena.print("jig.auth.{s}", .{name}) catch outOfMemory(state);
             if (c.lua_type(state, at) != c.LUA_TTABLE) lua.raise(state, "{s} must be a table", .{who});
             const fields = readAt(state, Fields, arena, at, who);
+            if (fields.command) |argv| {
+                if (argv.len == 0) lua.raise(state, "{s}.command must not be empty", .{who});
+            }
             sources.append(
                 arena,
                 .{ .provider = name, .command = fields.command, .env = fields.env },
@@ -7290,14 +7293,16 @@ test "jig.auth seeds core sources and lets Lua add or edit them" {
     try t.host.setSettings(defaults);
     try t.loadClean(
         \\assert(jig.auth.cloud.env == "CLOUD_TOKEN" and jig.auth.cloud.command == nil)
-        \\jig.auth.cloud.command = "pass show cloud"
+        \\jig.auth.cloud.command = { "pass", "show", "cloud" }
         \\jig.auth["local"] = { env = "LOCAL_KEY" }
     );
     const read = try t.host.readSettings(arena, defaults);
     try testing.expectEqual(2, read.auth.len);
     for (read.auth) |source| {
         if (std.mem.eql(u8, source.provider, "cloud")) {
-            try testing.expectEqualStrings("pass show cloud", source.command.?);
+            try testing.expectEqual(3, source.command.?.len);
+            try testing.expectEqualStrings("pass", source.command.?[0]);
+            try testing.expectEqualStrings("cloud", source.command.?[2]);
             try testing.expectEqualStrings("CLOUD_TOKEN", source.env.?);
         } else {
             try testing.expectEqualStrings("local", source.provider);
@@ -7312,6 +7317,14 @@ test "jig.auth seeds core sources and lets Lua add or edit them" {
     const refused = try t.host.readSettings(arena, defaults);
     try testing.expectStringStartsWith(t.lastNotice(), "jig.auth.cloud: unknown field key");
     try testing.expectEqual(null, refused.auth[0].command);
+
+    for ([_][]const u8{ "jig.auth.cloud.command = 'pass show cloud'", "jig.auth.cloud.command = {}" }) |script| {
+        try t.host.setSettings(defaults);
+        try t.loadClean(script);
+        const wrong = try t.host.readSettings(arena, defaults);
+        try testing.expectStringStartsWith(t.lastNotice(), "jig.auth.cloud");
+        try testing.expectEqual(null, wrong.auth[0].command);
+    }
 }
 
 test "ctx.set updates title, model, and thinking for the agent and ctx.title reads it back" {
@@ -8017,7 +8030,7 @@ test "example extensions load and run their tools and hooks" {
     const settings = try t.host.readSettings(arena, .{});
     try testing.expect(settings.sandbox != null);
     try testing.expectEqualStrings("local-llm", settings.providers[0].name);
-    try testing.expectStringStartsWith(settings.auth[0].command.?, "security ");
+    try testing.expectEqualStrings("security", settings.auth[0].command.?[0]);
 
     // A tool with no arguments.
     try testing.expect(std.mem.find(u8, t.call("now", "{}").text, "T") != null);

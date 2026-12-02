@@ -440,7 +440,7 @@ jig.providers = {}
 ---@class jig.Auth Credential source for a provider. `jig auth login` stores a
 ---credential in `auth.json`. Precedence: `command`, then `auth.json`, then
 ---`env`.
----@field command? string Shell command whose stdout is the credential, such as `pass show cloud`. Runs once per core outside the sandbox.
+---@field command? string[] Program and arguments whose stdout is the credential, such as `{ "pass", "show", "cloud" }`. Jig does not use a shell. Runs once per core outside the sandbox.
 ---@field env? string Environment variable holding the credential.
 
 ---Provider credential sources by provider name. A provider with no entry here

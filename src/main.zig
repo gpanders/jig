@@ -3886,7 +3886,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
         try server.start(reply);
         defer server.deinit();
 
-        const auth_sources = [_]auth.Source{.{ .provider = "mock", .command = "printf 'cmd-secret\\n'" }};
+        const auth_sources = [_]auth.Source{.{ .provider = "mock", .command = &.{ "printf", "cmd-secret\\n" } }};
         const credentials = try auth.resolve(arena, testing.io, .{
             .sources = &auth_sources,
             .env = &env,
@@ -3958,7 +3958,10 @@ test "catalog refresh waits for async auth command and clears pending wait on au
         try env.put("XDG_CACHE_HOME", try tmp.dir.realPathFileAlloc(testing.io, ".", arena));
         try env.put("PATH", "/usr/bin:/bin");
 
-        const auth_sources = [_]auth.Source{.{ .provider = "mock", .command = "echo 'bad key' >&2; exit 2" }};
+        const auth_sources = [_]auth.Source{.{
+            .provider = "mock",
+            .command = &.{ "/bin/sh", "-c", "echo 'bad key' >&2; exit 2" },
+        }};
         const credentials = try auth.resolve(arena, testing.io, .{
             .sources = &auth_sources,
             .env = &env,

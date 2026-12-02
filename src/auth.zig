@@ -16,8 +16,8 @@ const Environ = std.process.Environ;
 /// file. Holds no secret.
 pub const Source = struct {
     provider: []const u8,
-    /// A command whose output is the credential.
-    command: ?[]const u8 = null,
+    /// The program and arguments whose output is the credential.
+    command: ?[]const []const u8 = null,
     /// The variable that holds the credential.
     env: ?[]const u8 = null,
 };
@@ -262,7 +262,7 @@ pub const Options = struct {
 /// A provider token resolving asynchronously from an auth command.
 pub const Pending = struct {
     provider: []const u8,
-    line: []const u8,
+    argv: []const []const u8,
     arena: std.heap.ArenaAllocator,
     done: Latch = .{},
     result: Result = .{ .problem = "its auth command was stopped" },
@@ -335,11 +335,11 @@ pub const Commands = struct {
         };
         const entries = try gpa.alloc(Pending, count);
         var index: usize = 0;
-        for (sources) |source| if (source.command) |line| {
+        for (sources) |source| if (source.command) |argv| {
             if (!wantsProvider(providers, source.provider)) continue;
             entries[index] = .{
                 .provider = source.provider,
-                .line = line,
+                .argv = argv,
                 .arena = .init(gpa),
             };
             index += 1;
@@ -404,7 +404,7 @@ pub const Commands = struct {
             .{ .env = self.env, .timeout = self.timeout, .now_ms = 0 },
             entry.provider,
             .empty,
-            entry.line,
+            entry.argv,
             &self.stopped,
         ) catch |err| switch (err) {
             error.Canceled => return,
@@ -563,7 +563,7 @@ fn runCommand(
     options: Options,
     provider: []const u8,
     vars: std.array_hash_map.String([]const u8),
-    line: []const u8,
+    argv: []const []const u8,
     stop: ?*Latch,
 ) error{ OutOfMemory, Canceled }!config.Credential {
     if (stop) |s| if (s.isSet()) return error.Canceled;
@@ -577,7 +577,7 @@ fn runCommand(
         const protection = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(protection);
 
-        break :pid Run.start(arena, io, options, line, &child, &select);
+        break :pid Run.start(arena, io, options, argv, &child, &select);
     } catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return problem(arena, provider, "its auth command cannot run: {t}", .{err}),
@@ -660,12 +660,12 @@ const Run = struct {
         arena: Allocator,
         io: Io,
         options: Options,
-        line: []const u8,
+        argv: []const []const u8,
         child: *std.process.Child,
         select: *Io.Select(Done),
     ) !std.process.Child.Id {
         child.* = try std.process.spawn(io, .{
-            .argv = &.{ "/bin/sh", "-c", line },
+            .argv = argv,
             .environ_map = options.env,
             .stdin = .ignore,
             .stdout = .pipe,
@@ -895,7 +895,7 @@ test "credential resolution prioritizes command over file over env var" {
 
     const credentials = try resolve(arena, testing.io, .{
         .sources = &.{
-            .{ .provider = "commanded", .command = "printf 'from-command\\n'", .env = "CLOUD_TOKEN" },
+            .{ .provider = "commanded", .command = &.{ "printf", "%s\\n", "$CLOUD_TOKEN" }, .env = "CLOUD_TOKEN" },
             .{ .provider = "filed", .env = "CLOUD_TOKEN" },
             .{ .provider = "env", .env = "CLOUD_TOKEN" },
             .{ .provider = "unset", .env = "NOT_SET" },
@@ -907,7 +907,7 @@ test "credential resolution prioritizes command over file over env var" {
         .now_ms = 1500,
     });
     try testing.expectEqual(8, credentials.len);
-    try expectToken(credentials, "commanded", "from-command");
+    try expectToken(credentials, "commanded", "$CLOUD_TOKEN");
     try expectToken(credentials, "filed", "from-file");
     try expectToken(credentials, "env", "from-env");
     try expectToken(credentials, "only-file", "access");
@@ -946,7 +946,7 @@ test "stored vars reach the credential whichever source gives the token" {
 
     const credentials = try resolve(arena, testing.io, .{
         .sources = &.{
-            .{ .provider = "commanded", .command = "printf 'from-command\\n'" },
+            .{ .provider = "commanded", .command = &.{ "printf", "from-command\\n" } },
             .{ .provider = "env", .env = "CLOUD_TOKEN" },
         },
         .store = store,
@@ -986,8 +986,8 @@ test "a command that fails, prints nothing or takes too long gives a problem and
 
     const credentials = try resolve(arena, testing.io, .{
         .sources = &.{
-            .{ .provider = "failed", .command = "echo 'no such item' >&2; exit 3" },
-            .{ .provider = "silent", .command = "true" },
+            .{ .provider = "failed", .command = &.{ "/bin/sh", "-c", "echo 'no such item' >&2; exit 3" } },
+            .{ .provider = "silent", .command = &.{"true"} },
         },
         .env = &env,
         .now_ms = 0,
@@ -996,7 +996,7 @@ test "a command that fails, prints nothing or takes too long gives a problem and
     try expectProblem(credentials, "silent", "its auth command printed nothing", false);
 
     const timed_out = try resolve(arena, testing.io, .{
-        .sources = &.{.{ .provider = "slow", .command = "sleep 5; echo late" }},
+        .sources = &.{.{ .provider = "slow", .command = &.{ "sleep", "5" } }},
         .env = &env,
         .timeout = .fromMilliseconds(100),
         .now_ms = 0,
@@ -1019,7 +1019,7 @@ test "deferred credential resolution skips commands while keeping stored vars an
 
     const credentials = try resolve(arena, testing.io, .{
         .sources = &.{
-            .{ .provider = "commanded", .command = "exit 9" },
+            .{ .provider = "commanded", .command = &.{"false"} },
             .{ .provider = "env", .env = "CLOUD_TOKEN" },
         },
         .store = store,
@@ -1067,9 +1067,9 @@ test "async auth commands resolve tokens, validate header values, report failure
     defer rec.deinit();
 
     var commands = try Commands.init(testing.allocator, testing.io, &env, &.{
-        .{ .provider = "ok", .command = "printf 'from-cmd\\n'" },
-        .{ .provider = "bad_val", .command = "printf 'a\\nb'" },
-        .{ .provider = "fail", .command = "echo 'boom' >&2; exit 2" },
+        .{ .provider = "ok", .command = &.{ "printf", "from-cmd\\n" } },
+        .{ .provider = "bad_val", .command = &.{ "printf", "a\\nb" } },
+        .{ .provider = "fail", .command = &.{ "/bin/sh", "-c", "echo 'boom' >&2; exit 2" } },
     }, null, .fromSeconds(5));
     defer commands.deinit();
     commands.start(.{ .ctx = &rec, .report = Recorder.report });
@@ -1089,7 +1089,7 @@ test "async auth commands resolve tokens, validate header values, report failure
     defer stop_rec.deinit();
     for (0..5) |_| {
         var slow = try Commands.init(testing.allocator, testing.io, &env, &.{
-            .{ .provider = "slow", .command = "sleep 5; echo late" },
+            .{ .provider = "slow", .command = &.{ "/bin/sh", "-c", "sleep 5; echo late" } },
         }, null, .fromSeconds(5));
         defer slow.deinit();
         const started = Io.Clock.awake.now(testing.io);

@@ -1293,7 +1293,7 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
         defer server.deinit();
         var pending: auth.Pending = .{
             .provider = "mock",
-            .line = "",
+            .argv = &.{},
             .arena = .init(testing.allocator),
         };
         defer pending.arena.deinit();
@@ -1335,7 +1335,7 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
     {
         var pending: auth.Pending = .{
             .provider = "mock",
-            .line = "",
+            .argv = &.{},
             .arena = .init(testing.allocator),
         };
         defer pending.arena.deinit();
@@ -1369,7 +1369,7 @@ test "pending token waits for resolution, fails on error, and aborts on cancel" 
     {
         var pending: auth.Pending = .{
             .provider = "mock",
-            .line = "",
+            .argv = &.{},
             .arena = .init(testing.allocator),
         };
         defer pending.arena.deinit();
