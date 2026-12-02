@@ -211,7 +211,7 @@ pub fn reopen(core: *Core, options: ReopenOptions) error{OutOfMemory}!*Session {
     if (saved_cwd) |cwd| {
         const before = self.place.cwd;
         if (self.moveTo(cwd)) |_| {
-            if (options.file.pending == null) self.journaled_cwd = before;
+            if (!options.file.isPending()) self.journaled_cwd = before;
         } else |_| {}
     }
     {
@@ -224,7 +224,7 @@ pub fn reopen(core: *Core, options: ReopenOptions) error{OutOfMemory}!*Session {
         self.useFile(options.file);
         core.sessions.appendAssumeCapacity(self);
     }
-    if (options.file.pending != null and !std.mem.eql(u8, self.place.cwd, options.place.cwd)) {
+    if (options.file.isPending() and !std.mem.eql(u8, self.place.cwd, options.place.cwd)) {
         // ziglint-ignore: Z026
         options.file.changeDir(self.place.cwd) catch {};
     }
@@ -1257,7 +1257,7 @@ pub fn enter(self: *Session, cwd: []const u8) !void {
     const before = self.place.cwd;
     try self.moveTo(cwd);
     const journal = self.journal orelse return;
-    if (journal.pending != null) {
+    if (journal.isPending()) {
         try journal.changeDir(self.place.cwd);
         self.journaled_cwd = self.place.cwd;
     } else if (self.journaled_cwd == null) {
@@ -1265,19 +1265,38 @@ pub fn enter(self: *Session, cwd: []const u8) !void {
     }
 }
 
-/// Moves the session to the place of the directory `cwd`. It keeps the
-/// place it leaves until it ends, since a background command may still use
-/// its limits.
+const left_places_max = 64;
+
+/// Moves the session to the place of the directory `cwd`. It keeps a bounded
+/// history of recently left places until the session ends.
 pub fn moveTo(self: *Session, cwd: []const u8) !void {
+    if (std.mem.eql(u8, self.place.cwd, cwd)) return;
     const core = self.core;
     try self.left.ensureUnusedCapacity(core.gpa, 1);
     const place = try core.placeFor(cwd);
+    var to_leave: ?*Place = null;
     {
         core.status_lock.lockUncancelable(core.io);
         defer core.status_lock.unlock(core.io);
-        self.left.appendAssumeCapacity(self.place);
-        self.place = place;
+        if (place == self.place) {
+            to_leave = place;
+        } else {
+            const old = self.place;
+            self.place = place;
+            const already_kept = for (self.left.items) |kept| {
+                if (kept == old) break true;
+            } else false;
+            if (already_kept) {
+                to_leave = old;
+            } else {
+                if (self.left.items.len >= left_places_max) {
+                    to_leave = self.left.orderedRemove(0);
+                }
+                self.left.appendAssumeCapacity(old);
+            }
+        }
     }
+    if (to_leave) |dropped| core.leave(dropped);
     self.seen.cwd = place.cwd;
 }
 

@@ -113,6 +113,9 @@ pub const Transcript = struct {
     /// The time of the latest `reply_start`, in Unix milliseconds. The
     /// reply's text and thinking items get it.
     reply_time: i64 = 0,
+    /// Monotonic counter incremented on every transcript mutation so views can
+    /// reuse cached layout across unchanged frames.
+    generation: u64 = 0,
 
     pub fn init(gpa: std.mem.Allocator) Transcript {
         return .{ .gpa = gpa };
@@ -133,14 +136,18 @@ pub const Transcript = struct {
         for (self.held.items) |item| item.deinit(self.gpa);
         self.held.clearRetainingCapacity();
         self.running = false;
+        self.generation +%= 1;
     }
 
     /// Shows the events and notices held back by text that grew.
     pub fn release(self: *Transcript) void {
+        if (self.held.items.len == 0) return;
         defer self.held.clearRetainingCapacity();
         self.items.appendSlice(self.gpa, self.held.items) catch {
             for (self.held.items) |item| item.deinit(self.gpa);
+            return;
         };
+        self.generation +%= 1;
     }
 
     /// Adds an event or a notice, after the text at the end when it grows.
@@ -150,7 +157,11 @@ pub const Transcript = struct {
             .assistant, .thinking => true,
             else => false,
         };
-        (if (growing) &self.held else &self.items).append(self.gpa, item) catch item.deinit(self.gpa);
+        (if (growing) &self.held else &self.items).append(self.gpa, item) catch {
+            item.deinit(self.gpa);
+            return;
+        };
+        if (!growing) self.generation +%= 1;
     }
 
     /// Holds asides while a run is active, and shows them when it ends.
@@ -160,6 +171,7 @@ pub const Transcript = struct {
     }
 
     pub fn apply(self: *Transcript, event: protocol.Message) void {
+        self.generation +%= 1;
         switch (event) {
             .reply_start => |reply| self.reply_time = reply.time,
             .text_delta => |text| self.appendText(text),
@@ -409,6 +421,7 @@ pub const Transcript = struct {
     /// expanded opens every block. Hidden blocks keep their state.
     pub fn setThinking(self: *Transcript, thinking: ThinkingDisplay) void {
         self.thinking = thinking;
+        self.generation +%= 1;
         if (thinking == .hidden) return;
         for (self.items.items) |*item| switch (item.*) {
             .thinking => |*block| block.open = thinking == .expanded,
@@ -435,6 +448,7 @@ pub const Transcript = struct {
     /// close every call, and coalesced also closes every group.
     pub fn setTools(self: *Transcript, tools: ToolsDisplay) void {
         self.tools = tools;
+        self.generation +%= 1;
         for (self.items.items) |*item| switch (item.*) {
             .tool => |*tool| {
                 tool.open = tools == .expanded;
@@ -566,7 +580,10 @@ pub const Transcript = struct {
     pub fn toggleGroup(self: *Transcript, index: usize) void {
         if (index >= self.items.items.len) return;
         switch (self.items.items[index]) {
-            .tool => |*tool| tool.group_open = !tool.group_open,
+            .tool => |*tool| {
+                tool.group_open = !tool.group_open;
+                self.generation +%= 1;
+            },
             else => {},
         }
     }
@@ -577,12 +594,32 @@ pub const Transcript = struct {
             return;
         }
         switch (self.items.items[index]) {
-            .tool => |*tool| tool.open = !tool.open,
-            .thinking => |*thinking| thinking.open = !thinking.open,
+            .tool => |*tool| {
+                tool.open = !tool.open;
+                self.generation +%= 1;
+            },
+            .thinking => |*thinking| {
+                thinking.open = !thinking.open;
+                self.generation +%= 1;
+            },
             .event => |*event| if (event.expandable()) {
                 event.open = !event.open;
+                self.generation +%= 1;
             },
             else => {},
+        }
+    }
+
+    /// Toggles full-height display on the tool call at `index`.
+    pub fn toggleFull(self: *Transcript, index: usize) bool {
+        if (index >= self.items.items.len) return false;
+        switch (self.items.items[index]) {
+            .tool => |*tool| {
+                tool.full = !tool.full;
+                self.generation +%= 1;
+                return true;
+            },
+            else => return false,
         }
     }
 
@@ -603,6 +640,7 @@ pub const Transcript = struct {
             self.setJobBody(tool, result);
         }
         tool.revision +%= 1;
+        self.generation +%= 1;
     }
 
     /// Appends live output from a running background job to its call row.
@@ -612,6 +650,7 @@ pub const Transcript = struct {
         tool.job_running = true;
         tool.output.print(self.gpa, "{f}", .{std.unicode.fmtUtf8(text)}) catch return;
         tool.revision +%= 1;
+        self.generation +%= 1;
         const kept = tool.output.items;
         if (kept.len <= 2 * ToolResult.max_kept) return;
         tool.output.replaceRangeAssumeCapacity(0, protocol.outputTail(kept, ToolResult.max_kept), &.{});
@@ -637,6 +676,7 @@ pub const Transcript = struct {
         }
         tool.output.clearAndFree(self.gpa);
         tool.revision +%= 1;
+        self.generation +%= 1;
     }
 
     fn setJobBody(self: *Transcript, tool: *ToolResult, body: ui_content.Body) void {
@@ -669,6 +709,7 @@ pub const Transcript = struct {
             switch (self.items.items[index]) {
                 .tool => |*tool| if (std.mem.eql(u8, tool.id, call_id)) {
                     tool.open = true;
+                    self.generation +%= 1;
                     found = index;
                     break;
                 },

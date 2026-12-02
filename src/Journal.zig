@@ -24,20 +24,25 @@ const Io = std.Io;
 const Journal = @This();
 
 io: Io,
-file: Io.File,
-writer: Io.File.Writer,
-buffer: [4096]u8,
+buffer: [4096]u8 = undefined,
 next_id: u32,
 leaf: ?u32,
-is_open: bool = false,
-/// The records of a journal with no file.
-memory: ?Io.Writer.Allocating = null,
-/// The length of the header in `memory`.
-header_len: usize = 0,
-/// Deferred file details before the first record is written.
-pending: ?Pending = null,
-/// Guards `memory`, `pending`, and the transition to `file`, which `snapshot` reads from another task.
+storage: Storage = .closed,
+/// Guards `storage` transitions and in-memory buffer access, which `snapshot` reads from another task.
 lock: Io.Mutex = .init,
+
+const Storage = union(enum) {
+    closed,
+    memory: struct {
+        writer: Io.Writer.Allocating,
+        header_len: usize,
+    },
+    pending: Pending,
+    open: struct {
+        file: Io.File,
+        writer: Io.File.Writer,
+    },
+};
 
 const Pending = struct {
     gpa: Allocator,
@@ -974,31 +979,30 @@ pub const Error = error{WriteFailed};
 pub fn createMemory(self: *Journal, gpa: Allocator, io: Io, cwd: []const u8) Error!void {
     self.* = .{
         .io = io,
-        .file = undefined,
-        .writer = undefined,
-        .buffer = undefined,
         .next_id = 0,
         .leaf = null,
-        .is_open = true,
-        .memory = .init(gpa),
+        .storage = .{ .memory = .{ .writer = .init(gpa), .header_len = 0 } },
     };
     errdefer self.close();
     try self.write(Header{ .type = "session", .version = version, .id = "", .cwd = cwd, .time = self.now() });
-    self.header_len = self.memory.?.written().len;
+    self.storage.memory.header_len = self.storage.memory.writer.written().len;
 }
 
 /// Forgets the records of a journal with no file and frees their memory.
 pub fn clear(self: *Journal) void {
-    const memory = &(self.memory orelse return);
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
-    var fresh: Io.Writer.Allocating = .init(memory.allocator);
-    if (fresh.writer.writeAll(memory.written()[0..self.header_len])) {
-        memory.deinit();
-        memory.* = fresh;
+    const mem = switch (self.storage) {
+        .memory => |*m| m,
+        else => return,
+    };
+    var fresh: Io.Writer.Allocating = .init(mem.writer.allocator);
+    if (fresh.writer.writeAll(mem.writer.written()[0..mem.header_len])) {
+        mem.writer.deinit();
+        mem.writer = fresh;
     } else |_| {
         fresh.deinit();
-        memory.shrinkRetainingCapacity(self.header_len);
+        mem.writer.shrinkRetainingCapacity(mem.header_len);
     }
     self.next_id = 0;
     self.leaf = null;
@@ -1036,19 +1040,15 @@ pub fn createDeferred(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: [
     @memcpy(&id_copy, id);
     self.* = .{
         .io = io,
-        .file = undefined,
-        .writer = undefined,
-        .buffer = undefined,
         .next_id = 0,
         .leaf = null,
-        .is_open = true,
-        .pending = .{
+        .storage = .{ .pending = .{
             .gpa = gpa,
             .dir = dir,
             .id = id_copy,
             .cwd = owned_cwd,
             .time = Io.Timestamp.now(io, .real).toMilliseconds(),
-        },
+        } },
     };
 }
 
@@ -1210,45 +1210,41 @@ fn openPath(
 fn begin(self: *Journal, io: Io, file: Io.File, offset: u64, leaf: ?u32) void {
     self.* = .{
         .io = io,
-        .file = file,
-        .writer = undefined,
-        .buffer = undefined,
         .next_id = if (leaf) |id| id + 1 else 0,
         .leaf = leaf,
-        .is_open = true,
+        .storage = .{ .open = .{ .file = file, .writer = undefined } },
     };
-    self.writer = file.writer(io, &self.buffer);
-    self.writer.pos = offset;
+    self.storage.open.writer = file.writer(io, &self.buffer);
+    self.storage.open.writer.pos = offset;
 }
 
 /// The text of the journal as it is now. The caller owns it. Another task
 /// can call this while the task of the journal writes; the text then
 /// ends with the last record that was written whole, or inside the next.
 pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
-    if (self.memory) |*memory| {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        return gpa.dupe(u8, memory.written());
-    }
     const file: Io.File = blk: {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        if (self.pending) |pending| {
-            var out: Io.Writer.Allocating = .init(gpa);
-            errdefer out.deinit();
-            try writeLine(&out.writer, Header{
-                .type = "session",
-                .version = version,
-                .id = &pending.id,
-                .cwd = pending.cwd,
-                .time = pending.time,
-            });
-            if (pending.title) |t| {
-                try writeLine(&out.writer, Title{ .id = 0, .parent = null, .time = pending.time, .title = t });
-            }
-            return out.toOwnedSlice();
+        switch (self.storage) {
+            .closed => return gpa.dupe(u8, ""),
+            .memory => |*mem| return gpa.dupe(u8, mem.writer.written()),
+            .pending => |pending| {
+                var out: Io.Writer.Allocating = .init(gpa);
+                errdefer out.deinit();
+                try writeLine(&out.writer, Header{
+                    .type = "session",
+                    .version = version,
+                    .id = &pending.id,
+                    .cwd = pending.cwd,
+                    .time = pending.time,
+                });
+                if (pending.title) |t| {
+                    try writeLine(&out.writer, Title{ .id = 0, .parent = null, .time = pending.time, .title = t });
+                }
+                return out.toOwnedSlice();
+            },
+            .open => |open_file| break :blk open_file.file,
         }
-        break :blk self.file;
     };
     var buffer: [4096]u8 = undefined;
     var reader = file.reader(self.io, &buffer);
@@ -1257,20 +1253,25 @@ pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
 
 /// Whether a session file has been created on disk for this journal.
 pub fn hasFile(self: *const Journal) bool {
-    return self.is_open and self.memory == null and self.pending == null;
+    return self.storage == .open;
+}
+
+/// Whether this journal is waiting to create its file on the first record.
+pub fn isPending(self: *const Journal) bool {
+    return self.storage == .pending;
 }
 
 pub fn close(self: *Journal) void {
-    if (!self.is_open) return;
-    self.is_open = false;
-    if (self.memory) |*memory| return memory.deinit();
-    if (self.pending) |pending| {
-        pending.gpa.free(pending.cwd);
-        if (pending.title) |t| pending.gpa.free(t);
-        self.pending = null;
-        return;
+    switch (self.storage) {
+        .closed => return,
+        .memory => |*mem| mem.writer.deinit(),
+        .pending => |pending| {
+            pending.gpa.free(pending.cwd);
+            if (pending.title) |t| pending.gpa.free(t);
+        },
+        .open => |open_file| open_file.file.close(self.io),
     }
-    self.file.close(self.io);
+    self.storage = .closed;
 }
 
 pub fn event(self: *Journal, source: []const u8, text: []const u8, body: content.Body) Error!u32 {
@@ -1374,7 +1375,8 @@ pub fn selection(self: *Journal, model: []const u8, level: models.Level) Error!v
 /// record of a journal whose file waits for it, it changes the header
 /// instead, so that an empty session still has no file.
 pub fn changeDir(self: *Journal, cwd: []const u8) Error!void {
-    if (self.pending) |*pending| {
+    if (self.storage == .pending) {
+        const pending = &self.storage.pending;
         const owned = pending.gpa.dupe(u8, cwd) catch return error.WriteFailed;
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
@@ -1388,7 +1390,8 @@ pub fn changeDir(self: *Journal, cwd: []const u8) Error!void {
 /// Records the agent's title. An empty string clears it. Before the first
 /// record of a deferred journal, stores the title without creating the file.
 pub fn setTitle(self: *Journal, text: []const u8) Error!void {
-    if (self.pending) |*pending| {
+    if (self.storage == .pending) {
+        const pending = &self.storage.pending;
         const owned: ?[]u8 = if (text.len > 0)
             (pending.gpa.dupe(u8, text) catch return error.WriteFailed)
         else
@@ -1438,7 +1441,7 @@ pub fn usage(self: *Journal, model: []const u8, used: provider.Usage) Error!void
 }
 
 fn appendRecord(self: *Journal, value: anytype) Error!u32 {
-    if (self.pending != null) try self.materialize();
+    if (self.storage == .pending) try self.materialize();
     var record = value;
     record.id = self.next_id;
     record.parent = self.leaf;
@@ -1450,7 +1453,10 @@ fn appendRecord(self: *Journal, value: anytype) Error!u32 {
 }
 
 fn materialize(self: *Journal) Error!void {
-    const pending = self.pending orelse return;
+    const pending = switch (self.storage) {
+        .pending => |p| p,
+        else => return,
+    };
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const name = fileName(&name_buffer, &pending.id) catch return error.WriteFailed;
     const file = pending.dir.createFile(
@@ -1467,9 +1473,9 @@ fn materialize(self: *Journal) Error!void {
     errdefer file.close(self.io);
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
-    self.writer = file.writer(self.io, &self.buffer);
-    self.writer.pos = 0;
-    try writeLine(&self.writer.interface, Header{
+    var writer = file.writer(self.io, &self.buffer);
+    writer.pos = 0;
+    try writeLine(&writer.interface, Header{
         .type = "session",
         .version = version,
         .id = &pending.id,
@@ -1477,7 +1483,7 @@ fn materialize(self: *Journal) Error!void {
         .time = pending.time,
     });
     if (pending.title) |t| {
-        try writeLine(&self.writer.interface, Title{
+        try writeLine(&writer.interface, Title{
             .id = self.next_id,
             .parent = self.leaf,
             .time = self.now(),
@@ -1486,8 +1492,10 @@ fn materialize(self: *Journal) Error!void {
         self.leaf = self.next_id;
         self.next_id += 1;
     }
-    self.file = file;
-    self.pending = null;
+    const pos = writer.pos;
+    self.storage = .{ .open = .{ .file = file, .writer = undefined } };
+    self.storage.open.writer = file.writer(self.io, &self.buffer);
+    self.storage.open.writer.pos = pos;
     if (pending.title) |t| pending.gpa.free(t);
     pending.gpa.free(pending.cwd);
 }
@@ -1495,12 +1503,15 @@ fn materialize(self: *Journal) Error!void {
 fn write(self: *Journal, value: anytype) Error!void {
     const span = trace.begin("session.write");
     defer span.end();
-    if (self.memory) |*memory| {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        return writeLine(&memory.writer, value);
+    switch (self.storage) {
+        .memory => |*mem| {
+            self.lock.lockUncancelable(self.io);
+            defer self.lock.unlock(self.io);
+            return writeLine(&mem.writer.writer, value);
+        },
+        .open => |*open_file| return writeLine(&open_file.writer.interface, value),
+        .closed, .pending => return error.WriteFailed,
     }
-    return writeLine(&self.writer.interface, value);
 }
 
 fn writeLine(out: *Io.Writer, value: anytype) Error!void {
@@ -1803,7 +1814,7 @@ test "a new session is private and allows only one writer" {
             return error.SessionOpenedTwice;
         } else |err| try testing.expectEqual(error.WouldBlock, err);
         if (@hasDecl(Permissions, "toMode")) {
-            try testing.expectEqual(0o600, (try first.file.stat(io)).permissions.toMode() & 0o777);
+            try testing.expectEqual(0o600, (try first.storage.open.file.stat(io)).permissions.toMode() & 0o777);
             try testing.expectEqual(0o700, (try dir.stat(io)).permissions.toMode() & 0o777);
         }
     }
@@ -1861,8 +1872,10 @@ test "truncated trailing line is ignored on load and next record starts cleanly"
     var journal: Journal = undefined;
     try journal.create(testing.io, tmp.dir, test_id, "/work");
     _ = try journal.user("one", 0);
-    try journal.writer.interface.writeAll("{\"type\":\"user\",\"id\":1,\"parent\":0,\"time\":5,\"text\":\"cu");
-    try journal.writer.interface.flush();
+    try journal.storage.open.writer.interface.writeAll(
+        "{\"type\":\"user\",\"id\":1,\"parent\":0,\"time\":5,\"text\":\"cu",
+    );
+    try journal.storage.open.writer.interface.flush();
     journal.close();
 
     {

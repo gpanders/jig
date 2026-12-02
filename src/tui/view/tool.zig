@@ -369,12 +369,7 @@ const Toggle = struct {
             else => return,
         };
         if (mouse.button != .left or mouse.type != .release) return;
-        const items = self.place.transcript.items.items;
-        if (self.place.index >= items.len) return;
-        switch (items[self.place.index]) {
-            .tool => |*tool| tool.full = !tool.full,
-            else => return,
-        }
+        if (!self.place.transcript.toggleFull(self.place.index)) return;
         ctx.consumeAndRedraw();
     }
 };

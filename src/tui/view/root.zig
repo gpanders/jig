@@ -301,6 +301,8 @@ const Animation = struct {
 pub const View = struct {
     io: std.Io,
     arena: std.heap.ArenaAllocator,
+    layout_arena: std.heap.ArenaAllocator,
+    layout_cache: LayoutCache = .{},
     /// Transcript scroll view paired with its scrollbar.
     bars: vxfw.ScrollBars = .{
         .scroll_view = .{ .children = .{ .slice = &.{} } },
@@ -384,6 +386,20 @@ pub const View = struct {
         width: u16,
     };
 
+    const LayoutCache = struct {
+        transcript: ?*const transcripts.Transcript = null,
+        generation: u64 = 0,
+        count: usize = 0,
+        tools: transcripts.ToolsDisplay = .coalesced,
+        thinking: transcripts.ThinkingDisplay = .hidden,
+        divider_ms: i64 = 0,
+        width: u16 = 0,
+        open_call_rows: u16 = 0,
+        places: []const transcripts.Place = &.{},
+        dividers: []const ?transcript_view.Divider = &.{},
+        estimated_height: u32 = 0,
+    };
+
     /// A scroll large enough to run past the last item, so that a last item
     /// taller than the viewport shows its bottom instead of its top.
     const follow_rows = std.math.maxInt(i17);
@@ -394,6 +410,7 @@ pub const View = struct {
         return .{
             .io = io,
             .arena = .init(gpa),
+            .layout_arena = .init(gpa),
             .builder = .{ .transcript = undefined, .arena = gpa },
             .memo = .init(gpa),
             .heights = .init(gpa),
@@ -410,6 +427,7 @@ pub const View = struct {
         self.bars.vertical_scrollbar_hover_thumb.style = self.theme.scrollbar;
         self.bars.vertical_scrollbar_drag_thumb.style = self.theme.scrollbar_drag;
         self.last = null;
+        self.layout_cache.transcript = null;
         self.memo.clear();
         self.unselect();
     }
@@ -417,6 +435,7 @@ pub const View = struct {
     pub fn deinit(self: *View) void {
         self.memo.deinit();
         self.heights.deinit();
+        self.layout_arena.deinit();
         self.arena.deinit();
         self.* = undefined;
     }
@@ -1020,16 +1039,51 @@ pub const View = struct {
         self.builder.memo = &self.memo;
         self.builder.look = &self.look;
         self.builder.theme = &self.theme;
-        self.builder.places = try transcript.places(arena);
+        const text_width = win.width -| (gutters.width + 1);
+        const cache = &self.layout_cache;
+        const cache_hit = cache.transcript == transcript and
+            cache.generation == transcript.generation and
+            cache.count == transcript.items.items.len and
+            cache.tools == transcript.tools and
+            cache.thinking == transcript.thinking and
+            cache.divider_ms == self.look.divider_ms and
+            cache.width == text_width and
+            cache.open_call_rows == self.look.open_call_rows;
+        if (!cache_hit) {
+            _ = self.layout_arena.reset(.{ .retain_with_limit = frame_retain_bytes });
+            const layout_alloc = self.layout_arena.allocator();
+            const places = try transcript.places(layout_alloc);
+            const dividers = try transcript_view.dividers(
+                layout_alloc,
+                transcript,
+                self.look.divider_ms,
+                self.builder.zone,
+            );
+            const estimated = try self.heights.total(
+                transcript,
+                places,
+                text_width,
+                self.look.open_call_rows,
+            );
+            cache.* = .{
+                .transcript = transcript,
+                .generation = transcript.generation,
+                .count = transcript.items.items.len,
+                .tools = transcript.tools,
+                .thinking = transcript.thinking,
+                .divider_ms = self.look.divider_ms,
+                .width = text_width,
+                .open_call_rows = self.look.open_call_rows,
+                .places = places,
+                .dividers = dividers,
+                .estimated_height = estimated,
+            };
+        }
+        self.builder.places = cache.places;
         self.reconcileFocus(transcript, self.builder.places);
         self.builder.focused = self.focus;
         self.builder.timestamps = self.timestamps;
-        self.builder.dividers = try transcript_view.dividers(
-            arena,
-            transcript,
-            self.look.divider_ms,
-            self.builder.zone,
-        );
+        self.builder.dividers = cache.dividers;
         self.prompt.cursor = self.look.cursor;
         self.builder.now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
         const count: u32 = @intCast(self.builder.transcript.items.items.len);
@@ -1037,12 +1091,7 @@ pub const View = struct {
         view.item_count = count;
         view.children = self.builder.source();
         // Text starts after the gutter and ends before the scrollbar.
-        self.bars.estimated_content_height = try self.heights.total(
-            transcript,
-            self.builder.places,
-            win.width -| (gutters.width + 1),
-            self.look.open_call_rows,
-        );
+        self.bars.estimated_content_height = cache.estimated_height;
         if (self.follow) {
             view.scroll = .{ .top = count -| 1, .pending_lines = follow_rows };
         }
