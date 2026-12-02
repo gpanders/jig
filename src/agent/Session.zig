@@ -2003,17 +2003,17 @@ fn showResult(
                 } };
             const nested_summary: Block = try .init(gpa, nested.result_summary);
             defer nested_summary.deinit(gpa);
-            self.keep(journal.nestedCall(
-                self.unscopeId(nested.call_id),
-                self.unscopeId(nested.parent_call_id),
-                nested.name,
-                shown,
-                nested.is_error,
-                nested_summary,
-                nested.result_body,
-                nested.time,
-                nested.elapsed_ms,
-            ));
+            self.keep(journal.nestedCall(&.{
+                .call_id = self.unscopeId(nested.call_id),
+                .parent_call_id = self.unscopeId(nested.parent_call_id),
+                .name = nested.name,
+                .shown = shown,
+                .is_error = nested.is_error,
+                .summary = nested_summary,
+                .body = nested.result_body,
+                .time = nested.time,
+                .elapsed_ms = nested.elapsed_ms,
+            }));
         }
         break :blk if (self.recorder()) |still|
             still.toolResult(call_id, result.is_error, text, result.images, summary, body, time)

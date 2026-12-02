@@ -8244,9 +8244,8 @@ test "example extensions load and run their tools and hooks" {
     try testing.expectEqual(tools.Tool.Background.always, made.find("build").?.background);
 
     // An extension action that launches the web UI.
-    const registered = t.host.extensionActions();
     var saw_web = false;
-    for (registered) |action| {
+    for (t.host.custom_actions.items) |action| {
         if (std.mem.eql(u8, action.name, "web")) saw_web = true;
     }
     try testing.expect(saw_web);

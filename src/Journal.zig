@@ -1337,8 +1337,7 @@ pub fn toolResult(
     });
 }
 
-pub fn nestedCall(
-    self: *Journal,
+pub const NestedCallInput = struct {
     call_id: []const u8,
     parent_call_id: []const u8,
     name: []const u8,
@@ -1347,20 +1346,22 @@ pub fn nestedCall(
     summary: content.Block,
     body: content.Body,
     time: i64,
-    elapsed_ms: ?u64,
-) Error!void {
+    elapsed_ms: ?u64 = null,
+};
+
+pub fn nestedCall(self: *Journal, entry: *const NestedCallInput) Error!void {
     _ = try self.appendRecord(NestedCall{
         .id = self.next_id,
         .parent = self.leaf,
-        .time = time,
-        .call_id = call_id,
-        .parent_call_id = parent_call_id,
-        .name = name,
-        .shown = shown,
-        .is_error = is_error,
-        .summary = summary,
-        .body = body,
-        .elapsed_ms = elapsed_ms,
+        .time = entry.time,
+        .call_id = entry.call_id,
+        .parent_call_id = entry.parent_call_id,
+        .name = entry.name,
+        .shown = entry.shown,
+        .is_error = entry.is_error,
+        .summary = entry.summary,
+        .body = entry.body,
+        .elapsed_ms = entry.elapsed_ms,
     });
 }
 
@@ -2322,22 +2323,33 @@ test "nested_call records round-trip and do not affect model history or result o
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try journal.nestedCall(
-        "call-cm/1",
-        "call-cm",
-        "read",
-        .{ .view = .{ .summary = .{ .text = "a.txt" } } },
-        false,
-        .{ .text = "1 line" },
-        try content.plainBody(arena, "1│ hi"),
-        3,
-        340,
-    );
+    try journal.nestedCall(&.{
+        .call_id = "call-cm/1",
+        .parent_call_id = "call-cm",
+        .name = "read",
+        .shown = .{ .view = .{ .summary = .{ .text = "a.txt" } } },
+        .is_error = false,
+        .summary = .{ .text = "1 line" },
+        .body = try content.plainBody(arena, "1│ hi"),
+        .time = 3,
+        .elapsed_ms = 340,
+    });
+    try journal.nestedCall(&.{
+        .call_id = "call-cm/2",
+        .parent_call_id = "call-cm",
+        .name = "read",
+        .shown = .{ .view = .{ .summary = .{ .text = "b.txt" } } },
+        .is_error = false,
+        .summary = .{ .text = "0 lines" },
+        .body = &.{},
+        .time = 3,
+        .elapsed_ms = null,
+    });
     _ = try journal.toolResult("call-cm", false, "hi", &.{}, .{}, try content.plainBody(arena, "hi"), 4);
 
     const bytes = try journal.snapshot(arena);
     const file = try read(arena, bytes);
-    try testing.expectEqual(4, file.path.len);
+    try testing.expectEqual(5, file.path.len);
     const nested = file.path[2].nested_call;
     try testing.expectEqualStrings("call-cm/1", nested.call_id);
     try testing.expectEqualStrings("call-cm", nested.parent_call_id);
@@ -2346,10 +2358,11 @@ test "nested_call records round-trip and do not affect model history or result o
     try testing.expectEqualStrings("1 line", nested.summary.text);
     try testing.expectEqualStrings("1│ hi", nested.body[0].bundle.plain().?);
     try testing.expectEqual(@as(?u64, 340), nested.elapsed_ms);
+    try testing.expectEqual(@as(?u64, null), file.path[3].nested_call.elapsed_ms);
 
     var loaded = try parse(testing.allocator, bytes);
     defer loaded.deinit(testing.allocator);
     try testing.expectEqual(3, loaded.history.len);
-    try testing.expectEqualSlices(u32, &.{ 0, 1, 3 }, loaded.history.items(.id));
+    try testing.expectEqualSlices(u32, &.{ 0, 1, 4 }, loaded.history.items(.id));
     try testing.expectEqualStrings("call-cm", loaded.history.items(.message)[2].tool_result.call_id);
 }

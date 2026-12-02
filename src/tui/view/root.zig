@@ -2391,10 +2391,12 @@ test "selection tracks text across scrolling and copies off-screen rows" {
     );
 
     // New output does not move the view while a selection exists.
+    const top_before = try draw_state.fixture.row(0, arena);
     draw_state.assistant("line 12");
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(@intCast(last), arena), "\u{25b6} line 11"));
+    try testing.expectEqualStrings(top_before, try draw_state.fixture.row(0, arena));
     try testing.expect(!draw_state.view.follow);
+    try testing.expect(draw_state.view.pill != null);
 }
 
 test "double click copies word while triple click copies paragraph" {
