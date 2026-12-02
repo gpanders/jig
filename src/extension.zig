@@ -336,6 +336,12 @@ pub const Host = struct {
             arena: Allocator,
             status: *ui_status.Status,
         ) Allocator.Error!void = null,
+        fill_agent_usage: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            status: *ui_status.Status,
+        ) Allocator.Error!bool = null,
         agent_metadata: ?*const fn (
             ctx: *anyopaque,
             arena: Allocator,
@@ -372,6 +378,7 @@ pub const Host = struct {
                 .open_dialog = runOpenDialog,
                 .close_dialog = closeDialog,
                 .fill_usage = fillUsage,
+                .fill_agent_usage = fillAgentUsage,
                 .agent_metadata = getAgentMetadata,
             };
         }
@@ -445,6 +452,15 @@ pub const Host = struct {
 
         fn fillUsage(ctx: *anyopaque, arena: Allocator, status: *ui_status.Status) Allocator.Error!void {
             return coreOf(ctx).fillUsage(arena, status);
+        }
+
+        fn fillAgentUsage(
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            status: *ui_status.Status,
+        ) Allocator.Error!bool {
+            return coreOf(ctx).fillAgentUsage(arena, agent, status);
         }
 
         fn getAgentMetadata(
@@ -2682,6 +2698,15 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     c.lua_setfield(state, -2, "history");
 
     c.lua_pushlightuserdata(state, @constCast(host));
+    if (run.agent != null) {
+        lua.pushString(state, agent_id);
+    } else {
+        c.lua_pushnil(state);
+    }
+    c.lua_pushcclosure(state, ctxUsage, 2);
+    c.lua_setfield(state, -2, "usage");
+
+    c.lua_pushlightuserdata(state, @constCast(host));
     lua.pushString(state, agent_id);
     c.lua_pushcclosure(state, ctxInterrupt, 2);
     c.lua_setfield(state, -2, "interrupt");
@@ -3874,6 +3899,27 @@ fn usage(state_or_null: ?State) callconv(.c) c_int {
     const host = Host.of(state);
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
     if (host.core.fill_usage) |fill| fill(host.core.ctx, host.jobArena(), &status) catch outOfMemory(state);
+    pushUsage(state, status);
+    return 1;
+}
+
+fn ctxUsage(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const agent = lua.string(state, c.lua_upvalueindex(2)) orelse {
+        c.lua_pushnil(state);
+        return 1;
+    };
+    const fill = host.core.fill_agent_usage orelse {
+        c.lua_pushnil(state);
+        return 1;
+    };
+    var status: ui_status.Status = .{ .model = "", .cwd = "" };
+    const found = fill(host.core.ctx, host.jobArena(), agent, &status) catch outOfMemory(state);
+    if (!found) {
+        c.lua_pushnil(state);
+        return 1;
+    }
     pushUsage(state, status);
     return 1;
 }
@@ -11544,5 +11590,64 @@ test "ctx.after is absent without an agent and delivers agent context when bound
         \\assert(seen["sess-a"].model == "fake/model-a")
         \\assert(seen["sess-a"].has_after == true)
         \\assert(seen["sess-b"] == nil)
+    );
+}
+
+test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    const TwoTrees = struct {
+        def: agents.Definition = .{ .name = "default", .description = "root" },
+
+        fn fill(_: *anyopaque, arena: Allocator, agent: []const u8, status: *ui_status.Status) Allocator.Error!bool {
+            if (std.mem.eql(u8, agent, "tree-a")) {
+                status.usage = .{ .input = 100, .output = 25, .cache_read = 50, .cache_write = 10 };
+                status.cost = .{ .usd = 0.25, .unpriced = 0 };
+                status.context = .{ .tokens = 12000, .window = 20000 };
+                status.models = try arena.dupe(ui_status.ModelUse, &.{.{
+                    .name = try arena.dupe(u8, "p/a"),
+                    .usage = status.usage,
+                    .cost = 0.25,
+                }});
+                return true;
+            }
+            if (std.mem.eql(u8, agent, "tree-b")) {
+                status.usage = .{ .input = 500, .output = 80 };
+                status.cost = .{ .usd = 1.5, .unpriced = 0 };
+                status.context = .{ .tokens = 4000, .window = 100000 };
+                status.models = &.{};
+                return true;
+            }
+            return false;
+        }
+    };
+    var trees: TwoTrees = .{};
+    t.host.core = .{ .ctx = &trees, .fill_agent_usage = TwoTrees.fill };
+
+    try t.loadClean(
+        \\ui_usage = "unset"
+        \\got = {}
+        \\jig.on("ui_attach", function(ctx)
+        \\  ui_usage = ctx.usage()
+        \\end)
+        \\jig.on("run_end", function(ctx)
+        \\  got[ctx.agent.id] = ctx.usage()
+        \\end)
+    );
+    _ = try t.uiOptions();
+    const made = t.builder.registry();
+    made.runEnd(.{ .session = "tree-a", .cwd = "/a", .agent = &trees.def, .agent_id = "tree-a" }, t.host.sink);
+    made.runEnd(.{ .session = "tree-b", .cwd = "/b", .agent = &trees.def, .agent_id = "tree-b" }, t.host.sink);
+    made.runEnd(.{ .session = "gone", .cwd = "/c", .agent = &trees.def, .agent_id = "gone" }, t.host.sink);
+
+    try t.loadClean(
+        \\assert(ui_usage == nil)
+        \\assert(got["tree-a"].input == 100 and got["tree-a"].output == 25)
+        \\assert(got["tree-a"].context.tokens == 12000 and got["tree-a"].context.window == 20000)
+        \\assert(got["tree-a"].models["p/a"].input == 100)
+        \\assert(got["tree-b"].input == 500 and got["tree-b"].context.tokens == 4000)
+        \\assert(got["gone"] == nil)
     );
 }

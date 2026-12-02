@@ -714,6 +714,24 @@ pub const Core = struct {
         if (last.context_window > 0) status.context = .{ .tokens = last.context_tokens, .window = last.context_window };
     }
 
+    /// Populates `status` with the usage of `agent`'s tree when `agent` is
+    /// active in this core. Returns false when `agent` is unknown.
+    pub fn fillAgentUsage(
+        self: *Core,
+        arena: std.mem.Allocator,
+        agent: []const u8,
+        status: *ui_status.Status,
+    ) std.mem.Allocator.Error!bool {
+        const exists = blk: {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            break :blk self.sessionWith(agent) != null;
+        };
+        if (!exists) return false;
+        try self.fillUsage(arena, status);
+        return true;
+    }
+
     /// A report of the last request and of the session so far, from any
     /// task. Null before the first request, or when memory runs out.
     pub fn usageReport(self: *Core) ?protocol.UsageReport {
