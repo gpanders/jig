@@ -17,6 +17,7 @@ const Sandbox = sandbox.Sandbox;
 const http = @import("../providers/http.zig");
 const chat_completions = @import("../providers/chat_completions.zig");
 const Jobs = tools.Jobs;
+const owned_mem = @import("../owned.zig");
 const protocol = @import("../protocol.zig");
 const ui_status = @import("../ui/status.zig");
 const Vars = @import("../ui/Vars.zig");
@@ -1432,7 +1433,7 @@ pub const Core = struct {
         self.gpa.free(self.first_place.cwd);
         self.sessions.deinit(self.gpa);
         self.gpa.free(self.providers);
-        freeNames(self.gpa, self.own_names);
+        owned_mem.deinit(self.gpa, self.own_names);
         if (self.owned_jobs) |owned| {
             owned.deinit();
             self.gpa.destroy(owned);
@@ -2267,43 +2268,28 @@ const Notes = struct {
 
 /// Formats a subagent's final reply, appending a status line if interrupted
 /// or failed.
-fn freeNames(gpa: std.mem.Allocator, names: []const []const u8) void {
-    for (names) |name| gpa.free(name);
-    gpa.free(names);
-}
-
-/// Wakes one consumer when any of several queues gets an item or a deadline
-/// passes. Each queue rings the same doorbell on a put, so the consumer waits
-/// on all of them with one futex wait.
-///
-/// Works around a gap in std.Io. Zig 0.17 cannot wait on several `Io.Queue`s
-/// and a deadline without a task for each arm. `Io.Select` spawns a task for
-/// each arm. `Io.Batch` accepts only file and network operations. If
-/// `Io.Batch` accepts a queue get or a futex wait, it can replace this type.
+/// Wakes one consumer when any of several queues gets an item. Each queue rings
+/// the same doorbell on a put, so the consumer waits on all of them with one
+/// futex wait.
 const Doorbell = struct {
     rung: std.atomic.Value(u32) = .init(0),
 
-    /// Returns the first item in `queues`, checked in field order, or `.timeout`
-    /// once `deadline` passes. `queues` is a struct of pointers to queues that
-    /// ring this doorbell. Only one task may select on a doorbell.
+    /// Returns the first item in `queues`, checked in field order. `queues` is
+    /// a struct of pointers to queues that ring this doorbell. Only one task
+    /// may select on a doorbell.
     pub fn select(
         self: *Doorbell,
         io: std.Io,
         queues: anytype,
-        deadline: ?std.Io.Clock.Timestamp,
     ) std.Io.Cancelable!Selected(@TypeOf(queues)) {
         const Result = Selected(@TypeOf(queues));
-        const timeout: std.Io.Timeout = if (deadline) |at| .{ .deadline = at } else .none;
         while (true) {
             // Load before checking, so a put after the check changes the word and ends the wait.
             const seen = self.rung.load(.acquire);
             inline for (@typeInfo(@TypeOf(queues)).@"struct".field_names) |name| {
                 if (@field(queues, name).take(io)) |item| return @unionInit(Result, name, item);
             }
-            if (deadline) |at| {
-                if (at.raw.nanoseconds <= std.Io.Clock.now(at.clock, io).nanoseconds) return .timeout;
-            }
-            try io.futexWaitTimeout(u32, &self.rung.raw, seen, timeout);
+            try io.futexWait(u32, &self.rung.raw, seen);
         }
     }
 
@@ -2312,15 +2298,13 @@ const Doorbell = struct {
         io.futexWake(u32, &self.rung.raw, 1);
     }
 
-    /// `select`'s result type: one field per queue in `Queues`, plus `timeout`.
+    /// `select`'s result type: one field per queue in `Queues`.
     pub fn Selected(comptime Queues: type) type {
-        const queue_names = @typeInfo(Queues).@"struct".field_names;
-        const names = queue_names ++ .{"timeout"};
+        const names = @typeInfo(Queues).@"struct".field_names;
         var types: [names.len]type = undefined;
-        for (@typeInfo(Queues).@"struct".field_types, types[0..queue_names.len]) |Pointer, *Item| {
+        for (@typeInfo(Queues).@"struct".field_types, &types) |Pointer, *Item| {
             Item.* = @typeInfo(Pointer).pointer.child.Item;
         }
-        types[queue_names.len] = void;
         const Source = @Enum(u8, .exhaustive, names, &std.simd.iota(u8, names.len));
         return @Union(.auto, Source, names, &types, &@splat(.{}));
     }
@@ -12653,25 +12637,9 @@ test "select takes from the queues in field order" {
     try events.put(io, 'a');
     try requests.put(io, 1);
     try requests.put(io, 2);
-    try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 1 }, try doorbell.select(io, queues, null));
-    try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 2 }, try doorbell.select(io, queues, null));
-    try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .events = 'a' }, try doorbell.select(io, queues, null));
-}
-
-test "select returns timeout once the deadline passes" {
-    const io = testing.io;
-    var doorbell: Doorbell = .{};
-    var buffer: [1]u32 = undefined;
-    var requests: Doorbell.Queue(u32) = .init(&doorbell, &buffer);
-    const queues = .{ .requests = &requests };
-
-    const deadline: std.Io.Clock.Timestamp = .fromNow(io, .{ .raw = .fromMilliseconds(10), .clock = .awake });
-    try testing.expectEqual(.timeout, try doorbell.select(io, queues, deadline));
-    try testing.expect(deadline.raw.nanoseconds <= std.Io.Clock.awake.now(io).nanoseconds);
-
-    try requests.put(io, 7);
-    const past: std.Io.Clock.Timestamp = .now(io, .awake);
-    try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 7 }, try doorbell.select(io, queues, past));
+    try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 1 }, try doorbell.select(io, queues));
+    try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 2 }, try doorbell.select(io, queues));
+    try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .events = 'a' }, try doorbell.select(io, queues));
 }
 
 fn putLater(queue: *Doorbell.Queue(u32), io: std.Io, items: []const u32) void {
@@ -12691,7 +12659,7 @@ test "a put from another task wakes a waiting select" {
     for (items) |item| {
         try testing.expectEqual(
             Doorbell.Selected(@TypeOf(queues)){ .requests = item },
-            try doorbell.select(io, queues, null),
+            try doorbell.select(io, queues),
         );
     }
 }
@@ -12708,7 +12676,7 @@ test "a full queue refuses tryPut and makes put wait for space" {
     defer producer.cancel(io);
     try testing.expectEqual(1, requests.take(io));
     const queues = .{ .requests = &requests };
-    try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 3 }, try doorbell.select(io, queues, null));
+    try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 3 }, try doorbell.select(io, queues));
 }
 
 test "a closed queue refuses puts and keeps its items" {

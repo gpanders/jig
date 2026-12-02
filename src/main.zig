@@ -295,6 +295,47 @@ fn mcpAuthCommand(
     return 0;
 }
 
+fn bootstrapHost(
+    gpa: std.mem.Allocator,
+    arena: std.mem.Allocator,
+    io: std.Io,
+    env: *const std.process.Environ.Map,
+    cwd: []const u8,
+    config_dir: []const u8,
+    exe: ?[]const u8,
+    docs_dir: ?[]const u8,
+    builder: *Registry.Builder,
+    defaults: extension.Host.Settings,
+    source: []const u8,
+) !*extension.Host {
+    const lua_host = try extension.Host.create(gpa, io, builder, .{});
+    errdefer lua_host.destroy();
+    lua_host.cwd = cwd;
+    lua_host.environ = env;
+    const modules_dir: ?[]const u8 = config.modulesDir(arena, env) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoHome => null,
+    };
+    try lua_host.setModuleDirs(if (modules_dir) |dir| &.{ dir, config_dir } else &.{config_dir});
+    try lua_host.setPaths(.{
+        .config = config_dir,
+        .sessions = session_dirs.root(arena, env) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoHome => null,
+        },
+        .program = exe,
+        .docs = docs_dir,
+        .data = config.dataDir(arena, env) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.NoHome => null,
+        },
+    });
+    try lua_host.setSettings(defaults);
+    try lua_host.loadSource(source, "@init.lua");
+    lua_host.freezeRegistration();
+    return lua_host;
+}
+
 fn loadSettings(
     gpa: std.mem.Allocator,
     arena: std.mem.Allocator,
@@ -325,60 +366,35 @@ fn loadSettings(
         };
     };
 
-    var builder: Registry.Builder = try .init(arena);
-
-    const lua_host = try extension.Host.create(gpa, io, &builder, .{});
-    defer lua_host.destroy();
-
-    lua_host.cwd = cwd;
-    lua_host.environ = env;
-
-    const modules_dir: ?[]const u8 = config.modulesDir(arena, env) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.NoHome => null,
-    };
-
-    try lua_host.setModuleDirs(
-        if (modules_dir) |dir|
-            &.{ dir, config_dir }
-        else
-            &.{config_dir},
-    );
-
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe: ?[]const u8 = if (std.process.executablePath(io, &exe_buffer)) |len|
         exe_buffer[0..len]
     else |_|
         null;
-
     const docs_dir: ?[]const u8 = if (exe) |program| try docs.dir(arena, io, program) else null;
-    try lua_host.setPaths(.{
-        .config = config_dir,
-        .sessions = session_dirs.root(arena, env) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.NoHome => null,
-        },
-        .program = exe,
-        .docs = docs_dir,
-        .data = config.dataDir(arena, env) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.NoHome => null,
-        },
-    });
 
-    try lua_host.setSettings(defaults);
-    try lua_host.loadSource(source, "@init.lua");
-    lua_host.freezeRegistration();
+    var builder: Registry.Builder = try .init(arena);
+    const lua_host = try bootstrapHost(
+        gpa,
+        arena,
+        io,
+        env,
+        cwd,
+        config_dir,
+        exe,
+        docs_dir,
+        &builder,
+        defaults,
+        source,
+    );
+    defer lua_host.destroy();
 
     const settings = try lua_host.readSettings(arena, defaults);
-
     for (lua_host.notices.items) |notice| {
         try problems.writeAll(notice.text);
         try problems.writeByte('\n');
     }
-
     try problems.flush();
-
     return settings;
 }
 
@@ -1074,18 +1090,12 @@ pub fn main(init: std.process.Init) !void {
         else => fail("{s}", .{explain(err)}),
     };
     const adopted: ?Adopted = if (attach) |found| .{
-        .connection = found.connect(io) catch |err| fail("jig attach: cannot connect to {s}: {t}", .{ args[2], err }),
+        .connection = found.connect(io) catch |err| switch (err) {
+            error.BadFileDescriptor => fail("jig attach: {s} is not open", .{args[2]}),
+            else => fail("jig attach: cannot connect to {s}: {t}", .{ args[2], err }),
+        },
         .socket = if (found.address == .unix) found.address.unix else null,
     } else null;
-    // So that the processes that the UI starts do not get the connection.
-    // std.Io.File cannot set that a file closes on exec; use std once it can.
-    if (adopted) |found| {
-        const handle = found.connection.handle;
-        if (std.c.fcntl(handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
-            fail("jig attach: {s} is not open", .{args[2]});
-        }
-        noSigpipe(handle);
-    }
 
     if (!serves) {
         const ended = try runUi(init, if (attach) |found| found.args else args, flags, adopted);
@@ -1160,31 +1170,20 @@ pub fn main(init: std.process.Init) !void {
     var host: ?*extension.Host = null;
     defer if (host) |lua_host| lua_host.destroy();
     if (init_source) |source| {
-        const lua_host = try extension.Host.create(gpa, io, &builder, .{});
+        const lua_host = try bootstrapHost(
+            gpa,
+            arena,
+            io,
+            init.environ_map,
+            cwd,
+            config_dir.?,
+            exe,
+            docs_dir,
+            &builder,
+            defaults,
+            source,
+        );
         host = lua_host;
-        lua_host.cwd = cwd;
-        lua_host.environ = init.environ_map;
-        const modules_dir: ?[]const u8 = config.modulesDir(arena, init.environ_map) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.NoHome => null,
-        };
-        try lua_host.setModuleDirs(if (modules_dir) |dir| &.{ dir, config_dir.? } else &.{config_dir.?});
-        try lua_host.setPaths(.{
-            .config = config_dir,
-            .sessions = session_dirs.root(arena, init.environ_map) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.NoHome => null,
-            },
-            .program = exe,
-            .docs = docs_dir,
-            .data = config.dataDir(arena, init.environ_map) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.NoHome => null,
-            },
-        });
-        try lua_host.setSettings(defaults);
-        try lua_host.loadSource(source, "@init.lua");
-        lua_host.freezeRegistration();
         settings = try lua_host.readSettings(arena, defaults);
     }
     var registry = builder.registry();
@@ -2502,6 +2501,48 @@ const SessionPool = struct {
         }
     }
 
+    const SlotSource = union(enum) {
+        adopt: struct { connection: std.Io.File, socket: ?[]const u8, claim_parent: ?[]const u8 = null },
+        spawn: struct { argv: []const []const u8, cwd: std.process.Child.Cwd },
+    };
+
+    fn openSlot(self: *SessionPool, own_log: ?[]const u8, source: SlotSource) !*SessionSlot {
+        const socket = switch (source) {
+            .adopt => |a| a.socket,
+            .spawn => null,
+        };
+        const slot = try SessionSlot.create(self.gpa, self.io, self.ui, socket);
+        errdefer slot.deinitFields();
+        slot.setActive(true);
+        switch (source) {
+            .adopt => |a| {
+                slot.claim_parent = a.claim_parent;
+                slot.child = try Child.adopt(
+                    self.gpa,
+                    self.io,
+                    a.connection,
+                    own_log,
+                    slot.messageSink(),
+                    slot.endSink(),
+                );
+            },
+            .spawn => |s| {
+                slot.child = try Child.start(
+                    self.gpa,
+                    self.io,
+                    s.argv,
+                    s.cwd,
+                    null,
+                    own_log,
+                    slot.messageSink(),
+                    slot.endSink(),
+                );
+            },
+        }
+        try self.slots.append(self.gpa, slot);
+        return slot;
+    }
+
     fn disconnectAll(self: *SessionPool) void {
         for (self.slots.items) |slot| {
             slot.setActive(false);
@@ -2514,13 +2555,7 @@ const SessionPool = struct {
 
 fn connectUnixSocket(io: std.Io, path: []const u8) ?std.Io.File {
     const attach: Attach = .{ .address = .{ .unix = path }, .args = &.{} };
-    const connection = attach.connect(io) catch return null;
-    if (std.c.fcntl(connection.handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
-        connection.close(io);
-        return null;
-    }
-    noSigpipe(connection.handle);
-    return connection;
+    return attach.connect(io) catch null;
 }
 
 /// Runs the TUI with the core on `adopted`, or with this executable as a child
@@ -2567,28 +2602,14 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
     defer ui.close();
 
     const initial_conn = adopted orelse try liveCore(arena, io, init.environ_map, flags.session);
-    var active: *SessionSlot = blk: {
-        const slot = try SessionSlot.create(gpa, io, ui, if (initial_conn) |found| found.socket else null);
-        errdefer slot.deinitFields();
-        slot.setActive(true);
-        if (initial_conn) |found| {
-            if (found.socket == null) slot.claim_parent = runtime_parent;
-            slot.child = try Child.adopt(gpa, io, found.connection, own_log, slot.messageSink(), slot.endSink());
-        } else {
-            slot.child = try Child.start(
-                gpa,
-                io,
-                core_args,
-                core_cwd,
-                null,
-                own_log,
-                slot.messageSink(),
-                slot.endSink(),
-            );
-        }
-        try pool.slots.append(gpa, slot);
-        break :blk slot;
-    };
+    var active: *SessionSlot = try pool.openSlot(own_log, if (initial_conn) |found|
+        .{ .adopt = .{
+            .connection = found.connection,
+            .socket = found.socket,
+            .claim_parent = if (found.socket == null) runtime_parent else null,
+        } }
+    else
+        .{ .spawn = .{ .argv = core_args, .cwd = core_cwd } });
 
     // Previous slot to fall back to if a newly opened switch target fails before answering attach.
     var fallback: ?*SessionSlot = null;
@@ -2650,25 +2671,11 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                 else
                     .inherit;
                 const next_args = try coreArgs(arena, exe, args, "", null);
-                const slot = try SessionSlot.create(gpa, io, ui, null);
-                slot.setActive(true);
-                slot.child = Child.start(
-                    gpa,
-                    io,
-                    next_args,
-                    next_cwd,
-                    null,
-                    own_log,
-                    slot.messageSink(),
-                    slot.endSink(),
-                ) catch {
-                    slot.deinitFields();
+                active = pool.openSlot(own_log, .{ .spawn = .{ .argv = next_args, .cwd = next_cwd } }) catch {
                     active.setActive(true);
                     fallback = null;
                     continue;
                 };
-                try pool.slots.append(gpa, slot);
-                active = slot;
                 rapid = false;
             },
             .switch_session => {
@@ -2688,23 +2695,11 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                 else
                     null;
                 if (live_sock) |path| if (connectUnixSocket(io, path)) |conn| {
-                    const slot = try SessionSlot.create(gpa, io, ui, path);
-                    slot.setActive(true);
-                    slot.child = Child.adopt(
-                        gpa,
-                        io,
-                        conn,
-                        own_log,
-                        slot.messageSink(),
-                        slot.endSink(),
-                    ) catch {
-                        slot.deinitFields();
+                    active = pool.openSlot(own_log, .{ .adopt = .{ .connection = conn, .socket = path } }) catch {
                         active.setActive(true);
                         fallback = null;
                         continue;
                     };
-                    try pool.slots.append(gpa, slot);
-                    active = slot;
                     rapid = false;
                     continue;
                 };
@@ -2715,25 +2710,11 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                 else
                     .inherit;
                 const next_args = try coreArgs(arena, exe, args, target.id, null);
-                const slot = try SessionSlot.create(gpa, io, ui, null);
-                slot.setActive(true);
-                slot.child = Child.start(
-                    gpa,
-                    io,
-                    next_args,
-                    next_cwd,
-                    null,
-                    own_log,
-                    slot.messageSink(),
-                    slot.endSink(),
-                ) catch {
-                    slot.deinitFields();
+                active = pool.openSlot(own_log, .{ .spawn = .{ .argv = next_args, .cwd = next_cwd } }) catch {
                     active.setActive(true);
                     fallback = null;
                     continue;
                 };
-                try pool.slots.append(gpa, slot);
-                active = slot;
                 rapid = false;
             },
             .core_ended => {
@@ -2774,21 +2755,7 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
                     .model = try arena.dupe(u8, session.model),
                     .level = session.level,
                 });
-                const slot = try SessionSlot.create(gpa, io, ui, null);
-                errdefer slot.deinitFields();
-                slot.setActive(true);
-                slot.child = try Child.start(
-                    gpa,
-                    io,
-                    core_args,
-                    core_cwd,
-                    null,
-                    own_log,
-                    slot.messageSink(),
-                    slot.endSink(),
-                );
-                try pool.slots.append(gpa, slot);
-                active = slot;
+                active = try pool.openSlot(own_log, .{ .spawn = .{ .argv = core_args, .cwd = core_cwd } });
             },
             .core_failed => {
                 pool.remove(active, false);
@@ -2854,26 +2821,33 @@ pub const Attach = struct {
     /// How long a UI waits for a core that restarts to listen again.
     const listen_timeout_ms = 5000;
 
-    /// Connects to the core. Waits for a socket that a restarting core
-    /// makes again.
+    /// Connects to the core and configures FD_CLOEXEC and no-SIGPIPE on the
+    /// resulting descriptor. Waits for a socket that a restarting core makes again.
     fn connect(self: Attach, io: std.Io) !std.Io.File {
-        const path = switch (self.address) {
-            .fd => |fd| return .{ .handle = fd, .flags = .{ .nonblocking = false } },
-            .unix => |path| path,
+        const file: std.Io.File = switch (self.address) {
+            .fd => |fd| .{ .handle = fd, .flags = .{ .nonblocking = false } },
+            .unix => |path| blk: {
+                const address = try shims.unixAddress(path);
+                const deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(listen_timeout_ms));
+                while (true) {
+                    const stream = address.connect(io) catch |err| switch (err) {
+                        error.FileNotFound, error.ConnectionRefused => {
+                            if (std.Io.Clock.awake.now(io).compare(.gt, deadline)) return err;
+                            try std.Io.sleep(io, .fromMilliseconds(20), .awake);
+                            continue;
+                        },
+                        else => return err,
+                    };
+                    break :blk .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } };
+                }
+            },
         };
-        const address = try shims.unixAddress(path);
-        const deadline = std.Io.Clock.awake.now(io).addDuration(.fromMilliseconds(listen_timeout_ms));
-        while (true) {
-            const stream = address.connect(io) catch |err| switch (err) {
-                error.FileNotFound, error.ConnectionRefused => {
-                    if (std.Io.Clock.awake.now(io).compare(.gt, deadline)) return err;
-                    try std.Io.sleep(io, .fromMilliseconds(20), .awake);
-                    continue;
-                },
-                else => return err,
-            };
-            return .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } };
+        if (std.c.fcntl(file.handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
+            if (self.address == .unix) file.close(io);
+            return error.BadFileDescriptor;
         }
+        noSigpipe(file.handle);
+        return file;
     }
 };
 
@@ -2888,13 +2862,7 @@ fn liveCore(
     if (session != .id) return null;
     const parent = shims.runtimeParent(arena, io, env) catch return null;
     const path = try shims.liveSocket(arena, io, parent, session.id) orelse return null;
-    const attach: Attach = .{ .address = .{ .unix = path }, .args = &.{} };
-    const connection = attach.connect(io) catch return null;
-    if (std.c.fcntl(connection.handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
-        connection.close(io);
-        return null;
-    }
-    noSigpipe(connection.handle);
+    const connection = connectUnixSocket(io, path) orelse return null;
     return .{ .connection = connection, .socket = path };
 }
 

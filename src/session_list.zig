@@ -3,6 +3,7 @@
 
 const std = @import("std");
 
+const owned = @import("owned.zig");
 const protocol = @import("protocol.zig");
 const session_dirs = @import("session_dirs.zig");
 const shims = @import("shims.zig");
@@ -52,17 +53,12 @@ pub const Entry = struct {
     }
 
     pub fn deinit(self: Entry, gpa: Allocator) void {
-        gpa.free(self.id);
-        gpa.free(self.cwd);
-        gpa.free(self.title);
-        gpa.free(self.preview);
-        if (self.socket) |path| gpa.free(path);
+        owned.deinit(gpa, self);
     }
 };
 
 pub fn freeEntries(gpa: Allocator, entries: []const Entry) void {
-    for (entries) |entry| entry.deinit(gpa);
-    gpa.free(entries);
+    owned.deinit(gpa, entries);
 }
 
 /// Metadata already known in-process for a live session (for example, the core
@@ -101,25 +97,22 @@ pub fn list(
 
     if (sessions_root) |root| {
         const saved = try session_dirs.list(gpa, io, root, cwd_filter);
-        defer session_dirs.freeSummaries(gpa, saved);
+        var moved: usize = 0;
+        defer {
+            for (saved[moved..]) |summary| summary.deinit(gpa);
+            gpa.free(saved);
+        }
         try entries.ensureTotalCapacity(gpa, saved.len);
         for (saved) |summary| {
-            const id = try gpa.dupe(u8, summary.id);
-            errdefer gpa.free(id);
-            const cwd = try gpa.dupe(u8, summary.cwd);
-            errdefer gpa.free(cwd);
-            const title = try gpa.dupe(u8, summary.title);
-            errdefer gpa.free(title);
-            const preview = try gpa.dupe(u8, summary.preview);
-            errdefer gpa.free(preview);
             entries.appendAssumeCapacity(.{
-                .id = id,
-                .cwd = cwd,
+                .id = summary.id,
+                .cwd = summary.cwd,
                 .mtime_ms = summary.mtime_ms,
-                .title = title,
-                .preview = preview,
+                .title = summary.title,
+                .preview = summary.preview,
                 .locked = summary.locked,
             });
+            moved += 1;
         }
     }
 
@@ -127,14 +120,7 @@ pub fn list(
 
     for (known) |item| {
         if (item.id.len == 0) continue;
-        try mergeLive(gpa, arena, io, &entries, canonical_filter, now_ms, .{
-            .id = item.id,
-            .cwd = item.cwd,
-            .title = item.title,
-            .preview = item.preview,
-            .state = item.state,
-            .socket = item.socket,
-        });
+        try mergeLive(gpa, arena, io, &entries, canonical_filter, now_ms, item);
     }
 
     if (runtime_parent) |parent| {
@@ -239,9 +225,7 @@ fn mergeLive(
 }
 
 fn canonicalPath(arena: Allocator, io: Io, path: []const u8) []const u8 {
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const len = Io.Dir.cwd().realPathFile(io, path, &buffer) catch return path;
-    return arena.dupe(u8, buffer[0..len]) catch path;
+    return Io.Dir.cwd().realPathFileAlloc(io, path, arena) catch path;
 }
 
 fn entryOrder(_: void, a: Entry, b: Entry) bool {

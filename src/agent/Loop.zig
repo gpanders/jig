@@ -953,7 +953,7 @@ pub fn main(core: *Core, root: *Session) void {
     self.publish();
     while (self.shouldContinue()) {
         const queues = .{ .requests = &core.inbox, .events = &core.events };
-        const taken = core.doorbell.select(core.io, queues, null) catch |err| switch (err) {
+        const taken = core.doorbell.select(core.io, queues) catch |err| switch (err) {
             error.Canceled => unreachable,
         };
         const next = switch (taken) {
@@ -961,7 +961,6 @@ pub fn main(core: *Core, root: *Session) void {
                 self.handle(incoming);
                 continue;
             },
-            .timeout => unreachable,
             .events => |event| event,
         };
         switch (next) {

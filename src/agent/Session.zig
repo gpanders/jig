@@ -140,9 +140,7 @@ pub const ReopenOptions = struct {
     prompt: []const u8,
 };
 
-/// Starts the session of a new subagent and adds it to the core's
-/// sessions. `destroy` frees it.
-pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
+fn initSubagent(core: *Core, options: anytype) error{OutOfMemory}!*Session {
     const gpa = core.gpa;
     const self = try gpa.create(Session);
     errdefer gpa.destroy(self);
@@ -165,6 +163,15 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
     const agent = try memory.create(agents.Definition);
     agent.* = try options.agent.dupe(memory);
     self.agent = agent;
+    return self;
+}
+
+/// Starts the session of a new subagent and adds it to the core's
+/// sessions. `destroy` frees it.
+pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
+    const gpa = core.gpa;
+    const self = try initSubagent(core, options);
+    errdefer self.deinit();
     try self.assignId(options.number);
     try self.addPrompt(try gpa.dupe(u8, options.task), self.clock());
     core.status_lock.lockUncancelable(core.io);
@@ -178,31 +185,11 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
 /// Takes ownership of `options.file` and `options.loaded.history`.
 pub fn reopen(core: *Core, options: ReopenOptions) error{OutOfMemory}!*Session {
     const gpa = core.gpa;
-    const self = try gpa.create(Session);
-    errdefer gpa.destroy(self);
-    core.enter(options.place);
-    self.* = .{
-        .core = core,
-        .id = "",
-        .number = options.number,
-        .selection = options.selection,
-        .depth = options.depth,
-        .quiet = options.quiet,
-        .history = .empty,
-        .next_id = nextId(options.loaded.history, options.file),
-        .seen = .init(gpa, options.place.cwd),
-        .memory = .init(gpa),
-        .place = options.place,
-    };
+    const self = try initSubagent(core, options);
     errdefer self.deinit();
-    const memory = self.memory.allocator();
-    if (options.caller) |caller| self.caller = try memory.dupe(u8, caller);
-    self.call_id = try memory.dupe(u8, options.call_id);
-    self.title = try gpa.dupe(u8, options.title);
-    self.id = try memory.print("{s}/{d}", .{ self.core.id, self.number });
-    const agent = try memory.create(agents.Definition);
-    agent.* = try options.agent.dupe(memory);
-    self.agent = agent;
+    self.number = options.number;
+    self.next_id = nextId(options.loaded.history, options.file);
+    self.id = try self.memory.allocator().print("{s}/{d}", .{ self.core.id, self.number });
     const prompt_copy = try gpa.dupe(u8, options.prompt);
     errdefer gpa.free(prompt_copy);
     const saved_cwd = options.loaded.cwd orelse if (options.loaded.header_cwd.len > 0)
@@ -1010,46 +997,85 @@ fn cleanRetryReason(buffer: []u8, raw: []const u8, strip_retry_after: bool) []co
 }
 
 fn waitRetry(self: *Session, ctx: *RunContext, attempt: u8) void {
-    const core = self.core;
     const diag = if (ctx.stream) |*stream| &stream.diagnostics else null;
+    _ = self.waitRetryAttempt(ctx.now.name, attempt, diag, false, &ctx.retrying, false);
+}
+
+fn waitRetryAttempt(
+    self: *Session,
+    model_name: []const u8,
+    attempt: u8,
+    diag: ?*const provider.Diagnostics,
+    compaction_retry: bool,
+    retrying: *bool,
+    require_delay: bool,
+) bool {
+    const core = self.core;
     const retry_after_ms = if (diag) |d| d.retry_after_ms else null;
-    const delay_ms = @min(core.retry.delayMs(attempt, retry_after_ms, core.io) orelse 0, std.math.maxInt(i64) - 500);
-    const raw = if (diag) |d| d.message() else "";
+    const raw_delay = core.retry.delayMs(attempt, retry_after_ms, core.io) orelse {
+        if (require_delay) return false;
+        return self.finishRetryWait(model_name, attempt, diag, compaction_retry, retrying, 0);
+    };
+    return self.finishRetryWait(
+        model_name,
+        attempt,
+        diag,
+        compaction_retry,
+        retrying,
+        @min(raw_delay, std.math.maxInt(i64) - 500),
+    );
+}
+
+fn finishRetryWait(
+    self: *Session,
+    model_name: []const u8,
+    attempt: u8,
+    diag: ?*const provider.Diagnostics,
+    compaction_retry: bool,
+    retrying: *bool,
+    delay_ms: u64,
+) bool {
+    const core = self.core;
     var reason_buf: [256]u8 = undefined;
-    const reason = cleanRetryReason(&reason_buf, raw, delay_ms > 0);
-    log.warn("retry model={s} attempt={d}/{d} delay_ms={d} reason={s}", .{
-        ctx.now.name,
+    const reason = cleanRetryReason(&reason_buf, if (diag) |d| d.message() else "", delay_ms > 0);
+    log.warn("{s} model={s} attempt={d}/{d} delay_ms={d} reason={s}", .{
+        if (compaction_retry) "retry_compaction" else "retry",
+        model_name,
         attempt,
         core.retry.max_retries,
         delay_ms,
         reason,
     });
-    ctx.retrying = true;
+    retrying.* = true;
     core.setRetry(self.id, .{
         .attempt = attempt,
         .max_attempts = core.retry.max_retries,
         .next_attempt_ms = if (delay_ms > 0) self.clock() +| @as(i64, @intCast(delay_ms)) else null,
         .reason = reason,
-        .compaction = false,
+        .compaction = compaction_retry,
     });
     if (delay_ms > 0) {
-        _ = self.abort.wait(
+        if (self.abort.wait(
             core.io,
             .{ .duration = .{ .raw = .fromMilliseconds(@intCast(delay_ms)), .clock = .awake } },
-        );
-    }
-    if (self.abort.isSet()) {
-        ctx.retrying = false;
-        core.setRetry(self.id, null);
-    } else if (delay_ms > 0) {
+        )) {
+            retrying.* = false;
+            core.setRetry(self.id, null);
+            return false;
+        }
         core.setRetry(self.id, .{
             .attempt = attempt,
             .max_attempts = core.retry.max_retries,
             .next_attempt_ms = null,
             .reason = reason,
-            .compaction = false,
+            .compaction = compaction_retry,
         });
+    } else if (self.abort.isSet()) {
+        retrying.* = false;
+        core.setRetry(self.id, null);
+        return false;
     }
+    return true;
 }
 
 fn setActivity(ctx: *anyopaque, text: []const u8) void {
@@ -1712,43 +1738,14 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
         if (reply) |_| break else |err| {
             if (self.abort.isSet() or err == error.OutOfMemory or !diagnostics.retryable) break;
             if (attempt >= core.retry.max_retries) break;
-            const next_attempt: u8 = @intCast(attempt + 1);
-            const delay_ms = core.retry.delayMs(
-                next_attempt,
-                diagnostics.retry_after_ms,
-                core.io,
-            ) orelse break;
-            const bounded_ms = @min(delay_ms, std.math.maxInt(i64) - 500);
-            var reason_buf: [256]u8 = undefined;
-            const reason = cleanRetryReason(&reason_buf, diagnostics.message(), bounded_ms > 0);
-            log.warn("retry_compaction model={s} attempt={d}/{d} delay_ms={d} reason={s}", .{
+            if (!self.waitRetryAttempt(
                 writer.entry.name,
-                next_attempt,
-                core.retry.max_retries,
-                bounded_ms,
-                reason,
-            });
-            retrying = true;
-            core.setRetry(self.id, .{
-                .attempt = next_attempt,
-                .max_attempts = core.retry.max_retries,
-                .next_attempt_ms = if (bounded_ms > 0) self.clock() +| @as(i64, @intCast(bounded_ms)) else null,
-                .reason = reason,
-                .compaction = true,
-            });
-            if (bounded_ms > 0) {
-                if (self.abort.wait(
-                    core.io,
-                    .{ .duration = .{ .raw = .fromMilliseconds(@intCast(bounded_ms)), .clock = .awake } },
-                )) break;
-                core.setRetry(self.id, .{
-                    .attempt = next_attempt,
-                    .max_attempts = core.retry.max_retries,
-                    .next_attempt_ms = null,
-                    .reason = reason,
-                    .compaction = true,
-                });
-            }
+                @intCast(attempt + 1),
+                &diagnostics,
+                true,
+                &retrying,
+                true,
+            )) break;
         }
     }
 

@@ -83,14 +83,6 @@ pub const Header = struct {
     cwd: []const u8,
     /// Unix milliseconds.
     time: i64,
-};
-
-const AgentHeader = struct {
-    type: []const u8,
-    version: u32,
-    id: []const u8,
-    cwd: []const u8,
-    time: i64,
     parent: ?[]const u8 = null,
     agent: ?[]const u8 = null,
     title: ?[]const u8 = null,
@@ -484,37 +476,40 @@ pub fn read(arena: Allocator, text: []const u8) ParseError!File {
 /// record when null). With `context`, applies compaction records so the result
 /// matches what the model sees; otherwise preserves pre-compaction entries and
 /// includes each compaction as a `.summary` entry in place.
-pub fn branchEntries(arena: Allocator, text: []const u8, at: ?u32, context: bool) ParseError![]const Entry {
-    const file = try readLines(false, arena, text, null, at);
-    var entries: std.ArrayList(Entry) = .empty;
-    for (file.path) |record| switch (record) {
-        .user => |r| try entries.append(arena, .{ .id = r.id, .message = .{ .user = r.text } }),
-        .assistant => |r| {
+fn recordToMessage(arena: Allocator, record: Record) Allocator.Error!?struct { id: u32, message: Message } {
+    return switch (record) {
+        .user => |r| .{ .id = r.id, .message = .{ .user = r.text } },
+        .assistant => |r| blk: {
             const calls = try arena.alloc(provider.ToolCall, r.calls.len);
             for (calls, r.calls) |*call, stored| call.* = .{
                 .id = stored.id,
                 .name = stored.name,
                 .args_json = stored.args,
             };
-            try entries.append(arena, .{
-                .id = r.id,
-                .message = .{ .assistant = .{
-                    .text = r.text,
-                    .thinking = r.thinking,
-                    .tool_calls = calls,
-                    .state = r.state,
-                } },
-            });
+            break :blk .{ .id = r.id, .message = .{ .assistant = .{
+                .text = r.text,
+                .thinking = r.thinking,
+                .tool_calls = calls,
+                .state = r.state,
+            } } };
         },
-        .tool_result => |r| try entries.append(arena, .{
+        .tool_result => |r| .{
             .id = r.id,
             .message = .{ .tool_result = .{ .call_id = r.call_id, .text = r.text, .images = r.images } },
-        }),
-        .event => |r| try entries.append(arena, .{
-            .id = r.id,
-            .message = .{ .event = .{ .source = r.source, .text = r.text } },
-        }),
-        .compaction => |r| {
+        },
+        .event => |r| .{ .id = r.id, .message = .{ .event = .{ .source = r.source, .text = r.text } } },
+        .compaction, .selection, .cwd, .title, .usage, .nested_call => null,
+    };
+}
+
+pub fn branchEntries(arena: Allocator, text: []const u8, at: ?u32, context: bool) ParseError![]const Entry {
+    const file = try readLines(false, arena, text, null, at);
+    var entries: std.ArrayList(Entry) = .empty;
+    for (file.path) |record| {
+        if (try recordToMessage(arena, record)) |item| {
+            try entries.append(arena, .{ .id = item.id, .message = item.message });
+        } else if (record == .compaction) {
+            const r = record.compaction;
             const summary: Entry = .{ .id = r.id, .message = .{ .summary = r.summary } };
             if (!context) {
                 try entries.append(arena, summary);
@@ -523,9 +518,8 @@ pub fn branchEntries(arena: Allocator, text: []const u8, at: ?u32, context: bool
             if (r.kept > entries.items.len) return error.Invalid;
             const dropped = entries.items.len - r.kept;
             try entries.replaceRange(arena, 0, dropped, &.{summary});
-        },
-        .selection, .cwd, .title, .usage, .nested_call => {},
-    };
+        }
+    }
     return entries.items;
 }
 
@@ -697,6 +691,7 @@ fn readLines(
     return .{
         .id = head.id,
         .header_cwd = head.cwd,
+        .meta = .{ .parent = head.parent, .agent = head.agent, .title = head.title, .depth = head.depth },
         .path = path.items,
         .used = used,
         .last_request = last_request,
@@ -756,10 +751,10 @@ pub fn tokens(record: Usage) provider.Usage {
 /// Parses session file text into state needed to resume a conversation.
 /// Caller owns the returned value.
 pub fn parse(gpa: Allocator, text: []const u8) ParseError!Loaded {
-    return parseLines(gpa, text, null);
+    return parseLines(gpa, text, null, false);
 }
 
-fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loaded {
+fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: bool) ParseError!Loaded {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -771,47 +766,17 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
     var chosen: ?Selection = null;
     var moved: ?Cwd = null;
     var renamed: ?Title = null;
-    for (file.path) |entry| switch (entry) {
-        .user => |record| try appendOwned(gpa, &history, record.id, .{ .user = record.text }),
-        .assistant => |record| {
-            const calls = try arena.alloc(provider.ToolCall, record.calls.len);
-            for (calls, record.calls) |*call, stored| call.* = .{
-                .id = stored.id,
-                .name = stored.name,
-                .args_json = stored.args,
-            };
-            try appendOwned(
-                gpa,
-                &history,
-                record.id,
-                .{
-                    .assistant = .{
-                        .text = record.text,
-                        .thinking = record.thinking,
-                        .tool_calls = calls,
-                        .state = record.state,
-                    },
-                },
-            );
-        },
-        .tool_result => |record| try appendOwned(
-            gpa,
-            &history,
-            record.id,
-            .{ .tool_result = .{ .call_id = record.call_id, .text = record.text, .images = record.images } },
-        ),
-        .event => |record| try appendOwned(
-            gpa,
-            &history,
-            record.id,
-            .{ .event = .{ .source = record.source, .text = record.text } },
-        ),
-        .compaction => |record| try compact(gpa, &history, record),
-        .selection => |record| chosen = record,
-        .cwd => |record| moved = record,
-        .title => |record| renamed = record,
-        .usage, .nested_call => {},
-    };
+    for (file.path) |entry| {
+        if (try recordToMessage(arena, entry)) |item| {
+            try appendOwned(gpa, &history, item.id, item.message);
+        } else switch (entry) {
+            .compaction => |record| try compact(gpa, &history, record),
+            .selection => |record| chosen = record,
+            .cwd => |record| moved = record,
+            .title => |record| renamed = record,
+            else => {},
+        }
+    }
 
     const complete = history.len;
     const next_id: u32 = if (file.leaf) |leaf| leaf + 1 else 0;
@@ -832,9 +797,18 @@ fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage) ParseError!Loa
         .{ .model = try gpa.dupe(u8, last.model), .usage = tokens(last) }
     else
         null;
+    errdefer if (last_request) |last| gpa.free(last.model);
+    const header_cwd: []const u8 = if (load_meta and file.header_cwd.len > 0)
+        try gpa.dupe(u8, file.header_cwd)
+    else
+        "";
+    errdefer if (header_cwd.len > 0) gpa.free(header_cwd);
+    const meta: AgentMeta = if (load_meta) try deep.dupe(gpa, file.meta) else .{};
     return .{
         .last_request = last_request,
         .id = id,
+        .header_cwd = header_cwd,
+        .meta = meta,
         .history = history.toOwnedSlice(),
         .added = added,
         .selection = if (chosen) |selected| .{ .model = model.?, .level = selected.level } else null,
@@ -1050,7 +1024,7 @@ pub fn createAgent(
     );
     errdefer file.close(io);
     self.begin(io, file, 0, null);
-    try self.write(AgentHeader{
+    try self.write(Header{
         .type = "session",
         .version = version,
         .id = id,
@@ -1131,20 +1105,8 @@ fn openPath(
     var reader = file.reader(io, &buffer);
     const text = try reader.interface.allocRemaining(gpa, .limited(1 << 30));
     defer gpa.free(text);
-    var loaded = try parseLines(gpa, text, damage);
+    const loaded = try parseLines(gpa, text, damage, load_meta);
     errdefer loaded.deinit(gpa);
-    if (load_meta) {
-        if (std.mem.findScalar(u8, text, '\n')) |end| {
-            var head_arena = std.heap.ArenaAllocator.init(gpa);
-            defer head_arena.deinit();
-            const head = try parseLine(AgentHeader, head_arena.allocator(), text[0..end]);
-            if (head.cwd.len > 0) loaded.header_cwd = try gpa.dupe(u8, head.cwd);
-            if (head.parent) |p| loaded.meta.parent = try gpa.dupe(u8, p);
-            if (head.agent) |a| loaded.meta.agent = try gpa.dupe(u8, a);
-            if (head.title) |t| loaded.meta.title = try gpa.dupe(u8, t);
-            loaded.meta.depth = head.depth;
-        }
-    }
     // A line that was cut must not become the start of the next record.
     // A whole file stays as it is, so that reading it is not a use of it.
     if (loaded.valid_len != text.len) {
@@ -1481,7 +1443,11 @@ fn write(self: *Journal, value: anytype) Error!void {
 }
 
 fn writeLine(out: *Io.Writer, value: anytype) Error!void {
-    std.json.Stringify.value(value, .{}, out) catch return error.WriteFailed;
+    const options: std.json.Stringify.Options = if (@TypeOf(value) == Header)
+        .{ .emit_null_optional_fields = false }
+    else
+        .{};
+    std.json.Stringify.value(value, options, out) catch return error.WriteFailed;
     out.writeByte('\n') catch return error.WriteFailed;
     out.flush() catch return error.WriteFailed;
 }
