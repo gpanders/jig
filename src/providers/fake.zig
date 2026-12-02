@@ -5,6 +5,9 @@ const provider = @import("../provider.zig");
 const Latch = @import("../Latch.zig");
 const agent_tool = @import("../tools/agent.zig");
 
+/// The picture that the `image` script writes.
+const png = @embedFile("fake.png");
+
 pub const Fake = struct {
     io: std.Io,
     /// The directory the tool calls work in.
@@ -43,6 +46,9 @@ pub const Fake = struct {
         }
         if (std.mem.eql(u8, prompt, "slow")) {
             return self.slow(out, abort);
+        }
+        if (std.mem.eql(u8, prompt, "image")) {
+            return self.image(out);
         }
         if (std.mem.eql(u8, prompt, "agent")) {
             return startAgent(out);
@@ -112,6 +118,18 @@ pub const Fake = struct {
         return .stop;
     }
 
+    /// Writes `fake.png` in `cwd` and reads it.
+    fn image(self: *Fake, out: provider.StreamSink) provider.StreamError!provider.Finish {
+        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
+        const path = std.mem.print(&path_buffer, "{s}/fake.png", .{self.cwd}) catch return error.Provider;
+        std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = path, .data = png }) catch return error.Provider;
+        var buffer: [std.fs.max_path_bytes + 32]u8 = undefined;
+        const args = std.mem.print(&buffer, "{f}", .{std.json.fmt(.{ .path = path }, .{})}) catch return error.Provider;
+        out.textDelta("reading an image");
+        out.toolCall(.{ .id = "call-image", .name = "read", .args_json = args });
+        return .tool_calls;
+    }
+
     /// Starts a child agent that runs the `slow` script.
     fn startAgent(out: provider.StreamSink) provider.Finish {
         out.textDelta("starting a child agent");
@@ -174,6 +192,7 @@ pub const Fake = struct {
 const testing = std.testing;
 const models = @import("../models.zig");
 const Recorder = @import("http.zig").Recorder;
+const helpers = @import("../testing.zig");
 
 test "an event after the agent script gets the closing answer" {
     const model: models.Entry = .{ .name = "fake", .id = "fake", .provider = "fake", .max_output = 1024 };
@@ -191,4 +210,29 @@ test "an event after the agent script gets the closing answer" {
     try testing.expectEqual(provider.Finish.stop, finish);
     try testing.expectEqual(0, recorder.calls.items.len);
     try testing.expectEqualStrings("done", recorder.text.items);
+}
+
+test "the image script writes a PNG and reads it" {
+    const model: models.Entry = .{ .name = "fake", .id = "fake", .provider = "fake", .max_output = 1024 };
+    const messages = [_]provider.Message{.{ .user = "image" }};
+    var tmp: helpers.TempDir = try .init();
+    defer tmp.cleanup();
+    var fake: Fake = .{ .io = testing.io, .cwd = tmp.path() };
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var abort: Latch = .{};
+    var diagnostics: provider.Diagnostics = .{};
+    const request: provider.Request = .{ .system = "", .messages = &messages, .tools = .empty, .model = &model };
+    const finish = try fake.asProvider().stream(request, recorder.sink(), &abort, &diagnostics);
+    try testing.expectEqual(provider.Finish.tool_calls, finish);
+    try testing.expectEqual(1, recorder.calls.items.len);
+    try testing.expectEqualStrings("read", recorder.calls.items[0].name);
+
+    const written = try tmp.dir.readFileAlloc(testing.io, "fake.png", testing.allocator, .unlimited);
+    defer testing.allocator.free(written);
+    try testing.expectEqualSlices(u8, png, written);
+    const Args = struct { path: []const u8 };
+    const parsed = try std.json.parseFromSlice(Args, testing.allocator, recorder.calls.items[0].args_json, .{});
+    defer parsed.deinit();
+    try testing.expect(std.mem.endsWith(u8, parsed.value.path, "/fake.png"));
 }
