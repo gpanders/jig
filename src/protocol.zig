@@ -591,8 +591,9 @@ pub const Request = struct {
         subscribe: []const u8,
         /// The core stops sending the transcript of the agent with this id.
         unsubscribe: []const u8,
-        /// The user submitted a prompt to the running agent with this id.
-        /// When `interrupt` is true and the agent is busy, interrupts the
+        /// The user submitted a prompt to the agent with this id. A
+        /// subagent that ended runs again with its history, and its reply
+        /// goes to the agent that started it. When `interrupt` is true and the agent is busy, interrupts the
         /// current turn without a notice and sends the prompt immediately in
         /// the same run.
         submit: struct { agent: []const u8, text: []const u8, interrupt: bool = false },

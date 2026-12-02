@@ -241,6 +241,9 @@ pub const Core = struct {
         root_moved,
         /// A worker with nothing to hand back ended.
         worked,
+        /// A worker started an ended agent for a prompt. `failure` is null
+        /// when it started, else the loop owns it.
+        prompted: struct { reply: Loop.Reply, failure: ?[]const u8 },
         /// A handler of a dialog handled its reply.
         delivered,
         /// Tests read the run state of an agent.
@@ -1407,6 +1410,7 @@ pub const Core = struct {
                 if (set.retry) |retry| retry.deinit(self.gpa);
             },
             .compacting => |set| self.gpa.free(set.agent),
+            .prompted => |prompted| if (prompted.failure) |failure| self.gpa.free(failure),
             .dialog_open => |open| open.dialog.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
             .ending => |ending| for (ending.prompts.items()) |prompt| self.gpa.free(prompt),
@@ -2065,6 +2069,34 @@ pub const Core = struct {
         keep_file = true;
         loaded.history = .empty;
         return self.launchSubagent(tool_ctx, arena, caller_id, session, title, true);
+    }
+
+    /// Runs the ended subagent `number` again with `prompt`, as a
+    /// follow-up from the agent that started it. Its reply goes to that
+    /// agent when it ends.
+    pub fn promptEnded(self: *Core, arena: std.mem.Allocator, number: u32, prompt: []const u8) tools.Result {
+        const dir = self.session_dir orelse return tools.plainResult(arena, "there is no such subagent", true);
+        var file: Journal = undefined;
+        var loaded = file.openAgent(self.gpa, self.io, dir, self.id, number, null) catch |err| return switch (err) {
+            error.WouldBlock => tools.plainResult(arena, "the agent is still running", true),
+            else => tools.plainResult(arena, "there is no such subagent", true),
+        };
+        const owner = arena.dupe(u8, loaded.meta.parent orelse self.id) catch "";
+        loaded.deinit(self.gpa);
+        file.close();
+        const parent = self.enterSessionOf(owner) orelse
+            return tools.plainResult(arena, "not run: the agent that started it does not run any more", true);
+        defer self.leave(parent.place);
+        const context: tools.Context = .{
+            .io = self.io,
+            .environ = self.environ,
+            .abort = &parent.abort,
+            .background = true,
+            .jobs = self.jobs,
+            .depth = parent.depth,
+            .metadata = parent.metadata(),
+        };
+        return self.startFollowUp(context, arena, parent.agentId(), number, prompt);
     }
 
     fn checkJobSlot(self: *Core, arena: std.mem.Allocator, caller_id: []const u8, reuse_id: ?u32) ?tools.Result {
@@ -7910,6 +7942,61 @@ test "a prompt to a running subagent waits in its queue and runs after its turn"
         .prompt_start => |started| try testing.expectEqualStrings("go", started.text),
         else => {},
     };
+}
+
+test "a prompt to an ended subagent runs it with its history and its parent gets the reply" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sessions");
+    const sessions_dir = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
+    defer sessions_dir.close(testing.io);
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.session_id = "20260102T030405-0123abcd";
+    options.session_dir = sessions_dir;
+    options.jobs = &jobs;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"started"}, .prompt = "go" },
+        .{ .text = &.{"first"}, .prompt = "p" },
+        .{ .text = &.{"noted"}, .prompt = "go" },
+        .{ .text = &.{"second"}, .prompt = "p" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.log.waitForRunEnds(2);
+
+    const id = try arena.print("{s}/1", .{harness.core.id});
+    const prompt: Request.Method = .{ .submit = .{
+        .agent = try testing.allocator.dupe(u8, id),
+        .text = try testing.allocator.dupe(u8, "again"),
+    } };
+    try testing.expectEqual(.ok, try harness.roundTrip(prompt));
+    try harness.log.waitForRunEnds(3);
+
+    const sub_messages = harness.script.answered(4).?.messages;
+    try testing.expectEqualStrings("first", sub_messages[sub_messages.len - 2].assistant.text);
+    try testing.expectEqualStrings("again", sub_messages[sub_messages.len - 1].user);
+    const root_messages = harness.script.answered(5).?.messages;
+    try testing.expectEqualStrings(
+        "agent 1 ended with this reply:\n\nsecond",
+        root_messages[root_messages.len - 1].event.text,
+    );
 }
 
 test "a subscriber to a subagent gets the subagent's status and selection" {

@@ -164,7 +164,7 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
         },
         .run => |run_event| self.forward(run_event, out),
         .child_started => {
-            assert(self.state != .ended);
+            if (self.state == .ended) self.state = .idle;
             self.children += 1;
         },
         .child_ended => {

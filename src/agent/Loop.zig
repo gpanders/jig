@@ -1046,6 +1046,13 @@ pub fn main(core: *Core, root: *Session) void {
             .delivered => self.deliveries -= 1,
             .root_moved => self.sendSession(),
             .worked => self.workers.ended(),
+            .prompted => |prompted| {
+                self.workers.ended();
+                if (prompted.failure) |failure| {
+                    defer core.gpa.free(failure);
+                    self.failMessage(prompted.reply, .refused, failure);
+                } else self.answer(prompted.reply, .submit);
+            },
             .stale => |serial| self.resync(serial),
             .marked => |serial| if (self.restarting == serial) {
                 self.restarting = null;
@@ -1795,10 +1802,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         },
         .submit => |prompt| {
             defer self.core.gpa.free(prompt.agent);
-            const agent = self.agentWith(prompt.agent) orelse {
-                self.core.gpa.free(prompt.text);
-                return self.fail(reply, .unknown_agent);
-            };
+            const agent = self.agentWith(prompt.agent) orelse return self.promptEnded(reply, prompt.agent, prompt.text);
             self.submit(reply, agent, prompt.text, prompt.interrupt);
         },
         .interrupt => |id| {
@@ -3253,13 +3257,47 @@ fn replayEnded(self: *Loop, reply: Reply, id: []const u8) void {
 fn endedAgentText(self: *Loop, arena: Allocator, id: []const u8) ?[]const u8 {
     const core = self.core;
     const dir = core.session_dir orelse return null;
+    const number = self.subagentNumber(id) orelse return null;
+    const path = arena.print("{s}/agents/{d}.jsonl", .{ core.id, number }) catch return null;
+    return dir.readFileAlloc(self.core.io, path, arena, .limited(1 << 30)) catch null;
+}
+
+/// The number of the subagent `id` of this tree. Null when `id` names
+/// none.
+fn subagentNumber(self: *Loop, id: []const u8) ?u32 {
+    const core = self.core;
     if (!std.mem.startsWith(u8, id, core.id)) return null;
     const rest = id[core.id.len..];
     if (rest.len < 2 or rest[0] != '/') return null;
     const number = std.fmt.parseInt(u32, rest[1..], 10) catch return null;
     if (number == 0) return null;
-    const path = arena.print("{s}/agents/{d}.jsonl", .{ core.id, number }) catch return null;
-    return dir.readFileAlloc(self.core.io, path, arena, .limited(1 << 30)) catch null;
+    return number;
+}
+
+/// Runs the ended subagent `id` again with `prompt`, which it then owns.
+fn promptEnded(self: *Loop, reply: Reply, id: []const u8, prompt: []const u8) void {
+    const core = self.core;
+    const number = self.subagentNumber(id) orelse {
+        core.gpa.free(prompt);
+        return self.fail(reply, .unknown_agent);
+    };
+    if (self.stopping) {
+        core.gpa.free(prompt);
+        return self.fail(reply, .refused);
+    }
+    self.workers.start(core.io, workPromptEnded, .{ core, reply, number, prompt }) catch {
+        core.gpa.free(prompt);
+        return self.fail(reply, .busy);
+    };
+}
+
+fn workPromptEnded(core: *Core, reply: Reply, number: u32, prompt: []const u8) void {
+    defer core.gpa.free(prompt);
+    var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
+    defer arena_state.deinit();
+    const result = core.promptEnded(arena_state.allocator(), number, prompt);
+    const failure = if (result.is_error) core.gpa.dupe(u8, result.text) catch null else null;
+    core.events.putUncancelable(core.io, .{ .prompted = .{ .reply = reply, .failure = failure } }) catch unreachable;
 }
 
 fn sendNotice(self: *Loop, kind: Notice.Kind, text: []const u8) void {
