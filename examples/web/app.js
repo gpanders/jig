@@ -12,6 +12,11 @@ const pending = new Map();
 
 let session = null;
 let sessionTitle = "";
+let agents = new Map();
+let viewing = null;
+let viewingTitle = "";
+let agentsOpen = true;
+let sessionList = [];
 let models = [];
 let selection = { model: "", level: null };
 let usage = null;
@@ -675,7 +680,7 @@ function toolStart(start) {
     button.title = action.description || action.name;
     button.onclick = (event) => {
       event.preventDefault();
-      request("run_action", { agent: session?.id ?? "", name: action.name });
+      request("run_action", { agent: viewed(), name: action.name });
     };
     tool.actions.append(button);
   }
@@ -891,11 +896,19 @@ function cwdBase(cwd) {
   return slash >= 0 ? trimmed.slice(slash + 1) : trimmed;
 }
 
+function viewedTitle() {
+  if (!viewing) return sessionTitle;
+  const agent = viewedAgent();
+  if (agent) viewingTitle = agent.title || agent.name;
+  return viewingTitle;
+}
+
 function renderTitle() {
   const button = $("title");
-  button.textContent = sessionTitle || "Untitled";
-  button.classList.toggle("untitled", !sessionTitle);
-  const label = sessionTitle || cwdBase(session?.cwd ?? "");
+  const title = viewedTitle();
+  button.textContent = title || "Untitled";
+  button.classList.toggle("untitled", !title);
+  const label = title || cwdBase(session?.cwd ?? "");
   document.title = label ? `${label} · jig` : "jig";
 }
 
@@ -1007,8 +1020,8 @@ function renderStatus(status) {
 }
 
 function renderSend() {
-  const stop = running && !$("prompt").value.trim();
   const button = $("send");
+  const stop = running && !$("prompt").value.trim();
   button.replaceChildren();
   button.insertAdjacentHTML("afterbegin", stop
     ? '<svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1" fill="currentColor"/></svg>'
@@ -1021,7 +1034,7 @@ function renderActions(list) {
   $("actions").replaceChildren(...list.map((action) => {
     const button = el("button", "", action.label);
     button.title = action.description || action.name;
-    button.onclick = () => request("run_action", { agent: session?.id ?? "", name: action.name });
+    button.onclick = () => request("run_action", { agent: viewed(), name: action.name });
     return button;
   }));
 }
@@ -1100,7 +1113,38 @@ function sessionGroup(ms) {
   return "Earlier";
 }
 
+function agentRows(nodes) {
+  const children = new Map();
+  for (const agent of agents.values()) {
+    if (!agent.parent) continue;
+    const parent = rootId(agent.parent);
+    if (!children.has(parent)) children.set(parent, []);
+    children.get(parent).push(agent);
+  }
+  const add = (parent, depth) => {
+    for (const agent of children.get(parent) ?? []) {
+      const button = el("button", agent.id === viewing ? "session agent current" : "session agent");
+      button.type = "button";
+      button.style.paddingLeft = `${8 + 16 * depth}px`;
+      button.title = agent.id;
+      const dot = el("span", "live");
+      dot.title = "Running";
+      const text = el("span", "text");
+      text.append(el("span", "name", agent.title || agent.name));
+      button.append(dot, text);
+      button.onclick = () => {
+        view(agent.id);
+        if (narrowQuery.matches) showSidebar(false);
+      };
+      nodes.push(button);
+      add(rootId(agent.id), depth + 1);
+    }
+  };
+  add(session.id, 1);
+}
+
 function showSessions(list) {
+  sessionList = list;
   const nodes = [];
   let heading = null;
   for (const entry of list) {
@@ -1110,8 +1154,19 @@ function showSessions(list) {
       nodes.push(el("div", "session-group", group));
     }
     const current = session?.id && entry.id === session.id;
-    const button = el("button", current ? "session current" : "session");
+    const nested = current && [...agents.values()].some((agent) => agent.parent);
+    const button = el("button", current && !viewing ? "session current" : "session");
     button.type = "button";
+    if (nested) {
+      const twisty = el("span", agentsOpen ? "twisty open" : "twisty", "›");
+      twisty.title = agentsOpen ? "Hide subagents" : "Show subagents";
+      twisty.onclick = (event) => {
+        event.stopPropagation();
+        agentsOpen = !agentsOpen;
+        showSessions(sessionList);
+      };
+      button.append(twisty);
+    }
     if (entry.live) {
       const dot = el("span", "live");
       dot.title = `Live: ${entry.live}`;
@@ -1127,10 +1182,12 @@ function showSessions(list) {
         note("err", "cannot open session: it is held by an older jig");
         return;
       }
-      if (!current) openSession(entry.id);
+      if (current) view(null);
+      else openSession(entry.id);
       if (narrowQuery.matches) showSidebar(false);
     };
     nodes.push(button);
+    if (nested && agentsOpen) agentRows(nodes);
   }
   $("session-list").replaceChildren(...nodes);
 }
@@ -1151,7 +1208,13 @@ function handle(message) {
   const params = message.params;
   switch (message.method) {
     case "resync": clearTranscript(); clearJobs(); break;
-    case "subscription_end": clearTranscript(); subscribe(); break;
+    case "subscription_end":
+      if (viewing && params === viewing) renderView();
+      else if (!viewing && rootId(params) === session?.id) {
+        clearTranscript();
+        subscribe();
+      }
+      break;
     case "replay_start": break;
     case "replay_end":
       for (const job of jobs.values()) applyJobToTool(job);
@@ -1200,7 +1263,7 @@ function handle(message) {
     }
     case "session": session = { ...session, ...params }; renderHeader(); listSessions(); break;
     case "selection":
-      if (params.agent !== (session?.id ?? "")) break;
+      if (rootId(params.agent) !== rootId(viewed())) break;
       selection = params;
       renderHeader();
       break;
@@ -1210,13 +1273,18 @@ function handle(message) {
     case "status": renderStatus(params); break;
     case "dialog_open": openDialog(params); break;
     case "dialog_close": closeDialog(params); break;
-    case "agent_start": case "agent_end": break;
+    case "agent_start":
     case "agent_update":
+      agents.set(params.id, params);
       if (!params.parent) {
         sessionTitle = params.title ?? "";
-        renderTitle();
         listSessions();
       }
+      renderView();
+      break;
+    case "agent_end":
+      agents.delete(params);
+      renderView();
       break;
     case "job_start":
       jobs.set(params.id, { ...params });
@@ -1247,7 +1315,39 @@ function handle(message) {
 }
 
 function subscribe() {
-  request("subscribe", session.id ?? "");
+  request("subscribe", viewed());
+}
+
+function rootId(id) {
+  return id.endsWith("/0") ? id.slice(0, -2) : id;
+}
+
+function viewed() {
+  return viewing ?? session?.id ?? "";
+}
+
+function view(id) {
+  const next = id && rootId(id) !== session?.id ? id : null;
+  if (next === viewing) return;
+  viewing = next;
+  clearTranscript();
+  subscribe();
+  renderView();
+}
+
+function viewedAgent() {
+  return viewing ? agents.get(viewing) : null;
+}
+
+function renderView() {
+  const agent = viewedAgent();
+  const crumb = $("crumb");
+  crumb.hidden = !viewing;
+  crumb.textContent = sessionTitle || "Untitled";
+  $("prompt").placeholder = !viewing || agent ? "Message jig" : "This agent ended";
+  renderTitle();
+  renderSend();
+  showSessions(sessionList);
 }
 
 function attach() {
@@ -1285,6 +1385,8 @@ function attach() {
     setTools(options.tools);
     setTimestamps(options.timestamps);
     session = result.session;
+    agents = new Map((result.agents ?? []).map((agent) => [agent.id, agent]));
+    if (viewing && !agents.has(viewing)) viewing = null;
     const root = (result.agents ?? []).find((a) => !a.parent);
     sessionTitle = root?.title ?? "";
     models = session.models;
@@ -1300,6 +1402,7 @@ function attach() {
     for (const dialog of result.dialogs ?? []) handle({ method: "dialog_open", params: dialog });
     for (const prompt of result.queue ?? []) handle({ method: "queued_prompt", params: prompt });
     renderQueue();
+    renderView();
     listSessions();
     subscribe();
   });
@@ -1333,6 +1436,7 @@ async function openSession(id) {
 function connect(id) {
   if (events) events.close();
   pending.clear();
+  if (id !== session?.id) viewing = null;
   const params = new URLSearchParams({ token, session: id });
   const source = new EventSource(`/events?${params}`);
   events = source;
@@ -1368,10 +1472,10 @@ function fitPrompt() {
 function send(interrupt) {
   const text = $("prompt").value;
   if (!text.trim()) {
-    if (interrupt && queued.length > 0) request("run_action", { agent: session?.id ?? "", name: "send_now" });
+    if (interrupt && queued.length > 0) request("run_action", { agent: viewed(), name: "send_now" });
     return;
   }
-  const params = { agent: session?.id ?? "", text };
+  const params = { agent: viewed(), text };
   if (interrupt) params.interrupt = true;
   request("submit", params);
   $("prompt").value = "";
@@ -1385,12 +1489,12 @@ $("prompt").addEventListener("keydown", (event) => {
 });
 $("prompt").addEventListener("input", fitPrompt);
 $("send").onclick = () => {
-  if (running && !$("prompt").value.trim()) request("interrupt", session?.id ?? "");
+  if (running && !$("prompt").value.trim()) request("interrupt", viewed());
   else send(false);
   $("prompt").focus();
 };
-$("model").onchange = (event) => request("set_model", { agent: session.id ?? "", model: event.target.value });
-$("level").onchange = (event) => request("set_thinking", { agent: session.id ?? "", level: event.target.value });
+$("model").onchange = (event) => request("set_model", { agent: viewed(), model: event.target.value });
+$("level").onchange = (event) => request("set_thinking", { agent: viewed(), level: event.target.value });
 $("settings-button").onclick = (event) => {
   event.stopPropagation();
   $("settings").hidden = !$("settings").hidden;
@@ -1448,7 +1552,7 @@ $("title").onclick = () => {
   const input = $("title-input");
   $("title").hidden = true;
   input.hidden = false;
-  input.value = sessionTitle;
+  input.value = viewedTitle();
   input.focus();
   input.select();
 };
@@ -1460,11 +1564,12 @@ $("title-input").addEventListener("keydown", (event) => {
     event.preventDefault();
     const title = $("title-input").value.trim();
     closeTitleInput();
-    request("set_title", { agent: session?.id ?? "", title });
+    request("set_title", { agent: viewed(), title });
   }
 });
 $("title-input").addEventListener("blur", closeTitleInput);
 
+$("crumb").onclick = () => view(null);
 $("restart").onclick = () => {
   $("settings").hidden = true;
   request("restart");
