@@ -18,9 +18,9 @@ steps:
       apt install -y mise
       mise install
   - name: Check
-    command: mise run check
+    command: mise run lint && mise run test-tsan
   - name: Check (single core)
-    command: mise run test -Dsingle-cpu
+    command: mise run test -Dsingle-cpu -Dtsan
 runs_on: standard-3
 treadle:
   cloudflare:

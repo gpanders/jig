@@ -10,6 +10,7 @@ pub fn build(b: *std.Build) void {
     ) orelse &.{};
     const trace = b.option(bool, "trace", "Emit signposts for Instruments (macOS)") orelse false;
     const single_cpu = b.option(bool, "single-cpu", "Run the tests on one CPU (Linux)") orelse false;
+    const tsan = b.option(bool, "tsan", "Build tests with ThreadSanitizer") orelse false;
 
     const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
     const root_module = b.createModule(.{
@@ -23,6 +24,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
+        .sanitize_thread = tsan,
         .imports = &.{.{ .name = "vaxis", .module = vaxis.module("vaxis") }},
     });
 

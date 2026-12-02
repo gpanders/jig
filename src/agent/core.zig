@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const std = @import("std");
 
 const provider = @import("../provider.zig");
@@ -2334,6 +2335,7 @@ const Doorbell = struct {
 
     fn ring(self: *Doorbell, io: std.Io) void {
         _ = self.rung.fetchAdd(1, .release);
+        if (builtin.is_test) std.Thread.yield() catch {}; // ziglint-ignore: Z026
         io.futexWake(u32, &self.rung.raw, 1);
     }
 

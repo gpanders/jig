@@ -40,6 +40,7 @@ mise run check
 ## Testing
 
 - Iterate with `mise run test-unit`. Optionally specify a test filter with `-Dtest-filter="<text>"`.
+- Run `mise run test-tsan` before pushing to check for data races and cross-task lifetime bugs under ThreadSanitizer.
 - Use `testing.builtJig` in any test that spawns the installed `jig` executable so `test-unit` skips it cleanly and `build.zig` does not block test compilation on installing `jig`.
 - Use `testing.TempDir` (`src/testing.zig`) instead of `std.testing.tmpDir` in tests that spawn `jig` or bind Unix sockets, so paths stay under macOS's 104-byte `sun_path` limit in nested workspaces.
 - On Linux, `zig build test -Dsingle-cpu` runs the tests on one CPU. One CPU changes the order in which tasks run and exposes races that more CPUs hide.
@@ -58,6 +59,7 @@ mise run check
 - Do not let the owner block on its own queue or on a task that needs the owner to make progress.
 - Complete each accepted request exactly once by ID. Fail pending requests when the connection closes.
 - On shutdown, stop accepting new work and cancel pending waits. Keep the tasks that settle those waits running until the callers finish. Join callers before freeing state they can access.
+- When passing a pointer to a local stack variable to another task, use a `defer` in the same scope to either join that task (`await`/`cancel`) or acquire and release the mutex the task holds while accessing it. Allocate on the heap with explicit ownership when the task can outlive the scope.
 - Prefer `std.Io.Event` over sleep-polling, and wake waiters on EOF or early exit. When a wrapper shell starts a background child whose pipe you read, close that descriptor in the wrapper (`exec >&-`) so an early child exit delivers EOF immediately.
 
 ## Docs

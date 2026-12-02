@@ -1,5 +1,6 @@
 //! A one-shot signal. Once set, it stays set and wakes every waiter and listener.
 
+const builtin = @import("builtin");
 const std = @import("std");
 
 const Latch = @This();
@@ -7,6 +8,18 @@ const Latch = @This();
 event: std.Io.Event = .unset,
 lock: std.Io.Mutex = .init,
 listeners: std.DoublyLinkedList = .{},
+owner_addr: if (builtin.mode == .debug) ?usize else void = if (builtin.mode == .debug) null else {},
+
+fn checkAddress(self: *Latch) void {
+    if (comptime builtin.mode == .debug) {
+        const addr = @intFromPtr(self);
+        if (self.owner_addr) |expected| {
+            std.debug.assert(expected == addr);
+        } else {
+            self.owner_addr = addr;
+        }
+    }
+}
 
 /// Sets `event` when the signal is set.
 ///
@@ -28,6 +41,7 @@ pub fn listen(self: *const Latch, io: std.Io, listener: *Listener) void {
     const latch: *Latch = @constCast(self);
     latch.lock.lockUncancelable(io);
     defer latch.lock.unlock(io);
+    latch.checkAddress();
     latch.listeners.append(&listener.node);
     if (latch.event.isSet()) listener.event.set(io);
 }
@@ -36,14 +50,17 @@ pub fn unlisten(self: *const Latch, io: std.Io, listener: *Listener) void {
     const latch: *Latch = @constCast(self);
     latch.lock.lockUncancelable(io);
     defer latch.lock.unlock(io);
+    latch.checkAddress();
     latch.listeners.remove(&listener.node);
-    listener.node = .{};
+    listener.* = undefined;
 }
 
 pub fn set(self: *Latch, io: std.Io) void {
     self.lock.lockUncancelable(io);
     defer self.lock.unlock(io);
+    self.checkAddress();
     self.event.set(io);
+    if (builtin.is_test) std.Thread.yield() catch {}; // ziglint-ignore: Z026
     var next = self.listeners.first;
     while (next) |node| : (next = node.next) {
         const listener: *Listener = @fieldParentPtr("node", node);
@@ -57,6 +74,7 @@ pub fn isSet(self: *const Latch) bool {
 
 /// Clears the signal. Call only when nothing waits or listens on it.
 pub fn reset(self: *Latch) void {
+    self.checkAddress();
     std.debug.assert(self.listeners.first == null);
     self.event.reset();
 }
@@ -81,6 +99,7 @@ pub fn wait(self: *Latch, io: std.Io, timeout: std.Io.Timeout) bool {
         // Wait for `set` to finish notifying listeners and release `lock` before
         // returning so callers can safely destroy a stack-allocated latch.
         self.lock.lockUncancelable(io);
+        self.checkAddress();
         self.lock.unlock(io);
     }
     return set_now;
