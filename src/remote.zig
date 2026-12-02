@@ -840,7 +840,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     var socket_ui: SocketUi = .{ .core = link.core };
     const socket = try shims.Socket.listen(testing.allocator, io, dir, null, socket_ui.ui());
     defer socket.destroy();
-    const path = try Io.Dir.path.join(arena, &.{ dir, "core.sock" });
+    const path = try Io.Dir.path.join(arena, &.{ dir, shims.socket_name });
     const stream = try (try shims.unixAddress(path)).connect(io);
     defer stream.close(io);
     var in_buffer: [4096]u8 = undefined;

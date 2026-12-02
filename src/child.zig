@@ -22,6 +22,7 @@ pub const Child = struct {
     gpa: Allocator,
     io: Io,
     process: std.process.Child,
+    process_lock: Io.Mutex = .init,
     /// The client's end of the connection.
     connection: Io.File,
     stderr: ?Io.File,
@@ -130,6 +131,9 @@ pub const Child = struct {
         if (pid <= 0) {
             return;
         }
+        self.process_lock.lockUncancelable(self.io);
+        defer self.process_lock.unlock(self.io);
+        if (self.process.id != null) return;
         // std.process.Child.wait takes a process that is not a child for a
         // bug, and std cannot ask without a wait; use std once it can.
         if (std.c.waitpid(pid, null, std.c.W.NOHANG) == 0) {
@@ -234,8 +238,11 @@ pub const Child = struct {
     }
 
     fn reap(self: *Child) void {
-        if (self.process.id == null) return;
         const io = self.io;
+        self.process_lock.lockUncancelable(io);
+        const id = self.process.id;
+        self.process_lock.unlock(io);
+        if (id == null) return;
         const Done = union(enum) {
             exited: std.process.Child.WaitError!std.process.Child.Term,
             late: Io.Cancelable!void,
@@ -243,7 +250,6 @@ pub const Child = struct {
         var buffer: [2]Done = undefined;
         var select: Io.Select(Done) = .init(io, &buffer);
         // A canceled wait drops the id without reaping the child.
-        const id = self.process.id;
         select.concurrent(.exited, std.process.Child.wait, .{ &self.process, io }) catch {
             killNow(&self.process, io);
             return;
@@ -752,10 +758,22 @@ const SocketClient = struct {
     }
 };
 
-/// The path of the socket of the core with process id `pid`.
-fn socketOf(arena: Allocator, environ: *const std.process.Environ.Map, pid: std.process.Child.Id) ![]const u8 {
-    const parent = Io.Dir.path.dirname(try shims.rootPath(arena, testing.io, environ)).?;
-    return arena.print("{s}/{d}/core.sock", .{ parent, pid });
+/// The socket path of the core serving session `id`.
+fn socketOf(arena: Allocator, environ: *const std.process.Environ.Map, id: []const u8) ![]const u8 {
+    const root = try shims.rootPath(arena, testing.io, environ, id);
+    return Io.Dir.path.join(arena, &.{ root, shims.socket_name });
+}
+
+/// Polls until a live core appears under `environ`'s runtime parent and returns its socket path.
+fn waitForSocket(arena: Allocator, environ: *const std.process.Environ.Map) ![]const u8 {
+    const parent = try shims.runtimeParent(arena, testing.io, environ);
+    const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
+    while (true) {
+        const cores = try shims.liveCores(arena, testing.io, parent);
+        if (cores.len > 0) return cores[0].socket;
+        if (Io.Clock.awake.now(testing.io).compare(.gt, deadline)) return error.Timeout;
+        try Io.sleep(testing.io, .fromMilliseconds(10), .awake);
+    }
 }
 
 test "a second client finds a core by its session and gets its transcript through the core's socket" {
@@ -790,7 +808,7 @@ test "a second client finds a core by its session and gets its transcript throug
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     const id = try arena.dupe(u8, try rootId(&messages));
 
-    const parent = Io.Dir.path.dirname(try shims.rootPath(arena, io, &environ)).?;
+    const parent = try shims.runtimeParent(arena, io, &environ);
     var client: SocketClient = undefined;
     try client.init((try shims.liveSocket(arena, io, parent, id)).?, &watcher);
     defer client.deinit();
@@ -834,7 +852,7 @@ test "a core spawned with a client runs for a UI on its socket after that client
     const id = try arena.dupe(u8, try rootId(&messages));
 
     var client: SocketClient = undefined;
-    try client.init(try socketOf(arena, &environ, child.process.id.?), &watcher);
+    try client.init(try socketOf(arena, &environ, id), &watcher);
     var connected = true;
     defer if (connected) client.deinit();
     try client.send(.{ .attach = .{} });
@@ -888,7 +906,7 @@ test "Child.disconnect leaves a core running for another attached client" {
     const id = try arena.dupe(u8, try rootId(&messages));
 
     var client: SocketClient = undefined;
-    try client.init(try socketOf(arena, &environ, pid), &watcher);
+    try client.init(try socketOf(arena, &environ, id), &watcher);
     defer client.deinit();
     try client.send(.{ .attach = .{} });
     try watcher.waitFor(.response, 1);
@@ -945,7 +963,7 @@ test "the built jig serve runs without a client until a stop" {
         ending.sink(),
     );
     defer child.stop();
-    const path = try socketOf(arena, &environ, child.process.id.?);
+    const path = try waitForSocket(arena, &environ);
 
     {
         var client: SocketClient = undefined;
@@ -1120,9 +1138,12 @@ test "adopted core answers requests and stop reaps its PID" {
     child.claim(0);
     try testing.expectEqual(@as(?std.process.Child.Id, null), child.process.id);
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try messages.waitFor(.response, 1);
+    const sid = try rootId(&messages);
+    const root = try shims.rootPath(arena_state.allocator(), testing.io, &environ, sid);
+    const file_pid = shims.readPid(testing.io, root).?;
+    try testing.expectEqual(@as(u32, @intCast(pid)), file_pid);
 
-    child.claim(@intCast(pid));
+    child.claim(file_pid);
     claimed = true;
     stopped = true;
     child.stop();
@@ -1791,12 +1812,9 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     _ = try temp.write("jig/init.lua", "jig.sandbox = {}\n");
     const environ = try temp.tmp.env(arena);
     const rt = environ.get("TMPDIR").?;
-    const runtime_name = if (builtin.os.tag.isDarwin())
-        try arena.print("jig-{d}", .{std.c.getuid()})
-    else
-        "jig";
-    const live = try arena.print("{s}/{s}/{d}", .{ rt, runtime_name, std.c.getpid() });
+    const live = try arena.print("{s}/jig/ui-{d}", .{ rt, std.c.getpid() });
     try Io.Dir.cwd().createDirPath(io, live);
+    try shims.writePid(io, live, std.c.getpid());
     const sibling = try Io.Dir.path.join(arena, &.{ live, "live" });
     try Io.Dir.cwd().writeFile(io, .{ .sub_path = sibling, .data = "another live core" });
 
@@ -1817,18 +1835,16 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     defer child.stop();
     const core = child.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try messages.waitFor(.response, 1);
+    const sid = try arena.dupe(u8, try rootId(&messages));
 
-    const root = try arena.print("{s}/{s}/{d}", .{ rt, runtime_name, child.process.id.? });
+    const root = try arena.print("{s}/jig/{s}", .{ rt, sid });
     const launcher = try Io.Dir.path.join(arena, &.{ root, sandbox.launcher_name });
-    const socket = try Io.Dir.path.join(arena, &.{ root, "core.sock" });
+    const socket = try Io.Dir.path.join(arena, &.{ root, shims.socket_name });
     const marker = try Io.Dir.path.join(arena, &.{ root, "old-runtime" });
     const signed = try dir.statFile(io, launcher, .{});
     try testing.expect(signed.inode != (try dir.statFile(io, "program", .{})).inode);
     try dir.access(io, socket, .{});
-    const session = try Io.Dir.path.join(arena, &.{ root, "session" });
-    var id_buffer: [64]u8 = undefined;
-    try testing.expectEqualStrings(try rootId(&messages), try dir.readFile(io, session, &id_buffer));
+    try testing.expectEqual(@as(?u32, @intCast(child.process.id.?)), shims.readPid(io, root));
 
     try dir.rename("program", dir, "old-program", io);
     try expectSigned(arena, launcher);
@@ -1846,9 +1862,15 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     // The new core answers the attach once it is ready.
     try testing.expect(core.send(.{ .id = 2, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 3);
+    const sid2 = try arena.dupe(
+        u8,
+        messages.events.items[messages.events.items.len - 1].response.outcome.result.attach.session.id,
+    );
+    const root2 = try arena.print("{s}/jig/{s}", .{ rt, sid2 });
+    const launcher2 = try Io.Dir.path.join(arena, &.{ root2, sandbox.launcher_name });
     try testing.expectError(error.FileNotFound, dir.access(io, marker, .{}));
-    try testing.expect((try dir.statFile(io, launcher, .{})).inode != signed.inode);
-    try expectSigned(arena, launcher);
+    try testing.expect((try dir.statFile(io, launcher2, .{})).inode != signed.inode);
+    try expectSigned(arena, launcher2);
 
     _ = try temp.write("jig/init.lua", "jig.sandbox = nil\n");
     try testing.expect(core.send(.{ .id = 3, .method = .restart }));
@@ -1859,8 +1881,16 @@ test "the built jig pins the signed launcher without shims and replaces it on re
     );
     try testing.expect(core.send(.{ .id = 4, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 5);
-    try testing.expectError(error.FileNotFound, dir.access(io, launcher, .{}));
-    try dir.access(io, socket, .{});
+    const sid3 = try arena.dupe(
+        u8,
+        messages.events.items[messages.events.items.len - 1].response.outcome.result.attach.session.id,
+    );
+    const root3 = try arena.print("{s}/jig/{s}", .{ rt, sid3 });
+    const launcher3 = try Io.Dir.path.join(arena, &.{ root3, sandbox.launcher_name });
+    const socket3 = try Io.Dir.path.join(arena, &.{ root3, shims.socket_name });
+    try testing.expectError(error.FileNotFound, dir.access(io, launcher3, .{}));
+    try dir.access(io, socket3, .{});
+    try testing.expectEqual(@as(?u32, @intCast(child.process.id.?)), shims.readPid(io, root3));
     try dir.access(io, sibling, .{});
 }
 
@@ -1874,10 +1904,7 @@ test "the built jig refuses to start a sandbox without a pinned launcher" {
     const exe = try builtJig();
     defer testing.allocator.free(exe);
     _ = try temp.write("jig/init.lua", "jig.sandbox = {}\n");
-    const blocked = if (builtin.os.tag.isDarwin())
-        try arena.print("rt/jig-{d}", .{std.c.getuid()})
-    else
-        "rt/jig";
+    const blocked = "rt/jig";
     _ = try temp.write(blocked, "cannot create the runtime directory here");
     const environ = try temp.tmp.env(arena);
     const result = try std.process.run(arena, io, .{
@@ -1941,7 +1968,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
         \\ {2s} {0s}/direct_mkdir; echo direct_mkdir=$?;
         \\ printf x | tee {0s}/guarded/b > /dev/null; echo tee=$?;
         \\ echo '{{"id":1,"method":"interrupt","params":""}}' |
-        \\ nc -U "$(dirname "$(dirname "$(command -v touch)")")/core.sock";
+        \\ nc -U "$(dirname "$(dirname "$(command -v touch)")")/sock";
         \\ echo nc=$?
     , .{ work, touch_path, mkdir_path });
     try subscribeRoot(core, &messages);
@@ -1972,10 +1999,8 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
     // The socket of the core is next to the shims, and no sandboxed process reaches it.
     try testing.expect(std.mem.find(u8, output, "nc=0") == null);
     try testing.expect(std.mem.find(u8, output, "nc=1") != null);
-    const runtime = try arena.print(
-        "{s}/jig-{d}/{d}",
-        .{ environ.get("TMPDIR").?, std.c.getuid(), child.process.id.? },
-    );
+    const sid = try arena.dupe(u8, try rootId(&messages));
+    const runtime = try arena.print("{s}/jig/{s}", .{ environ.get("TMPDIR").?, sid });
     try expectSigned(arena, try Io.Dir.path.join(arena, &.{ runtime, sandbox.launcher_name }));
     try expectSigned(arena, try Io.Dir.path.join(arena, &.{ runtime, "bin/touch" }));
 }

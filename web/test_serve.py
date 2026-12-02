@@ -257,5 +257,32 @@ class JournalSummaryTest(unittest.TestCase):
             self.assertEqual("", cleared["title"])
 
 
+class RuntimeParentTest(unittest.TestCase):
+    def test_runtime_parent_matches_platform_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            old_tmp = os.environ.get("TMPDIR")
+            old_xdg = os.environ.get("XDG_RUNTIME_DIR")
+            try:
+                if sys.platform == "darwin":
+                    os.environ["TMPDIR"] = tmp
+                    self.assertEqual(os.path.join(os.path.realpath(tmp), "jig"), serve._runtime_parent())
+                    os.environ["TMPDIR"] = "/tmp"
+                    self.assertEqual(f"/private/tmp/jig-{os.getuid()}", serve._runtime_parent())
+                else:
+                    os.environ["XDG_RUNTIME_DIR"] = tmp
+                    self.assertEqual(os.path.join(tmp, "jig"), serve._runtime_parent())
+                    os.environ.pop("XDG_RUNTIME_DIR", None)
+                    self.assertEqual(f"/tmp/jig-{os.getuid()}", serve._runtime_parent())
+            finally:
+                if old_tmp is None:
+                    os.environ.pop("TMPDIR", None)
+                else:
+                    os.environ["TMPDIR"] = old_tmp
+                if old_xdg is None:
+                    os.environ.pop("XDG_RUNTIME_DIR", None)
+                else:
+                    os.environ["XDG_RUNTIME_DIR"] = old_xdg
+
+
 if __name__ == "__main__":
     unittest.main()

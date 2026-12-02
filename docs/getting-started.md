@@ -41,7 +41,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 | `jig serve [options]` | Run only the core. UIs attach through its socket. The core runs until a UI sends `stop`. |
 | `jig serve --stdio [options]` | Run only the core, with a client on standard input and output. The core ends once that client and every UI on its socket disconnected. |
 | `jig --log-file <path>` | Write the core's standard error (including structured logs and panics) to `<path>`. Set `JIG_LOG` to `off`, `err`, `warn`, `info`, or `debug` to override the log level (defaults to `info` with a log file, `off` without). |
-| `jig attach fd://<n>[?pid=<p>] [options]` | Attach the TUI to a core on socket file descriptor `<n>` (`>= 3`). With `?pid=<p>`, the TUI collects the exit status of core process `<p>`, a child of the TUI's process. Additional options apply if the TUI starts a replacement core. |
+| `jig attach fd://<n> [options]` | Attach the TUI to a core on socket file descriptor `<n>` (`>= 3`). When the core is a child of the TUI's process, the TUI reads its `pid` file after attaching so it can collect its exit status. Additional options apply if the TUI starts a replacement core. |
 | `jig attach unix://<path> [options]` | Attach the TUI to the core that listens on the socket at the absolute path `<path>`. |
 | `jig auth login <provider\|mcp:server>` | Store a provider API key and the values its URL and headers use, or run OAuth 2.1 login for an MCP server. |
 | `jig auth logout <provider\|mcp:server>` | Remove stored credentials for a provider or MCP server. |
@@ -59,12 +59,12 @@ Changing directories with the `cd` tool moves the root agent inside its current 
 
 Press `ctrl+shift+r` while Jig is idle to restart it. Both the TUI and the active core restart from the binary on disk, reloading `init.lua`. Restarting preserves a saved session. A session started with `--no-session` is lost on restart, along with any unsent text in the editor.
 
-Each core listens on a socket in a private runtime directory:
+Each core listens on a socket in a private runtime directory keyed by its session id:
 
-- On Linux: `$XDG_RUNTIME_DIR/jig/<pid>/core.sock`, or `/tmp/jig-<uid>/<pid>/core.sock` without `XDG_RUNTIME_DIR`.
-- On macOS: `$TMPDIR/jig-<uid>/<pid>/core.sock`.
+- On Linux: `$XDG_RUNTIME_DIR/jig/<session-id>/sock`, or `/tmp/jig-<uid>/<session-id>/sock` without `XDG_RUNTIME_DIR`.
+- On macOS: `$TMPDIR/jig/<session-id>/sock` (or `$TMPDIR/jig-<uid>/<session-id>/sock` if `TMPDIR` resolves to `/tmp`).
 
-The `session` file next to the socket holds the core's session id. Multiple UIs can connect to the same core through the socket. Commands in the sandbox cannot reach the socket.
+The `pid` file next to the socket holds the core's process id. Multiple UIs can connect to the same core through the socket. Commands in the sandbox cannot reach the socket.
 
 Clients interact with a core through `attach` and `subscribe`:
 

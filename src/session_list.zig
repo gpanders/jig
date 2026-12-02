@@ -342,13 +342,11 @@ test "list merges saved sessions, live unrecorded cores, and older-core locks" {
     defer j2.close();
 
     // Start a real live unrecorded core on a runtime socket under `runtime_parent`.
-    const pid = std.c.getpid();
-    const live_dir = try arena.print("{s}/{d}", .{ runtime_parent, pid });
-    try Io.Dir.cwd().createDirPath(io, live_dir);
-    const sock_path = try Io.Dir.path.join(arena, &.{ live_dir, shims.socket_name });
     const live_id = "20260101T000003-00000003";
-    const session_file = try Io.Dir.path.join(arena, &.{ live_dir, shims.session_name });
-    try Io.Dir.cwd().writeFile(io, .{ .sub_path = session_file, .data = live_id });
+    const live_dir = try Io.Dir.path.join(arena, &.{ runtime_parent, live_id });
+    try Io.Dir.cwd().createDirPath(io, live_dir);
+    try shims.writePid(io, live_dir, std.c.getpid());
+    const sock_path = try Io.Dir.path.join(arena, &.{ live_dir, shims.socket_name });
 
     var builder: Registry.Builder = try .init(arena);
     const registry = builder.registry();

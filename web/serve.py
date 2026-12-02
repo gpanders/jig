@@ -288,8 +288,15 @@ def _sessions_root():
 
 
 def _runtime_parent():
-    base = os.environ.get("XDG_RUNTIME_DIR") or os.environ.get("TMPDIR") or "/tmp"
-    return os.path.join(base.rstrip("/") or "/", f"jig-{os.getuid()}")
+    if sys.platform == "darwin":
+        base = os.environ.get("TMPDIR") or "/tmp"
+        real = os.path.realpath(base)
+        name = f"jig-{os.getuid()}" if real in ("/tmp", "/private/tmp") else "jig"
+        return os.path.join(real, name)
+    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    if xdg:
+        return os.path.join(xdg.rstrip("/") or "/", "jig")
+    return os.path.join("/tmp", f"jig-{os.getuid()}")
 
 
 def _format_preview(text):
@@ -398,7 +405,7 @@ def list_sessions(show_all=False, cwd=""):
             for sub in os.scandir(parent):
                 if not sub.is_dir():
                     continue
-                sock_path = os.path.join(sub.path, "core.sock")
+                sock_path = os.path.join(sub.path, "sock")
                 if not os.path.exists(sock_path):
                     continue
                 info = _probe_socket(sock_path)

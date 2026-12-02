@@ -4813,7 +4813,7 @@ test "resume session picker shows live status, rejects older-core locks, and swi
                     .title = try gpa.dupe(u8, "Fix login flow"),
                     .preview = try gpa.dupe(u8, "live task"),
                     .locked = true,
-                    .socket = try gpa.dupe(u8, "/tmp/live/core.sock"),
+                    .socket = try gpa.dupe(u8, "/tmp/live/sock"),
                     .live = .running,
                 };
                 items[1] = .{

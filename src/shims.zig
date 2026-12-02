@@ -17,8 +17,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const net = Io.net;
 
-pub const socket_name = "core.sock";
-pub const session_name = "session";
+pub const socket_name = "sock";
+pub const pid_name = "pid";
 
 /// A Unix socket address for `path`, checking the platform's `sun_path` limit
 /// so macOS returns `error.NameTooLong` instead of panicking in `std.Io`.
@@ -77,43 +77,74 @@ pub const Runtime = struct {
     root: []const u8,
     launcher: ?[:0]const u8 = null,
 
-    /// Makes the runtime directory. Pins `program` as the launcher when
-    /// it is set.
+    /// Makes the runtime directory for session `id` and writes the `pid` file.
+    /// Pins `program` as the launcher when set.
     pub fn create(
         gpa: Allocator,
         arena: Allocator,
         io: Io,
         env: *const std.process.Environ.Map,
+        id: []const u8,
         program: ?[]const u8,
     ) !Runtime {
-        const root = try rootPath(arena, io, env);
-        const parent = Io.Dir.path.dirname(root).?;
+        if (!isSafeName(id)) return error.InvalidName;
+        const parent = try runtimeParent(arena, io, env);
         try ensurePrivateParent(io, parent);
         removeStale(gpa, io, parent);
+        const root = try Io.Dir.path.join(arena, &.{ parent, id });
+        const sock = try Io.Dir.path.join(arena, &.{ root, socket_name });
+        if (socketAccepts(io, sock)) return error.AddressInUse;
         try Io.Dir.cwd().deleteTree(io, root);
         try Io.Dir.cwd().createDir(io, root, .fromMode(0o700));
         errdefer removeRoot(io, root);
+        try writePid(io, root, std.c.getpid());
         const path = program orelse return .{ .root = root };
         const launcher = try arena.printSentinel("{s}/{s}", .{ root, sandbox.launcher_name }, 0);
         try clone(gpa, io, path, launcher);
         return .{ .root = root, .launcher = launcher };
     }
-
-    /// Writes the id of the core's session to the `session` file, which
-    /// UIs read to find the core.
-    pub fn writeSession(self: Runtime, io: Io, id: []const u8) !void {
-        var buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const temp = try std.mem.print(&buffer, "{s}/{s}.new", .{ self.root, session_name });
-        try Io.Dir.cwd().writeFile(io, .{
-            .sub_path = temp,
-            .data = id,
-            .flags = .{ .permissions = .fromMode(0o600) },
-        });
-        var final_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const final = try std.mem.print(&final_buffer, "{s}/{s}", .{ self.root, session_name });
-        try Io.Dir.rename(.cwd(), temp, .cwd(), final, io);
-    }
 };
+
+/// Atomically writes `pid` to `<root>/pid` with mode 0600.
+pub fn writePid(io: Io, root: []const u8, pid: std.posix.pid_t) !void {
+    var data_buf: [32]u8 = undefined;
+    const data = try std.mem.print(&data_buf, "{d}", .{pid});
+    var temp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const temp = try std.mem.print(&temp_buf, "{s}/{s}.new", .{ root, pid_name });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = temp,
+        .data = data,
+        .flags = .{ .permissions = .fromMode(0o600) },
+    });
+    var final_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const final = try std.mem.print(&final_buf, "{s}/{s}", .{ root, pid_name });
+    try Io.Dir.rename(.cwd(), temp, .cwd(), final, io);
+}
+
+/// Reads the positive process ID from `<root>/pid`, or returns null if missing or invalid.
+pub fn readPid(io: Io, root: []const u8) ?u32 {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = std.mem.print(&path_buf, "{s}/{s}", .{ root, pid_name }) catch return null;
+    var data_buf: [32]u8 = undefined;
+    const raw = Io.Dir.cwd().readFile(io, path, &data_buf) catch return null;
+    const text = std.mem.trim(u8, raw, " \t\r\n");
+    const pid = std.fmt.parseInt(u32, text, 10) catch return null;
+    return if (pid == 0) null else pid;
+}
+
+/// Returns whether a listening server accepts a connection on Unix socket `path`.
+pub fn socketAccepts(io: Io, path: []const u8) bool {
+    const address = unixAddress(path) catch return false;
+    const stream = address.connect(io) catch return false;
+    stream.close(io);
+    return true;
+}
+
+fn isSafeName(name: []const u8) bool {
+    if (name.len == 0) return false;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+    return std.mem.findScalar(u8, name, '/') == null;
+}
 
 pub fn ensurePrivateParent(io: Io, parent: []const u8) !void {
     _ = try Io.Dir.cwd().createDirPathStatus(io, parent, .fromMode(0o700));
@@ -200,7 +231,7 @@ pub const Ui = struct {
     ) Io.Cancelable!void,
 };
 
-/// The core's socket, `core.sock` in the runtime directory. A client whose
+/// The core's socket, `sock` in the runtime directory. A client whose
 /// first request is `sandbox_run` is a shim. Any other client is a UI.
 pub const Socket = struct {
     gpa: Allocator,
@@ -320,10 +351,10 @@ fn readLine(arena: Allocator, reader: *Io.Reader) error{ TooLarge, Disconnected,
 extern "c" fn confstr(name: c_int, buffer: [*]u8, len: usize) usize;
 const darwin_user_temp_dir = 65537;
 
-/// Private runtime directory for this core (in `arena`): under
-/// `$XDG_RUNTIME_DIR` on Linux or `$TMPDIR` on macOS.
-pub fn rootPath(arena: Allocator, io: Io, env: *const std.process.Environ.Map) ![]const u8 {
-    const pid = std.c.getpid();
+/// Shared parent directory for all runtime directories (in `arena`):
+/// `$TMPDIR/jig` on macOS (or `jig-<uid>` under `/tmp`), and
+/// `$XDG_RUNTIME_DIR/jig` or `/tmp/jig-<uid>` on Linux.
+pub fn runtimeParent(arena: Allocator, io: Io, env: *const std.process.Environ.Map) ![]const u8 {
     if (builtin.os.tag.isDarwin()) {
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         const temp = if (env.get("TMPDIR")) |dir| if (dir.len > 0) dir else null else null;
@@ -334,12 +365,22 @@ pub fn rootPath(arena: Allocator, io: Io, env: *const std.process.Environ.Map) !
         };
         var real_buffer: [std.fs.max_path_bytes]u8 = undefined;
         const real = real_buffer[0..try Io.Dir.cwd().realPathFile(io, base, &real_buffer)];
-        return arena.print("{s}/jig-{d}/{d}", .{ real, std.c.getuid(), pid });
+        if (std.mem.eql(u8, real, "/tmp") or std.mem.eql(u8, real, "/private/tmp")) {
+            return arena.print("{s}/jig-{d}", .{ real, std.c.getuid() });
+        }
+        return arena.print("{s}/jig", .{real});
     }
     if (env.get("XDG_RUNTIME_DIR")) |dir| if (dir.len > 0) {
-        return arena.print("{s}/jig/{d}", .{ dir, pid });
+        return arena.print("{s}/jig", .{dir});
     };
-    return arena.print("/tmp/jig-{d}/{d}", .{ std.c.getuid(), pid });
+    return arena.print("/tmp/jig-{d}", .{std.c.getuid()});
+}
+
+/// Private runtime directory for session `id` (in `arena`).
+pub fn rootPath(arena: Allocator, io: Io, env: *const std.process.Environ.Map, id: []const u8) ![]const u8 {
+    if (!isSafeName(id)) return error.InvalidName;
+    const parent = try runtimeParent(arena, io, env);
+    return Io.Dir.path.join(arena, &.{ parent, id });
 }
 
 /// Evaluates per-command sandbox policies against base rules.
@@ -526,7 +567,7 @@ fn commandLine(arena: Allocator, request: Check) Allocator.Error![]const u8 {
     return line.items;
 }
 
-/// Removes runtime directories left behind by dead core processes.
+/// Removes runtime directories left behind by dead core or UI processes.
 pub fn removeStale(gpa: Allocator, io: Io, parent: []const u8) void {
     var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return;
     defer dir.close(io);
@@ -537,51 +578,81 @@ pub fn removeStale(gpa: Allocator, io: Io, parent: []const u8) void {
     }
     var entries = dir.iterate();
     while (entries.next(io) catch null) |entry| {
-        const pid = std.fmt.parseInt(std.posix.pid_t, entry.name, 10) catch continue;
-        if (alive(pid)) continue;
+        if (entry.kind != .directory and entry.kind != .unknown) continue;
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const sub = std.mem.print(&dir_buf, "{s}/{s}", .{ parent, entry.name }) catch continue;
+        if (isLiveRuntimeDir(io, sub)) continue;
         names.append(gpa, gpa.dupe(u8, entry.name) catch return) catch return;
     }
     // ziglint-ignore: Z026
     for (names.items) |name| dir.deleteTree(io, name) catch {};
 }
 
+/// Removes session runtime directories owned by this process (left across `execve`).
+pub fn removeOwned(gpa: Allocator, io: Io, parent: []const u8) void {
+    const self_pid = std.math.cast(u32, std.c.getpid()) orelse return;
+    var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+    var names: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (names.items) |name| gpa.free(name);
+        names.deinit(gpa);
+    }
+    var entries = dir.iterate();
+    while (entries.next(io) catch null) |entry| {
+        if (entry.kind != .directory and entry.kind != .unknown) continue;
+        if (std.mem.startsWith(u8, entry.name, "ui-")) continue;
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const sub = std.mem.print(&dir_buf, "{s}/{s}", .{ parent, entry.name }) catch continue;
+        if (readPid(io, sub) != self_pid) continue;
+        names.append(gpa, gpa.dupe(u8, entry.name) catch return) catch return;
+    }
+    // ziglint-ignore: Z026
+    for (names.items) |name| dir.deleteTree(io, name) catch {};
+}
+
+fn isLiveRuntimeDir(io: Io, dir_path: []const u8) bool {
+    var sock_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const sock = std.mem.print(&sock_buf, "{s}/{s}", .{ dir_path, socket_name }) catch return true;
+    if (Io.Dir.cwd().access(io, sock, .{})) |_| {
+        return socketAccepts(io, sock);
+    } else |_| {}
+    const pid_u32 = readPid(io, dir_path) orelse return false;
+    const pid = std.math.cast(std.posix.pid_t, pid_u32) orelse return false;
+    return alive(pid);
+}
+
 /// A live core discovered under the runtime parent directory.
 pub const LiveCore = struct {
     id: []const u8,
     socket: []const u8,
-    pid: std.posix.pid_t,
 };
 
-/// Lists all live cores under `parent` that have a readable `session` file.
+/// Lists all live cores under `parent` whose socket accepts connections.
 pub fn liveCores(arena: Allocator, io: Io, parent: []const u8) Allocator.Error![]LiveCore {
     var list: std.ArrayList(LiveCore) = .empty;
     var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return list.items;
     defer dir.close(io);
     var entries = dir.iterate();
     while (entries.next(io) catch null) |entry| {
-        const pid = std.fmt.parseInt(std.posix.pid_t, entry.name, 10) catch continue;
-        if (!alive(pid)) continue;
-        var buffer: [64]u8 = undefined;
-        var path_buffer: [std.fs.max_path_bytes]u8 = undefined;
-        const path = std.mem.print(&path_buffer, "{s}/{s}", .{ entry.name, session_name }) catch continue;
-        const found = dir.readFile(io, path, &buffer) catch continue;
-        if (found.len == 0) continue;
+        if (entry.kind != .directory and entry.kind != .unknown) continue;
+        const sock = try Io.Dir.path.join(arena, &.{ parent, entry.name, socket_name });
+        if (!socketAccepts(io, sock)) continue;
         try list.append(arena, .{
-            .id = try arena.dupe(u8, found),
-            .socket = try Io.Dir.path.join(arena, &.{ parent, entry.name, socket_name }),
-            .pid = pid,
+            .id = try arena.dupe(u8, entry.name),
+            .socket = sock,
         });
     }
     return list.items;
 }
 
-/// The socket of the live core whose session is `id`, among the runtime
-/// directories in `parent`. Null when no live core has the session.
+/// Returns the socket path for live session `id` under `parent`, or null if no
+/// core is listening on it.
 pub fn liveSocket(arena: Allocator, io: Io, parent: []const u8, id: []const u8) Allocator.Error!?[]const u8 {
-    for (try liveCores(arena, io, parent)) |core| {
-        if (std.mem.eql(u8, core.id, id)) return core.socket;
-    }
-    return null;
+    if (!isSafeName(id)) return null;
+    const sock = try Io.Dir.path.join(arena, &.{ parent, id, socket_name });
+    if (!socketAccepts(io, sock)) return null;
+    return sock;
 }
 
 fn alive(pid: std.posix.pid_t) bool {
@@ -1277,29 +1348,129 @@ test "a check on a socket without command rules is unsupported" {
     try testing.expectEqual(.unsupported, outcome.err.code);
 }
 
-test "a live core's socket is found by its session id" {
+test "a live core's socket is found directly by its session id and requires a listening socket" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const parent = buffer[0..try tmp.dir.realPath(io, &buffer)];
-    const live = try arena.print("{d}", .{std.c.getpid()});
-    // No process has this id, since it is larger than any that the system gives.
-    const dead = "2147483646";
-    for ([_][]const u8{ live, dead }) |pid| {
-        try tmp.dir.createDir(io, pid, .default_dir);
-        try tmp.dir.writeFile(io, .{ .sub_path = try Io.Dir.path.join(arena, &.{ pid, session_name }), .data = pid });
-    }
+    const parent = tmp.path();
+
+    const live_id = "20260101T000001-00000001";
+    const live_dir = try Io.Dir.path.join(arena, &.{ parent, live_id });
+    try Io.Dir.cwd().createDirPath(io, live_dir);
+    try writePid(io, live_dir, std.c.getpid());
+    const sock = try Socket.listen(testing.allocator, io, live_dir, null, null);
+    defer sock.destroy();
+
+    // A directory whose socket is dead (even with a live PID) is not live.
+    const stale_id = "20260101T000002-00000002";
+    const stale_dir = try Io.Dir.path.join(arena, &.{ parent, stale_id });
+    try Io.Dir.cwd().createDirPath(io, stale_dir);
+    try writePid(io, stale_dir, std.c.getpid());
+    const stale_sock = try Socket.listen(testing.allocator, io, stale_dir, null, null);
+    stale_sock.destroy();
 
     try testing.expectEqualStrings(
-        try Io.Dir.path.join(arena, &.{ parent, live, socket_name }),
-        (try liveSocket(arena, io, parent, live)).?,
+        try Io.Dir.path.join(arena, &.{ live_dir, "sock" }),
+        (try liveSocket(arena, io, parent, live_id)).?,
     );
-    try testing.expectEqual(null, try liveSocket(arena, io, parent, dead));
+    try testing.expectEqual(null, try liveSocket(arena, io, parent, stale_id));
     try testing.expectEqual(null, try liveSocket(arena, io, parent, "other"));
+    try testing.expectEqual(null, try liveSocket(arena, io, parent, "../escape"));
+    try testing.expectEqual(@as(?u32, @intCast(std.c.getpid())), readPid(io, live_dir));
+
+    // Stale directory with a refused socket is removed, while live and live-pid log dirs stay.
+    const ui_dir = try Io.Dir.path.join(arena, &.{ parent, "ui-live" });
+    try Io.Dir.cwd().createDirPath(io, ui_dir);
+    try writePid(io, ui_dir, std.c.getpid());
+    const dead_ui_dir = try Io.Dir.path.join(arena, &.{ parent, "ui-dead" });
+    try Io.Dir.cwd().createDirPath(io, dead_ui_dir);
+    try writePid(io, dead_ui_dir, 2147483646);
+
+    removeStale(testing.allocator, io, parent);
+    try Io.Dir.cwd().access(io, live_dir, .{});
+    try Io.Dir.cwd().access(io, ui_dir, .{});
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, stale_dir, .{}));
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, dead_ui_dir, .{}));
+}
+
+test "runtimeParent uses jig under per-user dirs and jig-<uid> under /tmp" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+
+    var env: std.process.Environ.Map = .init(arena);
+    if (builtin.os.tag.isDarwin()) {
+        try env.put("TMPDIR", tmp.path());
+        try testing.expectEqualStrings(
+            try Io.Dir.path.join(arena, &.{ tmp.path(), "jig" }),
+            try runtimeParent(arena, io, &env),
+        );
+        try env.put("TMPDIR", "/tmp");
+        try testing.expectEqualStrings(
+            try arena.print("/private/tmp/jig-{d}", .{std.c.getuid()}),
+            try runtimeParent(arena, io, &env),
+        );
+    } else {
+        try env.put("XDG_RUNTIME_DIR", tmp.path());
+        try testing.expectEqualStrings(
+            try Io.Dir.path.join(arena, &.{ tmp.path(), "jig" }),
+            try runtimeParent(arena, io, &env),
+        );
+        env.swapRemove("XDG_RUNTIME_DIR");
+        try testing.expectEqualStrings(
+            try arena.print("/tmp/jig-{d}", .{std.c.getuid()}),
+            try runtimeParent(arena, io, &env),
+        );
+    }
+}
+
+test "removeOwned removes session dirs owned by this PID and keeps ui dirs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const parent = tmp.path();
+
+    const owned = try Io.Dir.path.join(arena, &.{ parent, "sess-owned" });
+    const other = try Io.Dir.path.join(arena, &.{ parent, "sess-other" });
+    const ui_dir = try Io.Dir.path.join(arena, &.{ parent, "ui-self" });
+    for ([_][]const u8{ owned, other, ui_dir }) |dir| try Io.Dir.cwd().createDirPath(io, dir);
+    try writePid(io, owned, std.c.getpid());
+    try writePid(io, other, 2147483646);
+    try writePid(io, ui_dir, std.c.getpid());
+
+    removeOwned(testing.allocator, io, parent);
+    try testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, owned, .{}));
+    try Io.Dir.cwd().access(io, other, .{});
+    try Io.Dir.cwd().access(io, ui_dir, .{});
+}
+
+test "Runtime.create refuses to clobber a session directory with a listening socket" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const env = try tmp.env(arena);
+
+    const rt = try Runtime.create(testing.allocator, arena, io, &env, "sess-busy", null);
+    defer removeRoot(io, rt.root);
+    const sock = try Socket.listen(testing.allocator, io, rt.root, null, null);
+    defer sock.destroy();
+
+    try testing.expectError(
+        error.AddressInUse,
+        Runtime.create(testing.allocator, arena, io, &env, "sess-busy", null),
+    );
 }
 
 test "a line from a shim is at most 1 MiB with its newline" {
