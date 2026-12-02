@@ -625,10 +625,7 @@ pub fn languageHint(arena: std.mem.Allocator, path: []const u8) std.mem.Allocato
     if (base.len == 0) return "";
     if (std.mem.findScalarLast(u8, base, '.')) |dot| {
         if (dot > 0 and dot + 1 < base.len) {
-            const ext = base[dot + 1 ..];
-            const lower = try arena.alloc(u8, ext.len);
-            for (ext, lower) |byte, *dst| dst.* = std.ascii.toLower(byte);
-            return lower;
+            return std.ascii.allocLowerString(arena, base[dot + 1 ..]);
         }
     }
     return arena.dupe(u8, base);

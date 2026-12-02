@@ -142,7 +142,7 @@ fn renderCode(
     if (has_changes) return renderCodeDiff(arena, languages, out, code, has_numbers, width);
 
     const bash_prompt = !has_numbers and std.mem.eql(u8, code.language, "bash");
-    const ranges = try highlightLines(arena, languages, code.language, code.lines);
+    const ranges = try highlightLines(arena, languages, code.language, code.lines, null);
     var range_idx: usize = 0;
     var line_start: usize = 0;
 
@@ -164,7 +164,7 @@ fn renderCode(
             }, null);
         }
         const line_end = line_start + line.text.len;
-        try appendHighlightedLine(arena, out, line.text, line_start, line_end, ranges, &range_idx);
+        try appendHighlightedLine(arena, out, line.text, line_start, line_end, ranges, &range_idx, 0, 0);
         line_start = line_end;
     }
 }
@@ -174,76 +174,7 @@ fn highlightLines(
     languages: ?*syntax.Languages,
     language: []const u8,
     lines: []const content.Code.Line,
-) Allocator.Error![]const syntax.Range {
-    const langs = languages orelse return &.{};
-    if (language.len == 0) return &.{};
-
-    var total: usize = 0;
-    for (lines, 0..) |line, idx| {
-        if (idx > 0) total += 1;
-        total += line.text.len;
-    }
-    if (total == 0) return &.{};
-
-    const joined = try arena.alloc(u8, total);
-    var pos: usize = 0;
-    for (lines, 0..) |line, idx| {
-        if (idx > 0) {
-            joined[pos] = '\n';
-            pos += 1;
-        }
-        @memcpy(joined[pos .. pos + line.text.len], line.text);
-        pos += line.text.len;
-    }
-
-    return langs.highlight(arena, language, joined) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.InvalidQuery, error.ParserLanguage => return &.{},
-    };
-}
-
-fn appendHighlightedLine(
-    arena: Allocator,
-    out: *Out,
-    text: []const u8,
-    line_start: usize,
-    line_end: usize,
-    ranges: []const syntax.Range,
-    range_idx: *usize,
-) Allocator.Error!void {
-    if (text.len == 0) return;
-    while (range_idx.* < ranges.len and ranges[range_idx.*].end <= line_start) {
-        range_idx.* += 1;
-    }
-    var cursor = line_start;
-    while (range_idx.* < ranges.len and ranges[range_idx.*].start < line_end) {
-        const r = ranges[range_idx.*];
-        const seg_start = @max(r.start, cursor);
-        const seg_end = @min(r.end, line_end);
-        if (seg_start > cursor) {
-            try out.append(arena, .{ .text = text[cursor - line_start .. seg_start - line_start] }, null);
-        }
-        if (seg_end > seg_start) {
-            try out.append(arena, .{ .text = text[seg_start - line_start .. seg_end - line_start] }, r.kind);
-            cursor = seg_end;
-        }
-        if (r.end <= line_end) {
-            range_idx.* += 1;
-        } else {
-            break;
-        }
-    }
-    if (cursor < line_end) {
-        try out.append(arena, .{ .text = text[cursor - line_start ..] }, null);
-    }
-}
-
-fn highlightSide(
-    arena: Allocator,
-    languages: ?*syntax.Languages,
-    language: []const u8,
-    lines: []const content.Code.Line,
-    skip: content.Code.Line.Change,
+    skip: ?content.Code.Line.Change,
 ) Allocator.Error![]const syntax.Range {
     const langs = languages orelse return &.{};
     if (language.len == 0) return &.{};
@@ -251,7 +182,7 @@ fn highlightSide(
     var total: usize = 0;
     var count: usize = 0;
     for (lines) |line| {
-        if (line.change == skip) continue;
+        if (skip != null and line.change == skip) continue;
         if (count > 0) total += 1;
         total += line.text.len;
         count += 1;
@@ -262,7 +193,7 @@ fn highlightSide(
     var pos: usize = 0;
     var written: usize = 0;
     for (lines) |line| {
-        if (line.change == skip) continue;
+        if (skip != null and line.change == skip) continue;
         if (written > 0) {
             joined[pos] = '\n';
             pos += 1;
@@ -295,8 +226,8 @@ fn renderCodeDiff(
         dst.* = try arena.print("{c}{s}", .{ sign, line.text });
     }
     const partners = try partnersOf(arena, raw);
-    const old_ranges = try highlightSide(arena, languages, code.language, lines, .added);
-    const new_ranges = try highlightSide(arena, languages, code.language, lines, .removed);
+    const old_ranges = try highlightLines(arena, languages, code.language, lines, .added);
+    const new_ranges = try highlightLines(arena, languages, code.language, lines, .removed);
     const highlighted = old_ranges.len > 0 or new_ranges.len > 0;
 
     var old_pos: usize = 0;
@@ -347,35 +278,24 @@ fn renderCodeDiff(
         const same = if (partner != null) shared(line.text, other) else .{ 0, 0 };
         const bold_start = same[0];
         const bold_end = if (same[0] + same[1] > 0) line.text.len - same[1] else 0;
-        if (line.change == .removed) {
-            try appendHighlightedDiffLine(
-                arena,
-                out,
-                line.text,
-                old_start,
-                old_start + line.text.len,
-                old_ranges,
-                &old_ridx,
-                bold_start,
-                bold_end,
-            );
-        } else {
-            try appendHighlightedDiffLine(
-                arena,
-                out,
-                line.text,
-                new_start,
-                new_start + line.text.len,
-                new_ranges,
-                &new_ridx,
-                bold_start,
-                bold_end,
-            );
-        }
+        const side_start = if (line.change == .removed) old_start else new_start;
+        const side_ranges = if (line.change == .removed) old_ranges else new_ranges;
+        const side_ridx = if (line.change == .removed) &old_ridx else &new_ridx;
+        try appendHighlightedLine(
+            arena,
+            out,
+            line.text,
+            side_start,
+            side_start + line.text.len,
+            side_ranges,
+            side_ridx,
+            bold_start,
+            bold_end,
+        );
     }
 }
 
-fn appendHighlightedDiffLine(
+fn appendHighlightedLine(
     arena: Allocator,
     out: *Out,
     text: []const u8,

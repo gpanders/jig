@@ -161,18 +161,6 @@ pub const Editor = struct {
     }
 
     fn handleEmacsKey(self: *Editor, key: vaxis.Key, width: u16) !bool {
-        if (key.matches('d', .{ .ctrl = true })) {
-            self.delete();
-            return true;
-        }
-        if (key.matches('b', .{ .ctrl = true })) {
-            self.left();
-            return true;
-        }
-        if (key.matches('f', .{ .ctrl = true })) {
-            self.right();
-            return true;
-        }
         if (key.matches('a', .{ .ctrl = true })) {
             try self.cursorHome(width);
             return true;
@@ -181,29 +169,23 @@ pub const Editor = struct {
             try self.cursorEnd(width);
             return true;
         }
-        if (key.matches('b', .{ .alt = true })) {
-            self.wordLeft();
-            return true;
-        }
-        if (key.matches('f', .{ .alt = true })) {
-            self.wordRight();
-            return true;
-        }
-        if (key.matches('w', .{ .ctrl = true })) {
-            self.deleteWordBack();
-            return true;
-        }
-        if (key.matches('d', .{ .alt = true })) {
-            self.deleteWordForward();
-            return true;
-        }
-        if (key.matches('u', .{ .ctrl = true })) {
-            self.deleteToStart();
-            return true;
-        }
-        if (key.matches('k', .{ .ctrl = true })) {
-            self.deleteToEnd();
-            return true;
+        const Bind = struct { u21, vaxis.Key.Modifiers, *const fn (*Editor) void };
+        const bindings = [_]Bind{
+            .{ 'd', .{ .ctrl = true }, delete },
+            .{ 'b', .{ .ctrl = true }, left },
+            .{ 'f', .{ .ctrl = true }, right },
+            .{ 'b', .{ .alt = true }, wordLeft },
+            .{ 'f', .{ .alt = true }, wordRight },
+            .{ 'w', .{ .ctrl = true }, deleteWordBack },
+            .{ 'd', .{ .alt = true }, deleteWordForward },
+            .{ 'u', .{ .ctrl = true }, deleteToStart },
+            .{ 'k', .{ .ctrl = true }, deleteToEnd },
+        };
+        for (bindings) |b| {
+            if (key.matches(b[0], b[1])) {
+                b[2](self);
+                return true;
+            }
         }
         return false;
     }

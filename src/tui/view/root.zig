@@ -824,6 +824,7 @@ pub const View = struct {
         var col_ws: [max_cols]u16 = .{ 0, 0, 0 };
         var rows: usize = 0;
         var shown_count: usize = 0;
+        var total_inner: u16 = 0;
         while (num_cols > 0) : (num_cols -= 1) {
             rows = @min((self.key_hints.len + num_cols - 1) / num_cols, max_col_rows);
             shown_count = @min(self.key_hints.len, rows * num_cols);
@@ -841,26 +842,19 @@ pub const View = struct {
                 key_ws[c] = kw;
                 col_ws[c] = kw + 2 + lw;
             }
-            var total_inner: u16 = 0;
+            total_inner = 0;
             for (0..num_cols) |c| {
                 if (c > 0) total_inner += 3;
                 total_inner += col_ws[c];
             }
             if (num_cols == 1 or total_inner + 4 <= total_width) break;
         }
-        var total_inner: u16 = 0;
-        for (0..num_cols) |c| {
-            if (c > 0) total_inner += 3;
-            total_inner += col_ws[c];
-        }
         const title_w: u16 = @intCast(ctx.stringWidth(self.key_hints_prefix));
         const box_w = @min(total_width, @max(total_inner, title_w + 2) + 4);
         const box_h: u16 = @intCast(rows + 2);
         var box = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = box_w, .height = box_h });
         const border_style = self.theme.editor_border;
-        for (0..box_h) |r| for (0..box_w) |c| {
-            box.writeCell(@intCast(c), @intCast(r), .{ .char = .{ .grapheme = " ", .width = 1 } });
-        };
+        @memset(box.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
         writePopupBorders(&box, ctx, self.key_hints_prefix, border_style, self.theme.role(.hint));
         const inner_max = box_w - 2;
         var col_x: u16 = 2;
@@ -931,9 +925,7 @@ pub const View = struct {
         else
             self.theme.selected;
         var box = try vxfw.Surface.init(ctx.arena, self.pillWidget(), .{ .width = pill_w, .height = 1 });
-        for (0..pill_w) |c| {
-            box.writeCell(@intCast(c), 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
-        }
+        @memset(box.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
         writeClipped(&box, ctx, 0, 0, pill_w, label, style);
         const col = (text_width - pill_w) / 2;
         const row = list_rows - 1;
@@ -953,19 +945,7 @@ pub const View = struct {
         title_style: vaxis.Style,
     ) void {
         const w = box.size.width;
-        const h = box.size.height;
-        box.writeCell(0, 0, .{ .char = .{ .grapheme = "┌", .width = 1 }, .style = style });
-        box.writeCell(w - 1, 0, .{ .char = .{ .grapheme = "┐", .width = 1 }, .style = style });
-        box.writeCell(0, h - 1, .{ .char = .{ .grapheme = "└", .width = 1 }, .style = style });
-        box.writeCell(w - 1, h - 1, .{ .char = .{ .grapheme = "┘", .width = 1 }, .style = style });
-        for (1..w - 1) |col| {
-            box.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = style });
-            box.writeCell(@intCast(col), h - 1, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = style });
-        }
-        for (1..h - 1) |row| {
-            box.writeCell(0, @intCast(row), .{ .char = .{ .grapheme = "│", .width = 1 }, .style = style });
-            box.writeCell(w - 1, @intCast(row), .{ .char = .{ .grapheme = "│", .width = 1 }, .style = style });
-        }
+        view_text.drawBorder(box, .{ "┌", "┐", "└", "┘" }, style);
         if (title.len > 0 and w > 4) {
             box.writeCell(1, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
             var col: u16 = 2;
@@ -1256,23 +1236,14 @@ pub const View = struct {
             var arena_state: std.heap.ArenaAllocator = .init(self.arena.child_allocator);
             defer arena_state.deinit();
             if (shownItems(arena_state.allocator(), surface, self.builder.transcript)) |shown| {
-                if (shown.len > 0) {
-                    for (shown) |item| {
-                        if (item.index != target.index) continue;
-                        if (item.row < 0) {
-                            scroll.top = @intCast(target.index);
-                            scroll.vertical_offset = 0;
-                            scroll.pending_lines = 0;
-                        } else if (item.row >= self.viewport) {
-                            scroll.pending_lines +|= @intCast(item.row - self.viewport + 1);
-                        } else if (item.row + item.height > self.viewport and item.height <= self.viewport) {
-                            scroll.pending_lines +|= @intCast(item.row + item.height - self.viewport);
-                        }
-                        return;
+                for (shown) |item| {
+                    if (item.index != target.index) continue;
+                    if (item.row < 0) break;
+                    if (item.row >= self.viewport) {
+                        scroll.pending_lines +|= @intCast(item.row - self.viewport + 1);
+                    } else if (item.row + item.height > self.viewport and item.height <= self.viewport) {
+                        scroll.pending_lines +|= @intCast(item.row + item.height - self.viewport);
                     }
-                    scroll.top = @intCast(target.index);
-                    scroll.vertical_offset = 0;
-                    scroll.pending_lines = 0;
                     return;
                 }
             } else |_| {}

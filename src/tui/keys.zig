@@ -120,10 +120,11 @@ pub fn isValidMode(name: []const u8) bool {
     return true;
 }
 
-const modifiers = [_]struct { []const u8, []const u8 }{
-    .{ "ctrl", "ctrl" },     .{ "control", "ctrl" }, .{ "alt", "alt" },     .{ "opt", "alt" },
-    .{ "option", "alt" },    .{ "shift", "shift" },  .{ "super", "super" }, .{ "cmd", "super" },
-    .{ "command", "super" }, .{ "meta", "super" },   .{ "win", "super" },
+const ModField = std.meta.FieldEnum(Mods);
+const modifiers = [_]struct { []const u8, ModField }{
+    .{ "ctrl", .ctrl },     .{ "control", .ctrl }, .{ "alt", .alt },     .{ "opt", .alt },
+    .{ "option", .alt },    .{ "shift", .shift },  .{ "super", .super }, .{ "cmd", .super },
+    .{ "command", .super }, .{ "meta", .super },   .{ "win", .super },
 };
 
 const aliases = [_]struct { []const u8, Named }{
@@ -148,11 +149,12 @@ pub fn parse(text: []const u8) ParseError!Key {
         const mod = for (modifiers) |entry| {
             if (std.mem.eql(u8, entry[0], name)) break entry[1];
         } else return error.InvalidKey;
-        inline for (.{ "ctrl", "alt", "shift", "super" }) |field| {
-            if (std.mem.eql(u8, mod, field)) {
-                if (@field(key.mods, field)) return error.InvalidKey;
-                @field(key.mods, field) = true;
-            }
+        switch (mod) {
+            inline else => |field| {
+                const slot = &@field(key.mods, @tagName(field));
+                if (slot.*) return error.InvalidKey;
+                slot.* = true;
+            },
         }
     }
     if (!has_mods and part.len == 1 and part[0] >= 'A' and part[0] <= 'Z') {

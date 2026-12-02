@@ -16,6 +16,27 @@ const selections = @import("selection.zig");
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
 
+/// Draws a single-line box border around the perimeter of `surface` using
+/// `corners` in top-left, top-right, bottom-left, bottom-right order.
+pub fn drawBorder(surface: *vxfw.Surface, corners: [4][]const u8, style: vaxis.Style) void {
+    const w = surface.size.width;
+    const h = surface.size.height;
+    std.debug.assert(w >= 2);
+    std.debug.assert(h >= 2);
+    for (1..w - 1) |col| {
+        surface.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = style });
+        surface.writeCell(@intCast(col), h - 1, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = style });
+    }
+    for (1..h - 1) |row| {
+        surface.writeCell(0, @intCast(row), .{ .char = .{ .grapheme = "│", .width = 1 }, .style = style });
+        surface.writeCell(w - 1, @intCast(row), .{ .char = .{ .grapheme = "│", .width = 1 }, .style = style });
+    }
+    surface.writeCell(0, 0, .{ .char = .{ .grapheme = corners[0], .width = 1 }, .style = style });
+    surface.writeCell(w - 1, 0, .{ .char = .{ .grapheme = corners[1], .width = 1 }, .style = style });
+    surface.writeCell(0, h - 1, .{ .char = .{ .grapheme = corners[2], .width = 1 }, .style = style });
+    surface.writeCell(w - 1, h - 1, .{ .char = .{ .grapheme = corners[3], .width = 1 }, .style = style });
+}
+
 /// The look of a styled span in a theme.
 pub fn styleOf(theme: *const Theme, style: content.Style) vaxis.Style {
     return styleOfToken(theme, style, null);

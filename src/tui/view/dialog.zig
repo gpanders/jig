@@ -11,7 +11,8 @@ const dialogs = @import("../../ui/dialog.zig");
 const content = @import("../../ui/content.zig");
 const themes = @import("theme.zig");
 const Theme = themes.Theme;
-const styleOf = @import("text.zig").styleOf;
+const view_text = @import("text.zig");
+const styleOf = view_text.styleOf;
 
 const Allocator = std.mem.Allocator;
 const Dialog = dialogs.Dialog;
@@ -421,27 +422,7 @@ const Drawer = struct {
         const arena = self.ctx.arena;
         const rows = child.size.height + 2;
         var surface = try self.blank(width, rows);
-        const border = self.theme.decoration;
-        for (0..width) |col| {
-            surface.writeCell(@intCast(col), 0, .{ .char = .{ .grapheme = "─", .width = 1 }, .style = border });
-            surface.writeCell(
-                @intCast(col),
-                rows - 1,
-                .{ .char = .{ .grapheme = "─", .width = 1 }, .style = border },
-            );
-        }
-        for (1..rows - 1) |row| {
-            surface.writeCell(0, @intCast(row), .{ .char = .{ .grapheme = "│", .width = 1 }, .style = border });
-            surface.writeCell(
-                width - 1,
-                @intCast(row),
-                .{ .char = .{ .grapheme = "│", .width = 1 }, .style = border },
-            );
-        }
-        surface.writeCell(0, 0, .{ .char = .{ .grapheme = "╭", .width = 1 }, .style = border });
-        surface.writeCell(width - 1, 0, .{ .char = .{ .grapheme = "╮", .width = 1 }, .style = border });
-        surface.writeCell(0, rows - 1, .{ .char = .{ .grapheme = "╰", .width = 1 }, .style = border });
-        surface.writeCell(width - 1, rows - 1, .{ .char = .{ .grapheme = "╯", .width = 1 }, .style = border });
+        view_text.drawBorder(&surface, .{ "╭", "╮", "╰", "╯" }, self.theme.decoration);
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(arena, .{ .origin = .{ .row = 1, .col = 2 }, .surface = child });
         if (title.len > 0 and width > 6) {

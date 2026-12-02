@@ -565,14 +565,7 @@ fn readInto(
         },
         KeyBinding => out.* = try readKeyBinding(arena, value, problem, path),
         Modes => out.* = try readModes(arena, value, problem, path),
-        Color => {
-            out.* = parseColor(value) orelse return bad.at(
-                arena,
-                problem,
-                path,
-                "\"default\", a color index from 0 to 255, or a hex color such as \"#ff00aa\"",
-            );
-        },
+        Color => out.* = parseColor(value) orelse return bad.at(arena, problem, path, color_err),
         Style => out.* = try readStyle(arena, value, problem, path),
         []const u8 => {
             out.* = switch (value) {
@@ -713,13 +706,14 @@ fn parseColor(value: std.json.Value) ?Color {
     };
 }
 
+const color_err = "\"default\", a color index from 0 to 255, or a hex color such as \"#ff00aa\"";
+
 fn readStyle(
     arena: std.mem.Allocator,
     value: std.json.Value,
     problem: *[]const u8,
     path: []const u8,
 ) error{ Invalid, OutOfMemory }!Style {
-    const color_err = "\"default\", a color index from 0 to 255, or a hex color such as \"#ff00aa\"";
     switch (value) {
         .integer, .string => {
             const c = parseColor(value) orelse return badAt(arena, problem, path, color_err);
@@ -753,18 +747,22 @@ fn initial(comptime T: type) T {
 /// A segment from `value`, a span or a list of spans, without role
 /// templates. Null when `value` is neither.
 pub fn readValue(arena: std.mem.Allocator, value: std.json.Value) error{OutOfMemory}!?Segment {
-    if (try readSpan(value, false)) |span| return try arena.dupe(Span, &.{span});
-    const items = if (value == .array) value.array.items else return null;
-    const spans = try arena.alloc(Span, items.len);
-    for (items, spans) |item, *span| span.* = try readSpan(item, false) orelse return null;
-    return spans;
+    return readSegmentKind(arena, value, false);
 }
 
 fn readSegment(arena: std.mem.Allocator, value: std.json.Value) error{OutOfMemory}!?Segment {
-    if (try readSpan(value, true)) |span| return try arena.dupe(Span, &.{span});
+    return readSegmentKind(arena, value, true);
+}
+
+fn readSegmentKind(
+    arena: std.mem.Allocator,
+    value: std.json.Value,
+    allow_role_template: bool,
+) error{OutOfMemory}!?Segment {
+    if (try readSpan(value, allow_role_template)) |span| return try arena.dupe(Span, &.{span});
     const items = if (value == .array) value.array.items else return null;
     const spans = try arena.alloc(Span, items.len);
-    for (items, spans) |item, *span| span.* = try readSpan(item, true) orelse return null;
+    for (items, spans) |item, *span| span.* = try readSpan(item, allow_role_template) orelse return null;
     return spans;
 }
 

@@ -205,11 +205,7 @@ pub const Transcript = struct {
                 defer event.deinit(self.gpa);
                 const tool = self.findToolResult(output.call_id) orelse return;
                 if (tool.state != .running) return;
-                tool.output.print(self.gpa, "{f}", .{std.unicode.fmtUtf8(output.text)}) catch return;
-                tool.revision +%= 1;
-                const kept = tool.output.items;
-                if (kept.len <= 2 * ToolResult.max_kept) return;
-                tool.output.replaceRangeAssumeCapacity(0, protocol.outputTail(kept, ToolResult.max_kept), &.{});
+                self.appendToolOutput(tool, output.text);
             },
             .tool_result => |result| {
                 const tool = self.findToolResult(result.call_id) orelse return event.deinit(self.gpa);
@@ -508,19 +504,25 @@ pub const Transcript = struct {
                 .tool => |*tool| if (tool.parent == null) tool else continue,
                 else => continue,
             };
-            var last = index;
-            var next = index + 1;
-            while (next < items.len) : (next += 1) switch (items[next]) {
-                .tool => |tool| if (tool.parent == null) {
-                    last = next;
-                },
-                .notice, .event => {},
-                .thinking => if (self.thinking != .hidden) break,
-                .user, .assistant, .compaction => break,
-            };
+            const last = self.groupEnd(index);
             if (last > index) out[index].group = .{ .last = last, .open = head.group_open };
             index = last;
         }
+    }
+
+    fn groupEnd(self: *const Transcript, index: usize) usize {
+        const items = self.items.items;
+        var last = index;
+        var next = index + 1;
+        while (next < items.len) : (next += 1) switch (items[next]) {
+            .tool => |tool| if (tool.parent == null) {
+                last = next;
+            },
+            .notice, .event => {},
+            .thinking => if (self.thinking != .hidden) break,
+            .user, .assistant, .compaction => break,
+        };
+        return last;
     }
 
     /// Delay before a closed tool group shows its running call's line.
@@ -538,16 +540,7 @@ pub const Transcript = struct {
                 .tool => |*tool| if (tool.parent == null) tool else continue,
                 else => continue,
             };
-            var last = index;
-            var next = index + 1;
-            while (next < items.len) : (next += 1) switch (items[next]) {
-                .tool => |tool| if (tool.parent == null) {
-                    last = next;
-                },
-                .notice, .event => {},
-                .thinking => if (self.thinking != .hidden) break,
-                .user, .assistant, .compaction => break,
-            };
+            const last = self.groupEnd(index);
             if (last > index and !head.group_open) {
                 var shown = false;
                 var waiting: ?i64 = null;
@@ -619,6 +612,14 @@ pub const Transcript = struct {
         }
     }
 
+    fn appendToolOutput(self: *Transcript, tool: *ToolResult, text: []const u8) void {
+        tool.output.print(self.gpa, "{f}", .{std.unicode.fmtUtf8(text)}) catch return;
+        tool.revision +%= 1;
+        const kept = tool.output.items;
+        if (kept.len <= 2 * ToolResult.max_kept) return;
+        tool.output.replaceRangeAssumeCapacity(0, protocol.outputTail(kept, ToolResult.max_kept), &.{});
+    }
+
     /// Marks the call row that started a background job as running (or already ended).
     pub fn startJob(
         self: *Transcript,
@@ -644,12 +645,8 @@ pub const Transcript = struct {
         if (call_id.len == 0 or text.len == 0) return;
         const tool = self.findToolResult(call_id) orelse return;
         tool.job_running = true;
-        tool.output.print(self.gpa, "{f}", .{std.unicode.fmtUtf8(text)}) catch return;
-        tool.revision +%= 1;
+        self.appendToolOutput(tool, text);
         self.generation +%= 1;
-        const kept = tool.output.items;
-        if (kept.len <= 2 * ToolResult.max_kept) return;
-        tool.output.replaceRangeAssumeCapacity(0, protocol.outputTail(kept, ToolResult.max_kept), &.{});
     }
 
     /// Settles a background job's call row when the job finishes.
