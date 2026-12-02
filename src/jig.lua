@@ -178,7 +178,7 @@ function jig.tool(tool) end
 ---`event.prompt`, tools in `event.tools`, and ephemeral tail events in
 ---`event.events` for that turn.
 ---`turn_end` runs when a turn ends, after the model's reply and any tool calls
----finish.
+---finish, including after an interrupt.
 ---`tool_call` can return a string reason to block the call, or a dialog
 ---handle to wait for user input. A cancelled dialog or failing callback blocks
 ---the call.
@@ -188,11 +188,11 @@ function jig.tool(tool) end
 ---After an interrupt, Jig stops long `tool_result` hooks and withholds the
 ---result. Errors in other hooks make no change.
 ---`run_start` runs when a run of any agent or a manual compaction starts,
----before its first request. `run_end` runs when it ends and the agent is
----idle. A prompt or event that waits when the model replies continues the
----run. `before_run_end` runs when the model replies and nothing waits. It can
----return a prompt to continue the run. It does not run after an interrupt or
----after 8 continuations in a row.
+---before its first request. `run_end` runs when the run ends and the agent is
+---idle, including after an interrupt. A prompt or event that waits when the
+---model replies continues the run. `before_run_end` runs when the model replies
+---and nothing waits. It can return a prompt to continue the run. It does not
+---run after an interrupt or after 8 continuations in a row.
 ---`ui_attach` runs when a UI attaches and can change `event.options`.
 ---`change_directory` runs after an agent moves to another directory with the
 ---cd tool, or after a UI moves the root agent.

@@ -4698,6 +4698,9 @@ const HookRun = struct {
     call: ?registry.Call = null,
     /// Stops a run hook when the agent of the run stops.
     run_abort: ?*const Latch = null,
+    /// Teardown hooks bypass agent and host abort latches so cleanup finishes
+    /// within the hook time budget after an interrupt.
+    interruptible: bool = true,
     result: ?*tools.Result = null,
     ui: ?*registry.Ui = null,
     change_directory: ?registry.DirectoryChange = null,
@@ -4987,6 +4990,7 @@ const HookRun = struct {
 
     /// The latch that stops the hook: the agent's, or else the host's.
     fn abort(self: *const HookRun) ?*const Latch {
+        if (!self.interruptible) return null;
         if (self.call) |call| if (call.abort) |latch| return latch;
         return self.run_abort orelse self.hook.host.abort;
     }
@@ -5197,14 +5201,13 @@ fn turnStart(
 fn turnEnd(
     ctx: ?*anyopaque,
     about: tools.Context.Metadata,
-    abort: ?*const Latch,
     diagnostics: *registry.Diagnostics,
 ) anyerror!void {
     var run: HookRun = .{
         .hook = @ptrCast(@alignCast(ctx.?)),
         .diagnostics = diagnostics,
         .about = about,
-        .run_abort = abort,
+        .interruptible = false,
     };
     try run.run(HookRun.emptyStart, HookRun.emptyFinish);
 }
@@ -5287,14 +5290,13 @@ fn beforeRunEnd(
 fn runEnd(
     ctx: ?*anyopaque,
     about: tools.Context.Metadata,
-    abort: ?*const Latch,
     diagnostics: *registry.Diagnostics,
 ) anyerror!void {
     var run: HookRun = .{
         .hook = @ptrCast(@alignCast(ctx.?)),
         .diagnostics = diagnostics,
         .about = about,
-        .run_abort = abort,
+        .interruptible = false,
     };
     try run.run(HookRun.emptyStart, HookRun.emptyFinish);
 }
@@ -6564,12 +6566,12 @@ test "Lua hooks handle turn_start, turn_end, tool_call, tool_result, run_start, 
 
     var prompts: std.ArrayList([]const u8) = .empty;
     made.runStart(.{}, null, null);
-    made.turnEnd(.{}, null, null);
+    made.turnEnd(.{}, null);
     try made.beforeRunEnd(arena, .{}, null, null, &prompts);
-    made.runEnd(.{}, null, null);
-    made.turnEnd(.{}, null, null);
+    made.runEnd(.{}, null);
+    made.turnEnd(.{}, null);
     try made.beforeRunEnd(arena, .{}, null, null, &prompts);
-    made.runEnd(.{}, null, null);
+    made.runEnd(.{}, null);
     try testing.expectEqualStrings("1 2 2", t.call("ended", "{}").text);
     try testing.expectEqual(1, prompts.items.len);
     try testing.expectEqualStrings("Check the tests.", prompts.items[0]);
@@ -6668,7 +6670,7 @@ test "failing Lua hook reports its location and failed tool_result withholds res
     try testing.expect(withheld.is_error);
     try testing.expectEqualStrings("the result is withheld: the hook init.lua:1 failed in tool_result", withheld.text);
     _ = try renderRequest(made, t.dir.arena(), notices.sink());
-    made.turnEnd(.{}, null, notices.sink());
+    made.turnEnd(.{}, notices.sink());
 
     try testing.expectEqual(3, notices.lines.items.len);
     // The message of a hook that controls a call can hold its result, so the notice leaves it out.
@@ -7424,7 +7426,7 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
     try testing.expect(failed.is_error);
     try testing.expect(std.mem.find(u8, failed.text, "ctx.set: unknown model nope") != null);
 
-    t.made.runEnd(.{ .session = "s1" }, null, null);
+    t.made.runEnd(.{ .session = "s1" }, null);
     try testing.expectEqualStrings("s1", chooser.agent.items);
     try testing.expectEqual(.max, chooser.level);
 }
@@ -8124,11 +8126,11 @@ test "example extensions load and run their tools and hooks" {
     // A hook that tells the user how long a run of the root took.
     const sub: tools.Context.Metadata = .{ .agent = &agents.default, .agent_id = "1", .parent = "s" };
     made.runStart(sub, null, t.host.sink);
-    made.runEnd(sub, null, t.host.sink);
+    made.runEnd(sub, t.host.sink);
     try testing.expectStringStartsWith(t.lastNotice(), "hid 1 secret");
     const root: tools.Context.Metadata = .{ .agent = &agents.default, .agent_id = "s" };
     made.runStart(root, null, t.host.sink);
-    made.runEnd(root, null, t.host.sink);
+    made.runEnd(root, t.host.sink);
     try testing.expectStringStartsWith(t.lastNotice(), "the run took ");
 }
 
@@ -8305,11 +8307,11 @@ test "callbacks receive context with time, cwd, session and model" {
     t.dir.metadata = run;
     try testing.expectEqualStrings("ok", t.call("clock", "{}").text);
     _ = t.made.turnStart(t.dir.arena(), .{ .sections = &.{}, .run = run }, null);
-    t.made.turnEnd(run, null, null);
+    t.made.turnEnd(run, null);
     t.made.runStart(run, null, null);
     var returned: std.ArrayList([]const u8) = .empty;
     try t.made.beforeRunEnd(t.dir.arena(), run, null, null, &returned);
-    t.made.runEnd(run, null, null);
+    t.made.runEnd(run, null);
     try t.host.vm.run(
         \\for _, name in ipairs({ "turn_start", "turn_end", "tool_call", "tool_result", "execute" }) do
         \\  assert(seen[name] == "/work s1 true local/small nil", name .. ": " .. tostring(seen[name]))
@@ -8528,11 +8530,11 @@ test "custom event emit propagates hook timeouts instead of swallowing them" {
         \\ran_after = false
         \\jig.on("demo.stop", function() while true do end end)
         \\jig.on("demo.stop", function() ran_after = true end)
-        \\jig.on("turn_end", function(ctx) ctx.emit("demo", "stop") end)
+        \\jig.on("run_start", function(ctx) ctx.emit("demo", "stop") end)
     );
     const made = t.builder.registry();
     abort.set(testing.io);
-    made.turnEnd(.{}, &abort, notices.sink());
+    made.runStart(.{}, &abort, notices.sink());
     try t.host.vm.run("assert(not ran_after)", "=test");
 }
 
@@ -10734,4 +10736,71 @@ test "ctx.interrupt parses stop, reason, prompt, and event causes and rejects in
     cap.kind = .none;
     try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"bad\"}").is_error);
     try testing.expectEqual(.none, cap.kind);
+}
+
+test "turn_end and run_end hooks run Lua loops and jig.exec after an interrupt" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\turn_done = false
+        \\run_done = false
+        \\jig.on("turn_end", function()
+        \\  for _ = 1, 20000 do end
+        \\  local res = assert(jig.exec({ "/bin/sh", "-c", "printf turn" }))
+        \\  turn_done = res.ok and res.stdout == "turn"
+        \\end)
+        \\jig.on("run_end", function()
+        \\  for _ = 1, 20000 do end
+        \\  local res = assert(jig.exec({ "/bin/sh", "-c", "printf run" }))
+        \\  run_done = res.ok and res.stdout == "run"
+        \\end)
+    );
+    const made = t.builder.registry();
+
+    var script: helpers.Scripted = .init(&.{
+        .{ .text = &.{"working"}, .wait_for_abort = true },
+    });
+    defer script.deinit();
+    var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
+    defer log.deinit();
+    const model: models.Entry = .{ .name = "model", .id = "provider/model", .provider = "fake", .max_output = 0 };
+    const sid = "20260102T030405-deadbeef";
+    const core = try Core.init(testing.allocator, testing.io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+        .base_prompt = "system",
+        .registry = &made,
+        .models = (&model)[0..1],
+        .model = 0,
+        .cwd = t.dir.root,
+        .session_id = sid,
+    });
+    defer core.deinit();
+    t.host.sink = core.notifier();
+    t.host.abort = &core.root.abort;
+    t.host.core = .from(core);
+    try core.start();
+    const link = try core.connect(log.sink(), null);
+    defer link.close();
+
+    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(
+        link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+    );
+    try testing.expect(link.requests().send(.{
+        .id = 2,
+        .method = .{ .submit = .{
+            .agent = try testing.allocator.dupe(u8, sid),
+            .text = try testing.allocator.dupe(u8, "stop me"),
+        } },
+    }));
+    try log.waitFor(.text_delta, 1);
+    try testing.expect(link.requests().send(.{
+        .id = 3,
+        .method = .{ .interrupt = try testing.allocator.dupe(u8, sid) },
+    }));
+    try log.waitForRunEnds(1);
+
+    try t.host.vm.run("assert(turn_done and run_done)", "=test");
 }

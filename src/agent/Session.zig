@@ -829,7 +829,7 @@ fn endTurn(self: *Session, ctx: *RunContext) void {
     defer hooks.end();
     const now = ctx.now;
     const run = self.metadataWith(.{ .entry = now.entry, .name = now.name, .level = now.selection.level });
-    core.registry.turnEnd(run, &self.abort, core.notifier());
+    core.registry.turnEnd(run, core.notifier());
 }
 
 fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {

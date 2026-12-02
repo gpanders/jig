@@ -378,6 +378,7 @@ A hook that raises an error emits a notice:
 - Both omit the Lua error message from the notice.
 - If the user interrupts a run while `tool_result` hooks run, short hooks finish. Long hooks stop and withhold the result.
 - An interrupt stops only the hooks about that agent's calls and runs. An interrupt of the root does not stop a child agent's hooks.
+- `turn_end` and `run_end` still run to completion within the hook time limit after an interrupt.
 - `pcall`, `xpcall` and `coroutine.resume` do not catch an interrupt.
 - Errors in `turn_start`, `turn_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, `change_directory`, and extension events make no change.
 

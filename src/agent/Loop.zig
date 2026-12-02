@@ -2856,7 +2856,7 @@ fn workBeforeEnd(core: *Core, agent: *Node, run: tools.Context.Metadata) void {
 }
 
 fn workEnd(core: *Core, agent: *Node, run: tools.Context.Metadata) void {
-    core.registry.runEnd(run, agent.abort, core.notifier());
+    core.registry.runEnd(run, core.notifier());
     core.events.putUncancelable(core.io, .{ .done = agent }) catch unreachable;
 }
 

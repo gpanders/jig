@@ -3370,7 +3370,7 @@ const RunEnded = struct {
         return .{ .name = "ended", .ctx = self, .run_end = end };
     }
 
-    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *RunEnded = @ptrCast(@alignCast(ctx.?));
         self.ended.set(testing.io);
     }
@@ -7181,7 +7181,7 @@ const RunHook = struct {
         return if (std.mem.eql(u8, call.name, "bash")) "no bash today" else null;
     }
 
-    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *RunHook = @ptrCast(@alignCast(ctx.?));
         self.ended += 1;
         return error.Tired;
@@ -7315,7 +7315,7 @@ const StartGate = struct {
         self.started.store(true, .seq_cst);
     }
 
-    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *StartGate = @ptrCast(@alignCast(ctx.?));
         if (!self.started.load(.seq_cst)) self.ended_early.store(true, .seq_cst);
         _ = self.ended.fetchAdd(1, .seq_cst);
@@ -7437,7 +7437,6 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
         fn onTurnEnd(
             ctx: ?*anyopaque,
             _: tools.Context.Metadata,
-            _: ?*const Latch,
             diagnostics: *Diagnostics,
         ) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
@@ -7448,7 +7447,7 @@ test "turn_start and turn_end pair around each turn across tool calls, interrupt
             }
         }
 
-        fn onRunEnd(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+        fn onRunEnd(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
             self.record("run_end");
         }
@@ -7524,7 +7523,7 @@ test "compaction does not run turn_start or turn_end hooks" {
             prompt.events = try arena.dupe(provider.Event, &.{.{ .source = "hook", .text = "ephemeral" }});
         }
 
-        fn onEnd(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+        fn onEnd(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
             const self: *Self = @ptrCast(@alignCast(ctx.?));
             _ = self.ends.fetchAdd(1, .seq_cst);
         }
@@ -11258,7 +11257,7 @@ const RunCounts = struct {
         _ = self.starts.fetchAdd(1, .monotonic);
     }
 
-    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *RunCounts = @ptrCast(@alignCast(ctx.?));
         _ = self.ends.fetchAdd(1, .monotonic);
     }
@@ -11299,7 +11298,7 @@ const AgentRuns = struct {
         return "check again";
     }
 
-    fn end(ctx: ?*anyopaque, run: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, run: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *AgentRuns = @ptrCast(@alignCast(ctx.?));
         self.note("end", run);
     }
@@ -12440,7 +12439,7 @@ const Raiser = struct {
         return .{ .name = "raiser", .ctx = self, .run_end = end };
     }
 
-    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *Raiser = @ptrCast(@alignCast(ctx.?));
         if (!self.at_end) return;
         self.at_end = false;

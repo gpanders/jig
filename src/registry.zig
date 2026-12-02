@@ -71,13 +71,11 @@ pub const Hook = struct {
         prompt: *Prompt,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
-    /// Runs after a turn ends (reply and any tool calls finished). `abort`
-    /// stops the hook when the agent of the turn stops. Null leaves it to the
-    /// host's latch.
+    /// Runs after a turn ends (reply and any tool calls finished), including
+    /// after an interrupt. Bounded by the hook time limit.
     turn_end: ?*const fn (
         ctx: ?*anyopaque,
         run: tools.Context.Metadata,
-        abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
     /// Returns a block reason (sent as a failed result) or null to allow the call.
@@ -93,7 +91,7 @@ pub const Hook = struct {
         result: *tools.Result,
     ) anyerror!void = null,
     /// `abort` stops the hook when the agent of the run stops. Null leaves
-    /// it to the host's latch. The same holds for the other run hooks.
+    /// it to the host's latch.
     run_start: ?*const fn (
         ctx: ?*anyopaque,
         run: tools.Context.Metadata,
@@ -109,10 +107,11 @@ pub const Hook = struct {
         abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!?[]const u8 = null,
+    /// Runs when a run ends, including after an interrupt. Bounded by the hook
+    /// time limit.
     run_end: ?*const fn (
         ctx: ?*anyopaque,
         run: tools.Context.Metadata,
-        abort: ?*const Latch,
         diagnostics: *Diagnostics,
     ) anyerror!void = null,
     /// Runs after an agent changed its working directory. `run.cwd` is the
@@ -427,10 +426,9 @@ pub const Registry = struct {
     pub fn turnEnd(
         self: *const Registry,
         about: tools.Context.Metadata,
-        abort: ?*const Latch,
         notify: ?tools.Notify,
     ) void {
-        self.dispatchVoid("turn_end", .{ about, abort }, notify);
+        self.dispatchVoid("turn_end", .{about}, notify);
     }
 
     /// Applies all `ui_attach` hooks to `ui` and returns the result.
@@ -483,10 +481,9 @@ pub const Registry = struct {
     pub fn runEnd(
         self: *const Registry,
         about: tools.Context.Metadata,
-        abort: ?*const Latch,
         notify: ?tools.Notify,
     ) void {
-        self.dispatchVoid("run_end", .{ about, abort }, notify);
+        self.dispatchVoid("run_end", .{about}, notify);
     }
 
     pub fn hasChangeDirectory(self: *const Registry) bool {
@@ -879,7 +876,7 @@ const TestHook = struct {
         prompt.sections = try arena.dupe(system_prompt.Section, &.{.{ .name = first.name, .lines = lines }});
     }
 
-    fn turnEnd(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+    fn turnEnd(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *TestHook = @ptrCast(@alignCast(ctx.?));
         self.turn_ended += 1;
     }
@@ -897,7 +894,7 @@ const TestHook = struct {
         result.text = try arena.print("{s} said: {s}", .{ call.name, result.text });
     }
 
-    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+    fn end(ctx: ?*anyopaque, _: tools.Context.Metadata, _: *Diagnostics) anyerror!void {
         const self: *TestHook = @ptrCast(@alignCast(ctx.?));
         self.ended += 1;
     }
@@ -930,12 +927,12 @@ const BrokenHook = struct {
         return error.Broken;
     }
 
-    fn turnEnd(_: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, diagnostics: *Diagnostics) anyerror!void {
+    fn turnEnd(_: ?*anyopaque, _: tools.Context.Metadata, diagnostics: *Diagnostics) anyerror!void {
         diagnostics.set("the turn is gone");
         return error.Broken;
     }
 
-    fn end(_: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, diagnostics: *Diagnostics) anyerror!void {
+    fn end(_: ?*anyopaque, _: tools.Context.Metadata, diagnostics: *Diagnostics) anyerror!void {
         diagnostics.set("the run is gone");
         return error.Broken;
     }
@@ -984,7 +981,7 @@ test "a hook changes the prompt of a request, blocks a call, changes a result an
     try testing.expectEqualDeep(&[_][]const u8{ "system.", "Be kind." }, prompt.sections[0].lines);
 
     try testing.expect(registry.hasTurnEnd());
-    registry.turnEnd(.{}, null, null);
+    registry.turnEnd(.{}, null);
     try testing.expectEqual(1, state.turn_ended);
 
     const blocked = registry.call(
@@ -1003,7 +1000,7 @@ test "a hook changes the prompt of a request, blocks a call, changes a result an
         registry.call(dir.context(), dir.arena(), "shout", "{}").text,
     );
 
-    registry.runEnd(.{}, null, null);
+    registry.runEnd(.{}, null);
     try testing.expectEqual(1, state.ended);
 }
 
@@ -1040,11 +1037,11 @@ test "hooks run in registration order while failing request/end hooks emit notic
     try testing.expectEqual(1, first.blocked);
     try testing.expectEqual(0, last.blocked);
 
-    registry.turnEnd(.{}, null, notices.notify());
+    registry.turnEnd(.{}, notices.notify());
     try testing.expectEqual(1, first.turn_ended);
     try testing.expectEqual(1, last.turn_ended);
 
-    registry.runEnd(.{}, null, notices.notify());
+    registry.runEnd(.{}, notices.notify());
     try testing.expectEqual(1, first.ended);
     try testing.expectEqual(1, last.ended);
 
