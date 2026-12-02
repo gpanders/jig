@@ -2,6 +2,7 @@ import json
 import os
 import select
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -698,6 +699,182 @@ class SocketAttachTest(unittest.TestCase):
                 time.sleep(0.05)
             else:
                 self.fail("background proxy launched by web action did not exit after core stopped")
+
+
+@unittest.skipUnless(shutil.which("node"), "node is not installed")
+class AppTranscriptTest(unittest.TestCase):
+    def _run_js(self, script):
+        runner = r"""
+const fs = require("fs");
+const vm = require("vm");
+const path = require("path");
+
+function makeEl(tag) {
+  const classes = new Set();
+  const attrs = new Map();
+  const el = {
+    tagName: tag.toUpperCase(),
+    children: [],
+    parentNode: null,
+    style: { setProperty() {} },
+    dataset: {},
+    hidden: false,
+    open: false,
+    value: "",
+    scrollTop: 0,
+    scrollHeight: 0,
+    clientHeight: 0,
+    selectedOptions: [],
+    className: "",
+    _text: "",
+    _html: "",
+    get textContent() {
+      return this._text || this.children.map((c) => typeof c === "string" ? c : c.textContent).join("");
+    },
+    set textContent(v) { this._text = String(v); this.children = []; },
+    get innerHTML() { return this._html; },
+    set innerHTML(v) { this._html = String(v); },
+    classList: {
+      add(...names) { for (const n of names) classes.add(n); },
+      remove(...names) { for (const n of names) classes.delete(n); },
+      toggle(n, force) {
+        if (force === undefined) force = !classes.has(n);
+        if (force) classes.add(n); else classes.delete(n);
+        return force;
+      },
+      contains(n) { return classes.has(n); },
+    },
+    append(...nodes) {
+      for (const n of nodes) {
+        if (typeof n === "object" && n) n.parentNode = this;
+        this.children.push(n);
+      }
+    },
+    replaceChildren(...nodes) { this.children = []; this.append(...nodes); },
+    insertBefore(n, before) {
+      if (typeof n === "object" && n) n.parentNode = this;
+      const idx = before ? this.children.indexOf(before) : -1;
+      if (idx >= 0) this.children.splice(idx, 0, n); else this.children.push(n);
+    },
+    insertAdjacentHTML() {},
+    addEventListener() {},
+    removeEventListener() {},
+    setAttribute(k, v) { attrs.set(k, v); },
+    toggleAttribute(k, v) { if (v === false) attrs.delete(k); else attrs.set(k, ""); },
+    querySelector(sel) {
+      if (sel === "input") return makeEl("input");
+      return null;
+    },
+    querySelectorAll() { return []; },
+    contains() { return false; },
+    focus() {},
+    getBoundingClientRect() { return { left: 0 }; },
+  };
+  return el;
+}
+
+const byId = new Map();
+function getEl(id) {
+  if (!byId.has(id)) byId.set(id, makeEl("div"));
+  return byId.get(id);
+}
+
+const context = {
+  console,
+  TextEncoder,
+  TextDecoder,
+  URLSearchParams,
+  Map,
+  Set,
+  Date,
+  Math,
+  JSON,
+  Promise,
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  setInterval: () => 0,
+  clearInterval: () => {},
+  addEventListener: () => {},
+  location: { search: "?token=test", pathname: "/", hash: "" },
+  history: { replaceState() {} },
+  localStorage: { getItem: () => null, setItem: () => {} },
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  getComputedStyle: () => ({ fontWeight: "400", fontSize: "14px", fontFamily: "sans-serif", paddingLeft: "0", paddingRight: "0" }),
+  fetch: (url) => Promise.resolve({
+    ok: true,
+    json: () => Promise.resolve(String(url).startsWith("/sessions") ? [] : { session: "s1" }),
+    text: () => Promise.resolve(""),
+  }),
+  EventSource: class { constructor() {} addEventListener() {} close() {} },
+  markdownit: () => ({
+    disable() { return this; },
+    renderer: { rules: {} },
+    render: (t) => `<p>${t}</p>`,
+  }),
+  hljs: { getLanguage: () => false, highlight: (s) => ({ value: s }) },
+  document: {
+    body: makeEl("body"),
+    getElementById: getEl,
+    createElement: (tag) => {
+      const node = makeEl(tag);
+      if (tag === "canvas") node.getContext = () => ({ font: "", measureText: () => ({ width: 20 }) });
+      return node;
+    },
+    querySelector: () => makeEl("div"),
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  },
+};
+context.window = context;
+context.globalThis = context;
+vm.createContext(context);
+const src = fs.readFileSync(path.join(process.argv[1], "app.js"), "utf8");
+vm.runInContext(src, context, { filename: "app.js" });
+vm.runInContext(process.argv[2], context);
+"""
+        result = subprocess.run(
+            ["node", "-e", runner, HERE, script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(0, result.returncode, result.stderr + result.stdout)
+        return json.loads(result.stdout)
+
+    def test_event_and_notice_during_reply_wait_until_reply_ends(self):
+        out = self._run_js("""
+handle({ method: "status", params: { run: { started_ms: 1 } } });
+handle({ method: "text_delta", params: "The build " });
+handle({ method: "event", params: { source: "bash", text: "job 1 ended" } });
+handle({ method: "notice", params: { kind: "info", text: "retrying" } });
+handle({ method: "text_delta", params: "is running." });
+const during = items.map((i) => ({ kind: i.kind, text: i.text ?? i.node.textContent }));
+handle({ method: "status", params: { run: null } });
+const after = items.map((i) => ({ kind: i.kind, text: i.text ?? i.node.textContent }));
+console.log(JSON.stringify({ during, after }));
+""")
+        self.assertEqual([{"kind": "assistant", "text": "The build is running."}], out["during"])
+        self.assertEqual(
+            [
+                {"kind": "assistant", "text": "The build is running."},
+                {"kind": "event", "text": "bash: job 1 ended"},
+                {"kind": "notice", "text": "retrying"},
+            ],
+            out["after"],
+        )
+
+    def test_event_during_reply_flushes_before_next_tool_call(self):
+        out = self._run_js("""
+handle({ method: "status", params: { run: { started_ms: 1 } } });
+handle({ method: "text_delta", params: "Checking " });
+handle({ method: "event", params: { source: "bash", text: "job 1 ended" } });
+handle({ method: "text_delta", params: "now." });
+handle({ method: "tool_call", params: { id: "c1", name: "bash", summary: { text: "ls", runs: [] }, body: [] } });
+const kinds = items.map((i) => i.kind);
+console.log(JSON.stringify({ kinds, text: items[0].text }));
+""")
+        self.assertEqual(["assistant", "event", "tool"], out["kinds"])
+        self.assertEqual("Checking now.", out["text"])
 
 
 if __name__ == "__main__":

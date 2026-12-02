@@ -31,6 +31,8 @@ let unseenBelow = false;
 let items = [];
 let tools = new Map();
 let open = null;
+let held = [];
+let replaying = false;
 let run = null;
 let replyTime = 0;
 let latest = 0;
@@ -389,6 +391,8 @@ function clearTranscript() {
   items = [];
   tools = new Map();
   open = null;
+  held = [];
+  replaying = false;
   run = null;
   replyTime = 0;
   latest = 0;
@@ -398,9 +402,24 @@ function clearTranscript() {
   renderQueue();
 }
 
-function note(kind, text) {
+function releaseHeld() {
+  if (held.length === 0) return;
+  const queuedAsides = held;
+  held = [];
+  for (const item of queuedAsides) add(item);
+}
+
+function addAside(item) {
+  if (running && !replaying && open && (open.kind === "assistant" || open.kind === "thinking")) {
+    held.push(item);
+    return;
+  }
   open = null;
-  add({ kind: "notice", node: el("div", `item notice ${kind}`, text) });
+  add(item);
+}
+
+function note(kind, text) {
+  addAside({ kind: "notice", node: el("div", `item notice ${kind}`, text) });
 }
 
 function formatCompaction(done) {
@@ -441,6 +460,7 @@ function stamp(parent, time, before = null) {
 
 function user(text, time) {
   open = null;
+  releaseHeld();
   run = null;
   if (options.divider > 0 && latest > 0 && time - latest > options.divider * 1000) {
     const newDay = new Date(latest).toDateString() !== new Date(time).toDateString();
@@ -490,7 +510,10 @@ function renderAssistant(container, text) {
 
 function appendDelta(kind, text) {
   if (kind === "assistant" || options.thinking !== "hidden") run = null;
-  if (!open || open.kind !== kind) open = add(textItem(kind));
+  if (!open || open.kind !== kind) {
+    releaseHeld();
+    open = add(textItem(kind));
+  }
   open.text += text;
   follow(() => {
     if (kind === "assistant") renderAssistant(open.body, open.text);
@@ -548,6 +571,7 @@ function discard(kind, count) {
 
 function toolCall(call) {
   open = null;
+  releaseHeld();
   const node = el("details", "tool");
   node.open = options.tools === "expanded";
   const summary = el("summary");
@@ -1036,7 +1060,10 @@ function statusLine(text, className) {
 }
 
 function renderStatus(status) {
-  if (!status.run) open = null;
+  if (!status.run) {
+    open = null;
+    releaseHeld();
+  }
   retryState = status.retry ?? null;
   renderRetry();
   if (status.run && !running) runSince = Date.now();
@@ -1274,11 +1301,15 @@ function handle(message) {
       }
       break;
     case "replay_start":
+      replaying = true;
+      held = [];
       queued = [];
       renderQueue();
       $("transcript").classList.add("replaying");
       break;
     case "replay_end":
+      replaying = false;
+      releaseHeld();
       $("transcript").classList.remove("replaying");
       $("transcript").scrollTop = $("transcript").scrollHeight;
       for (const job of jobs.values()) applyJobToTool(job);
@@ -1297,19 +1328,22 @@ function handle(message) {
       break;
     case "text_delta": appendDelta("assistant", params); break;
     case "thinking_delta": appendDelta("thinking", params); break;
-    case "stream_discard": discard("assistant", params.text); discard("thinking", params.thinking); break;
+    case "stream_discard":
+      discard("assistant", params.text);
+      discard("thinking", params.thinking);
+      open = null;
+      releaseHeld();
+      break;
     case "tool_call": toolCall(params); break;
     case "tool_start": toolStart(params); break;
     case "tool_output": toolOutput(params); break;
     case "tool_result": toolResult(params); break;
     case "notice": note(params.kind, params.text); break;
     case "compaction":
-      open = null;
       run = null;
-      add({ kind: "divider", node: el("div", "divider", formatCompaction(params)) });
+      addAside({ kind: "divider", node: el("div", "divider", formatCompaction(params)) });
       break;
     case "event": {
-      open = null;
       const nl = params.text.indexOf("\n");
       const header = (nl >= 0 ? params.text.slice(0, nl) : params.text).replace(/\r$/, "");
       const bodyText = nl >= 0 ? params.text.slice(nl + 1).replace(/^[\r\n]+/, "") : "";
@@ -1320,9 +1354,9 @@ function handle(message) {
         if (hasRich) bodyEl.append(renderBody(params.body));
         else bodyEl.textContent = bodyText;
         details.append(el("summary", "", `${params.source}: ${header}`), bodyEl);
-        add({ kind: "event", node: details });
+        addAside({ kind: "event", node: details });
       } else {
-        add({ kind: "event", node: el("div", "item event", `${params.source}: ${params.text}`) });
+        addAside({ kind: "event", node: el("div", "item event", `${params.source}: ${params.text}`) });
       }
       break;
     }
