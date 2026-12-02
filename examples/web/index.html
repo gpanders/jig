@@ -154,6 +154,8 @@
     flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 16px;
     padding: 20px max(20px, calc((100% - var(--column)) / 2)) 28px;
   }
+  /* Hidden while the history replays, so the page lays it out once. */
+  #transcript.replaying { display: none; }
   #jump-bottom {
     position: absolute; left: 50%; transform: translateX(-50%); bottom: 12px; z-index: 2;
     border-radius: 999px; background: var(--bg); color: var(--muted); font-size: 12px; padding: 3px 12px;

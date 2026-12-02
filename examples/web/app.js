@@ -385,6 +385,7 @@ function clearTranscript() {
     toolsTimer = null;
   }
   $("transcript").replaceChildren();
+  $("transcript").classList.remove("replaying");
   items = [];
   tools = new Map();
   open = null;
@@ -1272,10 +1273,17 @@ function handle(message) {
         subscribe();
       }
       break;
-    case "replay_start": queued = []; renderQueue(); break;
+    case "replay_start":
+      queued = [];
+      renderQueue();
+      $("transcript").classList.add("replaying");
+      break;
     case "replay_end":
+      $("transcript").classList.remove("replaying");
+      $("transcript").scrollTop = $("transcript").scrollHeight;
       for (const job of jobs.values()) applyJobToTool(job);
       renderJobs();
+      updateJumpBottom();
       break;
     case "reply_start": replyTime = params.time; seen(replyTime); break;
     case "user_message": user(params.text, params.time); break;
