@@ -2,7 +2,6 @@ import json
 import os
 import select
 import shlex
-import shutil
 import subprocess
 import sys
 import tempfile
@@ -17,15 +16,23 @@ import serve
 JIG = os.environ.get("JIG", os.path.join(HERE, "..", "..", "zig-out", "bin", "jig"))
 
 
+def temp_dir():
+    """A temporary directory with a short path under /tmp, like testing.TempDir
+    in src/testing.zig, so Unix sockets inside it fit in macOS's 104-byte
+    sun_path."""
+    return tempfile.TemporaryDirectory(prefix="j-", dir="/tmp")
+
+
 class Proxy:
     def __init__(self, *core_args):
-        self._tmpdir = tempfile.mkdtemp(prefix="jig-web-")
+        self._tmp = temp_dir()
+        root = self._tmp.name
         env = os.environ.copy()
-        env["HOME"] = self._tmpdir
-        env["XDG_STATE_HOME"] = os.path.join(self._tmpdir, "state")
-        env["XDG_CONFIG_HOME"] = os.path.join(self._tmpdir, "config")
-        env["XDG_RUNTIME_DIR"] = os.path.join(self._tmpdir, "run")
-        env["TMPDIR"] = self._tmpdir
+        env["HOME"] = root
+        env["XDG_STATE_HOME"] = os.path.join(root, "state")
+        env["XDG_CONFIG_HOME"] = os.path.join(root, "config")
+        env["XDG_RUNTIME_DIR"] = os.path.join(root, "rt")
+        env["TMPDIR"] = env["XDG_RUNTIME_DIR"]
         os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700, exist_ok=True)
         self.process = subprocess.Popen(
             [sys.executable, os.path.join(HERE, "serve.py"), "--port", "0", "--jig", JIG, "--", *core_args],
@@ -55,7 +62,7 @@ class Proxy:
             self.process.wait(timeout=5)
         if self.process.stdout:
             self.process.stdout.close()
-        shutil.rmtree(self._tmpdir, ignore_errors=True)
+        self._tmp.cleanup()
 
     def get(self, path, token=None, host=None):
         request = urllib.request.Request(f"{self.base}{path}?token={token or self.token}")
@@ -349,7 +356,7 @@ class SocketAttachTest(unittest.TestCase):
                 stream.close()
 
     def test_socket_mode_attaches_streams_and_leaves_core_running_on_proxy_exit(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temp_dir() as tmp:
             env = self._isolated_env(tmp)
             core, sid, sock_path = self._start_core(env)
 
@@ -388,7 +395,7 @@ class SocketAttachTest(unittest.TestCase):
             self.assertIsNotNone(serve._probe_socket(sock_path))
 
     def test_session_background_mode_returns_url_and_exits_when_core_stops(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temp_dir() as tmp:
             env = self._isolated_env(tmp)
             core, sid, _ = self._start_core(env)
 
@@ -445,7 +452,7 @@ class SocketAttachTest(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
 
     def test_example_web_action_launches_bundled_proxy_and_opens_url(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with temp_dir() as tmp:
             config_dir = os.path.join(tmp, "config")
             bin_dir = os.path.join(tmp, "bin")
             url_file = os.path.join(tmp, "opened.url")
