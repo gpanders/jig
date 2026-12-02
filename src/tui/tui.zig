@@ -906,6 +906,15 @@ pub const Tui = struct {
         return .{ .ctx = &self.loop.queue, .sendFn = sendCoreMessage };
     }
 
+    /// Where an in-process core sends its connection's messages.
+    pub fn deliveries(self: *Tui) protocol.Sink(protocol.Delivery, .blocking) {
+        return .{ .ctx = &self.loop.queue, .sendFn = sendCoreDelivery };
+    }
+
+    fn sendCoreDelivery(ctx: *anyopaque, delivery: protocol.Delivery) bool {
+        return sendCoreMessage(ctx, delivery.message);
+    }
+
     fn sendCoreMessage(ctx: *anyopaque, message: protocol.Message) bool {
         const queue: *Queue = @ptrCast(@alignCast(ctx));
         queue.push(.{ .core = message }) catch |err| {

@@ -96,11 +96,17 @@ pub fn readRequest(
 
 /// Writes one response or notification as one line.
 pub fn writeMessage(writer: *std.Io.Writer, message: Message) std.Io.Writer.Error!void {
+    return writeDelivery(writer, .{ .message = message });
+}
+
+/// Writes one message as one line. A notification names its subscribed
+/// agent in `agent`.
+pub fn writeDelivery(writer: *std.Io.Writer, delivery: protocol.Delivery) std.Io.Writer.Error!void {
     const span = trace.begin("wire.write");
     defer span.end();
     var json: std.json.Stringify = .{ .writer = writer };
     try json.beginObject();
-    switch (message) {
+    switch (delivery.message) {
         .response => |response| {
             try json.objectField("id");
             try json.write(response.id);
@@ -120,6 +126,10 @@ pub fn writeMessage(writer: *std.Io.Writer, message: Message) std.Io.Writer.Erro
         inline else => |payload, tag| {
             try json.objectField("method");
             try json.write(@tagName(tag));
+            if (delivery.agent) |agent| {
+                try json.objectField("agent");
+                try json.write(agent);
+            }
             if (@TypeOf(payload) != void) {
                 try json.objectField("params");
                 try json.write(payload);

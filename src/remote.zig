@@ -55,17 +55,18 @@ pub const CoreEnd = struct {
 
     /// Where the core sends its messages. A message is on its way to the client
     /// when `send` returns.
-    pub fn sink(self: *CoreEnd) protocol.Sink(Message, .blocking) {
+    pub fn sink(self: *CoreEnd) protocol.Sink(protocol.Delivery, .blocking) {
         return .{ .ctx = self, .sendFn = send };
     }
 
-    fn send(ctx: *anyopaque, message: Message) bool {
+    fn send(ctx: *anyopaque, delivery: protocol.Delivery) bool {
         const self: *CoreEnd = @ptrCast(@alignCast(ctx));
+        const message = delivery.message;
         const outcome: ?protocol.Response.Outcome = if (message == .response and
             self.waiting.load(.acquire) == message.response.id) message.response.outcome else null;
         const written = if (self.writing.lock(self.io)) |_| locked: {
             defer self.writing.unlock(self.io);
-            break :locked write(self.out, message);
+            break :locked write(self.out, delivery);
         } else |_| false;
         if (outcome) |answer| switch (answer) {
             .err => self.readOn(),
@@ -80,8 +81,8 @@ pub const CoreEnd = struct {
         return written;
     }
 
-    fn write(out: *Io.Writer, message: Message) bool {
-        wire.writeMessage(out, message) catch return false;
+    fn write(out: *Io.Writer, delivery: protocol.Delivery) bool {
+        wire.writeDelivery(out, delivery) catch return false;
         out.flush() catch return false;
         return true;
     }
@@ -134,14 +135,17 @@ pub const CoreEnd = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.Invalid => {
                 self.report("not a request", text);
-                if (try wire.rejection(self.gpa, text)) |response| _ = self.sink().send(.{ .response = response });
+                if (try wire.rejection(self.gpa, text)) |response| {
+                    _ = self.sink().send(.{ .message = .{ .response = response } });
+                }
                 return false;
             },
         };
         const settles = request.method == .restart or request.method == .stop;
         if (request.method == .restart and in.bufferedLen() > 0) {
             request.deinit(self.gpa);
-            _ = self.sink().send(.{ .response = .{ .id = request.id, .outcome = .{ .err = .{ .code = .busy } } } });
+            const busy: protocol.Response = .{ .id = request.id, .outcome = .{ .err = .{ .code = .busy } } };
+            _ = self.sink().send(.{ .message = .{ .response = busy } });
             return false;
         }
         if (settles) {
@@ -544,17 +548,18 @@ test "refused request frees resources, reports error and closes connection" {
     );
 }
 
-test "the core's end writes each message as one line and frees it" {
+test "the core's end writes each message as one line with its agent and frees it" {
     var fixture: CoreFixture = undefined;
     fixture.init();
     defer fixture.deinit();
 
     const sink = fixture.end.sink();
-    try testing.expect(sink.send(.{ .text_delta = try testing.allocator.dupe(u8, "a\nb") }));
-    try testing.expect(sink.send(.replay_end));
+    const delta: Message = .{ .text_delta = try testing.allocator.dupe(u8, "a\nb") };
+    try testing.expect(sink.send(.{ .agent = "s/1", .message = delta }));
+    try testing.expect(sink.send(.{ .message = .replay_end }));
 
     try testing.expectEqualStrings(
-        "{\"method\":\"text_delta\",\"params\":\"a\\nb\"}\n{\"method\":\"replay_end\"}\n",
+        "{\"method\":\"text_delta\",\"agent\":\"s/1\",\"params\":\"a\\nb\"}\n{\"method\":\"replay_end\"}\n",
         fixture.out.written(),
     );
 }
@@ -922,7 +927,8 @@ test "after a restart, the core's end reads nothing more until it reads on" {
 
     try pipe.write.writeStreamingAll(io, "{\"id\":1,\"method\":\"restart\"}\n");
     try requests.waitForLen(1);
-    try testing.expect(fixture.end.sink().send(.{ .response = .{ .id = 1, .outcome = .{ .result = .restart } } }));
+    const restarted: protocol.Response = .{ .id = 1, .outcome = .{ .result = .restart } };
+    try testing.expect(fixture.end.sink().send(.{ .message = .{ .response = restarted } }));
     try pipe.write.writeStreamingAll(io, "{\"id\":2,\"method\":\"interrupt\",\"params\":\"a\"}\n");
     requests.collect();
     try testing.expectEqual(1, requests.events.items.len);
@@ -948,7 +954,8 @@ test "a restart whose answer cannot be written ends the wait of the core's end" 
     defer _ = serving.cancel(io) catch {};
 
     try requests.waitForLen(1);
-    try testing.expect(!end.sink().send(.{ .response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy } } } }));
+    const busy: protocol.Response = .{ .id = 1, .outcome = .{ .err = .{ .code = .busy } } };
+    try testing.expect(!end.sink().send(.{ .message = .{ .response = busy } }));
     try serving.await(io);
 }
 

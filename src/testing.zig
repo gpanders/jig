@@ -238,6 +238,10 @@ pub fn EventLog(comptime T: type) type {
         mutex: std.Io.Mutex = .init,
         incoming: std.ArrayList(T) = .empty,
         events: std.ArrayList(T) = .empty,
+        incoming_agents: std.ArrayList(?[]const u8) = .empty,
+        /// The subscribed agent of each event in `events`. Null for an
+        /// event that names none, or that came through `sink`.
+        agents: std.ArrayList(?[]const u8) = .empty,
         arrived: std.Io.Event = .unset,
         /// Says which events to drop, for a test that ignores when they come.
         /// A status that starts or ends a run is never dropped.
@@ -252,6 +256,21 @@ pub fn EventLog(comptime T: type) type {
             for (self.events.items) |event| event.deinit(std.testing.allocator);
             self.events.deinit(std.testing.allocator);
             self.incoming.deinit(std.testing.allocator);
+            self.clearAgents();
+            self.agents.deinit(std.testing.allocator);
+            self.incoming_agents.deinit(std.testing.allocator);
+        }
+
+        /// A sink of deliveries that keeps each event's agent in `agents`.
+        pub fn deliveries(self: *Self) protocol.Sink(protocol.Delivery, .blocking) {
+            comptime std.debug.assert(T == protocol.Message);
+            return .{ .ctx = self, .sendFn = sendDelivery };
+        }
+
+        /// Forgets the agents of the events collected so far.
+        pub fn clearAgents(self: *Self) void {
+            for (self.agents.items) |agent| if (agent) |name| std.testing.allocator.free(name);
+            self.agents.clearRetainingCapacity();
         }
 
         pub fn sink(self: *Self) protocol.Sink(T, .blocking) {
@@ -355,11 +374,30 @@ pub fn EventLog(comptime T: type) type {
             self.events.appendSlice(std.testing.allocator, self.incoming.items) catch {
                 for (self.incoming.items) |event| event.deinit(std.testing.allocator);
             };
+            self.agents.appendSlice(std.testing.allocator, self.incoming_agents.items) catch {
+                for (self.incoming_agents.items) |agent| if (agent) |name| std.testing.allocator.free(name);
+            };
             self.incoming.clearRetainingCapacity();
+            self.incoming_agents.clearRetainingCapacity();
+        }
+
+        fn sendDelivery(ctx: *anyopaque, delivery: protocol.Delivery) bool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            const agent = if (delivery.agent) |name| std.testing.allocator.dupe(u8, name) catch return false else null;
+            if (!self.keep(delivery.message, agent)) {
+                if (agent) |name| std.testing.allocator.free(name);
+                return false;
+            }
+            return true;
         }
 
         fn send(ctx: *anyopaque, event: T) bool {
             const self: *Self = @ptrCast(@alignCast(ctx));
+            return self.keep(event, null);
+        }
+
+        /// Takes `event` and `agent`, or neither when it returns false.
+        fn keep(self: *Self, event: T, agent: ?[]const u8) bool {
             self.mutex.lockUncancelable(io);
             const changed = if (T == protocol.Message)
                 event == .status and (event.status.run != null) != self.running
@@ -369,11 +407,16 @@ pub fn EventLog(comptime T: type) type {
             if (!changed) if (self.skip) |skip| if (skip(event)) {
                 self.mutex.unlock(io);
                 event.deinit(std.testing.allocator);
+                if (agent) |name| std.testing.allocator.free(name);
                 return true;
             };
             {
                 defer self.mutex.unlock(io);
-                self.incoming.append(std.testing.allocator, event) catch return false;
+                self.incoming_agents.append(std.testing.allocator, agent) catch return false;
+                self.incoming.append(std.testing.allocator, event) catch {
+                    _ = self.incoming_agents.pop();
+                    return false;
+                };
             }
             self.arrived.set(io);
             return true;

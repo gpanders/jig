@@ -18,7 +18,7 @@ const protocol = @import("../protocol.zig");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Message = protocol.Message;
-pub const ClientSink = protocol.Sink(Message, .blocking);
+pub const ClientSink = protocol.Sink(protocol.Delivery, .blocking);
 const assert = std.debug.assert;
 
 const Outbox = @This();
@@ -74,6 +74,8 @@ pub const Report = struct {
 
 const Entry = struct {
     message: Message,
+    /// Owned.
+    agent: ?[]const u8,
     budget: Budget,
     bytes: u32,
     size: u32,
@@ -88,6 +90,12 @@ const Entry = struct {
             break :shrunk "";
         };
         return self.message;
+    }
+
+    fn deinit(self: *Entry, gpa: Allocator) void {
+        self.settle(gpa).deinit(gpa);
+        if (self.agent) |agent| gpa.free(agent);
+        self.* = undefined;
     }
 };
 
@@ -107,14 +115,16 @@ pub fn create(gpa: Allocator, io: Io, client: ClientSink, limit_bytes: u32, repo
 
 /// Frees the outbox once its writer returned, or when it never started.
 pub fn destroy(self: *Outbox) void {
-    for (self.entries.items) |*entry| entry.settle(self.gpa).deinit(self.gpa);
+    for (self.entries.items) |*entry| entry.deinit(self.gpa);
     self.entries.deinit(self.gpa);
     self.gpa.destroy(self);
 }
 
-/// Takes ownership of `message` and queues it for the client without waiting on the writer.
-pub fn put(self: *Outbox, message: Message, budget: Budget) void {
-    if (self.queue(message, budget) == .gave_up) self.report.deliver(.gave_up);
+/// Takes ownership of `message` and queues it for the client without waiting
+/// on the writer. `agent` names the subscription it belongs to. Null for a
+/// response or a message about the whole session.
+pub fn put(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget) void {
+    if (self.queue(agent, message, budget) == .gave_up) self.report.deliver(.gave_up);
 }
 
 /// Asks the writer for `marked` once the messages queued before now went to
@@ -128,7 +138,7 @@ pub fn mark(self: *Outbox) void {
     self.changed.signal(self.io);
 }
 
-fn queue(self: *Outbox, message: Message, budget: Budget) enum { queued, gave_up } {
+fn queue(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget) enum { queued, gave_up } {
     const full = sizeOf(message);
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
@@ -138,7 +148,7 @@ fn queue(self: *Outbox, message: Message, budget: Budget) enum { queued, gave_up
         return .queued;
     }
     if (self.queued + full > @as(u64, self.limit_bytes) * hard_factor) {
-        for (self.entries.items) |*entry| entry.settle(self.gpa).deinit(self.gpa);
+        for (self.entries.items) |*entry| entry.deinit(self.gpa);
         self.entries.clearRetainingCapacity();
         self.bytes = 0;
         self.queued = 0;
@@ -148,11 +158,11 @@ fn queue(self: *Outbox, message: Message, budget: Budget) enum { queued, gave_up
         return .gave_up;
     }
     if (message == .resync) self.sync = .current;
-    self.enqueue(message, budget, full);
+    self.enqueue(agent, message, budget, full);
     return .queued;
 }
 
-fn enqueue(self: *Outbox, message: Message, budget: Budget, full: u32) void {
+fn enqueue(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget, full: u32) void {
     const droppable = budget == .limited and canDrop(message);
     if (droppable and self.sync != .current) return message.deinit(self.gpa);
     const size: u32 = if (budget == .limited) full else 0;
@@ -162,13 +172,19 @@ fn enqueue(self: *Outbox, message: Message, budget: Budget, full: u32) void {
         if (droppable) return message.deinit(self.gpa);
     }
     defer self.changed.signal(self.io);
-    if (self.join(message, budget, size, full)) return;
+    if (self.join(agent, message, budget, size, full)) return;
+    const owned = if (agent) |name| self.gpa.dupe(u8, name) catch {
+        if (droppable) self.markMissed();
+        return message.deinit(self.gpa);
+    } else null;
     self.entries.append(self.gpa, .{
         .message = message,
+        .agent = owned,
         .budget = budget,
         .bytes = size,
         .size = full,
     }) catch {
+        if (owned) |name| self.gpa.free(name);
         if (droppable) self.markMissed();
         return message.deinit(self.gpa);
     };
@@ -195,9 +211,10 @@ pub fn write(self: *Outbox) void {
         .batch => |marked| {
             for (batch.items) |*entry| {
                 const message = entry.settle(gpa);
+                defer if (entry.agent) |agent| gpa.free(agent);
                 if (refused) {
                     message.deinit(gpa);
-                } else if (!self.client.send(message)) {
+                } else if (!self.client.send(.{ .agent = entry.agent, .message = message })) {
                     message.deinit(gpa);
                     refused = true;
                     self.report.deliver(.gone);
@@ -247,7 +264,7 @@ fn dropAll(self: *Outbox) u32 {
     self.queued = 0;
     for (self.entries.items) |*entry| {
         if (entry.budget == .limited and canDrop(entry.message)) {
-            entry.settle(self.gpa).deinit(self.gpa);
+            entry.deinit(self.gpa);
             dropped += 1;
             continue;
         }
@@ -266,10 +283,12 @@ fn markMissed(self: *Outbox) void {
     if (self.sync == .current) self.sync = .lost;
 }
 
-fn join(self: *Outbox, message: Message, budget: Budget, size: u32, full: u32) bool {
+fn join(self: *Outbox, agent: ?[]const u8, message: Message, budget: Budget, size: u32, full: u32) bool {
     if (self.entries.items.len == 0) return false;
     const last = &self.entries.items[self.entries.items.len - 1];
     if (last.budget != budget) return false;
+    if ((last.agent == null) != (agent == null)) return false;
+    if (last.agent) |before| if (!std.mem.eql(u8, before, agent.?)) return false;
     if (!joins(last.message, message)) return false;
     var copy = message;
     const text = textOf(&copy).?.*;
@@ -401,14 +420,14 @@ test "deltas that wait join the delta of their kind before them" {
     defer log.deinit();
     var reports: Reports = .{};
     defer reports.deinit();
-    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 1 << 16, reports.report());
-    outbox.put(.{ .text_delta = dupe("a") }, .limited);
-    outbox.put(.{ .text_delta = dupe("b") }, .limited);
-    outbox.put(.{ .thinking_delta = dupe("c") }, .limited);
-    outbox.put(.{ .text_delta = dupe("d") }, .limited);
-    outbox.put(toolOutput("1", "x"), .limited);
-    outbox.put(toolOutput("1", "y"), .limited);
-    outbox.put(toolOutput("2", "z"), .limited);
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 1 << 16, reports.report());
+    outbox.put(null, .{ .text_delta = dupe("a") }, .limited);
+    outbox.put(null, .{ .text_delta = dupe("b") }, .limited);
+    outbox.put(null, .{ .thinking_delta = dupe("c") }, .limited);
+    outbox.put(null, .{ .text_delta = dupe("d") }, .limited);
+    outbox.put(null, toolOutput("1", "x"), .limited);
+    outbox.put(null, toolOutput("1", "y"), .limited);
+    outbox.put(null, toolOutput("2", "z"), .limited);
     outbox.close();
     outbox.write();
     outbox.destroy();
@@ -424,21 +443,45 @@ test "deltas that wait join the delta of their kind before them" {
     try testing.expectEqual(0, reports.news.items.len);
 }
 
+test "deltas of different agents stay apart and each keeps its agent" {
+    var log: EventLog = .{};
+    defer log.deinit();
+    var reports: Reports = .{};
+    defer reports.deinit();
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 1 << 16, reports.report());
+    outbox.put("s", .{ .text_delta = dupe("a") }, .limited);
+    outbox.put("s/1", .{ .text_delta = dupe("b") }, .limited);
+    outbox.put("s/1", .{ .text_delta = dupe("c") }, .limited);
+    outbox.put(null, .{ .text_delta = dupe("d") }, .limited);
+    outbox.close();
+    outbox.write();
+    outbox.destroy();
+
+    log.collect();
+    try testing.expectEqual(3, log.events.items.len);
+    try testing.expectEqualStrings("a", log.events.items[0].text_delta);
+    try testing.expectEqualStrings("s", log.agents.items[0].?);
+    try testing.expectEqualStrings("bc", log.events.items[1].text_delta);
+    try testing.expectEqualStrings("s/1", log.agents.items[1].?);
+    try testing.expectEqualStrings("d", log.events.items[2].text_delta);
+    try testing.expectEqual(null, log.agents.items[2]);
+}
+
 test "an outbox over its limit keeps undroppable messages and reports stale once the client reads" {
     var log: EventLog = .{};
     defer log.deinit();
     var reports: Reports = .{};
     defer reports.deinit();
-    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 64, reports.report());
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 64, reports.report());
     defer outbox.destroy();
-    outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }, .limited);
-    outbox.put(.{ .notice = .{ .kind = .info, .text = dupe("dropped") } }, .limited);
-    outbox.put(.{ .prompts_returned = .{ .count = 1, .text = dupe("hi") } }, .limited);
-    outbox.put(.{ .text_delta = dupe("a") }, .limited);
-    outbox.put(.{ .text_delta = dupe(&@as([64]u8, @splat('b'))) }, .limited);
-    outbox.put(.{ .dialog_close = 3 }, .limited);
-    outbox.put(.{ .subscription_end = dupe("root") }, .limited);
-    outbox.put(.{ .text_delta = dupe("after") }, .limited);
+    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }, .limited);
+    outbox.put(null, .{ .notice = .{ .kind = .info, .text = dupe("dropped") } }, .limited);
+    outbox.put(null, .{ .prompts_returned = .{ .count = 1, .text = dupe("hi") } }, .limited);
+    outbox.put(null, .{ .text_delta = dupe("a") }, .limited);
+    outbox.put(null, .{ .text_delta = dupe(&@as([64]u8, @splat('b'))) }, .limited);
+    outbox.put(null, .{ .dialog_close = 3 }, .limited);
+    outbox.put(null, .{ .subscription_end = dupe("root") }, .limited);
+    outbox.put(null, .{ .text_delta = dupe("after") }, .limited);
     var writer = try testing.io.concurrent(write, .{outbox});
     var joined = false;
     defer if (!joined) {
@@ -447,8 +490,8 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     };
     try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
 
-    outbox.put(.resync, .exempt);
-    outbox.put(.{ .text_delta = dupe(&@as([128]u8, @splat('c'))) }, .exempt);
+    outbox.put(null, .resync, .exempt);
+    outbox.put(null, .{ .text_delta = dupe(&@as([128]u8, @splat('c'))) }, .exempt);
     outbox.close();
     writer.await(testing.io);
     joined = true;
@@ -470,11 +513,11 @@ test "an outbox over its limit keeps the client's state and reports stale only w
     defer log.deinit();
     var reports: Reports = .{};
     defer reports.deinit();
-    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 16, reports.report());
-    outbox.put(.resync, .exempt);
-    outbox.put(.{ .user_message = .{ .text = dupe("state"), .time = 0 } }, .exempt);
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 16, reports.report());
+    outbox.put(null, .resync, .exempt);
+    outbox.put(null, .{ .user_message = .{ .text = dupe("state"), .time = 0 } }, .exempt);
     const failure: protocol.Response.Error = .{ .code = .detached, .message = dupe(&@as([32]u8, @splat('e'))) };
-    outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .err = failure } } }, .limited);
+    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .err = failure } } }, .limited);
     outbox.close();
     outbox.write();
     outbox.destroy();
@@ -488,7 +531,7 @@ test "an outbox over its limit keeps the client's state and reports stale only w
     try testing.expectEqual(0, reports.news.items.len);
 }
 
-fn refuse(_: *anyopaque, _: Message) bool {
+fn refuse(_: *anyopaque, _: protocol.Delivery) bool {
     return false;
 }
 
@@ -497,9 +540,9 @@ test "a client that refuses a message is reported gone once" {
     defer reports.deinit();
     const nowhere: ClientSink = .{ .ctx = undefined, .sendFn = refuse };
     const outbox: *Outbox = try .create(testing.allocator, testing.io, nowhere, 1 << 16, reports.report());
-    outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }, .limited);
-    outbox.put(.replay_end, .limited);
-    outbox.put(.{ .notice = .{ .kind = .info, .text = dupe("lost") } }, .limited);
+    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }, .limited);
+    outbox.put(null, .replay_end, .limited);
+    outbox.put(null, .{ .notice = .{ .kind = .info, .text = dupe("lost") } }, .limited);
     outbox.close();
     outbox.write();
     outbox.destroy();
@@ -511,9 +554,9 @@ test "a mark is reported once the messages before it went to the client" {
     defer log.deinit();
     var reports: Reports = .{};
     defer reports.deinit();
-    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 1 << 16, reports.report());
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 1 << 16, reports.report());
     defer outbox.destroy();
-    outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .result = .restart } } }, .limited);
+    outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .restart } } }, .limited);
     outbox.mark();
     var writer = try testing.io.concurrent(write, .{outbox});
     defer {
@@ -531,16 +574,16 @@ test "an outbox gives up on a client once what it cannot drop passes a hard limi
     defer log.deinit();
     var reports: Reports = .{};
     defer reports.deinit();
-    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 64, reports.report());
+    const outbox: *Outbox = try .create(testing.allocator, testing.io, log.deliveries(), 64, reports.report());
     defer outbox.destroy();
     var sent: u32 = 0;
     while (!outbox.gave_up and sent < 2_000) : (sent += 1) {
-        outbox.put(.{ .response = .{ .id = sent, .outcome = .{ .result = .submit } } }, .limited);
-        outbox.put(.{ .user_message = .{ .text = dupe("a prompt from the replay"), .time = 0 } }, .exempt);
+        outbox.put(null, .{ .response = .{ .id = sent, .outcome = .{ .result = .submit } } }, .limited);
+        outbox.put(null, .{ .user_message = .{ .text = dupe("a prompt from the replay"), .time = 0 } }, .exempt);
     }
     try testing.expect(outbox.gave_up);
     try testing.expectEqual(0, outbox.entries.items.len);
-    outbox.put(.{ .user_message = .{ .text = dupe("after"), .time = 0 } }, .exempt);
+    outbox.put(null, .{ .user_message = .{ .text = dupe("after"), .time = 0 } }, .exempt);
     try testing.expectEqual(0, outbox.entries.items.len);
     outbox.mark();
     var writer = try testing.io.concurrent(write, .{outbox});

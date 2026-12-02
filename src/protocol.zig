@@ -407,6 +407,15 @@ pub const Prompt = struct {
 };
 
 /// A message that the core sends without a request.
+/// A message and the agent whose subscription it belongs to. The sink that
+/// takes it owns `message` and copies `agent` to keep it.
+pub const Delivery = struct {
+    /// The subscribed agent. Null for a response and for a message about
+    /// the whole session.
+    agent: ?[]const u8 = null,
+    message: Message,
+};
+
 pub const Message = union(enum) {
     response: Response,
     /// Begins the replay of a subscribed agent's transcript: the earlier

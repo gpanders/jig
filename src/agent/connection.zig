@@ -18,7 +18,12 @@ pub const Peer = struct {
     }
 
     pub fn send(self: Peer, message: protocol.Message, budget: Outbox.Budget) void {
-        self.outbox.put(message, budget);
+        self.outbox.put(null, message, budget);
+    }
+
+    /// Sends `message` as part of the subscription to `agent`.
+    pub fn sendFor(self: Peer, agent: []const u8, message: protocol.Message, budget: Outbox.Budget) void {
+        self.outbox.put(agent, message, budget);
     }
 
     /// Asks for `marked` once the messages sent before now went to the client.

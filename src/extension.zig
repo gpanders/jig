@@ -9649,7 +9649,7 @@ test "Lua tool and hook participate in an agent run" {
     t.host.sink = core.notifier();
     t.host.abort = &core.root.abort;
     try core.start();
-    const link = try core.connect(log.sink(), null);
+    const link = try core.connect(log.deliveries(), null);
     defer link.close();
 
     try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
@@ -10143,7 +10143,7 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and child ag
     t.host.abort = &core.root.abort;
     t.host.core = .from(core);
     try core.start();
-    const link = try core.connect(log.sink(), null);
+    const link = try core.connect(log.deliveries(), null);
     defer link.close();
 
     try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
@@ -10256,7 +10256,7 @@ test "turn_start event.events appends ephemeral events to one request without en
     t.host.abort = &core.root.abort;
     t.host.core = .from(core);
     try core.start();
-    const link = try core.connect(log.sink(), null);
+    const link = try core.connect(log.deliveries(), null);
     defer link.close();
 
     try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
@@ -10356,7 +10356,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         t.host.abort = &core.root.abort;
         t.host.core = .from(core);
         try core.start();
-        const link = try core.connect(log.sink(), null);
+        const link = try core.connect(log.deliveries(), null);
         defer link.close();
         try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
         try testing.expect(
@@ -10440,7 +10440,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         t.host.abort = &core.root.abort;
         t.host.core = .from(core);
         try core.start();
-        const link = try core.connect(log.sink(), null);
+        const link = try core.connect(log.deliveries(), null);
         defer link.close();
         try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
         try testing.expect(
@@ -10526,7 +10526,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         t.host.abort = &core.root.abort;
         t.host.core = .from(core);
         try core.start();
-        const link = try core.connect(log.sink(), null);
+        const link = try core.connect(log.deliveries(), null);
         defer link.close();
         try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
         try testing.expect(
@@ -10602,7 +10602,7 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
             t.host.abort = &core.root.abort;
             t.host.core = .from(core);
             try core.start();
-            const link = try core.connect(log.sink(), null);
+            const link = try core.connect(log.deliveries(), null);
             defer link.close();
             try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
             try testing.expect(
@@ -10801,7 +10801,7 @@ test "turn_end and run_end hooks run Lua loops and jig.exec after an interrupt" 
     t.host.abort = &core.root.abort;
     t.host.core = .from(core);
     try core.start();
-    const link = try core.connect(log.sink(), null);
+    const link = try core.connect(log.deliveries(), null);
     defer link.close();
 
     try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));

@@ -3781,7 +3781,7 @@ const CatalogTest = struct {
             .cwd = "/work",
         });
         try self.core.start();
-        self.link = try self.core.connect(self.log.sink(), null);
+        self.link = try self.core.connect(self.log.deliveries(), null);
         _ = self.link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } });
         try self.log.waitFor(.response, 1);
     }
@@ -3942,7 +3942,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
         defer log.deinit();
         try core.start();
         defer core.stop();
-        const link = try core.connect(log.sink(), null);
+        const link = try core.connect(log.deliveries(), null);
         defer link.close();
         _ = link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } });
         try log.waitFor(.response, 1);
@@ -4023,7 +4023,7 @@ test "catalog refresh waits for async auth command and clears pending wait on au
         defer log.deinit();
         try core.start();
         defer core.stop();
-        const link = try core.connect(log.sink(), null);
+        const link = try core.connect(log.deliveries(), null);
         defer link.close();
         _ = link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } });
         try log.waitFor(.response, 1);
@@ -4117,7 +4117,7 @@ test "the tools prompt shows its tool calls as one done group and then the answe
     defer ui.deinit();
     try core.start();
     defer core.stop();
-    const link = try core.connect(ui.sink(), null);
+    const link = try core.connect(ui.deliveries(), null);
     defer link.close();
     try ui.attach(link.requests().mayBlock());
     defer ui.detach();
@@ -4178,7 +4178,7 @@ test "the tools prompt shows its tool calls as one done group and then the answe
 fn shownRows(arena: std.mem.Allocator, core: *Core, prompt: ?[]const u8) ![]const []const u8 {
     const ui = try tui.Tui.init(testing.allocator, testing.io);
     defer ui.deinit();
-    const link = try core.connect(ui.sink(), null);
+    const link = try core.connect(ui.deliveries(), null);
     defer link.close();
     try ui.attach(link.requests().mayBlock());
     defer ui.detach();
