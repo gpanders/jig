@@ -125,7 +125,10 @@ pub fn wireEncode(h: *Harness) !Result {
             .call_id = "call-1",
             .is_error = false,
             .summary = .{ .text = "a result" },
-            .expanded = .{ .text = text, .runs = runs },
+            .body = &.{.{ .bundle = .{ .entries = &.{.{
+                .mime = "application/vnd.jig.segments+json",
+                .value = .{ .segments = .{ .text = text, .runs = runs } },
+            }} } }},
             .time = 0,
         } },
         .buffer = buffer,
@@ -152,7 +155,7 @@ pub fn wireDecode(h: *Harness) !Result {
         .call_id = "call-1",
         .is_error = false,
         .summary = .{ .text = "a result" },
-        .expanded = .{ .text = text },
+        .body = &.{.{ .bundle = .{ .entries = &.{.{ .mime = "text/plain", .value = .{ .text = text } }} } }},
         .time = 0,
     } };
     var encoding: std.Io.Writer.Allocating = .init(h.setup);
@@ -175,7 +178,7 @@ fn noMethod(_: ?*anyopaque, _: protocol.RequestId) ?std.meta.Tag(protocol.Reques
 fn decodeRun(ctx: *Decode) !void {
     const message = try wire.readMessage(ctx.h.allocator(), ctx.line, .{ .of = noMethod });
     defer message.deinit(ctx.h.allocator());
-    std.mem.doNotOptimizeAway(message.tool_result.expanded.text.len);
+    std.mem.doNotOptimizeAway(message.tool_result.body.len);
 }
 
 pub fn markdownParse(h: *Harness) !Result {
@@ -361,18 +364,18 @@ fn writeSession(h: *Harness, dir: std.Io.Dir, bytes: usize) !void {
     while (written < bytes) : (turn += 1) {
         var id_buffer: [16]u8 = undefined;
         const call_id = try std.mem.print(&id_buffer, "call-{d}", .{turn});
-        try file.user("a question about the code", 0);
-        try file.assistant(model, .{
+        _ = try file.user("a question about the code", 0);
+        _ = try file.assistant(model, .{
             .text = "an answer",
             .tool_calls = &.{.{ .id = call_id, .name = "read", .args_json = "{\"path\":\"a\"}" }},
         }, &.{}, 0);
-        try file.toolResult(
+        _ = try file.toolResult(
             call_id,
             false,
             text,
             &.{},
             .{ .text = "a result" },
-            .{ .text = text },
+            &.{.{ .bundle = .{ .entries = &.{.{ .mime = "text/plain", .value = .{ .text = text } }} } }},
             0,
         );
         written += text.len * 2;
@@ -409,38 +412,38 @@ fn removeFixtureDir(h: *Harness, dir: std.Io.Dir) void {
     std.Io.Dir.cwd().deleteTree(h.io, fixture_dir) catch {};
 }
 
-pub fn beforeRequestNoHooks(h: *Harness) !Result {
-    return beforeRequestBench(h, 50, "");
+pub fn turnStartNoHooks(h: *Harness) !Result {
+    return turnStartBench(h, 50, "");
 }
 
-pub fn beforeRequestOneHook10(h: *Harness) !Result {
-    return beforeRequestBench(h, 10, "jig.on('before_request', function(_, _) end)");
+pub fn turnStartOneHook10(h: *Harness) !Result {
+    return turnStartBench(h, 10, "jig.on('turn_start', function(_, _) end)");
 }
 
-pub fn beforeRequestOneHook50(h: *Harness) !Result {
-    return beforeRequestBench(h, 50, "jig.on('before_request', function(_, _) end)");
+pub fn turnStartOneHook50(h: *Harness) !Result {
+    return turnStartBench(h, 50, "jig.on('turn_start', function(_, _) end)");
 }
 
-pub fn beforeRequestFiveHooks50(h: *Harness) !Result {
-    return beforeRequestBench(
+pub fn turnStartFiveHooks50(h: *Harness) !Result {
+    return turnStartBench(
         h,
         50,
-        \\jig.on('before_request', function(_, _) end)
-        \\jig.on('before_request', function(_, _) end)
-        \\jig.on('before_request', function(_, event) event.tools.tool_0.description = 'Edited.' end)
-        \\jig.on('before_request', function(_, event) table.insert(event.prompt.jig, 'Note.') end)
-        \\jig.on('before_request', function(_, _) end)
+        \\jig.on('turn_start', function(_, _) end)
+        \\jig.on('turn_start', function(_, _) end)
+        \\jig.on('turn_start', function(_, event) event.tools.tool_0.description = 'Edited.' end)
+        \\jig.on('turn_start', function(_, event) table.insert(event.prompt.jig, 'Note.') end)
+        \\jig.on('turn_start', function(_, _) end)
     );
 }
 
-const BeforeBench = struct {
+const TurnStartBench = struct {
     h: *Harness,
     reg: registry.Registry,
     sections: []const prompt.Section,
     offered: tools.Set,
 };
 
-fn beforeRequestBench(h: *Harness, count: usize, script: []const u8) !Result {
+fn turnStartBench(h: *Harness, count: usize, script: []const u8) !Result {
     var setup: std.heap.ArenaAllocator = .init(h.setup);
     defer setup.deinit();
     const arena = setup.allocator();
@@ -478,17 +481,17 @@ fn beforeRequestBench(h: *Harness, count: usize, script: []const u8) !Result {
     const lines = try arena.dupe([]const u8, &.{"You are a helpful assistant."});
     const sections = try arena.dupe(prompt.Section, &.{.{ .name = "jig", .lines = lines }});
 
-    var ctx: BeforeBench = .{
+    var ctx: TurnStartBench = .{
         .h = h,
         .reg = builder.registry(),
         .sections = sections,
         .offered = offered,
     };
-    return h.measure(&ctx, beforeRequestRun);
+    return h.measure(&ctx, turnStartRun);
 }
 
-fn beforeRequestRun(ctx: *BeforeBench) !void {
+fn turnStartRun(ctx: *TurnStartBench) !void {
     var arena: std.heap.ArenaAllocator = .init(ctx.h.allocator());
     defer arena.deinit();
-    _ = ctx.reg.beforeRequest(arena.allocator(), .{ .sections = ctx.sections, .tools = ctx.offered }, null);
+    _ = ctx.reg.turnStart(arena.allocator(), .{ .sections = ctx.sections, .tools = ctx.offered }, null);
 }

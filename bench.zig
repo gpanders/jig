@@ -27,10 +27,10 @@ const entries = [_]Entry{
     .{ .name = "request.encode 30 messages", .run = workloads.requestEncode },
     .{ .name = "tools.definitions", .run = workloads.toolDefinitions },
     .{ .name = "prompt.render", .run = workloads.promptRender },
-    .{ .name = "before_request.no_hooks 50 tools", .run = workloads.beforeRequestNoHooks },
-    .{ .name = "before_request.1_hook 10 tools", .run = workloads.beforeRequestOneHook10 },
-    .{ .name = "before_request.1_hook 50 tools", .run = workloads.beforeRequestOneHook50 },
-    .{ .name = "before_request.5_hooks 50 tools", .run = workloads.beforeRequestFiveHooks50 },
+    .{ .name = "turn_start.no_hooks 50 tools", .run = workloads.turnStartNoHooks },
+    .{ .name = "turn_start.1_hook 10 tools", .run = workloads.turnStartOneHook10 },
+    .{ .name = "turn_start.1_hook 50 tools", .run = workloads.turnStartOneHook50 },
+    .{ .name = "turn_start.5_hooks 50 tools", .run = workloads.turnStartFiveHooks50 },
 };
 
 pub fn main(init: std.process.Init) !void {
