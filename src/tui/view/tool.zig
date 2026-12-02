@@ -244,7 +244,17 @@ const Body = struct {
         const tool = self.tool;
         const theme = self.theme;
         if (self.part != .result) {
-            if (tool.call_expanded.runs.len > 0) {
+            if (tool.call_markdown and tool.call_expanded.text.len > 0) {
+                try out.append(arena, try view_markdown.widget(
+                    arena,
+                    tool.call_expanded.text,
+                    theme,
+                    self.languages,
+                    .{},
+                    .join,
+                    self.sources,
+                ));
+            } else if (tool.call_expanded.runs.len > 0) {
                 if (try view_text.layoutStyled(
                     arena,
                     tool.call_expanded,
@@ -1252,6 +1262,30 @@ test "markdown tool result renders formatted markdown inside the box" {
     // Row 0 is header, row 1 is top border, row 2 is rendered markdown without raw ** or backticks.
     const line = try rowText(arena, surface, 2);
     try testing.expect(std.mem.find(u8, line, "Answer: ok") != null);
+    try testing.expect(std.mem.find(u8, line, "**") == null);
+    try testing.expect(std.mem.find(u8, line, "`") == null);
+}
+
+test "markdown tool call body renders formatted markdown inside the box" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tool: transcripts.ToolResult = .{
+        .id = "c1",
+        .name = "agent",
+        .call = .{ .text = "researcher: check" },
+        .state = .ok,
+        .open = true,
+        .call_expanded = try Block.init(arena, &.{.{ .text = "**Task:** read `src`" }}),
+        .call_markdown = true,
+    };
+    const w = try widget(arena, &tool, default_theme, 0, .{});
+    const surface = try w.draw(
+        context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
+    );
+    const line = try rowText(arena, surface, 2);
+    try testing.expect(std.mem.find(u8, line, "Task: read src") != null);
     try testing.expect(std.mem.find(u8, line, "**") == null);
     try testing.expect(std.mem.find(u8, line, "`") == null);
 }

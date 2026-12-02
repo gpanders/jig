@@ -22,6 +22,8 @@ pub const ToolResult = struct {
     call_body: protocol.Body = &.{},
     call_expanded: protocol.Block = .{},
     call_tokens: []const ?syntax.Kind = &.{},
+    /// True when `call_expanded.text` should be rendered as Markdown.
+    call_markdown: bool = false,
     summary: protocol.Block = .{},
     /// When the call started to run, in Unix milliseconds. Null until it starts.
     started_ms: ?i64 = null,
@@ -173,6 +175,7 @@ pub const Transcript = struct {
                     .call_body = call.body,
                     .call_expanded = rendered.block,
                     .call_tokens = rendered.tokens,
+                    .call_markdown = rendered.markdown,
                     .open = self.tools == .expanded,
                     .scroll = std.math.maxInt(u32),
                 } }) catch {

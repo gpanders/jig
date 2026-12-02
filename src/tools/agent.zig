@@ -157,14 +157,14 @@ fn render(
             try arena.print("follow up agent {d}", .{target.value});
         return .{
             .summary = try tools.content.text(arena, line),
-            .body = try tools.content.plainBody(arena, args.prompt.value),
+            .body = try tools.content.markdownBody(arena, args.prompt.value),
         };
     }
     const name = if (args.agent) |agent| agent.value else default.name;
     const title = if (args.description) |given| given.value else "";
     return .{
         .summary = try tools.content.text(arena, try arena.print("{s}: {s}", .{ name, title })),
-        .body = try tools.content.plainBody(arena, args.prompt.value),
+        .body = try tools.content.markdownBody(arena, args.prompt.value),
     };
 }
 const testing = std.testing;
@@ -204,4 +204,22 @@ test "the agent tool starts the default agent with the task after the preamble" 
     }, arena, "{\"description\":\"d\",\"prompt\":\"find x\"}");
     try testing.expectEqualStrings("default", started.name);
     try testing.expectEqualStrings(preamble ++ "\n\nfind x", started.task);
+}
+
+test "agent render emits a markdown body for spawn and follow-up prompts" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var set: Agents = .{};
+    const tool = set.tool();
+
+    const spawn_args = "{\"description\":\"audit\",\"prompt\":\"**check** `x`\"}";
+    const spawn = (try tool.render_call.?(&tool, .{ .cwd = "." }, arena, spawn_args)).?;
+    try testing.expectEqual(@as(usize, 1), spawn.body.len);
+    try testing.expectEqualStrings("**check** `x`", spawn.body[0].bundle.markdown().?);
+
+    const follow_args = "{\"to\":3,\"prompt\":\"- step 1\"}";
+    const follow = (try tool.render_call.?(&tool, .{ .cwd = "." }, arena, follow_args)).?;
+    try testing.expectEqual(@as(usize, 1), follow.body.len);
+    try testing.expectEqualStrings("- step 1", follow.body[0].bundle.markdown().?);
 }
