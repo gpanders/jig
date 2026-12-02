@@ -12,6 +12,7 @@ const std = @import("std");
 
 const bench_harness = @import("bench/harness.zig");
 const workloads = @import("bench/workloads.zig");
+const replay = @import("bench/replay.zig");
 const session = @import("bench/session.zig");
 const session_dirs = @import("src/session_dirs.zig");
 
@@ -37,6 +38,7 @@ const entries = [_]Entry{
     .{ .name = "turn_start.1_hook 10 tools", .run = workloads.turnStartOneHook10 },
     .{ .name = "turn_start.1_hook 50 tools", .run = workloads.turnStartOneHook50 },
     .{ .name = "turn_start.5_hooks 50 tools", .run = workloads.turnStartFiveHooks50 },
+    .{ .name = "replay.tui 40 MB", .run = replay.tui40 },
 };
 
 pub fn main(init: std.process.Init) !void {
