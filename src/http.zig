@@ -12,6 +12,7 @@
 
 const builtin = @import("builtin");
 const std = @import("std");
+const config = @import("config.zig");
 const logging = @import("log.zig");
 const tls = @import("tls.zig");
 
@@ -114,12 +115,12 @@ pub const Client = struct {
             return error.InvalidUri;
         }
         for (options.extra_headers) |header| {
-            if (!isValidHeaderName(header.name)) return error.InvalidHeader;
+            if (!config.isToken(header.name)) return error.InvalidHeader;
             if (isManagedHeader(header.name)) return error.InvalidHeader;
-            if (!isValidHeaderValue(header.value)) return error.InvalidHeader;
+            if (!config.isValue(header.value)) return error.InvalidHeader;
         }
         if (options.content_type) |value| {
-            if (!isValidHeaderValue(value)) return error.InvalidHeader;
+            if (!config.isValue(value)) return error.InvalidHeader;
         }
 
         const protocol = Protocol.fromUri(uri) orelse return error.UnsupportedUriScheme;
@@ -465,13 +466,13 @@ const TlsConn = struct {
             &tc.connection.stream_writer.interface,
             &tc.tls_read_buf,
             &tc.tls_write_buf,
-            .require_close_notify,
         ) catch |err| {
-            if (err != error.ReadFailed and err != error.WriteFailed) return err;
             if (err == error.ReadFailed) if (tc.tls_stream.read_err) |e| return e;
             if (err == error.WriteFailed) if (tc.tls_stream.write_err) |e| return e;
-            if (tc.connection.stream_reader.err) |e| return e;
-            if (tc.connection.stream_writer.err) |e| return e;
+            if (err == error.ReadFailed or err == error.WriteFailed) {
+                if (tc.connection.stream_reader.err) |e| return e;
+                if (tc.connection.stream_writer.err) |e| return e;
+            }
             return err;
         };
         return &tc.connection;
@@ -646,16 +647,6 @@ fn isValidUriComponent(component: Uri.Component) bool {
     return true;
 }
 
-fn isValidHeaderName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    for (name) |byte| {
-        const ok = std.ascii.isAlphanumeric(byte) or
-            std.mem.findScalar(u8, "!#$%&'*+-.^_`|~", byte) != null;
-        if (!ok) return false;
-    }
-    return true;
-}
-
 fn isManagedHeader(name: []const u8) bool {
     return std.ascii.eqlIgnoreCase(name, "host") or
         std.ascii.eqlIgnoreCase(name, "content-length") or
@@ -664,54 +655,33 @@ fn isManagedHeader(name: []const u8) bool {
         std.ascii.eqlIgnoreCase(name, "accept-encoding");
 }
 
-fn isValidHeaderValue(value: []const u8) bool {
-    for (value) |byte| {
-        if (byte == '\t') continue;
-        if (byte < 0x20 or byte == 0x7f) return false;
-    }
-    return true;
+fn checkedContentLength(io_r: *Reader, w: ?*Writer, limit: Io.Limit) Reader.StreamError!usize {
+    const reader: *std.http.Reader = @alignCast(@fieldParentPtr("interface", io_r));
+    if (reader.state == .ready) return error.EndOfStream;
+    const remaining_ptr = &reader.state.body_remaining_content_length;
+    const remaining = remaining_ptr.*;
+    const capped = limit.min(.limited64(remaining));
+    const n = (if (w) |dst| reader.in.stream(dst, capped) else reader.in.discard(capped)) catch |err| switch (err) {
+        error.EndOfStream => {
+            const req: *Request = @alignCast(@fieldParentPtr("reader", reader));
+            req.response_truncated = true;
+            return error.ReadFailed;
+        },
+        else => |e| return e,
+    };
+    if (n == remaining) reader.state = .ready else remaining_ptr.* = remaining - n;
+    return n;
 }
 
 fn checkedContentLengthStream(io_r: *Reader, w: *Writer, limit: Io.Limit) Reader.StreamError!usize {
-    const reader: *std.http.Reader = @alignCast(@fieldParentPtr("interface", io_r));
-    if (reader.state == .ready) return error.EndOfStream;
-    const remaining_ptr = &reader.state.body_remaining_content_length;
-    const remaining = remaining_ptr.*;
-    const n = reader.in.stream(w, limit.min(.limited64(remaining))) catch |err| switch (err) {
-        error.EndOfStream => {
-            const req: *Request = @alignCast(@fieldParentPtr("reader", reader));
-            req.response_truncated = true;
-            return error.ReadFailed;
-        },
-        else => |e| return e,
-    };
-    if (n == remaining) {
-        reader.state = .ready;
-    } else {
-        remaining_ptr.* = remaining - n;
-    }
-    return n;
+    return checkedContentLength(io_r, w, limit);
 }
 
 fn checkedContentLengthDiscard(io_r: *Reader, limit: Io.Limit) Reader.Error!usize {
-    const reader: *std.http.Reader = @alignCast(@fieldParentPtr("interface", io_r));
-    if (reader.state == .ready) return error.EndOfStream;
-    const remaining_ptr = &reader.state.body_remaining_content_length;
-    const remaining = remaining_ptr.*;
-    const n = reader.in.discard(limit.min(.limited64(remaining))) catch |err| switch (err) {
-        error.EndOfStream => {
-            const req: *Request = @alignCast(@fieldParentPtr("reader", reader));
-            req.response_truncated = true;
-            return error.ReadFailed;
-        },
-        else => |e| return e,
+    return checkedContentLength(io_r, null, limit) catch |err| switch (err) {
+        error.WriteFailed => unreachable,
+        error.ReadFailed, error.EndOfStream => |e| return e,
     };
-    if (n == remaining) {
-        reader.state = .ready;
-    } else {
-        remaining_ptr.* = remaining - n;
-    }
-    return n;
 }
 
 const testing = std.testing;
@@ -795,19 +765,6 @@ test "http.Client performs GET and POST over plain HTTP with keep-alive reuse" {
 
     try task.await(io);
     try testing.expectEqual(@as(u32, 1), accepted_count);
-}
-
-test "http.Client rejects header values with CR or LF" {
-    var client: Client = .{ .allocator = testing.allocator, .io = testing.io };
-    defer client.deinit();
-    const uri = try Uri.parse("http://127.0.0.1:1/");
-    try testing.expectError(error.InvalidHeader, client.request(.GET, uri, .{
-        .extra_headers = &.{.{ .name = "x-test", .value = "a\r\nx-injected: 1" }},
-    }));
-    try testing.expectError(error.InvalidHeader, client.request(.GET, uri, .{
-        .extra_headers = &.{.{ .name = "x:test", .value = "a" }},
-    }));
-    try testing.expectError(error.InvalidHeader, client.request(.GET, uri, .{ .content_type = "a\nb" }));
 }
 
 test "http.Client pools a connection only after a complete response" {
@@ -910,10 +867,8 @@ test "http.Client performs HTTPS POST and chunked streaming over P-521 root CA" 
             const in = &s_reader.interface;
             const out = &s_writer.interface;
 
-            var rx: [tls.bio_buffer_len]u8 = undefined;
-            var tx: [tls.bio_buffer_len]u8 = undefined;
             var srv: tls.TestServer = undefined;
-            try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem, &rx, &tx);
+            try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
             defer srv.deinit();
             try srv.accept(in, out);
 
@@ -1199,10 +1154,8 @@ test "http.Client reuses HTTPS keep-alive connections and rejects truncated clos
                 var w_buf: [4096]u8 = undefined;
                 var sr = conn.reader(io_arg, &r_buf);
                 var sw = conn.writer(io_arg, &w_buf);
-                var rx: [tls.bio_buffer_len]u8 = undefined;
-                var tx: [tls.bio_buffer_len]u8 = undefined;
                 var srv: tls.TestServer = undefined;
-                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem, &rx, &tx);
+                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
                 defer srv.deinit();
                 try srv.accept(&sr.interface, &sw.interface);
                 for (0..2) |_| {
@@ -1226,10 +1179,8 @@ test "http.Client reuses HTTPS keep-alive connections and rejects truncated clos
                 var w_buf: [4096]u8 = undefined;
                 var sr = conn.reader(io_arg, &r_buf);
                 var sw = conn.writer(io_arg, &w_buf);
-                var rx: [tls.bio_buffer_len]u8 = undefined;
-                var tx: [tls.bio_buffer_len]u8 = undefined;
                 var srv: tls.TestServer = undefined;
-                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem, &rx, &tx);
+                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
                 defer srv.deinit();
                 try srv.accept(&sr.interface, &sw.interface);
                 var req_buf: [512]u8 = undefined;
@@ -1461,10 +1412,8 @@ test "http.Client evicts pooled TLS connection after server sends close_notify" 
                 var w_buf: [4096]u8 = undefined;
                 var sr = conn1.reader(io_arg, &r_buf);
                 var sw = conn1.writer(io_arg, &w_buf);
-                var rx: [tls.bio_buffer_len]u8 = undefined;
-                var tx: [tls.bio_buffer_len]u8 = undefined;
                 var srv: tls.TestServer = undefined;
-                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem, &rx, &tx);
+                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
                 defer srv.deinit();
                 try srv.accept(&sr.interface, &sw.interface);
                 var req_buf: [512]u8 = undefined;
@@ -1487,10 +1436,8 @@ test "http.Client evicts pooled TLS connection after server sends close_notify" 
                 var w_buf: [4096]u8 = undefined;
                 var sr = conn2.reader(io_arg, &r_buf);
                 var sw = conn2.writer(io_arg, &w_buf);
-                var rx: [tls.bio_buffer_len]u8 = undefined;
-                var tx: [tls.bio_buffer_len]u8 = undefined;
                 var srv: tls.TestServer = undefined;
-                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem, &rx, &tx);
+                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
                 defer srv.deinit();
                 try srv.accept(&sr.interface, &sw.interface);
                 var req_buf: [512]u8 = undefined;
@@ -1589,10 +1536,8 @@ test "http.Client evicts pooled TLS connection after delayed close_notify in ker
                 var w_buf: [4096]u8 = undefined;
                 var sr = conn1.reader(io_arg, &r_buf);
                 var sw = conn1.writer(io_arg, &w_buf);
-                var rx: [tls.bio_buffer_len]u8 = undefined;
-                var tx: [tls.bio_buffer_len]u8 = undefined;
                 var srv: tls.TestServer = undefined;
-                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem, &rx, &tx);
+                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
                 defer srv.deinit();
                 try srv.accept(&sr.interface, &sw.interface);
                 var req_buf: [512]u8 = undefined;
@@ -1615,10 +1560,8 @@ test "http.Client evicts pooled TLS connection after delayed close_notify in ker
                     var w_buf2: [4096]u8 = undefined;
                     var sr2 = conn2.reader(io_arg, &r_buf2);
                     var sw2 = conn2.writer(io_arg, &w_buf2);
-                    var rx2: [tls.bio_buffer_len]u8 = undefined;
-                    var tx2: [tls.bio_buffer_len]u8 = undefined;
                     var srv2: tls.TestServer = undefined;
-                    try srv2.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem, &rx2, &tx2);
+                    try srv2.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
                     defer srv2.deinit();
                     try srv2.accept(&sr2.interface, &sw2.interface);
                     var req_buf2: [512]u8 = undefined;

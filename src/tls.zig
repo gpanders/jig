@@ -1,5 +1,5 @@
-//! TLS 1.2/1.3 client backed by mbedTLS 3.6.x, with a sans-I/O core (`Engine`)
-//! and a `std.Io.Reader`/`std.Io.Writer` adapter (`Stream`).
+//! TLS 1.2/1.3 client backed by mbedTLS 3.6.x, exposing a blocking
+//! `std.Io.Reader`/`std.Io.Writer` adapter (`Stream`).
 //!
 //! Workaround for Zig 0.17 stdlib gaps. Remove this module and mbedTLS once
 //! Zig's stdlib adds:
@@ -17,13 +17,9 @@ const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const assert = std.debug.assert;
 
-/// Recommended ciphertext buffer size for `Engine` RX and TX BIOs.
-/// Holds a full TLS 1.3 record (16,645 bytes) plus headroom.
-pub const bio_buffer_len: usize = 18 * 1024;
-
 const host_name_len_max: usize = 255;
 
-/// Upper bound on handshake / record steps without forward progress.
+/// Upper bound on non-application TLS records skipped during one read.
 const io_steps_max: u32 = 1024;
 
 pub const Error = error{
@@ -43,25 +39,6 @@ pub const Error = error{
     CertificateHostnameMismatch,
     CertificateUntrusted,
     CertificateVerifyFailed,
-};
-
-pub const Step = enum {
-    complete,
-    want_read,
-    want_write,
-};
-
-pub const ReadResult = union(enum) {
-    data: usize,
-    want_read,
-    want_write,
-    eof,
-};
-
-pub const WriteResult = union(enum) {
-    written: usize,
-    want_read,
-    want_write,
 };
 
 // psa_crypto_init is thread-safe and returns at once after the first call.
@@ -181,177 +158,74 @@ pub const TrustStore = struct {
     }
 };
 
-const Fifo = struct {
-    buf: []u8,
-    head: usize = 0,
-    tail: usize = 0,
-
-    fn readable(self: *const Fifo) []const u8 {
-        return self.buf[self.head..self.tail];
-    }
-
-    fn consume(self: *Fifo, count: usize) void {
-        assert(count <= self.tail - self.head);
-        self.head += count;
-        if (self.head == self.tail) {
-            self.head = 0;
-            self.tail = 0;
-        }
-    }
-
-    fn append(self: *Fifo, src: []const u8) usize {
-        if (src.len == 0) return 0;
-        if (self.buf.len - self.tail < src.len and self.head > 0) {
-            const len = self.tail - self.head;
-            @memmove(self.buf[0..len], self.buf[self.head..self.tail]);
-            self.head = 0;
-            self.tail = len;
-        }
-        const avail = self.buf.len - self.tail;
-        const count = @min(src.len, avail);
-        @memcpy(self.buf[self.tail..][0..count], src[0..count]);
-        self.tail += count;
-        return count;
-    }
-};
-
-const Bio = struct {
-    rx: Fifo,
-    tx: Fifo,
-
-    fn recv(ctx: ?*anyopaque, out: [*c]u8, len: usize) callconv(.c) c_int {
-        const self: *Bio = @ptrCast(@alignCast(ctx.?));
-        const avail = self.rx.readable();
-        if (avail.len == 0) return c.MBEDTLS_ERR_SSL_WANT_READ;
-        const count = @min(avail.len, len);
-        @memcpy(out[0..count], avail[0..count]);
-        self.rx.consume(count);
-        return @intCast(count);
-    }
+const IoBio = struct {
+    input: *Reader = undefined,
+    output: *Writer = undefined,
+    eof: bool = false,
+    read_failed: bool = false,
+    write_failed: bool = false,
 
     fn send(ctx: ?*anyopaque, data: [*c]const u8, len: usize) callconv(.c) c_int {
-        const self: *Bio = @ptrCast(@alignCast(ctx.?));
-        const written = self.tx.append(data[0..len]);
-        if (written == 0) return c.MBEDTLS_ERR_SSL_WANT_WRITE;
-        return @intCast(written);
-    }
-};
-
-/// Sans-I/O TLS 1.2/1.3 state machine. Does no socket or OS I/O: feed received
-/// ciphertext with `feed`, send encrypted output from `pendingWrite`, and
-/// advance with `handshake`, `read`, and `write`. Must stay pinned in memory
-/// after init.
-pub const Engine = struct {
-    ssl: c.mbedtls_ssl_context,
-    conf: c.mbedtls_ssl_config,
-    bio: Bio,
-
-    pub fn initClient(
-        self: *Engine,
-        trust: *const TrustStore,
-        host: []const u8,
-        rx_buf: []u8,
-        tx_buf: []u8,
-    ) Error!void {
-        if (host.len == 0 or host.len > host_name_len_max) return error.InvalidHostName;
-        if (std.mem.findScalar(u8, host, 0) != null) return error.InvalidHostName;
-        try self.initConfig(c.MBEDTLS_SSL_IS_CLIENT, rx_buf, tx_buf);
-        errdefer self.deinit();
-
-        c.mbedtls_ssl_conf_authmode(&self.conf, c.MBEDTLS_SSL_VERIFY_REQUIRED);
-        // The C API takes a mutable chain but does not change it during verification.
-        c.mbedtls_ssl_conf_ca_chain(&self.conf, @constCast(&trust.chain), null);
-        try self.setup();
-
-        var host_z: [host_name_len_max + 1]u8 = undefined;
-        @memcpy(host_z[0..host.len], host);
-        host_z[host.len] = 0;
-        const host_rc = c.mbedtls_ssl_set_hostname(&self.ssl, &host_z);
-        if (host_rc == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) return error.OutOfMemory;
-        if (host_rc != 0) return error.TlsConfigFailed;
+        const self: *IoBio = @ptrCast(@alignCast(ctx.?));
+        self.output.writeAll(data[0..len]) catch {
+            self.write_failed = true;
+            return c.MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        };
+        self.output.flush() catch {
+            self.write_failed = true;
+            return c.MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+        };
+        return @intCast(len);
     }
 
-    fn initConfig(self: *Engine, endpoint: c_int, rx_buf: []u8, tx_buf: []u8) Error!void {
-        assert(rx_buf.len > 0);
-        assert(tx_buf.len > 0);
-        try ensurePsaInit();
-        c.mbedtls_ssl_init(&self.ssl);
-        c.mbedtls_ssl_config_init(&self.conf);
-        self.bio = .{ .rx = .{ .buf = rx_buf }, .tx = .{ .buf = tx_buf } };
-        errdefer self.deinit();
-
-        const def_rc = c.mbedtls_ssl_config_defaults(
-            &self.conf,
-            endpoint,
-            c.MBEDTLS_SSL_TRANSPORT_STREAM,
-            c.MBEDTLS_SSL_PRESET_DEFAULT,
-        );
-        if (def_rc == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) return error.OutOfMemory;
-        if (def_rc != 0) return error.TlsConfigFailed;
-        c.mbedtls_ssl_conf_rng(&self.conf, psaRng, null);
-    }
-
-    fn setup(self: *Engine) Error!void {
-        const rc = c.mbedtls_ssl_setup(&self.ssl, &self.conf);
-        if (rc == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) return error.OutOfMemory;
-        if (rc != 0) return error.TlsConfigFailed;
-        c.mbedtls_ssl_set_bio(&self.ssl, &self.bio, Bio.send, Bio.recv, null);
-    }
-
-    pub fn deinit(self: *Engine) void {
-        c.mbedtls_ssl_free(&self.ssl);
-        c.mbedtls_ssl_config_free(&self.conf);
-        self.* = undefined;
-    }
-
-    pub fn feed(self: *Engine, ciphertext: []const u8) usize {
-        return self.bio.rx.append(ciphertext);
-    }
-
-    /// True when unread ciphertext or decrypted plaintext is buffered in the engine.
-    pub fn hasBufferedInput(self: *const Engine) bool {
-        return self.bio.rx.readable().len > 0 or c.mbedtls_ssl_get_bytes_avail(&self.ssl) > 0;
-    }
-
-    pub fn pendingWrite(self: *const Engine) []const u8 {
-        return self.bio.tx.readable();
-    }
-
-    pub fn advanceWrite(self: *Engine, count: usize) void {
-        self.bio.tx.consume(count);
-    }
-
-    pub fn handshake(self: *Engine) Error!Step {
-        const rc = c.mbedtls_ssl_handshake(&self.ssl);
-        if (rc == 0) return .complete;
-        if (rc == c.MBEDTLS_ERR_SSL_WANT_READ) return .want_read;
-        if (rc == c.MBEDTLS_ERR_SSL_WANT_WRITE) return .want_write;
-        return mapSslError(&self.ssl, rc, error.TlsHandshakeFailed);
-    }
-
-    pub fn read(self: *Engine, out: []u8) Error!ReadResult {
-        assert(out.len > 0);
-        for (0..io_steps_max) |_| {
-            const rc = c.mbedtls_ssl_read(&self.ssl, out.ptr, out.len);
-            if (rc > 0) return .{ .data = @intCast(rc) };
-            if (rc == 0 or rc == c.MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) return .eof;
-            if (rc == c.MBEDTLS_ERR_SSL_WANT_READ) return .want_read;
-            if (rc == c.MBEDTLS_ERR_SSL_WANT_WRITE) return .want_write;
-            if (rc == c.MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue;
-            return mapSslError(&self.ssl, rc, error.TlsProtocolError);
+    fn recv(ctx: ?*anyopaque, out: [*c]u8, len: usize) callconv(.c) c_int {
+        const self: *IoBio = @ptrCast(@alignCast(ctx.?));
+        if (self.input.buffered().len == 0) {
+            self.input.fillMore() catch |err| switch (err) {
+                error.EndOfStream => {
+                    self.eof = true;
+                    return 0;
+                },
+                error.ReadFailed => {
+                    self.read_failed = true;
+                    return c.MBEDTLS_ERR_SSL_INTERNAL_ERROR;
+                },
+            };
         }
-        return error.TlsProtocolError;
-    }
-
-    pub fn write(self: *Engine, plaintext: []const u8) Error!WriteResult {
-        assert(plaintext.len > 0);
-        const rc = c.mbedtls_ssl_write(&self.ssl, plaintext.ptr, plaintext.len);
-        if (rc > 0) return .{ .written = @intCast(rc) };
-        if (rc == c.MBEDTLS_ERR_SSL_WANT_READ) return .want_read;
-        if (rc == c.MBEDTLS_ERR_SSL_WANT_WRITE) return .want_write;
-        return mapSslError(&self.ssl, rc, error.TlsProtocolError);
+        const avail = self.input.buffered();
+        const count = @min(avail.len, len);
+        @memcpy(out[0..count], avail[0..count]);
+        self.input.toss(count);
+        return @intCast(count);
     }
 };
+
+fn initSslConfig(ssl: *c.mbedtls_ssl_context, conf: *c.mbedtls_ssl_config, endpoint: c_int) Error!void {
+    try ensurePsaInit();
+    c.mbedtls_ssl_init(ssl);
+    c.mbedtls_ssl_config_init(conf);
+    errdefer {
+        c.mbedtls_ssl_free(ssl);
+        c.mbedtls_ssl_config_free(conf);
+    }
+
+    const def_rc = c.mbedtls_ssl_config_defaults(
+        conf,
+        endpoint,
+        c.MBEDTLS_SSL_TRANSPORT_STREAM,
+        c.MBEDTLS_SSL_PRESET_DEFAULT,
+    );
+    if (def_rc == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) return error.OutOfMemory;
+    if (def_rc != 0) return error.TlsConfigFailed;
+    c.mbedtls_ssl_conf_rng(conf, psaRng, null);
+}
+
+fn setupSsl(ssl: *c.mbedtls_ssl_context, conf: *const c.mbedtls_ssl_config, bio: *IoBio) Error!void {
+    const rc = c.mbedtls_ssl_setup(ssl, conf);
+    if (rc == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) return error.OutOfMemory;
+    if (rc != 0) return error.TlsConfigFailed;
+    c.mbedtls_ssl_set_bio(ssl, bio, IoBio.send, IoBio.recv, null);
+}
 
 fn mapSslError(ssl: *const c.mbedtls_ssl_context, rc: c_int, fallback: Error) Error {
     if (rc == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) return error.OutOfMemory;
@@ -368,30 +242,17 @@ fn mapSslError(ssl: *const c.mbedtls_ssl_context, rc: c_int, fallback: Error) Er
     return fallback;
 }
 
-/// Blocking `std.Io.Reader` and `std.Io.Writer` adapter over `Engine`.
+/// Blocking TLS 1.2/1.3 `std.Io.Reader` and `std.Io.Writer` stream.
 /// Must stay pinned in memory after `init`.
 pub const Stream = struct {
-    engine: Engine,
-    rx_buf: [bio_buffer_len]u8,
-    tx_buf: [bio_buffer_len]u8,
-    input: *Reader,
-    output: *Writer,
+    ssl: c.mbedtls_ssl_context,
+    conf: c.mbedtls_ssl_config,
+    bio: IoBio,
     reader: Reader,
     writer: Writer,
     read_err: ?Error = null,
     write_err: ?Error = null,
     eof_reached: bool = false,
-    close: Close,
-
-    /// How a peer must end the stream.
-    pub const Close = enum {
-        /// TCP EOF without close_notify is `error.TlsConnectionTruncated`.
-        require_close_notify,
-        /// Treats TCP EOF without close_notify as end of stream for self-delimited protocols.
-        allow_truncation,
-    };
-
-    const Fill = enum { data, eof };
 
     pub const InitError = Error || Reader.Error || Writer.Error;
 
@@ -403,15 +264,15 @@ pub const Stream = struct {
         output: *Writer,
         read_buffer: []u8,
         write_buffer: []u8,
-        close: Close,
     ) InitError!void {
         assert(read_buffer.len > 0);
-        self.input = input;
-        self.output = output;
+        if (host.len == 0 or host.len > host_name_len_max) return error.InvalidHostName;
+        if (std.mem.findScalar(u8, host, 0) != null) return error.InvalidHostName;
+
+        self.bio = .{ .input = input, .output = output };
         self.read_err = null;
         self.write_err = null;
         self.eof_reached = false;
-        self.close = close;
         self.reader = .{
             .vtable = &.{ .stream = readerStream, .readVec = readerReadVec },
             .buffer = read_buffer,
@@ -423,66 +284,39 @@ pub const Stream = struct {
             .buffer = write_buffer,
             .end = 0,
         };
-        try self.engine.initClient(trust, host, &self.rx_buf, &self.tx_buf);
-        errdefer self.engine.deinit();
-        try self.handshake();
+
+        try initSslConfig(&self.ssl, &self.conf, c.MBEDTLS_SSL_IS_CLIENT);
+        errdefer self.deinit();
+
+        c.mbedtls_ssl_conf_authmode(&self.conf, c.MBEDTLS_SSL_VERIFY_REQUIRED);
+        // The C API takes a mutable chain but does not change it during verification.
+        c.mbedtls_ssl_conf_ca_chain(&self.conf, @constCast(&trust.chain), null);
+        try setupSsl(&self.ssl, &self.conf, &self.bio);
+
+        var host_z: [host_name_len_max + 1]u8 = undefined;
+        @memcpy(host_z[0..host.len], host);
+        host_z[host.len] = 0;
+        const host_rc = c.mbedtls_ssl_set_hostname(&self.ssl, &host_z);
+        if (host_rc == c.MBEDTLS_ERR_SSL_ALLOC_FAILED) return error.OutOfMemory;
+        if (host_rc != 0) return error.TlsConfigFailed;
+
+        const rc = c.mbedtls_ssl_handshake(&self.ssl);
+        if (rc == 0) return;
+        if (self.bio.read_failed) return error.ReadFailed;
+        if (self.bio.write_failed) return error.WriteFailed;
+        if (self.bio.eof or rc == c.MBEDTLS_ERR_SSL_CONN_EOF) return error.TlsConnectionTruncated;
+        return mapSslError(&self.ssl, rc, error.TlsHandshakeFailed);
     }
 
     pub fn deinit(self: *Stream) void {
-        self.engine.deinit();
+        c.mbedtls_ssl_free(&self.ssl);
+        c.mbedtls_ssl_config_free(&self.conf);
         self.* = undefined;
     }
 
-    /// True when EOF was observed or unread bytes sit in the reader or TLS engine.
+    /// True when EOF was observed or unread plaintext is buffered in the stream.
     pub fn hasBufferedInput(self: *const Stream) bool {
-        return self.eof_reached or self.reader.bufferedLen() > 0 or self.engine.hasBufferedInput();
-    }
-
-    fn handshake(self: *Stream) InitError!void {
-        for (0..io_steps_max) |_| {
-            const step = self.engine.handshake() catch |err| {
-                // Flush any TLS alert before surfacing the error.
-                self.flushPending() catch {}; // ziglint-ignore: Z026
-                return err;
-            };
-            try self.flushPending();
-            switch (step) {
-                .complete => return,
-                .want_write => {},
-                .want_read => if (try self.pumpInput() == .eof) return error.TlsConnectionTruncated,
-            }
-        }
-        return error.TlsHandshakeFailed;
-    }
-
-    fn flushPending(self: *Stream) Writer.Error!void {
-        const pending = self.engine.pendingWrite();
-        if (pending.len == 0) return;
-        try self.output.writeAll(pending);
-        self.engine.advanceWrite(pending.len);
-        try self.output.flush();
-    }
-
-    fn pumpInput(self: *Stream) Reader.Error!Fill {
-        for (0..io_steps_max) |_| {
-            if (self.input.buffered().len > 0) break;
-            self.input.fillMore() catch |err| switch (err) {
-                error.EndOfStream => return .eof,
-                error.ReadFailed => return error.ReadFailed,
-            };
-        }
-        const avail = self.input.buffered();
-        if (avail.len == 0) {
-            self.read_err = error.TlsProtocolError;
-            return error.ReadFailed;
-        }
-        const fed = self.engine.feed(avail);
-        if (fed == 0) {
-            self.read_err = error.TlsProtocolError;
-            return error.ReadFailed;
-        }
-        self.input.toss(fed);
-        return .data;
+        return self.eof_reached or self.reader.bufferedLen() > 0 or c.mbedtls_ssl_get_bytes_avail(&self.ssl) > 0;
     }
 
     fn readerStream(r: *Reader, w: *Writer, limit: Io.Limit) Reader.StreamError!usize {
@@ -514,32 +348,23 @@ pub const Stream = struct {
         }
 
         for (0..io_steps_max) |_| {
-            const res = self.engine.read(dest) catch |err| {
-                self.read_err = err;
-                return error.ReadFailed;
-            };
-            self.flushPending() catch return error.ReadFailed;
-            switch (res) {
-                .data => |count| {
-                    r.end += count;
-                    return 0;
-                },
-                .eof => {
-                    self.eof_reached = true;
-                    return error.EndOfStream;
-                },
-                .want_write => {},
-                .want_read => if (try self.pumpInput() == .eof) switch (self.close) {
-                    .allow_truncation => {
-                        self.eof_reached = true;
-                        return error.EndOfStream;
-                    },
-                    .require_close_notify => {
-                        self.read_err = error.TlsConnectionTruncated;
-                        return error.ReadFailed;
-                    },
-                },
+            const rc = c.mbedtls_ssl_read(&self.ssl, dest.ptr, dest.len);
+            if (rc > 0) {
+                r.end += @intCast(rc);
+                return 0;
             }
+            if (rc == c.MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue;
+            if (rc == c.MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY) {
+                self.eof_reached = true;
+                return error.EndOfStream;
+            }
+            if (self.bio.read_failed or self.bio.write_failed) return error.ReadFailed;
+            if (rc == 0 or rc == c.MBEDTLS_ERR_SSL_CONN_EOF or self.bio.eof) {
+                self.read_err = error.TlsConnectionTruncated;
+                return error.ReadFailed;
+            }
+            self.read_err = mapSslError(&self.ssl, rc, error.TlsProtocolError);
+            return error.ReadFailed;
         }
         self.read_err = error.TlsProtocolError;
         return error.ReadFailed;
@@ -548,33 +373,18 @@ pub const Stream = struct {
     fn writeAllPlaintext(self: *Stream, bytes: []const u8) Writer.Error!void {
         var offset: usize = 0;
         while (offset < bytes.len) {
-            for (0..io_steps_max) |_| {
-                const res = self.engine.write(bytes[offset..]) catch |err| {
-                    self.write_err = err;
-                    return error.WriteFailed;
-                };
-                try self.flushPending();
-                switch (res) {
-                    .written => |count| {
-                        offset += count;
-                        break;
-                    },
-                    .want_write => {},
-                    .want_read => {
-                        const fill = self.pumpInput() catch {
-                            self.write_err = self.read_err;
-                            return error.WriteFailed;
-                        };
-                        if (fill == .eof) {
-                            self.write_err = error.TlsConnectionTruncated;
-                            return error.WriteFailed;
-                        }
-                    },
-                }
-            } else {
-                self.write_err = error.TlsProtocolError;
+            const rc = c.mbedtls_ssl_write(&self.ssl, bytes[offset..].ptr, bytes[offset..].len);
+            if (rc > 0) {
+                offset += @intCast(rc);
+                continue;
+            }
+            if (self.bio.write_failed or self.bio.read_failed) return error.WriteFailed;
+            if (self.bio.eof or rc == c.MBEDTLS_ERR_SSL_CONN_EOF) {
+                self.write_err = error.TlsConnectionTruncated;
                 return error.WriteFailed;
             }
+            self.write_err = mapSslError(&self.ssl, rc, error.TlsProtocolError);
+            return error.WriteFailed;
         }
     }
 
@@ -609,27 +419,26 @@ pub const Stream = struct {
             try self.writeAllPlaintext(buffered);
             w.end = 0;
         }
-        try self.flushPending();
     }
 };
 
 const testing = std.testing;
 
-/// In-memory TLS server for tests.
+/// Blocking TLS server for tests. Must stay pinned after `init`.
 pub const TestServer = struct {
-    engine: Engine,
+    ssl: c.mbedtls_ssl_context,
+    conf: c.mbedtls_ssl_config,
+    bio: IoBio,
     cert: c.mbedtls_x509_crt,
     key: c.mbedtls_pk_context,
 
-    pub fn init(
-        self: *TestServer,
-        cert_pem: [:0]const u8,
-        key_pem: [:0]const u8,
-        rx_buf: []u8,
-        tx_buf: []u8,
-    ) Error!void {
-        try self.engine.initConfig(c.MBEDTLS_SSL_IS_SERVER, rx_buf, tx_buf);
-        errdefer self.engine.deinit();
+    pub fn init(self: *TestServer, cert_pem: [:0]const u8, key_pem: [:0]const u8) Error!void {
+        self.bio = .{};
+        try initSslConfig(&self.ssl, &self.conf, c.MBEDTLS_SSL_IS_SERVER);
+        errdefer {
+            c.mbedtls_ssl_free(&self.ssl);
+            c.mbedtls_ssl_config_free(&self.conf);
+        }
         c.mbedtls_x509_crt_init(&self.cert);
         c.mbedtls_pk_init(&self.key);
         errdefer self.freeIdentity();
@@ -638,13 +447,14 @@ pub const TestServer = struct {
             return error.CertParseFailed;
         if (c.mbedtls_pk_parse_key(&self.key, key_pem.ptr, key_pem.len + 1, null, 0, psaRng, null) != 0)
             return error.CertParseFailed;
-        if (c.mbedtls_ssl_conf_own_cert(&self.engine.conf, &self.cert, &self.key) != 0)
+        if (c.mbedtls_ssl_conf_own_cert(&self.conf, &self.cert, &self.key) != 0)
             return error.TlsConfigFailed;
-        try self.engine.setup();
+        try setupSsl(&self.ssl, &self.conf, &self.bio);
     }
 
     pub fn deinit(self: *TestServer) void {
-        self.engine.deinit();
+        c.mbedtls_ssl_free(&self.ssl);
+        c.mbedtls_ssl_config_free(&self.conf);
         self.freeIdentity();
         self.* = undefined;
     }
@@ -656,59 +466,37 @@ pub const TestServer = struct {
 
     /// Runs the handshake over a socket.
     pub fn accept(self: *TestServer, in: *Reader, out: *Writer) !void {
-        for (0..io_steps_max) |_| {
-            const step = try self.engine.handshake();
-            try self.flush(out);
-            switch (step) {
-                .complete => return,
-                .want_read => try self.fill(in),
-                .want_write => {},
-            }
-        }
-        return error.TlsHandshakeFailed;
+        self.bio = .{ .input = in, .output = out };
+        const rc = c.mbedtls_ssl_handshake(&self.ssl);
+        if (rc != 0) return mapSslError(&self.ssl, rc, error.TlsHandshakeFailed);
     }
 
-    /// Reads plaintext from a socket into `dest`. Returns 0 on close_notify.
+    /// Reads plaintext from a socket into `dest`. Returns 0 on close_notify or EOF.
     pub fn readSome(self: *TestServer, in: *Reader, out: *Writer, dest: []u8) !usize {
+        self.bio = .{ .input = in, .output = out };
         for (0..io_steps_max) |_| {
-            switch (try self.engine.read(dest)) {
-                .data => |count| return count,
-                .eof => return 0,
-                .want_read => try self.fill(in),
-                .want_write => try self.flush(out),
-            }
+            const rc = c.mbedtls_ssl_read(&self.ssl, dest.ptr, dest.len);
+            if (rc > 0) return @intCast(rc);
+            if (rc == 0 or rc == c.MBEDTLS_ERR_SSL_PEER_CLOSE_NOTIFY or rc == c.MBEDTLS_ERR_SSL_CONN_EOF) return 0;
+            if (rc == c.MBEDTLS_ERR_SSL_RECEIVED_NEW_SESSION_TICKET) continue;
+            return mapSslError(&self.ssl, rc, error.TlsProtocolError);
         }
         return error.TlsProtocolError;
     }
 
     pub fn writeAll(self: *TestServer, out: *Writer, bytes: []const u8) !void {
+        self.bio.output = out;
         var offset: usize = 0;
         while (offset < bytes.len) {
-            switch (try self.engine.write(bytes[offset..])) {
-                .written => |count| offset += count,
-                .want_write => {},
-                .want_read => return error.TlsProtocolError,
-            }
-            try self.flush(out);
+            const rc = c.mbedtls_ssl_write(&self.ssl, bytes[offset..].ptr, bytes[offset..].len);
+            if (rc <= 0) return mapSslError(&self.ssl, rc, error.TlsProtocolError);
+            offset += @intCast(rc);
         }
     }
 
     pub fn closeNotify(self: *TestServer, out: *Writer) !void {
-        if (c.mbedtls_ssl_close_notify(&self.engine.ssl) != 0) return error.TlsProtocolError;
-        try self.flush(out);
-    }
-
-    fn flush(self: *TestServer, out: *Writer) !void {
-        const pending = self.engine.pendingWrite();
-        if (pending.len == 0) return;
-        try out.writeAll(pending);
-        try out.flush();
-        self.engine.advanceWrite(pending.len);
-    }
-
-    fn fill(self: *TestServer, in: *Reader) !void {
-        if (in.buffered().len == 0) try in.fillMore();
-        in.toss(self.engine.feed(in.buffered()));
+        self.bio.output = out;
+        if (c.mbedtls_ssl_close_notify(&self.ssl) != 0) return error.TlsProtocolError;
     }
 };
 
@@ -816,86 +604,47 @@ const test_p521_key_pem: [:0]const u8 =
     \\
 ;
 
-fn pumpPair(client: *Engine, server: *Engine) void {
-    client.advanceWrite(server.feed(client.pendingWrite()));
-    server.advanceWrite(client.feed(server.pendingWrite()));
-}
+fn testHandshake(trust: *const TrustStore, host: []const u8, cert_pem: [:0]const u8, key_pem: [:0]const u8) !void {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
 
-fn handshakePair(client: *Engine, server: *Engine) !void {
-    var client_done = false;
-    var server_done = false;
-    for (0..64) |_| {
-        if (!client_done) {
-            if (try client.handshake() == .complete) client_done = true;
+    const Accept = struct {
+        fn run(l: *Io.net.Server, io_arg: Io, cert: [:0]const u8, key: [:0]const u8) void {
+            var conn = l.accept(io_arg) catch return;
+            defer conn.close(io_arg);
+            var r_buf: [4096]u8 = undefined;
+            var w_buf: [4096]u8 = undefined;
+            var sr = conn.reader(io_arg, &r_buf);
+            var sw = conn.writer(io_arg, &w_buf);
+            var server: TestServer = undefined;
+            server.init(cert, key) catch return;
+            defer server.deinit();
+            server.accept(&sr.interface, &sw.interface) catch return;
+            server.closeNotify(&sw.interface) catch return;
         }
-        pumpPair(client, server);
-        if (!server_done) {
-            if (try server.handshake() == .complete) server_done = true;
-        }
-        pumpPair(client, server);
-        if (client_done and server_done) return;
-    }
-    return error.TlsHandshakeFailed;
+    };
+
+    var task = try io.concurrent(Accept.run, .{ &listener, io, cert_pem, key_pem });
+    defer task.await(io);
+
+    const connect_addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(port) };
+    var sock = try connect_addr.connect(io, .{ .mode = .stream });
+    defer sock.close(io);
+    var sr_buf: [4096]u8 = undefined;
+    var sw_buf: [4096]u8 = undefined;
+    var sr = sock.reader(io, &sr_buf);
+    var sw = sock.writer(io, &sw_buf);
+    var tr_buf: [4096]u8 = undefined;
+    var tw_buf: [4096]u8 = undefined;
+    var stream: Stream = undefined;
+    try stream.init(trust, host, &sr.interface, &sw.interface, &tr_buf, &tw_buf);
+    defer stream.deinit();
 }
 
-test "sans-io engine verifies P-521 root signing P-384 leaf with ecdsa-with-SHA256" {
-    var trust: TrustStore = undefined;
-    try trust.initPem(test_p521_root_pem);
-    defer trust.deinit(testing.allocator);
-
-    var c_rx: [bio_buffer_len]u8 = undefined;
-    var c_tx: [bio_buffer_len]u8 = undefined;
-    var s_rx: [bio_buffer_len]u8 = undefined;
-    var s_tx: [bio_buffer_len]u8 = undefined;
-
-    var client: Engine = undefined;
-    try client.initClient(&trust, "localhost", &c_rx, &c_tx);
-    defer client.deinit();
-
-    var server: TestServer = undefined;
-    try server.init(test_p384_leaf_pem, test_p384_key_pem, &s_rx, &s_tx);
-    defer server.deinit();
-
-    try handshakePair(&client, &server.engine);
-
-    const request = "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n";
-    try testing.expectEqual(WriteResult{ .written = request.len }, try client.write(request));
-    pumpPair(&client, &server.engine);
-
-    var got: [128]u8 = undefined;
-    try testing.expectEqual(ReadResult{ .data = request.len }, try server.engine.read(&got));
-    try testing.expectEqualStrings(request, got[0..request.len]);
-
-    const reply = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
-    try testing.expectEqual(WriteResult{ .written = reply.len }, try server.engine.write(reply));
-    pumpPair(&client, &server.engine);
-
-    try testing.expectEqual(ReadResult{ .data = reply.len }, try client.read(&got));
-    try testing.expectEqualStrings(reply, got[0..reply.len]);
-}
-
-test "sans-io engine verifies P-521 leaf certificate and CertificateVerify" {
-    var trust: TrustStore = undefined;
-    try trust.initPem(test_p521_root_pem);
-    defer trust.deinit(testing.allocator);
-
-    var c_rx: [bio_buffer_len]u8 = undefined;
-    var c_tx: [bio_buffer_len]u8 = undefined;
-    var s_rx: [bio_buffer_len]u8 = undefined;
-    var s_tx: [bio_buffer_len]u8 = undefined;
-
-    var client: Engine = undefined;
-    try client.initClient(&trust, "127.0.0.1", &c_rx, &c_tx);
-    defer client.deinit();
-
-    var server: TestServer = undefined;
-    try server.init(test_p521_leaf_pem, test_p521_key_pem, &s_rx, &s_tx);
-    defer server.deinit();
-
-    try handshakePair(&client, &server.engine);
-}
-
-test "engine rejects hostname mismatch, untrusted root, and expired leaf" {
+test "Stream verifies P-521 root with P-384 and P-521 leaves and rejects bad certificates" {
     var p521_trust: TrustStore = undefined;
     try p521_trust.initPem(test_p521_root_pem);
     defer p521_trust.deinit(testing.allocator);
@@ -904,13 +653,10 @@ test "engine rejects hostname mismatch, untrusted root, and expired leaf" {
     try other_trust.initPem(test_other_root_pem);
     defer other_trust.deinit(testing.allocator);
 
-    const Case = struct {
-        trust: *const TrustStore,
-        host: []const u8,
-        leaf: [:0]const u8,
-        expected: Error,
-    };
-    const cases = [_]Case{
+    try testHandshake(&p521_trust, "localhost", test_p384_leaf_pem, test_p384_key_pem);
+    try testHandshake(&p521_trust, "127.0.0.1", test_p521_leaf_pem, test_p521_key_pem);
+
+    const cases = [_]struct { trust: *const TrustStore, host: []const u8, leaf: [:0]const u8, expected: Error }{
         .{
             .trust = &p521_trust,
             .host = "wrong.example",
@@ -930,22 +676,11 @@ test "engine rejects hostname mismatch, untrusted root, and expired leaf" {
             .expected = error.CertificateExpired,
         },
     };
-
     for (cases) |case| {
-        var c_rx: [bio_buffer_len]u8 = undefined;
-        var c_tx: [bio_buffer_len]u8 = undefined;
-        var s_rx: [bio_buffer_len]u8 = undefined;
-        var s_tx: [bio_buffer_len]u8 = undefined;
-
-        var client: Engine = undefined;
-        try client.initClient(case.trust, case.host, &c_rx, &c_tx);
-        defer client.deinit();
-
-        var server: TestServer = undefined;
-        try server.init(case.leaf, test_p384_key_pem, &s_rx, &s_tx);
-        defer server.deinit();
-
-        try testing.expectError(case.expected, handshakePair(&client, &server.engine));
+        try testing.expectError(
+            case.expected,
+            testHandshake(case.trust, case.host, case.leaf, test_p384_key_pem),
+        );
     }
 }
 
@@ -961,17 +696,7 @@ test "TrustStore loads host OS root certificates and extra PEM file" {
     defer trust.deinit(testing.allocator);
     try testing.expect(trust.loaded_count > 1);
 
-    var c_rx: [bio_buffer_len]u8 = undefined;
-    var c_tx: [bio_buffer_len]u8 = undefined;
-    var s_rx: [bio_buffer_len]u8 = undefined;
-    var s_tx: [bio_buffer_len]u8 = undefined;
-    var client: Engine = undefined;
-    try client.initClient(&trust, "localhost", &c_rx, &c_tx);
-    defer client.deinit();
-    var server: TestServer = undefined;
-    try server.init(test_p384_leaf_pem, test_p384_key_pem, &s_rx, &s_tx);
-    defer server.deinit();
-    try handshakePair(&client, &server.engine);
+    try testHandshake(&trust, "localhost", test_p384_leaf_pem, test_p384_key_pem);
 }
 
 test "Stream transfers multi-record payload over loopback TCP with P-521 CA" {
@@ -998,10 +723,8 @@ test "Stream transfers multi-record payload over loopback TCP with P-521 CA" {
             const in = &s_reader.interface;
             const out = &s_writer.interface;
 
-            var rx: [bio_buffer_len]u8 = undefined;
-            var tx: [bio_buffer_len]u8 = undefined;
             var server: TestServer = undefined;
-            try server.init(test_p384_leaf_pem, test_p384_key_pem, &rx, &tx);
+            try server.init(test_p384_leaf_pem, test_p384_key_pem);
             defer server.deinit();
             try server.accept(in, out);
 
@@ -1036,15 +759,7 @@ test "Stream transfers multi-record payload over loopback TCP with P-521 CA" {
     var tls_r_buf: [8192]u8 = undefined;
     var tls_w_buf: [4096]u8 = undefined;
     var stream: Stream = undefined;
-    try stream.init(
-        &trust,
-        "localhost",
-        &sock_reader.interface,
-        &sock_writer.interface,
-        &tls_r_buf,
-        &tls_w_buf,
-        .require_close_notify,
-    );
+    try stream.init(&trust, "localhost", &sock_reader.interface, &sock_writer.interface, &tls_r_buf, &tls_w_buf);
     defer stream.deinit();
 
     try stream.writer.writeAll(payload);
@@ -1060,7 +775,7 @@ test "Stream transfers multi-record payload over loopback TCP with P-521 CA" {
     try task.await(io);
 }
 
-test "tls.Stream distinguishes require_close_notify vs allow_truncation on abrupt TCP EOF" {
+test "tls.Stream reports TlsConnectionTruncated on abrupt TCP EOF" {
     const io = testing.io;
     const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
@@ -1069,24 +784,19 @@ test "tls.Stream distinguishes require_close_notify vs allow_truncation on abrup
 
     const ServerTask = struct {
         fn run(l: *Io.net.Server, io_arg: Io) !void {
-            for (0..2) |_| {
+            {
                 var conn = try l.accept(io_arg);
                 defer conn.close(io_arg);
                 var r_buf: [4096]u8 = undefined;
                 var w_buf: [4096]u8 = undefined;
                 var sr = conn.reader(io_arg, &r_buf);
                 var sw = conn.writer(io_arg, &w_buf);
-                var rx: [bio_buffer_len]u8 = undefined;
-                var tx: [bio_buffer_len]u8 = undefined;
                 var server: TestServer = undefined;
-                try server.init(test_p521_leaf_pem, test_p521_key_pem, &rx, &tx);
+                try server.init(test_p521_leaf_pem, test_p521_key_pem);
                 defer server.deinit();
                 try server.accept(&sr.interface, &sw.interface);
                 try server.writeAll(&sw.interface, "hi");
-                // Close without close_notify.
             }
-            // Third connection: close mid-handshake. Closing with the client's
-            // hello unread would reset the connection instead of ending it.
             {
                 var conn = try l.accept(io_arg);
                 defer conn.close(io_arg);
@@ -1106,7 +816,7 @@ test "tls.Stream distinguishes require_close_notify vs allow_truncation on abrup
     defer trust.deinit(testing.allocator);
 
     const connect_addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(port) };
-    for ([_]Stream.Close{ .require_close_notify, .allow_truncation }) |mode| {
+    {
         var sock = try connect_addr.connect(io, .{ .mode = .stream });
         defer sock.close(io);
         var sr_buf: [4096]u8 = undefined;
@@ -1116,20 +826,15 @@ test "tls.Stream distinguishes require_close_notify vs allow_truncation on abrup
         var tr_buf: [4096]u8 = undefined;
         var tw_buf: [4096]u8 = undefined;
         var stream: Stream = undefined;
-        try stream.init(&trust, "localhost", &sr.interface, &sw.interface, &tr_buf, &tw_buf, mode);
+        try stream.init(&trust, "localhost", &sr.interface, &sw.interface, &tr_buf, &tw_buf);
         defer stream.deinit();
         var got: [2]u8 = undefined;
         try stream.reader.readSliceAll(&got);
         try testing.expectEqualStrings("hi", &got);
         var extra: [1]u8 = undefined;
-        if (mode == .require_close_notify) {
-            try testing.expectError(error.ReadFailed, stream.reader.readSliceAll(&extra));
-            try testing.expectEqual(error.TlsConnectionTruncated, stream.read_err.?);
-        } else {
-            try testing.expectError(error.EndOfStream, stream.reader.readSliceAll(&extra));
-        }
+        try testing.expectError(error.ReadFailed, stream.reader.readSliceAll(&extra));
+        try testing.expectEqual(error.TlsConnectionTruncated, stream.read_err.?);
     }
-
     {
         var sock = try connect_addr.connect(io, .{ .mode = .stream });
         defer sock.close(io);
@@ -1142,14 +847,14 @@ test "tls.Stream distinguishes require_close_notify vs allow_truncation on abrup
         var stream: Stream = undefined;
         try testing.expectError(
             error.TlsConnectionTruncated,
-            stream.init(&trust, "localhost", &sr.interface, &sw.interface, &tr_buf, &tw_buf, .require_close_notify),
+            stream.init(&trust, "localhost", &sr.interface, &sw.interface, &tr_buf, &tw_buf),
         );
     }
 
     try task.await(io);
 }
 
-test "TrustStore.initSystem handles invalid SSL_CERT_FILE and Engine.initClient rejects invalid hostnames" {
+test "TrustStore.initSystem handles invalid SSL_CERT_FILE and Stream.init rejects invalid hostnames" {
     var trust: TrustStore = undefined;
     try testing.expectError(
         error.TrustStoreFailed,
@@ -1170,11 +875,14 @@ test "TrustStore.initSystem handles invalid SSL_CERT_FILE and Engine.initClient 
 
     try trust.initPem(test_p521_root_pem);
     defer trust.deinit(testing.allocator);
-    var rx: [bio_buffer_len]u8 = undefined;
-    var tx: [bio_buffer_len]u8 = undefined;
-    var engine: Engine = undefined;
-    try testing.expectError(error.InvalidHostName, engine.initClient(&trust, "", &rx, &tx));
-    try testing.expectError(error.InvalidHostName, engine.initClient(&trust, "a\x00b", &rx, &tx));
+    var in = Reader.fixed("");
+    var out_buf: [1]u8 = undefined;
+    var out = Writer.fixed(&out_buf);
+    var rb: [1]u8 = undefined;
+    var wb: [1]u8 = undefined;
+    var stream: Stream = undefined;
+    try testing.expectError(error.InvalidHostName, stream.init(&trust, "", &in, &out, &rb, &wb));
+    try testing.expectError(error.InvalidHostName, stream.init(&trust, "a\x00b", &in, &out, &rb, &wb));
     const too_long: [host_name_len_max + 1]u8 = @splat('a');
-    try testing.expectError(error.InvalidHostName, engine.initClient(&trust, &too_long, &rx, &tx));
+    try testing.expectError(error.InvalidHostName, stream.init(&trust, &too_long, &in, &out, &rb, &wb));
 }
