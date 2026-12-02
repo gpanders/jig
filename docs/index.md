@@ -5,7 +5,7 @@ Jig is a coding agent for the terminal. Configure Jig and add extensions in `~/.
 | Page | Covers |
 | --- | --- |
 | [Getting started](getting-started.md) | Installation, command-line options, sessions, default keys, and transcript interactions. |
-| [Configuration](configuration.md) | Models, thinking levels, providers, credentials, MCP servers, compaction, context files, skills, and subagents. |
+| [Configuration](configuration.md) | Models, thinking levels, providers, credentials, MCP servers, compaction, context files, skills, and child agents. |
 | [Tools and hooks](tools-and-hooks.md) | Custom tools, built-in tools, tool replacement, hooks, notices, usage, and JSON helpers. |
 | [Library](library.md) | Files, paths, commands, hashes, and random values for extensions. |
 | [Keys and actions](keys.md) | Key bindings, key syntax, UI and core actions, and triggering actions from Lua. |

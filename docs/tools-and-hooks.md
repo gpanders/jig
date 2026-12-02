@@ -84,15 +84,15 @@ Callbacks invoked by Jig receive a context table `ctx` as their first argument (
 | `ctx.emit(namespace, name, event?)` | All callbacks | Emits an extension event (`namespace .. "." .. name`) with this context and returns `event`. |
 | `ctx.session` | All callbacks | Session ID of the agent that runs. `nil` outside a run or with `--no-session`. |
 | `ctx.title` | All callbacks | Current title of the agent, or `""` when unset. Outside a run, reports the root agent's title. |
-| `ctx.model` | All callbacks | Active model as `provider/name`. Subagents report their own model. Outside a run, reports the selected model. |
+| `ctx.model` | All callbacks | Active model as `provider/name`. Child agents report their own model. Outside a run, reports the selected model. |
 | `ctx.thinking` | All callbacks | Active thinking level for `ctx.model`, or `nil` if the model does not support thinking. |
 | `ctx.set(key, value)` | All callbacks | Updates `"title"`, `"model"`, or `"thinking"` for the agent that `ctx` belongs to (or the root agent outside a run). `"title"` accepts a string or `nil` (empty or `nil` clears it; no-op if the agent has ended). `"model"` selects the model (`provider/name` or unique model name) for the next requests. `"thinking"` selects the thinking level, clamped to the nearest level supported by the model. Does not change fields already read from `ctx`. |
 | `ctx.history(options?)` | All callbacks | Reads one branch of the agent's conversation history as plain tables and returns `entries, count`, or `nil` when `ctx` has no agent. Optional fields in `options`: `kind` (`"user"`, `"assistant"`, `"tool_result"`, `"event"`, `"summary"`, or a list), `tool` (keeps assistant messages calling that tool and its tool results), `from` and `to` (1-based or negative position over kept entries, or an entry `id` string), `at` (entry `id` ending the branch, defaulting to the current position), and `context` (`true` for the compacted model context, or `false` by default to include entries before compaction). Each entry has a stable `id` string and `kind`. `assistant` entries include `text`, optional `thinking`, and `calls` (`{ id, name, args }`). `tool_result` entries include `call_id`, `text`, and optional `images` (`{ media_type, bytes }`, without raw image data). `event` entries include `source` and `text`. `user` and `summary` entries include `text`. |
 | `ctx.interrupt(options?)` | All callbacks | Stops or redirects this context's agent (or the root agent outside a run). Returns `false` if the core loop is not running or on allocation failure; returning `true` means the request was scheduled. With no arguments (or `{ reason = "..." }`), stops the active run and records the interrupt marker in history (empty `reason` defaults to `"interrupted"`). With `{ prompt = "..." }` (non-empty), interrupts the current turn without a notice and sends the prompt immediately in the same run (or starts a run if idle). With `{ event = { source = "...", text = "..." } }` (both non-empty), interrupts the current turn without a notice and delivers the event immediately (or wakes the agent if idle). Set at most one of `reason`, `prompt`, or `event`. |
 | `ctx.jobs` | All callbacks | Read-only view of background jobs started by the calling agent. `ctx.jobs.list()` returns a list of `{ id, tool, label, running, status, code?, signal?, elapsed }` tables (`status` is `"running"`, `"exited"`, `"signal"`, `"completed"`, `"failed"`, or `"stopped"`). `ctx.jobs.get(id)` returns one job table plus its buffered `output`, or `nil` if unknown. Outside an agent's run, `list()` returns `{}` and `get(id)` returns `nil`. |
-| `ctx.agent` | Tool `execute` and hooks other than `ui_attach` | The agent of the request, call or run: its `id` (the session ID for the root, `<session ID>/<number>` for a subagent), the `parent` that started it (`nil` for the root), `name`, `description`, and the `tools`, `model`, and `thinking` that its definition sets or takes from its parent agent. When `tools` is `nil`, the agent may use the session tools except those in the `without` list. `nil` outside an agent's run. Changes to the table have no effect. |
+| `ctx.agent` | Tool `execute` and hooks other than `ui_attach` | The agent of the request, call or run: its `id` (the session ID for the root, `<session ID>/<number>` for a child agent), the `parent` that started it (`nil` for the root), `name`, `description`, and the `tools`, `model`, and `thinking` that its definition sets or takes from its parent agent. When `tools` is `nil`, the agent may use the session tools except those in the `without` list. `nil` outside an agent's run. Changes to the table have no effect. |
 | `ctx.tools` | Tool `execute`, `rendercall`, `renderresult` | Table of tools callable in the current scope. |
-| `ctx.activity(text)` | Tool `execute` | Displays `text` in place of `"Working"` until the run ends (also in terminal status). Does nothing in subagents. Raises an error if called after `execute` returns. |
+| `ctx.activity(text)` | Tool `execute` | Displays `text` in place of `"Working"` until the run ends (also in terminal status). Raises an error if called after `execute` returns. |
 
 ## Render calls and results
 
@@ -113,7 +113,7 @@ end,
 
 Visibility and fallback rules:
 
-- If `rendercall` returns `nil` as its first value, the UI hides the call, its result, and any subagent calls it starts. The model, hooks, and session file still receive them. Return `args.name or ""` (not `args.name`) to keep a call visible when an argument is absent. To hide every call of a tool, set `rendercall = function() end`.
+- If `rendercall` returns `nil` as its first value, the UI hides the call, its result, and any child agent calls it starts. The model, hooks, and session file still receive them. Return `args.name or ""` (not `args.name`) to keep a call visible when an argument is absent. To hide every call of a tool, set `rendercall = function() end`.
 - If the second return value is `nil`, the body is empty.
 - If `renderresult` returns `nil` as its first value, the call shows no summary.
 - If a tool omits `rendercall` or `renderresult`, a replacement tool inherits the replaced tool's renderer. Otherwise, if the tool's parameter schema declares `contentMediaType` on any string property (including MCP tool input schemas), Jig renders those arguments as MIME-typed code parts and the remaining arguments as `application/json`. If no `contentMediaType` is present, the call summary is its raw arguments and the result body is its text.
@@ -130,19 +130,19 @@ Jig registers eight built-in tools before `init.lua` runs:
 | `edit` | Apply exact, non-overlapping text replacements atomically (up to 64 MiB). | — | `path`, `added`, `removed`, `hunks` (`{ old_start, old_lines, new_start, new_lines, lines }`, where each line starts with ` `, `-` or `+`, as in `git diff`). |
 | `bash` | Run a command with `bash -c` (merged stdout/stderr, last 2000 lines / 50 KiB, default 120 s timeout). Output streams while the command runs. Commands receive `JIG_SESSION_ID` (unset without a session), `JIG_MODEL` (`provider/name`), and `JIG_THINKING` (unset if the model does not support thinking). | `bash.stop`, `bash.background` | Foreground: `output`, `code`, `killed` (`"aborted"`, `"stopped"`, `"timed_out"`), `elapsed`. Backgrounded: `job` (plus `output` if backgrounded mid-run). Either: `omitted` (bytes omitted before `output`) and `denied` (one line per sandbox denial), if present. `file` and `file_bytes` (plus `file_total` when capped at 64 MiB): spill file path and byte counts for long output when the session has a directory. |
 | `job` | Manage background jobs started by the calling agent: `status` (list all jobs or inspect one), `output` (read new output or final result), `wait` (block until done or timeout), `stop`, and `close` (remove an ended job). | — | `job`, `running`, `output` (when `action` is `"output"` or `"wait"`), `code`, `signal`, `killed`, `omitted`, `denied`, `file`, `file_bytes`, `file_total`. |
-| `cd` | Change the agent's working directory. Later tools, commands, and subagents start there. A resumed session starts in the root agent's last directory. | — | `cwd`. |
+| `cd` | Change the agent's working directory. Later tools, commands, and child agents start there. A resumed session starts in the root agent's last directory. | — | `cwd`. |
 | `lua` | Run a Lua 5.5 script in a fresh sandboxed VM. Scripts call agent tools via `jig.tools.<name>(args)`, discover unlisted tools with `jig.catalog.search(query, opts?)`, `jig.catalog.describe(name)`, and `jig.catalog.list(prefix?)`, and batch concurrent calls with `jig.parallel(f1, f2, ...)`. Only printed text and non-nil return values go to the model. | — | None. |
-| `agent` | Start a subagent as a background job (`background = "always"`) with a fresh conversation, or pass `to` with an ended subagent's job number to send a follow-up prompt from its saved journal. Its last reply comes back as an event, and `job` can inspect, wait on, read, stop, or close it. | — | `agent`, `job`. |
+| `agent` | Start a child agent as a background job (`background = "always"`) with a fresh conversation, or pass `to` with an ended child agent's job number to send a follow-up prompt from its saved journal. Its last reply comes back as an event, and `job` can inspect, wait on, read, stop, or close it. | — | `agent`, `job`. |
 
 ### File safety and change tracking
 
 `write` and `edit` replace files atomically so a failed write leaves the original file intact. They preserve symlinks and permissions, and reject directories, non-regular files, read-only files, and files with more than one hard link.
 
-Jig tracks text files read with `read` or modified with `write` or `edit` (including through `ctx.tools`). If a tracked file changes or disappears on disk, Jig appends a note to the next tool result or event, such as the reply of a subagent. The model then re-reads the file before editing it. Images read with `read` are not tracked.
+Jig tracks text files read with `read` or modified with `write` or `edit` (including through `ctx.tools`). If a tracked file changes or disappears on disk, Jig appends a note to the next tool result or event, such as the reply of a child agent. The model then re-reads the file before editing it. Images read with `read` are not tracked.
 
 ## Call other tools
 
-`ctx.tools` maps tool names to `{ execute, rendercall, renderresult }`. Tools excluded from the current scope (for example, in a restricted subagent) are `nil`.
+`ctx.tools` maps tool names to `{ execute, rendercall, renderresult }`. Tools excluded from the current scope (for example, in a restricted child agent) are `nil`.
 
 - `ctx.tools[name].execute(args?)` runs the tool and returns `text, err, details` without raising. Wrap it in `assert(...)` if you want failures to raise. The call runs through hooks and is hidden in the UI. Maximum nesting depth is 16. Calling `execute` from a render function or after the tool call ends raises an error.
 - If a tool returns the unmodified result of its last `ctx.tools` call (such as `return ctx.tools.read.execute(args)`), any images from that result are forwarded.
@@ -224,7 +224,7 @@ Every hook is `function(ctx, event)`. `ctx` describes the execution context (see
 
 ### `turn_start` and `turn_end`
 
-A turn is one model request, its reply, and any tool calls in that reply. These hooks run for turns in every agent, including subagents. Compaction requests are not turns and do not run turn hooks.
+A turn is one model request, its reply, and any tool calls in that reply. These hooks run for turns in every agent, including child agents. Compaction requests are not turns and do not run turn hooks.
 
 `turn_start` runs before each turn's model request. `event.prompt` maps section names to section values. Edits apply to that turn only.
 
@@ -315,7 +315,7 @@ end)
 
 ### `run_start`, `before_run_end` and `run_end`
 
-These hooks run for the runs of every agent, subagents too. `ctx.agent` names the agent of the run. A run starts when Jig sends a prompt or an event to an idle agent's model, or when a manual compaction starts. It ends when the agent is idle again. A prompt or event that waits when the model replies continues the run. `event` is empty.
+These hooks run for the runs of every agent, child agents too. `ctx.agent` names the agent of the run. A run starts when Jig sends a prompt or an event to an idle agent's model, or when a manual compaction starts. It ends when the agent is idle again. A prompt or event that waits when the model replies continues the run. `event` is empty.
 
 - `run_start` runs before the first request of a run.
 - `before_run_end` runs when the model replies and nothing waits. A hook that returns a string continues the run with that string as a new prompt. The prompt shows in the transcript like a prompt from the user. After an interrupt, `before_run_end` does not run. After 8 continuations in a row, the run ends with a notice. A prompt from the user or a new run resets the count.
@@ -337,7 +337,7 @@ Runs when a UI attaches with options. `event.name` holds the UI's name. Change `
 
 ### `change_directory`
 
-Runs after an agent moves to another directory. The `cd` tool moves an agent. A UI can move the root agent between runs. `event.old` and `event.new` hold the absolute paths of the two directories. `ctx.agent` names the agent that moved. `ctx.cwd` and `ctx.fs` already use the new directory. The hook does not run when Jig starts, when a session resumes, or when a subagent starts in its parent's directory.
+Runs after an agent moves to another directory. The `cd` tool moves an agent. A UI can move the root agent between runs. `event.old` and `event.new` hold the absolute paths of the two directories. `ctx.agent` names the agent that moved. `ctx.cwd` and `ctx.fs` already use the new directory. The hook does not run when Jig starts, when a session resumes, or when a child agent starts in its parent's directory.
 
 ```lua
 jig.on("change_directory", function(ctx, event)
@@ -377,7 +377,7 @@ A hook that raises an error emits a notice:
 - A failing `tool_result` hook withholds the result.
 - Both omit the Lua error message from the notice.
 - If the user interrupts a run while `tool_result` hooks run, short hooks finish. Long hooks stop and withhold the result.
-- An interrupt stops only the hooks about that agent's calls and runs. An interrupt of the root does not stop a subagent's hooks.
+- An interrupt stops only the hooks about that agent's calls and runs. An interrupt of the root does not stop a child agent's hooks.
 - `pcall`, `xpcall` and `coroutine.resume` do not catch an interrupt.
 - Errors in `turn_start`, `turn_end`, `run_start`, `before_run_end`, `run_end`, `ui_attach`, `change_directory`, and extension events make no change.
 
@@ -398,7 +398,7 @@ jig.notify("tests failed", "error")
 - `input`, `output`, `cache_read`, `cache_write`: integer token counts.
 - `cost`: total cost in USD for models with configured prices.
 - `unpriced`: count of used models without configured prices.
-- `models`: table keyed by `provider/name` (including subagents), each with `input`, `output`, `cache_read`, `cache_write`, and optional `cost`.
+- `models`: table keyed by `provider/name` (including child agents), each with `input`, `output`, `cache_read`, `cache_write`, and optional `cost`.
 - `cache_hit`: fraction of prompt tokens served from cache (`0` to `1`), or `nil` if no prompt tokens have been sent.
 - `context`: `{ tokens, window }`, or `nil` if unknown.
 

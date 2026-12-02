@@ -112,9 +112,9 @@ pub const Fake = struct {
         return .stop;
     }
 
-    /// Starts a subagent that runs the `slow` script.
+    /// Starts a child agent that runs the `slow` script.
     fn startAgent(out: provider.StreamSink) provider.Finish {
-        out.textDelta("starting a subagent");
+        out.textDelta("starting a child agent");
         out.toolCall(.{
             .id = "call-agent",
             .name = agent_tool.tool_name,
@@ -123,7 +123,7 @@ pub const Fake = struct {
         return .tool_calls;
     }
 
-    /// A subagent's task starts with the agent tool's preamble.
+    /// A child agent's task starts with the agent tool's preamble.
     fn withoutPreamble(prompt: []const u8) []const u8 {
         const prefix = agent_tool.preamble ++ "\n\n";
         if (std.mem.startsWith(u8, prompt, prefix)) return prompt[prefix.len..];
@@ -179,7 +179,7 @@ test "an event after the agent script gets the closing answer" {
     const model: models.Entry = .{ .name = "fake", .id = "fake", .provider = "fake", .max_output = 1024 };
     const messages = [_]provider.Message{
         .{ .user = "agent" },
-        .{ .event = .{ .source = "agent", .text = "the subagent ended" } },
+        .{ .event = .{ .source = "agent", .text = "the child agent ended" } },
     };
     var fake: Fake = .{ .io = testing.io };
     var recorder: Recorder = .{ .gpa = testing.allocator };

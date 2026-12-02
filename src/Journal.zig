@@ -66,13 +66,13 @@ pub const extension = ".jsonl";
 pub const result_unknown = "result unknown: the core stopped";
 
 pub const AgentMeta = struct {
-    /// Agent id of the caller that started this subagent.
+    /// Agent id of the caller that started this child agent.
     parent: ?[]const u8 = null,
     /// Name of the agent definition.
     agent: ?[]const u8 = null,
     /// Short task title.
     title: ?[]const u8 = null,
-    /// Depth of the subagent in the agent tree.
+    /// Depth of the child agent in the agent tree.
     depth: ?u32 = null,
 };
 
@@ -358,7 +358,7 @@ pub const Loaded = struct {
     title: ?[]const u8 = null,
     /// The initial working directory recorded in the journal header.
     header_cwd: []const u8 = "",
-    /// Subagent metadata from the header, if this is a subagent journal.
+    /// Child agent metadata from the header, if this is a child agent journal.
     meta: AgentMeta = .{},
     /// Cumulative per-model usage across all branches in the file.
     used: models.Used,
@@ -991,7 +991,7 @@ pub fn createDeferred(self: *Journal, gpa: Allocator, io: Io, dir: Io.Dir, id: [
     };
 }
 
-/// Makes the file of a subagent's run in `dir`, the directory of the
+/// Makes the file of a child agent's run in `dir`, the directory of the
 /// session `session_id`: `<session id>/agents/<agent id>.jsonl`. Fails
 /// with `error.PathAlreadyExists` when the file exists. Do not move the
 /// journal after this.
@@ -1037,7 +1037,7 @@ pub fn createAgent(
     });
 }
 
-/// Opens an existing subagent journal `<session id>/agents/<agent_id>.jsonl`
+/// Opens an existing child agent journal `<session id>/agents/<agent_id>.jsonl`
 /// for appending follow-up turns. Do not move the open journal.
 pub fn openAgent(
     self: *Journal,
@@ -1056,8 +1056,8 @@ pub fn openAgent(
     return self.openPath(gpa, io, dir, path, damage, true);
 }
 
-/// Returns the highest numeric subagent journal in `<session_id>/agents/`, or
-/// 0 when no subagent journals exist.
+/// Returns the highest numeric child agent journal in `<session_id>/agents/`, or
+/// 0 when no child agent journals exist.
 pub fn maxAgentNumber(io: Io, dir: Io.Dir, session_id: []const u8) u32 {
     var name_buffer: [id_len + extension.len]u8 = undefined;
     const session = (fileName(&name_buffer, session_id) catch return 0)[0..id_len];
@@ -1762,7 +1762,7 @@ test "a call id becomes a file name of letters, digits, dashes and underscores" 
     try testing.expectEqualStrings("call", safeName(&buffer, ""));
 }
 
-test "the file of a subagent goes below its session, named after its id" {
+test "the file of a child agent goes below its session, named after its id" {
     const io = testing.io;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();

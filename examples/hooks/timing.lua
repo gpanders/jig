@@ -1,5 +1,5 @@
 -- Two hooks that share state: run_start notes when a run of the root
--- started, and run_end tells the user how long it took. Subagents have runs
+-- started, and run_end tells the user how long it took. Child agents have runs
 -- too, which these hooks skip.
 
 local started

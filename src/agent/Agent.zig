@@ -1,6 +1,6 @@
 //! One agent, from its start to its end, across its runs. It starts a run
 //! for the input that waits, with the run hooks around it. It ends once it
-//! is idle and its subagents ended.
+//! is idle and its child agents ended.
 //!
 //! An agent only decides, as a run does. It receives events and returns
 //! commands. It counts the input that waits. The loop holds the input.
@@ -20,7 +20,7 @@ queued: u32 = 0,
 events: u32 = 0,
 /// How many times in a row `before_run_end` hooks continued the run.
 continues: u8 = 0,
-/// Subagents that it started and that did not end.
+/// Child agents that it started and that did not end.
 children: u32 = 0,
 /// Whether background jobs started by this agent still run (refreshed by Loop).
 has_jobs: bool = false,
@@ -44,7 +44,7 @@ pub const max_commands = Run.max_commands + 4;
 pub const Commands = std.ArrayList(Command);
 
 pub const State = union(enum) {
-    /// No run runs. Subagents that it started still run.
+    /// No run runs. Child agents that it started still run.
     idle,
     /// Waits for the `run_start` hooks.
     starting,
@@ -53,7 +53,7 @@ pub const State = union(enum) {
     before_end,
     /// Waits for the `run_end` hooks.
     ending,
-    /// No run runs and no subagent that it started runs.
+    /// No run runs and no child agent that it started runs.
     ended,
 };
 
@@ -111,7 +111,7 @@ pub const Problem = enum {
     out_of_memory,
 };
 
-/// Reply delivered to the parent agent when this subagent ends.
+/// Reply delivered to the parent agent when this child agent ends.
 pub const Reply = enum {
     /// Its last reply.
     last_reply,
@@ -521,7 +521,7 @@ test "an event wakes an idle agent, but not one that waits for the user" {
     try testing.expectEqual(0, waiting.events);
 }
 
-test "an idle agent with subagents ends once the last one ends" {
+test "an idle agent with child agents ends once the last one ends" {
     var silent: Agent = .{};
     try expectSteps(&silent, &.{
         .{ .{ .prompted = 1 }, &started },

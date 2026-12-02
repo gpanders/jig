@@ -7627,13 +7627,13 @@ test "jig.limits reads its default and a new limit" {
     defer t.deinit();
     try t.host.setSettings(.{});
     try t.loadClean(
-        \\assert(jig.limits.subagents == 8 and jig.limits.depth == 2 and jig.limits.jobs == 16)
-        \\jig.limits.subagents = 2
+        \\assert(jig.limits.agents == 8 and jig.limits.depth == 2 and jig.limits.jobs == 16)
+        \\jig.limits.agents = 2
         \\jig.limits.depth = 3
         \\jig.limits.jobs = 4
     );
     const read = try t.host.readSettings(t.dir.arena(), .{});
-    try testing.expectEqual(agents.Limits{ .subagents = 2, .depth = 3, .jobs = 4 }, read.limits);
+    try testing.expectEqual(agents.Limits{ .agents = 2, .depth = 3, .jobs = 4 }, read.limits);
     try testing.expectEqual(0, t.host.notices.items.len);
 }
 
@@ -8287,7 +8287,7 @@ test "callbacks receive context with time, cwd, session and model" {
         \\  renderresult = function(ctx, result) see("renderresult", ctx) return result.text end,
         \\}
     );
-    // A run has its own model, such as the model of a subagent.
+    // A run has its own model, such as the model of a child agent.
     const run: tools.Context.Metadata = .{ .session = "s1", .cwd = "/work", .model = "local/small" };
     t.dir.metadata = run;
     try testing.expectEqualStrings("ok", t.call("clock", "{}").text);
@@ -10027,7 +10027,7 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
     try testing.expectEqualStrings("ok", result.text);
 }
 
-test "ctx.history sees prompt in run_start, pre-compaction entries, and subagent's own history" {
+test "ctx.history sees prompt in run_start, pre-compaction entries, and child agent's own history" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -10122,7 +10122,7 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and subagent
             .text = try testing.allocator.dupe(u8, "first prompt"),
         } },
     }));
-    // Hold the subagent reply until run 1 finishes so run 2 always runs deterministically.
+    // Hold the child agent reply until run 1 finishes so run 2 always runs deterministically.
     try log.waitForRunEnds(1);
     script.release();
     try log.waitForRunEnds(2);
@@ -10263,7 +10263,7 @@ test "turn_start event.events appends ephemeral events to one request without en
     , "=test");
 }
 
-test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, text reset, subagents, and toggle" {
+test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, text reset, child agents, and toggle" {
     const hasProgress = struct {
         fn check(messages: []const provider.Message) bool {
             for (messages) |msg| switch (msg) {
@@ -10437,7 +10437,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         try testing.expect(!hasProgress(script.requests.items[3].messages));
     }
 
-    // 3) Subagents: skipped by default, nudged when subagents = true.
+    // 3) Child agents: skipped by default, nudged when children = true.
     for ([_]bool{ false, true }) |allow_sub| {
         var t: TestHost = undefined;
         try t.init(.{});
@@ -10449,7 +10449,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
             \\progress.minutes = false
             \\jig.tool { name = "step", execute = function() return "ok" end }
         );
-        if (allow_sub) try t.host.vm.run("progress.subagents = true", "=test");
+        if (allow_sub) try t.host.vm.run("progress.children = true", "=test");
         var kinds: tools.agent.Agents = .{ .definitions = &.{agents.default} };
         try t.builder.register(kinds.tool());
         const made = t.builder.registry();
@@ -10508,7 +10508,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         script.release();
         try log.waitForRunEnds(2);
 
-        // Find the subagent's second request (the one with tool_result "ok" after "sub work").
+        // Find the child agent's second request (the one with tool_result "ok" after "sub work").
         var sub_second: ?[]const provider.Message = null;
         for (script.requests.items) |req| {
             if (req.messages.len >= 3 and req.messages[0] == .user and

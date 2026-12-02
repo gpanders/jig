@@ -15,12 +15,12 @@ pub const tool_name = "agent";
 
 /// The text before each task that the `agent` tool gives.
 pub const preamble =
-    \\You are a subagent: another agent gave you this task. Do it with the
+    \\You are a child agent: another agent gave you this task. Do it with the
     \\tools you have. Your last reply is all that the other agent sees, so end
     \\with what it needs: the answer, what you changed, and what is still open.
 ;
 
-/// Starts or follows up with a subagent. `tool_ctx` carries the caller's
+/// Starts or follows up with a child agent. `tool_ctx` carries the caller's
 /// metadata, depth, abort latch, jobs table, and whether the call runs in the
 /// background (`background = true` by default). The result points into `arena`.
 pub const Spawner = struct {
@@ -81,34 +81,34 @@ pub const Agents = struct {
     }
 };
 const description =
-    \\Start a subagent as a background job that does one task with a fresh
-    \\context, or send a follow-up prompt to an ended subagent with `to`. A
-    \\new subagent sees none of this conversation, only the prompt. The call
+    \\Start a child agent as a background job that does one task with a fresh
+    \\context, or send a follow-up prompt to an ended child agent with `to`. A
+    \\new child agent sees none of this conversation, only the prompt. The call
     \\returns at once with its job number. Its last reply comes as an event
     \\when it ends, and the `job` tool can check, wait on, read, stop, or
-    \\close it. Subagents run at the same time.
+    \\close it. Child agents run at the same time.
 ;
 
 const guidelines: []const []const u8 = &.{
-    "Hand a task to a subagent when it needs many reads or searches whose output you do not need to keep, or when " ++
-        "parts of the work do not depend on each other. Call agent several times in one reply to run them at the " ++
-        "same time.",
-    "Say in the prompt all that the subagent needs: the goal, the files and what to return.",
-    "Do other work while subagents run, or end your reply to wait. Each reply comes as an event that names the " ++
-        "subagent by the job number that its agent call returned. Pass `to` with that number to send a follow-up " ++
-        "prompt after it ends. Do not do the work of a subagent that still runs.",
+    "Hand a task to a child agent when it needs many reads or searches whose output you do not need to keep, " ++
+        "or when parts of the work do not depend on each other. Call agent several times in one reply to run " ++
+        "them at the same time.",
+    "Say in the prompt all that the child agent needs: the goal, the files and what to return.",
+    "Do other work while child agents run, or end your reply to wait. Each reply comes as an event that names the " ++
+        "child agent by the job number that its agent call returned. Pass `to` with that number to send a follow-up " ++
+        "prompt after it ends. Do not do the work of a child agent that still runs.",
     "The section Agents lists the agents you can start.",
 };
 
 pub const Args = struct {
     description: ?schema.String(.{
-        .description = "A title of the task in three to five words. Required when starting a new subagent.",
+        .description = "A title of the task in three to five words. Required when starting a new child agent.",
         .min_length = 1,
     }) = null,
     prompt: schema.String(.{ .description = "The task, or a follow-up message when `to` is set.", .min_length = 1 }),
     agent: ?schema.String(.{ .description = "The name of the agent to start. Omit it for the default agent." }) = null,
     to: ?schema.Integer(.{
-        .description = "Job number of an ended subagent that you started, to send it a follow-up prompt.",
+        .description = "Job number of an ended child agent that you started, to send it a follow-up prompt.",
         .min = 1,
         .max = std.math.maxInt(u32),
     }) = null,
@@ -118,13 +118,13 @@ fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, a
     const self: *Agents = @ptrCast(@alignCast(self_tool.ctx.?));
     const args = std.json.parseFromSliceLeaky(Args, arena, args_json, .{ .ignore_unknown_fields = true }) catch
         return tools.plainResult(arena, "invalid arguments for agent: it needs a prompt and a description or to", true);
-    const spawner = self.spawner orelse return tools.plainResult(arena, "subagents cannot run here", true);
+    const spawner = self.spawner orelse return tools.plainResult(arena, "child agents cannot run here", true);
     if (args.to) |target| {
         if (args.agent != null) {
             return tools.plainResult(arena, "invalid arguments for agent: cannot set agent when using to", true);
         }
         const follow = spawner.follow_up orelse
-            return tools.plainResult(arena, "subagent follow-ups are not available here", true);
+            return tools.plainResult(arena, "child agent follow-ups are not available here", true);
         return follow(spawner.ctx, ctx, arena, @intCast(target.value), args.prompt.value);
     }
     const title = if (args.description) |given| given.value else return tools.plainResult(
@@ -138,7 +138,7 @@ fn execute(self_tool: *const tools.Tool, ctx: tools.Context, arena: Allocator, a
         return tools.plainResult(arena, text, true);
     };
     const task = arena.print("{s}\n\n{s}", .{ preamble, args.prompt.value }) catch
-        return tools.plainResult(arena, "the subagent ran out of memory", true);
+        return tools.plainResult(arena, "the child agent ran out of memory", true);
     return spawner.run(spawner.ctx, ctx, arena, title, definition, task);
 }
 

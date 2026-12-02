@@ -53,7 +53,7 @@ pub const Core = struct {
     io: std.Io,
     environ: std.process.Environ,
     jobs: ?*Jobs,
-    /// Internal job table created when `Options.jobs` is null, so subagent
+    /// Internal job table created when `Options.jobs` is null, so child agent
     /// jobs always work in `Core`.
     owned_jobs: ?*Jobs = null,
     providers: []const NamedProvider,
@@ -83,10 +83,10 @@ pub const Core = struct {
     /// The root agent's id, owned by `gpa`. A session file has this name
     /// when the session is recorded.
     id: []const u8,
-    /// Where the files of subagents go. Null when the session is not recorded.
+    /// Where the files of child agents go. Null when the session is not recorded.
     session_dir: ?std.Io.Dir,
     spill: ?tools.Context.Spill,
-    /// The id that the next subagent gets, unless a file holds it.
+    /// The id that the next child agent gets, unless a file holds it.
     next_agent: std.atomic.Value(u32) = .init(1),
     /// Per-model usage for this session. Guarded by `usage_lock` along with `last`.
     used: models.Used = .{},
@@ -188,9 +188,9 @@ pub const Core = struct {
         run: Loop.Answer,
         /// A worker ran the current step of a session's batch of calls.
         batch: Loop.Returned,
-        /// A subagent waits for the loop to take it.
+        /// A child agent waits for the loop to take it.
         spawn: *Spawn,
-        /// Interrupts the subagent with this id (owned by core.gpa).
+        /// Interrupts the child agent with this id (owned by core.gpa).
         stop_agent: []const u8,
         /// Interrupts an agent with a cause (empty agent id names the root).
         interrupt_agent: struct {
@@ -361,10 +361,10 @@ pub const Core = struct {
         /// of each selection that a request used. It is allocated with the
         /// core's allocator. `init` takes ownership of it.
         journal: ?*Journal = null,
-        /// The directory of the session files. The files of subagents go
+        /// The directory of the session files. The files of child agents go
         /// below it. Must outlive the core.
         session_dir: ?std.Io.Dir = null,
-        /// Where the calls of the session and of its subagents keep long
+        /// Where the calls of the session and of its child agents keep long
         /// output. Must outlive the core.
         spill: ?tools.Context.Spill = null,
         /// An earlier conversation to go on with. `init` takes ownership of
@@ -1798,12 +1798,12 @@ pub const Core = struct {
         context_window: u32,
     };
 
-    /// Starts or follows up with subagents that the `agent` tool asks for.
+    /// Starts or follows up with child agents that the `agent` tool asks for.
     pub fn spawner(self: *Core) tools.agent.Spawner {
         return .{ .ctx = self, .run = spawn, .follow_up = followUp };
     }
 
-    /// Reference-counted completion waiter shared between a running subagent
+    /// Reference-counted completion waiter shared between a running child agent
     /// in `Loop` and the blocking call or `Jobs` task that waits for it.
     pub const AgentWaiter = struct {
         core: *Core,
@@ -1914,7 +1914,7 @@ pub const Core = struct {
         task: []const u8,
     ) tools.Result {
         const self: *Core = @ptrCast(@alignCast(ctx));
-        const out_of_memory = "the subagent ran out of memory";
+        const out_of_memory = "the child agent ran out of memory";
         const parent = tool_ctx.metadata;
         const caller_id = parent.agent_id orelse self.id;
         if (tool_ctx.background) {
@@ -1949,7 +1949,7 @@ pub const Core = struct {
             .task = task,
             .number = number,
         }) catch return tools.plainResult(arena, out_of_memory, true);
-        return self.launchSubagent(tool_ctx, arena, caller_id, session, title, false);
+        return self.launchAgent(tool_ctx, arena, caller_id, session, title, false);
     }
 
     fn followUp(
@@ -1964,10 +1964,10 @@ pub const Core = struct {
         return self.startFollowUp(tool_ctx, arena, caller_id, number, prompt);
     }
 
-    /// Loads an ended subagent's journal (`agents/<number>.jsonl`), restores
+    /// Loads an ended child agent's journal (`agents/<number>.jsonl`), restores
     /// its last directory, appends `prompt`, and runs it again under job
     /// `number`. Reusable by both the `agent` tool (`to`) and user prompts to
-    /// an unloaded subagent.
+    /// an unloaded child agent.
     pub fn startFollowUp(
         self: *Core,
         tool_ctx: tools.Context,
@@ -1976,7 +1976,7 @@ pub const Core = struct {
         number: u32,
         prompt: []const u8,
     ) tools.Result {
-        const out_of_memory = "the subagent ran out of memory";
+        const out_of_memory = "the child agent ran out of memory";
         if (tool_ctx.background) {
             if (self.checkJobSlot(arena, caller_id, number)) |err_res| return err_res;
         }
@@ -1993,7 +1993,7 @@ pub const Core = struct {
             return switch (err) {
                 error.FileNotFound => tools.plainResult(
                     arena,
-                    arena.print("there is no subagent {d}", .{number}) catch "there is no such subagent",
+                    arena.print("there is no child agent {d}", .{number}) catch "there is no such child agent",
                     true,
                 ),
                 error.WouldBlock => tools.plainResult(
@@ -2001,7 +2001,7 @@ pub const Core = struct {
                     arena.print("not run: agent {d} is still running", .{number}) catch "agent is still running",
                     true,
                 ),
-                else => tools.plainResult(arena, "cannot open the subagent's session file", true),
+                else => tools.plainResult(arena, "cannot open the child agent's session file", true),
             };
         };
         var keep_file = false;
@@ -2015,7 +2015,8 @@ pub const Core = struct {
         if (!std.mem.eql(u8, Session.bareId(owner), Session.bareId(caller_id))) {
             return tools.plainResult(
                 arena,
-                arena.print("there is no subagent {d} started by this agent", .{number}) catch "not your subagent",
+                arena.print("there is no child agent {d} started by this agent", .{number}) catch
+                    "not your child agent",
                 true,
             );
         }
@@ -2068,18 +2069,18 @@ pub const Core = struct {
         }) catch return tools.plainResult(arena, out_of_memory, true);
         keep_file = true;
         loaded.history = .empty;
-        return self.launchSubagent(tool_ctx, arena, caller_id, session, title, true);
+        return self.launchAgent(tool_ctx, arena, caller_id, session, title, true);
     }
 
-    /// Runs the ended subagent `number` again with `prompt`, as a
+    /// Runs the ended child agent `number` again with `prompt`, as a
     /// follow-up from the agent that started it. Its reply goes to that
     /// agent when it ends.
     pub fn promptEnded(self: *Core, arena: std.mem.Allocator, number: u32, prompt: []const u8) tools.Result {
-        const dir = self.session_dir orelse return tools.plainResult(arena, "there is no such subagent", true);
+        const dir = self.session_dir orelse return tools.plainResult(arena, "there is no such child agent", true);
         var file: Journal = undefined;
         var loaded = file.openAgent(self.gpa, self.io, dir, self.id, number, null) catch |err| return switch (err) {
             error.WouldBlock => tools.plainResult(arena, "the agent is still running", true),
-            else => tools.plainResult(arena, "there is no such subagent", true),
+            else => tools.plainResult(arena, "there is no such child agent", true),
         };
         const owner = arena.dupe(u8, loaded.meta.parent orelse self.id) catch "";
         loaded.deinit(self.gpa);
@@ -2121,7 +2122,7 @@ pub const Core = struct {
         return null;
     }
 
-    fn launchSubagent(
+    fn launchAgent(
         self: *Core,
         tool_ctx: tools.Context,
         arena: std.mem.Allocator,
@@ -2130,7 +2131,7 @@ pub const Core = struct {
         title: []const u8,
         is_follow_up: bool,
     ) tools.Result {
-        const out_of_memory = "the subagent ran out of memory";
+        const out_of_memory = "the child agent ran out of memory";
         const number = session.number;
         const agent_id = arena.dupe(u8, session.id) catch {
             session.destroy();
@@ -2158,9 +2159,9 @@ pub const Core = struct {
                     true,
                 ),
                 .full => tools.plainResult(arena, arena.print(
-                    "not run: jig.limits.subagents allows {d} subagent{s} at once",
-                    .{ self.limits.subagents, if (self.limits.subagents == 1) "" else "s" },
-                ) catch "not run: too many subagents run at once", true),
+                    "not run: jig.limits.agents allows {d} child agent{s} at once",
+                    .{ self.limits.agents, if (self.limits.agents == 1) "" else "s" },
+                ) catch "not run: too many child agents run at once", true),
             };
         }
 
@@ -2194,7 +2195,7 @@ pub const Core = struct {
                 self.events.putUncancelable(self.io, .{ .stop_agent = copy }) catch unreachable;
             } else |_| {}
             waiter.release();
-            return tools.plainResult(arena, "cannot start background job for subagent", true);
+            return tools.plainResult(arena, "cannot start background job for child agent", true);
         };
         const msg = if (is_follow_up)
             arena.print(
@@ -2215,7 +2216,7 @@ pub const Core = struct {
         return result;
     }
 
-    /// The selection of a subagent: the model and level of its definition,
+    /// The selection of a child agent: the model and level of its definition,
     /// or else those of the root session. Null when its model cannot be
     /// used.
     fn selectionFor(self: *Core, definition: *const agents.Definition) ?Selection {
@@ -2233,7 +2234,7 @@ pub const Core = struct {
         return selected;
     }
 
-    /// A subagent's session that waits for the loop to take it. The loop
+    /// A child agent's session that waits for the loop to take it. The loop
     /// answers at once and does not touch the value after it answers.
     pub const Spawn = struct {
         session: *Session,
@@ -2245,7 +2246,7 @@ pub const Core = struct {
             /// The loop owns the session and drives its run.
             started,
             out_of_memory,
-            /// As many subagents run as `jig.limits.subagents` allows.
+            /// As many child agents run as `jig.limits.agents` allows.
             full,
             already_running,
             stopping,
@@ -2304,7 +2305,7 @@ const Notes = struct {
     }
 };
 
-/// Formats a subagent's final reply, appending a status line if interrupted
+/// Formats a child agent's final reply, appending a status line if interrupted
 /// or failed.
 /// Wakes one consumer when any of several queues gets an item. Each queue rings
 /// the same doorbell on a put, so the consumer waits on all of them with one
@@ -2708,8 +2709,8 @@ const Harness = struct {
         try self.log.waitForRunEnds(ends + 1);
     }
 
-    /// Runs `prompt`, then the run that a subagent's reply starts. The
-    /// subagent's last step holds, so that its reply comes after the first
+    /// Runs `prompt`, then the run that a child agent's reply starts. The
+    /// child agent's last step holds, so that its reply comes after the first
     /// run ends. Steps hold again after it returns.
     fn runAndWake(self: *Harness, prompt: []const u8) !void {
         try self.run(prompt);
@@ -4078,7 +4079,7 @@ test "clients that subscribe to different agents each get their own transcript" 
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.session_id = session_id;
@@ -4147,7 +4148,7 @@ test "clients that subscribe to different agents each get their own transcript" 
     try testing.expectEqual(.unknown_agent, codes[1]);
 }
 
-test "a subagent's messages sent on the loop task reach its subscriber" {
+test "a child agent's messages sent on the loop task reach its subscriber" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4196,12 +4197,12 @@ test "a subagent's messages sent on the loop task reach its subscriber" {
     try sub.waitFor(.subscription_end, 1);
     try harness.log.waitForRunEnds(2);
 
-    // Subagent's subscriber gets tool_start and tool_result sent while Loop holds its Session,
+    // Child agent's subscriber gets tool_start and tool_result sent while Loop holds its Session,
     // plus the before_run_end continuation prompt ("again").
     try testing.expectEqual(1, sub.count(.tool_start));
     try testing.expectEqual(1, sub.count(.tool_result));
     try testing.expectEqual(2, sub.count(.user_message));
-    // Root's subscriber does not get the subagent's continuation prompt.
+    // Root's subscriber does not get the child agent's continuation prompt.
     try testing.expectEqual(0, harness.log.count(.user_message));
 }
 
@@ -4483,7 +4484,7 @@ test "an attach during a call gets the call, its start and its output so far, th
     try testing.expectEqualStrings("call-1", events[10].tool_result.call_id);
 }
 
-test "a replay leaves out the running calls of subagents" {
+test "a replay leaves out the running calls of child agents" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -4955,7 +4956,7 @@ test "a call that a tool shows as nothing shows no result when the reply is cut 
     );
 }
 
-test "the calls of a subagent that a call shown as nothing starts show nothing either" {
+test "the calls of a child agent that a call shown as nothing starts show nothing either" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5067,7 +5068,7 @@ test "tool call metadata includes session, model, level and agent" {
     );
 }
 
-test "a subagent's calls name its id and the agent that started it" {
+test "a child agent's calls name its id and the agent that started it" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var kinds: tools.agent.Agents = .{};
@@ -5111,7 +5112,7 @@ fn whereTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator,
     return tools.plainResult(arena, if (ctx.spill) |spill| spill.path else "none", false);
 }
 
-test "the calls of the session and of its subagents keep long output in the directory of the session" {
+test "the calls of the session and of its child agents keep long output in the directory of the session" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -5213,12 +5214,12 @@ test "restart while busy returns busy without interrupting the prompt" {
     try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
 }
 
-test "restart while a subagent runs returns busy" {
+test "restart while a child agent runs returns busy" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var restart: FailingRestart = .{};
     var options = testOptions(&.{});
     options.registry = &registry;
@@ -6210,7 +6211,7 @@ test "core reports blocked status for open dialogs and restores status on close"
     try expectStatus(&harness.log, .{});
 }
 
-test "a root and its subagent read the place of the root's directory" {
+test "a root and its child agent read the place of the root's directory" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6275,7 +6276,7 @@ test "a root and its subagent read the place of the root's directory" {
     };
     var places: Places = .{ .context_cache = &context_cache, .skill_cache = &skill_cache };
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     const work_source: system_prompt.Source = .{
         .io = io,
         .cwd = work,
@@ -6334,7 +6335,7 @@ test "a root and its subagent read the place of the root's directory" {
     try testing.expectEqual(1, places.freed);
 }
 
-test "a cd moves the agent to the place of another directory and its later subagents with it" {
+test "a cd moves the agent to the place of another directory and its later child agents with it" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -6389,7 +6390,7 @@ test "a cd moves the agent to the place of another directory and its later subag
     };
     var places: Places = .{ .context_cache = &context_cache, .skill_cache = &skill_cache };
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     kinds.definitions = &.{
         agents.default,
         .{ .name = "helper", .description = "Helps.", .prompt = "Helper of work." },
@@ -6660,7 +6661,7 @@ test "a cd runs the change_directory hooks with the old and new directory and th
     defer for (moves.seen[0..moves.count]) |line| testing.allocator.free(line);
 
     var kinds: tools.agent.Agents = .{};
-    var registry = try subagentRegistry(arena, &kinds);
+    var registry = try agentRegistry(arena, &kinds);
     registry.hooks = &.{.{ .name = "test", .ctx = &moves, .change_directory = Moves.moved }};
     var options = testOptions(&.{});
     options.cwd = work;
@@ -7609,7 +7610,7 @@ test "a result tells the model which files that it read changed or are gone sinc
     }
 }
 
-test "the reply of a subagent tells the parent which files that it read the subagent changed" {
+test "the reply of a child agent tells the parent which files that it read the child agent changed" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -7623,7 +7624,7 @@ test "the reply of a subagent tells the parent which files that it read the suba
         .{},
     );
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
@@ -7669,7 +7670,7 @@ fn reachTool(_: *const tools.Tool, ctx: tools.Context, arena: std.mem.Allocator,
 
 /// A registry with `echo`, `reach` and the `agent` tool of `kinds`, whose
 /// one agent has the system prompt "sub system".
-fn subagentRegistry(arena: std.mem.Allocator, kinds: *tools.agent.Agents) !Registry {
+fn agentRegistry(arena: std.mem.Allocator, kinds: *tools.agent.Agents) !Registry {
     var builder: Registry.Builder = try .init(arena);
     try builder.register(
         .{ .name = "echo", .description = "Echoes.", .parameters_json = "{\"type\":\"object\"}", .execute = echoTool },
@@ -7689,12 +7690,12 @@ fn subagentRegistry(arena: std.mem.Allocator, kinds: *tools.agent.Agents) !Regis
     return builder.registry();
 }
 
-test "a subagent at the depth limit runs in a fresh context without the agent tool" {
+test "a child agent at the depth limit runs in a fresh context without the agent tool" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.limits = .{ .depth = 1 };
@@ -7745,7 +7746,7 @@ test "a subagent at the depth limit runs in a fresh context without the agent to
     const back = harness.script.answered(4).?.messages;
     try testing.expectEqualStrings("agent 1 ended with this reply:\n\nx is here", back[back.len - 1].event.text);
 
-    // Only the root session's replies stream to clients. The subagent's calls show under its own call.
+    // Only the root session's replies stream to clients. The child agent's calls show under its own call.
     harness.log.collect();
     var replies: std.ArrayList(u8) = .empty;
     var shown: std.ArrayList([]const u8) = .empty;
@@ -7771,7 +7772,7 @@ test "the root agent has the prompt and tools of the default agent" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var root = agents.default;
     root.prompt = "root system";
     root.tools = &.{"echo"};
@@ -7796,7 +7797,7 @@ test "an agent with no model of its own runs on its parent's model and level" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     kinds.definitions = &.{
         agents.default,
         .{ .name = "scout", .description = "Looks.", .model = "fake/narrow", .thinking = .low },
@@ -7847,7 +7848,7 @@ test "an agent with no model of its own runs on its parent's model and level" {
     try testing.expectEqualStrings("plain", harness.script.answered(9).?.model);
 }
 
-test "a choice for a subagent changes only that subagent's model" {
+test "a choice for a child agent changes only that child agent's model" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -7896,12 +7897,12 @@ test "a choice for a subagent changes only that subagent's model" {
     try testing.expectEqualStrings("wide", harness.script.answered(4).?.model);
 }
 
-test "a prompt to a running subagent waits in its queue and runs after its turn" {
+test "a prompt to a running child agent waits in its queue and runs after its turn" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     var sub: EventLog = .{};
@@ -7944,7 +7945,7 @@ test "a prompt to a running subagent waits in its queue and runs after its turn"
     };
 }
 
-test "a prompt to an ended subagent runs it with its history and its parent gets the reply" {
+test "a prompt to an ended child agent runs it with its history and its parent gets the reply" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -7956,7 +7957,7 @@ test "a prompt to an ended subagent runs it with its history and its parent gets
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.session_id = "20260102T030405-0123abcd";
@@ -7999,12 +8000,12 @@ test "a prompt to an ended subagent runs it with its history and its parent gets
     );
 }
 
-test "a subscriber to a subagent gets the subagent's status and selection" {
+test "a subscriber to a child agent gets the child agent's status and selection" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     var sub: EventLog = .{};
@@ -8044,12 +8045,12 @@ test "a subscriber to a subagent gets the subagent's status and selection" {
     try sub.waitForRunEnds(1);
 }
 
-test "a subscriber to a subagent gets its actions, and its interrupt ends the subagent's run" {
+test "a subscriber to a child agent gets its actions, and its interrupt ends the child agent's run" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     var sub: EventLog = .{};
@@ -8090,12 +8091,12 @@ test "a subscriber to a subagent gets its actions, and its interrupt ends the su
     try testing.expectEqual(0, harness.log.count(.notice));
 }
 
-test "a subagent's retry discards its streamed text for its subscribers only" {
+test "a child agent's retry discards its streamed text for its subscribers only" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     var gate: std.Io.Event = .unset;
@@ -8128,12 +8129,12 @@ test "a subagent's retry discards its streamed text for its subscribers only" {
     try testing.expectEqual(0, harness.log.count(.stream_discard));
 }
 
-test "a subagent with the agent tool starts a subagent above the depth limit" {
+test "a child agent with the agent tool starts a child agent above the depth limit" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var context_cache: FileCache = .{ .gpa = testing.allocator };
     defer context_cache.deinit();
     var skill_cache: FileCache = .{ .gpa = testing.allocator };
@@ -8192,7 +8193,7 @@ test "jig.limits.depth 0 leaves out the agent tool" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.limits = .{ .depth = 0 };
@@ -8211,12 +8212,12 @@ fn hasTool(names: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-test "parallel disallowed tool calls do not run in a subagent" {
+test "parallel disallowed tool calls do not run in a child agent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.limits = .{ .depth = 1 };
@@ -8244,12 +8245,12 @@ test "parallel disallowed tool calls do not run in a subagent" {
     }, harness.script.answered(3).?.messages);
 }
 
-test "an agent call returns at once and the subagent's reply wakes its parent" {
+test "an agent call returns at once and the child agent's reply wakes its parent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
@@ -8283,7 +8284,7 @@ test "an agent call returns at once and the subagent's reply wakes its parent" {
     );
 }
 
-test "a new subagent skips ids whose files exist" {
+test "a new child agent skips ids whose files exist" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8292,7 +8293,7 @@ test "a new subagent skips ids whose files exist" {
     try tmp.dir.createDirPath(testing.io, session_id ++ "/agents");
     try tmp.dir.writeFile(testing.io, .{ .sub_path = session_id ++ "/agents/1.jsonl", .data = "" });
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.session_id = session_id;
@@ -8322,12 +8323,12 @@ test "a new subagent skips ids whose files exist" {
     try testing.expect(std.mem.find(u8, text, "look") != null);
 }
 
-test "parallel subagent calls run concurrently and each reply names its agent" {
+test "parallel child agent calls run concurrently and each reply names its agent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
@@ -8347,7 +8348,7 @@ test "parallel subagent calls run concurrently and each reply names its agent" {
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
-    // Both subagents asked before either one answered.
+    // Both child agents asked before either one answered.
     try harness.script.waitForCount(4);
     try harness.log.waitForRunEnds(1);
     harness.script.release();
@@ -8372,12 +8373,12 @@ test "parallel subagent calls run concurrently and each reply names its agent" {
     try testing.expectEqualStrings(try arena.print(reply, .{ second_id, "second" }), texts[1]);
 }
 
-test "a subagent with running subagents ends after their replies" {
+test "a child agent with running child agents ends after their replies" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
@@ -8419,7 +8420,7 @@ test "a subagent with running subagents ends after their replies" {
     );
 }
 
-test "a subagent waits for its background job and gets its end event" {
+test "a child agent waits for its background job and gets its end event" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8429,7 +8430,7 @@ test "a subagent waits for its background job and gets its end event" {
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.cwd = dir.root;
@@ -8484,7 +8485,7 @@ test "a subagent waits for its background job and gets its end event" {
     }
 }
 
-test "a stopped subagent's background job event is dropped" {
+test "a stopped child agent's background job event is dropped" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8494,7 +8495,7 @@ test "a stopped subagent's background job event is dropped" {
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.cwd = dir.root;
@@ -8546,7 +8547,7 @@ test "a stopped subagent's background job event is dropped" {
     }
 }
 
-test "stop ends an idle subagent waiting on a background job" {
+test "stop ends an idle child agent waiting on a background job" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8556,7 +8557,7 @@ test "stop ends an idle subagent waiting on a background job" {
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.cwd = dir.root;
@@ -8646,7 +8647,7 @@ test "any allowed tool called with background=true wakes its agent with its resu
     try testing.expect(std.mem.find(u8, last.event.text, "finished remote call") != null);
 }
 
-test "subagent follow-up reloads journal history, restores cwd, and survives job cap reaping" {
+test "child agent follow-up reloads journal history, restores cwd, and survives job cap reaping" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8674,7 +8675,7 @@ test "subagent follow-up reloads journal history, restores cwd, and survives job
     jobs.max_per_agent = 1;
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.session_id = "20260102T030405-0123abcd";
@@ -8694,7 +8695,7 @@ test "subagent follow-up reloads journal history, restores cwd, and survives job
 
     var harness: Harness = undefined;
     try harness.initOptions(&.{
-        // 0: root starts subagent 1
+        // 0: root starts child agent 1
         .{
             .calls = &.{toolCall("a1", "agent", "{\"description\":\"worker\",\"prompt\":\"move to sub\"}")},
             .finish = .tool_calls,
@@ -8702,15 +8703,15 @@ test "subagent follow-up reloads journal history, restores cwd, and survives job
         },
         // 1: root waits
         .{ .text = &.{"started 1"}, .prompt = "start" },
-        // 2: subagent 1 calls cd("sub")
+        // 2: child agent 1 calls cd("sub")
         .{
             .calls = &.{toolCall("cd1", "cd", cd_args)},
             .finish = .tool_calls,
             .prompt = "move to sub",
         },
-        // 3: subagent 1 finishes first turn
+        // 3: child agent 1 finishes first turn
         .{ .text = &.{"in sub now"}, .prompt = "move to sub" },
-        // 4: root woken by subagent 1; starts bash job 2 (reaping ended job 1 because max_per_agent = 1)
+        // 4: root woken by child agent 1; starts bash job 2 (reaping ended job 1 because max_per_agent = 1)
         .{
             .calls = &.{toolCall("b1", "bash", bg_bash)},
             .finish = .tool_calls,
@@ -8729,13 +8730,13 @@ test "subagent follow-up reloads journal history, restores cwd, and survives job
         },
         // 7: root waits for follow-up
         .{ .text = &.{"followed up"}, .prompt = "start" },
-        // 8: subagent 1 follow-up turn runs pwd to verify restored cwd
+        // 8: child agent 1 follow-up turn runs pwd to verify restored cwd
         .{
             .calls = &.{toolCall("pwd1", "bash", "{\"command\":\"pwd\"}")},
             .finish = .tool_calls,
             .prompt = "move to sub",
         },
-        // 9: subagent 1 finishes follow-up turn
+        // 9: child agent 1 finishes follow-up turn
         .{ .text = &.{"still in sub"}, .prompt = "move to sub" },
         // 10: root woken by follow-up reply, reads job 1 output
         .{
@@ -8760,7 +8761,7 @@ test "subagent follow-up reloads journal history, restores cwd, and survives job
         std.mem.find(u8, step7_msgs[step7_msgs.len - 1].tool_result.text, "sent follow-up to agent 1") != null,
     );
 
-    // Follow-up request to subagent 1 includes its earlier reply and runs pwd in the restored cwd (…/work/sub).
+    // Follow-up request to child agent 1 includes its earlier reply and runs pwd in the restored cwd (…/work/sub).
     const followup_req = harness.script.answered(8).?;
     var saw_prior_reply = false;
     for (followup_req.messages) |msg| {
@@ -8780,7 +8781,7 @@ test "subagent follow-up reloads journal history, restores cwd, and survives job
     try testing.expect(std.mem.find(u8, step11_msgs[step11_msgs.len - 1].tool_result.text, "still in sub") != null);
 }
 
-test "follow-up refuses running or unknown subagents and job stop ends a running subagent" {
+test "follow-up refuses running or unknown child agents and job stop ends a running child agent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -8789,7 +8790,7 @@ test "follow-up refuses running or unknown subagents and job stop ends a running
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.session_id = "20260102T030405-0123abcd";
@@ -8798,13 +8799,13 @@ test "follow-up refuses running or unknown subagents and job stop ends a running
 
     var harness: Harness = undefined;
     try harness.initOptions(&.{
-        // 0: root starts subagent 1
+        // 0: root starts child agent 1
         .{
             .calls = &.{toolCall("a1", "agent", "{\"description\":\"hold\",\"prompt\":\"hold on\"}")},
             .finish = .tool_calls,
             .prompt = "go",
         },
-        // 1: subagent 1 holds while running
+        // 1: child agent 1 holds while running
         .{ .text = &.{"holding"}, .hold = true, .prompt = "hold on" },
         // 2: root tries follow-up to running agent 1, unknown agent 99, then stops job 1
         .{
@@ -8818,7 +8819,7 @@ test "follow-up refuses running or unknown subagents and job stop ends a running
         },
         // 3: root finishes run 1
         .{ .text = &.{"stopped"}, .prompt = "go" },
-        // 4: root woken when stopped subagent 1 ends
+        // 4: root woken when stopped child agent 1 ends
         .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
@@ -8832,7 +8833,7 @@ test "follow-up refuses running or unknown subagents and job stop ends a running
 
     const step3 = harness.script.answered(3).?.messages;
     try testing.expect(std.mem.find(u8, step3[step3.len - 3].tool_result.text, "agent 1 is still running") != null);
-    try testing.expect(std.mem.find(u8, step3[step3.len - 2].tool_result.text, "there is no subagent 99") != null);
+    try testing.expect(std.mem.find(u8, step3[step3.len - 2].tool_result.text, "there is no child agent 99") != null);
     try testing.expect(std.mem.find(u8, step3[step3.len - 1].tool_result.text, "stopped job 1") != null);
 }
 
@@ -8851,7 +8852,7 @@ test "job and agent ids share one counter that advances past existing agent jour
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.session_id = sid;
@@ -8899,7 +8900,7 @@ test "job and agent ids share one counter that advances past existing agent jour
         },
         else => {},
     };
-    // Bash gets job 6 (past existing agents/5.jsonl) and subagent gets job/agent 7.
+    // Bash gets job 6 (past existing agents/5.jsonl) and child agent gets job/agent 7.
     try testing.expect(std.mem.find(u8, bash_result orelse "", "job 6") != null);
     try testing.expect(std.mem.find(u8, agent_result orelse "", "agent 7") != null);
 }
@@ -8916,7 +8917,7 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     jobs.max_per_agent = 1;
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.cwd = dir.root;
@@ -9015,7 +9016,7 @@ test "stop_job stops a running job and validates job ids" {
     var jobs: Jobs = .init(testing.allocator, testing.io);
     defer jobs.deinit();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     options.cwd = dir.root;
@@ -9208,12 +9209,12 @@ test "background jobs use the tool call summary for generic tools and bash, and 
     try testing.expect(saw_build_event_diff and saw_agent_event_md);
 }
 
-test "a nested subagent's reply goes to the agent that started it, whatever its call id" {
+test "a nested child agent's reply goes to the agent that started it, whatever its call id" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
@@ -9258,15 +9259,15 @@ test "a nested subagent's reply goes to the agent that started it, whatever its 
     try testing.expectEqualStrings("agent 1 ended with this reply:\n\na done", back[back.len - 1].event.text);
 }
 
-test "a subagent past jig.limits.subagents does not run" {
+test "a child agent past jig.limits.agents does not run" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
-    options.limits = .{ .subagents = 0 };
+    options.limits = .{ .agents = 0 };
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
@@ -9281,7 +9282,7 @@ test "a subagent past jig.limits.subagents does not run" {
     try harness.run("go");
     try testing.expectEqual(2, harness.script.count());
     try testing.expectEqualStrings(
-        "not run: jig.limits.subagents allows 0 subagents at once",
+        "not run: jig.limits.agents allows 0 child agents at once",
         harness.request(1).messages[2].tool_result.text,
     );
 }
@@ -9504,7 +9505,7 @@ test "each agent holds the state of its own run" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena_state.allocator(), &kinds);
+    const registry = try agentRegistry(arena_state.allocator(), &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
@@ -9592,7 +9593,7 @@ test "UIs learn when an agent joins and leaves the tree" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     var second: EventLog = .{};
@@ -10025,8 +10026,8 @@ test "truncated and filtered replies answer tool calls without running them" {
         try testing.expectEqualSlices(
             Tag,
             &.{
-                .response,   .status,    .prompt_start, .reply_start, .text_delta,
-                .tool_call,  .tool_result, .notice,     .status,
+                .response,  .status,      .prompt_start, .reply_start, .text_delta,
+                .tool_call, .tool_result, .notice,       .status,
             },
             try harness.log.tags(arena),
         );
@@ -10582,7 +10583,7 @@ const RunGate = struct {
     }
 };
 
-test "stop ends a subagent that waits for a pending model along with its idle parent" {
+test "stop ends a child agent that waits for a pending model along with its idle parent" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11047,12 +11048,12 @@ test "each request reports its usage, what each model used in the session and it
     try testing.expectEqual(ui_status.Status.Context{ .tokens = 1265, .window = 2000 }, status.context.?);
 }
 
-test "a subagent's usage keeps the root session's context size" {
+test "a child agent's usage keeps the root session's context size" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var kinds: tools.agent.Agents = .{};
-    const registry = try subagentRegistry(arena, &kinds);
+    const registry = try agentRegistry(arena, &kinds);
     var options = testOptions(&.{});
     options.registry = &registry;
     var harness: Harness = undefined;
@@ -11070,7 +11071,7 @@ test "a subagent's usage keeps the root session's context size" {
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
-    // The subagent's reply comes after the root's second request started, so
+    // The child agent's reply comes after the root's second request started, so
     // it starts a third.
     try harness.submit("go");
     try harness.script.waitForCount(3);
@@ -11287,7 +11288,7 @@ test "the run hooks fire for each agent's run and name its agent" {
     try testing.expectEqual(2, runs.count(try arena.print("end {s};", .{root})));
 }
 
-test "a before_run_end hook continues a subagent's run" {
+test "a before_run_end hook continues a child agent's run" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -11321,7 +11322,7 @@ test "a before_run_end hook continues a subagent's run" {
     try testing.expectEqual(1, runs.count("end s/1;"));
 }
 
-/// A `run_start` hook that holds each subagent's run until `open` is set.
+/// A `run_start` hook that holds each child agent's run until `open` is set.
 const ChildGate = struct {
     entered: std.Io.Event = .unset,
     open: std.Io.Event = .unset,
@@ -11334,7 +11335,7 @@ const ChildGate = struct {
     }
 };
 
-test "a subagent interrupted during its run_start hooks ends its run" {
+test "a child agent interrupted during its run_start hooks ends its run" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var kinds: tools.agent.Agents = .{};
@@ -11371,7 +11372,7 @@ test "a subagent interrupted during its run_start hooks ends its run" {
     try harness.log.waitForRunEnds(1);
 
     const woken = harness.script.answered(2).?.messages;
-    try testing.expectStringEndsWith(woken[woken.len - 1].event.text, "[the subagent was stopped]");
+    try testing.expectStringEndsWith(woken[woken.len - 1].event.text, "[the child agent was stopped]");
 }
 
 /// A `run_start` hook that selects a thinking level for the agent of the run.

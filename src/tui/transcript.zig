@@ -10,7 +10,7 @@ pub const State = enum { running, ok, failed };
 
 pub const ToolResult = struct {
     id: []const u8,
-    /// The call of the subagent that made this call. Null for a call of
+    /// The call of the child agent that made this call. Null for a call of
     /// the root session.
     parent: ?[]const u8 = null,
     /// The name of the tool.
@@ -450,8 +450,8 @@ pub const Transcript = struct {
         };
     }
 
-    /// Where each item shows, by index. A call of a subagent nests under
-    /// the call that started the subagent, and shows only while that call
+    /// Where each item shows, by index. A call of a child agent nests under
+    /// the call that started the child agent, and shows only while that call
     /// shows and is open. The root's calls between two replies make one
     /// group. Hidden thinking, notices and events do not end a group.
     pub fn places(self: *const Transcript, arena: std.mem.Allocator) std.mem.Allocator.Error![]const Place {
@@ -893,7 +893,7 @@ test "text deltas join one assistant item" {
     try testing.expectEqualStrings("pong", transcript.items.items[0].assistant.text.items);
 }
 
-test "subagent calls nest after their parent call while other items append at end" {
+test "child agent calls nest after their parent call while other items append at end" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();
@@ -928,7 +928,7 @@ fn nestedCall(gpa: std.mem.Allocator, id: []const u8, parent: ?[]const u8) !prot
     return call;
 }
 
-test "the calls of a subagent nest under the call that started it" {
+test "the calls of a child agent nest under the call that started it" {
     const gpa = testing.allocator;
     var transcript = Transcript.init(gpa);
     defer transcript.deinit();

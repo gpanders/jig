@@ -11,7 +11,7 @@ const Io = std.Io;
 /// `jig.limits`.
 pub const Limits = struct {
     /// How many agents below the root run at once.
-    subagents: u32 = 8,
+    agents: u32 = 8,
     /// How many levels of agents the root agent can have below it.
     depth: u32 = 2,
     /// How many background jobs (running and ended) each agent may hold.

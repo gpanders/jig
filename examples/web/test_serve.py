@@ -185,7 +185,7 @@ class ServeTest(unittest.TestCase):
         reply = client.until(lambda message: message.get("method") == "text_delta")
         self.assertEqual("pong", reply["params"])
 
-    def test_a_subscriber_follows_a_subagent(self):
+    def test_a_subscriber_follows_a_child_agent(self):
         client = self.proxy.connect()
         self.addCleanup(client.close)
         root = client.attach()["result"]["session"]["id"]

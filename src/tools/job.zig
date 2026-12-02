@@ -356,7 +356,7 @@ pub const Jobs = struct {
         seen: []const u8 = "",
         total: u64 = 0,
         sandbox_call: u64 = 0,
-        /// Optional fixed job id (for example, re-activating an ended subagent job).
+        /// Optional fixed job id (for example, re-activating an ended child agent job).
         reuse_id: ?u32 = null,
         /// Optional reader for spill file metadata during and after execution.
         spill_fn: ?*const fn (
@@ -454,7 +454,7 @@ pub const Jobs = struct {
     }
 
     /// Reserves and returns the next unused job id so a caller can assign a
-    /// matching resource id (such as a subagent number) before calling `startTask`.
+    /// matching resource id (such as a child agent number) before calling `startTask`.
     pub fn allocateId(self: *Jobs) u32 {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

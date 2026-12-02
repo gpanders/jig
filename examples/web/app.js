@@ -1162,7 +1162,7 @@ function showSessions(list) {
     button.type = "button";
     if (nested) {
       const twisty = el("span", agentsOpen ? "twisty open" : "twisty", "›");
-      twisty.title = agentsOpen ? "Hide subagents" : "Show subagents";
+      twisty.title = agentsOpen ? "Hide child agents" : "Show child agents";
       twisty.onclick = (event) => {
         event.stopPropagation();
         agentsOpen = !agentsOpen;

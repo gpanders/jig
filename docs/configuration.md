@@ -42,7 +42,7 @@ To read or write files or run commands from an extension, use the [library](libr
 jig.agents.default = { model = "local-llm/qwen", thinking = "medium" }
 ```
 
-The `model` and `thinking` of the [`default` agent](#subagents) set the model and level that a new session starts with. Identify a model as `provider/name`. A bare `name` works when it is unambiguous. If one configured model and one or more catalog models share a bare name, the configured model wins.
+The `model` and `thinking` of the [`default` agent](#child-agents) set the model and level that a new session starts with. Identify a model as `provider/name`. A bare `name` works when it is unambiguous. If one configured model and one or more catalog models share a bare name, the configured model wins.
 
 Jig chooses the starting model in this order:
 
@@ -294,11 +294,11 @@ table.insert(jig.resources.context, "CLAUDE.md")
 jig.prompt.tests = "Run `zig build test` before reporting a change as complete."
 ```
 
-## Skills and subagents
+## Skills and child agents
 
 Jig searches these directories in order. The first match for a given name wins.
 
-| Priority | Default `jig.resources.skills` | Subagent directories |
+| Priority | Default `jig.resources.skills` | Child agent directories |
 | --- | --- | --- |
 | 1 | `.agents/skills` | `.agents/agents` |
 | 2 | `$XDG_DATA_HOME/jig/skills` | `$XDG_DATA_HOME/jig/agents` |
@@ -325,11 +325,11 @@ Run the release checks and report the results before creating a tag.
 
 The system prompt lists each skill's name and description. The model reads `SKILL.md` when a task matches. If `name` is omitted, Jig uses the directory name.
 
-### Subagents
+### Child agents
 
-The model starts a subagent with the `agent` tool. The call returns at once. The subagent runs in the background. It starts with the given prompt and an empty conversation. When it ends, its last reply comes to the agent that started it as an event. The event starts a run if that agent is idle. An agent does not end while the subagents that it started still run. Several subagents run at the same time. `esc` interrupts the root agent's run. The TUI's "Stop agent" command interrupts a chosen subagent's run. An interrupt ends only that agent's run. The subagents that it started keep running. An interrupted subagent ends when its subagents end. Its parent receives its reply so far. Jig refuses a restart or a session switch while a subagent runs. An agent can start subagents when its tools include `agent` and it is below the depth limit.
+The model starts a child agent with the `agent` tool. The call returns at once. The child agent runs in the background. It starts with the given prompt and an empty conversation. When it ends, its last reply comes to the agent that started it as an event. The event starts a run if that agent is idle. An agent does not end while the child agents that it started still run. Several child agents run at the same time. `esc` interrupts the root agent's run. The TUI's "Stop agent" command interrupts a chosen child agent's run. An interrupt ends only that agent's run. The child agents that it started keep running. An interrupted child agent ends when its child agents end. Its parent receives its reply so far. Jig refuses a restart or a session switch while a child agent runs. An agent can start child agents when its tools include `agent` and it is below the depth limit.
 
-Define a subagent as a Markdown file (maximum 256 KiB), such as `.agents/agents/reviewer.md`:
+Define a child agent as a Markdown file (maximum 256 KiB), such as `.agents/agents/reviewer.md`:
 
 ```markdown
 ---
@@ -343,16 +343,16 @@ Read the diff and the affected files. List bugs with file names and line numbers
 ```
 
 - `name` defaults to the filename without `.md`.
-- `description` tells the model when to use the subagent. It is required, either in the file or in `jig.agents`. Jig leaves out an agent without one and reports a notice.
+- `description` tells the model when to use the child agent. It is required, either in the file or in `jig.agents`. Jig leaves out an agent without one and reports a notice.
 - `tools` accepts a comma-separated list or YAML list of registered tool names. A list of only `+name` and `-name` entries changes the tools that the agent would otherwise get: `+name` adds a tool and `-name` removes one. For example, `tools: -agent` gives the parent agent's tools without `agent`. A list with any plain name replaces them. Its `+name` and `-name` entries then apply in order.
 - `model` and `thinking` set the model and level. If a specified `model` is unavailable, the `agent` call fails.
-- The Markdown body replaces Jig's base prompt for that subagent.
+- The Markdown body replaces Jig's base prompt for that child agent.
 
 All fields except `name` and `description` are optional. An agent that leaves one unset takes the value that its parent agent has when the agent starts. The parent's model and level are the ones it runs with at that time. The root agent has no parent. For a field that it leaves unset, it uses all session tools, the session's model and level, or Jig's base prompt.
 
 Jig provides one built-in agent named `default` with the base prompt and all session tools. The session runs it as the root agent. The `agent` tool starts it when a call names no agent. Define an agent named `default` to change it. Its fields then apply to the root agent. It needs no description. Its `model` and `thinking` set the model and level that a new session starts with. A model picked while the session runs replaces them. A switch to a session in another directory uses that directory's `default` when the session has no saved model and level.
 
-The `agent` tool puts a short text before each task. The text tells the subagent that another agent started it and that the other agent sees only its last reply.
+The `agent` tool puts a short text before each task. The text tells the child agent that another agent started it and that the other agent sees only its last reply.
 
 `jig.agents` sets agents by name in `init.lua`. `jig.agents.default` starts as an empty table, so Lua can set fields on it directly or assign a new table. It accepts the same fields as a Markdown file, with `tools` as a list and `prompt` in place of the body. A field in `jig.agents` overrides that field in the agent's file or in the built-in agent. A `tools` list of only `+name` and `-name` entries changes the file's list instead. A name with no file adds an agent, which needs a `description`.
 
@@ -367,11 +367,11 @@ jig.agents.reviewer = {
 
 | Field in `jig.limits` | Default | Description |
 | --- | --- | --- |
-| `subagents` | `8` | How many subagents run at once, at all depths. An `agent` call past the limit fails without starting a subagent. |
-| `depth` | `2` | How many levels of subagents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns subagents off. |
+| `agents` | `8` | How many child agents run at once, at all depths. An `agent` call past the limit fails without starting a child agent. |
+| `depth` | `2` | How many levels of child agents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns child agents off. |
 | `jobs` | `16` | How many background jobs (running and ended) each agent may hold. A new job past the limit reaps the oldest ended job, or fails if all are still running. |
 
-When session saving is active, Jig writes each subagent's conversation to `<session id>/agents/<number>.jsonl` beside the session file. Subagents get the numbers 1, 2, 3 and so on in each session. A number whose file exists is skipped. The model sees the number in its `agent` call's result and in the subagent's reply. A subagent's id is `<session id>/<number>`.
+When session saving is active, Jig writes each child agent's conversation to `<session id>/agents/<number>.jsonl` beside the session file. Child agents get the numbers 1, 2, 3 and so on in each session. A number whose file exists is skipped. The model sees the number in its `agent` call's result and in the child agent's reply. A child agent's id is `<session id>/<number>`.
 
 ### Lua
 

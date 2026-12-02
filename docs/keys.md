@@ -71,7 +71,7 @@ table.insert(event.options.keys, {
 - `tui:cycle_model` (`ctrl+p`), `tui:cycle_level` (`ctrl+t`), `tui:pick_model` (`ctrl+l`), `tui:pick_thinking` (unbound)
 - `tui:command_palette` (`ctrl+shift+p`)
 - `tui:new_session`, `tui:resume_session`, `tui:rename_session` (unbound, also in the command palette): start a new session in a fresh core, open the session picker to switch to another saved or live session without stopping the current run, or set and clear the current session title.
-- `tui:stop_agent` (unbound, also in the command palette): available while a subagent runs. Opens a list of the running subagents. Interrupts the chosen subagent's run; subagents that it started keep running until they end. See [Subagents](configuration.md#subagents).
+- `tui:stop_agent` (unbound, also in the command palette): available while a child agent runs. Opens a list of the running child agents. Interrupts the chosen child agent's run; child agents that it started keep running until they end. See [Child agents](configuration.md#child-agents).
 - `tui:restart` (`ctrl+shift+r`)
 - `tui:suspend` (`ctrl+z`)
 - `tui:enter_mode` (`ctrl+s>t` for `transcript`, `ctrl+s>b` for `jobs`): pushes a named mode onto the mode stack. Accepts `{ name = "mode", once = false }`. With `once = true`, the mode exits automatically after one action runs.

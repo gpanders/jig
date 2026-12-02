@@ -1,4 +1,4 @@
-//! A session's state and its run's commands. A subagent's session nests its
+//! A session's state and its run's commands. A child agent's session nests its
 //! tool calls under its parent call. It returns errors as tool results instead
 //! of notices.
 
@@ -81,7 +81,7 @@ caller: ?[]const u8 = null,
 call_id: []const u8 = "",
 /// How many agents sit above the session's agent. The root session is at 0.
 depth: u32 = 0,
-/// A subagent session's last problem, for its result.
+/// A child agent session's last problem, for its result.
 problem: std.ArrayList(u8) = .empty,
 /// Whether the UI shows nothing of the session.
 quiet: bool = false,
@@ -143,7 +143,7 @@ pub const ReopenOptions = struct {
     prompt: []const u8,
 };
 
-fn initSubagent(core: *Core, options: anytype) error{OutOfMemory}!*Session {
+fn initChild(core: *Core, options: anytype) error{OutOfMemory}!*Session {
     const gpa = core.gpa;
     const self = try gpa.create(Session);
     errdefer gpa.destroy(self);
@@ -170,11 +170,11 @@ fn initSubagent(core: *Core, options: anytype) error{OutOfMemory}!*Session {
     return self;
 }
 
-/// Starts the session of a new subagent and adds it to the core's
+/// Starts the session of a new child agent and adds it to the core's
 /// sessions. `destroy` frees it.
 pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
     const gpa = core.gpa;
-    const self = try initSubagent(core, options);
+    const self = try initChild(core, options);
     errdefer self.deinit();
     try self.assignId(options.number);
     try self.addPrompt(try gpa.dupe(u8, options.task), self.clock());
@@ -184,12 +184,12 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
     return self;
 }
 
-/// Reopens an ended subagent from its loaded journal, restores its last
+/// Reopens an ended child agent from its loaded journal, restores its last
 /// working directory, appends `prompt`, and registers it in `core.sessions`.
 /// Takes ownership of `options.file` and `options.loaded.history`.
 pub fn reopen(core: *Core, options: ReopenOptions) error{OutOfMemory}!*Session {
     const gpa = core.gpa;
-    const self = try initSubagent(core, options);
+    const self = try initChild(core, options);
     errdefer self.deinit();
     self.number = options.number;
     self.next_id = nextId(options.loaded.history, options.file);
@@ -291,7 +291,7 @@ pub fn useFile(self: *Session, file: ?*Journal) void {
     self.unrecorded = false;
 }
 
-/// Gives the subagent its number (from `preferred` when set, else next free)
+/// Gives the child agent its number (from `preferred` when set, else next free)
 /// and records its session in a new file under that number.
 fn assignId(self: *Session, preferred: ?u32) error{OutOfMemory}!void {
     self.number = self.record(preferred);
@@ -304,7 +304,7 @@ fn record(self: *Session, preferred: ?u32) u32 {
     const core = self.core;
     var id = preferred orelse core.next_agent.fetchAdd(1, .monotonic);
     const dir = core.session_dir orelse return id;
-    const failed = "cannot write the session file of a subagent; its run is not recorded";
+    const failed = "cannot write the session file of a child agent; its run is not recorded";
     const file = core.gpa.create(Journal) catch {
         core.sendNotice(.err, failed);
         return id;
@@ -406,7 +406,7 @@ fn sendNotice(self: *const Session, kind: Notice.Kind, text: []const u8) void {
     self.send(.{ .notice = .{ .kind = kind, .text = copy } });
 }
 
-/// Tells the user. A subagent also keeps an error for its result.
+/// Tells the user. A child agent also keeps an error for its result.
 pub fn notify(self: *Session, kind: Notice.Kind, text: []const u8) void {
     self.sendNotice(kind, text);
     if (self.isRoot() or kind != .err) return;
@@ -1622,7 +1622,7 @@ fn noteChanges(self: *Session, arena: std.mem.Allocator, result: tools.Result) !
     return noted;
 }
 
-/// The id of a call in the messages to clients. A subagent's call ids have
+/// The id of a call in the messages to clients. A child agent's call ids have
 /// the agent's id as prefix, so that two sessions cannot produce the same id.
 pub fn wireId(self: *const Session, call_id: []const u8) ![]u8 {
     const gpa = self.core.gpa;
@@ -1659,7 +1659,7 @@ fn recordUsage(self: *Session, model: *const models.Entry, name: []const u8, usa
 }
 
 /// Adds the usage of one request to the session. A UI shows the root
-/// session's context size, so a subagent leaves it as it is.
+/// session's context size, so a child agent leaves it as it is.
 fn reportUsage(
     self: *Session,
     model: *const models.Entry,
@@ -1900,7 +1900,7 @@ fn dropShown(self: *Session, stream: *const Stream) void {
     }
 }
 
-/// Removes this subagent's wire-id prefix so journal records match raw call ids.
+/// Removes this child agent's wire-id prefix so journal records match raw call ids.
 fn unscopeId(self: *const Session, id: []const u8) []const u8 {
     if (self.isRoot()) return id;
     if (std.mem.startsWith(u8, id, self.id) and id.len > self.id.len and id[self.id.len] == '/') {

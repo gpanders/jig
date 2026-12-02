@@ -81,7 +81,7 @@ pub const UsageReport = struct {
     /// The model of the request, as `provider/name`.
     model: []const u8,
     request: Usage,
-    /// By model, also those of subagents.
+    /// By model, also those of child agents.
     session: Used,
     /// The cost of `session` at the current prices.
     cost: models.Spent = .{},
@@ -211,7 +211,7 @@ pub const Session = struct {
     }
 };
 
-/// An agent in the tree (the root or a subagent).
+/// An agent in the tree (the root or a child agent).
 pub const Agent = struct {
     /// `<session id>/<number>`. A bare session id names the session's root,
     /// as does `<session id>/0`.
@@ -230,9 +230,9 @@ pub const Agent = struct {
     }
 };
 
-/// A background job managed by the core (a backgrounded tool call or subagent).
+/// A background job managed by the core (a backgrounded tool call or child agent).
 pub const Job = struct {
-    /// `<session id>/<number>`. Matches the agent's id for a subagent job.
+    /// `<session id>/<number>`. Matches the agent's id for a child agent job.
     id: []const u8,
     /// Id of the agent that started this job.
     agent: []const u8,
@@ -269,7 +269,7 @@ pub const Attached = struct {
     options: Json = .{},
     /// The open dialogs, oldest first.
     dialogs: []const Dialog = &.{},
-    /// The agents in the tree, the root first and each subagent after the
+    /// The agents in the tree, the root first and each child agent after the
     /// agent that started it.
     agents: []const Agent = &.{},
     /// Background jobs currently in the job table (running and ended), oldest first.
@@ -435,7 +435,7 @@ pub const Message = union(enum) {
     /// Tool call initiated by the model, with rendered display arguments.
     tool_call: struct {
         id: []const u8,
-        /// The call that started the subagent that made this call. Null
+        /// The call that started the child agent that made this call. Null
         /// for a call of the root session.
         parent: ?[]const u8 = null,
         name: []const u8,
@@ -592,7 +592,7 @@ pub const Request = struct {
         /// The core stops sending the transcript of the agent with this id.
         unsubscribe: []const u8,
         /// The user submitted a prompt to the agent with this id. A
-        /// subagent that ended runs again with its history, and its reply
+        /// child agent that ended runs again with its history, and its reply
         /// goes to the agent that started it. When `interrupt` is true and the agent is busy, interrupts the
         /// current turn without a notice and sends the prompt immediately in
         /// the same run.

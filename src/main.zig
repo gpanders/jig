@@ -2058,7 +2058,7 @@ const CoreSetup = struct {
     session_dir: ?std.Io.Dir = null,
     /// Where calls keep long output. Null when the session is not recorded.
     spill: ?tools.Context.Spill = null,
-    /// Subagent definitions served by the `agent` tool once running.
+    /// Child agent definitions served by the `agent` tool once running.
     agents: ?*tools.agent.Agents = null,
 };
 
@@ -4525,7 +4525,7 @@ test "a place has the problems, skills, agents and default model of its director
     _ = try temp.write("proj_b/.jig/agents/helper.md",
         \\---
         \\name: helper
-        \\description: Helper subagent
+        \\description: Helper child agent
         \\---
         \\Help out.
     );
@@ -4569,7 +4569,7 @@ test "a place has the problems, skills, agents and default model of its director
     try testing.expect(std.mem.startsWith(u8, b.problems[1].text, "the skill zig is in more than one place"));
     try testing.expectEqualStrings("fake/narrow", b.model.?);
     try testing.expectEqual(.low, b.level.?);
-    try testing.expectEqualStrings("Helper subagent", b.agents.?.find("helper").?.description);
+    try testing.expectEqualStrings("Helper child agent", b.agents.?.find("helper").?.description);
 
     const a = try places.build(places.ctx, dir_a);
     defer places.free(places.ctx, a);

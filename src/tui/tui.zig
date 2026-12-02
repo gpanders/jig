@@ -226,7 +226,7 @@ const tui_actions = [_]TuiActionSpec{
     .{
         .action = .stop_agent,
         .label = "Stop agent",
-        .description = "Stop a running subagent",
+        .description = "Stop a running child agent",
         .when = .has_agents,
     },
     .{
@@ -563,7 +563,7 @@ pub const Tui = struct {
     sessions: ?SessionProvider = null,
     /// Target chosen from the session picker when `outcome == .switch_session`.
     switch_target: ?SwitchTarget = null,
-    /// The subagents that run, each after the agent that started it.
+    /// The child agents that run, each after the agent that started it.
     agents: std.ArrayList(protocol.Agent) = .empty,
     /// Background jobs in the session (running and ended), oldest first.
     jobs: std.ArrayList(protocol.Job) = .empty,
@@ -3083,7 +3083,7 @@ pub const Tui = struct {
         return "";
     }
 
-    fn hasSubagents(self: *const Tui) bool {
+    fn hasChildren(self: *const Tui) bool {
         for (self.agents.items) |agent| {
             if (agent.parent.len > 0) return true;
         }
@@ -3192,7 +3192,7 @@ pub const Tui = struct {
                 .multi_models => model_count >= 2,
                 .has_levels => level_count > 0,
                 .multi_levels => level_count >= 2,
-                .has_agents => self.hasSubagents(),
+                .has_agents => self.hasChildren(),
             };
             if (!visible) continue;
             var name_buf: [64]u8 = undefined;
@@ -3498,7 +3498,7 @@ pub const Tui = struct {
             .new_session => return .new_session,
             .resume_session => try self.openSessions(false),
             .rename_session => try self.openRenameInput(),
-            .stop_agent => if (self.hasSubagents()) try self.openAgentPicker() else return .passed,
+            .stop_agent => if (self.hasChildren()) try self.openAgentPicker() else return .passed,
             .restart => {
                 const id = self.next_id;
                 try self.tryRequest(.restart);
@@ -4507,7 +4507,7 @@ fn typeFilter(tui: *Tui, text: []const u8) !void {
 
 const palette_key: Event = .{ .key_press = .{ .codepoint = 'p', .mods = .{ .ctrl = true, .shift = true } } };
 
-test "Stop agent lists the running subagents and interrupts the chosen one" {
+test "Stop agent lists the running child agents and interrupts the chosen one" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();

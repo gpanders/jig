@@ -6,7 +6,7 @@ local M = {
   enabled = true,
   calls = 15,
   minutes = 3,
-  subagents = false,
+  children = false,
   message = "You've made several tool calls without a note to the user. "
     .. "Before your next calls, write one short sentence on what you've found and what's next.",
 }
@@ -15,7 +15,7 @@ local runs = {}
 
 local function active_for(ctx)
   if not M.enabled or not ctx.agent then return false end
-  if ctx.agent.parent and not M.subagents then return false end
+  if ctx.agent.parent and not M.children then return false end
   return true
 end
 

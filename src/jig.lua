@@ -74,7 +74,7 @@ jig = {}
 ---@field source? string Present on `event` entries.
 
 ---@class jig.AgentView
----@field id string The agent's id: the session's id for the root, `<session id>/<number>` for a subagent.
+---@field id string The agent's id: the session's id for the root, `<session id>/<number>` for a child agent.
 ---@field parent? string The id of the agent that started it, or nil for the root.
 ---@field name string The agent's name.
 ---@field description string When to use the agent.
@@ -87,7 +87,7 @@ jig = {}
 ---@field tools table<string, jig.ToolMethods> Tools callable in this scope, by name. Unavailable tools are nil. The tool's own name refers to the tool it replaced.
 
 ---@class jig.ToolContext: jig.RenderContext
----@field activity fun(text: string) Sets the run's activity to `text` in place of `"Working"` until the run ends. Does nothing in subagents. Raises an error if called after `execute` returns.
+---@field activity fun(text: string) Sets the run's activity to `text` in place of `"Working"` until the run ends. Raises an error if called after `execute` returns.
 
 ---@class jig.Part One part of a MIME-bundled tool body.
 ---@field title? string Optional heading shown above this part.
@@ -114,7 +114,7 @@ jig = {}
 ---@field visibility? jig.ToolVisibility Where the tool is offered: `"both"` (default), `"direct"` (model only), `"lua"` (inside `lua` only), or `"deferred"` (hidden until discovered).
 ---@field background? jig.ToolBackground Whether the tool runs as a background job: `"allowed"` (default, adds a `background` boolean parameter), `"always"` (every call returns a job number at once), or `"never"` (always foreground, no `background` parameter).
 ---@field execute fun(ctx: jig.ToolContext, args: table): string?, string?, any? Returns output text for the model, an optional failure message (sent instead of text), and optional UI-only details (any `jig.json.encode`-able value). Raising an error produces a failed result with a traceback.
----@field rendercall? fun(ctx: jig.RenderContext, args: table): jig.Segment?, jig.Body? Formats a tool call for UIs. Returns a one-line summary of the call and a body. Returning nil for the summary hides the call, its result and any subagent calls it starts. Replacement tools inherit the replaced tool's `rendercall` if omitted; other tools show raw arguments.
+---@field rendercall? fun(ctx: jig.RenderContext, args: table): jig.Segment?, jig.Body? Formats a tool call for UIs. Returns a one-line summary of the call and a body. Returning nil for the summary hides the call, its result and any child agent calls it starts. Replacement tools inherit the replaced tool's `rendercall` if omitted; other tools show raw arguments.
 ---@field renderresult? fun(ctx: jig.RenderContext, result: { text: string, details: any? }): jig.Segment?, jig.Body? Formats a tool result for UIs. Returns a one-line summary of the result and a body. A plain string summary uses the muted role. Runs even when `execute` returns `nil, err`, so check `result.details` before indexing it. If omitted on a replacement tool, inherits the replaced tool's `renderresult`. Otherwise, the body is the result text.
 
 ---Registers a tool for the model. Only available during init.
@@ -369,13 +369,13 @@ jig.resources.skills = {}
 jig.agents = { default = {} }
 
 ---@class jig.Limits
----@field subagents integer How many agents below the root run at once. An `agent` call past the limit fails.
----@field depth integer How many levels of agents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns subagents off.
+---@field agents integer How many agents below the root run at once. An `agent` call past the limit fails.
+---@field depth integer How many levels of agents the root agent can have below it. An agent at this depth does not get the `agent` tool. `0` turns child agents off.
 ---@field jobs integer How many background jobs (running and ended) each agent may hold. A new job past the limit reaps the oldest ended job, or fails when all are still running.
 
 ---Limits for the whole agent tree.
 ---@type jig.Limits
-jig.limits = { subagents = 8, depth = 2, jobs = 16 }
+jig.limits = { agents = 8, depth = 2, jobs = 16 }
 
 ---@class jig.LuaLimits
 ---@field timeout number Wall-clock limit in seconds for one `lua` tool call. Defaults to `120`.
@@ -478,7 +478,7 @@ jig.prompt = {}
 ---@field cache_write integer Prompt tokens written to cache.
 ---@field cost number Total cost in USD at current configured prices (excludes unpriced models).
 ---@field unpriced integer Count of used models without configured prices.
----@field models table<string, jig.ModelUsage> Per-model usage keyed by `provider/name`, including subagents.
+---@field models table<string, jig.ModelUsage> Per-model usage keyed by `provider/name`, including child agents.
 ---@field cache_hit? number Fraction of prompt tokens served from cache (0 to 1), or nil if none sent.
 ---@field context? { tokens: integer, window: integer } Current conversation token count and model context window, or nil if unknown.
 

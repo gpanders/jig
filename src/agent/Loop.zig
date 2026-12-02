@@ -693,7 +693,7 @@ pub const Node = struct {
     queued: std.ArrayList([]const u8) = .empty,
     /// Prompts returned by `before_run_end` hooks, waiting for `show_prompts` and `take_input`.
     hook_prompts: Core.Prompts = .{},
-    /// Set when a subagent reaches `.ended` and awaits removal outside `tree.all()` walks.
+    /// Set when a child agent reaches `.ended` and awaits removal outside `tree.all()` walks.
     pending_reply: ?Agent.Reply = null,
     /// When its run started, in Unix milliseconds. Null while idle.
     run_started_ms: ?i64 = null,
@@ -714,7 +714,7 @@ pub const Node = struct {
     /// Its history, for a replay. Null for the root, whose journal
     /// changes with the session.
     journal: ?*Journal = null,
-    /// Completion waiter for subagents (null for the root node).
+    /// Completion waiter for child agents (null for the root node).
     waiter: ?*Core.AgentWaiter = null,
     /// Pending interrupt kind set while a worker holds `session`, or null.
     pending_interrupt: ?Run.Interrupt = null,
@@ -1143,7 +1143,7 @@ pub fn main(core: *Core, root: *Session) void {
         }
     }
     self.workers.await(core.io);
-    assert(self.subagentCount() == 0);
+    assert(self.childCount() == 0);
     self.calls.deinit(core.gpa);
     for (root_agent.events.items) |event| event.deinit(core.gpa);
     root_agent.events.deinit(core.gpa);
@@ -1159,7 +1159,7 @@ pub fn main(core: *Core, root: *Session) void {
 fn shouldContinue(self: *Loop) bool {
     if (!self.ending) return true;
     if (self.anyRuns() or self.functions > 0 or self.deliveries > 0 or !self.workers.idle()) return true;
-    if (self.subagentCount() > 0) return true;
+    if (self.childCount() > 0) return true;
     self.clients.close(self.core.gpa);
     return false;
 }
@@ -1357,7 +1357,7 @@ fn describeJobs(self: *Loop, accept: []const []const u8) Allocator.Error![]const
 }
 
 /// Copies of what UIs learn of every agent in the tree, the root first and
-/// each subagent in the order it started.
+/// each child agent in the order it started.
 fn describeAgents(self: *Loop) Allocator.Error![]const protocol.Agent {
     const gpa = self.core.gpa;
     const all = self.tree.all();
@@ -1437,9 +1437,9 @@ fn keep(self: *Loop, agent: *Node, message: protocol.Message) void {
 
 /// Whether the root's subscribers and the UIs get messages of the kind
 /// `kind` from `agent`.
-// TODO(jig-ui T-34): not the final design. UIs show a subagent's calls in
+// TODO(jig-ui T-34): not the final design. UIs show a child agent's calls in
 // the root's transcript, but not its text or prompts, until they
-// subscribe to subagents.
+// subscribe to child agents.
 fn reachesUis(agent: *const Node, kind: std.meta.Tag(protocol.Message)) bool {
     if (agent.parent == null) return true;
     return switch (kind) {
@@ -1614,7 +1614,7 @@ fn rootAgent(self: *const Loop) *Node {
     unreachable;
 }
 
-fn subagentCount(self: *const Loop) usize {
+fn childCount(self: *const Loop) usize {
     var count: usize = 0;
     for (self.tree.all()) |agent| count += @intFromBool(agent.parent != null);
     return count;
@@ -1625,7 +1625,7 @@ fn isBusy(agent: *const Node) bool {
     return agent.isActive() or agent.session == null;
 }
 
-/// Ends the run of `agent`, or ends an idle subagent waiting on its background
+/// Ends the run of `agent`, or ends an idle child agent waiting on its background
 /// jobs. The agents below it keep running. False when it is idle with no jobs.
 fn interrupt(self: *Loop, agent: *Node) bool {
     const waiting_jobs = agent.parent != null and self.hasRunningJobs(agent);
@@ -1828,11 +1828,11 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
     }
 }
 
-/// Whether a prompt runs or waits, or a job or a subagent runs. A new core
+/// Whether a prompt runs or waits, or a job or a child agent runs. A new core
 /// cannot go on with them.
 fn busy(self: *Loop) bool {
     const jobs_run = if (self.core.jobs) |jobs| jobs.running() > 0 else false;
-    return self.anyRuns() or self.rootAgent().queued.items.len > 0 or jobs_run or self.subagentCount() > 0;
+    return self.anyRuns() or self.rootAgent().queued.items.len > 0 or jobs_run or self.childCount() > 0;
 }
 
 /// Replaces the core, or tells why it cannot.
@@ -2318,7 +2318,7 @@ fn wakeAgent(self: *Loop, agent: *Node, pending: PendingEvent) void {
     if (self.stopping) return pending.deinit(self.core.gpa);
     agent.events.append(self.core.gpa, pending) catch {
         pending.deinit(self.core.gpa);
-        return self.sendNotice(.err, "out of memory; an event for a subagent was lost");
+        return self.sendNotice(.err, "out of memory; an event for a child agent was lost");
     };
     self.advanceAgent(agent, .event_added);
 }
@@ -2388,7 +2388,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     if (self.stopping) return answerSpawn(core, spawn, .stopping);
     const session = spawn.session;
     if (self.agentWith(session.id) != null) return answerSpawn(core, spawn, .already_running);
-    if (self.subagentCount() >= core.limits.subagents) return answerSpawn(core, spawn, .full);
+    if (self.childCount() >= core.limits.agents) return answerSpawn(core, spawn, .full);
     const child = core.gpa.create(Node) catch return answerSpawn(core, spawn, .out_of_memory);
     const id = session.id;
     const parent = if (session.caller) |caller| self.agentWith(caller).? else self.rootAgent();
@@ -2470,7 +2470,7 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     const gpa = self.core.gpa;
     const parent = agent.parent.?;
     const waiter = agent.waiter.?;
-    const waited = subagentOutcome(gpa, agent, reply_kind);
+    const waited = childOutcome(gpa, agent, reply_kind);
     for (agent.events.items) |event| event.deinit(gpa);
     agent.events.deinit(gpa);
     for (agent.queued.items) |prompt| gpa.free(prompt);
@@ -2492,13 +2492,13 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     self.advanceAgentOnly(parent, .child_ended);
 }
 
-const SubagentOutcome = struct {
+const ChildOutcome = struct {
     status: tools.Jobs.Status,
     header: []const u8,
     reply: []const u8,
 };
 
-fn subagentOutcome(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) SubagentOutcome {
+fn childOutcome(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) ChildOutcome {
     const session = agent.session.?;
     var reply: []const u8 = "";
     const messages = session.history.items(.message);
@@ -2514,9 +2514,9 @@ fn subagentOutcome(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) 
         }
     }
     const ending: []const u8 = if (reply_kind == .out_of_memory)
-        "the subagent ran out of memory"
+        "the child agent ran out of memory"
     else if (session.abort.isSet())
-        "the subagent was stopped"
+        "the child agent was stopped"
     else
         session.problem.items;
     const job_status: tools.Jobs.Status = if (session.abort.isSet())
@@ -2655,7 +2655,7 @@ fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Age
                 agent.session.?.notify(.warning, reason orelse "interrupted");
             },
             .out_of_memory => {
-                // The root goes on with the next prompt. A subagent ends, and its
+                // The root goes on with the next prompt. A child agent ends, and its
                 // reply says why.
                 if (agent.parent == null) self.sendNotice(.err, "out of memory");
             },
@@ -3257,14 +3257,14 @@ fn replayEnded(self: *Loop, reply: Reply, id: []const u8) void {
 fn endedAgentText(self: *Loop, arena: Allocator, id: []const u8) ?[]const u8 {
     const core = self.core;
     const dir = core.session_dir orelse return null;
-    const number = self.subagentNumber(id) orelse return null;
+    const number = self.agentNumber(id) orelse return null;
     const path = arena.print("{s}/agents/{d}.jsonl", .{ core.id, number }) catch return null;
     return dir.readFileAlloc(self.core.io, path, arena, .limited(1 << 30)) catch null;
 }
 
-/// The number of the subagent `id` of this tree. Null when `id` names
+/// The number of the child agent `id` of this tree. Null when `id` names
 /// none.
-fn subagentNumber(self: *Loop, id: []const u8) ?u32 {
+fn agentNumber(self: *Loop, id: []const u8) ?u32 {
     const core = self.core;
     if (!std.mem.startsWith(u8, id, core.id)) return null;
     const rest = id[core.id.len..];
@@ -3274,10 +3274,10 @@ fn subagentNumber(self: *Loop, id: []const u8) ?u32 {
     return number;
 }
 
-/// Runs the ended subagent `id` again with `prompt`, which it then owns.
+/// Runs the ended child agent `id` again with `prompt`, which it then owns.
 fn promptEnded(self: *Loop, reply: Reply, id: []const u8, prompt: []const u8) void {
     const core = self.core;
-    const number = self.subagentNumber(id) orelse {
+    const number = self.agentNumber(id) orelse {
         core.gpa.free(prompt);
         return self.fail(reply, .unknown_agent);
     };

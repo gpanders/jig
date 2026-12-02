@@ -25,11 +25,11 @@ python3 examples/web/serve.py --port 0 --socket /path/to/sock --background
 
 To launch the web UI from a running Jig session's command palette, copy `examples/web/init.lua` into your configuration directory as `web.lua` and add `require("web")` to `init.lua`.
 
-The sidebar lists the sessions in the current directory, or in all directories. Click a session to open it in the tab. If the session has a live core, the tab attaches to that core. If not, the proxy starts `jig serve --stdio --session ID` in the session's directory. The `+` button starts a new session in a new core. The open session's subagents show under it as a tree, which its arrow folds. Click an agent to see its transcript. Prompts, actions, Stop, the model, the thinking level and the title then go to that agent. The URL's fragment holds the session's ID, so a reload or a copied link opens the same session.
+The sidebar lists the sessions in the current directory, or in all directories. Click a session to open it in the tab. If the session has a live core, the tab attaches to that core. If not, the proxy starts `jig serve --stdio --session ID` in the session's directory. The `+` button starts a new session in a new core. The open session's child agents show under it as a tree, which its arrow folds. Click an agent to see its transcript. Prompts, actions, Stop, the model, the thinking level and the title then go to that agent. The URL's fragment holds the session's ID, so a reload or a copied link opens the same session.
 
 The settings menu (the gear icon) sets the theme, the reply font, light or dark, and how tool calls, thinking and timestamps show. The browser keeps the theme, the font and the light or dark choice.
 
-The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent` and `$ COMMAND`. The `tools` script writes `fake.txt` in the working directory. The `agent` script starts a subagent that runs `slow`.
+The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent` and `$ COMMAND`. The `tools` script writes `fake.txt` in the working directory. The `agent` script starts a child agent that runs `slow`.
 
 ## How it connects
 
