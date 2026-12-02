@@ -1218,7 +1218,7 @@ function handle(message) {
         subscribe();
       }
       break;
-    case "replay_start": break;
+    case "replay_start": queued = []; renderQueue(); break;
     case "replay_end":
       for (const job of jobs.values()) applyJobToTool(job);
       renderJobs();
@@ -1403,7 +1403,6 @@ function attach() {
     handle({ method: "actions", params: result.actions ?? [] });
     if (result.usage) handle({ method: "usage", params: result.usage });
     for (const dialog of result.dialogs ?? []) handle({ method: "dialog_open", params: dialog });
-    for (const prompt of result.queue ?? []) handle({ method: "queued_prompt", params: prompt });
     renderQueue();
     renderView();
     listSessions();

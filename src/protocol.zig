@@ -299,8 +299,6 @@ pub const Attached = struct {
     actions: []const Available = &.{},
     /// Null before the first request of the session.
     usage: ?UsageReport = null,
-    /// The prompts that wait for the next request, oldest first.
-    queue: []const []const u8 = &.{},
 
     pub fn deinit(self: Attached, gpa: std.mem.Allocator) void {
         self.session.deinit(gpa);
@@ -314,8 +312,6 @@ pub const Attached = struct {
         gpa.free(self.jobs);
         actions.freeList(gpa, self.actions);
         if (self.usage) |usage| (Message{ .usage = usage }).deinit(gpa);
-        for (self.queue) |prompt| gpa.free(prompt);
-        gpa.free(self.queue);
     }
 };
 
@@ -469,8 +465,8 @@ pub const Message = union(enum) {
     /// added. `time` is when the session recorded it, in Unix
     /// milliseconds.
     user_message: Prompt,
-    /// A prompt joined the end of the queue. Sent when it does and in a
-    /// replay, in queue order.
+    /// A prompt joined the end of the subscribed agent's queue. Sent when
+    /// it does and at the end of a replay, in queue order.
     queued_prompt: []const u8,
     /// A reply starts. Comes before its first text, thinking or call.
     /// `time` is when the session recorded the reply, in Unix
@@ -576,10 +572,11 @@ pub const Message = union(enum) {
     /// Current core status. Sent when it changes and after the `attach`
     /// response, before a replay. A run starts before its `prompt_start`.
     status: Status,
-    /// The first queued prompt started running. `time` is when the
-    /// session recorded it, in Unix milliseconds.
+    /// The first prompt in the subscribed agent's queue started running.
+    /// `time` is when the session recorded it, in Unix milliseconds.
     prompt_start: Prompt,
-    /// An interrupt took the first `count` queued prompts off the queue. `text`
+    /// An interrupt took the first `count` prompts off the subscribed
+    /// agent's queue. `text`
     /// joins them in queue order with blank lines. A `count` of 0 after an
     /// attach returns the prompts of an interrupt while no UI was attached.
     prompts_returned: struct { count: u32, text: []const u8 },
@@ -716,10 +713,10 @@ pub const Request = struct {
         subscribe: []const u8,
         /// The core stops sending the transcript of the agent with this id.
         unsubscribe: []const u8,
-        /// The user submitted a prompt to the agent with this id. Only the
-        /// root agent takes prompts. When `interrupt` is true and the agent is
-        /// busy, interrupts the current turn without a notice and sends the
-        /// prompt immediately in the same run.
+        /// The user submitted a prompt to the running agent with this id.
+        /// When `interrupt` is true and the agent is busy, interrupts the
+        /// current turn without a notice and sends the prompt immediately in
+        /// the same run.
         submit: struct { agent: []const u8, text: []const u8, interrupt: bool = false },
         /// Ends the run of the agent with this id. The root agent's id is
         /// the session's id. The agents that it started keep running. Its

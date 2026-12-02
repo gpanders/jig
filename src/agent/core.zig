@@ -2968,7 +2968,7 @@ test "a text reply streams while a run is active" {
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
 }
 
-test "attach answers with the status, the actions and the queue of the session" {
+test "attach answers with the status and the actions, and a replay ends with the queue" {
     var second: EventLog = .{};
     defer second.deinit();
     var harness: Harness = undefined;
@@ -2985,12 +2985,15 @@ test "attach answers with the status, the actions and the queue of the session" 
     const attached = second.events.items[0].response.outcome.result.attach;
     try testing.expect(attached.status.run != null);
     try testing.expect(attached.actions.len > 0);
-    try testing.expectEqual(1, attached.queue.len);
-    try testing.expectEqualStrings("two", attached.queue[0]);
     for (second.events.items[1..]) |event| switch (event) {
         .status, .actions, .queued_prompt => return error.TestUnexpectedResult,
         else => {},
     };
+    try harness.subscribeFrom(second.sink());
+    try second.waitFor(.replay_end, 1);
+    const events = second.events.items;
+    try testing.expectEqual(1, second.count(.queued_prompt));
+    try testing.expectEqualStrings("two", events[events.len - 2].queued_prompt);
     try harness.sendFrom(second.sink(), try harness.interruptRoot());
     try second.waitFor(.response, 2);
 }
@@ -3983,7 +3986,7 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
     try harness.sendFrom(second.sink(), try harness.rootPrompt("first"));
     try second.waitForRunEnds(1);
     try testing.expectEqual(0, second.count(.text_delta));
-    try testing.expectEqual(1, second.count(.prompt_start));
+    try testing.expectEqual(0, second.count(.prompt_start));
 
     try harness.sendFrom(second.sink(), .{ .subscribe = try testing.allocator.dupe(u8, "nobody") });
     try second.waitFor(.response, 3);
@@ -5420,7 +5423,7 @@ test "any attached UI may stop the core, and a client that is not attached may n
     try testing.expectEqual(.refused, try harness.roundTrip(try harness.rootPrompt("late")));
 }
 
-test "a prompt or an action for an agent other than the root is refused" {
+test "a prompt or an action for an agent that does not run fails" {
     var harness: Harness = undefined;
     try harness.init(&.{});
     defer harness.deinit();
@@ -5465,10 +5468,13 @@ test "a second UI attaches while the first stays attached, and both get the sess
     defer harness.deinit();
 
     try testing.expectEqual(.ok, try harness.roundTripOn(&second, .{ .attach = .{} }));
+    try harness.subscribeFrom(second.sink());
+    try second.waitFor(.replay_end, 1);
     try harness.run("ping");
     try second.waitFor(.prompt_start, 1);
     try testing.expectEqualStrings("pong", try harness.log.text(arena_state.allocator()));
-    try testing.expectEqual(0, second.count(.text_delta));
+    try second.waitFor(.text_delta, 1);
+    try testing.expectEqualStrings("pong", try second.text(arena_state.allocator()));
 
     try testing.expectEqual(.already_attached, try harness.roundTripOn(&second, .{ .attach = .{} }));
 }
@@ -7861,6 +7867,54 @@ test "a choice for a subagent changes only that subagent's model" {
     try testing.expectEqualStrings("wide", harness.script.answered(2).?.model);
     try testing.expectEqualStrings("plain", harness.script.answered(3).?.model);
     try testing.expectEqualStrings("wide", harness.script.answered(4).?.model);
+}
+
+test "a prompt to a running subagent waits in its queue and runs after its turn" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var sub: EventLog = .{};
+    defer sub.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"first"}, .hold = true, .prompt = "p" },
+        .{ .text = &.{"second"}, .prompt = "p" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    const id = try arena.print("{s}/1", .{harness.core.id});
+    try harness.run("go");
+    try harness.sendFrom(sub.sink(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try sub.waitFor(.replay_end, 1);
+
+    const prompt: Request.Method = .{ .submit = .{
+        .agent = try testing.allocator.dupe(u8, id),
+        .text = try testing.allocator.dupe(u8, "more"),
+    } };
+    try testing.expectEqual(.ok, try harness.roundTrip(prompt));
+    try sub.waitFor(.queued_prompt, 1);
+    harness.script.release();
+    try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+
+    const messages = harness.script.answered(3).?.messages;
+    try testing.expectEqualStrings("more", messages[messages.len - 1].user);
+    try sub.waitFor(.prompt_start, 1);
+    for (harness.log.events.items) |event| switch (event) {
+        .prompt_start => |started| try testing.expectEqualStrings("go", started.text),
+        else => {},
+    };
 }
 
 test "a subagent with the agent tool starts a subagent above the depth limit" {

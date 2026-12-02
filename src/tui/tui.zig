@@ -1208,6 +1208,8 @@ pub const Tui = struct {
                         try self.restore(returned.text);
                     },
                     .replay_start => {
+                        for (self.queued.items) |prompt| self.gpa.free(prompt);
+                        self.queued.clearRetainingCapacity();
                         self.cancelPendingKeys();
                         self.replaying = true;
                         self.transcript.running = self.core_status.run != null;
@@ -1591,13 +1593,6 @@ pub const Tui = struct {
             self.usage = .{ .usage = usage };
             rest.usage = null;
         }
-        const queue = rest.queue;
-        rest.queue = &.{};
-        defer gpa.free(queue);
-        for (queue, 0..) |prompt, index| self.queued.append(gpa, prompt) catch |err| {
-            for (queue[index..]) |left| gpa.free(left);
-            return err;
-        };
         self.clearAgents();
         try self.agents.appendSlice(gpa, rest.agents);
         gpa.free(rest.agents);
@@ -5834,28 +5829,38 @@ test "refused restart reports reason without exiting TUI" {
     try testing.expect(tui.outcome != .restart);
 }
 
-test "an attach response shows the status, the queue and the dialogs of the session" {
+test "an attach response shows the status and the dialogs of the session" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
     try tui.attach(harness.sent.sink());
 
-    const queue = try testing.allocator.alloc([]const u8, 1);
-    queue[0] = try dupe("next");
     const shown = try testing.allocator.alloc(protocol.Dialog, 1);
     shown[0] = (try dialogOpen(.{ .id = 5, .body = .{ .select = .{ .items = &.{.{ .label = "one" }} } } })).dialog_open;
     try harness.respond(.{ .attach = .{
         .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") },
         .status = .{ .run = test_run },
-        .queue = queue,
         .dialogs = shown,
     } });
 
-    try testing.expectEqual(1, tui.queued.items.len);
-    try testing.expectEqualStrings("next", tui.queued.items[0]);
     try testing.expect(tui.core_status.run != null);
     try testing.expect(!tui.dialogs.isEmpty());
+}
+
+test "a replay takes the place of the queue" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .queued_prompt = try dupe("old") });
+
+    try harness.apply(.replay_start);
+    try testing.expectEqual(0, tui.queued.items.len);
+    try harness.apply(.{ .queued_prompt = try dupe("next") });
+    try harness.apply(.replay_end);
+    try testing.expectEqual(1, tui.queued.items.len);
+    try testing.expectEqualStrings("next", tui.queued.items[0]);
 }
 
 test "a resync replay takes the place of the transcript and shows each prompt" {

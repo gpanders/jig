@@ -469,8 +469,6 @@ const Clients = struct {
         return switch (message) {
             .status,
             .usage,
-            .queued_prompt,
-            .prompt_start,
             .selection,
             .agent_start,
             .agent_update,
@@ -502,6 +500,9 @@ const Clients = struct {
             .job_output,
             .event,
             .compaction,
+            .queued_prompt,
+            .prompt_start,
+            .prompts_returned,
             => true,
             else => false,
         };
@@ -1346,15 +1347,6 @@ fn snapshot(self: *Loop, accept: []const []const u8) protocol.Attached {
     attached.dialogs = self.open_dialogs.copies(gpa);
     attached.agents = self.describeAgents() catch &.{};
     attached.jobs = self.describeJobs(accept) catch &.{};
-    attached.queue = queue: {
-        const list = gpa.alloc([]const u8, self.rootAgent().queued.items.len) catch break :queue &.{};
-        var copied: usize = 0;
-        for (self.rootAgent().queued.items) |prompt| {
-            list[copied] = gpa.dupe(u8, prompt) catch continue;
-            copied += 1;
-        }
-        break :queue gpa.realloc(list, copied) catch list[0..copied];
-    };
     return attached;
 }
 
@@ -1691,20 +1683,7 @@ fn handleInterruptAgent(self: *Loop, agent_id: []const u8, cause: Core.Interrupt
         },
         .prompt => |text| {
             if (self.stopping or self.selection().isNone()) return gpa.free(text);
-            if (agent.queued.items.len >= Core.max_queued) return gpa.free(text);
-            const appended = if (agent.parent == null)
-                agent.queued.appendBounded(text)
-            else
-                agent.queued.append(gpa, text);
-            appended catch return gpa.free(text);
-            if (agent.parent == null) {
-                if (gpa.dupe(u8, text)) |copy| {
-                    self.send(.{ .queued_prompt = copy });
-                } else |_| {
-                    // Best-effort UI echo; prompt is already queued.
-                }
-                if (agent.isActive()) self.publish();
-            }
+            if (!self.enqueue(agent, text)) return gpa.free(text);
             if (!agent.manual_compact) self.advanceAgent(agent, .{ .prompted = 1 });
             if (agent.queued.items.len > 0) _ = self.steer(agent);
         },
@@ -1755,10 +1734,6 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
     }
 
     switch (request.method) {
-        .submit => |prompt| if (self.agentWith(prompt.agent) != self.rootAgent()) {
-            request.deinit(self.core.gpa);
-            return self.fail(reply, .unknown_agent);
-        },
         .run_action => |action| if (self.agentWith(action.agent) != self.rootAgent()) {
             request.deinit(self.core.gpa);
             return self.fail(reply, .unknown_agent);
@@ -1838,8 +1813,12 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.fail(reply, .unsupported);
         },
         .submit => |prompt| {
-            self.core.gpa.free(prompt.agent);
-            self.submit(reply, prompt.text, prompt.interrupt);
+            defer self.core.gpa.free(prompt.agent);
+            const agent = self.agentWith(prompt.agent) orelse {
+                self.core.gpa.free(prompt.text);
+                return self.fail(reply, .unknown_agent);
+            };
+            self.submit(reply, agent, prompt.text, prompt.interrupt);
         },
         .interrupt => |id| {
             defer self.core.gpa.free(id);
@@ -2023,6 +2002,9 @@ fn replay(self: *Loop, agent: *Node) void {
     defer self.send(.replay_end);
     self.replayFile(agent) catch |err| self.cannotReplay(err);
     const gpa = self.core.gpa;
+    defer for (agent.queued.items) |prompt| {
+        self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
+    };
     for (agent.events.items) |pending| {
         const copy = wire.own(
             @FieldType(protocol.Message, "event"),
@@ -2218,7 +2200,6 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
 fn greet(self: *Loop, ui: Peer) void {
     self.sendStatus();
     const gpa = self.core.gpa;
-    for (self.rootAgent().queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
     if (self.clients.subscriberIndex(ui.serial)) |index| {
         self.replayTo(ui, self.agentWith(self.clients.subscriptions.items[index].agent).?);
     }
@@ -3130,7 +3111,7 @@ fn startCompact(self: *Loop, args_json: []const u8) bool {
     return true;
 }
 
-fn submit(self: *Loop, reply: Reply, prompt: []const u8, interrupt_now: bool) void {
+fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: []const u8, interrupt_now: bool) void {
     if (self.stopping) {
         self.core.gpa.free(prompt);
         return self.fail(reply, .refused);
@@ -3139,19 +3120,31 @@ fn submit(self: *Loop, reply: Reply, prompt: []const u8, interrupt_now: bool) vo
         self.core.gpa.free(prompt);
         return self.fail(reply, .no_model);
     }
-    const root = self.rootAgent();
-    root.queued.appendBounded(prompt) catch {
+    if (!self.enqueue(agent, prompt)) {
         self.core.gpa.free(prompt);
         return self.fail(reply, .refused);
-    };
-    if (self.core.gpa.dupe(u8, prompt)) |copy| self.send(.{ .queued_prompt = copy }) else |_| {}
-    if (root.isActive()) self.publish();
+    }
     self.answer(reply, .submit);
-    if (!root.manual_compact) self.advanceAgent(root, .{ .prompted = 1 });
-    if (interrupt_now and root.queued.items.len > 0) _ = self.steer(root);
+    if (!agent.manual_compact) self.advanceAgent(agent, .{ .prompted = 1 });
+    if (interrupt_now and agent.queued.items.len > 0) _ = self.steer(agent);
 }
 
-/// Drains queued prompts (up to `Core.max_queued`) and sends `prompt_start` for root.
+/// Adds `prompt`, which it then owns, to the queue of `agent` and tells
+/// its subscribers. False when the queue is full.
+fn enqueue(self: *Loop, agent: *Node, prompt: []const u8) bool {
+    const gpa = self.core.gpa;
+    if (agent.queued.items.len >= Core.max_queued) return false;
+    const appended = if (agent.parent == null)
+        agent.queued.appendBounded(prompt)
+    else
+        agent.queued.append(gpa, prompt);
+    appended catch return false;
+    if (gpa.dupe(u8, prompt)) |copy| self.sendTo(agent, .{ .queued_prompt = copy }) else |_| {}
+    if (agent.isActive()) self.publish();
+    return true;
+}
+
+/// Drains queued prompts (up to `Core.max_queued`) and sends `prompt_start`.
 fn takeQueued(self: *Loop, agent: *Node) Core.Prompts {
     if (agent.queued.items.len == 0) return .{};
     var taken: Core.Prompts = .{ .len = 0, .time = self.clock() };
@@ -3164,13 +3157,11 @@ fn takeQueued(self: *Loop, agent: *Node) Core.Prompts {
         @memmove(agent.queued.items[0 .. agent.queued.items.len - count], agent.queued.items[count..]);
         agent.queued.shrinkRetainingCapacity(agent.queued.items.len - count);
     }
-    if (agent.parent == null) {
-        for (taken.items()) |prompt| {
-            const text = self.core.gpa.dupe(u8, prompt) catch "";
-            self.send(.{ .prompt_start = .{ .text = text, .time = taken.time } });
-        }
-        self.publish();
+    for (taken.items()) |prompt| {
+        const text = self.core.gpa.dupe(u8, prompt) catch "";
+        self.sendTo(agent, .{ .prompt_start = .{ .text = text, .time = taken.time } });
     }
+    self.publish();
     return taken;
 }
 
@@ -3193,8 +3184,8 @@ fn stop(self: *Loop) void {
     self.applyTreeChanges();
 }
 
-/// Sends the text of every queued prompt back to the UI for root, and clears
-/// queued prompts for any agent.
+/// Sends the text of every queued prompt of `agent` back to its subscribers
+/// and clears its queue.
 fn returnQueued(self: *Loop, agent: *Node) void {
     const gpa = self.core.gpa;
     const taken = agent.queued.items;
@@ -3205,7 +3196,6 @@ fn returnQueued(self: *Loop, agent: *Node) void {
         for (taken) |prompt| gpa.free(prompt);
         agent.queued.clearRetainingCapacity();
     }
-    if (agent.parent != null) return;
     assert(taken.len <= Core.max_queued);
     var parts: [Core.max_queued][]const u8 = undefined;
     var kept: usize = 0;
@@ -3290,7 +3280,13 @@ fn workChangeDirectory(core: *Core, root: *Session, change: DirectoryChange) voi
 }
 
 fn send(self: *Loop, message: protocol.Message) void {
-    self.clients.send(self.core.gpa, self.rootAgent().id, null, message);
+    self.sendTo(self.rootAgent(), message);
+}
+
+/// Sends `message` as for `agent`: a message of its transcript or its
+/// queue reaches its subscribers only.
+fn sendTo(self: *Loop, agent: *const Node, message: protocol.Message) void {
+    self.clients.send(self.core.gpa, agent.id, null, message);
 }
 
 fn respond(self: *Loop, reply: Reply, outcome: protocol.Response.Outcome) void {
@@ -3323,7 +3319,6 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node) void {
     defer self.clients.unfocus(before);
     if (self.clients.uiIndex(peer.serial) != null) return self.replay(agent);
     self.sendStatus();
-    for (self.rootAgent().queued.items) |prompt| self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     self.announce(self.core.id, self.selection());
     for (self.tree.all()) |each| {
