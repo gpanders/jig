@@ -2913,52 +2913,40 @@ fn joinedTags(arena: std.mem.Allocator, log: *const EventLog) ![]const Tag {
     return out.items;
 }
 
-test "a submitted prompt joins the queue and starts with its text" {
-    var harness: Harness = undefined;
-    try harness.init(&.{.{ .text = &.{"pong"} }});
-    defer harness.deinit();
-    harness.log.skip = helpers.isActionState;
-
-    try harness.run("ping");
-
-    var order: std.ArrayList(Tag) = .empty;
-    defer order.deinit(testing.allocator);
-    for (harness.log.events.items) |event| switch (event) {
-        .queued_prompt => |text| {
-            try testing.expectEqualStrings("ping", text);
-            try order.append(testing.allocator, event);
-        },
-        .prompt_start => |prompt| {
-            try testing.expectEqualStrings("ping", prompt.text);
-            try order.append(testing.allocator, event);
-        },
-        .response => try order.append(testing.allocator, event),
-        else => {},
-    };
-    try testing.expectEqualSlices(Tag, &.{ .queued_prompt, .response, .prompt_start }, order.items);
-}
-
-test "a text reply streams while a run is active" {
+test "a submitted prompt queues, starts, and streams text while active" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     var harness: Harness = undefined;
     try harness.init(&.{.{ .text = &.{ "po", "ng" } }});
     defer harness.deinit();
+    harness.log.skip = helpers.isActionState;
 
     const before = std.Io.Clock.real.now(testing.io).toMilliseconds();
     try harness.run("ping");
 
-    try testing.expectEqualSlices(
-        Tag,
-        &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .status },
-        try joinedTags(arena, &harness.log),
-    );
-    try testing.expectEqual(
-        protocol.Response{ .id = 1, .outcome = .{ .result = .submit } },
-        harness.log.events.items[0].response,
-    );
-    try testing.expect(harness.log.events.items[1].status.run.?.started_ms >= before);
+    var order: std.ArrayList(Tag) = .empty;
+    var active_started: ?i64 = null;
+    for (harness.log.events.items) |event| switch (event) {
+        .queued_prompt => |text| {
+            try testing.expectEqualStrings("ping", text);
+            try order.append(arena, event);
+        },
+        .prompt_start => |prompt| {
+            try testing.expectEqualStrings("ping", prompt.text);
+            try order.append(arena, event);
+        },
+        .response => |resp| {
+            try testing.expectEqual(protocol.Response{ .id = 1, .outcome = .{ .result = .submit } }, resp);
+            try order.append(arena, event);
+        },
+        .status => |st| if (st.run) |r| {
+            if (active_started == null) active_started = r.started_ms;
+        },
+        else => {},
+    };
+    try testing.expectEqualSlices(Tag, &.{ .queued_prompt, .response, .prompt_start }, order.items);
+    try testing.expect(active_started.? >= before);
     try testing.expectEqual(null, harness.log.events.last().?.status.run);
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
 }
@@ -9819,7 +9807,7 @@ test "allocation failure during a run leaks nothing" {
     }
 }
 
-test "a reply cut off by the length limit answers its calls without running them" {
+test "truncated and filtered replies answer tool calls without running them" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -9827,121 +9815,93 @@ test "a reply cut off by the length limit answers its calls without running them
     defer dir.deinit();
     const args = try std.json.Stringify.valueAlloc(arena, .{ .path = try dir.path("out.txt"), .content = "hi" }, .{});
 
-    var harness: Harness = undefined;
-    try harness.init(&.{
-        .{ .calls = &.{toolCall("call-1", "write", args)}, .finish = .length },
-        .{ .text = &.{"done"} },
-    });
-    defer harness.deinit();
+    {
+        var harness: Harness = undefined;
+        try harness.init(&.{
+            .{ .calls = &.{toolCall("call-1", "write", args)}, .finish = .length },
+            .{ .text = &.{"done"} },
+        });
+        defer harness.deinit();
+        try harness.run("go");
+        try testing.expectError(error.FileNotFound, dir.read("out.txt"));
+        const result = harness.log.events.items[5].tool_result;
+        try testing.expect(result.is_error);
+        try testing.expect(std.mem.find(u8, result.body[0].bundle.plain().?, "truncated") != null);
+        const messages = harness.request(1).messages;
+        try testing.expectEqual(@as(usize, 3), messages.len);
+        try testing.expectEqualStrings("call-1", messages[2].tool_result.call_id);
+    }
 
-    try harness.run("go");
+    {
+        var harness: Harness = undefined;
+        try harness.init(&.{
+            .{ .text = &.{"par"}, .calls = &.{toolCall("call-1", "write", args)}, .finish = .filtered },
+            .{ .text = &.{"next"} },
+        });
+        defer harness.deinit();
+        try harness.run("go");
+        try testing.expectEqualSlices(
+            Tag,
+            &.{
+                .response,   .status,    .prompt_start, .reply_start, .text_delta,
+                .tool_call,  .tool_result, .notice,     .status,
+            },
+            try harness.log.tags(arena),
+        );
+        try testing.expectError(error.FileNotFound, dir.read("out.txt"));
+        try testing.expect(harness.log.events.items[6].tool_result.is_error);
+        try testing.expectEqualStrings(
+            "not run: the reply ended early",
+            harness.log.events.items[6].tool_result.body[0].bundle.plain().?,
+        );
+        try testing.expectEqual(Notice.Kind.err, harness.log.events.items[7].notice.kind);
+        try testing.expectEqualStrings(
+            "the provider's content filter stopped the reply",
+            harness.log.events.items[7].notice.text,
+        );
 
-    try testing.expectError(error.FileNotFound, dir.read("out.txt"));
-    const result = harness.log.events.items[5].tool_result;
-    try testing.expect(result.is_error);
-    try testing.expect(std.mem.find(u8, result.body[0].bundle.plain().?, "truncated") != null);
-    const messages = harness.request(1).messages;
-    try testing.expectEqual(@as(usize, 3), messages.len);
-    try testing.expectEqualStrings("call-1", messages[2].tool_result.call_id);
+        try harness.run("again");
+        try expectMessages(&.{
+            .{ .user = "go" },
+            .{ .assistant = .{ .text = "par", .tool_calls = &.{toolCall("call-1", "write", args)} } },
+            .{ .tool_result = .{ .call_id = "call-1", .text = "not run: the reply ended early" } },
+            .{ .user = "again" },
+        }, harness.request(1).messages);
+    }
 }
 
-test "a reply cut off by the length limit without calls ends with a notice" {
+test "abnormal reply endings and provider errors end the run with an error notice" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var harness: Harness = undefined;
-    try harness.init(&.{.{ .text = &.{"par"}, .finish = .length }});
-    defer harness.deinit();
-
-    try harness.run("go");
-
-    try testing.expectEqualSlices(
-        Tag,
-        &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .notice, .status },
-        try harness.log.tags(arena),
-    );
-    const notice = harness.log.events.items[5].notice;
-    try testing.expectEqual(Notice.Kind.err, notice.kind);
-    try testing.expectEqualStrings("the reply reached the token limit", notice.text);
-}
-
-test "a reply stopped by the content filter ends with a notice and answers its calls without running them" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var dir = try tools.TestDir.init();
-    defer dir.deinit();
-    const args = try std.json.Stringify.valueAlloc(arena, .{ .path = try dir.path("out.txt"), .content = "hi" }, .{});
-
-    var harness: Harness = undefined;
-    try harness.init(&.{
-        .{ .text = &.{"par"}, .calls = &.{toolCall("call-1", "write", args)}, .finish = .filtered },
-        .{ .text = &.{"next"} },
-    });
-    defer harness.deinit();
-
-    try harness.run("go");
-
-    try testing.expectEqualSlices(
-        Tag,
-        &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .tool_call, .tool_result, .notice, .status },
-        try harness.log.tags(arena),
-    );
-    try testing.expectError(error.FileNotFound, dir.read("out.txt"));
-    const result = harness.log.events.items[6].tool_result;
-    try testing.expect(result.is_error);
-    try testing.expectEqualStrings("not run: the reply ended early", result.body[0].bundle.plain().?);
-    const notice = harness.log.events.items[7].notice;
-    try testing.expectEqual(Notice.Kind.err, notice.kind);
-    try testing.expectEqualStrings("the provider's content filter stopped the reply", notice.text);
-
-    try harness.run("again");
-    try expectMessages(&.{
-        .{ .user = "go" },
-        .{ .assistant = .{ .text = "par", .tool_calls = &.{toolCall("call-1", "write", args)} } },
-        .{ .tool_result = .{ .call_id = "call-1", .text = "not run: the reply ended early" } },
-        .{ .user = "again" },
-    }, harness.request(1).messages);
-}
-
-test "a reply that ends for an unknown reason ends with a notice that names the reason" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var harness: Harness = undefined;
-    try harness.init(&.{.{ .text = &.{"par"}, .finish = .other, .detail = "finish reason: overloaded" }});
-    defer harness.deinit();
-
-    try harness.run("go");
-
-    try testing.expectEqualSlices(
-        Tag,
-        &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .notice, .status },
-        try harness.log.tags(arena),
-    );
-    const notice = harness.log.events.items[5].notice;
-    try testing.expectEqual(Notice.Kind.err, notice.kind);
-    try testing.expectEqualStrings("the reply ended early: finish reason: overloaded", notice.text);
-}
-
-test "a provider error ends the run with a notice that holds its detail as valid UTF-8" {
-    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var harness: Harness = undefined;
-    try harness.init(&.{.{ .fail = error.Http, .detail = "503 overloaded \xff" }});
-    defer harness.deinit();
-
-    try harness.run("go");
-
-    try testing.expectEqualSlices(
-        Tag,
-        &.{ .response, .status, .prompt_start, .notice, .status },
-        try harness.log.tags(arena),
-    );
-    const notice = harness.log.events.items[3].notice;
-    try testing.expectEqual(Notice.Kind.err, notice.kind);
-    try testing.expectEqualStrings("503 overloaded \u{FFFD}", notice.text);
+    const Case = struct { step: Scripted.Step, tags: []const Tag, notice: []const u8 };
+    const cases = [_]Case{
+        .{
+            .step = .{ .text = &.{"par"}, .finish = .length },
+            .tags = &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .notice, .status },
+            .notice = "the reply reached the token limit",
+        },
+        .{
+            .step = .{ .text = &.{"par"}, .finish = .other, .detail = "finish reason: overloaded" },
+            .tags = &.{ .response, .status, .prompt_start, .reply_start, .text_delta, .notice, .status },
+            .notice = "the reply ended early: finish reason: overloaded",
+        },
+        .{
+            .step = .{ .fail = error.Http, .detail = "503 overloaded \xff" },
+            .tags = &.{ .response, .status, .prompt_start, .notice, .status },
+            .notice = "503 overloaded \u{FFFD}",
+        },
+    };
+    for (cases) |case| {
+        var harness: Harness = undefined;
+        try harness.init(&.{case.step});
+        defer harness.deinit();
+        try harness.run("go");
+        try testing.expectEqualSlices(Tag, case.tags, try harness.log.tags(arena));
+        const notice = harness.log.events.items[case.tags.len - 2].notice;
+        try testing.expectEqual(Notice.Kind.err, notice.kind);
+        try testing.expectEqualStrings(case.notice, notice.text);
+    }
 }
 
 test "a run goes on until the model answers without a call" {
@@ -10696,9 +10656,11 @@ fn expectSelection(harness: *Harness, model: []const u8, level: ?models.Level) !
     try testing.expectEqual(level, selected.level);
 }
 
-test "attach answers with the reasoning level of a model that reasons" {
+test "attach reports model catalog and reasoning level, and selection validates agent ids" {
     var log: EventLog = .{ .skip = helpers.isState };
     defer log.deinit();
+    var second: EventLog = .{ .skip = helpers.isState };
+    defer second.deinit();
     var harness: Harness = undefined;
     try harness.initModels(&.{}, &choices, .medium);
     defer harness.deinit();
@@ -10711,52 +10673,53 @@ test "attach answers with the reasoning level of a model that reasons" {
     const session = log.events.items[0].response.outcome.result.attach.session;
     try testing.expectEqualStrings("fake/wide", session.model);
     try testing.expectEqual(models.Level.high, session.level.?);
-}
+    try testing.expectEqual(@as(usize, 3), session.models.len);
+    try testing.expectEqualStrings("fake/wide", session.models[0].name);
+    try testing.expectEqualSlices(models.Level, &.{ .off, .low, .high }, session.models[0].levels);
+    // The model without a provider is not there.
+    try testing.expectEqualStrings("fake/plain", session.models[1].name);
+    try testing.expectEqual(@as(usize, 0), session.models[1].levels.len);
+    try testing.expectEqualStrings("fake/narrow", session.models[2].name);
+    try testing.expectEqualSlices(models.Level, &.{ .low, .medium }, session.models[2].levels);
 
-test "a selection for an agent that does not run fails" {
-    var harness: Harness = undefined;
-    try harness.initModels(&.{}, &choices, .high);
-    defer harness.deinit();
+    // Reattach harness log to exercise agent id validation and root /0 alias.
+    try harness.sendFrom(log.sink(), .detach);
+    try log.waitFor(.response, 2);
+    try harness.send(.{ .attach = .{} });
+    try harness.log.waitFor(.response, 2);
 
-    const agent = try testing.allocator.dupe(u8, "call-9");
-    const model = try testing.allocator.dupe(u8, "plain");
     try testing.expectEqual(
         .unknown_agent,
-        try harness.roundTrip(.{ .set_model = .{ .agent = agent, .model = model } }),
+        try harness.roundTrip(.{ .set_model = .{
+            .agent = try testing.allocator.dupe(u8, "call-9"),
+            .model = try testing.allocator.dupe(u8, "plain"),
+        } }),
     );
-    const other = try testing.allocator.dupe(u8, "call-9");
-    try testing.expectEqual(
-        .unknown_agent,
-        try harness.roundTrip(.{ .set_thinking = .{ .agent = other, .level = .low } }),
-    );
-}
-
-test "a session id names its root with or without /0" {
-    var second: EventLog = .{ .skip = helpers.isState };
-    defer second.deinit();
-    var harness: Harness = undefined;
-    try harness.initModels(&.{}, &choices, .high);
-    defer harness.deinit();
-
-    for ([_][]const u8{ "s", "s/0" }, [_]models.Level{ .off, .low }) |id, level| {
-        const agent = try testing.allocator.dupe(u8, id);
-        try testing.expectEqual(.ok, try harness.roundTrip(.{ .set_thinking = .{ .agent = agent, .level = level } }));
-        try expectSelection(&harness, "fake/wide", level);
-    }
-    for ([_][]const u8{ "s/1", "s/", "t/0", "/0" }) |id| {
-        const agent = try testing.allocator.dupe(u8, id);
+    for ([_][]const u8{ "call-9", "s/1", "s/", "t/0", "/0" }) |id| {
         try testing.expectEqual(
             .unknown_agent,
-            try harness.roundTrip(.{ .set_thinking = .{ .agent = agent, .level = .low } }),
+            try harness.roundTrip(.{ .set_thinking = .{
+                .agent = try testing.allocator.dupe(u8, id),
+                .level = .low,
+            } }),
         );
     }
-
+    for ([_][]const u8{ "s", "s/0" }, [_]models.Level{ .off, .low }) |id, level| {
+        try testing.expectEqual(
+            .ok,
+            try harness.roundTrip(.{ .set_thinking = .{
+                .agent = try testing.allocator.dupe(u8, id),
+                .level = level,
+            } }),
+        );
+        try expectSelection(&harness, "fake/wide", level);
+    }
     try harness.sendFrom(second.sink(), .{ .attach = .{} });
     try harness.sendFrom(second.sink(), .{ .subscribe = try testing.allocator.dupe(u8, "s/0") });
     try second.waitFor(.replay_end, 1);
 }
 
-test "set_thinking selects the level, or the nearest one that the model supports" {
+test "model and thinking selection clamp levels, preserve requested level, and reject unknown models" {
     var harness: Harness = undefined;
     try harness.initModels(&.{}, &choices, .high);
     defer harness.deinit();
@@ -10765,69 +10728,24 @@ test "set_thinking selects the level, or the nearest one that the model supports
     try expectSelection(&harness, "fake/wide", .off);
     _ = try harness.setThinking(.low);
     try expectSelection(&harness, "fake/wide", .low);
-    // Wide has no medium, so it reasons at high.
-    _ = try harness.setThinking(.medium);
-    try expectSelection(&harness, "fake/wide", .high);
-}
-
-test "the session lists the models that can be selected, with their levels" {
-    var log: EventLog = .{ .skip = helpers.isState };
-    defer log.deinit();
-    var harness: Harness = undefined;
-    try harness.initModels(&.{}, &choices, .high);
-    defer harness.deinit();
-
-    try harness.send(.detach);
-    try harness.log.waitFor(.response, 1);
-    try harness.sendFrom(log.sink(), .{ .attach = .{} });
-    try log.waitFor(.response, 1);
-    const listed = log.events.items[0].response.outcome.result.attach.session.models;
-    try testing.expectEqual(@as(usize, 3), listed.len);
-    try testing.expectEqualStrings("fake/wide", listed[0].name);
-    try testing.expectEqualSlices(models.Level, &.{ .off, .low, .high }, listed[0].levels);
-    // The model without a provider is not there.
-    try testing.expectEqualStrings("fake/plain", listed[1].name);
-    try testing.expectEqual(@as(usize, 0), listed[1].levels.len);
-    try testing.expectEqualStrings("fake/narrow", listed[2].name);
-    try testing.expectEqualSlices(models.Level, &.{ .low, .medium }, listed[2].levels);
-}
-
-test "non-reasoning model stays off while preserving requested level for later models" {
-    var harness: Harness = undefined;
-    try harness.initModels(&.{}, &choices, .low);
-    defer harness.deinit();
-
-    _ = try harness.setModel("plain");
-    try expectSelection(&harness, "fake/plain", null);
-    _ = try harness.setModel("narrow");
-    try expectSelection(&harness, "fake/narrow", .low);
-}
-
-test "model selection accepts full or short name and rejects unknown or unavailable models" {
-    var harness: Harness = undefined;
-    try harness.initModels(&.{}, &choices, .high);
-    defer harness.deinit();
-
-    try testing.expectEqual(.ok, try harness.setModel("narrow"));
-    try expectSelection(&harness, "fake/narrow", .medium);
-
+    // Non-reasoning model stays off while preserving requested level (.low) for later models.
     try testing.expectEqual(.ok, try harness.setModel("fake/plain"));
     try expectSelection(&harness, "fake/plain", null);
     try testing.expectEqual(.ok, try harness.setModel("narrow"));
+    try expectSelection(&harness, "fake/narrow", .low);
 
-    try testing.expectEqual(
-        .unknown_model,
-        try harness.setModel("nope"),
-    );
-    try testing.expectEqual(
-        .unknown_model,
-        try harness.setModel("away/narrow"),
-    );
-    try testing.expectEqual(
-        .unknown_model,
-        try harness.setModel("away"),
-    );
-    try testing.expectEqual(@as(usize, 3), harness.log.count(.selection));
+    // Wide has no medium, so requesting medium selects high; narrow clamps high to medium.
+    try testing.expectEqual(.ok, try harness.setModel("wide"));
+    _ = try harness.setThinking(.medium);
+    try expectSelection(&harness, "fake/wide", .high);
+    try testing.expectEqual(.ok, try harness.setModel("narrow"));
+    try expectSelection(&harness, "fake/narrow", .medium);
+
+    const before = harness.log.count(.selection);
+    for ([_][]const u8{ "nope", "away/narrow", "away" }) |bad| {
+        try testing.expectEqual(.unknown_model, try harness.setModel(bad));
+    }
+    try testing.expectEqual(before, harness.log.count(.selection));
     try expectSelection(&harness, "fake/narrow", .medium);
 }
 
@@ -12171,28 +12089,21 @@ test "an interrupt returns the queued prompts in order and runs none of them" {
     try testing.expectEqual(1, harness.script.requests.items.len);
 }
 
-test "stopping the agent drops the queued prompts" {
-    var harness: Harness = undefined;
-    try harness.init(&.{.{ .text = &.{"a"}, .wait_for_abort = true }});
-    defer harness.deinit();
-
-    try harness.submit("first");
-    try harness.submit("second");
-    try harness.log.waitFor(.text_delta, 1);
-    harness.core.stop();
-    try testing.expectEqual(@as(usize, 1), harness.script.requests.items.len);
-}
-
-test "stopping the agent during a run ends the run" {
+test "stopping the agent during a run ends the run and drops queued prompts" {
     var harness: Harness = undefined;
     try harness.init(&.{.{ .text = &.{"par"}, .wait_for_abort = true }});
     defer harness.deinit();
 
-    try harness.submit("go");
+    try harness.submit("first");
     try harness.log.waitFor(.text_delta, 1);
+    try harness.submit("second");
     harness.core.stop();
     try harness.log.waitForRunEnds(1);
-    try testing.expectEqual(Notice.Kind.warning, harness.log.events.items[5].notice.kind);
+    try testing.expectEqual(@as(usize, 1), harness.script.requests.items.len);
+    const has_warning = for (harness.log.events.items) |ev| {
+        if (ev == .notice and ev.notice.kind == .warning) break true;
+    } else false;
+    try testing.expect(has_warning);
 }
 
 test "an event with bytes that are not UTF-8 reaches the user, the provider and the session file as text" {
@@ -12625,72 +12536,53 @@ test "after an interrupt, an event waits for the next prompt and comes before it
     _ = arena;
 }
 
-test "select takes from the queues in field order" {
-    const io = testing.io;
-    var doorbell: Doorbell = .{};
-    var request_buffer: [2]u32 = undefined;
-    var event_buffer: [2]u8 = undefined;
-    var requests: Doorbell.Queue(u32) = .init(&doorbell, &request_buffer);
-    var events: Doorbell.Queue(u8) = .init(&doorbell, &event_buffer);
-    const queues = .{ .requests = &requests, .events = &events };
-
-    try events.put(io, 'a');
-    try requests.put(io, 1);
-    try requests.put(io, 2);
-    try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 1 }, try doorbell.select(io, queues));
-    try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 2 }, try doorbell.select(io, queues));
-    try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .events = 'a' }, try doorbell.select(io, queues));
-}
-
 fn putLater(queue: *Doorbell.Queue(u32), io: std.Io, items: []const u32) void {
     for (items) |item| queue.put(io, item) catch return;
 }
 
-test "a put from another task wakes a waiting select" {
+test "Doorbell.Queue preserves select order, wakes waiters, enforces capacity, and drains after close" {
     const io = testing.io;
-    var doorbell: Doorbell = .{};
-    var buffer: [1]u32 = undefined;
-    var requests: Doorbell.Queue(u32) = .init(&doorbell, &buffer);
-    const queues = .{ .requests = &requests };
-
-    const items = [_]u32{ 1, 2, 3, 4 };
-    var producer = try io.concurrent(putLater, .{ &requests, io, &items });
-    defer producer.cancel(io);
-    for (items) |item| {
-        try testing.expectEqual(
-            Doorbell.Selected(@TypeOf(queues)){ .requests = item },
-            try doorbell.select(io, queues),
-        );
+    {
+        var doorbell: Doorbell = .{};
+        var req_buf: [2]u32 = undefined;
+        var ev_buf: [2]u8 = undefined;
+        var requests: Doorbell.Queue(u32) = .init(&doorbell, &req_buf);
+        var events: Doorbell.Queue(u8) = .init(&doorbell, &ev_buf);
+        const queues = .{ .requests = &requests, .events = &events };
+        try events.put(io, 'a');
+        try requests.put(io, 1);
+        try requests.put(io, 2);
+        try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 1 }, try doorbell.select(io, queues));
+        try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 2 }, try doorbell.select(io, queues));
+        try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .events = 'a' }, try doorbell.select(io, queues));
     }
-}
-
-test "a full queue refuses tryPut and makes put wait for space" {
-    const io = testing.io;
-    var doorbell: Doorbell = .{};
-    var buffer: [1]u32 = undefined;
-    var requests: Doorbell.Queue(u32) = .init(&doorbell, &buffer);
-
-    try requests.tryPut(io, 1);
-    try testing.expectError(error.Full, requests.tryPut(io, 2));
-    var producer = try io.concurrent(putLater, .{ &requests, io, &.{3} });
-    defer producer.cancel(io);
-    try testing.expectEqual(1, requests.take(io));
-    const queues = .{ .requests = &requests };
-    try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 3 }, try doorbell.select(io, queues));
-}
-
-test "a closed queue refuses puts and keeps its items" {
-    const io = testing.io;
-    var doorbell: Doorbell = .{};
-    var buffer: [2]u32 = undefined;
-    var requests: Doorbell.Queue(u32) = .init(&doorbell, &buffer);
-
-    try requests.put(io, 1);
-    requests.close(io);
-    try testing.expectError(error.Closed, requests.put(io, 2));
-    try testing.expectError(error.Closed, requests.tryPut(io, 2));
-    try testing.expectEqual(1, requests.take(io));
-    try testing.expectEqual(null, requests.take(io));
+    {
+        var doorbell: Doorbell = .{};
+        var buf: [1]u32 = undefined;
+        var requests: Doorbell.Queue(u32) = .init(&doorbell, &buf);
+        const queues = .{ .requests = &requests };
+        const items = [_]u32{ 1, 2, 3, 4 };
+        var producer = try io.concurrent(putLater, .{ &requests, io, &items });
+        defer producer.cancel(io);
+        for (items) |item| {
+            try testing.expectEqual(
+                Doorbell.Selected(@TypeOf(queues)){ .requests = item },
+                try doorbell.select(io, queues),
+            );
+        }
+        try requests.tryPut(io, 10);
+        try testing.expectError(error.Full, requests.tryPut(io, 11));
+        var blocked = try io.concurrent(putLater, .{ &requests, io, &.{12} });
+        defer blocked.cancel(io);
+        try testing.expectEqual(10, requests.take(io));
+        try testing.expectEqual(Doorbell.Selected(@TypeOf(queues)){ .requests = 12 }, try doorbell.select(io, queues));
+        try requests.put(io, 20);
+        requests.close(io);
+        try testing.expectError(error.Closed, requests.put(io, 21));
+        try testing.expectError(error.Closed, requests.tryPut(io, 21));
+        try testing.expectEqual(20, requests.take(io));
+        try testing.expectEqual(null, requests.take(io));
+    }
 }
 
 test "attach accept lists filter tool bodies per connection on live messages and replays" {

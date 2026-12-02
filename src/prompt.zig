@@ -75,24 +75,19 @@ pub const Source = struct {
 /// Maximum bytes included in the system prompt for one tool namespace's instructions.
 pub const max_namespace_bytes: usize = 4096;
 
-const background_intro_with_job: []const []const u8 = &.{
+const background_intro_base: []const []const u8 = &.{
     "Tools with a `background` argument accept `background=true` to run as a background job and return a job number " ++
         "at once.",
     "",
     "- Use `background=true` for slow calls (builds, test suites, servers, large queries) when you have independent " ++
         "work to do, want to run several slow calls at once, or expect a command to exceed its timeout.",
     "- Skip `background=true` for quick calls or when the next step needs the result immediately.",
+};
+const background_intro_with_job: []const []const u8 = background_intro_base ++ .{
     "- Do other work while jobs run, or end your reply to wait. An event arrives when a job finishes. Do not poll " ++
         "`job` in a loop.",
 };
-
-const background_intro_without_job: []const []const u8 = &.{
-    "Tools with a `background` argument accept `background=true` to run as a background job and return a job number " ++
-        "at once.",
-    "",
-    "- Use `background=true` for slow calls (builds, test suites, servers, large queries) when you have independent " ++
-        "work to do, want to run several slow calls at once, or expect a command to exceed its timeout.",
-    "- Skip `background=true` for quick calls or when the next step needs the result immediately.",
+const background_intro_without_job: []const []const u8 = background_intro_base ++ .{
     "- Do other work while jobs run, or end your reply to wait. An event arrives when a job finishes.",
 };
 
