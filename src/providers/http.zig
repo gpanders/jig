@@ -2164,3 +2164,12 @@ test "retryable HTTP statuses, HTML error body cleanup, and transient SSE errors
         task.cancel(testing.io) catch |err| if (err != error.Canceled) return err;
     }
 }
+
+test {
+    _ = sse;
+    _ = chaining;
+    _ = chat_completions;
+    _ = anthropic_messages;
+    _ = openai_responses;
+    _ = gemini;
+}

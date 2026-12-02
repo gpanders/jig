@@ -7022,7 +7022,6 @@ test "mouse click after stream_discard before redraw skips stale frame surface" 
 }
 
 test "useOptions updates syntax styles and reloads grammar directories" {
-    if (!syntax.enabled) return error.SkipZigTest;
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();

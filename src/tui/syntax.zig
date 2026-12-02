@@ -1,18 +1,11 @@
 //! Tree-sitter syntax highlighting with dynamic grammar loading.
-//!
-//! When built with `-Dtree-sitter=false`, `Languages` compiles to a no-op stub
-//! and no tree-sitter runtime or grammar code is linked.
 
 const std = @import("std");
 const builtin = @import("builtin");
-const build_options = @import("build_options");
 const ts = @import("treesitter_c");
 const helpers = @import("../testing.zig");
 const markdown = @import("markdown.zig");
 const md_source = @import("source.zig");
-
-/// Whether this build includes the tree-sitter runtime.
-pub const enabled = build_options.tree_sitter;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -50,72 +43,33 @@ pub const Error = error{
     ParserLanguage,
 };
 
-/// Highlights code using dynamically loaded tree-sitter grammars.
-/// Compiles each language's query on first use and caches missing or broken grammars.
-pub const Languages = if (enabled) DynamicLanguages else DisabledLanguages;
-
-const DisabledLanguages = struct {
-    pub fn init(_: Allocator, _: Io, _: []const []const u8) Allocator.Error!Languages {
-        return .{};
-    }
-
-    pub fn deinit(self: *Languages) void {
-        self.* = undefined;
-    }
-
-    pub fn highlight(
-        self: *Languages,
-        arena: Allocator,
-        language: []const u8,
-        code: []const u8,
-    ) Error![]const Range {
-        const canonical = resolve(language) orelse return &.{};
-        if (mem.eql(u8, canonical, "markdown")) return highlightMarkdown(self, arena, code);
-        return &.{};
-    }
-
-    pub fn takeNotice(_: *Languages) ?[]u8 {
-        return null;
-    }
-
-    pub fn defaultDir(_: Allocator, _: Io, _: []const u8) Allocator.Error!?[]const u8 {
-        return null;
-    }
-
-    pub fn sameDirs(_: *const Languages, _: []const []const u8) bool {
-        return true;
-    }
-};
-
-const CompiledQuery = if (enabled) struct {
-    const Self = @This();
+const CompiledQuery = struct {
     query: *ts.TSQuery,
     capture_kinds: []?Kind,
 
-    fn deinit(self: Self, gpa: Allocator) void {
+    fn deinit(self: CompiledQuery, gpa: Allocator) void {
         ts.ts_query_delete(self.query);
         gpa.free(self.capture_kinds);
     }
-} else void;
+};
 
-const LoadedGrammar = if (enabled) struct {
-    const Self = @This();
+const LoadedGrammar = struct {
     lib: std.DynLib,
     language: *const ts.TSLanguage,
     compiled: CompiledQuery,
 
-    fn deinit(self: *Self, gpa: Allocator) void {
+    fn deinit(self: *LoadedGrammar, gpa: Allocator) void {
         self.compiled.deinit(gpa);
         self.lib.close();
         self.* = undefined;
     }
-} else void;
+};
 
-const Entry = if (enabled) union(enum) {
+const Entry = union(enum) {
     loaded: LoadedGrammar,
     missing,
     failed,
-} else void;
+};
 
 const RawCapture = struct {
     start: u32,
@@ -315,7 +269,9 @@ const plain_names: std.StaticStringMap(void) = .initComptime(.{
     .{ "log", {} },
 });
 
-const DynamicLanguages = if (enabled) struct {
+/// Highlights code using dynamically loaded tree-sitter grammars.
+/// Compiles each language's query on first use and caches missing or broken grammars.
+pub const Languages = struct {
     const LangFn = *const fn () callconv(.c) ?*const ts.TSLanguage;
 
     gpa: Allocator,
@@ -418,7 +374,7 @@ const DynamicLanguages = if (enabled) struct {
     const entries_max = 128;
     var uncached_missing: Entry = .missing;
 
-    fn getOrLoad(self: *DynamicLanguages, canonical: []const u8) Allocator.Error!*Entry {
+    fn getOrLoad(self: *Languages, canonical: []const u8) Allocator.Error!*Entry {
         if (self.entries.getPtr(canonical)) |existing| return existing;
         const loaded = try self.loadFromDirs(canonical);
         if (loaded == .missing and self.entries.count() >= entries_max) return &uncached_missing;
@@ -428,7 +384,7 @@ const DynamicLanguages = if (enabled) struct {
         return self.entries.getPtr(key).?;
     }
 
-    fn loadFromDirs(self: *DynamicLanguages, canonical: []const u8) Allocator.Error!Entry {
+    fn loadFromDirs(self: *Languages, canonical: []const u8) Allocator.Error!Entry {
         for (self.dirs) |dir| {
             const lib_path = try Io.Dir.path.join(self.gpa, &.{ dir, canonical, lib_filename });
             defer self.gpa.free(lib_path);
@@ -440,7 +396,7 @@ const DynamicLanguages = if (enabled) struct {
     }
 
     fn openGrammar(
-        self: *DynamicLanguages,
+        self: *Languages,
         dir: []const u8,
         canonical: []const u8,
         lib_path: []const u8,
@@ -499,7 +455,7 @@ const DynamicLanguages = if (enabled) struct {
     }
 
     fn setNotice(
-        self: *DynamicLanguages,
+        self: *Languages,
         canonical: []const u8,
         dir: []const u8,
         reason: []const u8,
@@ -512,7 +468,7 @@ const DynamicLanguages = if (enabled) struct {
         self.pending_notice = msg;
     }
 
-    fn ensureTools(self: *DynamicLanguages) Error!struct { parser: *ts.TSParser, cursor: *ts.TSQueryCursor } {
+    fn ensureTools(self: *Languages) Error!struct { parser: *ts.TSParser, cursor: *ts.TSQueryCursor } {
         const parser = self.parser orelse blk: {
             const created = ts.ts_parser_new() orelse return error.OutOfMemory;
             self.parser = created;
@@ -527,7 +483,7 @@ const DynamicLanguages = if (enabled) struct {
     }
 
     fn runQuery(
-        self: *DynamicLanguages,
+        self: *Languages,
         arena: Allocator,
         lang: *const ts.TSLanguage,
         compiled: CompiledQuery,
@@ -554,7 +510,7 @@ const DynamicLanguages = if (enabled) struct {
     }
 
     fn highlightQuery(
-        self: *DynamicLanguages,
+        self: *Languages,
         arena: Allocator,
         language: []const u8,
         query_src: []const u8,
@@ -571,7 +527,7 @@ const DynamicLanguages = if (enabled) struct {
         defer compiled.deinit(self.gpa);
         return self.runQuery(arena, grammar.language, compiled, code);
     }
-} else void;
+};
 
 /// Resolves a file extension, path, filename, Markdown info string, or MIME type
 /// to a canonical lowercase language name, or null for plain text and empty input.
@@ -1137,7 +1093,6 @@ fn hasTokenKind(code: []const u8, ranges: []const Range, token: []const u8, kind
 }
 
 test "syntax: bash highlights keywords, strings, comments, numbers, functions, and operators" {
-    if (!enabled) return error.SkipZigTest;
     var languages = try testLanguages();
     defer languages.deinit();
 
@@ -1167,7 +1122,6 @@ test "syntax: bash highlights keywords, strings, comments, numbers, functions, a
 }
 
 test "syntax: grammars load lazily and later overlapping patterns win" {
-    if (!enabled) return error.SkipZigTest;
     var languages = try testLanguages();
     defer languages.deinit();
 
@@ -1195,7 +1149,6 @@ test "syntax: grammars load lazily and later overlapping patterns win" {
 }
 
 test "syntax: json highlights strings, numbers, and builtin constants" {
-    if (!enabled) return error.SkipZigTest;
     var languages = try testLanguages();
     defer languages.deinit();
 
@@ -1213,7 +1166,6 @@ test "syntax: json highlights strings, numbers, and builtin constants" {
 }
 
 test "syntax: javascript highlights keywords, strings, comments, numbers, functions, operators, and punctuation" {
-    if (!enabled) return error.SkipZigTest;
     var languages = try testLanguages();
     defer languages.deinit();
 
@@ -1241,7 +1193,6 @@ test "syntax: javascript highlights keywords, strings, comments, numbers, functi
 }
 
 test "syntax: lua highlights keywords, strings, comments, numbers, functions, operators, and punctuation" {
-    if (!enabled) return error.SkipZigTest;
     var languages = try testLanguages();
     defer languages.deinit();
 
@@ -1275,7 +1226,6 @@ test "syntax: lua highlights keywords, strings, comments, numbers, functions, op
 }
 
 test "syntax: zig highlights keywords, strings, comments, numbers, types, and functions" {
-    if (!enabled) return error.SkipZigTest;
     var languages = try testLanguages();
     defer languages.deinit();
 
@@ -1305,7 +1255,6 @@ test "syntax: zig highlights keywords, strings, comments, numbers, types, and fu
 }
 
 test "syntax: missing grammar gives empty ranges with no notice and broken grammar gives one notice" {
-    if (!enabled) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -1358,7 +1307,6 @@ test "syntax: missing grammar gives empty ranges with no notice and broken gramm
 }
 
 test "syntax: defaultDir locates share/jig/grammars next to bin/jig" {
-    if (!enabled) return error.SkipZigTest;
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -1377,18 +1325,7 @@ test "syntax: defaultDir locates share/jig/grammars next to bin/jig" {
     try testing.expect(mem.endsWith(u8, found, below_prefix));
 }
 
-test "syntax: disabled build returns empty ranges without failing" {
-    if (enabled) return error.SkipZigTest;
-    var languages = try Languages.init(testing.allocator, testing.io, &.{});
-    defer languages.deinit();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    try testing.expectEqual(@as(usize, 0), (try languages.highlight(arena_state.allocator(), "lua", "return 1")).len);
-    try testing.expectEqual(null, languages.takeNotice());
-}
-
 test "syntax: #match? and unknown predicates are skipped without failing" {
-    if (!enabled) return error.SkipZigTest;
     var languages = try testLanguages();
     defer languages.deinit();
 
@@ -1411,7 +1348,6 @@ test "syntax: #match? and unknown predicates are skipped without failing" {
 }
 
 test "syntax: #eq?, #not-eq?, and #any-of? predicates filter captures" {
-    if (!enabled) return error.SkipZigTest;
     var languages = try testLanguages();
     defer languages.deinit();
 
@@ -1557,11 +1493,10 @@ test "markdown source highlighting colors headings, inline code, links, and fenc
     try testing.expect(saw_heading);
     try testing.expect(saw_code);
     try testing.expect(saw_link);
-    if (enabled) try testing.expect(saw_lua_kw);
+    try testing.expect(saw_lua_kw);
 }
 
 test "bundled rust, go, python, html, typescript, tsx, and c grammars highlight tokens" {
-    if (!enabled) return error.SkipZigTest;
     var languages = try Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 

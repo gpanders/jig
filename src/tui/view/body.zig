@@ -698,7 +698,6 @@ test "body.render formats code lines with right-aligned muted prefixes and trail
 }
 
 test "body.render highlights lua code parts and keeps line-number prefixes uncolored" {
-    if (!syntax.enabled) return error.SkipZigTest;
     var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 
@@ -737,7 +736,6 @@ test "body.render highlights lua code parts and keeps line-number prefixes uncol
 }
 
 test "body.render highlights lua diff lines and multi-line strings across context and added lines" {
-    if (!syntax.enabled) return error.SkipZigTest;
     var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 
@@ -783,7 +781,6 @@ test "body.render highlights lua diff lines and multi-line strings across contex
 }
 
 test "body.render prefixes unnumbered bash code part with $ and highlights bash tokens" {
-    if (!syntax.enabled) return error.SkipZigTest;
     var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 

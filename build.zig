@@ -9,7 +9,6 @@ pub fn build(b: *std.Build) void {
         "Run only the tests whose names contain this text",
     ) orelse &.{};
     const trace = b.option(bool, "trace", "Emit signposts for Instruments (macOS)") orelse false;
-    const tree_sitter = b.option(bool, "tree-sitter", "Include tree-sitter syntax highlighting") orelse true;
     const single_cpu = b.option(bool, "single-cpu", "Run the tests on one CPU (Linux)") orelse false;
 
     const vaxis = b.dependency("vaxis", .{ .target = target, .optimize = optimize });
@@ -38,63 +37,35 @@ pub fn build(b: *std.Build) void {
     lua_headers.addIncludePath(lua.path("src"));
 
     const mbedtls_build = addMbedtls(b, target, optimize);
-    const ts_build = if (tree_sitter) addTreeSitter(b, target, optimize) else null;
+    const ts_build = addTreeSitter(b, target, optimize);
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "trace", trace);
-    build_options.addOption(bool, "tree_sitter", tree_sitter);
     const build_options_mod = build_options.createModule();
     const lua_c_mod = lua_headers.createModule();
-    const empty_ts = if (!tree_sitter) blk: {
-        const stub = b.addWriteFiles().add("treesitter_stub.zig", "");
-        break :blk b.createModule(.{ .root_source_file = stub });
-    } else null;
     for ([_]*std.Build.Module{ root_module, test_module }) |module| {
-        module.addImport("build_options", build_options_mod);
-        module.addImport("lua_c", lua_c_mod);
-        module.linkLibrary(lua_library);
-        module.addImport("mbedtls_c", mbedtls_build.headers);
-        module.linkLibrary(mbedtls_build.library);
-        if (ts_build) |ts| {
-            ts.addTo(module);
-        } else if (empty_ts) |stub| {
-            module.addImport("treesitter_c", stub);
-        }
+        wireModule(module, build_options_mod, lua_c_mod, lua_library, mbedtls_build, ts_build);
     }
 
     const exe = b.addExecutable(.{ .name = "jig", .root_module = root_module });
     // A copy of jig runs outside the sandbox as a shim, so dyld must not load
     // what a sandboxed caller names in DYLD_* variables: the hardened runtime.
-    // When tree-sitter is enabled, disable library validation so dlopen can load
-    // user-built grammar dylibs while hardened runtime still ignores DYLD_*.
+    // Disable library validation so dlopen can load user-built grammar dylibs
+    // while hardened runtime still ignores DYLD_*.
     if (b.graph.host.result.os.tag.isDarwin() and target.result.os.tag.isDarwin()) {
         const files = b.addWriteFiles();
-        const entitlements_xml = if (optimize == .debug and tree_sitter)
-            \\<?xml version="1.0" encoding="UTF-8"?>
-            \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            \\<plist version="1.0"><dict>
-            \\<key>com.apple.security.get-task-allow</key><true/>
-            \\<key>com.apple.security.cs.disable-library-validation</key><true/>
-            \\</dict></plist>
-            \\
-        else if (optimize == .debug)
-            \\<?xml version="1.0" encoding="UTF-8"?>
-            \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            \\<plist version="1.0"><dict><key>com.apple.security.get-task-allow</key><true/></dict></plist>
-            \\
-        else if (tree_sitter)
-            \\<?xml version="1.0" encoding="UTF-8"?>
-            \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            \\<plist version="1.0"><dict>
-            \\<key>com.apple.security.cs.disable-library-validation</key><true/>
-            \\</dict></plist>
-            \\
+        const task_allow = if (optimize == .debug)
+            "<key>com.apple.security.get-task-allow</key><true/>\n"
         else
+            "";
+        const entitlements_xml = b.fmt(
             \\<?xml version="1.0" encoding="UTF-8"?>
             \\<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-            \\<plist version="1.0"><dict/></plist>
+            \\<plist version="1.0"><dict>
+            \\{s}<key>com.apple.security.cs.disable-library-validation</key><true/>
+            \\</dict></plist>
             \\
-        ;
+        , .{task_allow});
         const entitlements = files.add("entitlements.plist", entitlements_xml);
         const sign = b.addSystemCommand(
             &.{
@@ -122,25 +93,13 @@ pub fn build(b: *std.Build) void {
     b.installDirectory(
         .{ .source_dir = b.path("examples"), .install_dir = .prefix, .install_subdir = "share/jig/doc/examples" },
     );
-    const test_grammars = if (tree_sitter) installTreeSitterGrammars(b, target, optimize) else null;
+    const test_grammars = installTreeSitterGrammars(b, target, optimize);
 
     const jig: std.Build.LazyPath = .{ .relative = .{ .base = .install_bin, .sub_path = "jig" } };
     const run = b.addRunFile(jig);
     run.step.dependOn(b.getInstallStep());
     run.addPassthruArgs();
     b.step("run", "Run jig").dependOn(&run.step);
-
-    const wrap = b.addExecutable(.{
-        .name = "wrap",
-        .root_module = b.createModule(.{
-            .root_source_file = b.path("scripts/wrap.zig"),
-            .target = b.graph.host,
-        }),
-    });
-    const run_wrap = b.addRunArtifact(wrap);
-    run_wrap.setCwd(b.path("."));
-    run_wrap.addPassthruArgs();
-    b.step("wrap", "Wrap long lines in the given Zig files and directories").dependOn(&run_wrap.step);
 
     const test_options = b.addOptions();
     test_options.addOptionPathUntracked("jig_exe", jig);
@@ -159,23 +118,16 @@ pub fn build(b: *std.Build) void {
         break :pinned taskset;
     } else b.addRunArtifact(tests);
     run_tests.step.dependOn(b.getInstallStep());
-    if (test_grammars) |staged| run_tests.step.dependOn(&staged.step);
-    run_tests.setCwd(b.path("."));
-    // Tests read the docs and the examples, so a change to them runs the tests again.
-    for ([_][]const u8{ "docs", "examples" }) |dir| {
-        addFileInputs(b, run_tests, dir);
+    const run_unit = b.addRunArtifact(tests);
+    run_unit.setEnvironmentVariable("JIG_SKIP_EXE_TESTS", "1");
+    for ([_]*std.Build.Step.Run{ run_tests, run_unit }) |step| {
+        if (test_grammars) |staged| step.step.dependOn(&staged.step);
+        step.setCwd(b.path("."));
+        // Tests read the docs and the examples, so a change to them runs the tests again.
+        for ([_][]const u8{ "docs", "examples" }) |dir| addFileInputs(b, step, dir);
     }
     test_step.dependOn(&run_tests.step);
-
-    const unit_step = b.step("test-unit", "Run unit tests without building jig");
-    const run_unit = b.addRunArtifact(tests);
-    if (test_grammars) |staged| run_unit.step.dependOn(&staged.step);
-    run_unit.setEnvironmentVariable("JIG_SKIP_EXE_TESTS", "1");
-    run_unit.setCwd(b.path("."));
-    for ([_][]const u8{ "docs", "examples" }) |dir| {
-        addFileInputs(b, run_unit, dir);
-    }
-    unit_step.dependOn(&run_unit.step);
+    b.step("test-unit", "Run unit tests without building jig").dependOn(&run_unit.step);
 
     // A benchmark build is a release build unless the caller chose an
     // optimization mode: a debug build measures the wrong thing.
@@ -189,22 +141,8 @@ pub fn build(b: *std.Build) void {
     });
     const bench_lua = if (bench_optimize == optimize) lua_library else addLua(b, lua, target, bench_optimize);
     const bench_mbedtls = if (bench_optimize == optimize) mbedtls_build else addMbedtls(b, target, bench_optimize);
-    const bench_ts = if (!tree_sitter)
-        null
-    else if (bench_optimize == optimize)
-        ts_build
-    else
-        addTreeSitter(b, target, bench_optimize);
-    bench_module.addImport("build_options", build_options_mod);
-    bench_module.addImport("lua_c", lua_c_mod);
-    bench_module.linkLibrary(bench_lua);
-    bench_module.addImport("mbedtls_c", bench_mbedtls.headers);
-    bench_module.linkLibrary(bench_mbedtls.library);
-    if (bench_ts) |ts| {
-        ts.addTo(bench_module);
-    } else if (empty_ts) |stub| {
-        bench_module.addImport("treesitter_c", stub);
-    }
+    const bench_ts = if (bench_optimize == optimize) ts_build else addTreeSitter(b, target, bench_optimize);
+    wireModule(bench_module, build_options_mod, lua_c_mod, bench_lua, bench_mbedtls, bench_ts);
     const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = bench_module });
     const run_bench = b.addRunArtifact(bench_exe);
     run_bench.setCwd(b.path("."));
@@ -213,6 +151,22 @@ pub fn build(b: *std.Build) void {
     }
     run_bench.addPassthruArgs();
     b.step("bench", "Run the benchmarks").dependOn(&run_bench.step);
+}
+
+fn wireModule(
+    module: *std.Build.Module,
+    build_options_mod: *std.Build.Module,
+    lua_c_mod: *std.Build.Module,
+    lua_library: *std.Build.Step.Compile,
+    mbedtls_build: MbedtlsBuild,
+    ts_build: ?TreeSitterBuild,
+) void {
+    module.addImport("build_options", build_options_mod);
+    module.addImport("lua_c", lua_c_mod);
+    module.linkLibrary(lua_library);
+    module.addImport("mbedtls_c", mbedtls_build.headers);
+    module.linkLibrary(mbedtls_build.library);
+    if (ts_build) |ts| ts.addTo(module);
 }
 
 fn addLua(
@@ -268,11 +222,16 @@ const lua_sources = [_][]const u8{
 // Remove mbedTLS once Zig adds P-521 (ziglang/zig#36185). A pluggable TLS
 // transport on std.http.Client would let jig remove src/http.zig, while still
 // keeping mbedTLS until Zig adds P-521.
+const MbedtlsBuild = struct {
+    library: *std.Build.Step.Compile,
+    headers: *std.Build.Module,
+};
+
 fn addMbedtls(
     b: *std.Build,
     target: std.Build.ResolvedTarget,
     optimize: std.builtin.OptimizeMode,
-) struct { library: *std.Build.Step.Compile, headers: *std.Build.Module } {
+) MbedtlsBuild {
     const mbedtls = b.dependency("mbedtls", .{});
     const module = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
     module.addIncludePath(b.path("src"));

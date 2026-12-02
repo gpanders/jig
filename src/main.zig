@@ -25,7 +25,10 @@ const Registry = @import("registry.zig").Registry;
 const mcp = @import("mcp.zig");
 const oauth = @import("oauth.zig");
 const http_client = @import("http.zig");
-const providers = @import("providers.zig");
+const builtin = @import("builtin");
+const http_provider = @import("providers/http.zig");
+const fake_provider = @import("providers/fake.zig");
+const allow_fake = builtin.is_test or builtin.mode == .debug;
 const remote = @import("remote.zig");
 const Journal = @import("Journal.zig");
 const session_dirs = @import("session_dirs.zig");
@@ -678,7 +681,7 @@ fn historyOf(
 }
 
 fn isFake(name: []const u8) bool {
-    return models.indexOf((&fake_model)[0..1], name) != null;
+    return allow_fake and models.indexOf((&fake_model)[0..1], name) != null;
 }
 
 /// Parsed command-line options.
@@ -1412,7 +1415,7 @@ pub fn main(init: std.process.Init) !void {
     agent_kinds.root_agent = found_agents.root;
     var replacer: Replacer = .{ .io = io, .arena = arena, .exe = exe, .args = own_args, .stdio = flags.stdio };
 
-    var fake: providers.fake.Fake = .{ .io = io, .cwd = cwd };
+    var fake: if (allow_fake) fake_provider.Fake else void = if (allow_fake) .{ .io = io, .cwd = cwd } else {};
     var session_env: SessionEnv = .{
         .gpa = gpa,
         .io = io,
@@ -1426,7 +1429,7 @@ pub fn main(init: std.process.Init) !void {
     };
     defer session_env.deinit();
     var table: std.ArrayList(Core.NamedProvider) = .empty;
-    if (entries.len > loaded.models.len) {
+    if (allow_fake and entries.len > loaded.models.len) {
         try table.append(arena, .{ .name = config.fake_provider, .provider = fake.asProvider() });
     }
     var auth_commands = try auth.Commands.init(
@@ -1440,7 +1443,7 @@ pub fn main(init: std.process.Init) !void {
     defer auth_commands.deinit();
     catalogs.auth_commands = &auth_commands;
 
-    const clients = try arena.alloc(providers.http.Http, loaded.providers.len);
+    const clients = try arena.alloc(http_provider.Http, loaded.providers.len);
     var opened: usize = 0;
     defer for (clients[0..opened]) |*client| client.deinit();
     for (loaded.providers, clients) |provider, *client| {
@@ -3344,7 +3347,8 @@ test {
     _ = @import("Journal.zig");
     _ = @import("session_dirs.zig");
     _ = @import("session_list.zig");
-    _ = @import("providers.zig");
+    _ = @import("providers/http.zig");
+    _ = @import("providers/fake.zig");
     _ = @import("testing.zig");
     _ = @import("tools.zig");
     _ = @import("tui/transcript.zig");
@@ -4207,7 +4211,7 @@ test "the tools prompt shows its tool calls as one done group and then the answe
     var dir = try tools.TestDir.init();
     defer dir.deinit();
 
-    var fake: providers.fake.Fake = .{ .io = testing.io, .cwd = dir.root };
+    var fake: fake_provider.Fake = .{ .io = testing.io, .cwd = dir.root };
     const core = try Core.init(testing.allocator, testing.io, .{
         .environ = .empty,
         .providers = &.{.{ .name = config.fake_provider, .provider = fake.asProvider() }},
@@ -4330,7 +4334,7 @@ test "a TUI that attaches to a core with an earlier session shows the same rows 
     defer state.cleanup();
     const id = "20260102T030405-0123abcd";
 
-    var fake: providers.fake.Fake = .{ .io = testing.io, .cwd = dir.root };
+    var fake: fake_provider.Fake = .{ .io = testing.io, .cwd = dir.root };
     var options: Core.Options = .{
         .environ = .empty,
         .providers = &.{.{ .name = config.fake_provider, .provider = fake.asProvider() }},

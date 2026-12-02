@@ -931,7 +931,6 @@ fn toHtmlOf(arena: Allocator, text: []const u8) ![]const u8 {
 }
 
 test "fenced lua block highlights keywords and unknown info string stays plain" {
-    if (!syntax.enabled) return error.SkipZigTest;
     var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
     defer languages.deinit();
 
