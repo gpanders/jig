@@ -370,6 +370,9 @@ function updateJumpBottom() {
 }
 
 function follow(action) {
+  // The end of a replay scrolls once. Scrolling for each item makes the
+  // browser lay out the page each time.
+  if (replaying) return action();
   const view = $("transcript");
   const atEnd = pinned;
   action();
@@ -782,6 +785,7 @@ function tickRunningTools() {
 }
 
 function syncToolsTimer() {
+  if (replaying) return;
   let any = false;
   for (const tool of tools.values()) {
     if (tool.state === "running" && tool.startedMs != null) {
@@ -1326,6 +1330,7 @@ function handle(message) {
       pinned = true;
       for (const job of jobs.values()) applyJobToTool(job);
       renderJobs();
+      syncToolsTimer();
       updateJumpBottom();
       break;
     case "reply_start": replyTime = params.time; seen(replyTime); break;
