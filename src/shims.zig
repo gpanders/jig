@@ -1444,7 +1444,7 @@ test "runtimeParent uses jig under per-user dirs and jig-<uid> under /tmp" {
             try Io.Dir.path.join(arena, &.{ tmp.path(), "jig" }),
             try runtimeParent(arena, io, &env),
         );
-        env.swapRemove("XDG_RUNTIME_DIR");
+        try testing.expect(env.swapRemove("XDG_RUNTIME_DIR"));
         try testing.expectEqualStrings(
             try arena.print("/tmp/jig-{d}", .{std.c.getuid()}),
             try runtimeParent(arena, io, &env),
