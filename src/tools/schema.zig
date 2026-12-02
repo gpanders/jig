@@ -8,7 +8,6 @@ const WriterError = std.Io.Writer.Error;
 pub const StringOptions = struct {
     description: []const u8,
     min_length: ?i64 = null,
-    max_length: ?i64 = null,
 };
 
 pub const IntegerOptions = struct {
@@ -28,12 +27,8 @@ pub fn String(comptime options: StringOptions) type {
 
         const Self = @This();
 
-        pub const expected = "a string" ++ if (options.min_length != null and options.max_length != null)
-            std.fmt.comptimePrint(" of {d} to {d} character(s)", .{ options.min_length.?, options.max_length.? })
-        else if (options.min_length) |min|
+        pub const expected = "a string" ++ if (options.min_length) |min|
             std.fmt.comptimePrint(" of at least {d} character(s)", .{min})
-        else if (options.max_length) |max|
-            std.fmt.comptimePrint(" of at most {d} character(s)", .{max})
         else
             "";
 
@@ -43,12 +38,10 @@ pub fn String(comptime options: StringOptions) type {
             parse_options: std.json.ParseOptions,
         ) std.json.ParseError(@TypeOf(source.*))!Self {
             const value = try std.json.innerParse([]const u8, allocator, source, parse_options);
-            if (options.min_length != null or options.max_length != null) {
+            if (options.min_length) |min| {
                 // The JSON scanner rejects invalid UTF-8 and unpaired surrogates.
                 const length = std.unicode.utf8CountCodepoints(value) catch unreachable;
-                if (length < options.min_length orelse 0 or length > options.max_length orelse std.math.maxInt(i64)) {
-                    return error.LengthMismatch;
-                }
+                if (length < min) return error.LengthMismatch;
             }
             return .{ .value = value };
         }
@@ -179,28 +172,6 @@ pub fn Enum(comptime E: type, comptime options: Options) type {
     };
 }
 
-pub fn Boolean(comptime options: Options) type {
-    return struct {
-        value: bool = false,
-
-        pub const expected = "true or false";
-
-        const Self = @This();
-
-        pub fn jsonParse(
-            allocator: std.mem.Allocator,
-            source: anytype,
-            parse_options: std.json.ParseOptions,
-        ) std.json.ParseError(@TypeOf(source.*))!Self {
-            return .{ .value = try std.json.innerParse(bool, allocator, source, parse_options) };
-        }
-
-        pub fn writeSchema(jw: *Stringify) WriterError!void {
-            try writeScalar(jw, "boolean", options);
-        }
-    };
-}
-
 /// JSON schema for a type, built at comptime.
 pub fn schemaJson(comptime T: type) []const u8 {
     return comptime blk: {
@@ -266,7 +237,6 @@ fn writeConstraints(jw: *Stringify, comptime options: anytype) WriterError!void 
     try writeOption(jw, options, "max", "maximum");
     try writeOption(jw, options, "min_items", "minItems");
     try writeOption(jw, options, "min_length", "minLength");
-    try writeOption(jw, options, "max_length", "maxLength");
 }
 
 fn writeOption(
@@ -360,16 +330,16 @@ pub fn stripBackground(
 }
 
 const Limited = struct {
-    value: String(.{ .description = "d", .min_length = 2, .max_length = 3 }),
+    value: String(.{ .description = "d", .min_length = 2 }),
 };
 
 test "string length limits appear in the schema and the expected text" {
     try std.testing.expectEqualStrings(
-        "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"description\":\"d\",\"minLength\":2," ++
-            "\"maxLength\":3}},\"required\":[\"value\"]}",
+        "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"description\":\"d\"," ++
+            "\"minLength\":2}},\"required\":[\"value\"]}",
         schemaJson(Limited),
     );
-    try std.testing.expectEqualStrings("a string of 2 to 3 character(s)", @FieldType(Limited, "value").expected);
+    try std.testing.expectEqualStrings("a string of at least 2 character(s)", @FieldType(Limited, "value").expected);
 }
 
 test "string length limits count characters, not bytes" {
@@ -383,10 +353,8 @@ test "string length limits count characters, not bytes" {
             (try std.json.parseFromSliceLeaky(Limited, arena, json, .{})).value.value,
         );
     }
-    for ([_][]const u8{ "\u{e9}", "abcd" }) |value| {
-        const json = try arena.print("{{\"value\":\"{s}\"}}", .{value});
-        try std.testing.expectError(error.LengthMismatch, std.json.parseFromSliceLeaky(Limited, arena, json, .{}));
-    }
+    const short = try arena.print("{{\"value\":\"{s}\"}}", .{"\u{e9}"});
+    try std.testing.expectError(error.LengthMismatch, std.json.parseFromSliceLeaky(Limited, arena, short, .{}));
 }
 
 test "schema descriptions are JSON escaped" {
@@ -404,26 +372,22 @@ test "schema enum lists values, parses valid entries and rejects others" {
     const Mode = enum { run, output, stop };
     const Args = struct {
         action: ?Enum(Mode, .{ .description = "What to do." }) = null,
-        quiet: ?Boolean(.{ .description = "Say less." }) = null,
     };
     try std.testing.expectEqualStrings(
         "{\"type\":\"object\",\"properties\":{\"action\":{\"type\":\"string\",\"description\":\"What to do.\"," ++
-            "\"enum\":[\"run\",\"output\",\"stop\"]},\"quiet\":{\"type\":\"boolean\",\"description\":\"Say " ++
-            "less.\"}},\"required\":[]}",
+            "\"enum\":[\"run\",\"output\",\"stop\"]}},\"required\":[]}",
         schemaJson(Args),
     );
     try std.testing.expectEqualStrings(
         "one of run, output, stop",
         @typeInfo(@FieldType(Args, "action")).optional.child.expected,
     );
-    try std.testing.expectEqualStrings("true or false", @typeInfo(@FieldType(Args, "quiet")).optional.child.expected);
 
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const parsed = try std.json.parseFromSliceLeaky(Args, arena, "{\"action\":\"output\",\"quiet\":true}", .{});
+    const parsed = try std.json.parseFromSliceLeaky(Args, arena, "{\"action\":\"output\"}", .{});
     try std.testing.expectEqual(Mode.output, parsed.action.?.value);
-    try std.testing.expect(parsed.quiet.?.value);
     try std.testing.expectError(
         error.InvalidEnumTag,
         std.json.parseFromSliceLeaky(Args, arena, "{\"action\":\"fly\"}", .{}),

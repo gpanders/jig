@@ -242,8 +242,8 @@ pub fn save(arena: Allocator, io: Io, path: []const u8, store: Store) !void {
 }
 
 const Permissions = Io.File.Permissions;
-const private_file: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o600) else .default_file;
-const private_dir: Permissions = if (@hasDecl(Permissions, "fromMode")) .fromMode(0o700) else .default_dir;
+const private_file: Permissions = .fromMode(0o600);
+const private_dir: Permissions = .fromMode(0o700);
 
 pub const Options = struct {
     sources: []const Source = &default_sources,
@@ -1216,12 +1216,10 @@ test "credential file is private, round-trips entries and defaults to empty" {
     try testing.expect(read.map.get("sub").?.kind == .oauth);
     try testing.expectEqual(42, read.map.get("sub").?.kind.oauth.expires.?);
 
-    if (@hasDecl(Permissions, "toMode")) {
-        const file_stat = try Io.Dir.cwd().statFile(testing.io, path, .{});
-        try testing.expectEqual(0o600, file_stat.permissions.toMode() & 0o777);
-        const dir_stat = try Io.Dir.cwd().statFile(testing.io, Io.Dir.path.dirname(path).?, .{});
-        try testing.expectEqual(0o700, dir_stat.permissions.toMode() & 0o777);
-    }
+    const file_stat = try Io.Dir.cwd().statFile(testing.io, path, .{});
+    try testing.expectEqual(0o600, file_stat.permissions.toMode() & 0o777);
+    const dir_stat = try Io.Dir.cwd().statFile(testing.io, Io.Dir.path.dirname(path).?, .{});
+    try testing.expectEqual(0o700, dir_stat.permissions.toMode() & 0o777);
 
     try tmp.dir.writeFile(testing.io, .{ .sub_path = "state/jig/auth.json", .data = "{ not json" });
     try testing.expectError(error.BadFile, load(arena, testing.io, path));

@@ -177,19 +177,6 @@ pub fn reasons(entry: *const Entry) bool {
     return false;
 }
 
-/// Returns the next supported level after `level`, wrapping to the first.
-/// Returns `level` unchanged if the model supports no other level.
-pub fn nextLevel(entry: *const Entry, level: Level) Level {
-    const all = std.enums.values(Level);
-    for (1..all.len) |step| {
-        const candidate = all[(@backingInt(level) + step) % all.len];
-        if (entry.levels.get(candidate) != null) {
-            return candidate;
-        }
-    }
-    return level;
-}
-
 /// Cumulative session token usage keyed by `provider/name`.
 pub const Used = std.json.ArrayHashMap(Usage);
 
@@ -335,7 +322,7 @@ test "a model without reasoning is always off" {
     }
 }
 
-test "the next level skips what the model lacks and wraps around" {
+test "reasons reports whether a model supports non-off levels" {
     const entry: Entry = .{
         .name = "m",
         .id = "m",
@@ -343,13 +330,9 @@ test "the next level skips what the model lacks and wraps around" {
         .levels = .init(.{ .off = "none", .low = null, .medium = "mid", .high = null, .max = "max" }),
         .max_output = 0,
     };
-    try testing.expectEqual(Level.medium, nextLevel(&entry, .off));
-    try testing.expectEqual(Level.max, nextLevel(&entry, .medium));
-    try testing.expectEqual(Level.off, nextLevel(&entry, .max));
     try testing.expect(reasons(&entry));
 
     const plain: Entry = .{ .name = "p", .id = "p", .provider = "fake", .max_output = 0 };
-    try testing.expectEqual(Level.off, nextLevel(&plain, .off));
     try testing.expect(!reasons(&plain));
 
     const only_off: Entry = .{

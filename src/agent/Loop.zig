@@ -746,7 +746,7 @@ pub const Node = struct {
     /// Its history, for a replay. Null for the root, whose journal
     /// changes with the session.
     journal: ?*Journal = null,
-    /// Optional completion waiter for job-backed agents.
+    /// Completion waiter for subagents (null for the root node).
     waiter: ?*Core.AgentWaiter = null,
     /// Pending interrupt kind set while a worker holds `session`, or null.
     pending_interrupt: ?Run.Interrupt = null,
@@ -2490,15 +2490,8 @@ fn nextEndedChild(self: *const Loop) ?*Node {
 fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     const gpa = self.core.gpa;
     const parent = agent.parent.?;
-    const waiter = agent.waiter;
-    const reply: ?PendingEvent = if (waiter != null or reply_kind == .none)
-        null
-    else
-        replyEvent(gpa, agent, reply_kind) catch reply: {
-            self.sendNotice(.err, "out of memory; the reply of a subagent was lost");
-            break :reply null;
-        };
-    const waited = if (waiter != null) subagentOutcome(gpa, agent, reply_kind) else null;
+    const waiter = agent.waiter.?;
+    const waited = subagentOutcome(gpa, agent, reply_kind);
     for (agent.events.items) |event| event.deinit(gpa);
     agent.events.deinit(gpa);
     for (agent.queued.items) |prompt| gpa.free(prompt);
@@ -2515,33 +2508,8 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     gpa.free(agent.title);
     agent.session.?.destroy();
     gpa.destroy(agent);
-    if (waiter) |w| {
-        const out = waited.?;
-        w.complete(out.status, out.header, out.reply);
-        self.advanceAgentOnly(parent, .{ .child_ended = .{ .replied = false } });
-        return;
-    }
-
-    var replied = false;
-    if (reply) |pending| {
-        if (parent.parent == null) {
-            if (pending.event.dupe(gpa)) |shown| {
-                const body = tools.content.dupeBody(gpa, pending.body) catch &.{};
-                self.send(.{ .event = .{ .source = shown.source, .text = shown.text, .body = body } });
-            } else |_| {}
-        }
-        if (self.stopping) {
-            pending.deinit(gpa);
-        } else if (parent.events.append(gpa, pending)) {
-            const held = parent.parent == null and
-                (parent.manual_compact or self.restarting != null or self.selection().isNone());
-            if (!held) replied = true;
-        } else |_| {
-            pending.deinit(gpa);
-            self.sendNotice(.err, "out of memory; the reply of a subagent was lost");
-        }
-    }
-    self.advanceAgentOnly(parent, .{ .child_ended = .{ .replied = replied } });
+    waiter.complete(waited.status, waited.header, waited.reply);
+    self.advanceAgentOnly(parent, .child_ended);
 }
 
 const SubagentOutcome = struct {
@@ -2591,50 +2559,6 @@ fn subagentOutcome(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) 
     else
         "";
     return .{ .status = job_status, .header = header, .reply = body };
-}
-
-/// The event that tells the parent of `agent` that it ended, with its last reply.
-fn replyEvent(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) Allocator.Error!PendingEvent {
-    const session = agent.session.?;
-    var reply: []const u8 = "";
-    const messages = session.history.items(.message);
-    var index = messages.len;
-    while (index > 0) {
-        index -= 1;
-        switch (messages[index]) {
-            .assistant => |said| if (std.mem.trim(u8, said.text, &std.ascii.whitespace).len > 0) {
-                reply = std.mem.trim(u8, said.text, &std.ascii.whitespace);
-                break;
-            },
-            else => {},
-        }
-    }
-    const ending: []const u8 = if (reply_kind == .out_of_memory)
-        "the subagent ran out of memory"
-    else if (session.abort.isSet())
-        "the subagent was stopped"
-    else
-        session.problem.items;
-    const number = session.number;
-    const said = if (reply.len > 0)
-        try gpa.print("agent {d} ended with this reply:\n\n{s}", .{ number, reply })
-    else
-        try gpa.print("agent {d} ended with no reply", .{number});
-    defer gpa.free(said);
-    const text = if (ending.len > 0) try gpa.print("{s}\n\n[{s}]", .{ said, ending }) else try gpa.dupe(u8, said);
-    errdefer gpa.free(text);
-    const body: tools.content.Body = if (reply.len > 0) blk: {
-        var arena: std.heap.ArenaAllocator = .init(gpa);
-        defer arena.deinit();
-        const rendered = if (ending.len > 0)
-            arena.allocator().print("{s}\n\n[{s}]", .{ reply, ending }) catch ""
-        else
-            reply;
-        const parts = tools.content.markdownBody(arena.allocator(), rendered) catch break :blk &.{};
-        break :blk tools.content.dupeBody(gpa, parts) catch &.{};
-    } else &.{};
-    errdefer tools.content.deinitBody(gpa, body);
-    return .{ .event = .{ .source = try gpa.dupe(u8, "agent"), .text = text }, .body = body };
 }
 
 /// Advances `agent` through `initial` and applies any pending tree changes.

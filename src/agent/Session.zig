@@ -455,40 +455,6 @@ fn hasCompacted(self: *const Session) bool {
 }
 
 /// Conversation entries on the branch ending at `at` (or the current position
-/// when null). With `context`, applies compaction records so the result matches
-/// what the model sees; otherwise preserves entries before compaction. `arena`
-/// owns the returned slice and any journal data read from disk.
-pub fn readHistory(
-    self: *const Session,
-    arena: std.mem.Allocator,
-    at: ?u32,
-    context: bool,
-) ![]const Journal.Entry {
-    if ((context and at == null) or !self.hasCompacted()) {
-        return self.memoryHistory(arena, at);
-    }
-    const journal = self.journal orelse return self.memoryHistory(arena, at);
-    if (!self.unrecorded) {
-        const text = try journal.snapshot(arena);
-        return Journal.branchEntries(arena, text, at, context);
-    }
-    return self.readUnrecorded(arena, journal, at, context);
-}
-
-fn memoryHistory(self: *const Session, arena: std.mem.Allocator, at: ?u32) ![]const Journal.Entry {
-    const ids = self.history.items(.id);
-    const messages = self.history.items(.message);
-    const count = if (at) |target| blk: {
-        const found = std.mem.findScalar(u32, ids, target) orelse return &.{};
-        break :blk found + 1;
-    } else self.history.len;
-    const out = try arena.alloc(Journal.Entry, count);
-    for (out, ids[0..count], messages[0..count]) |*entry, id, message| {
-        entry.* = .{ .id = id, .message = message };
-    }
-    return out;
-}
-
 fn readUnrecorded(
     self: *const Session,
     arena: std.mem.Allocator,
@@ -524,7 +490,7 @@ pub fn snapshotHistory(
     at: ?u32,
     context: bool,
 ) ![]const Journal.Snapshot {
-    const use_memory = blk: {
+    {
         self.history_lock.lockUncancelable(self.core.io);
         defer self.history_lock.unlock(self.core.io);
         if ((context and at == null) or !self.hasCompacted() or self.journal == null) {
@@ -540,9 +506,7 @@ pub fn snapshotHistory(
             }
             return out;
         }
-        break :blk false;
-    };
-    _ = use_memory;
+    }
     // Use a scratch arena for raw journal bytes so image base64 is freed before returning.
     var scratch: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer scratch.deinit();

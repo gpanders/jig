@@ -18,8 +18,6 @@ pub const ToolResult = struct {
     state: State = .running,
     /// The arguments, as the tool shows them in one line.
     call: protocol.Block,
-    /// The arguments as MIME-bundled parts, and their pre-rendered TUI block.
-    call_body: protocol.Body = &.{},
     call_expanded: protocol.Block = .{},
     call_tokens: []const ?syntax.Kind = &.{},
     /// True when `call_expanded.text` should be rendered as Markdown.
@@ -34,8 +32,6 @@ pub const ToolResult = struct {
     elapsed_ms: ?u64 = null,
     /// Interactive actions available while the call runs (empty once finished).
     actions: []const protocol.Action = &.{},
-    /// The result as MIME-bundled parts, and its pre-rendered TUI block.
-    body: protocol.Body = &.{},
     expanded: protocol.Block = .{},
     tokens: []const ?syntax.Kind = &.{},
     /// Whether the user opened the call to see its expanded result.
@@ -186,7 +182,6 @@ pub const Transcript = struct {
                     .parent = call.parent,
                     .name = call.name,
                     .call = call.summary,
-                    .call_body = call.body,
                     .call_expanded = rendered.block,
                     .call_tokens = rendered.tokens,
                     .call_markdown = rendered.markdown,
@@ -195,7 +190,9 @@ pub const Transcript = struct {
                 } }) catch {
                     rendered.deinit(self.gpa);
                     event.deinit(self.gpa);
+                    return;
                 };
+                ui_content.deinitBody(self.gpa, call.body);
             },
             .tool_start => |start| {
                 const tool = self.findToolResult(start.call_id) orelse return event.deinit(self.gpa);
@@ -223,16 +220,15 @@ pub const Transcript = struct {
                 tool.scroll = 0;
                 self.gpa.free(result.call_id);
                 tool.summary.deinit(self.gpa);
-                ui_content.deinitBody(self.gpa, tool.body);
                 tool.expanded.deinit(self.gpa);
                 if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
                 tool.state = if (result.is_error) .failed else .ok;
                 tool.ended_ms = result.time;
                 tool.elapsed_ms = result.elapsed_ms;
                 tool.summary = result.summary;
-                tool.body = result.body;
                 const rendered = body_view.render(self.gpa, self.languages, result.body) catch body_view.Rendered{};
                 self.drainSyntaxNotice();
+                ui_content.deinitBody(self.gpa, result.body);
                 tool.expanded = rendered.block;
                 tool.tokens = rendered.tokens;
                 tool.markdown = rendered.markdown;
@@ -805,11 +801,9 @@ pub const Transcript = struct {
                     gpa.free(tool.name);
                     freeActions(gpa, tool.actions);
                     tool.call.deinit(gpa);
-                    ui_content.deinitBody(gpa, tool.call_body);
                     tool.call_expanded.deinit(gpa);
                     if (tool.call_tokens.len > 0) gpa.free(tool.call_tokens);
                     tool.summary.deinit(gpa);
-                    ui_content.deinitBody(gpa, tool.body);
                     tool.expanded.deinit(gpa);
                     if (tool.tokens.len > 0) gpa.free(tool.tokens);
                     gpa.free(tool.output.allocatedSlice());

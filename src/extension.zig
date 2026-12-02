@@ -1459,28 +1459,6 @@ pub const Host = struct {
         }
     };
 
-    /// Loads and runs the Lua file at `path`. Missing files are ignored. Errors
-    /// emit a notice while preserving earlier registrations.
-    pub fn loadFile(self: *Host, path: []const u8) error{OutOfMemory}!void {
-        const span = trace.begin("lua.load");
-        defer span.end();
-        const source = Io.Dir.cwd().readFileAlloc(
-            self.io,
-            path,
-            self.gpa,
-            .limited(16 * 1024 * 1024),
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.FileNotFound => return,
-            else => return self.note(.err, "cannot read {s}: {t}", .{ path, err }),
-        };
-        defer self.gpa.free(source);
-        // A message names the file and not the long path to it.
-        const name = try self.gpa.printSentinel("@{s}", .{Io.Dir.path.basename(path)}, 0);
-        defer self.gpa.free(name);
-        try self.loadSource(source, name);
-    }
-
     /// Runs Lua code. `name` is how a message names it: a file name after
     /// `@`, or a description after `=`.
     pub fn loadSource(self: *Host, source: []const u8, name: [:0]const u8) error{OutOfMemory}!void {
@@ -1939,23 +1917,6 @@ fn textField(
     const bytes = stringField(state, arena, index, who, key, required) orelse return null;
     if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
     return arena.print("{f}", .{std.unicode.fmtUtf8(bytes)}) catch outOfMemory(state);
-}
-
-/// `stringField` for a value that must be UTF-8.
-fn utf8Field(
-    state: State,
-    arena: Allocator,
-    index: c_int,
-    comptime who: []const u8, // ziglint-ignore: Z023
-    comptime key: [:0]const u8, // ziglint-ignore: Z023
-    required: bool,
-) ?[]const u8 {
-    const bytes = stringField(state, arena, index, who, key, required) orelse return null;
-    if (!std.unicode.utf8ValidateSlice(bytes)) {
-        lua.raise(state, who ++ ": " ++ key ++ " must be UTF-8", .{});
-    }
-
-    return bytes;
 }
 
 /// Reads optional boolean field `key` from the table at `index`. Raises a Lua
@@ -3704,20 +3665,6 @@ fn rawCall(arena: Allocator, args_json: []const u8) Allocator.Error!tools.Render
 
 const usage_fields = .{ "input", "output", "cache_read", "cache_write" };
 
-/// A count that Lua code passed, at `index`. Raises when it is no count.
-fn countAt(state: State, index: c_int, comptime who: []const u8) u64 {
-    var is_number: c_int = 0;
-    const number = c.lua_tonumberx(state, index, &is_number);
-    if (is_number == 0 or !(number >= 0) or number > 1e18) lua.raise(state, who ++ " must be a count", .{});
-    return @intFromFloat(number);
-}
-
-fn countField(state: State, index: c_int, comptime who: []const u8, comptime key: [:0]const u8) u64 {
-    _ = c.lua_getfield(state, index, key);
-    defer c.lua_settop(state, -2);
-    return countAt(state, -1, who ++ "." ++ key);
-}
-
 /// Pushes the `jig.usage` table onto the Lua stack.
 fn pushUsage(state: State, status: ui_status.Status) void {
     c.lua_createtable(state, 0, 7);
@@ -5011,10 +4958,6 @@ const HookRun = struct {
     fn cleanup(ctx: *anyopaque) void {
         const self: *HookRun = @ptrCast(@alignCast(ctx));
         if (self.before) |*before| before.detach();
-    }
-
-    fn dupeZ(self: *HookRun, state: State, text: []const u8) [:0]const u8 {
-        return self.arena.dupeSentinel(u8, text, 0) catch outOfMemory(state);
     }
 
     /// Reads the tools kept in the table on top of the stack in their offered order.
@@ -8206,17 +8149,24 @@ test "init.lua loads from a file and requires modules from the module directorie
     _ = try t.dir.write("data/words.lua", "return { greeting = 'hello' }");
     _ = try t.dir.write("data/local.lua", "return {}");
     try t.host.setModuleDirs(&.{ try t.dir.path("data"), t.dir.root });
-    try t.host.loadFile(init_path);
+    try testLoadFile(&t, init_path);
     try testing.expectEqual(0, t.host.notices.items.len);
     try testing.expectEqualStrings("hello pack", t.call("greet", "{}").text);
-    try t.host.loadFile(try t.dir.write("local.lua", "require('local')"));
+    try testLoadFile(&t, try t.dir.write("local.lua", "require('local')"));
     try testing.expectEqual(0, t.host.notices.items.len);
 
     // No file is not an error, and a file that fails names itself.
-    try t.host.loadFile(try t.dir.path("missing.lua"));
+    try testLoadFile(&t, try t.dir.path("missing.lua"));
     try testing.expectEqual(0, t.host.notices.items.len);
-    try t.host.loadFile(try t.dir.write("bad.lua", "local x = require('no_such')"));
+    try testLoadFile(&t, try t.dir.write("bad.lua", "local x = require('no_such')"));
     try testing.expectStringStartsWith(t.lastNotice(), "bad.lua:1: module 'no_such' not found");
+}
+
+fn testLoadFile(t: *TestHost, path: []const u8) !void {
+    const source = Io.Dir.cwd().readFileAlloc(testing.io, path, t.dir.arena(), .limited(16 * 1024 * 1024)) catch |err|
+        if (err == error.FileNotFound) return else return err;
+    const name = try t.dir.arena().printSentinel("@{s}", .{Io.Dir.path.basename(path)}, 0);
+    try t.host.loadSource(source, name);
 }
 
 test "example extensions load and run their tools and hooks" {
@@ -8225,7 +8175,7 @@ test "example extensions load and run their tools and hooks" {
     defer t.deinit();
     // The tests run in the root of the repository.
     try t.host.setModuleDirs(&.{"examples"});
-    try t.host.loadFile("examples/init.lua");
+    try testLoadFile(&t, "examples/init.lua");
     for (t.host.notices.items) |notice| std.debug.print("{s}\n", .{notice.text});
     try testing.expectEqual(0, t.host.notices.items.len);
     const made = t.builder.registry();

@@ -132,13 +132,6 @@ pub const Record = struct {
         return false;
     }
 
-    /// Whether a denial of `call` came.
-    pub fn has(self: *Record, call: u64) bool {
-        self.lock.lockUncancelable(self.io);
-        defer self.lock.unlock(self.io);
-        return self.hasLocked(call);
-    }
-
     /// Waits until a denial arrives for `call`, the record closes, or `timeout` elapses.
     pub fn waitFor(self: *Record, call: u64, timeout: Io.Duration) void {
         const deadline = Io.Clock.awake.now(self.io).addDuration(timeout);
@@ -396,8 +389,6 @@ test "denial record deduplicates entries and partitions them by call id" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try testing.expect(record.has(1));
-    try testing.expect(!record.has(3));
     const first = try record.take(arena, 1);
     try testing.expectEqual(@as(usize, 1), first.len);
     try testing.expectEqualStrings("/x", first[0].target);

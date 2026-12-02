@@ -1359,7 +1359,7 @@ test "a failed call has no summary and shows the whole error expanded" {
     const result = fail(arena, "{s}", .{"first\nsecond"});
     try testing.expect(result.is_error);
     try testing.expectEqual(0, result.summary.len);
-    try testing.expectEqualStrings("first\nsecond", try content.bodyPlain(arena, result.body));
+    try testing.expectEqualStrings("first\nsecond", result.body[0].bundle.plain().?);
 }
 
 test "each tool's call line sums up its arguments" {

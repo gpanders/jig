@@ -3061,14 +3061,24 @@ test "the default TUI options round-trip through ui_attach and expand to the def
         .{ .model = "m", .cwd = "/home/u/src", .home = "/home/u/" },
     };
     for (statuses) |status| {
-        const footer = try tui_chrome.footer(arena, status);
-        try testing.expectEqual(footer.len, options.footer.?.len);
-        for (footer, options.footer.?) |row, made| {
-            try expectSameRow(arena, row, try tui_chrome.expandRow(arena, made, status));
+        try testing.expectEqual(tui_options.default_footer.len, options.footer.?.len);
+        for (tui_options.default_footer, options.footer.?) |row, made| {
+            try expectSameRow(
+                arena,
+                try tui_chrome.expandRow(arena, row, status),
+                try tui_chrome.expandRow(arena, made, status),
+            );
         }
-        const borders = try tui_chrome.borders(arena, status);
-        try expectSameRow(arena, borders[0], try tui_chrome.expandRow(arena, options.editor.?.top, status));
-        try expectSameRow(arena, borders[1], try tui_chrome.expandRow(arena, options.editor.?.bottom, status));
+        try expectSameRow(
+            arena,
+            try tui_chrome.expandRow(arena, tui_options.default_editor.top, status),
+            try tui_chrome.expandRow(arena, options.editor.?.top, status),
+        );
+        try expectSameRow(
+            arena,
+            try tui_chrome.expandRow(arena, tui_options.default_editor.bottom, status),
+            try tui_chrome.expandRow(arena, options.editor.?.bottom, status),
+        );
     }
 }
 
@@ -3107,7 +3117,11 @@ test "examples/tui set the footer with cache hit rate and add run time to the ed
     try testing.expectEqualStrings("  Working 1m 23s ", try tui_row.plain(arena, expanded_top[0]));
     try testing.expect(expanded_top[0][1].spinner_ms != null);
     const idle = try tui_chrome.expandRow(arena, editor.top, sample_status);
-    try expectSameRow(arena, (try tui_chrome.borders(arena, sample_status))[0], idle);
+    try expectSameRow(
+        arena,
+        try tui_chrome.expandRow(arena, tui_options.default_editor.top, sample_status),
+        idle,
+    );
 }
 
 test "ui_attach hooks can assign a required theme module or tweak single theme slots" {

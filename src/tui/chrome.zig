@@ -133,23 +133,6 @@ fn stripControl(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
     return out.items;
 }
 
-/// Default footer expanded against `status`.
-pub fn footer(arena: Allocator, status: Status) Allocator.Error![]const Row {
-    const rows = try arena.alloc(Row, tui_options.default_footer.len);
-    for (tui_options.default_footer, rows) |row, *slot| {
-        slot.* = try expandRow(arena, row, status);
-    }
-    return rows;
-}
-
-/// Default editor borders expanded against `status`.
-pub fn borders(arena: Allocator, status: Status) Allocator.Error![2]Row {
-    return .{
-        try expandRow(arena, tui_options.default_editor.top, status),
-        try expandRow(arena, tui_options.default_editor.bottom, status),
-    };
-}
-
 const EvalResult = struct {
     end: usize,
     closed: bool,
@@ -528,12 +511,12 @@ test "the default footer is empty and default borders show only activity and spi
     status.mode = "transcript";
     status.keys = "ctrl+s";
 
-    try testing.expectEqual(@as(usize, 0), (try footer(arena, status)).len);
+    try testing.expectEqual(@as(usize, 0), tui_options.default_footer.len);
     try expectEditor(&.{""}, &.{}, status);
 
     status.activity = .{ .text = "Working" };
     try expectEditor(&.{"  Working "}, &.{}, status);
-    const working = (try borders(arena, status))[0][0];
+    const working = (try expandRow(arena, tui_options.default_editor.top, status))[0];
     try testing.expectEqual(@as(usize, 3), working.len);
     try testing.expect(working[1].spinner_ms != null and working[0].spinner_ms == null);
 
@@ -606,7 +589,10 @@ fn expectEditor(top: []const []const u8, bottom: []const []const u8, status: Sta
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const made = try borders(arena, status);
+    const made = [2]Row{
+        try expandRow(arena, tui_options.default_editor.top, status),
+        try expandRow(arena, tui_options.default_editor.bottom, status),
+    };
     try testing.expectEqual(top.len, made[0].len);
     for (top, made[0]) |text, segment| {
         try testing.expectEqualStrings(text, try row_view.plain(arena, segment));

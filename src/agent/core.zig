@@ -2198,7 +2198,7 @@ pub const Core = struct {
     /// answers at once and does not touch the value after it answers.
     pub const Spawn = struct {
         session: *Session,
-        waiter: ?*AgentWaiter = null,
+        waiter: *AgentWaiter,
         outcome: Outcome = .out_of_memory,
         answered: std.Io.Event = .unset,
 
@@ -5950,22 +5950,22 @@ test "history entries keep journal record ids across compaction and resume" {
         defer arena_state.deinit();
         const arena = arena_state.allocator();
 
-        const full = try root.readHistory(arena, null, false);
+        const full = try root.snapshotHistory(arena, null, false);
         try testing.expectEqual(5, full.len);
         try testing.expectEqual(first_user_id, full[0].id);
-        try testing.expectEqualStrings("first", full[0].message.user);
+        try testing.expectEqualStrings("first", full[0].body.user);
         try testing.expectEqual(first_assistant_id, full[1].id);
         try testing.expectEqual(compacted_ids[0], full[2].id);
-        try testing.expectEqualStrings("short", full[2].message.summary);
+        try testing.expectEqualStrings("short", full[2].body.summary);
         try testing.expectEqual(compacted_ids[2], full[3].id);
         try testing.expectEqual(compacted_ids[3], full[4].id);
 
-        const view = try root.readHistory(arena, null, true);
+        const view = try root.snapshotHistory(arena, null, true);
         try testing.expectEqual(4, view.len);
         try testing.expectEqual(compacted_ids[0], view[0].id);
         try testing.expectEqual(first_assistant_id, view[1].id);
 
-        const at_first = try root.readHistory(arena, first_user_id, false);
+        const at_first = try root.snapshotHistory(arena, first_user_id, false);
         try testing.expectEqual(1, at_first.len);
         try testing.expectEqual(first_user_id, at_first[0].id);
     }
@@ -5998,11 +5998,11 @@ test "history entries keep journal record ids across compaction and resume" {
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    const full = try resumed_root.readHistory(arena_state.allocator(), null, false);
+    const full = try resumed_root.snapshotHistory(arena_state.allocator(), null, false);
     try testing.expectEqual(7, full.len);
     try testing.expectEqual(first_user_id, full[0].id);
-    try testing.expectEqualStrings("first", full[0].message.user);
-    try testing.expectEqualStrings("after", full[6].message.assistant.text);
+    try testing.expectEqualStrings("first", full[0].body.user);
+    try testing.expectEqualStrings("after", full[6].body.assistant.text);
 }
 
 test "an interrupted compact action keeps the history" {

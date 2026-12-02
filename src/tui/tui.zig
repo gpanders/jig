@@ -128,119 +128,170 @@ const Bound = struct {
     }
 };
 
+const UiAction = enum {
+    quit,
+    clear_prompt,
+    submit,
+    submit_now,
+    newline,
+    cursor_home,
+    cursor_end,
+    cursor_left,
+    cursor_right,
+    word_left,
+    word_right,
+    delete_word_back,
+    delete_word_forward,
+    delete_to_start,
+    delete_to_end,
+    delete_forward,
+    page_up,
+    page_down,
+    scroll_bottom,
+    new_session,
+    resume_session,
+    rename_session,
+    stop_agent,
+    pick_model,
+    pick_thinking,
+    cycle_tools,
+    toggle_timestamps,
+    set_view,
+    cycle_thinking,
+    cycle_model,
+    cycle_level,
+    command_palette,
+    restart,
+    @"suspend",
+    copy_to_prompt,
+    enter_mode,
+    exit_mode,
+    exit_all_modes,
+    show_keys,
+    focus_next,
+    focus_prev,
+    focus_first,
+    focus_last,
+    toggle_focused,
+    copy_focused,
+    scroll_focused_down,
+    scroll_focused_up,
+    job_next,
+    job_prev,
+    job_open,
+    job_stop,
+};
+
 const TuiActionSpec = struct {
-    name: []const u8,
-    keys: []const []const u8 = &.{},
+    action: UiAction,
     label: []const u8 = "",
     hint: []const u8 = "",
     description: []const u8 = "",
     when: enum { always, has_models, multi_models, has_levels, multi_levels, has_agents } = .always,
+
+    fn name(self: TuiActionSpec) []const u8 {
+        return @tagName(self.action);
+    }
 };
 
-/// The actions that the TUI runs itself, with their default keys (oldest
-/// first so a newer one is tried first) and optional command palette metadata.
+/// The actions that the TUI runs itself, with optional command palette metadata.
 const tui_actions = [_]TuiActionSpec{
-    .{ .name = "quit", .keys = &.{"ctrl+c"}, .label = "Quit", .description = "Exit jig" },
-    .{ .name = "clear_prompt", .keys = &.{"ctrl+c"}, .hint = "Clear prompt" },
-    .{ .name = "submit", .keys = &.{"enter"}, .hint = "Submit prompt" },
-    .{ .name = "submit_now", .keys = &.{"alt+enter"}, .hint = "Send now" },
-    .{ .name = "newline", .keys = &.{ "shift+enter", "ctrl+j" }, .hint = "Insert newline" },
-    .{ .name = "cursor_home", .hint = "Line start" },
-    .{ .name = "cursor_end", .hint = "Line end" },
-    .{ .name = "cursor_left", .hint = "Cursor left" },
-    .{ .name = "cursor_right", .hint = "Cursor right" },
-    .{ .name = "word_left", .hint = "Word left" },
-    .{ .name = "word_right", .hint = "Word right" },
-    .{ .name = "delete_word_back", .hint = "Delete word back" },
-    .{ .name = "delete_word_forward", .hint = "Delete word forward" },
-    .{ .name = "delete_to_start", .hint = "Delete to start" },
-    .{ .name = "delete_to_end", .hint = "Delete to end" },
-    .{ .name = "delete_forward", .hint = "Delete char" },
-    .{ .name = "page_up", .keys = &.{"pageup"}, .hint = "Page up" },
-    .{ .name = "page_down", .keys = &.{"pagedown"}, .hint = "Page down" },
+    .{ .action = .quit, .label = "Quit", .description = "Exit jig" },
+    .{ .action = .clear_prompt, .hint = "Clear prompt" },
+    .{ .action = .submit, .hint = "Submit prompt" },
+    .{ .action = .submit_now, .hint = "Send now" },
+    .{ .action = .newline, .hint = "Insert newline" },
+    .{ .action = .cursor_home, .hint = "Line start" },
+    .{ .action = .cursor_end, .hint = "Line end" },
+    .{ .action = .cursor_left, .hint = "Cursor left" },
+    .{ .action = .cursor_right, .hint = "Cursor right" },
+    .{ .action = .word_left, .hint = "Word left" },
+    .{ .action = .word_right, .hint = "Word right" },
+    .{ .action = .delete_word_back, .hint = "Delete word back" },
+    .{ .action = .delete_word_forward, .hint = "Delete word forward" },
+    .{ .action = .delete_to_start, .hint = "Delete to start" },
+    .{ .action = .delete_to_end, .hint = "Delete to end" },
+    .{ .action = .delete_forward, .hint = "Delete char" },
+    .{ .action = .page_up, .hint = "Page up" },
+    .{ .action = .page_down, .hint = "Page down" },
     .{
-        .name = "scroll_bottom",
+        .action = .scroll_bottom,
         .label = "Jump to bottom",
         .description = "Scroll to the end of the transcript and follow new output",
     },
-    .{ .name = "new_session", .label = "New session", .description = "Start a fresh conversation" },
-    .{ .name = "resume_session", .label = "Resume session", .description = "Switch to a saved session" },
-    .{ .name = "rename_session", .label = "Rename session", .description = "Set or clear the session title" },
+    .{ .action = .new_session, .label = "New session", .description = "Start a fresh conversation" },
+    .{ .action = .resume_session, .label = "Resume session", .description = "Switch to a saved session" },
+    .{ .action = .rename_session, .label = "Rename session", .description = "Set or clear the session title" },
     .{
-        .name = "stop_agent",
+        .action = .stop_agent,
         .label = "Stop agent",
         .description = "Stop a running subagent",
         .when = .has_agents,
     },
     .{
-        .name = "pick_model",
-        .keys = &.{"ctrl+l"},
+        .action = .pick_model,
         .label = "Change model",
         .description = "Select active model",
         .when = .has_models,
     },
     .{
-        .name = "pick_thinking",
+        .action = .pick_thinking,
         .label = "Change thinking level",
         .description = "Select reasoning effort",
         .when = .has_levels,
     },
     .{
-        .name = "cycle_tools",
-        .keys = &.{"ctrl+o"},
+        .action = .cycle_tools,
         .label = "Cycle tools display",
         .description = "Group tool calls, show one row for each call, or open every call",
     },
     .{
-        .name = "toggle_timestamps",
+        .action = .toggle_timestamps,
         .label = "Toggle timestamps",
         .description = "Show or hide the time of each prompt, reply and tool call",
     },
     .{
-        .name = "set_view",
+        .action = .set_view,
         .label = "Set view",
         .description = "Set the thinking and tools display",
     },
     .{
-        .name = "cycle_thinking",
-        .keys = &.{"shift+tab"},
+        .action = .cycle_thinking,
         .label = "Cycle thinking display",
         .description = "Hide model thinking, show one line, or show it all",
     },
     .{
-        .name = "cycle_model",
-        .keys = &.{"ctrl+p"},
+        .action = .cycle_model,
         .label = "Cycle model",
         .description = "Switch to next model",
         .when = .multi_models,
     },
     .{
-        .name = "cycle_level",
-        .keys = &.{"ctrl+t"},
+        .action = .cycle_level,
         .label = "Cycle thinking level",
         .description = "Switch to next reasoning level",
         .when = .multi_levels,
     },
-    .{ .name = "command_palette", .keys = &.{"ctrl+shift+p"}, .hint = "Command palette" },
-    .{ .name = "restart", .keys = &.{"ctrl+shift+r"}, .label = "Restart", .description = "Restart the core process" },
-    .{ .name = "suspend", .keys = &.{"ctrl+z"}, .label = "Suspend", .description = "Background jig" },
-    .{ .name = "copy_to_prompt", .keys = &.{"ctrl+y"}, .hint = "Copy selection" },
-    .{ .name = "enter_mode", .hint = "Enter mode" },
-    .{ .name = "exit_mode", .hint = "Exit mode" },
-    .{ .name = "exit_all_modes", .hint = "Exit all modes" },
-    .{ .name = "show_keys", .label = "Show key bindings", .description = "Show active key bindings" },
-    .{ .name = "focus_next", .hint = "Next item" },
-    .{ .name = "focus_prev", .hint = "Previous item" },
-    .{ .name = "focus_first", .hint = "First item" },
-    .{ .name = "focus_last", .hint = "Last item" },
-    .{ .name = "toggle_focused", .hint = "Toggle item" },
-    .{ .name = "copy_focused", .hint = "Copy to prompt" },
-    .{ .name = "scroll_focused_down", .hint = "Scroll call down" },
-    .{ .name = "scroll_focused_up", .hint = "Scroll call up" },
-    .{ .name = "job_next", .hint = "Next job" },
-    .{ .name = "job_prev", .hint = "Previous job" },
-    .{ .name = "job_open", .hint = "Open job" },
-    .{ .name = "job_stop", .hint = "Stop job" },
+    .{ .action = .command_palette, .hint = "Command palette" },
+    .{ .action = .restart, .label = "Restart", .description = "Restart the core process" },
+    .{ .action = .@"suspend", .label = "Suspend", .description = "Background jig" },
+    .{ .action = .copy_to_prompt, .hint = "Copy selection" },
+    .{ .action = .enter_mode, .hint = "Enter mode" },
+    .{ .action = .exit_mode, .hint = "Exit mode" },
+    .{ .action = .exit_all_modes, .hint = "Exit all modes" },
+    .{ .action = .show_keys, .label = "Show key bindings", .description = "Show active key bindings" },
+    .{ .action = .focus_next, .hint = "Next item" },
+    .{ .action = .focus_prev, .hint = "Previous item" },
+    .{ .action = .focus_first, .hint = "First item" },
+    .{ .action = .focus_last, .hint = "Last item" },
+    .{ .action = .toggle_focused, .hint = "Toggle item" },
+    .{ .action = .copy_focused, .hint = "Copy to prompt" },
+    .{ .action = .scroll_focused_down, .hint = "Scroll call down" },
+    .{ .action = .scroll_focused_up, .hint = "Scroll call up" },
+    .{ .action = .job_next, .hint = "Next job" },
+    .{ .action = .job_prev, .hint = "Previous job" },
+    .{ .action = .job_open, .hint = "Open job" },
+    .{ .action = .job_stop, .hint = "Stop job" },
 };
 
 const max_mode_depth: u8 = 16;
@@ -254,7 +305,7 @@ const ActiveMode = struct {
 const own_actions = blk: {
     var out: [tui_actions.len]actions.UiAction = undefined;
     for (tui_actions, &out) |spec, *dst| {
-        dst.* = .{ .name = spec.name };
+        dst.* = .{ .name = spec.name() };
     }
     break :blk out;
 };
@@ -1958,10 +2009,10 @@ pub const Tui = struct {
                 };
             }
             for (tui_actions) |spec| {
-                if (std.mem.eql(u8, spec.name, name)) {
+                if (std.mem.eql(u8, spec.name(), name)) {
                     if (spec.label.len > 0) return spec.label;
                     if (spec.hint.len > 0) return spec.hint;
-                    return spec.name;
+                    return spec.name();
                 }
             }
             return name;
@@ -2322,19 +2373,6 @@ pub const Tui = struct {
         return local;
     }
 
-    /// The call that runs now, once it started.
-    fn runningCall(self: *Tui) ?*const transcripts.ToolResult {
-        var index = self.transcript.items.items.len;
-        while (index > 0) {
-            index -= 1;
-            switch (self.transcript.items.items[index]) {
-                .tool => |*tool| if (tool.state == .running and tool.started_ms != null) return tool,
-                else => {},
-            }
-        }
-        return null;
-    }
-
     /// Processes events until the core answers `attach`. Test helper.
     pub fn awaitAttach(self: *Tui) !void {
         while (!self.core_answered) {
@@ -2343,10 +2381,7 @@ pub const Tui = struct {
     }
 
     fn isKnownUiAction(name: []const u8) bool {
-        for (tui_actions) |spec| {
-            if (std.mem.eql(u8, spec.name, name)) return true;
-        }
-        return false;
+        return std.meta.stringToEnum(UiAction, name) != null;
     }
 
     fn findModeIn(modes: tui_options.Modes, mode_name: []const u8) ?tui_options.Mode {
@@ -3257,14 +3292,18 @@ pub const Tui = struct {
                 };
                 if (!visible) continue;
                 var name_buf: [64]u8 = undefined;
-                const full_name = std.mem.print(&name_buf, "{s}:{s}", .{ tui_options.name, spec.name }) catch spec.name;
+                const full_name = std.mem.print(
+                    &name_buf,
+                    "{s}:{s}",
+                    .{ tui_options.name, spec.name() },
+                ) catch spec.name();
                 try items.ensureUnusedCapacity(self.gpa, 1);
                 try self.palette_entries.ensureUnusedCapacity(self.gpa, 1);
                 const label = try self.gpa.dupe(u8, spec.label);
                 errdefer self.gpa.free(label);
                 const detail = try formatPaletteDetail(self.gpa, self.keyForAction(full_name), spec.description);
                 items.appendAssumeCapacity(.{ .label = label, .detail = detail });
-                self.palette_entries.appendAssumeCapacity(.{ .tui = spec.name });
+                self.palette_entries.appendAssumeCapacity(.{ .tui = spec.name() });
             }
 
             if (self.available) |message| {
@@ -3559,60 +3598,7 @@ pub const Tui = struct {
     }
 
     fn runUiAction(self: *Tui, name: []const u8, args: []const u8) !KeyResult {
-        const Name = enum {
-            submit,
-            submit_now,
-            newline,
-            cursor_home,
-            cursor_end,
-            cursor_left,
-            cursor_right,
-            word_left,
-            word_right,
-            delete_word_back,
-            delete_word_forward,
-            delete_to_start,
-            delete_to_end,
-            delete_forward,
-            clear_prompt,
-            quit,
-            page_up,
-            page_down,
-            scroll_bottom,
-            cycle_tools,
-            cycle_thinking,
-            set_view,
-            toggle_timestamps,
-            cycle_model,
-            cycle_level,
-            pick_model,
-            pick_thinking,
-            command_palette,
-            new_session,
-            resume_session,
-            rename_session,
-            stop_agent,
-            restart,
-            @"suspend",
-            copy_to_prompt,
-            enter_mode,
-            exit_mode,
-            exit_all_modes,
-            show_keys,
-            focus_next,
-            focus_prev,
-            focus_first,
-            focus_last,
-            toggle_focused,
-            copy_focused,
-            scroll_focused_down,
-            scroll_focused_up,
-            job_next,
-            job_prev,
-            job_open,
-            job_stop,
-        };
-        const action = std.meta.stringToEnum(Name, name) orelse return .passed;
+        const action = std.meta.stringToEnum(UiAction, name) orelse return .passed;
         // Modal dialogs block global bindings except terminal job control and
         // read-only transcript inspection needed while answering a dialog.
         if (!self.dialogs.isEmpty()) switch (action) {

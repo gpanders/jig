@@ -74,10 +74,7 @@ pub const Event = union(enum) {
     /// For the run.
     run: Run.Event,
     child_started,
-    child_ended: struct {
-        /// The subagent's reply waits as an event.
-        replied: bool,
-    },
+    child_ended,
     /// The loop interrupted the agent (`.stop` to end, `.steer` to redirect).
     interrupt: Run.Interrupt,
     /// The loop set the agent's latch and dropped its queued prompts.
@@ -170,10 +167,9 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
             assert(self.state != .ended);
             self.children += 1;
         },
-        .child_ended => |child| {
+        .child_ended => {
             assert(self.children > 0);
             self.children -= 1;
-            if (child.replied) self.events += 1;
             if (self.state != .idle) return;
             if (self.hasInput()) return self.start(out);
             if (self.children == 0 and (self.stopping or !self.has_jobs)) self.end(out);
@@ -535,21 +531,10 @@ test "an idle agent with subagents ends once the last one ends" {
         .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
         .{ .{ .hooks_ran = .end }, &.{} },
-        .{ .{ .child_ended = .{ .replied = false } }, &.{} },
-        .{ .{ .child_ended = .{ .replied = false } }, &ended },
+        .{ .child_ended, &.{} },
+        .{ .child_ended, &ended },
     });
     try testing.expectEqual(.ended, silent.state);
-
-    var replied: Agent = .{};
-    try expectSteps(&replied, &.{
-        .{ .{ .prompted = 1 }, &started },
-        .{ .{ .hooks_ran = .start }, &begun_first },
-        .{ .child_started, &.{} },
-        .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
-        .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
-        .{ .{ .hooks_ran = .end }, &.{} },
-        .{ .{ .child_ended = .{ .replied = true } }, &started },
-    });
 }
 
 test "out of memory ends the run, and the agent ends and says so" {

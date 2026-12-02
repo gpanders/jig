@@ -135,17 +135,13 @@ fn flag(state: State, index: c_int, name: [:0]const u8) bool {
     return c.lua_toboolean(state, at) != 0;
 }
 
-fn permissionsOf(mode: u16, default: Permissions) Permissions {
-    return if (@hasDecl(Permissions, "fromMode")) .fromMode(@intCast(mode)) else default;
-}
-
-fn checkMode(state: State, value_index: c_int, arg_index: c_int, default: Permissions) Permissions {
+fn checkMode(state: State, value_index: c_int, arg_index: c_int) Permissions {
     const mode = c.luaL_checkinteger(state, value_index);
     if (mode < 0 or mode > 0o7777) {
         _ = c.luaL_argerror(state, arg_index, "mode must be from 0 to 0o7777");
         unreachable;
     }
-    return permissionsOf(@intCast(mode), default);
+    return .fromMode(@intCast(mode));
 }
 
 fn luaLoadfile(state_or_null: ?State) callconv(.c) c_int {
@@ -372,7 +368,7 @@ fn fsWrite(state_or_null: ?State) callconv(.c) c_int {
     const permissions: Permissions = if (c.lua_type(state, at) <= c.LUA_TNIL)
         .default_file
     else
-        checkMode(state, at, 3, .default_file);
+        checkMode(state, at, 3);
     c.lua_settop(state, at - 1);
     const file = Dir.cwd().createFile(io, fromCwd(state, path), .{
         .truncate = !append,
@@ -565,7 +561,7 @@ fn fsTempdir(state_or_null: ?State) callconv(.c) c_int {
         host.io.random(&bytes);
         const leaf = arena.print("{s}{x}", .{ prefix, bytes }) catch outOfMemory(state);
         const path = Dir.path.join(arena, &.{ base, leaf }) catch outOfMemory(state);
-        Dir.cwd().createDir(host.io, path, permissionsOf(0o700, .default_dir)) catch |err| switch (err) {
+        Dir.cwd().createDir(host.io, path, .fromMode(0o700)) catch |err| switch (err) {
             error.PathAlreadyExists => continue,
             else => return fail(state, path, err),
         };
@@ -1241,10 +1237,8 @@ test "file helpers read, write, list, remove and return errors as values" {
         \\assert(not pcall(fs.tempdir, "../escape-"))
         \\assert(not pcall(fs.tempdir, "a/b"))
     );
-    if (@hasDecl(Permissions, "toMode")) {
-        const mode = (try t.dir.tmp.dir.statFile(testing.io, "m.txt", .{})).permissions.toMode();
-        try testing.expectEqual(0o600, mode & 0o777);
-    }
+    const mode = (try t.dir.tmp.dir.statFile(testing.io, "m.txt", .{})).permissions.toMode();
+    try testing.expectEqual(0o600, mode & 0o777);
 
     t.host.read_limit = 4;
     try t.loadClean(

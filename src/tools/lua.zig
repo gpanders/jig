@@ -11,7 +11,6 @@ const Allocator = std.mem.Allocator;
 
 pub const default_memory_limit: usize = 64 * 1024 * 1024;
 pub const default_hook_instructions: c_int = 1_000;
-pub const default_timeout_ms: i64 = 120 * std.time.ms_per_s;
 pub const default_max_calls: u32 = 200;
 const max_table_depth: usize = 4;
 const max_nesting: u8 = 4;

@@ -602,30 +602,6 @@ fn spaces(arena: Allocator, count: usize) Allocator.Error![]const u8 {
     return buf;
 }
 
-/// Appends `text` to `out` as lines behind a muted prefix with their
-/// numbers from `first`, right-aligned to the widest number.
-pub fn appendNumberedLines(
-    arena: Allocator,
-    out: *std.ArrayList(Span),
-    text: []const u8,
-    first: usize,
-) Allocator.Error!void {
-    const count = std.mem.countScalar(u8, text, '\n') + @intFromBool(text.len > 0 and text[text.len - 1] != '\n');
-    const width = std.fmt.count("{d}", .{first +| count -| 1});
-    try out.ensureUnusedCapacity(arena, 2 * count);
-    var rest = text;
-    var number = first;
-    while (rest.len > 0) : (number += 1) {
-        const end = if (std.mem.findScalar(u8, rest, '\n')) |newline| newline + 1 else rest.len;
-        out.appendAssumeCapacity(.{
-            .text = try arena.print("{d: >[1]}  ", .{ number, width }),
-            .style = .{ .role = .muted, .prefix = true },
-        });
-        out.appendAssumeCapacity(.{ .text = rest[0..end] });
-        rest = rest[end..];
-    }
-}
-
 /// For each line, the line it pairs with: in a run of removed lines that
 /// the same count of added lines follows, each removed line and the added
 /// line at its place.

@@ -571,15 +571,6 @@ pub fn filterBody(
     return parts.toOwnedSlice(gpa);
 }
 
-/// Joins the plain text across all parts of `body` (for tests and plain views).
-pub fn bodyPlain(arena: std.mem.Allocator, body: Body) std.mem.Allocator.Error![]const u8 {
-    var out: std.ArrayList(u8) = .empty;
-    for (body) |part| {
-        if (part.bundle.plain()) |t| try out.appendSlice(arena, t);
-    }
-    return out.items;
-}
-
 /// Normalizes UTF-8 and line endings (CR / CRLF -> LF) into `gpa`.
 pub fn normalizeText(gpa: std.mem.Allocator, raw: []const u8) std.mem.Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;

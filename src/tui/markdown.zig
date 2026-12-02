@@ -3,6 +3,7 @@
 //! as plain text so no content is dropped.
 
 const std = @import("std");
+const builtin = @import("builtin");
 const source = @import("source.zig");
 const trace = @import("../trace.zig");
 
@@ -1433,6 +1434,7 @@ fn unescape(arena: Allocator, text: []const u8) Allocator.Error![]const u8 {
 /// The blocks as HTML, in the form of the CommonMark reference renderer.
 /// Tests compare it with the examples of the spec.
 pub fn toHtml(arena: Allocator, blocks: []const Block) Allocator.Error![]const u8 {
+    comptime std.debug.assert(builtin.is_test);
     var out: std.ArrayList(u8) = .empty;
     try htmlBlocks(arena, &out, blocks, false);
     return out.items;
