@@ -1458,7 +1458,7 @@ $("title-input").addEventListener("blur", closeTitleInput);
 
 $("restart").onclick = () => {
   $("settings").hidden = true;
-  request("restart", undefined, (result, error) => !error && attach());
+  request("restart");
 };
 
 applyLook();

@@ -8,7 +8,7 @@ A reference UI for jig in a browser. It uses only the protocol, so it shows wher
 mise run web -- --model fake --no-session
 ```
 
-`serve.py` starts `jig serve --stdio` with the arguments after `--` and prints a URL with a token. Open the URL. The server listens only on `127.0.0.1`.
+`serve.py` starts `jig serve --stdio` with the arguments after `--` and prints a URL with a token. Open the URL. The server listens only on `127.0.0.1`. The core runs until the proxy exits and the last browser tab closes.
 
 To attach to an already running core instead of starting a new one:
 
@@ -34,8 +34,8 @@ The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow` and `$ 
 - The browser reads core messages from `/events` as server-sent events.
 - The browser sends each request as a POST to `/rpc`.
 - The browser reads saved and live sessions from `/sessions`.
-- In stdio mode, one browser connection is the UI at a time. A new connection replaces the old one, the proxy detaches a UI whose connection closes, and the proxy rewrites request IDs so different page loads do not collide.
-- In `--socket` and `--session` mode, each browser connection opens its own Unix socket to the core without replacing other tabs or rewriting request IDs.
+- Each browser tab is a separate UI on the core's socket, so several tabs can be open at once.
+- When the core restarts, each tab reconnects and attaches to the new core.
 - In the prompt box, press `Enter` to send, `Shift+Enter` for a newline, and `Alt+Enter` to interrupt an active run and send immediately.
 - `/events`, `/rpc`, and `/sessions` need the token. All requests need a `Host` of `127.0.0.1` or `localhost`. Without these checks, any web page could send prompts to the agent.
 

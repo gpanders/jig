@@ -178,23 +178,40 @@ class ServeTest(unittest.TestCase):
         client.next_id = 40
         self.assertEqual(40, client.attach()["id"])
 
-    def test_a_new_client_takes_the_place_of_the_old_one(self):
+    def test_two_clients_are_two_uis_on_the_core(self):
         first = self.proxy.connect()
         self.addCleanup(first.close)
-        self.assertIn("result", first.attach())
+        root = first.attach()["result"]["session"].get("id", "")
         second = self.proxy.connect()
         self.addCleanup(second.close)
-        self.assertIn("result", second.attach())
-        while first.event()[0] != "eof":
-            pass
+        self.assertEqual(root, second.attach()["result"]["session"].get("id", ""))
+        self.assertIsNone(first.call("submit", {"agent": root, "text": "ping"})["result"])
+        for client in (first, second):
+            reply = client.until(lambda message: message.get("method") == "text_delta")
+            self.assertEqual("pong", reply["params"])
 
-    def test_a_stale_client_cannot_send(self):
-        first = self.proxy.connect()
-        self.addCleanup(first.close)
-        second = self.proxy.connect()
-        self.addCleanup(second.close)
+    def test_clients_reconnect_after_a_restart(self):
+        client = self.proxy.connect()
+        self.addCleanup(client.close)
+        client.attach()
+        client.send("restart")
+        event = None
+        while event not in ("end", "eof"):
+            event, _ = client.event()
+        self.assertEqual("eof", event)
+        again = self.proxy.connect()
+        self.addCleanup(again.close)
+        root = again.attach()["result"]["session"].get("id", "")
+        self.assertIsNone(again.call("submit", {"agent": root, "text": "ping"})["result"])
+        reply = again.until(lambda message: message.get("method") == "text_delta")
+        self.assertEqual("pong", reply["params"])
+
+    def test_an_unknown_client_cannot_send(self):
+        client = self.proxy.connect()
+        self.addCleanup(client.close)
+        client.client = "unknown"
         with self.assertRaises(urllib.error.HTTPError) as caught:
-            first.send("submit", {"agent": "", "text": "ping"})
+            client.send("submit", {"agent": "", "text": "ping"})
         self.assertEqual(409, caught.exception.code)
 
     def test_the_proxy_ends_with_the_core(self):

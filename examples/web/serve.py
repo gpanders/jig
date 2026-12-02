@@ -54,96 +54,83 @@ def vendor_file(path):
     return full, kind
 
 
-class Client:
-    def __init__(self, token):
-        self.token = token
-        self.queue = queue.Queue()
-        self.attached = False
-        # Core messages reach a client only after its first attach result,
-        # so a client never gets messages meant for the UI before it.
-        self.live = False
+class SpawnedCore:
+    """A core that the proxy starts. The proxy keeps its standard input open,
+    so the core runs while the proxy runs or a UI is connected."""
 
-    def put(self, event, data):
-        self.queue.put((event, data))
-
-
-class Bridge:
     def __init__(self, argv):
-        self.core = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         self.lock = threading.Lock()
-        self.client = None
         self.next_id = 1
-        # Core request ID to (client, the client's ID, method).
-        self.routes = {}
+        self.waiting = {}
         self.ended = threading.Event()
+        threading.Thread(target=self._read, daemon=True).start()
 
-    def connect(self):
-        client = Client(secrets.token_hex(8))
-        with self.lock:
-            old, self.client = self.client, client
-        if old:
-            self.drop(old)
-        return client
-
-    def disconnect(self, client):
-        with self.lock:
-            if self.client is not client:
-                return
-            self.client = None
-        self.drop(client)
-
-    def drop(self, client):
-        client.put("close", None)
-        if client.attached:
-            self.write({"method": "detach"}, None, None)
-
-    def send(self, token, request):
-        with self.lock:
-            client = self.client
-        if client is None or client.token != token:
-            return False
-        self.write(request, client, request.get("id"))
-        return True
-
-    def write(self, request, client, client_id):
-        with self.lock:
-            core_id = self.next_id
-            self.next_id += 1
-            self.routes[core_id] = (client, client_id, request.get("method"))
-            line = json.dumps({**request, "id": core_id}) + "\n"
+    def _read(self):
+        for raw in self.process.stdout:
             try:
-                self.core.stdin.write(line.encode())
-                self.core.stdin.flush()
-            except (BrokenPipeError, ValueError):
-                pass
-
-    def read(self):
-        for raw in self.core.stdout:
-            line = raw.decode().rstrip("\n")
-            message = json.loads(line)
-            if "method" in message:
-                with self.lock:
-                    client = self.client
-                if client and client.live:
-                    client.put("message", line)
+                message = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(message, dict) or "method" in message:
                 continue
             with self.lock:
-                client, client_id, method = self.routes.pop(message["id"], (None, None, None))
-            if client is None:
-                continue
-            if "result" in message:
-                if method == "attach":
-                    client.attached = client.live = True
-                elif method in ("detach", "restart", "stop"):
-                    client.attached = False
-            message["id"] = client_id
-            client.put("message", json.dumps(message))
-        with self.lock:
-            client = self.client
-        if client:
-            client.put("end", "{}")
-            client.put("close", None)
+                slot = self.waiting.pop(message.get("id"), None)
+            if slot:
+                slot[1] = message
+                slot[0].set()
         self.ended.set()
+        with self.lock:
+            slots, self.waiting = list(self.waiting.values()), {}
+        for slot in slots:
+            slot[0].set()
+
+    def status(self, timeout):
+        slot = [threading.Event(), None]
+        with self.lock:
+            id = self.next_id
+            self.next_id += 1
+            self.waiting[id] = slot
+        try:
+            self.process.stdin.write((json.dumps({"id": id, "method": "status"}) + "\n").encode())
+            self.process.stdin.flush()
+        except (BrokenPipeError, ValueError):
+            return None
+        slot[0].wait(timeout)
+        with self.lock:
+            self.waiting.pop(id, None)
+        result = (slot[1] or {}).get("result")
+        return result if isinstance(result, dict) else None
+
+    def socket_path(self, timeout=10.0):
+        """The path of the core's socket once it accepts connections."""
+        deadline = time.monotonic() + timeout
+        while not self.ended.is_set() and time.monotonic() < deadline:
+            info = self.status(timeout=1.0)
+            if info and info.get("id"):
+                path = os.path.join(_runtime_parent(), info["id"], "sock")
+                if _socket_accepts(path):
+                    return path
+            self.ended.wait(0.05)
+        raise OSError("the core's socket is not available")
+
+    def settle(self):
+        """After a socket closes: "end" once the core ended, or "restart"
+        once a new core accepts connections."""
+        try:
+            self.socket_path()
+            return "restart"
+        except OSError:
+            return "end"
+
+    def close(self):
+        if self.process.poll() is None:
+            self.process.stdin.close()
+            try:
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.process.terminate()
+        return self.process.wait()
 
 
 class SocketClient:
@@ -175,8 +162,13 @@ class SocketClient:
 
 
 class SocketBridge:
-    def __init__(self, sock_path, disconnect_grace=2.0):
-        self.sock_path = sock_path
+    """Serves each browser connection as a separate UI on the core's socket.
+    `locate` returns the socket's path. `settle` says what a closed socket
+    means: "end" when the core ended, "restart" when a new core listens."""
+
+    def __init__(self, locate, settle, disconnect_grace=2.0):
+        self.locate = locate
+        self.settle = settle
         self.disconnect_grace = disconnect_grace
         self.lock = threading.Lock()
         self.clients = {}
@@ -185,12 +177,10 @@ class SocketBridge:
         self.core_gone = threading.Event()
 
     def connect(self):
-        with self.lock:
-            if self.stopping.is_set():
-                raise OSError("bridge is stopping")
+        path = self.locate()
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            sock.connect(self.sock_path)
+            sock.connect(path)
         except OSError:
             sock.close()
             raise
@@ -250,10 +240,18 @@ class SocketBridge:
         with self.lock:
             expected = client.closed or self.stopping.is_set()
         if not expected:
-            client.put("end", "{}")
+            # After a restart the browser reconnects and attaches to the new core.
+            if self.settle() == "end":
+                client.put("end", "{}")
+                if not self._accepts():
+                    self.core_gone.set()
             client.put("close", None)
-            if not _socket_accepts(self.sock_path):
-                self.core_gone.set()
+
+    def _accepts(self):
+        try:
+            return _socket_accepts(self.locate())
+        except OSError:
+            return False
 
     def close_all(self):
         self.stopping.set()
@@ -271,9 +269,13 @@ class SocketBridge:
             client.close_socket()
 
     def _core_alive_fast(self):
-        if not os.path.exists(self.sock_path):
+        try:
+            path = self.locate()
+        except OSError:
             return False
-        pid_path = os.path.join(os.path.dirname(self.sock_path), "pid")
+        if not os.path.exists(path):
+            return False
+        pid_path = os.path.join(os.path.dirname(path), "pid")
         try:
             with open(pid_path, "r", encoding="utf-8") as f:
                 pid = int(f.read().strip())
@@ -282,7 +284,7 @@ class SocketBridge:
                 return True
         except (OSError, ValueError):
             pass
-        return _socket_accepts(self.sock_path)
+        return _socket_accepts(path)
 
     def watch(self, shutdown_fn):
         while not self.stopping.is_set():
@@ -365,7 +367,7 @@ def handler(bridge, token, port):
             if not isinstance(request, dict) or "method" not in request:
                 return self.reply(400, b"not a request\n")
             if not bridge.send(query.get("client", [""])[0], request):
-                return self.reply(409, b"another client is connected\n")
+                return self.reply(409, b"unknown client\n")
             self.reply(204, b"")
 
         def events(self):
@@ -378,6 +380,7 @@ def handler(bridge, token, port):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.close_connection = True
+            self.wfile.write(b"retry: 500\n\n")
             client.put("hello", json.dumps({"client": client.token}))
             try:
                 while True:
@@ -451,6 +454,8 @@ def main():
     sock_path = _resolve_socket_arg(args.socket, args.session)
     if sock_path and args.core_args:
         sys.exit("serve.py: core arguments cannot be used with --socket or --session")
+    if args.background and not sock_path:
+        sys.exit("serve.py: --background requires --socket or --session")
     if sock_path and not _socket_accepts(sock_path):
         sys.exit(f"serve.py: cannot connect to core socket {sock_path}")
 
@@ -459,52 +464,43 @@ def main():
     port = server.server_address[1]
     server.daemon_threads = True
 
-    if sock_path:
-        bridge = SocketBridge(sock_path)
-        server.RequestHandlerClass = handler(bridge, token, port)
-        print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
-        if args.background:
-            _daemonize()
-        signal.signal(signal.SIGTERM, lambda *_: bridge.core_gone.set())
-        threading.Thread(target=bridge.watch, args=(server.shutdown,), daemon=True).start()
-        try:
-            server.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            bridge.close_all()
-            server.server_close()
-        return
-
     if args.background:
-        sys.exit("--background requires --socket or --session")
+        print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
+        _daemonize()
 
-    bridge = Bridge([args.jig, "serve", "--stdio", *args.core_args])
+    core = None
+    if sock_path:
+        bridge = SocketBridge(lambda: sock_path, lambda: "end")
+    else:
+        core = SpawnedCore([args.jig, "serve", "--stdio", *args.core_args])
+        try:
+            core.socket_path()
+        except OSError as err:
+            core.close()
+            sys.exit(f"serve.py: {err}")
+        bridge = SocketBridge(core.socket_path, core.settle)
     server.RequestHandlerClass = handler(bridge, token, port)
-    stop_event = threading.Event()
-    signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
+    if not args.background:
+        print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
+    stop = core.ended if core else bridge.core_gone
+    signal.signal(signal.SIGTERM, lambda *_: stop.set())
+    if core:
+        def watch():
+            core.ended.wait()
+            server.shutdown()
 
-    def stop_watcher():
-        stop_event.wait()
-        server.shutdown()
-
-    def read():
-        bridge.read()
-        stop_event.set()
-
-    threading.Thread(target=stop_watcher, daemon=True).start()
-    threading.Thread(target=read, daemon=True).start()
-    print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
+        threading.Thread(target=watch, daemon=True).start()
+    else:
+        threading.Thread(target=bridge.watch, args=(server.shutdown,), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        bridge.close_all()
         server.server_close()
-        if bridge.core.poll() is None:
-            bridge.core.stdin.close()
-            bridge.core.terminate()
-        sys.exit(bridge.core.wait())
+    if core:
+        sys.exit(core.close())
 
 
 def default_jig():
