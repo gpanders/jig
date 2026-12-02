@@ -13,6 +13,7 @@ const Prompt = @import("../registry.zig").Prompt;
 const Ui = @import("../registry.zig").Ui;
 const system_prompt = @import("../prompt.zig");
 const Latch = @import("../Latch.zig");
+const Pending = @import("../pending.zig").Pending;
 const sandbox = @import("../sandbox.zig");
 const Sandbox = sandbox.Sandbox;
 const http = @import("../providers/http.zig");
@@ -133,8 +134,7 @@ pub const Core = struct {
     caller: ?actions.Caller,
     next_dialog: std.atomic.Value(u32) = .init(1),
     /// Pending `confirm` dialogs keyed by id.
-    confirms: std.AutoHashMapUnmanaged(u32, *Reply) = .empty,
-    confirms_lock: std.Io.Mutex = .init,
+    confirms: Pending(u32, dialogs.Answer) = .{},
     loop_task: ?std.Io.Future(void) = null,
     loop_running: std.atomic.Value(bool) = .init(false),
 
@@ -1588,49 +1588,20 @@ pub const Core = struct {
 
     fn ask(self: *Core, body: dialogs.Body, ends: []const *const Latch) dialogs.Answer {
         const id = self.next_dialog.fetchAdd(1, .monotonic);
-        var reply: Reply = .{};
-        {
-            self.confirms_lock.lockUncancelable(self.io);
-            defer self.confirms_lock.unlock(self.io);
-            self.confirms.put(self.gpa, id, &reply) catch return .cancel;
-        }
-        // The answer of a dialog that no one waits for any more is dropped.
-        defer {
-            self.confirms_lock.lockUncancelable(self.io);
-            defer self.confirms_lock.unlock(self.io);
-            _ = self.confirms.remove(id);
-        }
-        var listeners: [max_confirm_ends]Latch.Listener = undefined;
-        std.debug.assert(ends.len <= listeners.len);
-        for (ends, listeners[0..ends.len]) |latch, *listener| {
-            listener.* = .{ .event = &reply.done };
-            latch.listen(self.io, listener);
-        }
-        defer for (ends, listeners[0..ends.len]) |latch, *listener| latch.unlisten(self.io, listener);
+        var waiter: Pending(u32, dialogs.Answer).Waiter = .{};
+        self.confirms.put(self.gpa, self.io, id, &waiter) catch return .cancel;
+        defer _ = self.confirms.remove(self.io, id, &waiter);
         const dialog: dialogs.Dialog = .{ .id = id, .body = body };
         self.openDialogAs(id, dialog, .{ .ctx = self, .deliver = confirmReply }) catch return .cancel;
-        const canceled = if (reply.done.wait(self.io)) false else |err| switch (err) {
-            error.Canceled => true,
-        };
+        const result = self.confirms.wait(self.io, id, &waiter, ends);
         // An end overrides a concurrent answer.
-        const ended = for (ends) |latch| {
-            if (latch.isSet()) break true;
-        } else false;
-        if (canceled or ended) {
-            if (canceled) self.io.recancel();
+        if (result.canceled or result.ended) {
+            if (result.canceled) self.io.recancel();
             self.closeDialog(id);
             return .cancel;
         }
-        return reply.answer;
+        return result.value orelse .cancel;
     }
-
-    /// How many latches can end one `confirm`.
-    const max_confirm_ends = 4;
-
-    const Reply = struct {
-        answer: dialogs.Answer = .cancel,
-        done: std.Io.Event = .unset,
-    };
 
     pub fn confirmReply(ctx: *anyopaque, reply: dialogs.Reply, ended: dialogs.Ended) error{OutOfMemory}!void {
         const self: *Core = @ptrCast(@alignCast(ctx));
@@ -1639,11 +1610,7 @@ pub const Core = struct {
             .confirm, .select => reply.answer,
             .input, .cancel => .cancel,
         };
-        self.confirms_lock.lockUncancelable(self.io);
-        defer self.confirms_lock.unlock(self.io);
-        const waiter = self.confirms.get(reply.id) orelse return;
-        waiter.answer = answer;
-        waiter.done.set(self.io);
+        _ = self.confirms.complete(self.io, reply.id, answer);
     }
 
     /// Tells the loop that the function of an action ended.

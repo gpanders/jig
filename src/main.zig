@@ -3188,6 +3188,7 @@ test "sessionId returns empty until the session file exists on disk" {
 
 test {
     _ = @import("Latch.zig");
+    _ = @import("pending.zig");
     _ = @import("log.zig");
     _ = @import("library.zig");
     _ = @import("tui/spinner.zig");

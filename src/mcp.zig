@@ -14,6 +14,7 @@ const registry = @import("registry.zig");
 const sse = @import("providers/sse.zig");
 const helpers = @import("testing.zig");
 const Latch = @import("Latch.zig");
+const Pending = @import("pending.zig").Pending;
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -240,13 +241,6 @@ const StoredToken = struct {
     }
 };
 
-const StdioPending = struct {
-    done: Io.Event = .unset,
-    raw_json: ?[]u8 = null,
-    failed: bool = false,
-    answered: bool = false,
-};
-
 const StdioClient = struct {
     owner: *Servers,
     name: []const u8,
@@ -263,7 +257,7 @@ const StdioClient = struct {
     consecutive_failures: u32 = 0,
     child: ?std.process.Child = null,
     stdin: ?Io.File = null,
-    pending: std.AutoHashMapUnmanaged(u64, *StdioPending) = .empty,
+    pending: Pending(u64, ?[]u8) = .{},
     stderr_tail: [max_stderr_tail]u8 = undefined,
     stderr_len: usize = 0,
     tasks: Io.Group = .init,
@@ -417,49 +411,27 @@ const StdioClient = struct {
         diagnostics: *Diagnostics,
     ) !std.json.Value {
         const io = self.owner.io;
-        var wait: StdioPending = .{};
+        var waiter: Pending(u64, ?[]u8).Waiter = .{};
         {
             self.state_lock.lockUncancelable(io);
             defer self.state_lock.unlock(io);
             if (!self.running or self.closed) return failHttp(diagnostics, "stdio server disconnected", .{});
-            try self.pending.put(self.owner.gpa, id, &wait);
+            try self.pending.put(self.owner.gpa, io, id, &waiter);
         }
-        var answered = false;
-        var failed = false;
-        var raw_json: ?[]u8 = null;
-        defer if (raw_json) |buf| self.owner.gpa.free(buf);
-        const write_ok = blk: {
-            defer {
-                self.state_lock.lockUncancelable(io);
-                defer self.state_lock.unlock(io);
-                _ = self.pending.remove(id);
-                answered = wait.answered;
-                failed = wait.failed;
-                raw_json = wait.raw_json;
-                wait.raw_json = null;
-            }
-            self.writeLine(body) catch break :blk false;
-            if (abort) |latch| {
-                var on_abort: Latch.Listener = .{ .event = &wait.done };
-                latch.listen(io, &on_abort);
-                defer latch.unlisten(io, &on_abort);
-                // ziglint-ignore: Z026
-                wait.done.wait(io) catch {};
-            } else {
-                // ziglint-ignore: Z026
-                wait.done.wait(io) catch {};
-            }
-            break :blk true;
+        defer if (self.pending.remove(io, id, &waiter)) |maybe_raw| {
+            if (maybe_raw) |buf| self.owner.gpa.free(buf);
         };
-        if (!write_ok) return failHttp(diagnostics, "stdio server disconnected", .{});
-        if (!answered) {
+        self.writeLine(body) catch return failHttp(diagnostics, "stdio server disconnected", .{});
+
+        const ends: []const *const Latch = if (abort) |latch| &.{latch} else &.{};
+        const result = self.pending.wait(io, id, &waiter, ends);
+        const maybe_raw = result.value orelse {
             self.sendCancel(arena, id);
             return error.Aborted;
-        }
-        if (failed or raw_json == null) {
-            return failHttp(diagnostics, "stdio server disconnected", .{});
-        }
-        return std.json.parseFromSliceLeaky(std.json.Value, arena, raw_json.?, .{}) catch |err| switch (err) {
+        };
+        const raw = maybe_raw orelse return failHttp(diagnostics, "stdio server disconnected", .{});
+        defer self.owner.gpa.free(raw);
+        return std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return failHttp(diagnostics, "stdio server sent invalid JSON", .{}),
         };
@@ -537,17 +509,10 @@ const StdioClient = struct {
             else => return,
         };
         const io = self.owner.io;
-        self.state_lock.lockUncancelable(io);
-        defer self.state_lock.unlock(io);
-        const entry = self.pending.fetchRemove(id) orelse return;
-        const waiter = entry.value;
-        waiter.answered = true;
-        waiter.raw_json = self.owner.gpa.dupe(u8, trimmed) catch {
-            waiter.failed = true;
-            waiter.done.set(io);
-            return;
-        };
-        waiter.done.set(io);
+        const copy: ?[]u8 = self.owner.gpa.dupe(u8, trimmed) catch null;
+        if (!self.pending.complete(io, id, copy)) {
+            if (copy) |buf| self.owner.gpa.free(buf);
+        }
     }
 
     fn sendReplyLine(self: *StdioClient, line: []u8) void {
@@ -603,13 +568,7 @@ const StdioClient = struct {
 
     fn failPendingLocked(self: *StdioClient) void {
         self.running = false;
-        var it = self.pending.valueIterator();
-        while (it.next()) |waiter| {
-            waiter.*.failed = true;
-            waiter.*.answered = true;
-            waiter.*.done.set(self.owner.io);
-        }
-        self.pending.clearRetainingCapacity();
+        self.pending.completeAll(self.owner.io, null);
     }
 
     fn markDisconnected(self: *StdioClient) void {
