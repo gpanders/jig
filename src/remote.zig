@@ -853,6 +853,12 @@ test "a second client reaches the core through its socket and gets the transcrip
     var client: ClientEnd = .{ .gpa = testing.allocator, .io = io, .out = &writer.interface };
     defer client.deinit();
     var pumping = try io.concurrent(ClientEnd.pump, .{ &client, &reader.interface, watcher.sink() });
+    var stopped = false;
+    defer if (!stopped) {
+        socket.stop();
+        // ziglint-ignore: Z026
+        pumping.await(io) catch {};
+    };
     const subscribe: Request.Method = .{ .subscribe = try testing.allocator.dupe(u8, root) };
     try testing.expect(client.sink().send(.{ .id = 7, .method = subscribe }));
     try watcher.waitFor(.replay_end, 1);
@@ -862,6 +868,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     } } }));
     try watcher.waitForRunEnds(1);
     socket.stop();
+    stopped = true;
     try pumping.await(io);
 
     try testing.expectEqual(1, watcher.count(.prompt_start));

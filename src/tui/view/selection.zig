@@ -850,13 +850,17 @@ test "a selection of all of rendered markdown copies all of its source" {
         @embedFile("../testdata/commonmark/spec.json"),
         .{ .ignore_unknown_fields = true },
     );
+    var iter_arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer iter_arena_state.deinit();
     var failed: usize = 0;
     for (examples) |example| {
+        defer _ = iter_arena_state.reset(.retain_capacity);
+        const iter_arena = iter_arena_state.allocator();
         var drawn: Drawn = undefined;
-        try drawn.init(arena, try markdownWidget(arena, example.markdown), 60, 80);
+        try drawn.init(iter_arena, try markdownWidget(iter_arena, example.markdown), 60, 80);
         defer drawn.deinit();
         const copied = try drawn.frame.text(
-            arena,
+            iter_arena,
             .{ .anchor = .{ .row = 0, .col = 0 }, .head = .{ .row = 59, .col = 79 } },
             .source,
         );

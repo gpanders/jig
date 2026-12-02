@@ -4,6 +4,7 @@
 const std = @import("std");
 const content = @import("ui/content.zig");
 const FileCache = @import("FileCache.zig");
+const helpers = @import("testing.zig");
 const resources = @import("resources.zig");
 
 const Allocator = std.mem.Allocator;
@@ -93,14 +94,16 @@ const testing = std.testing;
 const context = @This();
 
 const Tree = struct {
-    tmp: testing.TmpDir,
+    tmp: helpers.TempDir,
     arena_state: std.heap.ArenaAllocator,
     root: []const u8,
     cache: FileCache,
 
     fn init(self: *Tree) !void {
-        self.tmp = testing.tmpDir(.{});
+        self.tmp = try helpers.TempDir.init();
+        errdefer self.tmp.cleanup();
         self.arena_state = .init(testing.allocator);
+        errdefer self.arena_state.deinit();
         self.cache = .{ .gpa = testing.allocator };
         var buffer: [std.fs.max_path_bytes]u8 = undefined;
         self.root = try self.arena_state.allocator().dupe(
@@ -192,8 +195,8 @@ test "a context file is UTF-8 text, also when it holds other bytes or is cut ins
 
     large[max_bytes - 1] = 'x';
     large[max_bytes] = 0x80;
-    try tree.write("config/sub/AGENTS.md", large);
-    const stray = try tree.find("config", "config/sub", &.{"AGENTS.md"});
+    try tree.write("config/sub2/AGENTS.md", large);
+    const stray = try tree.find("config", "config/sub2", &.{"AGENTS.md"});
     try testing.expectEqual(max_bytes, stray[stray.len - 1].text.len);
 }
 

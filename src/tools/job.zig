@@ -1474,6 +1474,7 @@ test "allowed, always, and never background modes control schema and execution" 
 
     // background = true returns immediately with a job number; job tool reads result.
     stub.gate.reset();
+    defer stub.gate.set(testing.io);
     const started = reg.call(ctx, arena, "slow", "{\"x\":\"bg\",\"background\":true}");
     try testing.expect(!started.is_error);
     try testing.expect(std.mem.find(u8, started.text, "job 1") != null);

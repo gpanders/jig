@@ -3397,10 +3397,13 @@ test "a worker counts as working until it tells that it ended" {
     var workers: Workers = .{};
     var done: std.Io.Event = .unset;
     try workers.start(testing.io, work, .{&done});
+    var awaited = false;
+    defer if (!awaited) workers.await(testing.io);
     try testing.expect(!workers.idle());
     try done.wait(testing.io);
     try testing.expect(!workers.idle());
     workers.ended();
     try testing.expect(workers.idle());
     workers.await(testing.io);
+    awaited = true;
 }

@@ -1276,6 +1276,7 @@ const FakeOAuthServer = struct {
     last_resource: []u8 = &.{},
     refresh_count: u32 = 0,
     base_buf: [64]u8 = undefined,
+    base_len: usize = 0,
 
     fn start(self: *FakeOAuthServer) !void {
         const address: Io.net.IpAddress = try .parse("127.0.0.1", 0);
@@ -1286,6 +1287,12 @@ const FakeOAuthServer = struct {
             },
             .task = undefined,
         };
+        const formatted = std.mem.print(
+            &self.base_buf,
+            "http://127.0.0.1:{d}",
+            .{self.server.socket.address.getPort()},
+        ) catch unreachable;
+        self.base_len = formatted.len;
         self.task = try testing.io.concurrent(serve, .{self});
     }
 
@@ -1300,12 +1307,8 @@ const FakeOAuthServer = struct {
         self.* = undefined;
     }
 
-    fn baseUrl(self: *FakeOAuthServer) []const u8 {
-        return std.mem.print(
-            &self.base_buf,
-            "http://127.0.0.1:{d}",
-            .{self.server.socket.address.getPort()},
-        ) catch unreachable;
+    fn baseUrl(self: *const FakeOAuthServer) []const u8 {
+        return self.base_buf[0..self.base_len];
     }
 
     fn serve(self: *FakeOAuthServer) void {

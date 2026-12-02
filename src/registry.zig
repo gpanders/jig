@@ -713,7 +713,7 @@ fn shout(tool: *const Tool, ctx: tools.Context, arena: Allocator, args_json: []c
     return tools.plainResult(arena, arena.print("{s}!{s}", .{ tool.name, args_json }) catch "", false);
 }
 
-test "the built-in registry has the six tools and runs them" {
+test "the built-in registry has all built-in tools and runs them" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const path = try dir.write("a.txt", "hello\n");

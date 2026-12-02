@@ -1315,7 +1315,7 @@ test "http.Client sets TCP keepalive and outbound retransmit timeout on connecti
             defer conn.close(io_arg);
             var r_buf: [512]u8 = undefined;
             var sr = conn.reader(io_arg, &r_buf);
-            _ = try sr.interface.discardDelimiterInclusive('\n');
+            while ((try sr.interface.takeDelimiter('\n')).?.len > 1) {}
             var w_buf: [256]u8 = undefined;
             var sw = conn.writer(io_arg, &w_buf);
             try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
@@ -1371,7 +1371,7 @@ test "http.Client evicts server-closed idle connection before reuse" {
                 accepted.* += 1;
                 var r_buf: [512]u8 = undefined;
                 var sr = conn.reader(io_arg, &r_buf);
-                _ = try sr.interface.discardDelimiterInclusive('\n');
+                while ((try sr.interface.takeDelimiter('\n')).?.len > 1) {}
                 var w_buf: [256]u8 = undefined;
                 var sw = conn.writer(io_arg, &w_buf);
                 try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
@@ -1385,7 +1385,7 @@ test "http.Client evicts server-closed idle connection before reuse" {
                 accepted.* += 1;
                 var r_buf: [512]u8 = undefined;
                 var sr = conn.reader(io_arg, &r_buf);
-                _ = try sr.interface.discardDelimiterInclusive('\n');
+                while ((try sr.interface.takeDelimiter('\n')).?.len > 1) {}
                 var w_buf: [256]u8 = undefined;
                 var sw = conn.writer(io_arg, &w_buf);
                 try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
@@ -1418,11 +1418,9 @@ test "http.Client evicts server-closed idle connection before reuse" {
     try first_closed.wait(io);
     // Wait until the loopback FIN arrives in the client socket buffer.
     const pooled: *Connection = @alignCast(@fieldParentPtr("pool_node", client.free.last.?));
-    const fd = pooled.stream_reader.stream.socket.handle;
     const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(2));
     while (Io.Clock.awake.now(io).compare(.lt, deadline)) {
-        var byte: [1]u8 = undefined;
-        if (std.c.recv(fd, &byte, 1, std.c.MSG.PEEK | std.c.MSG.DONTWAIT) == 0) break;
+        if (probeConnection(pooled) != .alive) break;
         try Io.sleep(io, .fromMilliseconds(1), .awake);
     }
 
@@ -1436,8 +1434,8 @@ test "http.Client evicts server-closed idle connection before reuse" {
         defer testing.allocator.free(body);
         try testing.expectEqualStrings("two", body);
     }
-    try testing.expectEqual(@as(u32, 2), accepted);
     try task.await(io);
+    try testing.expectEqual(@as(u32, 2), accepted);
 }
 
 test "http.Client evicts pooled TLS connection after server sends close_notify" {
@@ -1562,9 +1560,9 @@ test "http.Client evicts pooled TLS connection after server sends close_notify" 
         defer testing.allocator.free(body);
         try testing.expectEqualStrings("two", body);
     }
-    try testing.expectEqual(@as(u32, 2), accepted);
     done.set(io);
     try task.await(io);
+    try testing.expectEqual(@as(u32, 2), accepted);
 }
 
 test "http.Client evicts pooled TLS connection after delayed close_notify in kernel socket" {
@@ -1609,31 +1607,31 @@ test "http.Client evicts pooled TLS connection after delayed close_notify in ker
                 try send_close.wait(io_arg);
                 try srv.closeNotify(&sw.interface);
                 notified.set(io_arg);
-                try done.wait(io_arg);
-            }
-            {
-                var conn2 = try l.accept(io_arg);
-                defer conn2.close(io_arg);
-                accepted.* += 1;
-                var r_buf: [4096]u8 = undefined;
-                var w_buf: [4096]u8 = undefined;
-                var sr = conn2.reader(io_arg, &r_buf);
-                var sw = conn2.writer(io_arg, &w_buf);
-                var rx: [tls.bio_buffer_len]u8 = undefined;
-                var tx: [tls.bio_buffer_len]u8 = undefined;
-                var srv: tls.TestServer = undefined;
-                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem, &rx, &tx);
-                defer srv.deinit();
-                try srv.accept(&sr.interface, &sw.interface);
-                var req_buf: [512]u8 = undefined;
-                var got: usize = 0;
-                while (std.mem.find(u8, req_buf[0..got], "\r\n\r\n") == null) {
-                    const n = try srv.readSome(&sr.interface, &sw.interface, req_buf[got..]);
-                    if (n == 0) break;
-                    got += n;
+                {
+                    var conn2 = try l.accept(io_arg);
+                    defer conn2.close(io_arg);
+                    accepted.* += 1;
+                    var r_buf2: [4096]u8 = undefined;
+                    var w_buf2: [4096]u8 = undefined;
+                    var sr2 = conn2.reader(io_arg, &r_buf2);
+                    var sw2 = conn2.writer(io_arg, &w_buf2);
+                    var rx2: [tls.bio_buffer_len]u8 = undefined;
+                    var tx2: [tls.bio_buffer_len]u8 = undefined;
+                    var srv2: tls.TestServer = undefined;
+                    try srv2.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem, &rx2, &tx2);
+                    defer srv2.deinit();
+                    try srv2.accept(&sr2.interface, &sw2.interface);
+                    var req_buf2: [512]u8 = undefined;
+                    var got2: usize = 0;
+                    while (std.mem.find(u8, req_buf2[0..got2], "\r\n\r\n") == null) {
+                        const n = try srv2.readSome(&sr2.interface, &sw2.interface, req_buf2[got2..]);
+                        if (n == 0) break;
+                        got2 += n;
+                    }
+                    try srv2.writeAll(&sw2.interface, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
+                    try srv2.closeNotify(&sw2.interface);
                 }
-                try srv.writeAll(&sw.interface, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
-                try srv.closeNotify(&sw.interface);
+                try done.wait(io_arg);
             }
         }
     };
@@ -1684,8 +1682,6 @@ test "http.Client evicts pooled TLS connection after delayed close_notify in ker
         try Io.sleep(io, .fromMilliseconds(1), .awake);
     }
     try testing.expect(detected);
-    // Keep conn1 open until request 2 starts, then release Server to accept conn2.
-    done.set(io);
 
     {
         var req = try client.request(.GET, try Uri.parse(url), .{});
@@ -1698,8 +1694,9 @@ test "http.Client evicts pooled TLS connection after delayed close_notify in ker
         defer testing.allocator.free(body);
         try testing.expectEqualStrings("two", body);
     }
-    try testing.expectEqual(@as(u32, 2), accepted);
+    done.set(io);
     try task.await(io);
+    try testing.expectEqual(@as(u32, 2), accepted);
 }
 
 test "http.Client evicts pooled connections past max_idle_age" {
@@ -1710,25 +1707,42 @@ test "http.Client evicts pooled connections past max_idle_age" {
     const port = listener.socket.address.getPort();
 
     const Server = struct {
-        fn run(l: *Io.net.Server, io_arg: Io, accepted: *u32) !void {
-            for ([_][]const u8{ "one", "two" }) |payload| {
-                var conn = try l.accept(io_arg);
-                defer conn.close(io_arg);
-                accepted.* += 1;
+        fn run(l: *Io.net.Server, io_arg: Io, accepted: *u32, done: *Io.Event) !void {
+            var conn1 = try l.accept(io_arg);
+            defer conn1.close(io_arg);
+            accepted.* += 1;
+            {
                 var r_buf: [512]u8 = undefined;
-                var sr = conn.reader(io_arg, &r_buf);
-                _ = try sr.interface.discardDelimiterInclusive('\n');
+                var sr = conn1.reader(io_arg, &r_buf);
+                while ((try sr.interface.takeDelimiter('\n')).?.len > 1) {}
                 var w_buf: [256]u8 = undefined;
-                var sw = conn.writer(io_arg, &w_buf);
-                try sw.interface.print("HTTP/1.1 200 OK\r\nContent-Length: {d}\r\n\r\n{s}", .{ payload.len, payload });
+                var sw = conn1.writer(io_arg, &w_buf);
+                try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
                 try sw.interface.flush();
             }
+            {
+                var conn2 = try l.accept(io_arg);
+                defer conn2.close(io_arg);
+                accepted.* += 1;
+                var r_buf: [512]u8 = undefined;
+                var sr = conn2.reader(io_arg, &r_buf);
+                while ((try sr.interface.takeDelimiter('\n')).?.len > 1) {}
+                var w_buf: [256]u8 = undefined;
+                var sw = conn2.writer(io_arg, &w_buf);
+                try sw.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
+                try sw.interface.flush();
+            }
+            try done.wait(io_arg);
         }
     };
 
     var accepted: u32 = 0;
-    var task = try io.concurrent(Server.run, .{ &listener, io, &accepted });
-    defer task.cancel(io) catch {}; // ziglint-ignore: Z026
+    var done: Io.Event = .unset;
+    var task = try io.concurrent(Server.run, .{ &listener, io, &accepted, &done });
+    defer {
+        done.set(io);
+        task.cancel(io) catch {}; // ziglint-ignore: Z026
+    }
 
     var client: Client = .{
         .allocator = testing.allocator,
@@ -1764,7 +1778,8 @@ test "http.Client evicts pooled connections past max_idle_age" {
         defer testing.allocator.free(body);
         try testing.expectEqualStrings("two", body);
     }
+    done.set(io);
+    try task.await(io);
     try testing.expectEqual(@as(u32, 2), accepted);
     try testing.expectEqual(@as(u32, 1), client.free_len);
-    try task.await(io);
 }

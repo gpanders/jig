@@ -732,10 +732,17 @@ test "every message is one line and reads back as the same message" {
         .{ .job_remove = "s/1" },
         .{ .stream_discard = .{ .text = 12, .thinking = 7 } },
         .{ .prompt_start = .{ .text = "one", .time = -1 } },
+        .{ .queued_prompt = "queued follow-up" },
+        .{ .event = .{ .source = "bash", .text = "job 1 ended" } },
+        .{ .models = &.{.{ .name = "fake/kimi", .levels = &.{ .low, .high } }} },
+        .{ .vars = .{ .text = "{\"branch\":\"main\"}" } },
         .{ .subscription_end = "20260102T030405-0123abcd" },
         .{ .prompts_returned = .{ .count = 2, .text = "one\n\ntwo" } },
     };
+    const MessageTag = std.meta.Tag(Message);
+    var seen_messages: std.EnumSet(MessageTag) = .empty;
     for (messages) |message| {
+        seen_messages.insert(std.meta.activeTag(message));
         const line = try oneLine(try encodeMessage(arena, message));
         const read = try readMessage(testing.allocator, line, test_methods);
         defer read.deinit(testing.allocator);
@@ -752,6 +759,8 @@ test "every message is one line and reads back as the same message" {
         .context_tokens = 10,
         .context_window = 1_048_576,
     } };
+    seen_messages.insert(.usage);
+    try testing.expectEqual(std.EnumSet(MessageTag).full, seen_messages);
     const line = try oneLine(try encodeMessage(arena, usage));
     const read = try readMessage(testing.allocator, line, test_methods);
     defer read.deinit(testing.allocator);

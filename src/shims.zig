@@ -1343,10 +1343,9 @@ test "a check on a socket without command rules is unsupported" {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const io = testing.io;
-    var tmp = testing.tmpDir(.{});
+    var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();
-    var buffer: [std.fs.max_path_bytes]u8 = undefined;
-    const root = buffer[0..try tmp.dir.realPath(io, &buffer)];
+    const root = tmp.path();
     const set = try Socket.listen(testing.allocator, io, root, null, null);
     defer set.destroy();
 
@@ -1520,7 +1519,11 @@ test "a check whose shim ends or sends more is abandoned" {
         var writer = stream.writer(testing.io, &buffer);
         try writer.interface.writeAll(try checkLine(arena, 1));
         try writer.interface.flush();
-        while (core.calls.load(.acquire) < round) try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        const deadline = Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
+        while (core.calls.load(.acquire) < round) {
+            if (!Io.Clock.awake.now(testing.io).compare(.lt, deadline)) return error.Timeout;
+            try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+        }
         if (ends) {
             try stream.shutdown(testing.io, .send);
         } else {

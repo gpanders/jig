@@ -430,6 +430,7 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     var reports: Reports = .{};
     defer reports.deinit();
     const outbox: *Outbox = try .create(testing.allocator, testing.io, log.sink(), 64, reports.report());
+    defer outbox.destroy();
     outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }, .limited);
     outbox.put(.{ .notice = .{ .kind = .info, .text = dupe("dropped") } }, .limited);
     outbox.put(.{ .prompts_returned = .{ .count = 1, .text = dupe("hi") } }, .limited);
@@ -439,13 +440,18 @@ test "an outbox over its limit keeps undroppable messages and reports stale once
     outbox.put(.{ .subscription_end = dupe("root") }, .limited);
     outbox.put(.{ .text_delta = dupe("after") }, .limited);
     var writer = try testing.io.concurrent(write, .{outbox});
+    var joined = false;
+    defer if (!joined) {
+        outbox.close();
+        writer.await(testing.io);
+    };
     try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
 
     outbox.put(.resync, .exempt);
     outbox.put(.{ .text_delta = dupe(&@as([128]u8, @splat('c'))) }, .exempt);
     outbox.close();
     writer.await(testing.io);
-    outbox.destroy();
+    joined = true;
 
     log.collect();
     const events = log.events.items;
@@ -510,12 +516,14 @@ test "a mark is reported once the messages before it went to the client" {
     outbox.put(.{ .response = .{ .id = 1, .outcome = .{ .result = .restart } } }, .limited);
     outbox.mark();
     var writer = try testing.io.concurrent(write, .{outbox});
+    defer {
+        outbox.close();
+        writer.await(testing.io);
+    }
     try reports.arrived.waitTimeout(testing.io, .{ .duration = .{ .raw = .fromSeconds(10), .clock = .awake } });
     log.collect();
     try testing.expectEqual(1, log.events.items.len);
     try testing.expectEqualSlices(News, &.{.marked}, reports.news.items);
-    outbox.close();
-    writer.await(testing.io);
 }
 
 test "an outbox gives up on a client once what it cannot drop passes a hard limit" {

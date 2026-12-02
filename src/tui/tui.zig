@@ -5445,10 +5445,15 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     defer screen.deinit();
     try tui.draw(screen.win);
     var line: u16 = 0;
-    while (!std.mem.startsWith(u8, try screen.row(line, arena_state.allocator()), "\u{21b3} second")) line += 1;
+    while (line < 10 and !std.mem.startsWith(u8, try screen.row(line, arena_state.allocator()), "\u{21b3} second")) {
+        line += 1;
+    }
+    try testing.expect(line < 10);
     try testing.expectEqual(view_theme.default.queued.fg, screen.style(2, line).fg);
     var reply: u16 = 0;
-    while (!std.mem.startsWith(u8, try screen.row(reply, arena_state.allocator()), "\u{25b6} one")) reply += 1;
+    while (reply < 10 and !std.mem.startsWith(u8, try screen.row(reply, arena_state.allocator()), "\u{25b6} one")) {
+        reply += 1;
+    }
     try testing.expect(reply < line);
 
     try harness.apply(.{ .prompt_start = .{ .text = try dupe("second"), .time = 0 } });

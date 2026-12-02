@@ -1809,7 +1809,10 @@ test "a queued prompt shows its first line behind a mark in the gutter, in the q
     try draw_state.redraw();
 
     var line: u16 = 0;
-    while (!std.mem.startsWith(u8, try draw_state.fixture.row(line, arena), "\u{21b3} first ")) line += 1;
+    while (line < 10 and !std.mem.startsWith(u8, try draw_state.fixture.row(line, arena), "\u{21b3} first ")) {
+        line += 1;
+    }
+    try testing.expect(line + 1 < 10);
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(line + 1, arena), "\u{21b3} second "));
     try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(0, line + 1).fg);
     try testing.expectEqual(themes.default.queued.fg, draw_state.fixture.style(2, line + 1).fg);

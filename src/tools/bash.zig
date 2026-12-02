@@ -2244,7 +2244,7 @@ test "a job reads again the start of a character that the output before it ends 
     var handed = false;
     defer if (!handed) output.close(testing.io);
     try writer.writeStreamingAll(testing.io, "\xacb");
-    var child = std.process.spawn(testing.io, .{ .argv = &.{"/usr/bin/true"}, .pgid = 0 }) catch |err| {
+    var child = std.process.spawn(testing.io, .{ .argv = &.{ "/bin/sh", "-c", ":" }, .pgid = 0 }) catch |err| {
         writer.close(testing.io);
         return err;
     };
@@ -2315,6 +2315,7 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
     var dir = try tools.TestDir.init();
     defer dir.deinit();
     const JobEnds = struct {
+        mutex: std.Io.Mutex = .init,
         lines: std.ArrayList([]const u8) = .empty,
 
         const Self = @This();
@@ -2329,8 +2330,10 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
         ) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             _ = id;
-            // ziglint-ignore: Z026
-            self.lines.append(testing.allocator, testing.allocator.dupe(u8, text) catch return) catch {};
+            const copy = testing.allocator.dupe(u8, text) catch return;
+            self.mutex.lockUncancelable(testing.io);
+            defer self.mutex.unlock(testing.io);
+            self.lines.append(testing.allocator, copy) catch testing.allocator.free(copy);
         }
     };
     var ends: JobEnds = .{};
@@ -2339,6 +2342,8 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
         ends.lines.deinit(testing.allocator);
     }
     var jobs: Jobs = .init(testing.allocator, testing.io);
+    var jobs_deinited = false;
+    defer if (!jobs_deinited) jobs.deinit();
     jobs.listen(.{ .ctx = &ends, .send = JobEnds.send });
     dir.jobs = &jobs;
 
@@ -2356,6 +2361,7 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
     }
     try testing.expectEqual(1, jobs.running());
     jobs.deinit();
+    jobs_deinited = true;
     try testing.expectEqual(2, ends.lines.items.len);
     try testing.expect(std.mem.startsWith(u8, ends.lines.items[0], "job 1 (`true`) ended with exit code 0"));
     const pid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, try dir.read("pid"), "\n"), 10);

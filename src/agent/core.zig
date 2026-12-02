@@ -5252,7 +5252,7 @@ test "a wake while the answer to a restart is on its way waits for the restart" 
 
     try restart.called.waitTimeout(testing.io, within);
     // The restart failed, so the wake starts its run.
-    while (harness.script.count() == 0) try testing.io.sleep(.fromMilliseconds(5), .awake);
+    try harness.script.waitForCount(1);
 }
 
 test "a restart whose answer the UI refused is cancelled when the UI's connection closes" {
@@ -6061,11 +6061,13 @@ const DialogReplies = struct {
 
     /// Waits until `count` replies arrive and returns the last one.
     fn waitFor(self: *DialogReplies, count: usize) !dialogs.Reply {
-        for (0..2000) |_| {
-            self.mutex.lockUncancelable(testing.io);
-            const got = self.replies.items.len;
-            self.mutex.unlock(testing.io);
-            if (got >= count) return self.replies.items[count - 1];
+        const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
+        while (std.Io.Clock.awake.now(testing.io).compare(.lt, deadline)) {
+            {
+                self.mutex.lockUncancelable(testing.io);
+                defer self.mutex.unlock(testing.io);
+                if (self.replies.items.len >= count) return self.replies.items[count - 1];
+            }
             try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
         }
         return error.Timeout;
@@ -8340,6 +8342,7 @@ test "any allowed tool called with background=true wakes its agent with its resu
         .{ .text = &.{"all done"} },
     }, options);
     defer harness.deinit();
+    defer work.gate.set(testing.io);
 
     try harness.submit("go");
     try harness.log.waitForRunEnds(1);
@@ -10248,7 +10251,7 @@ test "prompt waits for a pending model and runs once it arrives" {
     const other = [_]models.Entry{ catalog_models[0], catalog_models[1], late_pending };
     try replaceWith(arena, harness.core, &other, "fake/a");
     _ = try lastModels(&harness, arena);
-    try testing.io.sleep(.fromMilliseconds(100), .awake);
+    _ = try harness.roundTrip(.status);
     harness.log.collect();
     try testing.expectEqual(0, harness.log.runEnds());
     try testing.expectEqualStrings("fake/late", harness.core.current().model);
@@ -10383,8 +10386,12 @@ test "attaching after a detached interrupt delivers the notice once and returns 
     try harness.send(.detach);
     try harness.log.waitFor(.response, 3);
     try harness.interrupt();
-    // The run ends before the next UI asks.
-    try testing.io.sleep(.fromMilliseconds(100), .awake);
+    // Wait until the detached run finishes before attaching the next UI.
+    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
+    while (harness.inspect("").running) {
+        if (!std.Io.Clock.awake.now(testing.io).compare(.lt, deadline)) return error.Timeout;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
 
     try harness.sendFrom(second.sink(), .{ .attach = .{} });
     try harness.subscribeFrom(second.sink());
@@ -10542,7 +10549,11 @@ test "notices that come while no UI is attached reach the next UI that attaches"
     notify.send(notify.ctx, .err, "the catalog could not be fetched");
     try replaceWith(arena, harness.core, catalog_models[0..1], "fake/a");
     // The notices are on their way before the next UI asks.
-    try testing.io.sleep(.fromMilliseconds(50), .awake);
+    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
+    while (!std.mem.eql(u8, harness.core.current().model, "fake/a")) {
+        if (!std.Io.Clock.awake.now(testing.io).compare(.lt, deadline)) return error.Timeout;
+        try testing.io.sleep(.fromMilliseconds(1), .awake);
+    }
 
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.notice, 2);
@@ -12466,7 +12477,8 @@ test "after an interrupt, an event waits for the next prompt and comes before it
     try harness.log.waitFor(.event, 1);
     // No run starts for it.
     // ziglint-ignore: Z026
-    std.Io.sleep(testing.io, .fromMilliseconds(100), .awake) catch {};
+    _ = try harness.roundTrip(.status);
+    harness.log.collect();
     try testing.expectEqual(2, harness.log.count(.status));
 
     try harness.run("next");

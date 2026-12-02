@@ -1,5 +1,7 @@
 import json
 import os
+import select
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -15,12 +17,28 @@ JIG = os.environ.get("JIG", os.path.join(HERE, "..", "..", "zig-out", "bin", "ji
 
 class Proxy:
     def __init__(self, *core_args):
+        self._tmpdir = tempfile.mkdtemp(prefix="jig-web-")
+        env = os.environ.copy()
+        env["HOME"] = self._tmpdir
+        env["XDG_STATE_HOME"] = os.path.join(self._tmpdir, "state")
+        env["XDG_CONFIG_HOME"] = os.path.join(self._tmpdir, "config")
+        env["XDG_RUNTIME_DIR"] = os.path.join(self._tmpdir, "run")
+        env["TMPDIR"] = self._tmpdir
+        os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700, exist_ok=True)
         self.process = subprocess.Popen(
             [sys.executable, os.path.join(HERE, "serve.py"), "--port", "0", "--jig", JIG, "--", *core_args],
             stdout=subprocess.PIPE,
             text=True,
+            env=env,
         )
+        ready, _, _ = select.select([self.process.stdout], [], [], 10.0)
+        if not ready:
+            self.close()
+            raise TimeoutError("serve.py did not print its URL within 10s")
         self.url = self.process.stdout.readline().strip()
+        if not self.url:
+            self.close()
+            raise RuntimeError("serve.py exited before printing its URL")
         base, _, query = self.url.partition("/?")
         self.base = base
         self.token = query.removeprefix("token=")
@@ -28,8 +46,14 @@ class Proxy:
     def close(self):
         if self.process.poll() is None:
             self.process.terminate()
-        self.process.wait(timeout=10)
-        self.process.stdout.close()
+        try:
+            self.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            self.process.kill()
+            self.process.wait(timeout=5)
+        if self.process.stdout:
+            self.process.stdout.close()
+        shutil.rmtree(self._tmpdir, ignore_errors=True)
 
     def get(self, path, token=None, host=None):
         request = urllib.request.Request(f"{self.base}{path}?token={token or self.token}")
