@@ -1368,9 +1368,10 @@ fn nestedOnResult(
     call_id: []const u8,
     result: tools.Result,
     time: i64,
+    elapsed_ms: ?u64,
 ) void {
     const self: *const Session = @ptrCast(@alignCast(raw));
-    const message = buildNestedResult(self.core.gpa, call_id, result, time) catch return;
+    const message = buildNestedResult(self.core.gpa, call_id, result, time, elapsed_ms) catch return;
     self.send(message);
 }
 
@@ -1379,6 +1380,7 @@ fn buildNestedResult(
     call_id: []const u8,
     result: tools.Result,
     time: i64,
+    elapsed_ms: ?u64,
 ) std.mem.Allocator.Error!protocol.Message {
     const id = try gpa.dupe(u8, call_id);
     errdefer gpa.free(id);
@@ -1391,6 +1393,7 @@ fn buildNestedResult(
         .summary = summary,
         .body = body,
         .time = time,
+        .elapsed_ms = elapsed_ms,
     } };
 }
 
@@ -1953,6 +1956,7 @@ fn showResult(
                 nested_summary,
                 nested.result_body,
                 nested.time,
+                nested.elapsed_ms,
             ));
         }
         break :blk if (self.recorder()) |still|

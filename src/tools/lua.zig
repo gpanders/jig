@@ -945,6 +945,7 @@ fn executeNestedCall(
     };
     const rendered = try available.registry.renderCall(arena, render_ctx, name, args_json);
     const hidden = ctx.hidden or rendered == null;
+    const started = std.Io.Timestamp.now(ctx.io, .awake);
     if (!hidden) {
         if (ctx.nested) |nested| {
             nested.on_call(nested.ctx, child_id, ctx.call_id, name, rendered.?);
@@ -969,10 +970,12 @@ fn executeNestedCall(
     else
         available.registry.call(child_ctx, arena, name, args_json);
 
+    const elapsed_ns = started.untilNow(ctx.io, .awake).nanoseconds;
+    const elapsed_ms: u64 = @intCast(@divTrunc(@max(elapsed_ns, 0), std.time.ns_per_ms));
     const finished_ms = std.Io.Clock.real.now(ctx.io).toMilliseconds();
     if (!hidden) {
         if (ctx.nested) |nested| {
-            nested.on_result(nested.ctx, child_id, result, finished_ms);
+            nested.on_result(nested.ctx, child_id, result, finished_ms, elapsed_ms);
         }
     }
 
@@ -994,6 +997,7 @@ fn executeNestedCall(
             .result_summary = result.summary,
             .result_body = result.body,
             .time = finished_ms,
+            .elapsed_ms = elapsed_ms,
         },
     };
 }
@@ -1039,6 +1043,7 @@ fn cloneNestedCall(arena: Allocator, nested: tools.NestedCall) Allocator.Error!t
         .result_summary = try cloneContent(arena, nested.result_summary),
         .result_body = try content.dupeBody(arena, nested.result_body),
         .time = nested.time,
+        .elapsed_ms = nested.elapsed_ms,
     };
 }
 

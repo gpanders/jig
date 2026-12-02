@@ -3768,6 +3768,9 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
         .tool_result => |result| if (std.mem.eql(u8, result.call_id, "call-cm/1")) {
             saw_nested_result = true;
             try testing.expect(!result.is_error);
+            try testing.expect(result.elapsed_ms != null);
+        } else if (std.mem.eql(u8, result.call_id, "call-cm")) {
+            try testing.expectEqual(@as(?u64, null), result.elapsed_ms);
         },
         else => {},
     };
@@ -3796,6 +3799,7 @@ test "lua tool nested calls emit parent tool_call events, replay from journal, a
         .tool_result => |result| if (std.mem.eql(u8, result.call_id, "call-cm/1")) {
             replayed_result = true;
             try testing.expect(!result.is_error);
+            try testing.expect(result.elapsed_ms != null);
         },
         else => {},
     };

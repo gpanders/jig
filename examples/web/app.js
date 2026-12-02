@@ -17,6 +17,7 @@ let usage = null;
 let queued = [];
 let jobs = new Map();
 let jobsTimer = null;
+let toolsTimer = null;
 let retryState = null;
 let retryTimer = null;
 let unseenBelow = false;
@@ -344,6 +345,10 @@ function add(item, parent) {
 
 function clearTranscript() {
   for (const item of items) if (item.timer) clearTimeout(item.timer);
+  if (toolsTimer) {
+    clearInterval(toolsTimer);
+    toolsTimer = null;
+  }
   $("transcript").replaceChildren();
   items = [];
   tools = new Map();
@@ -521,9 +526,10 @@ function toolCall(call) {
   const summary = el("summary");
   const mark = el("span", "mark", "○");
   const result = el("span", "result");
+  const elapsed = el("span", "elapsed");
   const count = el("span", "count");
   const actions = el("span", "row");
-  summary.append(mark, el("span", "name", call.name), renderBlock(call.summary), result, count, actions);
+  summary.append(mark, el("span", "name", call.name), renderBlock(call.summary), result, elapsed, count, actions);
   const body = el("div", "body");
   const expanded = el("pre");
   expanded.append(call.body && call.body.length > 0 ? renderBody(call.body) : renderBlock(call.summary));
@@ -532,8 +538,8 @@ function toolCall(call) {
   body.append(expanded, output, children);
   node.append(summary, body);
   const tool = {
-    kind: "tool", call, state: "pending", group: null, time: 0, childCount: 0,
-    node, summary, mark, result, count, actions, body, output, children, outputText: "",
+    kind: "tool", call, state: "pending", group: null, time: 0, startedMs: null, elapsedMs: null, childCount: 0,
+    node, summary, mark, result, elapsed, count, actions, body, output, children, outputText: "",
   };
   tools.set(call.id, tool);
   if (call.parent) {
@@ -641,8 +647,11 @@ function toolStart(start) {
   tool.mark.className = "mark running";
   tool.state = "running";
   tool.time = start.started_ms;
+  tool.startedMs = start.started_ms;
   seen(tool.time);
   stamp(tool.summary, tool.time);
+  renderToolElapsed(tool);
+  syncToolsTimer();
   if (tool.group) renderGroup(tool.group);
   for (const action of start.actions) {
     const button = el("button", "", action.label);
@@ -666,12 +675,15 @@ function toolResult(result) {
   const tool = tools.get(result.call_id);
   if (!tool) return;
   tool.time ||= result.time;
+  tool.elapsedMs = result.elapsed_ms ?? null;
   seen(result.time);
   stamp(tool.summary, tool.time);
   tool.actions.replaceChildren();
   if (tool.jobRunning) {
     tool.result.textContent = "background";
     if (!tool.outputText && result.body?.length) tool.output.replaceChildren(renderBody(result.body));
+    renderToolElapsed(tool);
+    syncToolsTimer();
     return;
   }
   tool.mark.textContent = result.is_error ? "✗" : "✓";
@@ -679,7 +691,51 @@ function toolResult(result) {
   tool.state = result.is_error ? "failed" : "done";
   if (tool.group) renderGroup(tool.group);
   tool.result.replaceChildren(renderBlock(result.summary));
+  renderToolElapsed(tool);
+  syncToolsTimer();
   tool.output.replaceChildren(renderBody(result.body));
+}
+
+function renderToolElapsed(tool, now = Date.now()) {
+  if (tool.state === "running" && tool.startedMs != null) {
+    const text = formatElapsed(now - tool.startedMs);
+    tool.elapsed.textContent = tool.result.textContent ? `· ${text}` : text;
+  } else if (tool.call.parent && tool.elapsedMs != null) {
+    const text = formatElapsedTenths(tool.elapsedMs);
+    tool.elapsed.textContent = tool.result.textContent ? `· ${text}` : text;
+  } else {
+    tool.elapsed.textContent = "";
+  }
+}
+
+function tickRunningTools() {
+  const now = Date.now();
+  let any = false;
+  for (const tool of tools.values()) {
+    if (tool.state === "running" && tool.startedMs != null) {
+      any = true;
+      renderToolElapsed(tool, now);
+    }
+  }
+  if (!any && toolsTimer) {
+    clearInterval(toolsTimer);
+    toolsTimer = null;
+  }
+}
+
+function syncToolsTimer() {
+  let any = false;
+  for (const tool of tools.values()) {
+    if (tool.state === "running" && tool.startedMs != null) {
+      any = true;
+      break;
+    }
+  }
+  if (any && !toolsTimer) toolsTimer = setInterval(tickRunningTools, 1000);
+  if (!any && toolsTimer) {
+    clearInterval(toolsTimer);
+    toolsTimer = null;
+  }
 }
 
 function shortJobSuffix(id) {
@@ -694,6 +750,12 @@ function formatElapsed(ms) {
   if (minutes < 60) return `${minutes}m ${String(seconds % 60).padStart(2, "0")}s`;
   const hours = Math.floor(minutes / 60);
   return `${hours}h ${String(minutes % 60).padStart(2, "0")}m`;
+}
+
+function formatElapsedTenths(ms) {
+  const tenths = Math.floor((Math.max(0, ms) + 50) / 100);
+  if (tenths < 600) return `${Math.floor(tenths / 10)}.${tenths % 10}s`;
+  return formatElapsed(Math.floor(tenths / 10) * 1000);
 }
 
 function jobStatusText(status, code) {
@@ -731,6 +793,8 @@ function applyJobToTool(job) {
       tool.output.replaceChildren(renderBody(job.result));
     }
   }
+  renderToolElapsed(tool);
+  syncToolsTimer();
   if (tool.group) renderGroup(tool.group);
 }
 

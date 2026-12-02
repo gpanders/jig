@@ -30,6 +30,8 @@ pub const ToolResult = struct {
     /// When the call's result was recorded, in Unix milliseconds. Null until
     /// it ends.
     ended_ms: ?i64 = null,
+    /// Duration of the call in milliseconds, when recorded on the result.
+    elapsed_ms: ?u64 = null,
     /// Interactive actions available while the call runs (empty once finished).
     actions: []const protocol.Action = &.{},
     /// The result as MIME-bundled parts, and its pre-rendered TUI block.
@@ -214,6 +216,7 @@ pub const Transcript = struct {
                 if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
                 tool.state = if (result.is_error) .failed else .ok;
                 tool.ended_ms = result.time;
+                tool.elapsed_ms = result.elapsed_ms;
                 tool.summary = result.summary;
                 tool.body = result.body;
                 const rendered = body_view.render(self.gpa, self.languages, result.body) catch body_view.Rendered{};

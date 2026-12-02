@@ -420,6 +420,7 @@ const Clients = struct {
                     .summary = summary,
                     .body = try tools.content.filterBody(gpa, result.body, accept),
                     .time = result.time,
+                    .elapsed_ms = result.elapsed_ms,
                 } };
             },
             .job_start => |job| {
@@ -2085,6 +2086,7 @@ fn replayRecords(self: *Loop, arena: Allocator, file: Journal.File) !void {
                     .summary = nested.summary,
                     .body = nested.body,
                     .time = nested.time,
+                    .elapsed_ms = nested.elapsed_ms,
                 }) });
             },
         },

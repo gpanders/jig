@@ -208,6 +208,7 @@ pub const NestedCall = struct {
     result_summary: content.Content = &.{},
     result_body: content.Body = &.{},
     time: i64 = 0,
+    elapsed_ms: ?u64 = null,
 };
 
 /// Reports nested tool call lifecycle events to the UI while a parent tool runs.
@@ -231,6 +232,7 @@ pub const Nested = struct {
         call_id: []const u8,
         result: Result,
         time: i64,
+        elapsed_ms: ?u64,
     ) void,
 };
 

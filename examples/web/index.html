@@ -53,8 +53,9 @@
   .tool { border: 1px solid var(--line); border-radius: 6px; }
   .tool > summary { padding: 4px 8px; cursor: pointer; display: flex; gap: 8px; align-items: baseline; }
   .tool > summary .name { font-weight: 600; }
-  .tool > summary .result, .tool > summary .count { color: var(--muted); }
-  .tool > summary .result:empty, .tool > summary .count:empty { display: none; }
+  .tool > summary .result, .tool > summary .elapsed, .tool > summary .count { color: var(--muted); }
+  .tool > summary .elapsed { font-variant-numeric: tabular-nums; }
+  .tool > summary .result:empty, .tool > summary .elapsed:empty, .tool > summary .count:empty { display: none; }
   .tool .body { padding: 4px 8px 8px; display: flex; flex-direction: column; gap: 6px; }
   .tool .output { border-top: 1px solid var(--line); padding-top: 6px; }
   .tool .output:empty, .tool .children:empty { display: none; }

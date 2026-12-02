@@ -432,6 +432,8 @@ pub const NestedCall = struct {
     is_error: bool,
     summary: content.Block = .{},
     body: content.Body = &.{},
+    /// Duration of the nested call in milliseconds, when recorded.
+    elapsed_ms: ?u64 = null,
 };
 
 pub const Record = union(enum) {
@@ -1344,6 +1346,7 @@ pub fn nestedCall(
     summary: content.Block,
     body: content.Body,
     time: i64,
+    elapsed_ms: ?u64,
 ) Error!void {
     _ = try self.appendRecord(NestedCall{
         .id = self.next_id,
@@ -1356,6 +1359,7 @@ pub fn nestedCall(
         .is_error = is_error,
         .summary = summary,
         .body = body,
+        .elapsed_ms = elapsed_ms,
     });
 }
 
@@ -2315,6 +2319,7 @@ test "nested_call records round-trip and do not affect model history or result o
         .{ .text = "1 line" },
         try content.plainBody(arena, "1│ hi"),
         3,
+        340,
     );
     _ = try journal.toolResult("call-cm", false, "hi", &.{}, .{}, try content.plainBody(arena, "hi"), 4);
 
@@ -2328,6 +2333,7 @@ test "nested_call records round-trip and do not affect model history or result o
     try testing.expectEqualStrings("a.txt", nested.shown.view.summary.text);
     try testing.expectEqualStrings("1 line", nested.summary.text);
     try testing.expectEqualStrings("1│ hi", nested.body[0].bundle.plain().?);
+    try testing.expectEqual(@as(?u64, 340), nested.elapsed_ms);
 
     var loaded = try parse(testing.allocator, bytes);
     defer loaded.deinit(testing.allocator);

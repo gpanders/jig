@@ -504,8 +504,16 @@ pub const Message = union(enum) {
     tool_output: struct { call_id: []const u8, text: []const u8 },
     /// Completed tool call. `summary` is the collapsed one-line label;
     /// `body` holds the MIME-bundled parts shown when open. `time` is when the
-    /// session recorded the result, in Unix milliseconds.
-    tool_result: struct { call_id: []const u8, is_error: bool, summary: Block, body: Body = &.{}, time: i64 },
+    /// session recorded the result, in Unix milliseconds. `elapsed_ms` is the
+    /// call duration in milliseconds when recorded.
+    tool_result: struct {
+        call_id: []const u8,
+        is_error: bool,
+        summary: Block,
+        body: Body = &.{},
+        time: i64,
+        elapsed_ms: ?u64 = null,
+    },
     notice: Notice,
     /// Conversation history was compacted.
     compaction: Compaction,

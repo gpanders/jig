@@ -93,6 +93,16 @@ pub fn formatElapsed(arena: std.mem.Allocator, ms: i64) std.mem.Allocator.Error!
     return arena.print("{d}h {d:0>2}m", .{ seconds / 3600, seconds % 3600 / 60 });
 }
 
+/// A duration with tenths under a minute, such as `0.3s`, `1.2s`, `1m 05s` or `2h 01m`.
+/// Rounds to the nearest tenth under a minute.
+pub fn formatElapsedTenths(arena: std.mem.Allocator, ms: u64) std.mem.Allocator.Error![]const u8 {
+    const tenths = (ms +| 50) / 100;
+    if (tenths < 600) return arena.print("{d}.{d}s", .{ tenths / 10, tenths % 10 });
+    const seconds = tenths / 10;
+    if (seconds < 3600) return arena.print("{d}m {d:0>2}s", .{ seconds / 60, seconds % 60 });
+    return arena.print("{d}h {d:0>2}m", .{ seconds / 3600, seconds % 3600 / 60 });
+}
+
 /// Something that the core does while the user waits.
 pub const Activity = struct {
     text: []const u8,
@@ -325,6 +335,27 @@ test "activity display copies text inline and truncates on UTF-8 boundaries" {
         const shown = display.current().?.text;
         try testing.expectEqual(case.expect_len, shown.len);
         try testing.expect(std.unicode.utf8ValidateSlice(shown));
+    }
+}
+
+test "formatElapsedTenths formats sub-minute durations in tenths and longer ones as minutes or hours" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const cases = [_]struct { ms: u64, want: []const u8 }{
+        .{ .ms = 0, .want = "0.0s" },
+        .{ .ms = 49, .want = "0.0s" },
+        .{ .ms = 50, .want = "0.1s" },
+        .{ .ms = 340, .want = "0.3s" },
+        .{ .ms = 950, .want = "1.0s" },
+        .{ .ms = 1240, .want = "1.2s" },
+        .{ .ms = 59_949, .want = "59.9s" },
+        .{ .ms = 59_950, .want = "1m 00s" },
+        .{ .ms = 65_400, .want = "1m 05s" },
+        .{ .ms = 3_660_000, .want = "1h 01m" },
+    };
+    for (cases) |case| {
+        try testing.expectEqualStrings(case.want, try formatElapsedTenths(arena, case.ms));
     }
 }
 

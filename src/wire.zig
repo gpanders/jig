@@ -646,6 +646,16 @@ test "every message is one line and reads back as the same message" {
                     } },
                 }},
                 .time = 1_794_000_000_456,
+                .elapsed_ms = 340,
+            },
+        },
+        .{
+            .tool_result = .{
+                .call_id = "call-2",
+                .is_error = false,
+                .summary = .{},
+                .time = 1_794_000_000_789,
+                .elapsed_ms = null,
             },
         },
         .{ .notice = .{ .kind = .err, .text = tricky } },

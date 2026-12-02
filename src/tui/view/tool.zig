@@ -704,6 +704,17 @@ const Header = struct {
             });
         } else {
             try summary_segments.appendSlice(arena, try segmentsOf(arena, try oneLine(arena, tool.summary), theme));
+            if (tool.parent != null) {
+                if (tool.elapsed_ms) |elapsed_ms| {
+                    if (summary_segments.items.len > 0) {
+                        try summary_segments.append(arena, .{ .text = " \u{b7} ", .style = theme.role(.muted) });
+                    }
+                    try summary_segments.append(arena, .{
+                        .text = try ui_status.formatElapsedTenths(arena, elapsed_ms),
+                        .style = theme.role(.muted),
+                    });
+                }
+            }
         }
         if (tool.job_running) {
             if (summary_segments.items.len > 0) {
@@ -1239,6 +1250,57 @@ test "a parent call shows its nested call count and stays expandable even with e
         context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }),
     );
     try testing.expectEqualStrings("  lua  run() \u{25b8}  2s \u{b7} 2 calls", try rowText(arena, running, 0));
+}
+
+test "completed nested tool call shows elapsed time in tenths while top-level call omits it" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var nested = try TestTool.init(arena, .ok, "a.txt", &.{}, "hi", false);
+    nested.tool.name = "read";
+    nested.tool.parent = "call-1";
+    nested.tool.elapsed_ms = 340;
+    const only_elapsed = try (try gutters.gutter(
+        arena,
+        mark(&nested.tool, &Look.default),
+        try widget(arena, &nested.tool, default_theme, 0, .{}),
+    )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
+    try testing.expectEqualStrings("\u{2713} read  a.txt \u{25b8}  0.3s", try rowText(arena, only_elapsed, 0));
+
+    nested.tool.summary = try .init(arena, &.{.{ .text = "12 lines" }});
+    nested.tool.elapsed_ms = 1240;
+    const with_summary = try (try gutters.gutter(
+        arena,
+        mark(&nested.tool, &Look.default),
+        try widget(arena, &nested.tool, default_theme, 0, .{}),
+    )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
+    try testing.expectEqualStrings(
+        "\u{2713} read  a.txt \u{25b8}  12 lines \u{b7} 1.2s",
+        try rowText(arena, with_summary, 0),
+    );
+
+    nested.tool.state = .failed;
+    nested.tool.summary = try .init(arena, &.{.{ .text = "exit 1" }});
+    nested.tool.elapsed_ms = 50;
+    const failed = try (try gutters.gutter(
+        arena,
+        mark(&nested.tool, &Look.default),
+        try widget(arena, &nested.tool, default_theme, 0, .{}),
+    )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
+    try testing.expectEqualStrings("\u{2717} read  a.txt \u{25b8}  exit 1 \u{b7} 0.1s", try rowText(arena, failed, 0));
+
+    nested.tool.state = .ok;
+    nested.tool.parent = null;
+    nested.tool.summary = try .init(arena, &.{.{ .text = "12 lines" }});
+    nested.tool.elapsed_ms = 340;
+    const top_level = try (try gutters.gutter(
+        arena,
+        mark(&nested.tool, &Look.default),
+        try widget(arena, &nested.tool, default_theme, 0, .{}),
+    )).draw(context(arena).withConstraints(.{ .width = 40, .height = 0 }, .{ .width = 40, .height = null }));
+    try testing.expectEqualStrings("\u{2713} read  a.txt \u{25b8}  12 lines", try rowText(arena, top_level, 0));
 }
 
 test "markdown tool result renders formatted markdown inside the box" {

@@ -6140,6 +6140,7 @@ test "replacement Lua tool for lua preserves nested call reporting and journal r
         calls: u32 = 0,
         starts: u32 = 0,
         results: u32 = 0,
+        last_elapsed_ms: ?u64 = null,
         fn onCall(raw: *anyopaque, _: []const u8, _: []const u8, _: []const u8, _: tools.RenderedCall) void {
             const self: *Self = @ptrCast(@alignCast(raw));
             self.calls += 1;
@@ -6148,9 +6149,10 @@ test "replacement Lua tool for lua preserves nested call reporting and journal r
             const self: *Self = @ptrCast(@alignCast(raw));
             self.starts += 1;
         }
-        fn onResult(raw: *anyopaque, _: []const u8, _: tools.Result, _: i64) void {
+        fn onResult(raw: *anyopaque, _: []const u8, _: tools.Result, _: i64, elapsed_ms: ?u64) void {
             const self: *Self = @ptrCast(@alignCast(raw));
             self.results += 1;
+            self.last_elapsed_ms = elapsed_ms;
         }
     };
     var rec: Recorder = .{};
@@ -6170,8 +6172,10 @@ test "replacement Lua tool for lua preserves nested call reporting and journal r
     try testing.expectEqual(@as(u32, 1), rec.calls);
     try testing.expectEqual(@as(u32, 1), rec.starts);
     try testing.expectEqual(@as(u32, 1), rec.results);
+    try testing.expect(rec.last_elapsed_ms != null);
     try testing.expectEqual(@as(usize, 1), result.nested.len);
     try testing.expect(!result.nested[0].hidden);
+    try testing.expect(result.nested[0].elapsed_ms != null);
     try testing.expectEqualStrings("call-wrap", result.nested[0].parent_call_id);
     try testing.expectEqualStrings("read", result.nested[0].name);
 }
