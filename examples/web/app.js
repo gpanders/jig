@@ -21,6 +21,7 @@ let models = [];
 let selection = { model: "", level: null };
 let usage = null;
 let queued = [];
+let available = new Set();
 let jobs = new Map();
 let jobsTimer = null;
 let toolsTimer = null;
@@ -885,7 +886,31 @@ function renderJobs() {
 }
 
 function renderQueue() {
-  $("queue").replaceChildren(...queued.map((text) => el("div", "queued", `queued: ${text}`)));
+  const nodes = queued.map((text) => el("div", "item user queued", text));
+  const row = el("div", "queue-actions");
+  if (queued.length > 0 && available.has("recall")) {
+    const recall = iconButton(pencil, "Move the queued prompts back to the message box");
+    recall.onclick = () => request("run_action", { agent: viewed(), name: "recall" });
+    row.append(recall);
+  }
+  if (queued.length > 0 && available.has("send_now")) {
+    const now = el("button", "", "Send now");
+    now.title = "Interrupt the current turn and send the queued prompts (Alt+Enter)";
+    now.onclick = () => request("run_action", { agent: viewed(), name: "send_now" });
+    row.append(now);
+  }
+  if (row.childElementCount > 0) nodes.push(row);
+  $("queue").replaceChildren(...nodes);
+}
+
+const pencil = '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" ' +
+  'stroke-linejoin="round"><path d="M4 16l1-4 8.5-8.5 3 3L8 15z"/></svg>';
+
+function iconButton(svg, title) {
+  const button = el("button", "icon-button");
+  button.insertAdjacentHTML("afterbegin", svg);
+  button.title = title;
+  return button;
 }
 
 function cwdBase(cwd) {
@@ -1045,12 +1070,9 @@ function renderSend() {
 }
 
 function renderActions(list) {
-  $("actions").replaceChildren(...list.map((action) => {
-    const button = el("button", "", action.label);
-    button.title = action.description || action.name;
-    button.onclick = () => request("run_action", { agent: viewed(), name: action.name });
-    return button;
-  }));
+  available = new Set(list.map((action) => action.name));
+  $("compact").hidden = !available.has("compact");
+  renderQueue();
 }
 
 function openDialog(dialog) {
@@ -1506,6 +1528,7 @@ $("send").onclick = () => {
 };
 $("model").onchange = (event) => request("set_model", { agent: viewed(), model: event.target.value });
 $("level").onchange = (event) => request("set_thinking", { agent: viewed(), level: event.target.value });
+$("compact").onclick = () => request("run_action", { agent: viewed(), name: "compact" });
 $("settings-button").onclick = (event) => {
   event.stopPropagation();
   $("settings").hidden = !$("settings").hidden;

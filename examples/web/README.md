@@ -40,6 +40,7 @@ The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent
 - Each browser tab is a separate UI on its core's socket, so several tabs can be open at once on the same or different sessions.
 - When the core restarts, each tab reconnects and attaches to the new core.
 - In the prompt box, press `Enter` to send, `Shift+Enter` for a newline, and `Alt+Enter` to interrupt an active run and send immediately.
+- A prompt sent during a run waits in a queue and shows dimmed above the prompt box. `Send now` interrupts the run and sends it. The pencil button puts it back in the prompt box.
 - `/events`, `/rpc`, `/open` and `/sessions` need the token. All requests need a `Host` of `127.0.0.1` or `localhost`. Without these checks, any web page could send prompts to the agent.
 
 ## Vendored libraries
