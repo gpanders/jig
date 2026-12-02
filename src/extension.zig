@@ -126,6 +126,8 @@ pub const Host = struct {
         arena: Allocator,
         /// Result returned by the last `ctx.tools` call.
         last: ?tools.Result = null,
+        /// Nested calls returned by replaced `ctx.tools` calls, forwarded for journal replay.
+        nested: std.ArrayList(tools.NestedCall) = .empty,
     };
 
     const Rendering = struct {
@@ -2385,9 +2387,14 @@ fn runTool(self: *const tools.Tool, ctx: tools.Context, arena: Allocator, args_j
     work.request.finish = ToolRun.finish;
     host.lua_actor.call(&work.request);
     // The model gets the traceback too: it may have written the tool.
-    if (work.request.failure) |failure| return tools.fail(arena, "{s}", .{failure});
-    if (run.problem) |problem| return tools.fail(arena, "{s}: {s}", .{ self.name, problem });
-    return run.result;
+    var result = if (work.request.failure) |failure|
+        tools.fail(arena, "{s}", .{failure})
+    else if (run.problem) |problem|
+        tools.fail(arena, "{s}: {s}", .{ self.name, problem })
+    else
+        run.result;
+    result.nested = run.running.nested.items;
+    return result;
 }
 
 fn renderBase(ctx: tools.RenderContext) tools.Context.Metadata {
@@ -3271,8 +3278,10 @@ fn executeTool(state_or_null: ?State) callconv(.c) c_int {
         .wait = .{ .ctx = nested, .run = NestedCall.run },
     };
     nested.ctx.tools = available;
-    nested.ctx.hidden = true;
-    if (!replaced) nested.ctx.call_summary = "";
+    if (!replaced) {
+        nested.ctx.hidden = true;
+        nested.ctx.call_summary = "";
+    }
     return host.lua_actor.wait(state, &nested.wait, executedTool, @intCast(@intFromPtr(nested)));
 }
 
@@ -3302,6 +3311,9 @@ fn executedTool(state_or_null: ?State, _: c_int, context: c.lua_KContext) callco
     const result = nested.result;
     const arena = nested.running.arena;
     nested.running.last = result;
+    if (nested.replaced == .itself and result.nested.len > 0) {
+        nested.running.nested.appendSlice(arena, result.nested) catch outOfMemory(state);
+    }
     const details = if (result.details_json.len == 0) .null else jsonOrNull(state, arena, result.details_json);
     if (result.is_error) c.lua_pushnil(state);
     lua.pushString(state, result.text);
@@ -6102,6 +6114,66 @@ test "replacement Lua tool runs in place of read and calls original via ctx.tool
     try testing.expect(!failed.is_error);
     try testing.expectStringStartsWith(failed.text, "[could not read: invalid arguments for read");
     try testing.expectEqual(0, c.lua_gettop(t.host.vm.state));
+}
+
+test "replacement Lua tool for lua preserves nested call reporting and journal records" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const path = try t.dir.write("note.txt", "hello\n");
+    try t.loadClean(
+        \\local orig = jig.tools.lua
+        \\jig.tool {
+        \\  name = "lua",
+        \\  description = orig.description,
+        \\  parameters = orig.parameters,
+        \\  visibility = "direct",
+        \\  execute = function(ctx, args)
+        \\    return ctx.tools.lua.execute(args)
+        \\  end,
+        \\}
+    );
+    const made = t.builder.registry();
+    const arena = t.dir.arena();
+    const Recorder = struct {
+        const Self = @This();
+        calls: u32 = 0,
+        starts: u32 = 0,
+        results: u32 = 0,
+        fn onCall(raw: *anyopaque, _: []const u8, _: []const u8, _: []const u8, _: tools.RenderedCall) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+        }
+        fn onStart(raw: *anyopaque, _: []const u8, _: i64, _: []const tools.Action) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.starts += 1;
+        }
+        fn onResult(raw: *anyopaque, _: []const u8, _: tools.Result, _: i64) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            self.results += 1;
+        }
+    };
+    var rec: Recorder = .{};
+    var ctx = t.dir.context();
+    ctx.call_id = "call-wrap";
+    ctx.tools = .{ .registry = &made };
+    ctx.nested = .{
+        .ctx = &rec,
+        .on_call = Recorder.onCall,
+        .on_start = Recorder.onStart,
+        .on_result = Recorder.onResult,
+    };
+    const script = try arena.print("local text = jig.tools.read{{ path = \"{s}\" }}; print(text)", .{path});
+    const args_json = try std.json.Stringify.valueAlloc(arena, .{ .script = script }, .{});
+    const result = made.call(ctx, arena, "lua", args_json);
+    try testing.expect(!result.is_error);
+    try testing.expectEqual(@as(u32, 1), rec.calls);
+    try testing.expectEqual(@as(u32, 1), rec.starts);
+    try testing.expectEqual(@as(u32, 1), rec.results);
+    try testing.expectEqual(@as(usize, 1), result.nested.len);
+    try testing.expect(!result.nested[0].hidden);
+    try testing.expectEqualStrings("call-wrap", result.nested[0].parent_call_id);
+    try testing.expectEqualStrings("read", result.nested[0].name);
 }
 
 test "ctx.tools runs allowed tools through hooks without UI output" {
