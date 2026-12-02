@@ -17,7 +17,7 @@ lint = "ziglint"
 depends = ["test", "lint"]
 
 [tasks.web]
-run = "python3 -B examples/web/serve.py"
+run = "bs build && zig-out/bin/jig web"
 
 [tasks.test-web]
-run = "python3 -B examples/web/test_serve.py"
+run = "bs build test -Dtest-filter=web:"

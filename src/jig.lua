@@ -16,7 +16,7 @@ jig = {}
 ---@field cwd string Working directory of the agent that runs. Outside a run, the root agent's working directory.
 ---@field fs table The functions of `jig.fs`, with relative paths that start at `cwd`.
 ---@field exec fun(argv: string[], options?: jig.ExecOptions): jig.ExecResult?, string? `jig.exec`, which runs in `cwd` by default and resolves a relative `options.cwd` from it.
----@field session? string Session ID of the agent that runs. Nil outside a run or without a session.
+---@field session? string Session ID of the running agent, or the core's session ID outside a run.
 ---@field title string Current title of the agent, or `""` when unset. Outside a run, the root agent's title.
 ---@field model? string Active model as `provider/name` (selected model outside a run, or nil if none is usable).
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level for `model`, or nil if the model does not support thinking.

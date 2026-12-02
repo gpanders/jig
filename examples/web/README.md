@@ -1,30 +1,29 @@
 # Web UI
 
-A reference UI for jig in a browser. It uses only the protocol, so it shows where the core assumes the TUI or one attached UI.
+A reference UI for jig in a browser, built into `jig web`. It talks to cores strictly over the protocol, so it shows where the core assumes the TUI or one attached UI.
 
 ## Run
 
 ```sh
-mise run web -- -- --model fake --no-session
+jig web
+jig web --port 7419 --token-file ~/.local/state/jig/web-token
+jig web -- --model fake --no-session
 ```
 
-`serve.py` starts `jig serve --stdio` with the arguments after `--` and prints a URL with a token. Open the URL. The server listens only on `127.0.0.1`. The proxy exits when no core that it started runs. Each core runs until the proxy exits and the last browser tab on it closes.
+`jig web` listens on `127.0.0.1` and prints a URL with a token. Open the URL to attach to any live core on the machine, resume a saved session, or start a new session on demand. Arguments after `--` are passed to cores spawned on demand.
 
-To attach to an already running core instead of starting a new one, or run a single proxy that connects to any session on the machine:
+To scope `jig web` to a single session or core socket (exiting automatically when that core stops):
 
 ```sh
-python3 examples/web/serve.py --port 0 --session <session-id>
-python3 examples/web/serve.py --port 0 --socket /path/to/sock --background
-python3 examples/web/serve.py --hub --port 7419 --token-file ~/.local/state/jig/web-token
+jig web --attach <session-id> --port 0
+jig web --attach unix:///path/to/sock --port 0
 ```
 
 - `--port PORT` sets the port (default `7419`, `0` picks a free port).
-- `--jig PATH` sets the jig binary. The default is `$JIG`, then `zig-out/bin/jig`, then `jig` on `PATH`.
-- `--socket PATH` attaches to an existing core Unix socket instead of spawning `jig serve --stdio`.
-- `--session ID` attaches to the live core socket for session `ID`.
-- `--hub` stays running across all sessions without starting an initial core.
+- `--attach TARGET` attaches to a session ID (connecting to a live core or resuming it from disk) or a core socket (`unix://PATH`), and exits once that core stops.
+- `--jig PATH` sets the jig binary used when spawning cores. Defaults to the running `jig` executable.
 - `--token-file PATH` reads or generates the auth token in a private (`0600`) file so the URL stays stable across restarts. `JIG_WEB_TOKEN` also supplies a token.
-- `--background` binds the HTTP port, prints the URL, and forks the proxy into the background. In socket mode, the proxy exits automatically after the core stops.
+- `--assets-dir DIR` serves `index.html`, `app.js`, and `vendor/` from `DIR` instead of embedded assets for live frontend editing.
 
 To launch the web UI from a running Jig session's command palette, copy `examples/web/init.lua` into your configuration directory as `web.lua` and add `require("web")` to `init.lua`.
 
@@ -48,16 +47,16 @@ The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent
 - On a touch screen, `Enter` adds a newline. Tap the send button to send.
 - A prompt sent during a run waits in a queue and shows dimmed above the prompt box. `Send now` interrupts the run and sends it. The pencil button puts it back in the prompt box.
 - `/events`, `/rpc`, `/open`, `/sessions`, `/status`, `/upload`, and `/reload` need the token. All requests need a `Host` of `127.0.0.1` or `localhost`. Without these checks, any web page could send prompts to the agent.
-- Reload from Settings or the command palette restarts the active core and reloads `serve.py` in-place with the same port and token, then refreshes the page. Sending `SIGHUP` to `serve.py` also reloads the proxy in-place and refreshes connected tabs.
+- Reload from Settings or the command palette restarts the active core and reloads `jig web` in-place with the same port and token, then refreshes the page. Sending `SIGHUP` to `jig web` also reloads the proxy in-place and refreshes connected tabs.
 - Paste, drag-and-drop, or attach images from the composer. `/upload` saves each image to a private temporary directory and prepends its path to the prompt so the agent can inspect it with `read`.
 
 ## Vendored libraries
 
-Markdown and syntax highlighting use local copies in `examples/web/vendor/` with no network requests at run time:
+Markdown and syntax highlighting use local copies in `src/web/vendor/` embedded into the binary with no network requests at run time:
 
-- `examples/web/vendor/highlight.min.js` (`highlight.js` 11.11.1, BSD-3-Clause in `highlight.js.LICENSE`)
-- `examples/web/vendor/zig.min.js` (`highlightjs-zig` 1.0.2, MIT in `zig.LICENSE`)
-- `examples/web/vendor/markdown-it.min.js` (`markdown-it` 14.1.0, MIT in `markdown-it.LICENSE`)
+- `src/web/vendor/highlight.min.js` (`highlight.js` 11.11.1, BSD-3-Clause in `highlight.js.LICENSE`)
+- `src/web/vendor/zig.min.js` (`highlightjs-zig` 1.0.2, MIT in `zig.LICENSE`)
+- `src/web/vendor/markdown-it.min.js` (`markdown-it` 14.1.0, MIT in `markdown-it.LICENSE`)
 
 ## Test
 

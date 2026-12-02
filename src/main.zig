@@ -44,6 +44,7 @@ const denials = @import("denials.zig");
 const logging = @import("log.zig");
 const trace = @import("trace.zig");
 const tui = @import("tui/tui.zig");
+const web = @import("web.zig");
 
 pub const std_options: std.Options = .{
     .log_level = .debug,
@@ -664,7 +665,7 @@ pub fn parseFlagsNaming(args: []const []const u8, command: Command, unknown: *[]
                 value orelse return error.MissingLevel,
             ) orelse return error.UnknownLevel;
             index += 1;
-        } else if (std.mem.eql(u8, arg, "--session")) {
+        } else if (command == .serve and std.mem.eql(u8, arg, "--session")) {
             flags.session = .{ .id = value orelse return error.MissingSession };
             index += 1;
         } else if (std.mem.eql(u8, arg, "--continue") or std.mem.eql(u8, arg, "-c")) {
@@ -870,6 +871,7 @@ pub fn uiArgs(
     const text = switch (address) {
         .fd => |fd| try arena.print("fd://{d}", .{fd}),
         .unix => |path| try arena.print("unix://{s}", .{path}),
+        .session => |id| id,
     };
     const start = .{ exe, "attach", text };
     return (try kept(arena, &start, args, true, true)).items;
@@ -975,6 +977,9 @@ pub fn main(init: std.process.Init) !void {
     if (args.len > 1 and std.mem.eql(u8, args[1], "docs")) {
         std.process.exit(try docsCommand(arena, io, args[2..]));
     }
+    if (args.len > 1 and std.mem.eql(u8, args[1], "web")) {
+        std.process.exit(try web.command(gpa, arena, io, init.environ_map, args));
+    }
     if (std.mem.eql(u8, std.Io.Dir.path.basename(args[0]), sandbox.launcher_name)) {
         var detail: []const u8 = "";
         const failure = sandbox.launch(arena, io, args[1..], &detail);
@@ -990,8 +995,8 @@ pub fn main(init: std.process.Init) !void {
     const attaches = args.len > 1 and std.mem.eql(u8, args[1], "attach");
     const attach: ?Attach = if (attaches) attachArgs(arena, args) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        error.MissingAddress => fail("jig attach needs an ADDRESS", .{}),
-        error.UnknownAddress => fail("jig attach requires fd://N with N >= 3, or unix://PATH", .{}),
+        error.MissingAddress => fail("jig attach needs a SESSION, unix://PATH, or fd://N", .{}),
+        error.UnknownAddress => fail("jig attach requires a session ID, unix://PATH, or fd://N with N >= 3", .{}),
     } else null;
     const serves = args.len > 1 and std.mem.eql(u8, args[1], "serve");
     const own_args = if (serves) try std.mem.concat(arena, []const u8, &.{ args[0..1], args[2..] }) else args;
@@ -1004,16 +1009,36 @@ pub fn main(init: std.process.Init) !void {
         error.UnknownArgument => fail("unknown argument: {s}", .{unknown}),
         else => fail("{s}", .{explain(err)}),
     };
-    const adopted: ?Adopted = if (attach) |found| .{
-        .connection = found.connect(io) catch |err| switch (err) {
-            error.BadFileDescriptor => fail("jig attach: {s} is not open", .{args[2]}),
-            else => fail("jig attach: cannot connect to {s}: {t}", .{ args[2], err }),
+
+    var adopted: ?Adopted = null;
+    var attach_session: ?AttachSession = null;
+    if (attach) |found| switch (found.address) {
+        .fd, .unix => {
+            adopted = .{
+                .connection = found.connect(io) catch |err| switch (err) {
+                    error.BadFileDescriptor => fail("jig attach: {s} is not open", .{args[2]}),
+                    else => fail("jig attach: cannot connect to {s}: {t}", .{ args[2], err }),
+                },
+                .socket = if (found.address == .unix) found.address.unix else null,
+            };
         },
-        .socket = if (found.address == .unix) found.address.unix else null,
-    } else null;
+        .session => |sid| {
+            if (try liveCore(arena, io, init.environ_map, .{ .id = sid })) |live| {
+                adopted = live;
+            } else {
+                const sessions_root: ?[]const u8 = session_dirs.root(arena, init.environ_map) catch null;
+                const found_cwd: ?[]const u8 = if (sessions_root) |root|
+                    try session_dirs.findSessionCwd(arena, io, root, sid)
+                else
+                    null;
+                const session_cwd = found_cwd orelse fail("jig attach: session {s} not found", .{sid});
+                attach_session = .{ .id = sid, .cwd = session_cwd };
+            }
+        },
+    };
 
     if (!serves) {
-        const ended = try runUi(init, if (attach) |found| found.args else args, flags, adopted);
+        const ended = try runUi(init, if (attach) |found| found.args else args, flags, adopted, attach_session);
 
         if (ended.session_id.len > 0) {
             const stdout = std.Io.File.stdout();
@@ -1024,7 +1049,7 @@ pub fn main(init: std.process.Init) !void {
                 .mode = terminalMode(io, stdout, init.environ_map),
             };
             // ziglint-ignore: Z026
-            writeResumeHint(term, ended.session_id, ended.session_cwd, cwd) catch {};
+            writeResumeHint(term, ended.session_id) catch {};
             // ziglint-ignore: Z026
             out.interface.flush() catch {};
         }
@@ -2467,7 +2492,18 @@ fn connectUnixSocket(io: std.Io, path: []const u8) ?std.Io.File {
 /// core process. Restarts the core when one ends while keeping a saved session
 /// file. The core logs to `flags.log_file` or a private TUI log file. Returns
 /// the active session ID and any failure reason, with the terminal restored.
-fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adopted: ?Adopted) !Ending {
+const AttachSession = struct {
+    id: []const u8,
+    cwd: []const u8,
+};
+
+fn runUi(
+    init: std.process.Init,
+    ui_args: []const []const u8,
+    flags: Flags,
+    adopted: ?Adopted,
+    attach_session: ?AttachSession,
+) !Ending {
     const gpa = init.gpa;
     const io = init.io;
     const arena = init.arena.allocator();
@@ -2484,8 +2520,9 @@ fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adop
 
     var exe_buffer: [std.fs.max_path_bytes]u8 = undefined;
     const exe = exe_buffer[0..try std.process.executablePath(io, &exe_buffer)];
-    var core_args = try coreArgs(arena, exe, args, "", null);
-    var core_cwd: std.process.Child.Cwd = .inherit;
+    const initial_id = if (attach_session) |s| s.id else "";
+    var core_args = try coreArgs(arena, exe, args, initial_id, null);
+    var core_cwd: std.process.Child.Cwd = if (attach_session) |s| .{ .path = s.cwd } else .inherit;
 
     const sessions_root: ?[]const u8 = session_dirs.root(arena, init.environ_map) catch null;
     const runtime_parent: ?[]const u8 = shims.runtimeParent(arena, io, init.environ_map) catch null;
@@ -2721,6 +2758,8 @@ pub const Attach = struct {
         fd: std.Io.File.Handle,
         /// The absolute path of a core's socket.
         unix: []const u8,
+        /// A session identifier resolved against live cores or saved sessions.
+        session: []const u8,
     };
 
     /// How long a UI waits for a core that restarts to listen again.
@@ -2746,6 +2785,7 @@ pub const Attach = struct {
                     break :blk .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } };
                 }
             },
+            .session => return error.UnknownAddress,
         };
         if (std.c.fcntl(file.handle, std.c.F.SETFD, @as(c_int, std.c.FD_CLOEXEC)) != 0) {
             if (self.address == .unix) file.close(io);
@@ -2792,12 +2832,18 @@ fn attachArgs(gpa: std.mem.Allocator, args: []const []const u8) !Attach {
         return .{ .address = .{ .unix = path }, .args = rest };
     }
     const scheme = "fd://";
-    if (!std.mem.startsWith(u8, address, scheme)) return error.UnknownAddress;
-    const body = address[scheme.len..];
-    const fd = std.fmt.parseInt(u31, body, 10) catch return error.UnknownAddress;
-    // The standard streams are the terminal.
-    if (fd < 3) return error.UnknownAddress;
-    return .{ .address = .{ .fd = fd }, .args = rest };
+    if (std.mem.startsWith(u8, address, scheme)) {
+        const body = address[scheme.len..];
+        const fd = std.fmt.parseInt(u31, body, 10) catch return error.UnknownAddress;
+        // The standard streams are the terminal.
+        if (fd < 3) return error.UnknownAddress;
+        return .{ .address = .{ .fd = fd }, .args = rest };
+    }
+    if (address.len == 0 or address[0] == '-' or std.mem.findScalar(u8, address, ':') != null) {
+        return error.UnknownAddress;
+    }
+    if (!session_dirs.validSessionId(address)) return error.UnknownAddress;
+    return .{ .address = .{ .session = address }, .args = rest };
 }
 
 const Ending = struct {
@@ -2848,35 +2894,12 @@ fn terminalMode(io: std.Io, file: std.Io.File, env: *const std.process.Environ.M
     return std.Io.Terminal.Mode.detect(io, file, no_color, force) catch .no_color;
 }
 
-fn writeShellPath(writer: *std.Io.Writer, path: []const u8) std.Io.Writer.Error!void {
-    const safe = for (path) |ch| {
-        if (!std.ascii.isAlphanumeric(ch) and std.mem.findScalar(u8, "/._-+", ch) == null) break false;
-    } else path.len > 0;
-    if (safe) return writer.writeAll(path);
-    try writer.writeByte('\'');
-    for (path) |ch| {
-        if (ch == '\'') try writer.writeAll("'\\''") else try writer.writeByte(ch);
-    }
-    try writer.writeByte('\'');
-}
-
-fn writeResumeHint(
-    term: std.Io.Terminal,
-    session_id: []const u8,
-    session_cwd: []const u8,
-    initial_cwd: []const u8,
-) std.Io.Terminal.SetColorError!void {
+fn writeResumeHint(term: std.Io.Terminal, session_id: []const u8) std.Io.Terminal.SetColorError!void {
     if (session_id.len == 0) return;
     try term.setColor(.dim);
     try term.writer.writeAll("Resume this session with:");
     try term.setColor(.reset);
-    try term.writer.writeByte('\n');
-    if (session_cwd.len > 0 and initial_cwd.len > 0 and !std.mem.eql(u8, session_cwd, initial_cwd)) {
-        try term.writer.writeAll("cd ");
-        try writeShellPath(term.writer, session_cwd);
-        try term.writer.writeAll(" && ");
-    }
-    try term.writer.print("jig --session {s}\n", .{session_id});
+    try term.writer.print("\njig attach {s}\n", .{session_id});
 }
 
 /// Runs `argv` in place of this process, with `connection` open. Returns
@@ -3120,41 +3143,23 @@ test "why jig stops names what the core wrote and keeps the prompt that was not 
 test "writeResumeHint prints the resume command only when a session id is present" {
     var empty: std.Io.Writer.Allocating = .init(testing.allocator);
     defer empty.deinit();
-    try writeResumeHint(.{ .writer = &empty.writer, .mode = .escape_codes }, "", "/work", "/work");
+    try writeResumeHint(.{ .writer = &empty.writer, .mode = .escape_codes }, "");
     try testing.expectEqualStrings("", empty.written());
 
     var plain: std.Io.Writer.Allocating = .init(testing.allocator);
     defer plain.deinit();
-    try writeResumeHint(.{ .writer = &plain.writer, .mode = .no_color }, "20261124T140607-e3b1d764", "/work", "/work");
+    try writeResumeHint(.{ .writer = &plain.writer, .mode = .no_color }, "20261124T140607-e3b1d764");
     try testing.expectEqualStrings(
-        "Resume this session with:\njig --session 20261124T140607-e3b1d764\n",
+        "Resume this session with:\njig attach 20261124T140607-e3b1d764\n",
         plain.written(),
     );
 
     var styled: std.Io.Writer.Allocating = .init(testing.allocator);
     defer styled.deinit();
-    try writeResumeHint(
-        .{ .writer = &styled.writer, .mode = .escape_codes },
-        "20261124T140607-e3b1d764",
-        "/work",
-        "/work",
-    );
+    try writeResumeHint(.{ .writer = &styled.writer, .mode = .escape_codes }, "20261124T140607-e3b1d764");
     try testing.expectEqualStrings(
-        "\x1b[2mResume this session with:\x1b[0m\njig --session 20261124T140607-e3b1d764\n",
+        "\x1b[2mResume this session with:\x1b[0m\njig attach 20261124T140607-e3b1d764\n",
         styled.written(),
-    );
-
-    var moved: std.Io.Writer.Allocating = .init(testing.allocator);
-    defer moved.deinit();
-    try writeResumeHint(
-        .{ .writer = &moved.writer, .mode = .no_color },
-        "20261124T140607-e3b1d764",
-        "/other/my app",
-        "/work",
-    );
-    try testing.expectEqualStrings(
-        "Resume this session with:\ncd '/other/my app' && jig --session 20261124T140607-e3b1d764\n",
-        moved.written(),
     );
 }
 
@@ -3235,6 +3240,7 @@ test {
     _ = @import("Journal.zig");
     _ = @import("session_dirs.zig");
     _ = @import("session_list.zig");
+    _ = @import("web.zig");
     _ = @import("providers/http.zig");
     _ = @import("providers/fake.zig");
     _ = @import("testing.zig");
@@ -3309,8 +3315,12 @@ test "the session flags pick a new session, none, the one used last or one by it
     try testing.expectEqual(Flags.Session.new, (try parseFlags(&.{"jig"})).session);
     try testing.expectEqual(Flags.Session.none, (try parseFlags(&.{ "jig", "--no-session" })).session);
     try testing.expectEqual(Flags.Session.last_used, (try parseFlags(&.{ "jig", "--continue" })).session);
-    try testing.expectEqualStrings("abc", (try parseFlags(&.{ "jig", "--session", "abc" })).session.id);
-    try testing.expectError(error.MissingSession, parseFlags(&.{ "jig", "--session" }));
+    var unknown: []const u8 = "";
+    try testing.expectError(error.UnknownArgument, parseFlagsNaming(&.{ "jig", "--session", "abc" }, .ui, &unknown));
+    try testing.expectEqualStrings("--session", unknown);
+    const serve_flags = try parseFlagsNaming(&.{ "jig", "--session", "abc" }, .serve, &unknown);
+    try testing.expectEqualStrings("abc", serve_flags.session.id);
+    try testing.expectError(error.MissingSession, parseFlagsNaming(&.{ "jig", "--session" }, .serve, &unknown));
     try testing.expectEqual(null, (try parseFlags(&.{"jig"})).model);
     try testing.expectEqual(null, (try parseFlags(&.{"jig"})).level);
 }
@@ -3338,6 +3348,10 @@ test "jig attach takes the address of a core and the flags of jig" {
     const socket = try attachArgs(testing.allocator, &.{ "jig", "attach", "unix:///tmp/sock" });
     defer testing.allocator.free(socket.args);
     try testing.expectEqualStrings("/tmp/sock", socket.address.unix);
+    const session = try attachArgs(testing.allocator, &.{ "jig", "attach", "20261124T140607-e3b1d764", "--no-init" });
+    defer testing.allocator.free(session.args);
+    try testing.expectEqualStrings("20261124T140607-e3b1d764", session.address.session);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "jig", "--no-init" }), session.args);
     try testing.expectError(error.MissingAddress, attachArgs(testing.allocator, &.{ "jig", "attach" }));
     for ([_][]const u8{
         "fd://",
@@ -3354,6 +3368,8 @@ test "jig attach takes the address of a core and the flags of jig" {
         "unix://sock",
         "localhost:7000",
         "tcp://localhost:7000",
+        "../bad",
+        "-flag",
     }) |address| {
         try testing.expectError(error.UnknownAddress, attachArgs(testing.allocator, &.{ "jig", "attach", address }));
     }
@@ -3371,7 +3387,7 @@ test "an argument that jig does not know is an error that names it" {
     try testing.expectError(error.UnknownArgument, parseFlagsNaming(&.{ "jig", "prompt" }, .ui, &unknown));
     try testing.expectEqualStrings("prompt", unknown);
     // The value of a flag is not a separate argument.
-    try testing.expectEqualStrings("-x", (try parseFlags(&.{ "jig", "--session", "-x" })).session.id);
+    try testing.expectEqualStrings("-x", (try parseFlags(&.{ "jig", "--model", "-x" })).model.?);
 }
 
 test "a restart that cannot start the program lets the core's end read on" {

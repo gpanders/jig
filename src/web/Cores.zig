@@ -1,0 +1,621 @@
+//! Tracks Jig cores served by the web UI proxy: spawned `jig serve --stdio`
+//! cores and live cores discovered from runtime sockets.
+
+const std = @import("std");
+
+const protocol = @import("../protocol.zig");
+const session_dirs = @import("../session_dirs.zig");
+const session_list = @import("../session_list.zig");
+const shims = @import("../shims.zig");
+const wire = @import("../wire.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+pub const Settle = enum { restart, end };
+
+pub const Target = union(enum) {
+    spawned: *SpawnedCore,
+    live: []const u8,
+
+    pub fn socketPath(self: Target, arena: Allocator, io: Io, runtime_parent: []const u8) ![]const u8 {
+        return switch (self) {
+            .spawned => |core| core.socketPath(arena, runtime_parent, 10_000),
+            .live => |path| {
+                if (!socketAccepts(io, path)) return error.Unavailable;
+                return path;
+            },
+        };
+    }
+
+    pub fn settle(self: Target, arena: Allocator, io: Io, runtime_parent: []const u8) Settle {
+        return switch (self) {
+            .spawned => |core| {
+                _ = core.socketPath(arena, runtime_parent, 10_000) catch return .end;
+                return .restart;
+            },
+            .live => |path| settleLive(io, path, 2_000),
+        };
+    }
+};
+
+/// A `jig serve --stdio` core started by the proxy. Its stdin stays open while
+/// the proxy runs so the core stays alive until closed or stopped.
+pub const SpawnedCore = struct {
+    gpa: Allocator,
+    io: Io,
+    process: std.process.Child,
+    stdin: ?Io.File,
+    stdout: Io.File,
+    stdin_lock: Io.Mutex = .init,
+    state_lock: Io.Mutex = .init,
+    next_id: u32 = 1,
+    waiting_id: u64 = 0,
+    waiting_session: ?[]u8 = null,
+    waiting_done: Io.Event = .unset,
+    ended: Io.Event = .unset,
+    changed: *Io.Event,
+    id: ?[]u8 = null,
+    reader_task: ?Io.Future(void) = null,
+
+    pub fn start(
+        gpa: Allocator,
+        io: Io,
+        argv: []const []const u8,
+        cwd_path: ?[]const u8,
+        env: *const std.process.Environ.Map,
+        changed: *Io.Event,
+    ) !*SpawnedCore {
+        const self = try gpa.create(SpawnedCore);
+        errdefer gpa.destroy(self);
+
+        var cwd_dir: ?Io.Dir = null;
+        if (cwd_path) |path| if (path.len > 0) {
+            cwd_dir = Io.Dir.cwd().openDir(io, path, .{}) catch null;
+        };
+        defer if (cwd_dir) |d| d.close(io);
+
+        var child = try std.process.spawn(io, .{
+            .argv = argv,
+            .cwd = if (cwd_dir) |d| .{ .dir = d } else .inherit,
+            .environ_map = env,
+            .stdin = .pipe,
+            .stdout = .pipe,
+            .stderr = .inherit,
+        });
+        const stdin = child.stdin.?;
+        const stdout = child.stdout.?;
+        child.stdin = null;
+        child.stdout = null;
+        errdefer {
+            stdin.close(io);
+            stdout.close(io);
+            child.kill(io);
+        }
+
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .process = child,
+            .stdin = stdin,
+            .stdout = stdout,
+            .changed = changed,
+        };
+        self.reader_task = try io.concurrent(readLoop, .{self});
+        return self;
+    }
+
+    fn readLoop(self: *SpawnedCore) void {
+        defer {
+            self.stdout.close(self.io);
+            self.ended.set(self.io);
+            self.state_lock.lockUncancelable(self.io);
+            self.waiting_done.set(self.io);
+            self.state_lock.unlock(self.io);
+            self.changed.set(self.io);
+        }
+        var buf: [4096]u8 = undefined;
+        var reader = self.stdout.readerStreaming(self.io, &buf);
+        var line: Io.Writer.Allocating = .init(self.gpa);
+        defer line.deinit();
+
+        while (true) {
+            line.clearRetainingCapacity();
+            _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(256 * 1024)) catch return;
+            _ = reader.interface.takeByte() catch return;
+            self.handleStdoutLine(line.written());
+        }
+    }
+
+    fn handleStdoutLine(self: *SpawnedCore, raw: []const u8) void {
+        if (raw.len == 0) return;
+        const methods: wire.Methods = .{ .of = statusMethod };
+        const message = wire.readMessage(self.gpa, raw, methods) catch return;
+        defer message.deinit(self.gpa);
+        const resp = switch (message) {
+            .response => |r| r,
+            else => return,
+        };
+        const info = switch (resp.outcome) {
+            .result => |res| switch (res) {
+                .status => |s| s,
+                else => return,
+            },
+            .err => return,
+        };
+        self.state_lock.lockUncancelable(self.io);
+        defer self.state_lock.unlock(self.io);
+        if (self.waiting_id == resp.id and info.id.len > 0) {
+            if (self.waiting_session) |old| self.gpa.free(old);
+            self.waiting_session = self.gpa.dupe(u8, info.id) catch null;
+            self.waiting_done.set(self.io);
+        }
+    }
+
+    fn statusMethod(_: ?*anyopaque, _: protocol.RequestId) ?std.meta.Tag(protocol.Request.Method) {
+        return .status;
+    }
+
+    fn queryStatusId(self: *SpawnedCore, arena: Allocator, timeout_ms: u64) ?[]const u8 {
+        self.state_lock.lockUncancelable(self.io);
+        const req_id = self.next_id;
+        self.next_id += 1;
+        self.waiting_id = req_id;
+        if (self.waiting_session) |old| {
+            self.gpa.free(old);
+            self.waiting_session = null;
+        }
+        self.waiting_done.reset();
+        self.state_lock.unlock(self.io);
+
+        if (!self.writeStatusRequest(req_id)) return null;
+
+        self.waiting_done.waitTimeout(self.io, .{ .duration = .{
+            .raw = .fromMilliseconds(@intCast(timeout_ms)),
+            .clock = .awake,
+        } }) catch {}; // ziglint-ignore: Z026
+
+        self.state_lock.lockUncancelable(self.io);
+        defer self.state_lock.unlock(self.io);
+        self.waiting_id = 0;
+        const found = self.waiting_session orelse return null;
+        return arena.dupe(u8, found) catch null;
+    }
+
+    fn writeStatusRequest(self: *SpawnedCore, req_id: u32) bool {
+        self.stdin_lock.lockUncancelable(self.io);
+        defer self.stdin_lock.unlock(self.io);
+        const stdin = self.stdin orelse return false;
+        var buf: [128]u8 = undefined;
+        var writer = stdin.writerStreaming(self.io, &buf);
+        wire.writeRequest(&writer.interface, .{ .id = req_id, .method = .status }) catch return false;
+        writer.interface.flush() catch return false;
+        return true;
+    }
+
+    /// Waits until the spawned core reports a session id and accepts connections on its socket.
+    pub fn socketPath(self: *SpawnedCore, arena: Allocator, runtime_parent: []const u8, timeout_ms: u64) ![]const u8 {
+        const deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, @intCast(timeout_ms));
+        while (!self.ended.isSet() and Io.Clock.awake.now(self.io).toMilliseconds() < deadline_ms) {
+            if (self.queryStatusId(arena, 1000)) |sid| {
+                const path = try Io.Dir.path.join(arena, &.{ runtime_parent, sid, "sock" });
+                if (socketAccepts(self.io, path)) {
+                    self.state_lock.lockUncancelable(self.io);
+                    defer self.state_lock.unlock(self.io);
+                    if (self.id) |old| self.gpa.free(old);
+                    self.id = try self.gpa.dupe(u8, sid);
+                    return path;
+                }
+            }
+            self.ended.waitTimeout(self.io, .{ .duration = .{
+                .raw = .fromMilliseconds(50),
+                .clock = .awake,
+            } }) catch {}; // ziglint-ignore: Z026
+        }
+        return error.Unavailable;
+    }
+
+    pub fn currentId(self: *SpawnedCore, arena: Allocator) ?[]const u8 {
+        self.state_lock.lockUncancelable(self.io);
+        defer self.state_lock.unlock(self.io);
+        const sid = self.id orelse return null;
+        return arena.dupe(u8, sid) catch null;
+    }
+
+    pub fn isRunning(self: *const SpawnedCore) bool {
+        return !self.ended.isSet();
+    }
+
+    pub fn closeAndDestroy(self: *SpawnedCore) u8 {
+        self.stdin_lock.lockUncancelable(self.io);
+        if (self.stdin) |stdin| {
+            stdin.close(self.io);
+            self.stdin = null;
+        }
+        self.stdin_lock.unlock(self.io);
+
+        self.ended.waitTimeout(self.io, .{ .duration = .{
+            .raw = .fromSeconds(5),
+            .clock = .awake,
+        } }) catch {
+            self.process.kill(self.io);
+        };
+        if (self.reader_task) |*task| task.await(self.io);
+        const code: u8 = if (self.process.id != null)
+            termCode(self.process.wait(self.io) catch std.process.Child.Term{ .exited = 1 })
+        else
+            0;
+
+        if (self.id) |sid| self.gpa.free(sid);
+        if (self.waiting_session) |sid| self.gpa.free(sid);
+        const gpa = self.gpa;
+        self.* = undefined;
+        gpa.destroy(self);
+        return code;
+    }
+};
+
+fn termCode(term: std.process.Child.Term) u8 {
+    return switch (term) {
+        .exited => |c| c,
+        else => 1,
+    };
+}
+
+pub const First = union(enum) {
+    spawned: *SpawnedCore,
+    live: []const u8,
+};
+
+const Cores = @This();
+
+gpa: Allocator,
+io: Io,
+env: *const std.process.Environ.Map,
+jig_exe: []const u8,
+base_args: []const []const u8,
+runtime_parent: []const u8,
+sessions_root: ?[]const u8,
+first: ?First = null,
+started: std.ArrayList(*SpawnedCore) = .empty,
+lock: Io.Mutex = .init,
+open_lock: Io.Mutex = .init,
+changed: Io.Event = .unset,
+
+pub fn init(
+    target: *Cores,
+    gpa: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    jig_exe: []const u8,
+    core_args: []const []const u8,
+    runtime_parent: []const u8,
+    sessions_root: ?[]const u8,
+) !void {
+    const base_args = try withoutSessionArgs(gpa, core_args);
+    target.* = .{
+        .gpa = gpa,
+        .io = io,
+        .env = env,
+        .jig_exe = jig_exe,
+        .base_args = base_args,
+        .runtime_parent = runtime_parent,
+        .sessions_root = sessions_root,
+    };
+}
+
+pub fn close(self: *Cores) u8 {
+    const gpa = self.gpa;
+    self.lock.lockUncancelable(self.io);
+    const list = self.started.toOwnedSlice(gpa) catch &.{};
+    self.lock.unlock(self.io);
+    defer gpa.free(list);
+
+    var first_code: u8 = 0;
+    for (list, 0..) |core, i| {
+        const code = core.closeAndDestroy();
+        if (i == 0) first_code = code;
+    }
+    gpa.free(self.base_args);
+    self.* = undefined;
+    return first_code;
+}
+
+pub fn startCore(self: *Cores, extra_args: []const []const u8, cwd_path: ?[]const u8) !*SpawnedCore {
+    var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.appendSlice(arena, &.{ self.jig_exe, "serve", "--stdio" });
+    try argv.appendSlice(arena, extra_args);
+
+    const core = try SpawnedCore.start(self.gpa, self.io, argv.items, cwd_path, self.env, &self.changed);
+    _ = core.socketPath(arena, self.runtime_parent, 10_000) catch |err| {
+        _ = core.closeAndDestroy();
+        return err;
+    };
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    try self.started.append(self.gpa, core);
+    return core;
+}
+
+pub fn running(self: *Cores) bool {
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    for (self.started.items) |core| {
+        if (core.isRunning()) return true;
+    }
+    return false;
+}
+
+pub fn firstLiveAlive(self: *const Cores) bool {
+    const first = self.first orelse return true;
+    return switch (first) {
+        .spawned => false,
+        .live => |path| liveAlive(self.io, path),
+    };
+}
+
+pub fn findSpawned(self: *Cores, sid: []const u8) ?*SpawnedCore {
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    for (self.started.items) |core| {
+        if (!core.isRunning()) continue;
+        core.state_lock.lockUncancelable(self.io);
+        const matches = if (core.id) |id| std.mem.eql(u8, id, sid) else false;
+        core.state_lock.unlock(self.io);
+        if (matches) return core;
+    }
+    return null;
+}
+
+pub fn resolveTarget(self: *Cores, arena: Allocator, sid: []const u8) !?Target {
+    if (sid.len == 0) {
+        const first = self.first orelse return null;
+        return switch (first) {
+            .spawned => |core| .{ .spawned = core },
+            .live => |path| .{ .live = path },
+        };
+    }
+    if (!session_dirs.validSessionId(sid)) return error.NotFound;
+    if (self.findSpawned(sid)) |core| return .{ .spawned = core };
+    const path = try Io.Dir.path.join(arena, &.{ self.runtime_parent, sid, "sock" });
+    return .{ .live = path };
+}
+
+pub const OpenError = error{ NotFound, Unavailable, OutOfMemory };
+
+/// Ensures a core is running `sid` (or picks a default session when `sid` is empty).
+/// Returns null when no live session exists and no target core is attached.
+pub fn openSession(self: *Cores, arena: Allocator, sid: []const u8) OpenError!?[]const u8 {
+    self.open_lock.lockUncancelable(self.io);
+    defer self.open_lock.unlock(self.io);
+
+    if (sid.len == 0) return self.openDefault(arena);
+    if (std.mem.eql(u8, sid, "new")) {
+        const core = self.startCore(self.base_args, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Unavailable,
+        };
+        return core.currentId(arena) orelse error.Unavailable;
+    }
+    if (!session_dirs.validSessionId(sid)) return error.NotFound;
+    if (self.findSpawned(sid) != null) return sid;
+    const sock = try Io.Dir.path.join(arena, &.{ self.runtime_parent, sid, "sock" });
+    if (socketAccepts(self.io, sock)) return sid;
+
+    const cwd: ?[]const u8 = if (self.sessions_root) |root|
+        (session_dirs.findSessionCwd(arena, self.io, root, sid) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.Unavailable,
+        })
+    else
+        null;
+    const found_cwd = cwd orelse return error.NotFound;
+
+    const entries = self.collectSessions(arena, true, "") catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Unavailable,
+    };
+    for (entries) |entry| {
+        if (std.mem.eql(u8, entry.id, sid) and entry.older_core) return error.NotFound;
+    }
+
+    var args: std.ArrayList([]const u8) = .empty;
+    try args.appendSlice(arena, self.base_args);
+    try args.appendSlice(arena, &.{ "--session", sid });
+    const core = self.startCore(args.items, if (found_cwd.len > 0) found_cwd else null) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.Unavailable,
+    };
+    return core.currentId(arena) orelse error.Unavailable;
+}
+
+fn openDefault(self: *Cores, arena: Allocator) OpenError!?[]const u8 {
+    const first = self.first orelse {
+        const entries = self.collectSessions(arena, true, "") catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return null,
+        };
+        for (entries) |entry| {
+            if (entry.live != null) return entry.id;
+        }
+        return null;
+    };
+    return switch (first) {
+        .spawned => |core| {
+            _ = core.socketPath(arena, self.runtime_parent, 10_000) catch return error.Unavailable;
+            return core.currentId(arena) orelse error.Unavailable;
+        },
+        .live => |path| {
+            const info = session_list.probeSocket(self.gpa, self.io, path) orelse return error.Unavailable;
+            defer info.deinit(self.gpa);
+            if (info.id.len == 0) return error.Unavailable;
+            return try arena.dupe(u8, info.id);
+        },
+    };
+}
+
+pub const SessionJson = struct {
+    id: []const u8,
+    cwd: []const u8,
+    mtime_ms: i64,
+    preview: []const u8,
+    title: []const u8,
+    locked: bool,
+    live: ?[]const u8,
+    activity: ?[]const u8,
+    older_core: bool,
+};
+
+pub fn listSessionsJson(self: *Cores, arena: Allocator, show_all: bool, cwd: []const u8) ![]const u8 {
+    const entries = try self.collectSessions(arena, show_all, cwd);
+    var out: Io.Writer.Allocating = .init(arena);
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try jw.write(entries);
+    return out.written();
+}
+
+pub fn liveStatusJson(self: *Cores, arena: Allocator) ![]const u8 {
+    const live_cores = try shims.liveCores(arena, self.io, self.runtime_parent);
+    var out: Io.Writer.Allocating = .init(arena);
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try jw.beginObject();
+    for (live_cores) |core| {
+        const info = session_list.probeSocket(self.gpa, self.io, core.socket) orelse continue;
+        defer info.deinit(self.gpa);
+        if (info.id.len == 0) continue;
+        const st = liveStateAndActivity(info.status);
+        try jw.objectField(info.id);
+        try jw.write(.{ .state = st.state, .activity = st.activity });
+    }
+    try jw.endObject();
+    return out.written();
+}
+
+fn collectSessions(self: *Cores, arena: Allocator, show_all: bool, cwd: []const u8) ![]SessionJson {
+    var by_id: std.array_hash_map.String(SessionJson) = .empty;
+
+    if (self.sessions_root) |root| {
+        const saved = try session_dirs.list(self.gpa, self.io, root, null);
+        defer session_dirs.freeSummaries(self.gpa, saved);
+        for (saved) |summary| {
+            const id = try arena.dupe(u8, summary.id);
+            try by_id.put(arena, id, .{
+                .id = id,
+                .cwd = try arena.dupe(u8, summary.cwd),
+                .mtime_ms = summary.mtime_ms,
+                .preview = try arena.dupe(u8, summary.preview),
+                .title = try arena.dupe(u8, summary.title),
+                .locked = summary.locked,
+                .live = null,
+                .activity = null,
+                .older_core = false,
+            });
+        }
+    }
+
+    const now_ms = Io.Clock.real.now(self.io).toMilliseconds();
+    const live_cores = try shims.liveCores(arena, self.io, self.runtime_parent);
+    for (live_cores) |core| {
+        const info = session_list.probeSocket(self.gpa, self.io, core.socket) orelse continue;
+        defer info.deinit(self.gpa);
+        if (info.id.len == 0) continue;
+        const st = liveStateAndActivity(info.status);
+        const activity: ?[]const u8 = if (st.activity) |a| try arena.dupe(u8, a) else null;
+
+        if (by_id.getPtr(info.id)) |entry| {
+            entry.live = st.state;
+            entry.activity = activity;
+            if (entry.preview.len == 0 and info.preview.len > 0) entry.preview = try arena.dupe(u8, info.preview);
+            entry.title = try arena.dupe(u8, info.title);
+            if (entry.cwd.len == 0 and info.cwd.len > 0) entry.cwd = try arena.dupe(u8, info.cwd);
+        } else {
+            const id = try arena.dupe(u8, info.id);
+            try by_id.put(arena, id, .{
+                .id = id,
+                .cwd = try arena.dupe(u8, info.cwd),
+                .mtime_ms = now_ms,
+                .preview = try arena.dupe(u8, info.preview),
+                .title = try arena.dupe(u8, info.title),
+                .locked = false,
+                .live = st.state,
+                .activity = activity,
+                .older_core = false,
+            });
+        }
+    }
+
+    var result: std.ArrayList(SessionJson) = .empty;
+    for (by_id.values()) |raw| {
+        var entry = raw;
+        if (!show_all and cwd.len > 0 and !std.mem.eql(u8, entry.cwd, cwd)) continue;
+        entry.older_core = entry.locked and entry.live == null;
+        try result.append(arena, entry);
+    }
+    std.mem.sort(SessionJson, result.items, {}, sessionNewer);
+    return result.items;
+}
+
+fn sessionNewer(_: void, a: SessionJson, b: SessionJson) bool {
+    if (a.mtime_ms != b.mtime_ms) return a.mtime_ms > b.mtime_ms;
+    return std.mem.order(u8, a.id, b.id) == .gt;
+}
+
+fn liveStateAndActivity(status: protocol.Status) struct { state: []const u8, activity: ?[]const u8 } {
+    const activity: ?[]const u8 = if (status.activity) |act| act.text else null;
+    if (status.blocked != null) return .{ .state = "blocked", .activity = activity };
+    if (status.run != null) return .{ .state = "working", .activity = activity };
+    if (status.failure) |failure| return .{ .state = "error", .activity = failure };
+    return .{ .state = "idle", .activity = null };
+}
+
+pub fn socketAccepts(io: Io, path: []const u8) bool {
+    const addr = shims.unixAddress(path) catch return false;
+    const stream = addr.connect(io) catch return false;
+    stream.close(io);
+    return true;
+}
+
+fn liveAlive(io: Io, sock_path: []const u8) bool {
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (Io.Dir.path.dirname(sock_path)) |dir| {
+        if (std.mem.print(&path_buf, "{s}/pid", .{dir})) |pid_path| {
+            var pid_buf: [32]u8 = undefined;
+            if (Io.Dir.cwd().readFile(io, pid_path, &pid_buf)) |text| {
+                const trimmed = std.mem.trim(u8, text, " \t\r\n");
+                if (std.fmt.parseInt(std.c.pid_t, trimmed, 10)) |pid| {
+                    if (pid > 0) return std.c.kill(pid, @fromBackingInt(@intCast(0))) == 0;
+                } else |_| {}
+            } else |_| {}
+        } else |_| {}
+    }
+    return socketAccepts(io, sock_path);
+}
+
+fn settleLive(io: Io, path: []const u8, timeout_ms: u64) Settle {
+    const deadline_ms = Io.Clock.awake.now(io).toMilliseconds() + @as(i64, @intCast(timeout_ms));
+    while (Io.Clock.awake.now(io).toMilliseconds() < deadline_ms) {
+        if (socketAccepts(io, path)) return .restart;
+        io.sleep(.fromMilliseconds(100), .awake) catch return .end;
+    }
+    return .end;
+}
+
+fn withoutSessionArgs(gpa: Allocator, args: []const []const u8) Allocator.Error![]const []const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(gpa);
+    var skip = false;
+    for (args) |arg| {
+        if (skip) {
+            skip = false;
+        } else if (std.mem.eql(u8, arg, "--session")) {
+            skip = true;
+        } else if (!std.mem.eql(u8, arg, "--continue") and !std.mem.eql(u8, arg, "-c")) {
+            try out.append(gpa, arg);
+        }
+    }
+    return out.toOwnedSlice(gpa);
+}

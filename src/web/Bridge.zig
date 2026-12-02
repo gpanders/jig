@@ -1,0 +1,347 @@
+//! Bridges each browser SSE connection to a Jig core's Unix socket as a
+//! separate UI client.
+
+const std = @import("std");
+
+const Cores = @import("Cores.zig");
+const shims = @import("../shims.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+
+const max_queued_events: usize = 16_384;
+const max_core_line_bytes: usize = 16 * 1024 * 1024;
+
+pub const Event = union(enum) {
+    hello: []u8,
+    message: []u8,
+    reload,
+    end,
+
+    pub fn deinit(self: Event, gpa: Allocator) void {
+        switch (self) {
+            .hello => |s| gpa.free(s),
+            .message => |s| gpa.free(s),
+            .reload, .end => {},
+        }
+    }
+};
+
+pub const Client = struct {
+    gpa: Allocator,
+    io: Io,
+    bridge: *Bridge,
+    token: [16]u8,
+    fd: std.posix.fd_t,
+    target: Cores.Target,
+    live_path: ?[]u8,
+    runtime_parent: []const u8,
+    write_lock: Io.Mutex = .init,
+    queue_lock: Io.Mutex = .init,
+    queue_ready: Io.Event = .unset,
+    queue: std.ArrayList(Event) = .empty,
+    queue_head: usize = 0,
+    queue_closed: bool = false,
+    closed: std.atomic.Value(bool) = .init(false),
+    disconnect_started: std.atomic.Value(bool) = .init(false),
+    refs: std.atomic.Value(u32) = .init(1),
+    reader_task: ?Io.Future(void) = null,
+
+    pub fn tokenSlice(self: *const Client) []const u8 {
+        return &self.token;
+    }
+
+    pub fn retain(self: *Client) void {
+        _ = self.refs.fetchAdd(1, .monotonic);
+    }
+
+    pub fn release(self: *Client) void {
+        if (self.refs.fetchSub(1, .acq_rel) != 1) return;
+        const gpa = self.gpa;
+        const file: Io.File = .{ .handle = self.fd, .flags = .{ .nonblocking = false } };
+        file.close(self.io);
+        for (self.queue.items[self.queue_head..]) |ev| ev.deinit(gpa);
+        self.queue.deinit(gpa);
+        if (self.live_path) |p| gpa.free(p);
+        self.* = undefined;
+        gpa.destroy(self);
+    }
+
+    pub fn push(self: *Client, ev: Event) void {
+        self.queue_lock.lockUncancelable(self.io);
+        defer self.queue_lock.unlock(self.io);
+        if (self.queue_closed or self.queue.items.len - self.queue_head >= max_queued_events) {
+            ev.deinit(self.gpa);
+            return;
+        }
+        self.queue.append(self.gpa, ev) catch {
+            ev.deinit(self.gpa);
+            return;
+        };
+        self.queue_ready.set(self.io);
+    }
+
+    pub fn closeQueue(self: *Client) void {
+        self.queue_lock.lockUncancelable(self.io);
+        defer self.queue_lock.unlock(self.io);
+        self.queue_closed = true;
+        self.queue_ready.set(self.io);
+    }
+
+    pub const PopResult = union(enum) {
+        event: Event,
+        timeout,
+        closed,
+    };
+
+    pub fn popTimeout(self: *Client, timeout_ms: u64) PopResult {
+        const deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, @intCast(timeout_ms));
+        while (true) {
+            self.queue_lock.lockUncancelable(self.io);
+            if (self.queue_head < self.queue.items.len) {
+                const ev = self.queue.items[self.queue_head];
+                self.queue_head += 1;
+                if (self.queue_head == self.queue.items.len) {
+                    self.queue.clearRetainingCapacity();
+                    self.queue_head = 0;
+                }
+                self.queue_lock.unlock(self.io);
+                return .{ .event = ev };
+            }
+            if (self.queue_closed) {
+                self.queue_lock.unlock(self.io);
+                return .closed;
+            }
+            self.queue_ready.reset();
+            self.queue_lock.unlock(self.io);
+
+            const now_ms = Io.Clock.awake.now(self.io).toMilliseconds();
+            if (now_ms >= deadline_ms) return .timeout;
+            const remaining_ms: u64 = @intCast(deadline_ms - now_ms);
+            self.queue_ready.waitTimeout(self.io, .{ .duration = .{
+                .raw = .fromMilliseconds(@intCast(remaining_ms)),
+                .clock = .awake,
+            } }) catch |err| switch (err) {
+                error.Timeout => return .timeout,
+                error.Canceled => return .closed,
+            };
+        }
+    }
+
+    fn writeLine(self: *Client, json_line: []const u8) bool {
+        self.write_lock.lockUncancelable(self.io);
+        defer self.write_lock.unlock(self.io);
+        if (self.closed.load(.acquire)) return false;
+        const file: Io.File = .{ .handle = self.fd, .flags = .{ .nonblocking = false } };
+        var buf: [4096]u8 = undefined;
+        var writer = file.writerStreaming(self.io, &buf);
+        writer.interface.writeAll(json_line) catch return false;
+        writer.interface.writeByte('\n') catch return false;
+        writer.interface.flush() catch return false;
+        return true;
+    }
+
+    fn shutdownSocket(self: *Client) void {
+        _ = std.c.shutdown(self.fd, std.posix.SHUT.RDWR);
+    }
+
+    fn readLoop(self: *Client) void {
+        const file: Io.File = .{ .handle = self.fd, .flags = .{ .nonblocking = false } };
+        var buf: [4096]u8 = undefined;
+        var reader = file.readerStreaming(self.io, &buf);
+        var line: Io.Writer.Allocating = .init(self.gpa);
+        defer line.deinit();
+
+        while (true) {
+            line.clearRetainingCapacity();
+            _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(max_core_line_bytes)) catch break;
+            _ = reader.interface.takeByte() catch break;
+            const trimmed = std.mem.trimEnd(u8, line.written(), "\r");
+            if (trimmed.len == 0) continue;
+            const copy = self.gpa.dupe(u8, trimmed) catch continue;
+            self.push(.{ .message = copy });
+        }
+
+        const expected = self.closed.load(.acquire) or self.bridge.stopping.load(.acquire);
+        if (!expected) {
+            var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+            defer arena_state.deinit();
+            if (self.target.settle(arena_state.allocator(), self.io, self.runtime_parent) == .end) {
+                self.push(.end);
+            }
+            self.closeQueue();
+        }
+    }
+};
+
+const Bridge = @This();
+
+gpa: Allocator,
+io: Io,
+runtime_parent: []const u8,
+disconnect_grace_ms: u64 = 2_000,
+lock: Io.Mutex = .init,
+clients: std.array_hash_map.String(*Client) = .empty,
+stopping: std.atomic.Value(bool) = .init(false),
+grace: Io.Group = .init,
+
+pub fn init(target: *Bridge, gpa: Allocator, io: Io, runtime_parent: []const u8) void {
+    target.* = .{
+        .gpa = gpa,
+        .io = io,
+        .runtime_parent = runtime_parent,
+    };
+}
+
+pub fn deinit(self: *Bridge) void {
+    self.closeAll();
+    self.grace.cancel(self.io);
+    self.clients.deinit(self.gpa);
+    self.* = undefined;
+}
+
+pub fn connect(self: *Bridge, arena: Allocator, target: Cores.Target) !*Client {
+    const sock_path = try target.socketPath(arena, self.io, self.runtime_parent);
+    const addr = try shims.unixAddress(sock_path);
+    const stream = try addr.connect(self.io);
+    const fd = stream.socket.handle;
+    errdefer {
+        const f: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+        f.close(self.io);
+    }
+
+    const live_copy: ?[]u8 = switch (target) {
+        .live => |p| try self.gpa.dupe(u8, p),
+        .spawned => null,
+    };
+    errdefer if (live_copy) |p| self.gpa.free(p);
+
+    const client = try self.gpa.create(Client);
+    errdefer self.gpa.destroy(client);
+
+    var raw_token: [8]u8 = undefined;
+    self.io.random(&raw_token);
+    client.* = .{
+        .gpa = self.gpa,
+        .io = self.io,
+        .bridge = self,
+        .token = std.fmt.bytesToHex(raw_token, .lower),
+        .fd = fd,
+        .target = if (live_copy) |p| .{ .live = p } else target,
+        .live_path = live_copy,
+        .runtime_parent = self.runtime_parent,
+    };
+
+    self.lock.lockUncancelable(self.io);
+    if (self.stopping.load(.acquire)) {
+        self.lock.unlock(self.io);
+        client.release();
+        return error.Stopping;
+    }
+    self.clients.put(self.gpa, client.tokenSlice(), client) catch |err| {
+        self.lock.unlock(self.io);
+        client.release();
+        return err;
+    };
+    self.lock.unlock(self.io);
+
+    client.reader_task = self.io.concurrent(Client.readLoop, .{client}) catch |err| {
+        self.lock.lockUncancelable(self.io);
+        _ = self.clients.swapRemove(client.tokenSlice());
+        self.lock.unlock(self.io);
+        client.release();
+        return err;
+    };
+    return client;
+}
+
+pub fn send(self: *Bridge, client_token: []const u8, json_line: []const u8) bool {
+    self.lock.lockUncancelable(self.io);
+    const client = self.clients.get(client_token);
+    if (client) |c| c.retain();
+    self.lock.unlock(self.io);
+
+    const found = client orelse return false;
+    defer found.release();
+    return found.writeLine(json_line);
+}
+
+pub fn disconnect(self: *Bridge, client: *Client) void {
+    self.lock.lockUncancelable(self.io);
+    _ = self.clients.swapRemove(client.tokenSlice());
+    const already = client.disconnect_started.swap(true, .acq_rel);
+    const immediate = self.stopping.load(.acquire) or self.disconnect_grace_ms == 0;
+    self.lock.unlock(self.io);
+    if (already) return;
+
+    if (immediate) {
+        finishClient(client);
+        return;
+    }
+    self.grace.concurrent(self.io, delayedFinish, .{ client, self.disconnect_grace_ms }) catch {
+        finishClient(client);
+    };
+}
+
+fn delayedFinish(client: *Client, grace_ms: u64) void {
+    client.io.sleep(.fromMilliseconds(@intCast(grace_ms)), .awake) catch {}; // ziglint-ignore: Z026
+    finishClient(client);
+}
+
+fn finishClient(client: *Client) void {
+    client.closed.store(true, .release);
+    client.shutdownSocket();
+    client.closeQueue();
+    if (client.reader_task) |*task| {
+        task.cancel(client.io);
+        client.reader_task = null;
+    }
+    client.release();
+}
+
+pub fn hasClients(self: *Bridge) bool {
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    return self.clients.count() > 0;
+}
+
+pub fn notifyReload(self: *Bridge, timeout_ms: u64) void {
+    self.stopping.store(true, .release);
+    const snapshot = self.snapshotClients();
+    defer self.releaseSnapshot(snapshot);
+    for (snapshot) |client| {
+        client.push(.reload);
+        client.closeQueue();
+    }
+    const deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, @intCast(timeout_ms));
+    while (Io.Clock.awake.now(self.io).toMilliseconds() < deadline_ms and self.hasClients()) {
+        self.io.sleep(.fromMilliseconds(10), .awake) catch break;
+    }
+}
+
+pub fn closeAll(self: *Bridge) void {
+    self.stopping.store(true, .release);
+    const snapshot = self.snapshotClients();
+    defer self.releaseSnapshot(snapshot);
+    for (snapshot) |client| {
+        client.closed.store(true, .release);
+        client.closeQueue();
+        client.shutdownSocket();
+    }
+}
+
+fn snapshotClients(self: *Bridge) []*Client {
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    const list = self.gpa.alloc(*Client, self.clients.count()) catch return &.{};
+    for (self.clients.values(), 0..) |client, i| {
+        client.retain();
+        list[i] = client;
+    }
+    return list;
+}
+
+fn releaseSnapshot(self: *Bridge, snapshot: []*Client) void {
+    for (snapshot) |client| client.release();
+    if (snapshot.len > 0) self.gpa.free(snapshot);
+}

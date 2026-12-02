@@ -34,23 +34,24 @@ jig --model workers-ai/deepseek-v4.1-flash
 | --- | --- |
 | `jig` | Start a new session in the working directory. |
 | `jig -c`, `jig --continue` | Resume the most recent non-empty session for the working directory. |
-| `jig --session <id>` | Resume a specific session for the working directory. If a running core has the session, attach the TUI to that core. |
 | `jig --no-session` | Run without saving the session to disk. |
 | `jig --model <name>` | Select the starting model (`provider/name` or unambiguous `name`). |
 | `jig --thinking <level>` | Set the starting thinking level: `off`, `low`, `medium`, `high`, or `max`. |
 | `jig --no-init` | Start without loading `init.lua`. |
-| `jig serve [options]` | Run only the core. UIs attach through its socket. The core runs until a UI sends `stop`. |
+| `jig serve [options]` | Run only the core. UIs attach through its socket. Accepts `--session <id>` to resume a saved session. The core runs until a UI sends `stop`. |
 | `jig serve --stdio [options]` | Run only the core, with a client on standard input and output. The core ends once that client and every UI on its socket disconnected. |
 | `jig --log-file <path>` | Write the core's standard error (including structured logs and panics) to `<path>`. Set `JIG_LOG` to `off`, `err`, `warn`, `info`, or `debug` to override the log level (defaults to `info` with a log file, `off` without). |
+| `jig attach <session> [options]` | Attach the TUI to a running core with session ID `<session>`, or resume that saved session from disk in its original directory. |
 | `jig attach fd://<n> [options]` | Attach the TUI to a core on socket file descriptor `<n>` (`>= 3`). When the core is a child of the TUI's process, the TUI reads its `pid` file after attaching so it can collect its exit status. Additional options apply if the TUI starts a replacement core. |
 | `jig attach unix://<path> [options]` | Attach the TUI to the core that listens on the socket at the absolute path `<path>`. |
 | `jig auth login <provider\|mcp:server>` | Store a provider API key and the values its URL and headers use, or run OAuth 2.1 login for an MCP server. |
 | `jig auth logout <provider\|mcp:server>` | Remove stored credentials for a provider or MCP server. |
 | `jig docs [text...]` | Print the documentation directory, or search installed docs for `text`. |
+| `jig web [options] [-- CORE ARGS...]` | Serve the built-in browser UI over localhost (`127.0.0.1`). Connects to all live and saved sessions, or scopes to a single target with `--attach <session\|unix://PATH>`. |
 
 ## Sessions and restarts
 
-Each Jig core runs one session. Jig stores sessions under `$XDG_STATE_HOME/jig/sessions` (default: `~/.local/state/jig/sessions`). Only one core writes to a session file at a time. When the TUI closes a saved session, Jig prints the `jig --session <id>` command to resume it.
+Each Jig core runs one session. Jig stores sessions under `$XDG_STATE_HOME/jig/sessions` (default: `~/.local/state/jig/sessions`). Only one core writes to a session file at a time. When the TUI closes a saved session, Jig prints the `jig attach <id>` command to resume it.
 
 Inside the TUI, open the command palette (`ctrl+shift+p`) to start a new session or switch to another session without leaving Jig. Switching happens in the TUI by opening or attaching to another core process, so an active run never stops when you switch away. The TUI keeps connections to opened cores alive until you quit.
 
@@ -79,7 +80,7 @@ Core lifetime depends on how the core started:
 - `jig serve --stdio` (used by the TUI) exits once every connected client disconnects.
 - Standalone `jig serve` runs until an attached client sends `stop`.
 
-Quitting the TUI closes its core connections without sending `stop`. Any core with another connected client stays running. Any core started with `--stdio` and no remaining clients exits. Its session file stays on disk, so `jig --session <id>` resumes it later.
+Quitting the TUI closes its core connections without sending `stop`. Any core with another connected client stays running. Any core started with `--stdio` and no remaining clients exits. Its session file stays on disk, so `jig attach <id>` resumes it later.
 
 If the core stops unexpectedly during a saved session, the terminal UI starts a new core and resumes from the session file. Any unfinished tool call receives the result `result unknown: the core stopped` and does not run again. If the core stops twice in quick succession, or stops under `--no-session`, Jig exits.
 

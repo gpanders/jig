@@ -84,6 +84,46 @@ pub fn freeSummaries(gpa: Allocator, summaries: []const Summary) void {
 const max_preview_bytes = 120;
 const max_preview_line = 64 * 1024;
 
+/// Reports whether `id` is a valid single-component session identifier.
+pub fn validSessionId(id: []const u8) bool {
+    if (id.len == 0 or std.mem.eql(u8, id, ".") or std.mem.eql(u8, id, "..")) return false;
+    if (std.mem.findAny(u8, id, "/\\") != null) return false;
+    return true;
+}
+
+/// Finds the saved session `id` across all project directories under `root_path`
+/// and returns its working directory, or null if no saved session matches.
+pub fn findSessionCwd(arena: Allocator, io: Io, root_path: []const u8, id: []const u8) !?[]const u8 {
+    if (!validSessionId(id)) return null;
+    const root_dir = Io.Dir.cwd().openDir(io, root_path, .{ .iterate = true }) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => return null,
+        else => return err,
+    };
+    defer root_dir.close(io);
+
+    const filename = try arena.print("{s}" ++ Journal.extension, .{id});
+    var entries = root_dir.iterate();
+    while (try entries.next(io)) |entry| {
+        if (entry.kind != .directory) continue;
+        const sub = root_dir.openDir(io, entry.name, .{}) catch continue;
+        defer sub.close(io);
+        _ = sub.statFile(io, filename, .{}) catch continue;
+        if (sub.readFileAlloc(io, "path", arena, .limited(std.fs.max_path_bytes))) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len > 0) return trimmed;
+        } else |_| {}
+        const file = sub.openFile(io, filename, .{}) catch continue;
+        defer file.close(io);
+        var buf: [4096]u8 = undefined;
+        var reader = file.readerStreaming(io, &buf);
+        var line: Io.Writer.Allocating = .init(arena);
+        _ = reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(max_preview_line)) catch continue;
+        const header = Journal.parseLine(struct { cwd: []const u8 }, arena, line.written()) catch continue;
+        if (header.cwd.len > 0) return header.cwd;
+    }
+    return null;
+}
+
 /// Lists non-empty saved sessions under `root_path`, newest first.
 /// When `cwd` is non-null, lists only that project's directory.
 /// Returns an empty slice when the target directory does not exist.
@@ -589,4 +629,32 @@ test "list reads the latest title record and clears it on an empty title" {
     try testing.expectEqualStrings("second prompt", items[1].preview);
     try testing.expectEqualStrings("", items[2].title);
     try testing.expectEqualStrings("untitled prompt", items[2].preview);
+}
+
+test "findSessionCwd locates a saved session across project directories" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const base = try tmp.dir.realPathFileAlloc(io, ".", arena);
+    const state = try Io.Dir.path.join(arena, &.{ base, "sessions" });
+    const proj = try Io.Dir.path.join(arena, &.{ base, "my-project" });
+    try Io.Dir.cwd().createDirPath(io, proj);
+
+    const dir = try openDir(io, state, proj);
+    defer dir.close(io);
+
+    var j: Journal = undefined;
+    const sid = "20260102T040000-abcdef01";
+    try j.create(io, dir, sid, proj);
+    _ = try j.user("hello", 0);
+    j.close();
+
+    const found = try findSessionCwd(arena, io, state, sid);
+    try testing.expectEqualStrings(proj, found.?);
+    try testing.expectEqual(@as(?[]const u8, null), try findSessionCwd(arena, io, state, "missing"));
+    try testing.expectEqual(@as(?[]const u8, null), try findSessionCwd(arena, io, state, "../escape"));
 }

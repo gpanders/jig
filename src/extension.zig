@@ -308,6 +308,8 @@ pub const Host = struct {
             reasons: bool = true,
             /// The root agent's working directory, in the arena. Empty when unknown.
             cwd: []const u8 = "",
+            /// The core's session ID. Empty when unknown.
+            session: []const u8 = "",
         };
 
         pub const SelectionError = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
@@ -344,6 +346,7 @@ pub const Host = struct {
                 .level = selected.level,
                 .reasons = selected.reasons,
                 .cwd = c_ptr.rootCwd(arena) catch "",
+                .session = c_ptr.id,
             };
         }
 
@@ -2389,7 +2392,10 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
         break :cwd if (current.?.cwd.len > 0) current.?.cwd else host.cwd;
     };
     setString(state, "cwd", cwd);
-    const session = run.session orelse "";
+    const session = run.session orelse blk: {
+        if (current == null) current = host.current();
+        break :blk current.?.session;
+    };
     if (session.len > 0) setString(state, "session", session);
     const agent_id = run.agent_id orelse session;
     const title = if (host.core.title) |get_title|

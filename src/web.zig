@@ -1,0 +1,1455 @@
+//! Built-in HTTP/SSE proxy for the Jig web UI (`jig web`).
+//! Talks to Jig cores strictly over their Unix socket / stdio protocol.
+
+const std = @import("std");
+
+const Bridge = @import("web/Bridge.zig");
+const Cores = @import("web/Cores.zig");
+const upload = @import("web/upload.zig");
+const session_dirs = @import("session_dirs.zig");
+const shims = @import("shims.zig");
+
+const Allocator = std.mem.Allocator;
+const Io = std.Io;
+const http = std.http;
+
+const heartbeat_ms: u64 = 15_000;
+const max_rpc_body_bytes: usize = 4 * 1024 * 1024;
+
+const EmbeddedAsset = struct {
+    content: []const u8,
+    content_type: []const u8,
+};
+
+const embedded_assets = std.StaticStringMap(EmbeddedAsset).initComptime(.{
+    .{ "/", EmbeddedAsset{ .content = @embedFile("web/index.html"), .content_type = "text/html; charset=utf-8" } },
+    .{
+        "/app.js",
+        EmbeddedAsset{ .content = @embedFile("web/app.js"), .content_type = "text/javascript; charset=utf-8" },
+    },
+    .{
+        "/vendor/highlight.min.js",
+        EmbeddedAsset{
+            .content = @embedFile("web/vendor/highlight.min.js"),
+            .content_type = "text/javascript; charset=utf-8",
+        },
+    },
+    .{
+        "/vendor/zig.min.js",
+        EmbeddedAsset{
+            .content = @embedFile("web/vendor/zig.min.js"),
+            .content_type = "text/javascript; charset=utf-8",
+        },
+    },
+    .{
+        "/vendor/markdown-it.min.js",
+        EmbeddedAsset{
+            .content = @embedFile("web/vendor/markdown-it.min.js"),
+            .content_type = "text/javascript; charset=utf-8",
+        },
+    },
+});
+
+pub const usage =
+    \\Usage:
+    \\  jig web [--port PORT] [--jig PATH] [--token-file PATH] [--assets-dir DIR] [-- CORE ARGS...]
+    \\  jig web --attach TARGET [--port PORT] [--jig PATH] [--token-file PATH] [--assets-dir DIR]
+    \\
+;
+
+pub const AttachTarget = union(enum) {
+    unix: []const u8,
+    session: []const u8,
+};
+
+pub const Options = struct {
+    port: u16 = 7419,
+    jig: ?[]const u8 = null,
+    attach: ?AttachTarget = null,
+    token_file: ?[]const u8 = null,
+    assets_dir: ?[]const u8 = null,
+    help: bool = false,
+    core_args: []const []const u8 = &.{},
+};
+
+pub const ParseError = error{
+    MissingValue,
+    InvalidPort,
+    UnknownFlag,
+    InvalidAttachTarget,
+    CoreArgsWithAttach,
+    OutOfMemory,
+};
+
+pub fn parseArgs(arena: Allocator, args: []const []const u8, bad_arg: *[]const u8) ParseError!Options {
+    var opts: Options = .{};
+    var core_args: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < args.len) : (i += 1) {
+        const arg = args[i];
+        if (std.mem.eql(u8, arg, "--")) {
+            try core_args.appendSlice(arena, args[i + 1 ..]);
+            break;
+        }
+        if (std.mem.eql(u8, arg, "-h") or std.mem.eql(u8, arg, "--help")) {
+            opts.help = true;
+            return opts;
+        }
+        if (try takeOption(args, &i, "--port")) |val| {
+            opts.port = std.fmt.parseInt(u16, val, 10) catch {
+                bad_arg.* = val;
+                return error.InvalidPort;
+            };
+        } else if (try takeOption(args, &i, "--jig")) |val| {
+            opts.jig = val;
+        } else if (try takeOption(args, &i, "--attach")) |val| {
+            opts.attach = parseAttachTarget(val) catch {
+                bad_arg.* = val;
+                return error.InvalidAttachTarget;
+            };
+        } else if (try takeOption(args, &i, "--token-file")) |val| {
+            opts.token_file = val;
+        } else if (try takeOption(args, &i, "--assets-dir")) |val| {
+            opts.assets_dir = val;
+        } else if (std.mem.startsWith(u8, arg, "-")) {
+            bad_arg.* = arg;
+            return error.UnknownFlag;
+        } else {
+            try core_args.appendSlice(arena, args[i..]);
+            break;
+        }
+    }
+    opts.core_args = core_args.items;
+    if (opts.attach != null and opts.core_args.len > 0) return error.CoreArgsWithAttach;
+    return opts;
+}
+
+fn parseAttachTarget(raw: []const u8) error{InvalidAttachTarget}!AttachTarget {
+    const unix_prefix = "unix://";
+    if (std.mem.startsWith(u8, raw, unix_prefix)) {
+        const path = raw[unix_prefix.len..];
+        if (!Io.Dir.path.isAbsolute(path)) return error.InvalidAttachTarget;
+        return .{ .unix = path };
+    }
+    if (raw.len == 0 or raw[0] == '-' or std.mem.findScalar(u8, raw, ':') != null) {
+        return error.InvalidAttachTarget;
+    }
+    if (!session_dirs.validSessionId(raw)) return error.InvalidAttachTarget;
+    return .{ .session = raw };
+}
+
+fn takeOption(args: []const []const u8, index: *usize, flag: []const u8) ParseError!?[]const u8 {
+    const arg = args[index.*];
+    if (std.mem.eql(u8, arg, flag)) {
+        if (index.* + 1 >= args.len) return error.MissingValue;
+        index.* += 1;
+        return args[index.*];
+    }
+    if (arg.len > flag.len and std.mem.startsWith(u8, arg, flag) and arg[flag.len] == '=') {
+        return arg[flag.len + 1 ..];
+    }
+    return null;
+}
+
+var sig_stop: std.atomic.Value(bool) = .init(false);
+var sig_reload: std.atomic.Value(bool) = .init(false);
+
+fn handleStopSignal(_: std.posix.SIG) callconv(.c) void {
+    sig_stop.store(true, .release);
+}
+
+fn handleReloadSignal(_: std.posix.SIG) callconv(.c) void {
+    sig_reload.store(true, .release);
+}
+
+fn installSignals() void {
+    sig_stop.store(false, .release);
+    sig_reload.store(false, .release);
+    const ignore: std.posix.Sigaction = .{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.PIPE, &ignore, null);
+    const on_stop: std.posix.Sigaction = .{
+        .handler = .{ .handler = handleStopSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.TERM, &on_stop, null);
+    std.posix.sigaction(.INT, &on_stop, null);
+    const on_reload: std.posix.Sigaction = .{
+        .handler = .{ .handler = handleReloadSignal },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    std.posix.sigaction(.HUP, &on_reload, null);
+}
+
+/// Entry point for `jig web`.
+pub fn command(
+    gpa: Allocator,
+    arena: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    full_argv: []const []const u8,
+) !u8 {
+    var bad_arg: []const u8 = "";
+    const opts = parseArgs(arena, full_argv[2..], &bad_arg) catch |err| {
+        reportParseError(io, err, bad_arg);
+        return 2;
+    };
+    if (opts.help) {
+        writeStdout(io, usage);
+        return 0;
+    }
+
+    const runtime_parent = shims.runtimeParent(arena, io, env) catch |err| {
+        reportErr("cannot locate runtime directory: {t}\n", io, .{err});
+        return 1;
+    };
+    const sessions_root: ?[]const u8 = session_dirs.root(arena, env) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NoHome => null,
+    };
+
+    var live_sock: ?[]const u8 = null;
+    var resume_session: ?struct { id: []const u8, cwd: []const u8 } = null;
+    if (opts.attach) |target| switch (target) {
+        .unix => |path| {
+            if (!Cores.socketAccepts(io, path)) {
+                reportErr("jig web: cannot connect to core socket {s}\n", io, .{path});
+                return 1;
+            }
+            live_sock = path;
+        },
+        .session => |sid| {
+            if (try shims.liveSocket(arena, io, runtime_parent, sid)) |path| {
+                if (Cores.socketAccepts(io, path)) live_sock = path;
+            }
+            if (live_sock == null) {
+                const cwd: ?[]const u8 = if (sessions_root) |root|
+                    try session_dirs.findSessionCwd(arena, io, root, sid)
+                else
+                    null;
+                const found_cwd = cwd orelse {
+                    reportErr("jig web: session {s} not found\n", io, .{sid});
+                    return 1;
+                };
+                resume_session = .{ .id = sid, .cwd = found_cwd };
+            }
+        },
+    };
+
+    const jig_exe = opts.jig orelse blk: {
+        var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const len = try std.process.executablePath(io, &exe_buf);
+        break :blk try arena.dupe(u8, exe_buf[0..len]);
+    };
+
+    const token = loadToken(arena, io, env, opts.token_file) catch |err| {
+        reportErr("jig web: cannot load token: {t}\n", io, .{err});
+        return 1;
+    };
+
+    const address: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", opts.port) catch unreachable;
+    const listener = address.listen(io, .{ .reuse_address = true }) catch |err| {
+        reportErr("jig web: cannot listen on 127.0.0.1:{d}: {t}\n", io, .{ opts.port, err });
+        return 1;
+    };
+    const bound_port = listener.socket.address.getPort();
+    const url_line = try arena.print("http://127.0.0.1:{d}/?token={s}\n", .{ bound_port, token });
+
+    installSignals();
+
+    var app: App = undefined;
+    try app.init(gpa, arena, io, env, .{
+        .listener = listener,
+        .port = bound_port,
+        .token = token,
+        .jig_exe = jig_exe,
+        .core_args = opts.core_args,
+        .runtime_parent = runtime_parent,
+        .sessions_root = sessions_root,
+        .assets_dir = opts.assets_dir,
+    });
+
+    if (live_sock) |path| {
+        app.cores.first = .{ .live = path };
+    } else if (resume_session) |res| {
+        const spawn_args = [_][]const u8{ "--session", res.id };
+        app.cores.first = .{ .spawned = app.cores.startCore(&spawn_args, res.cwd) catch |err| {
+            _ = app.close();
+            reportErr("jig web: cannot resume session {s}: {t}\n", io, .{ res.id, err });
+            return 1;
+        } };
+    }
+
+    writeStdout(io, url_line);
+
+    const result = app.run();
+    const core_code = app.close();
+
+    if (result == .reload) {
+        try execReload(arena, io, env, full_argv, bound_port, token);
+    }
+    return if (resume_session != null) core_code else 0;
+}
+
+fn execReload(
+    arena: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    orig_argv: []const []const u8,
+    port: u16,
+    token: []const u8,
+) !noreturn {
+    var next_env = try env.clone(arena);
+    try next_env.put("JIG_WEB_TOKEN", token);
+    const exec_argv = try reloadArgv(arena, orig_argv, port);
+    var exe_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const len = try std.process.executablePath(io, &exe_buf);
+    exec_argv[0] = try arena.dupe(u8, exe_buf[0..len]);
+    return std.process.replace(io, .{
+        .argv = exec_argv,
+        .environ_map = &next_env,
+    });
+}
+
+pub fn loadToken(
+    arena: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    token_file: ?[]const u8,
+) ![]const u8 {
+    if (token_file) |path| {
+        if (Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096))) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len > 0) return trimmed;
+        } else |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        }
+        const generated = try randomToken(arena, io);
+        if (Io.Dir.path.dirname(path)) |parent| {
+            _ = try Io.Dir.cwd().createDirPathStatus(io, parent, upload.private_dir);
+        }
+        const file = Io.Dir.cwd().createFile(io, path, .{
+            .exclusive = true,
+            .permissions = upload.private_file,
+        }) catch |err| switch (err) {
+            error.PathAlreadyExists => {
+                const raw = try Io.Dir.cwd().readFileAlloc(io, path, arena, .limited(4096));
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                return if (trimmed.len > 0) trimmed else generated;
+            },
+            else => return err,
+        };
+        defer file.close(io);
+        const line = try arena.print("{s}\n", .{generated});
+        try file.writeStreamingAll(io, line);
+        return generated;
+    }
+    if (env.get("JIG_WEB_TOKEN")) |existing| {
+        const trimmed = std.mem.trim(u8, existing, " \t\r\n");
+        if (trimmed.len > 0) return try arena.dupe(u8, trimmed);
+    }
+    return randomToken(arena, io);
+}
+
+fn randomToken(arena: Allocator, io: Io) Allocator.Error![]const u8 {
+    var bytes: [16]u8 = undefined;
+    io.random(&bytes);
+    const encoded = try arena.alloc(u8, std.base64.url_safe_no_pad.Encoder.calcSize(bytes.len));
+    return std.base64.url_safe_no_pad.Encoder.encode(encoded, &bytes);
+}
+
+/// Rewrites `argv` for an in-place reload, pinning `--port` to the bound port.
+pub fn reloadArgv(arena: Allocator, argv: []const []const u8, port: u16) Allocator.Error![][]const u8 {
+    const port_str = try arena.print("{d}", .{port});
+    var out: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    var saw_port = false;
+    while (i < argv.len) {
+        const arg = argv[i];
+        if (i >= 2 and std.mem.eql(u8, arg, "--")) {
+            if (!saw_port) {
+                try out.appendSlice(arena, &.{ "--port", port_str });
+                saw_port = true;
+            }
+            try out.appendSlice(arena, argv[i..]);
+            return out.toOwnedSlice(arena);
+        }
+        if (i >= 2 and std.mem.eql(u8, arg, "--port")) {
+            try out.appendSlice(arena, &.{ "--port", port_str });
+            saw_port = true;
+            i += 2;
+            continue;
+        }
+        if (i >= 2 and std.mem.startsWith(u8, arg, "--port=")) {
+            try out.appendSlice(arena, &.{ "--port", port_str });
+            saw_port = true;
+            i += 1;
+            continue;
+        }
+        try out.append(arena, arg);
+        i += 1;
+    }
+    if (!saw_port) {
+        try out.appendSlice(arena, &.{ "--port", port_str });
+    }
+    return out.toOwnedSlice(arena);
+}
+
+pub const AppConfig = struct {
+    listener: Io.net.Server,
+    port: u16,
+    token: []const u8,
+    jig_exe: []const u8,
+    core_args: []const []const u8,
+    runtime_parent: []const u8,
+    sessions_root: ?[]const u8,
+    assets_dir: ?[]const u8,
+};
+
+pub const RunOutcome = enum { stop, reload };
+
+pub const App = struct {
+    gpa: Allocator,
+    io: Io,
+    env: *const std.process.Environ.Map,
+    listener: Io.net.Server,
+    port: u16,
+    token: []const u8,
+    host_ip: []const u8,
+    host_local: []const u8,
+    assets_dir: ?[]const u8,
+    cores: Cores,
+    bridge: Bridge,
+    connections: Io.Group = .init,
+    stop_requested: std.atomic.Value(bool) = .init(false),
+    reload_requested: std.atomic.Value(bool) = .init(false),
+    wake: Io.Event = .unset,
+
+    pub fn init(
+        self: *App,
+        gpa: Allocator,
+        arena: Allocator,
+        io: Io,
+        env: *const std.process.Environ.Map,
+        cfg: AppConfig,
+    ) !void {
+        self.* = .{
+            .gpa = gpa,
+            .io = io,
+            .env = env,
+            .listener = cfg.listener,
+            .port = cfg.port,
+            .token = cfg.token,
+            .host_ip = try arena.print("127.0.0.1:{d}", .{cfg.port}),
+            .host_local = try arena.print("localhost:{d}", .{cfg.port}),
+            .assets_dir = cfg.assets_dir,
+            .cores = undefined,
+            .bridge = undefined,
+        };
+        try self.cores.init(gpa, io, env, cfg.jig_exe, cfg.core_args, cfg.runtime_parent, cfg.sessions_root);
+        self.bridge.init(gpa, io, cfg.runtime_parent);
+    }
+
+    pub fn close(self: *App) u8 {
+        self.bridge.deinit();
+        self.listener.deinit(self.io);
+        const code = self.cores.close();
+        self.* = undefined;
+        return code;
+    }
+
+    pub fn requestStop(self: *App) void {
+        self.stop_requested.store(true, .release);
+        self.wake.set(self.io);
+        self.cores.changed.set(self.io);
+    }
+
+    pub fn requestReload(self: *App) void {
+        self.reload_requested.store(true, .release);
+        self.stop_requested.store(true, .release);
+        self.wake.set(self.io);
+        self.cores.changed.set(self.io);
+    }
+
+    pub fn run(self: *App) RunOutcome {
+        var accept_task = self.io.concurrent(acceptLoop, .{self}) catch return .stop;
+        self.watchLoop();
+        accept_task.cancel(self.io);
+
+        const reload = !sig_stop.load(.acquire) and
+            (self.reload_requested.load(.acquire) or sig_reload.load(.acquire));
+        if (reload) {
+            self.bridge.notifyReload(250);
+        }
+        self.bridge.closeAll();
+        self.connections.cancel(self.io);
+        return if (reload) .reload else .stop;
+    }
+
+    fn watchLoop(self: *App) void {
+        while (true) {
+            if (self.stop_requested.load(.acquire) or sig_stop.load(.acquire) or sig_reload.load(.acquire)) {
+                return;
+            }
+            if (self.shouldExit()) return;
+            self.cores.changed.waitTimeout(self.io, .{ .duration = .{
+                .raw = .fromMilliseconds(100),
+                .clock = .awake,
+            } }) catch |err| switch (err) {
+                error.Timeout => {},
+                error.Canceled => return,
+            };
+            self.cores.changed.reset();
+        }
+    }
+
+    fn shouldExit(self: *App) bool {
+        const first = self.cores.first orelse return false;
+        if (self.cores.running()) return false;
+        return switch (first) {
+            .spawned => true,
+            .live => !self.bridge.hasClients() and !self.cores.firstLiveAlive(),
+        };
+    }
+
+    fn acceptLoop(self: *App) void {
+        while (!self.stop_requested.load(.acquire)) {
+            const stream = self.listener.accept(self.io) catch |err| switch (err) {
+                error.Canceled => return,
+                else => continue,
+            };
+            self.connections.concurrent(self.io, handleConnection, .{ self, stream }) catch {
+                stream.close(self.io);
+            };
+        }
+    }
+
+    fn handleConnection(self: *App, stream: Io.net.Stream) void {
+        defer stream.close(self.io);
+        var read_buf: [8192]u8 = undefined;
+        var write_buf: [8192]u8 = undefined;
+        var reader = stream.reader(self.io, &read_buf);
+        var writer = stream.writer(self.io, &write_buf);
+        var server: http.Server = .init(&reader.interface, &writer.interface);
+
+        while (true) {
+            var req = server.receiveHead() catch return;
+            const keep_going = self.handleRequest(&req);
+            if (!keep_going) return;
+        }
+    }
+
+    fn handleRequest(self: *App, req: *http.Server.Request) bool {
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        const target = req.head.target;
+        const qmark = std.mem.findScalar(u8, target, '?');
+        const path = if (qmark) |idx| target[0..idx] else target;
+        const query_raw = if (qmark) |idx| target[idx + 1 ..] else "";
+        const method = req.head.method;
+
+        const is_static = method == .GET and (std.mem.eql(u8, path, "/") or
+            std.mem.eql(u8, path, "/app.js") or
+            std.mem.startsWith(u8, path, "/vendor/"));
+
+        if (!self.hostAllowed(req) or (!is_static and !self.tokenAllowed(arena, query_raw))) {
+            respondText(req, .forbidden, "forbidden\n");
+            return false;
+        }
+
+        if (method == .GET) {
+            if (std.mem.eql(u8, path, "/events")) {
+                self.handleEvents(arena, req, query_raw);
+                return false;
+            }
+            self.handleGet(arena, req, path, query_raw);
+            return req.head.keep_alive;
+        }
+        if (method == .POST) {
+            self.handlePost(arena, req, path, query_raw);
+            return req.head.keep_alive and !self.stop_requested.load(.acquire);
+        }
+        respondText(req, .method_not_allowed, "method not allowed\n");
+        return false;
+    }
+
+    fn hostAllowed(self: *const App, req: *const http.Server.Request) bool {
+        var it = req.iterateHeaders();
+        while (it.next()) |hdr| {
+            if (std.ascii.eqlIgnoreCase(hdr.name, "host")) {
+                return std.mem.eql(u8, hdr.value, self.host_ip) or
+                    std.mem.eql(u8, hdr.value, self.host_local);
+            }
+        }
+        return false;
+    }
+
+    fn tokenAllowed(self: *const App, arena: Allocator, query_raw: []const u8) bool {
+        const given = queryParam(arena, query_raw, "token") catch return false;
+        const found = given orelse return false;
+        return constantTimeEql(found, self.token);
+    }
+
+    fn handleGet(
+        self: *App,
+        arena: Allocator,
+        req: *http.Server.Request,
+        path: []const u8,
+        query_raw: []const u8,
+    ) void {
+        if (std.mem.eql(u8, path, "/sessions")) {
+            const all_val = (queryParam(arena, query_raw, "all") catch null) orelse "0";
+            const show_all = std.mem.eql(u8, all_val, "1") or std.mem.eql(u8, all_val, "true");
+            const cwd = (queryParam(arena, query_raw, "cwd") catch null) orelse "";
+            const body = self.cores.listSessionsJson(arena, show_all, cwd) catch {
+                return respondText(req, .internal_server_error, "failed to list sessions\n");
+            };
+            return respondJson(req, .ok, body);
+        }
+        if (std.mem.eql(u8, path, "/status")) {
+            const body = self.cores.liveStatusJson(arena) catch {
+                return respondText(req, .internal_server_error, "failed to query status\n");
+            };
+            return respondJson(req, .ok, body);
+        }
+        if (self.assets_dir) |dir| {
+            if (serveDiskAsset(arena, self.io, dir, path)) |asset| {
+                return respondBytes(req, .ok, asset.content, asset.content_type);
+            }
+            return respondText(req, .not_found, "not found\n");
+        }
+        if (embedded_assets.get(path)) |asset| {
+            return respondBytes(req, .ok, asset.content, asset.content_type);
+        }
+        respondText(req, .not_found, "not found\n");
+    }
+
+    fn handlePost(
+        self: *App,
+        arena: Allocator,
+        req: *http.Server.Request,
+        path: []const u8,
+        query_raw: []const u8,
+    ) void {
+        if (std.mem.eql(u8, path, "/reload")) {
+            respondBytes(req, .no_content, "", "text/plain; charset=utf-8");
+            self.requestReload();
+            return;
+        }
+        if (std.mem.eql(u8, path, "/upload")) {
+            self.handleUpload(arena, req);
+            return;
+        }
+        if (!std.mem.eql(u8, path, "/rpc") and !std.mem.eql(u8, path, "/open")) {
+            return respondText(req, .not_found, "not found\n");
+        }
+        const body = readBody(arena, req, max_rpc_body_bytes) catch |err| switch (err) {
+            error.TooLarge => return respondText(req, .payload_too_large, "body too large\n"),
+            else => return respondText(req, .bad_request, "invalid body\n"),
+        };
+        const parsed = std.json.parseFromSlice(std.json.Value, arena, body, .{}) catch {
+            return respondText(req, .bad_request, "invalid JSON\n");
+        };
+        if (std.mem.eql(u8, path, "/open")) {
+            return self.handleOpen(arena, req, parsed.value);
+        }
+        if (parsed.value != .object or parsed.value.object.get("method") == null) {
+            return respondText(req, .bad_request, "not a request\n");
+        }
+        const client_id = (queryParam(arena, query_raw, "client") catch null) orelse "";
+        const compact = compactJson(arena, body) catch {
+            return respondText(req, .bad_request, "invalid JSON\n");
+        };
+        if (!self.bridge.send(client_id, compact)) {
+            return respondText(req, .conflict, "unknown client\n");
+        }
+        respondBytes(req, .no_content, "", "text/plain; charset=utf-8");
+    }
+
+    fn handleOpen(self: *App, arena: Allocator, req: *http.Server.Request, value: std.json.Value) void {
+        var sid: []const u8 = "";
+        if (value == .object) {
+            if (value.object.get("session")) |raw| switch (raw) {
+                .null => {},
+                .string => |s| sid = s,
+                else => return respondText(req, .bad_request, "invalid session\n"),
+            };
+        }
+        const opened = self.cores.openSession(arena, sid) catch |err| switch (err) {
+            error.NotFound => return respondText(req, .not_found, "unknown session\n"),
+            error.Unavailable, error.OutOfMemory => return respondText(req, .service_unavailable, "core unavailable\n"),
+        };
+        var out: Io.Writer.Allocating = .init(arena);
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        jw.write(.{ .session = opened }) catch return respondText(req, .internal_server_error, "encode failed\n");
+        respondJson(req, .ok, out.written());
+    }
+
+    fn handleUpload(self: *App, arena: Allocator, req: *http.Server.Request) void {
+        if (req.head.content_length) |len| {
+            if (len == 0) return respondText(req, .bad_request, "empty upload\n");
+            if (len > upload.max_upload_bytes) return respondText(req, .payload_too_large, "upload too large\n");
+        }
+        const data = readBody(arena, req, upload.max_upload_bytes) catch |err| switch (err) {
+            error.TooLarge => return respondText(req, .payload_too_large, "upload too large\n"),
+            else => return respondText(req, .bad_request, "invalid upload\n"),
+        };
+        const saved = upload.save(arena, self.io, self.env, data) catch |err| switch (err) {
+            error.Empty => return respondText(req, .bad_request, "empty upload\n"),
+            error.TooLarge => return respondText(req, .payload_too_large, "image exceeds 5 MB limit\n"),
+            error.UnsupportedType => return respondText(req, .unsupported_media_type, "unsupported image type\n"),
+            error.IoFailed, error.OutOfMemory => {
+                return respondText(req, .internal_server_error, "failed to save image\n");
+            },
+        };
+        var out: Io.Writer.Allocating = .init(arena);
+        var jw: std.json.Stringify = .{ .writer = &out.writer };
+        jw.write(.{ .path = saved.path, .bytes = saved.bytes }) catch {
+            return respondText(req, .internal_server_error, "encode failed\n");
+        };
+        respondJson(req, .ok, out.written());
+    }
+
+    fn handleEvents(self: *App, arena: Allocator, req: *http.Server.Request, query_raw: []const u8) void {
+        const sid = (queryParam(arena, query_raw, "session") catch null) orelse "";
+        const target = self.cores.resolveTarget(arena, sid) catch {
+            return respondText(req, .not_found, "unknown session\n");
+        } orelse return respondText(req, .not_found, "no active session\n");
+
+        const client = self.bridge.connect(arena, target) catch {
+            return respondText(req, .service_unavailable, "core unavailable\n");
+        };
+        defer self.bridge.disconnect(client);
+
+        var stream_buf: [4096]u8 = undefined;
+        var body = req.respondStreaming(&stream_buf, .{
+            .respond_options = .{
+                .status = .ok,
+                .keep_alive = false,
+                .transfer_encoding = .none,
+                .extra_headers = &.{
+                    .{ .name = "content-type", .value = "text/event-stream" },
+                    .{ .name = "cache-control", .value = "no-store" },
+                },
+            },
+        }) catch return;
+
+        writeSse(&body, "retry: 500\n\n") catch return;
+        const hello_line = arena.print("event: hello\ndata: {{\"client\":\"{s}\"}}\n\n", .{
+            client.tokenSlice(),
+        }) catch return;
+        writeSse(&body, hello_line) catch return;
+
+        while (true) {
+            switch (client.popTimeout(heartbeat_ms)) {
+                .timeout => writeSse(&body, ": \n\n") catch return,
+                .closed => return,
+                .event => |ev| {
+                    defer ev.deinit(self.gpa);
+                    writeSseEvent(&body, ev) catch return;
+                },
+            }
+        }
+    }
+};
+
+fn writeSse(body: *http.BodyWriter, bytes: []const u8) !void {
+    try body.writer.writeAll(bytes);
+    try body.writer.flush();
+    try body.flush();
+}
+
+fn writeSseEvent(body: *http.BodyWriter, ev: Bridge.Event) !void {
+    switch (ev) {
+        .hello => |data| {
+            try body.writer.writeAll("event: hello\ndata: ");
+            try body.writer.writeAll(data);
+            try body.writer.writeAll("\n\n");
+        },
+        .message => |data| {
+            try body.writer.writeAll("data: ");
+            try body.writer.writeAll(data);
+            try body.writer.writeAll("\n\n");
+        },
+        .reload => try body.writer.writeAll("event: reload\ndata: {}\n\n"),
+        .end => try body.writer.writeAll("event: end\ndata: {}\n\n"),
+    }
+    try body.writer.flush();
+    try body.flush();
+}
+
+fn respondBytes(req: *http.Server.Request, status: http.Status, body: []const u8, content_type: []const u8) void {
+    const headers = [_]http.Header{
+        .{ .name = "content-type", .value = content_type },
+        .{ .name = "cache-control", .value = "no-store" },
+    };
+    req.respond(body, .{ .status = status, .extra_headers = &headers }) catch {}; // ziglint-ignore: Z026
+}
+
+fn respondText(req: *http.Server.Request, status: http.Status, body: []const u8) void {
+    respondBytes(req, status, body, "text/plain; charset=utf-8");
+}
+
+fn respondJson(req: *http.Server.Request, status: http.Status, body: []const u8) void {
+    respondBytes(req, status, body, "application/json; charset=utf-8");
+}
+
+fn readBody(arena: Allocator, req: *http.Server.Request, max_bytes: usize) ![]u8 {
+    if (req.head.content_length) |len| {
+        if (len > max_bytes) return error.TooLarge;
+    }
+    var buf: [4096]u8 = undefined;
+    const reader = try req.readerExpectContinue(&buf);
+    var out: Io.Writer.Allocating = .init(arena);
+    var remaining: usize = max_bytes + 1;
+    var chunk: [4096]u8 = undefined;
+    while (remaining > 0) {
+        const cap = @min(chunk.len, remaining);
+        const n = reader.readSliceShort(chunk[0..cap]) catch return error.ReadFailed;
+        if (n == 0) break;
+        try out.writer.writeAll(chunk[0..n]);
+        remaining -= n;
+        if (out.written().len > max_bytes) return error.TooLarge;
+    }
+    return out.written();
+}
+
+/// Ensures a JSON payload contains no raw newlines before writing to line-framed protocol sockets.
+fn compactJson(arena: Allocator, raw: []const u8) ![]const u8 {
+    if (std.mem.findAny(u8, raw, "\r\n") == null) return raw;
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena, raw, .{});
+    var out: Io.Writer.Allocating = .init(arena);
+    var jw: std.json.Stringify = .{ .writer = &out.writer };
+    try jw.write(parsed.value);
+    return out.written();
+}
+
+fn serveDiskAsset(arena: Allocator, io: Io, assets_dir: []const u8, path: []const u8) ?EmbeddedAsset {
+    if (std.mem.eql(u8, path, "/")) {
+        const full = Io.Dir.path.join(arena, &.{ assets_dir, "index.html" }) catch return null;
+        const data = Io.Dir.cwd().readFileAlloc(io, full, arena, .limited(4 * 1024 * 1024)) catch return null;
+        return .{ .content = data, .content_type = "text/html; charset=utf-8" };
+    }
+    if (std.mem.eql(u8, path, "/app.js")) {
+        const full = Io.Dir.path.join(arena, &.{ assets_dir, "app.js" }) catch return null;
+        const data = Io.Dir.cwd().readFileAlloc(io, full, arena, .limited(4 * 1024 * 1024)) catch return null;
+        return .{ .content = data, .content_type = "text/javascript; charset=utf-8" };
+    }
+    if (!std.mem.startsWith(u8, path, "/vendor/")) return null;
+    const rel = percentDecode(arena, path["/vendor/".len..]) catch return null;
+    if (rel.len == 0 or rel[0] == '/') return null;
+
+    const vendor_dir = Io.Dir.path.join(arena, &.{ assets_dir, "vendor" }) catch return null;
+    const real_vendor = Io.Dir.cwd().realPathFileAlloc(io, vendor_dir, arena) catch return null;
+    const candidate = Io.Dir.path.join(arena, &.{ real_vendor, rel }) catch return null;
+    const real_file = Io.Dir.cwd().realPathFileAlloc(io, candidate, arena) catch return null;
+    if (!isInsideDir(real_vendor, real_file)) return null;
+
+    const content_type: []const u8 = if (std.mem.endsWith(u8, real_file, ".js"))
+        "text/javascript; charset=utf-8"
+    else if (std.mem.endsWith(u8, real_file, ".css"))
+        "text/css; charset=utf-8"
+    else
+        return null;
+
+    const data = Io.Dir.cwd().readFileAlloc(io, real_file, arena, .limited(8 * 1024 * 1024)) catch return null;
+    return .{ .content = data, .content_type = content_type };
+}
+
+fn isInsideDir(dir: []const u8, file: []const u8) bool {
+    if (file.len <= dir.len or !std.mem.startsWith(u8, file, dir)) return false;
+    return file[dir.len] == '/';
+}
+
+fn constantTimeEql(a: []const u8, b: []const u8) bool {
+    if (a.len != b.len) return false;
+    var diff: u8 = 0;
+    for (a, b) |x, y| diff |= x ^ y;
+    return diff == 0;
+}
+
+fn queryParam(arena: Allocator, query: []const u8, wanted: []const u8) Allocator.Error!?[]const u8 {
+    var pairs = std.mem.splitScalar(u8, query, '&');
+    while (pairs.next()) |pair| {
+        if (pair.len == 0) continue;
+        const eq = std.mem.findScalar(u8, pair, '=') orelse continue;
+        const key = try percentDecode(arena, pair[0..eq]);
+        if (std.mem.eql(u8, key, wanted)) {
+            return try percentDecode(arena, pair[eq + 1 ..]);
+        }
+    }
+    return null;
+}
+
+fn percentDecode(arena: Allocator, input: []const u8) Allocator.Error![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < input.len) {
+        if (input[i] == '+') {
+            try out.append(arena, ' ');
+            i += 1;
+        } else if (input[i] == '%' and i + 2 < input.len) {
+            const hi = hexDigit(input[i + 1]);
+            const lo = hexDigit(input[i + 2]);
+            if (hi != null and lo != null) {
+                try out.append(arena, (hi.? << 4) | lo.?);
+                i += 3;
+                continue;
+            }
+            try out.append(arena, input[i]);
+            i += 1;
+        } else {
+            try out.append(arena, input[i]);
+            i += 1;
+        }
+    }
+    return out.items;
+}
+
+fn hexDigit(ch: u8) ?u8 {
+    return switch (ch) {
+        '0'...'9' => ch - '0',
+        'a'...'f' => ch - 'a' + 10,
+        'A'...'F' => ch - 'A' + 10,
+        else => null,
+    };
+}
+
+fn writeStdout(io: Io, text: []const u8) void {
+    var buf: [512]u8 = undefined;
+    var out = Io.File.stdout().writerStreaming(io, &buf);
+    // ziglint-ignore: Z026
+    out.interface.writeAll(text) catch {};
+    // ziglint-ignore: Z026
+    out.interface.flush() catch {};
+}
+
+fn reportErr(comptime fmt: []const u8, io: Io, args: anytype) void {
+    var buf: [512]u8 = undefined;
+    var err_out = Io.File.stderr().writerStreaming(io, &buf);
+    // ziglint-ignore: Z026
+    err_out.interface.print(fmt, args) catch {};
+    // ziglint-ignore: Z026
+    err_out.interface.flush() catch {};
+}
+
+fn reportParseError(io: Io, err: ParseError, bad_arg: []const u8) void {
+    switch (err) {
+        error.MissingValue => reportErr("jig web: option requires a value\n", io, .{}),
+        error.InvalidPort => reportErr("jig web: invalid port: {s}\n", io, .{bad_arg}),
+        error.UnknownFlag => reportErr("jig web: unknown option: {s}\n", io, .{bad_arg}),
+        error.InvalidAttachTarget => {
+            reportErr("jig web: --attach requires a session ID or unix://PATH: {s}\n", io, .{bad_arg});
+        },
+        error.CoreArgsWithAttach => {
+            reportErr("jig web: core arguments cannot be used with --attach\n", io, .{});
+        },
+        error.OutOfMemory => reportErr("jig web: out of memory\n", io, .{}),
+    }
+}
+
+comptime {
+    _ = upload;
+    _ = Cores;
+    _ = Bridge;
+}
+
+const testing = std.testing;
+const helpers = @import("testing.zig");
+
+test "web: parseArgs handles attach targets, token-file, core args, and errors" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var bad: []const u8 = "";
+
+    const def = try parseArgs(arena, &.{}, &bad);
+    try testing.expectEqual(@as(u16, 7419), def.port);
+    try testing.expect(def.attach == null);
+
+    const opts = try parseArgs(
+        arena,
+        &.{ "--port", "0", "--token-file", "/tmp/t", "--", "--model", "fake" },
+        &bad,
+    );
+    try testing.expectEqual(@as(u16, 0), opts.port);
+    try testing.expectEqualStrings("/tmp/t", opts.token_file.?);
+    try testing.expectEqual(@as(usize, 2), opts.core_args.len);
+    try testing.expectEqualStrings("--model", opts.core_args[0]);
+
+    const sid = try parseArgs(arena, &.{ "--attach", "20261202T181451-33ef0219" }, &bad);
+    try testing.expectEqualStrings("20261202T181451-33ef0219", sid.attach.?.session);
+
+    const sock = try parseArgs(arena, &.{ "--attach", "unix:///tmp/sock" }, &bad);
+    try testing.expectEqualStrings("/tmp/sock", sock.attach.?.unix);
+
+    try testing.expectError(
+        error.CoreArgsWithAttach,
+        parseArgs(arena, &.{ "--attach", "s1", "--", "--no-init" }, &bad),
+    );
+    try testing.expectError(error.InvalidAttachTarget, parseArgs(arena, &.{ "--attach", "../bad" }, &bad));
+    try testing.expectError(error.InvalidAttachTarget, parseArgs(arena, &.{ "--attach", "unix://rel" }, &bad));
+    try testing.expectError(error.InvalidAttachTarget, parseArgs(arena, &.{ "--attach", "fd://3" }, &bad));
+    try testing.expectError(error.InvalidPort, parseArgs(arena, &.{ "--port", "nope" }, &bad));
+    try testing.expectError(error.UnknownFlag, parseArgs(arena, &.{"--hub"}, &bad));
+    try testing.expectError(error.UnknownFlag, parseArgs(arena, &.{"--background"}, &bad));
+}
+
+test "web: reloadArgv pins bound port" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const argv = try reloadArgv(
+        arena,
+        &.{ "jig", "web", "--port", "0", "--", "--model", "fake" },
+        45123,
+    );
+    try testing.expectEqualDeep(@as([]const []const u8, &.{
+        "jig", "web", "--port", "45123", "--", "--model", "fake",
+    }), argv);
+
+    const added = try reloadArgv(arena, &.{ "jig", "web" }, 7419);
+    try testing.expectEqualDeep(@as([]const []const u8, &.{ "jig", "web", "--port", "7419" }), added);
+}
+
+test "web: loadToken creates private file and reuses existing value" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const token_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "state", "web-token" });
+    var env: std.process.Environ.Map = .init(arena);
+
+    const first = try loadToken(arena, io, &env, token_path);
+    try testing.expect(first.len >= 16);
+    const stat = try Io.Dir.cwd().statFile(io, token_path, .{});
+    try testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(stat.permissions.toMode())) & 0o777);
+
+    const second = try loadToken(arena, io, &env, token_path);
+    try testing.expectEqualStrings(first, second);
+
+    try env.put("JIG_WEB_TOKEN", "from-env");
+    try testing.expectEqualStrings("from-env", try loadToken(arena, io, &env, null));
+}
+
+test "web: embedded assets include index, app.js, and vendored libraries" {
+    try testing.expect(std.mem.find(u8, embedded_assets.get("/").?.content, "<script") != null);
+    try testing.expect(std.mem.find(u8, embedded_assets.get("/app.js").?.content, "EventSource") != null);
+    try testing.expect(embedded_assets.get("/vendor/highlight.min.js") != null);
+    try testing.expect(embedded_assets.get("/vendor/zig.min.js") != null);
+    try testing.expect(embedded_assets.get("/vendor/markdown-it.min.js") != null);
+    try testing.expect(embedded_assets.get("/vendor/../web.zig") == null);
+    try testing.expect(embedded_assets.get("/vendor/highlight.js.LICENSE") == null);
+}
+
+test "web: built jig web serves default mode, auth checks, uploads, SSE, and in-place reload" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const exe = try helpers.builtJig(arena);
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const root = tmp.path();
+    const rt = try Io.Dir.path.join(arena, &.{ root, "rt" });
+    try Io.Dir.cwd().createDirPath(io, rt);
+    const token_file = try Io.Dir.path.join(arena, &.{ root, "web-token" });
+
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("HOME", root);
+    try env.put("TMPDIR", rt);
+    try env.put("XDG_RUNTIME_DIR", rt);
+    try env.put("XDG_STATE_HOME", try Io.Dir.path.join(arena, &.{ root, "state" }));
+    try env.put("XDG_CONFIG_HOME", try Io.Dir.path.join(arena, &.{ root, "config" }));
+
+    const argv = [_][]const u8{
+        exe, "web", "--port", "0", "--token-file", token_file, "--", "--no-init", "--model", "fake",
+    };
+    var proc = try std.process.spawn(io, .{
+        .argv = &argv,
+        .environ_map = &env,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer proc.kill(io);
+
+    const stdout = proc.stdout.?;
+    var line_buf: [512]u8 = undefined;
+    var reader = stdout.readerStreaming(io, &line_buf);
+    var line: Io.Writer.Allocating = .init(arena);
+    _ = try reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(512));
+    _ = try reader.interface.takeByte();
+    const url = std.mem.trim(u8, line.written(), "\r\n");
+
+    const prefix = "http://127.0.0.1:";
+    try testing.expect(std.mem.startsWith(u8, url, prefix));
+    const after_prefix = url[prefix.len..];
+    const slash = std.mem.findScalar(u8, after_prefix, '/').?;
+    const port = try std.fmt.parseInt(u16, after_prefix[0..slash], 10);
+    const tok_prefix = "/?token=";
+    try testing.expect(std.mem.startsWith(u8, after_prefix[slash..], tok_prefix));
+    const token = after_prefix[slash + tok_prefix.len ..];
+
+    const host = try arena.print("127.0.0.1:{d}", .{port});
+    const bad_host = try rawHttp(arena, io, port, "GET", "/", "attacker.example", "");
+    try testing.expectEqual(@as(u16, 403), bad_host.status);
+    const bad_tok = try rawHttp(arena, io, port, "GET", "/status?token=wrong", host, "");
+    try testing.expectEqual(@as(u16, 403), bad_tok.status);
+
+    const index_res = try rawHttp(arena, io, port, "GET", "/", host, "");
+    try testing.expectEqual(@as(u16, 200), index_res.status);
+    try testing.expect(std.mem.find(u8, index_res.body, "<script") != null);
+
+    const open_url = try arena.print("/open?token={s}", .{token});
+    const open_empty = try rawHttp(arena, io, port, "POST", open_url, host, "{}");
+    try testing.expectEqual(@as(u16, 200), open_empty.status);
+    try testing.expect(std.mem.find(u8, open_empty.body, "\"session\":null") != null);
+
+    const upload_url = try arena.print("/upload?token={s}", .{token});
+    const bad_up = try rawHttp(arena, io, port, "POST", upload_url, host, "nope");
+    try testing.expectEqual(@as(u16, 415), bad_up.status);
+    const sample_png =
+        "\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01" ++
+        "\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01" ++
+        "\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82";
+    const good_up = try rawHttp(arena, io, port, "POST", upload_url, host, sample_png);
+    try testing.expectEqual(@as(u16, 200), good_up.status);
+    try testing.expect(std.mem.find(u8, good_up.body, ".png") != null);
+
+    const open_new = try rawHttp(arena, io, port, "POST", open_url, host, "{\"session\":\"new\"}");
+    try testing.expectEqual(@as(u16, 200), open_new.status);
+    const parsed_open = try std.json.parseFromSlice(std.json.Value, arena, open_new.body, .{});
+    const sid = parsed_open.value.object.get("session").?.string;
+
+    const sse_addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
+    defer sse_stream.close(io);
+    var sse_wbuf: [512]u8 = undefined;
+    var sse_writer = sse_stream.writer(io, &sse_wbuf);
+    try sse_writer.interface.print(
+        "GET /events?token={s}&session={s} HTTP/1.1\r\nHost: {s}\r\n\r\n",
+        .{ token, sid, host },
+    );
+    try sse_writer.interface.flush();
+
+    var sse_rbuf: [4096]u8 = undefined;
+    var sse_reader = sse_stream.reader(io, &sse_rbuf);
+    const hello_data = try readSseEventData(arena, &sse_reader.interface, "hello");
+    const hello_json = try std.json.parseFromSlice(std.json.Value, arena, hello_data, .{});
+    const client_id = hello_json.value.object.get("client").?.string;
+    try testing.expect(client_id.len >= 16);
+
+    const rpc_url = try arena.print("/rpc?token={s}&client={s}", .{ token, client_id });
+    const rpc_res = try rawHttp(arena, io, port, "POST", rpc_url, host, "{\"id\":7,\"method\":\"status\"}");
+    try testing.expectEqual(@as(u16, 204), rpc_res.status);
+
+    const status_data = try readSseEventData(arena, &sse_reader.interface, "message");
+    try testing.expect(std.mem.find(u8, status_data, "\"id\":7") != null);
+    try testing.expect(std.mem.find(u8, status_data, sid) != null);
+
+    const orig_pid = proc.id.?;
+    const rel = try rawHttp(arena, io, port, "POST", try arena.print("/reload?token={s}", .{token}), host, "");
+    try testing.expectEqual(@as(u16, 204), rel.status);
+    _ = try readSseEventData(arena, &sse_reader.interface, "reload");
+
+    line.clearRetainingCapacity();
+    _ = try reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(512));
+    _ = try reader.interface.takeByte();
+    try testing.expectEqualStrings(url, std.mem.trim(u8, line.written(), "\r\n"));
+
+    const st_after = try rawHttp(arena, io, port, "GET", try arena.print("/status?token={s}", .{token}), host, "");
+    try testing.expectEqual(@as(u16, 200), st_after.status);
+
+    _ = std.c.kill(orig_pid, .HUP);
+    line.clearRetainingCapacity();
+    _ = try reader.interface.streamDelimiterLimit(&line.writer, '\n', .limited(512));
+    _ = try reader.interface.takeByte();
+    try testing.expectEqualStrings(url, std.mem.trim(u8, line.written(), "\r\n"));
+
+    const sess_after = try rawHttp(arena, io, port, "GET", try arena.print("/sessions?token={s}", .{token}), host, "");
+    try testing.expectEqual(@as(u16, 200), sess_after.status);
+    try testing.expectEqual(orig_pid, proc.id.?);
+}
+
+test "web: --attach connects by session ID and exits when core stops" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const exe = try helpers.builtJig(arena);
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const root = tmp.path();
+    const rt = try Io.Dir.path.join(arena, &.{ root, "rt" });
+    try Io.Dir.cwd().createDirPath(io, rt);
+
+    var env: std.process.Environ.Map = .init(arena);
+    try env.put("HOME", root);
+    try env.put("TMPDIR", rt);
+    try env.put("XDG_RUNTIME_DIR", rt);
+    try env.put("XDG_STATE_HOME", try Io.Dir.path.join(arena, &.{ root, "state" }));
+    try env.put("XDG_CONFIG_HOME", try Io.Dir.path.join(arena, &.{ root, "config" }));
+
+    var core_proc = try std.process.spawn(io, .{
+        .argv = &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
+        .environ_map = &env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer core_proc.kill(io);
+
+    const runtime_parent = try shims.runtimeParent(arena, io, &env);
+    var live_id: ?[]const u8 = null;
+    const wait_deadline = Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+    while (Io.Clock.awake.now(io).toMilliseconds() < wait_deadline) {
+        const live = shims.liveCores(arena, io, runtime_parent) catch &.{};
+        if (live.len > 0 and Cores.socketAccepts(io, live[0].socket)) {
+            live_id = live[0].id;
+            break;
+        }
+        io.sleep(.fromMilliseconds(50), .awake) catch break;
+    }
+    const sid = live_id orelse return error.CoreSocketTimedOut;
+
+    var web_proc = try std.process.spawn(io, .{
+        .argv = &.{ exe, "web", "--attach", sid, "--port", "0" },
+        .environ_map = &env,
+        .stdin = .ignore,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer web_proc.kill(io);
+
+    const web_out = web_proc.stdout.?;
+    var buf: [512]u8 = undefined;
+    var r = web_out.readerStreaming(io, &buf);
+    var line: Io.Writer.Allocating = .init(arena);
+    _ = try r.interface.streamDelimiterLimit(&line.writer, '\n', .limited(512));
+
+    const url = std.mem.trim(u8, line.written(), "\r\n");
+    const prefix = "http://127.0.0.1:";
+    try testing.expect(std.mem.startsWith(u8, url, prefix));
+    const after = url[prefix.len..];
+    const slash = std.mem.findScalar(u8, after, '/').?;
+    const port = try std.fmt.parseInt(u16, after[0..slash], 10);
+    const token = after[slash + "/?token=".len ..];
+    const host = try arena.print("127.0.0.1:{d}", .{port});
+
+    const open_res = try rawHttp(arena, io, port, "POST", try arena.print("/open?token={s}", .{token}), host, "{}");
+    try testing.expectEqual(@as(u16, 200), open_res.status);
+    try testing.expect(std.mem.find(u8, open_res.body, sid) != null);
+
+    core_proc.kill(io);
+    const term = try web_proc.wait(io);
+    try testing.expectEqual(std.process.Child.Term{ .exited = 0 }, term);
+}
+
+test "web: serveDiskAsset serves valid assets and rejects path traversal" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const root = tmp.path();
+    const vendor = try Io.Dir.path.join(arena, &.{ root, "vendor" });
+    try Io.Dir.cwd().createDirPath(io, vendor);
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(arena, &.{ root, "index.html" }),
+        .data = "<html>ok</html>",
+    });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(arena, &.{ vendor, "lib.js" }),
+        .data = "console.log(1);",
+    });
+    try Io.Dir.cwd().writeFile(io, .{
+        .sub_path = try Io.Dir.path.join(arena, &.{ root, "secret.js" }),
+        .data = "secret",
+    });
+
+    try testing.expectEqualStrings("<html>ok</html>", serveDiskAsset(arena, io, root, "/").?.content);
+    try testing.expectEqualStrings("console.log(1);", serveDiskAsset(arena, io, root, "/vendor/lib.js").?.content);
+    try testing.expect(serveDiskAsset(arena, io, root, "/vendor/../secret.js") == null);
+    try testing.expect(serveDiskAsset(arena, io, root, "/vendor/%2e%2e/secret.js") == null);
+}
+
+test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
+    const unix_addr = try shims.unixAddress(sock_path);
+    var unix_server = try unix_addr.listen(io, .{});
+    defer unix_server.deinit(io);
+
+    // Minimal echo core over Unix socket (loop to ignore liveness probes).
+    var core_task = try io.concurrent(struct {
+        fn run(srv: *Io.net.Server, task_io: Io) void {
+            while (true) {
+                const conn = srv.accept(task_io) catch return;
+                defer conn.close(task_io);
+                var rbuf: [1024]u8 = undefined;
+                var wbuf: [1024]u8 = undefined;
+                var r = conn.reader(task_io, &rbuf);
+                var w = conn.writer(task_io, &wbuf);
+                var line_buf: [1024]u8 = undefined;
+                var aw = Io.Writer.fixed(&line_buf);
+                _ = r.interface.streamDelimiterLimit(&aw, '\n', .limited(line_buf.len)) catch continue;
+                w.interface.writeAll(aw.buffered()) catch continue;
+                w.interface.writeByte('\n') catch continue;
+                w.interface.flush() catch continue;
+                _ = r.interface.takeByte() catch continue;
+                _ = r.interface.takeByte() catch continue;
+            }
+        }
+    }.run, .{ &unix_server, io });
+    defer core_task.cancel(io);
+
+    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env: std.process.Environ.Map = .init(arena);
+
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok123",
+        .jig_exe = "/nonexistent",
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = null,
+        .assets_dir = null,
+    });
+    app.cores.first = .{ .live = sock_path };
+    app.bridge.disconnect_grace_ms = 0;
+
+    var run_task = try io.concurrent(App.run, .{&app});
+    defer _ = app.close();
+
+    const host = try arena.print("127.0.0.1:{d}", .{port});
+    const sse_addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
+    defer sse_stream.close(io);
+    var sse_wbuf: [512]u8 = undefined;
+    var sse_w = sse_stream.writer(io, &sse_wbuf);
+    try sse_w.interface.print("GET /events?token=tok123 HTTP/1.1\r\nHost: {s}\r\n\r\n", .{host});
+    try sse_w.interface.flush();
+
+    var sse_rbuf: [4096]u8 = undefined;
+    var sse_r = sse_stream.reader(io, &sse_rbuf);
+    const hello = try readSseEventData(arena, &sse_r.interface, "hello");
+    const parsed_hello = try std.json.parseFromSlice(std.json.Value, arena, hello, .{});
+    const cid = parsed_hello.value.object.get("client").?.string;
+
+    const rpc_res = try rawHttp(
+        arena,
+        io,
+        port,
+        "POST",
+        try arena.print("/rpc?token=tok123&client={s}", .{cid}),
+        host,
+        "{\"id\":9,\"method\":\"status\"}",
+    );
+    try testing.expectEqual(@as(u16, 204), rpc_res.status);
+    const echoed = try readSseEventData(arena, &sse_r.interface, "message");
+    try testing.expectEqualStrings("{\"id\":9,\"method\":\"status\"}", echoed);
+
+    const rel = try rawHttp(arena, io, port, "POST", "/reload?token=tok123", host, "");
+    try testing.expectEqual(@as(u16, 204), rel.status);
+    _ = try readSseEventData(arena, &sse_r.interface, "reload");
+
+    const outcome = run_task.await(io);
+    try testing.expectEqual(RunOutcome.reload, outcome);
+}
+
+fn readSseEventData(arena: Allocator, reader: *Io.Reader, wanted_event: []const u8) ![]const u8 {
+    var cur_event: []const u8 = "message";
+    var cur_data: ?[]const u8 = null;
+    while (true) {
+        var line: Io.Writer.Allocating = .init(arena);
+        _ = try reader.streamDelimiterLimit(&line.writer, '\n', .limited(64 * 1024));
+        _ = try reader.takeByte();
+        const text = std.mem.trimEnd(u8, line.written(), "\r");
+        if (text.len == 0) {
+            if (cur_data) |data| {
+                if (std.mem.eql(u8, cur_event, wanted_event)) return data;
+            }
+            cur_event = "message";
+            cur_data = null;
+            continue;
+        }
+        if (std.mem.startsWith(u8, text, "event:")) {
+            cur_event = std.mem.trim(u8, text["event:".len..], " \t");
+        } else if (std.mem.startsWith(u8, text, "data:")) {
+            cur_data = std.mem.trim(u8, text["data:".len..], " \t");
+        }
+    }
+}
+
+const RawHttpResponse = struct {
+    status: u16,
+    body: []const u8,
+};
+
+fn rawHttp(
+    arena: Allocator,
+    io: Io,
+    port: u16,
+    method: []const u8,
+    target: []const u8,
+    host: []const u8,
+    body: []const u8,
+) !RawHttpResponse {
+    const addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const stream = try addr.connect(io, .{ .mode = .stream });
+    defer stream.close(io);
+
+    var wbuf: [4096]u8 = undefined;
+    var writer = stream.writer(io, &wbuf);
+    try writer.interface.print(
+        "{s} {s} HTTP/1.1\r\nHost: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ method, target, host, body.len },
+    );
+    if (body.len > 0) try writer.interface.writeAll(body);
+    try writer.interface.flush();
+
+    var rbuf: [4096]u8 = undefined;
+    var reader = stream.reader(io, &rbuf);
+    var resp: Io.Writer.Allocating = .init(arena);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = reader.interface.readSliceShort(&chunk) catch break;
+        if (n == 0) break;
+        try resp.writer.writeAll(chunk[0..n]);
+    }
+    const raw = resp.written();
+    const sp1 = std.mem.findScalar(u8, raw, ' ') orelse return error.InvalidResponse;
+    if (raw.len < sp1 + 4) return error.InvalidResponse;
+    const status = try std.fmt.parseInt(u16, raw[sp1 + 1 .. sp1 + 4], 10);
+    const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return .{ .status = status, .body = "" };
+    return .{ .status = status, .body = raw[sep + 4 ..] };
+}
