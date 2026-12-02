@@ -598,6 +598,11 @@ pub fn statusLine(buffer: []u8, id: u32, status: Jobs.Status, seconds: f64) []co
     } catch buffer[0..0];
 }
 
+fn killGroup(pid: std.posix.pid_t) void {
+    // ziglint-ignore: Z026
+    std.posix.kill(-pid, .KILL) catch {};
+}
+
 /// A pipe for the output of a command: one for stdout and stderr keeps their
 /// order and keeps all child output off the terminal.
 const Spawned = struct {
@@ -605,15 +610,19 @@ const Spawned = struct {
     output: std.Io.File,
     call: sandbox.Call,
 
-    fn child(self: Spawned) std.process.Child {
+    fn childOf(pid: std.posix.pid_t) std.process.Child {
         return .{
-            .id = self.pid,
+            .id = pid,
             .thread_handle = {},
             .stdin = null,
             .stdout = null,
             .stderr = null,
             .request_resource_usage_statistics = false,
         };
+    }
+
+    fn child(self: Spawned) std.process.Child {
+        return childOf(self.pid);
     }
 };
 
@@ -744,24 +753,18 @@ const DetachedProcess = struct {
         _ = abort.wait(io, .none);
     }
 
+    fn abortStart(self: *DetachedProcess, io: std.Io) Jobs.Outcome {
+        killGroup(self.pid);
+        self.output.close(io);
+        self.call.end(io);
+        return .{ .status = .{ .exited = 1 }, .incomplete = true, .command_event = true };
+    }
+
     fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
         const self: *DetachedProcess = @ptrCast(@alignCast(raw));
         const io = handle.io();
-        var reader = io.concurrent(readAll, .{ self, handle }) catch {
-            // ziglint-ignore: Z026
-            std.posix.kill(-self.pid, .KILL) catch {};
-            self.output.close(io);
-            self.call.end(io);
-            return .{ .status = .{ .exited = 1 }, .incomplete = true, .command_event = true };
-        };
-        var child: std.process.Child = .{
-            .id = self.pid,
-            .thread_handle = {},
-            .stdin = null,
-            .stdout = null,
-            .stderr = null,
-            .request_resource_usage_statistics = false,
-        };
+        var reader = io.concurrent(readAll, .{ self, handle }) catch return self.abortStart(io);
+        var child = Spawned.childOf(self.pid);
         const Event = union(enum) {
             exited: std.process.Child.WaitError!std.process.Child.Term,
             stopped: void,
@@ -770,12 +773,9 @@ const DetachedProcess = struct {
         var select: std.Io.Select(Event) = .init(io, &ev_buf);
         defer select.cancelDiscard();
         select.concurrent(.exited, std.process.Child.wait, .{ &child, io }) catch {
-            // ziglint-ignore: Z026
-            std.posix.kill(-self.pid, .KILL) catch {};
+            killGroup(self.pid);
             _ = reader.cancel(io);
-            self.output.close(io);
-            self.call.end(io);
-            return .{ .status = .{ .exited = 1 }, .incomplete = true, .command_event = true };
+            return self.abortStart(io);
         };
         // ziglint-ignore: Z026
         select.concurrent(.stopped, waitAbort, .{ io, handle.abort() }) catch {};
@@ -784,15 +784,11 @@ const DetachedProcess = struct {
         while (term == null) {
             switch (select.await() catch break) {
                 .exited => |got| term = got,
-                .stopped => {
-                    // ziglint-ignore: Z026
-                    std.posix.kill(-self.pid, .KILL) catch {};
-                },
+                .stopped => killGroup(self.pid),
             }
         }
         // Any grandchildren that survived the command still belong to its group.
-        // ziglint-ignore: Z026
-        std.posix.kill(-self.pid, .KILL) catch {};
+        killGroup(self.pid);
         // ziglint-ignore: Z026
         self.drained.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(200), .clock = .awake } }) catch {};
         const incomplete = !reader.cancel(io);
@@ -847,8 +843,7 @@ fn startJob(
         std.Io.Clock.awake.now(ctx.io),
         file,
     ) catch |err| {
-        // ziglint-ignore: Z026
-        std.posix.kill(-spawned.pid, .KILL) catch {};
+        killGroup(spawned.pid);
         var child = spawned.child();
         child.kill(ctx.io);
         spawned.output.close(ctx.io);
@@ -961,8 +956,7 @@ fn runCommand(
             },
             .stop => |why| if (exited == null) {
                 killed = why;
-                // ziglint-ignore: Z026
-                std.posix.kill(-pid, .KILL) catch {};
+                killGroup(pid);
             } else {
                 graced = true;
             },
@@ -975,8 +969,7 @@ fn runCommand(
                     "";
                 if (std.mem.eql(u8, name, "stop") and exited == null) {
                     killed = .stopped;
-                    // ziglint-ignore: Z026
-                    std.posix.kill(-pid, .KILL) catch {};
+                    killGroup(pid);
                 } else if (std.mem.eql(u8, name, "background") and exited == null and ctx.jobs != null) {
                     break;
                 } else {

@@ -109,18 +109,12 @@ pub const Runtime = struct {
 pub fn writePid(io: Io, root: []const u8, pid: std.c.pid_t) !void {
     var data_buf: [32]u8 = undefined;
     const data = try std.mem.print(&data_buf, "{d}", .{pid});
-    var temp_buf: [std.fs.max_path_bytes]u8 = undefined;
-    const temp = try std.mem.print(&temp_buf, "{s}/{s}.new", .{ root, pid_name });
-    try Io.Dir.cwd().writeFile(io, .{
-        .sub_path = temp,
-        .data = data,
-        .flags = .{ .permissions = .fromMode(0o600) },
-    });
-    // ziglint-ignore: Z026
-    errdefer Io.Dir.cwd().deleteFile(io, temp) catch {};
     var final_buf: [std.fs.max_path_bytes]u8 = undefined;
     const final = try std.mem.print(&final_buf, "{s}/{s}", .{ root, pid_name });
-    try Io.Dir.rename(.cwd(), temp, .cwd(), final, io);
+    var file = try Io.Dir.cwd().createFileAtomic(io, final, .{ .permissions = .fromMode(0o600), .replace = true });
+    defer file.deinit(io);
+    try file.file.writeStreamingAll(io, data);
+    try file.replace(io);
 }
 
 /// Reads the positive process ID from `<root>/pid`, or returns null if missing or invalid.
@@ -156,29 +150,19 @@ pub fn ensurePrivateParent(io: Io, parent: []const u8) !void {
 pub fn verifyPrivateDir(io: Io, path: []const u8) !void {
     var dir = try Io.Dir.cwd().openDir(io, path, .{ .follow_symlinks = false });
     defer dir.close(io);
-    if (builtin.os.tag == .linux) {
+    const uid, const mode = if (builtin.os.tag == .linux) blk: {
         var st: std.os.linux.Statx = undefined;
         if (std.c.statx(dir.handle, "", std.os.linux.AT.EMPTY_PATH, .{ .UID = true, .MODE = true }, &st) != 0) {
             return error.Unexpected;
         }
-        if (st.uid != std.c.getuid()) {
-            return error.AccessDenied;
-        }
-        if ((st.mode & 0o077) != 0) {
-            try dir.setPermissions(io, .fromMode(0o700));
-        }
-    } else {
+        break :blk .{ st.uid, st.mode };
+    } else blk: {
         var st: std.c.Stat = undefined;
-        if (std.c.fstat(dir.handle, &st) != 0) {
-            return error.Unexpected;
-        }
-        if (st.uid != std.c.getuid()) {
-            return error.AccessDenied;
-        }
-        if ((st.mode & 0o077) != 0) {
-            try dir.setPermissions(io, .fromMode(0o700));
-        }
-    }
+        if (std.c.fstat(dir.handle, &st) != 0) return error.Unexpected;
+        break :blk .{ st.uid, st.mode };
+    };
+    if (uid != std.c.getuid()) return error.AccessDenied;
+    if ((mode & 0o077) != 0) try dir.setPermissions(io, .fromMode(0o700));
 }
 
 pub fn removeRoot(io: Io, root: []const u8) void {
@@ -577,33 +561,16 @@ const remove_batch_max = 256;
 
 /// Removes runtime directories left behind by dead core or UI processes.
 pub fn removeStale(gpa: Allocator, io: Io, parent: []const u8) void {
-    var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return;
-    defer dir.close(io);
-    var names: std.ArrayList([]const u8) = .empty;
-    defer {
-        for (names.items) |name| gpa.free(name);
-        names.deinit(gpa);
-    }
-    var entries = dir.iterate();
-    while (names.items.len < remove_batch_max) {
-        const entry = (entries.next(io) catch null) orelse break;
-        if (entry.kind != .directory and entry.kind != .unknown) continue;
-        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const sub = std.mem.print(&dir_buf, "{s}/{s}", .{ parent, entry.name }) catch continue;
-        if (isLiveRuntimeDir(io, sub)) continue;
-        const copy = gpa.dupe(u8, entry.name) catch return;
-        names.append(gpa, copy) catch {
-            gpa.free(copy);
-            return;
-        };
-    }
-    // ziglint-ignore: Z026
-    for (names.items) |name| dir.deleteTree(io, name) catch {};
+    removeMatching(gpa, io, parent, .stale);
 }
 
 /// Removes session runtime directories owned by this process (left across `execve`).
 pub fn removeOwned(gpa: Allocator, io: Io, parent: []const u8) void {
     const self_pid = std.math.cast(u32, std.c.getpid()) orelse return;
+    removeMatching(gpa, io, parent, .{ .owned = self_pid });
+}
+
+fn removeMatching(gpa: Allocator, io: Io, parent: []const u8, filter: union(enum) { stale, owned: u32 }) void {
     var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return;
     defer dir.close(io);
     var names: std.ArrayList([]const u8) = .empty;
@@ -615,10 +582,13 @@ pub fn removeOwned(gpa: Allocator, io: Io, parent: []const u8) void {
     while (names.items.len < remove_batch_max) {
         const entry = (entries.next(io) catch null) orelse break;
         if (entry.kind != .directory and entry.kind != .unknown) continue;
-        if (std.mem.startsWith(u8, entry.name, "ui-")) continue;
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         const sub = std.mem.print(&dir_buf, "{s}/{s}", .{ parent, entry.name }) catch continue;
-        if (readPid(io, sub) != self_pid) continue;
+        const remove = switch (filter) {
+            .stale => !isLiveRuntimeDir(io, sub),
+            .owned => |pid| !std.mem.startsWith(u8, entry.name, "ui-") and readPid(io, sub) == pid,
+        };
+        if (!remove) continue;
         const copy = gpa.dupe(u8, entry.name) catch return;
         names.append(gpa, copy) catch {
             gpa.free(copy);

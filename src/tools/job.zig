@@ -810,21 +810,21 @@ pub const Jobs = struct {
 
     /// Stops job `id` regardless of which agent started it.
     pub fn stopById(self: *Jobs, id: u32) StopResult {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        const job = self.entries.get(id) orelse return .not_found;
-        if (job.status != null) return .not_running;
-        stopLocked(self.io, job);
-        return .stopped;
+        return self.stopMatch(null, id);
     }
 
     /// Stops job `id` if it belongs to `agent_id` and is still running.
     pub fn stop(self: *Jobs, agent_id: []const u8, id: u32) StopResult {
+        return self.stopMatch(agent_id, id);
+    }
+
+    fn stopMatch(self: *Jobs, agent_id: ?[]const u8, id: u32) StopResult {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const job = self.findFor(agent_id, id) orelse return .not_found;
-        if (job.status != null) return .not_running;
-        stopLocked(self.io, job);
+        const job = if (agent_id) |owner| self.findFor(owner, id) else self.entries.get(id);
+        const found = job orelse return .not_found;
+        if (found.status != null) return .not_running;
+        stopLocked(self.io, found);
         return .stopped;
     }
 
@@ -856,21 +856,23 @@ pub const Jobs = struct {
     /// How many jobs still run across all agents (including ones whose end
     /// event is still being delivered).
     pub fn running(self: *Jobs) usize {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        var count: usize = 0;
-        for (self.entries.values()) |job| count += @intFromBool(job.status == null or job.notifying);
-        return count;
+        return self.runningCount(null);
     }
 
     /// How many jobs started by `agent_id` still run (including ones whose end
     /// event is still being delivered).
     pub fn runningFor(self: *Jobs, agent_id: []const u8) usize {
+        return self.runningCount(agent_id);
+    }
+
+    fn runningCount(self: *Jobs, agent_id: ?[]const u8) usize {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         var count: usize = 0;
         for (self.entries.values()) |job| {
-            if ((job.status == null or job.notifying) and std.mem.eql(u8, job.agent_id, agent_id)) count += 1;
+            if (job.status != null and !job.notifying) continue;
+            if (agent_id) |owner| if (!std.mem.eql(u8, job.agent_id, owner)) continue;
+            count += 1;
         }
         return count;
     }
