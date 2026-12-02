@@ -788,6 +788,15 @@ pub const Core = struct {
 
     pub const Chosen = struct { entry: *const models.Entry, name: []const u8, selection: Selection };
 
+    /// The selection of the agent `agent`, from any task. Null when it
+    /// does not run.
+    pub fn selectionWith(self: *Core, agent: []const u8) ?Selection {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return null;
+        return session.selection;
+    }
+
     /// The selection of `session`, from any task.
     pub fn selectionOf(self: *Core, session: *const Session) Selection {
         self.status_lock.lockUncancelable(self.io);
@@ -7903,7 +7912,7 @@ test "a prompt to a running subagent waits in its queue and runs after its turn"
     };
 }
 
-test "a subscriber to a subagent gets the subagent's status" {
+test "a subscriber to a subagent gets the subagent's status and selection" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -7937,6 +7946,11 @@ test "a subscriber to a subagent gets the subagent's status" {
     } else return error.TestUnexpectedResult;
     try testing.expect(running.run != null);
     try testing.expectEqualStrings("Working", running.activity.?.text);
+    const selected = for (sub.events.items) |event| switch (event) {
+        .selection => |selection| break selection,
+        else => {},
+    } else return error.TestUnexpectedResult;
+    try testing.expectEqualStrings(id, selected.agent);
 
     harness.script.release();
     try harness.log.waitForRunEnds(harness.log.runEnds() + 1);

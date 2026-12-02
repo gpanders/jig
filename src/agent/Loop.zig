@@ -3222,7 +3222,7 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node) void {
     defer self.clients.unfocus(before);
     if (self.clients.uiIndex(peer.serial) != null) return self.replay(agent);
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
-    self.announce(self.core.id, self.selection());
+    if (self.core.selectionWith(agent.id)) |selected| self.announce(agent.id, selected);
     for (self.tree.all()) |each| {
         self.send(.{ .agent_start = wire.own(protocol.Agent, gpa, each.describe()) catch continue });
     }
