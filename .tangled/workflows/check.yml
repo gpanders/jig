@@ -20,7 +20,7 @@ steps:
   - name: Check
     command: mise run lint && mise run test-tsan
   - name: Check (single core)
-    command: mise run test -Dsingle-cpu -Dtsan
+    command: mise run test-tsan -Dsingle-cpu
 runs_on: standard-3
 treadle:
   cloudflare:
