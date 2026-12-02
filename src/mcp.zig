@@ -707,6 +707,7 @@ const StdioClient = struct {
         for (0..3) |_| {
             const done = select.await() catch {
                 select.cancelDiscard();
+                if (child.id == null) return;
                 const prior = io.swapCancelProtection(.blocked);
                 defer _ = io.swapCancelProtection(prior);
                 signalGroup(pid, .KILL);
@@ -732,6 +733,7 @@ const StdioClient = struct {
             }
         }
         select.cancelDiscard();
+        if (child.id == null) return;
         const prior = io.swapCancelProtection(.blocked);
         defer _ = io.swapCancelProtection(prior);
         signalGroup(pid, .KILL);
