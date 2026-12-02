@@ -1041,7 +1041,6 @@ function renderSend() {
   button.insertAdjacentHTML("afterbegin", stop
     ? '<svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1" fill="currentColor"/></svg>'
     : '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M6 10V2M2.5 5.5 6 2l3.5 3.5"/></svg>');
-  button.append(stop ? "Stop" : "Send");
   button.title = stop ? "Stop the current turn" : running ? "Queue (Enter) or interrupt (Alt+Enter)" : "Send (Enter)";
 }
 
