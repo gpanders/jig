@@ -934,18 +934,21 @@ function renderHeader() {
 }
 
 function renderUsage() {
-  if (!usage) return ($("usage").textContent = "");
-  let input = 0, output = 0;
-  for (const used of Object.values(usage.session)) {
-    input += used.input + used.cache_read + used.cache_write;
-    output += used.output;
-  }
-  const k = (n) => (n < 1000 ? String(n) : `${(n / 1000).toFixed(n < 10000 ? 1 : 0)}k`);
-  const parts = [`↑${k(input)} ↓${k(output)}`];
-  if (usage.context_window) parts.push(`${Math.round(100 * usage.context_tokens / usage.context_window)}%`);
+  const cost = $("cost");
+  const ring = $("context");
+  cost.textContent = "";
+  ring.toggleAttribute("hidden", true);
+  if (!usage) return;
   const { usd, unpriced } = usage.cost;
-  if (usd || unpriced) parts.push(`$${usd.toFixed(3)}${unpriced ? "+" : ""}`);
-  $("usage").textContent = parts.join(" ");
+  if (usd || unpriced) cost.textContent = `$${usd.toFixed(2)}${unpriced ? "+" : ""}`;
+  if (!usage.context_window) return;
+  const percent = Math.min(100, Math.round(100 * usage.context_tokens / usage.context_window));
+  const k = (n) => `${Math.round(n / 1000)}k`;
+  ring.toggleAttribute("hidden", false);
+  ring.classList.toggle("full", percent >= 80);
+  $("context-used").setAttribute("stroke-dasharray", `${percent} 100`);
+  $("context-title").textContent =
+    `Context: ${percent}% (${k(usage.context_tokens)} of ${k(usage.context_window)} tokens)`;
 }
 
 function clearRetry() {
