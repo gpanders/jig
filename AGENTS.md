@@ -60,6 +60,7 @@ mise run check
 - Complete each accepted request exactly once by ID. Fail pending requests when the connection closes.
 - On shutdown, stop accepting new work and cancel pending waits. Keep the tasks that settle those waits running until the callers finish. Join callers before freeing state they can access.
 - When passing a pointer to a local stack variable to another task, use a `defer` in the same scope to either join that task (`await`/`cancel`) or acquire and release the mutex the task holds while accessing it. Allocate on the heap with explicit ownership when the task can outlive the scope.
+- Use `Pending` (`src/pending.zig`) for ID-keyed cross-task request/reply tables instead of hand-rolling a mutex, map, and event waiter.
 - Prefer `std.Io.Event` over sleep-polling, and wake waiters on EOF or early exit. When a wrapper shell starts a background child whose pipe you read, close that descriptor in the wrapper (`exec >&-`) so an early child exit delivers EOF immediately.
 
 ## Docs
@@ -73,6 +74,8 @@ Ensure docs (`docs/*.md`), Lua type definitions (`src/jig.lua`), and examples ar
 - Use Zig cross platform APIs and avoid `std.posix` and `std.c`. Use `std.Io`. Use comptime to do computation at compile time when possible.
 
 - Follow Tiger Style (see `tiger-style` skill).
+
+- When holding a pointer or slice into an `ArrayList` or `HashMap` across calls that can mutate the owner, guard it with `lockPointers()` and `defer unlockPointers()`. Use it only on single-owner or mutex-guarded containers, since `SafetyLock` is not atomic.
 
 ## Lua API
 
