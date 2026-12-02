@@ -749,6 +749,8 @@ pub const Node = struct {
     waiter: ?*Core.AgentWaiter = null,
     /// Pending interrupt kind set while a worker holds `session`, or null.
     pending_interrupt: ?Run.Interrupt = null,
+    /// Optional custom reason for a stop interrupt, owned by `core.gpa`.
+    stop_reason: ?[]const u8 = null,
 
     /// Whether its run, hooks, or manual compaction is active.
     fn isActive(self: *const Node) bool {
@@ -1089,6 +1091,7 @@ pub fn main(core: *Core, root: *Session) void {
                 defer core.gpa.free(id);
                 if (self.agentWith(id)) |agent| _ = self.interrupt(agent);
             },
+            .interrupt_agent => |req| self.handleInterruptAgent(req.agent, req.cause),
             .chosen => |agent| {
                 defer core.gpa.free(agent);
                 const selected: ?Core.Selection = selected: {
@@ -1161,6 +1164,7 @@ pub fn main(core: *Core, root: *Session) void {
     root_agent.events.deinit(core.gpa);
     for (root_agent.hook_prompts.items()) |prompt| core.gpa.free(prompt);
     if (root_agent.activity_text) |text| core.gpa.free(text);
+    if (root_agent.stop_reason) |reason| core.gpa.free(reason);
     if (root_agent.retry) |retry| retry.deinit(core.gpa);
     self.clients.deinit(core.gpa);
 }
@@ -1655,6 +1659,47 @@ fn steer(self: *Loop, agent: *Node) bool {
         agent.pending_interrupt = .steer;
     }
     return true;
+}
+
+fn handleInterruptAgent(self: *Loop, agent_id: []const u8, cause: Core.InterruptCause) void {
+    const gpa = self.core.gpa;
+    defer gpa.free(agent_id);
+    const agent = if (agent_id.len == 0)
+        self.rootAgent()
+    else
+        self.agentWith(agent_id) orelse return cause.deinit(gpa);
+    switch (cause) {
+        .stop => |reason| {
+            if (reason) |text| {
+                if (agent.stop_reason) |old| gpa.free(old);
+                agent.stop_reason = text;
+            }
+            if (!self.interrupt(agent)) {
+                if (agent.stop_reason) |old| {
+                    gpa.free(old);
+                    agent.stop_reason = null;
+                }
+            }
+        },
+        .prompt => |text| {
+            if (self.stopping or self.selection().isNone()) return gpa.free(text);
+            const appended = if (agent.parent == null)
+                agent.queued.appendBounded(text)
+            else
+                agent.queued.append(gpa, text);
+            appended catch return gpa.free(text);
+            if (agent.parent == null) {
+                if (gpa.dupe(u8, text)) |copy| self.send(.{ .queued_prompt = copy }) else |_| {}
+                if (agent.isActive()) self.publish();
+            }
+            if (!agent.manual_compact) self.advanceAgent(agent, .{ .prompted = 1 });
+            if (agent.queued.items.len > 0) _ = self.steer(agent);
+        },
+        .event => |event| {
+            self.wakeAgent(agent, .{ .event = event });
+            if (isBusy(agent)) _ = self.steer(agent);
+        },
+    }
 }
 
 const ActionRun = enum { ran, unknown, busy };
@@ -2455,6 +2500,9 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     const waited = if (waiter != null) subagentOutcome(gpa, agent, reply_kind) else null;
     for (agent.events.items) |event| event.deinit(gpa);
     agent.events.deinit(gpa);
+    for (agent.queued.items) |prompt| gpa.free(prompt);
+    agent.queued.deinit(gpa);
+    if (agent.stop_reason) |reason| gpa.free(reason);
     for (agent.hook_prompts.items()) |prompt| gpa.free(prompt);
     self.send(agent.end.?);
     self.clients.endSubscriptions(agent.id);
@@ -2756,7 +2804,26 @@ fn executeRun(
             }
         },
         .add_events => self.addEvents(agent) catch return self.runOutOfMemory(agent, remaining),
+        .record_interrupted => {
+            agent.session.?.recordInterrupted(agent.stop_reason) catch return self.runOutOfMemory(agent, remaining);
+        },
+        .notice => |problem| {
+            if (problem == .interrupted) if (agent.stop_reason) |reason| {
+                defer {
+                    self.core.gpa.free(reason);
+                    agent.stop_reason = null;
+                }
+                agent.session.?.notify(.warning, reason);
+                return null;
+            };
+            const event = agent.session.?.execute(command) catch return self.runOutOfMemory(agent, remaining);
+            if (event) |answered| return .{ .run = answered };
+        },
         .end => {
+            if (agent.stop_reason) |reason| {
+                self.core.gpa.free(reason);
+                agent.stop_reason = null;
+            }
             agent.session.?.release();
             agent.streaming.clear(self.core.gpa);
         },
@@ -3063,17 +3130,26 @@ fn submit(self: *Loop, reply: Reply, prompt: []const u8, interrupt_now: bool) vo
     if (interrupt_now and root.queued.items.len > 0) _ = self.steer(root);
 }
 
-/// Drains all queued prompts and sends `prompt_start` for each.
+/// Drains queued prompts (up to `Core.Prompts.max`) and sends `prompt_start` for root.
 fn takeQueued(self: *Loop, agent: *Node) Core.Prompts {
     if (agent.queued.items.len == 0) return .{};
-    var taken: Core.Prompts = .{ .len = agent.queued.items.len, .time = self.clock() };
-    @memcpy(taken.buffer[0..taken.len], agent.queued.items);
-    agent.queued.clearRetainingCapacity();
-    for (taken.items()) |prompt| {
-        const text = self.core.gpa.dupe(u8, prompt) catch "";
-        self.send(.{ .prompt_start = .{ .text = text, .time = taken.time } });
+    var taken: Core.Prompts = .{ .len = 0, .time = self.clock() };
+    const count = @min(agent.queued.items.len, taken.buffer.len);
+    taken.len = count;
+    @memcpy(taken.buffer[0..count], agent.queued.items[0..count]);
+    if (count == agent.queued.items.len) {
+        agent.queued.clearRetainingCapacity();
+    } else {
+        @memmove(agent.queued.items[0 .. agent.queued.items.len - count], agent.queued.items[count..]);
+        agent.queued.shrinkRetainingCapacity(agent.queued.items.len - count);
     }
-    self.publish();
+    if (agent.parent == null) {
+        for (taken.items()) |prompt| {
+            const text = self.core.gpa.dupe(u8, prompt) catch "";
+            self.send(.{ .prompt_start = .{ .text = text, .time = taken.time } });
+        }
+        self.publish();
+    }
     return taken;
 }
 

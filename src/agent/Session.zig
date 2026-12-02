@@ -792,7 +792,7 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
             for (stream.kept_calls) |call| try self.recordPlain(stream, call.id, text);
         },
         .skip_calls => |index| try self.skipRemaining(&ctx.stream.?, index),
-        .record_interrupted => try self.recordInterrupted(),
+        .record_interrupted => try self.recordInterrupted(null),
         .notice => |problem| self.showProblem(ctx, problem),
         .reset_abort, .check, .call, .change, .add_prompts, .add_events, .end => unreachable,
     }
@@ -978,7 +978,7 @@ fn keepText(self: *Session, ctx: *RunContext) !void {
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
 }
 
-fn recordInterrupted(self: *Session) !void {
+pub fn recordInterrupted(self: *Session, reason: ?[]const u8) !void {
     const gpa = self.core.gpa;
     {
         self.history_lock.lockUncancelable(self.core.io);
@@ -987,7 +987,8 @@ fn recordInterrupted(self: *Session) !void {
     }
     const source = try gpa.dupe(u8, "user");
     errdefer gpa.free(source);
-    const text = try gpa.dupe(u8, "interrupted");
+    const label = if (reason) |given| if (given.len > 0) given else "interrupted" else "interrupted";
+    const text = try gpa.dupe(u8, label);
     errdefer gpa.free(text);
     const id = self.recordEntry(if (self.recorder()) |journal| journal.event(source, text, &.{}) else null);
     self.history_lock.lockUncancelable(self.core.io);

@@ -104,6 +104,7 @@ pub const Host = struct {
     /// The values in `jig.var`.
     vars: Vars,
     actor: ?Actor = null,
+    interrupter: ?Interrupter = null,
     dialoger: ?Dialoger = null,
     /// Lua registry table of open dialogs keyed by dialog ID.
     open_dialogs: c_int = c.LUA_NOREF,
@@ -320,6 +321,18 @@ pub const Host = struct {
         ctx: *anyopaque,
         list: *const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const ui_status.Hint,
         trigger: *const fn (ctx: *anyopaque, name: []const u8) bool,
+    };
+
+    /// Interrupts or steers an agent from a Lua callback. Safe from any task.
+    pub const Interrupter = struct {
+        ctx: *anyopaque,
+        interrupt: *const fn (ctx: *anyopaque, agent: []const u8, cause: Cause) bool,
+
+        pub const Cause = union(enum) {
+            stop: ?[]const u8,
+            prompt: []const u8,
+            event: struct { source: []const u8, text: []const u8 },
+        };
     };
 
     pub const Dialoger = struct {
@@ -2481,6 +2494,11 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     c.lua_pushcclosure(state, ctxHistory, 2);
     c.lua_setfield(state, -2, "history");
 
+    c.lua_pushlightuserdata(state, @constCast(host));
+    lua.pushString(state, agent_id);
+    c.lua_pushcclosure(state, ctxInterrupt, 2);
+    c.lua_setfield(state, -2, "interrupt");
+
     pushJobs(state, host, run);
     c.lua_setfield(state, -2, "jobs");
 
@@ -2503,6 +2521,73 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     if (now.reasons) {
         setString(state, "thinking", @tagName(now.level));
     }
+}
+
+/// `ctx.interrupt(options?)`: stops or redirects the agent of this context.
+fn ctxInterrupt(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
+    const agent = lua.string(state, c.lua_upvalueindex(2)).?;
+    const cause: Host.Interrupter.Cause = switch (c.lua_type(state, 1)) {
+        c.LUA_TNIL, c.LUA_TNONE => .{ .stop = null },
+        c.LUA_TTABLE => parseInterruptCause(state),
+        else => lua.raise(state, "ctx.interrupt: options must be a table or nil", .{}),
+    };
+    const interrupter = host.interrupter orelse {
+        c.lua_pushboolean(state, 0);
+        return 1;
+    };
+    const ok = interrupter.interrupt(interrupter.ctx, agent, cause);
+    c.lua_pushboolean(state, if (ok) 1 else 0);
+    return 1;
+}
+
+fn parseInterruptCause(state: State) Host.Interrupter.Cause {
+    var count: u8 = 0;
+    var reason: ?[]const u8 = null;
+    var prompt: ?[]const u8 = null;
+    var ev_source: ?[]const u8 = null;
+    var ev_text: ?[]const u8 = null;
+
+    const reason_t = c.lua_getfield(state, 1, "reason");
+    if (reason_t != c.LUA_TNIL) {
+        if (reason_t != c.LUA_TSTRING) lua.raise(state, "ctx.interrupt: reason must be a string", .{});
+        reason = lua.string(state, -1).?;
+        count += 1;
+    }
+    c.lua_pop(state, 1);
+
+    const prompt_t = c.lua_getfield(state, 1, "prompt");
+    if (prompt_t != c.LUA_TNIL) {
+        if (prompt_t != c.LUA_TSTRING) lua.raise(state, "ctx.interrupt: prompt must be a string", .{});
+        prompt = lua.string(state, -1).?;
+        if (prompt.?.len == 0) lua.raise(state, "ctx.interrupt: prompt must not be empty", .{});
+        count += 1;
+    }
+    c.lua_pop(state, 1);
+
+    const event_t = c.lua_getfield(state, 1, "event");
+    if (event_t != c.LUA_TNIL) {
+        if (event_t != c.LUA_TTABLE) lua.raise(state, "ctx.interrupt: event must be a table", .{});
+        const src_t = c.lua_getfield(state, -1, "source");
+        if (src_t != c.LUA_TSTRING) lua.raise(state, "ctx.interrupt: event.source must be a string", .{});
+        ev_source = lua.string(state, -1).?;
+        if (ev_source.?.len == 0) lua.raise(state, "ctx.interrupt: event.source must not be empty", .{});
+        c.lua_pop(state, 1);
+
+        const txt_t = c.lua_getfield(state, -1, "text");
+        if (txt_t != c.LUA_TSTRING) lua.raise(state, "ctx.interrupt: event.text must be a string", .{});
+        ev_text = lua.string(state, -1).?;
+        if (ev_text.?.len == 0) lua.raise(state, "ctx.interrupt: event.text must not be empty", .{});
+        c.lua_pop(state, 1);
+        count += 1;
+    }
+    c.lua_pop(state, 1);
+
+    if (count > 1) lua.raise(state, "ctx.interrupt: set at most one of reason, prompt, or event", .{});
+    if (prompt) |text| return .{ .prompt = text };
+    if (ev_source) |source| return .{ .event = .{ .source = source, .text = ev_text.? } };
+    return .{ .stop = if (reason) |text| if (text.len > 0) text else null else null };
 }
 
 /// `ctx.set(key, value)`: updates `"title"`, `"model"`, or `"thinking"` for the agent of the ctx.
@@ -10822,4 +10907,102 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
         "",
         2,
     );
+}
+
+test "ctx.interrupt parses stop, reason, prompt, and event causes and rejects invalid options" {
+    const Capture = struct {
+        agent: []const u8 = "",
+        kind: enum { none, stop, prompt, event } = .none,
+        reason: ?[]const u8 = null,
+        prompt: []const u8 = "",
+        source: []const u8 = "",
+        text: []const u8 = "",
+        arena: std.heap.ArenaAllocator,
+
+        const Self = @This();
+
+        fn interrupt(raw: *anyopaque, agent: []const u8, cause: Host.Interrupter.Cause) bool {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            const a = self.arena.allocator();
+            self.agent = a.dupe(u8, agent) catch "";
+            switch (cause) {
+                .stop => |r| {
+                    self.kind = .stop;
+                    self.reason = if (r) |s| a.dupe(u8, s) catch null else null;
+                },
+                .prompt => |p| {
+                    self.kind = .prompt;
+                    self.prompt = a.dupe(u8, p) catch "";
+                },
+                .event => |e| {
+                    self.kind = .event;
+                    self.source = a.dupe(u8, e.source) catch "";
+                    self.text = a.dupe(u8, e.text) catch "";
+                },
+            }
+            return true;
+        }
+    };
+
+    var cap: Capture = .{ .arena = .init(testing.allocator) };
+    defer cap.arena.deinit();
+
+    var th: TestHost = undefined;
+    try th.init(.{});
+    defer th.deinit();
+    th.host.interrupter = .{ .ctx = &cap, .interrupt = Capture.interrupt };
+
+    try th.loadClean(
+        \\jig.tool({
+        \\  name = "trigger",
+        \\  description = "test ctx.interrupt",
+        \\  parameters = { type = "object", properties = { mode = { type = "string" } } },
+        \\  execute = function(ctx, args)
+        \\    local mode = args.mode
+        \\    if mode == "stop" then
+        \\      assert(ctx.interrupt() == true)
+        \\    elseif mode == "reason" then
+        \\      assert(ctx.interrupt({ reason = "policy limit" }) == true)
+        \\    elseif mode == "prompt" then
+        \\      assert(ctx.interrupt({ prompt = "redirect now" }) == true)
+        \\    elseif mode == "event" then
+        \\      assert(ctx.interrupt({ event = { source = "watch", text = "changed" } }) == true)
+        \\    elseif mode == "bad" then
+        \\      local ok1 = pcall(ctx.interrupt, { prompt = "a", reason = "b" })
+        \\      assert(not ok1)
+        \\      local ok2 = pcall(ctx.interrupt, { prompt = "" })
+        \\      assert(not ok2)
+        \\      local ok3 = pcall(ctx.interrupt, 42)
+        \\      assert(not ok3)
+        \\    end
+        \\    return "ok"
+        \\  end,
+        \\})
+    );
+
+    th.made = th.builder.registry();
+    var ctx = th.dir.context();
+    ctx.metadata.agent_id = "s/2";
+
+    try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"stop\"}").is_error);
+    try testing.expectEqualStrings("s/2", cap.agent);
+    try testing.expectEqual(.stop, cap.kind);
+    try testing.expectEqual(@as(?[]const u8, null), cap.reason);
+
+    try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"reason\"}").is_error);
+    try testing.expectEqual(.stop, cap.kind);
+    try testing.expectEqualStrings("policy limit", cap.reason.?);
+
+    try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"prompt\"}").is_error);
+    try testing.expectEqual(.prompt, cap.kind);
+    try testing.expectEqualStrings("redirect now", cap.prompt);
+
+    try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"event\"}").is_error);
+    try testing.expectEqual(.event, cap.kind);
+    try testing.expectEqualStrings("watch", cap.source);
+    try testing.expectEqualStrings("changed", cap.text);
+
+    cap.kind = .none;
+    try testing.expect(!th.made.call(ctx, th.dir.arena(), "trigger", "{\"mode\":\"bad\"}").is_error);
+    try testing.expectEqual(.none, cap.kind);
 }

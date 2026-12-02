@@ -155,6 +155,20 @@ pub const Core = struct {
         }
     };
 
+    pub const InterruptCause = union(enum) {
+        stop: ?[]const u8,
+        prompt: []const u8,
+        event: provider.Event,
+
+        pub fn deinit(self: InterruptCause, gpa: std.mem.Allocator) void {
+            switch (self) {
+                .stop => |reason| if (reason) |text| gpa.free(text),
+                .prompt => |text| gpa.free(text),
+                .event => |ev| ev.deinit(gpa),
+            }
+        }
+    };
+
     pub const JobOutput = struct {
         agent: []const u8,
         message: protocol.Message,
@@ -179,6 +193,11 @@ pub const Core = struct {
         spawn: *Spawn,
         /// Interrupts the subagent with this id (owned by core.gpa).
         stop_agent: []const u8,
+        /// Interrupts an agent with a cause (empty agent id names the root).
+        interrupt_agent: struct {
+            agent: []const u8,
+            cause: InterruptCause,
+        },
         /// An event for the model. The loop owns it.
         wake: Wake,
         /// `choose` changed the selection of the agent with this id, which
@@ -1386,6 +1405,10 @@ pub const Core = struct {
             .attached => |attached| attached.deinit(self.gpa),
             .ending => |ending| for (ending.prompts.items()) |prompt| self.gpa.free(prompt),
             .chosen, .titled, .stop_agent => |agent| self.gpa.free(agent),
+            .interrupt_agent => |req| {
+                self.gpa.free(req.agent);
+                req.cause.deinit(self.gpa);
+            },
             .done, .run, .batch, .end, .actions_changed, .published, .started => {},
             .spawn => |spawned| {
                 spawned.outcome = .stopping;
@@ -1475,6 +1498,24 @@ pub const Core = struct {
         }
         const copy = self.gpa.dupe(u8, name) catch return false;
         self.events.putUncancelable(self.io, .{ .trigger = copy }) catch unreachable;
+        return true;
+    }
+
+    /// Schedules an interrupt of `agent_id` (empty means root) with `cause`.
+    /// Safe from any task; returns false if the core has not started or on OOM.
+    pub fn interruptAgent(self: *Core, agent_id: []const u8, cause: InterruptCause) bool {
+        if (self.loop_task == null) return false;
+        const owned_agent = self.gpa.dupe(u8, agent_id) catch return false;
+        errdefer self.gpa.free(owned_agent);
+        const owned_cause: InterruptCause = switch (cause) {
+            .stop => |reason| .{ .stop = if (reason) |text| self.gpa.dupe(u8, text) catch return false else null },
+            .prompt => |text| .{ .prompt = self.gpa.dupe(u8, text) catch return false },
+            .event => |ev| .{ .event = ev.dupe(self.gpa) catch return false },
+        };
+        self.events.putUncancelable(self.io, .{ .interrupt_agent = .{
+            .agent = owned_agent,
+            .cause = owned_cause,
+        } }) catch unreachable;
         return true;
     }
 
@@ -11874,6 +11915,65 @@ test "submit with interrupt starts a normal run when idle" {
     try testing.expectEqual(0, harness.log.count(.notice));
     try testing.expectEqual(1, harness.script.requests.items.len);
     try expectMessages(&.{.{ .user = "hello" }}, harness.request(0).messages);
+}
+
+test "interruptAgent supports stop with custom reason and urgent event steering" {
+    // 1) Stop with custom reason emits that warning notice and records it in history.
+    {
+        var harness: Harness = undefined;
+        try harness.init(&.{
+            .{ .text = &.{"partial"}, .wait_for_abort = true },
+            .{ .text = &.{"next reply"} },
+        });
+        defer harness.deinit();
+
+        try harness.submit("go");
+        try harness.log.waitFor(.text_delta, 1);
+        try testing.expect(harness.core.interruptAgent("", .{ .stop = "budget exceeded" }));
+        try harness.log.waitForRunEnds(1);
+
+        var saw_reason = false;
+        for (harness.log.events.items) |ev| {
+            if (ev == .notice and ev.notice.kind == .warning and std.mem.eql(u8, ev.notice.text, "budget exceeded")) {
+                saw_reason = true;
+            }
+        }
+        try testing.expect(saw_reason);
+
+        try harness.run("resume");
+        try expectMessages(&.{
+            .{ .user = "go" },
+            .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } },
+            .{ .event = .{ .source = "user", .text = "budget exceeded" } },
+            .{ .user = "resume" },
+        }, harness.request(1).messages);
+    }
+
+    // 2) Urgent event steers mid-stream without an interrupted notice in the same run.
+    {
+        var harness: Harness = undefined;
+        try harness.init(&.{
+            .{ .text = &.{"partial"}, .wait_for_abort = true },
+            .{ .text = &.{"handled"} },
+        });
+        defer harness.deinit();
+
+        try harness.submit("go");
+        try harness.log.waitFor(.text_delta, 1);
+        try testing.expect(harness.core.interruptAgent("", .{ .event = .{
+            .source = "watcher",
+            .text = "config changed",
+        } }));
+        try harness.log.waitForRunEnds(1);
+
+        try testing.expectEqual(0, harness.log.count(.notice));
+        try testing.expectEqual(1, harness.log.runEnds());
+        try expectMessages(&.{
+            .{ .user = "go" },
+            .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } },
+            .{ .event = .{ .source = "watcher", .text = "config changed" } },
+        }, harness.request(1).messages);
+    }
 }
 
 test "a full queue refuses a prompt" {

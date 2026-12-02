@@ -631,6 +631,16 @@ fn triggerFor(ctx: *anyopaque, name: []const u8) bool {
     return core.trigger(name);
 }
 
+fn interruptFor(ctx: *anyopaque, agent: []const u8, cause: extension.Host.Interrupter.Cause) bool {
+    const core: *Core = @ptrCast(@alignCast(ctx));
+    const core_cause: Core.InterruptCause = switch (cause) {
+        .stop => |reason| .{ .stop = reason },
+        .prompt => |text| .{ .prompt = text },
+        .event => |ev| .{ .event = .{ .source = ev.source, .text = ev.text } },
+    };
+    return core.interruptAgent(agent, core_cause);
+}
+
 fn fillUsage(ctx: *anyopaque, arena: std.mem.Allocator, status: *ui_status.Status) std.mem.Allocator.Error!void {
     const core: *Core = @ptrCast(@alignCast(ctx));
     return core.fillUsage(arena, status);
@@ -2221,6 +2231,7 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         host.jobs = &jobs;
         host.reporter = .{ .ctx = core, .fill = fillUsage };
         host.actor = .{ .ctx = core, .list = actionsOf, .trigger = triggerFor };
+        host.interrupter = .{ .ctx = core, .interrupt = interruptFor };
         host.dialoger = .{ .ctx = core, .open = openDialogOf, .close = closeDialogOf };
     }
 
