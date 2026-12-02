@@ -2878,9 +2878,7 @@ fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
     else
         null;
 
-    var arena_state: std.heap.ArenaAllocator = .init(host.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    const arena = host.jobArena();
     const branch = (reader.read(reader.ctx, arena, agent, at_id, opts.context) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
         error.ReadFailed => lua.raise(state, "ctx.history: cannot read session history", .{}),
@@ -2934,9 +2932,7 @@ fn ctxJobsList(state_or_null: ?State) callconv(.c) c_int {
         return 1;
     };
     const agent_id = lua.string(state, c.lua_upvalueindex(2)).?;
-    var arena_state: std.heap.ArenaAllocator = .init(host.gpa);
-    defer arena_state.deinit();
-    const listed = jobs.list(arena_state.allocator(), agent_id) catch outOfMemory(state);
+    const listed = jobs.list(host.jobArena(), agent_id) catch outOfMemory(state);
     c.lua_createtable(state, @intCast(listed.len), 0);
     for (listed, 1..) |summary, index| {
         pushJobInfo(state, summary, null);
@@ -2962,9 +2958,7 @@ fn ctxJobsGet(state_or_null: ?State) callconv(.c) c_int {
         return 1;
     };
     const agent_id = lua.string(state, c.lua_upvalueindex(2)).?;
-    var arena_state: std.heap.ArenaAllocator = .init(host.gpa);
-    defer arena_state.deinit();
-    const found = (jobs.inspect(arena_state.allocator(), agent_id, @intCast(raw)) catch outOfMemory(state)) orelse {
+    const found = (jobs.inspect(host.jobArena(), agent_id, @intCast(raw)) catch outOfMemory(state)) orelse {
         c.lua_pushnil(state);
         return 1;
     };
@@ -5302,11 +5296,16 @@ const PromptRead = struct {
 };
 
 fn pushSections(state: State, sections: []const system_prompt.Section) void {
+    pushSectionsDepth(state, sections, 0);
+}
+
+fn pushSectionsDepth(state: State, sections: []const system_prompt.Section, depth: usize) void {
+    if (depth >= max_depth) lua.raise(state, "the prompt is nested too deep", .{});
     c.luaL_checkstack(state, 4, "the prompt is nested too deep");
     c.lua_createtable(state, 0, @intCast(@min(sections.len, std.math.maxInt(c_int))));
     for (sections) |section| {
         lua.pushString(state, section.name);
-        pushSections(state, section.sections);
+        pushSectionsDepth(state, section.sections, depth + 1);
         for (section.lines, 1..) |line, position| {
             lua.pushString(state, line);
             c.lua_rawseti(state, -2, @intCast(position));
@@ -5325,7 +5324,25 @@ fn readSections(
     depth: usize,
     lines: usize,
 ) []const system_prompt.Section {
+    var visited: [max_depth]?*const anyopaque = @splat(null);
+    return readSectionsChecked(state, arena, index, who, depth, lines, &visited);
+}
+
+fn readSectionsChecked(
+    state: State,
+    arena: Allocator,
+    index: c_int,
+    who: []const u8,
+    depth: usize,
+    lines: usize,
+    visited: *[max_depth]?*const anyopaque,
+) []const system_prompt.Section {
     if (depth == max_depth) lua.raise(state, "{s} is nested too deep", .{who});
+    const ptr = c.lua_topointer(state, index);
+    for (visited[0..depth]) |seen| {
+        if (seen != null and seen == ptr) lua.raise(state, "{s} contains a cycle", .{who});
+    }
+    visited[depth] = ptr;
     var out: std.ArrayList(system_prompt.Section) = .empty;
     c.lua_pushnil(state);
     while (c.lua_next(state, index) != 0) : (c.lua_settop(state, -2)) {
@@ -5340,7 +5357,7 @@ fn readSections(
         const inner = arena.print("{s}.{s}", .{ who, name }) catch outOfMemory(state);
         out.append(
             arena,
-            readSection(state, arena, c.lua_gettop(state), name, inner, depth + 1),
+            readSection(state, arena, c.lua_gettop(state), name, inner, depth + 1, visited),
         ) catch outOfMemory(state);
     }
     return out.items;
@@ -5353,6 +5370,7 @@ fn readSection(
     name: []const u8,
     who: []const u8,
     depth: usize,
+    visited: *[max_depth]?*const anyopaque,
 ) system_prompt.Section {
     switch (c.lua_type(state, index)) {
         c.LUA_TSTRING => {
@@ -5370,7 +5388,11 @@ fn readSection(
         line.* = utf8Text(state, arena, lua.string(state, -1).?);
         c.lua_settop(state, -2);
     }
-    return .{ .name = name, .lines = lines, .sections = readSections(state, arena, index, who, depth, lines.len) };
+    return .{
+        .name = name,
+        .lines = lines,
+        .sections = readSectionsChecked(state, arena, index, who, depth, lines.len, visited),
+    };
 }
 
 fn utf8Text(state: State, arena: Allocator, text: []const u8) []const u8 {
@@ -7002,6 +7024,11 @@ test "invalid prompt section fails turn_start hook without mutating prompt" {
         },
         .{
             "jig.on('turn_start', function(_, event) local t = {} t.t = t event.prompt.x = t end)",
+            "the hook init.lua:1 failed in turn_start: event.prompt.x.t contains a cycle",
+        },
+        .{
+            "jig.on('turn_start', function(_, event) " ++
+                "local t = {} local c = t for _ = 1, 16 do c.t = {} c = c.t end event.prompt.x = t end)",
             "the hook init.lua:1 failed in turn_start: event.prompt.x.t.t.t.t.t.t.t.t.t.t.t.t.t.t.t is nested " ++
                 "too deep",
         },

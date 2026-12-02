@@ -57,8 +57,35 @@ pub fn expandText(
     status: Status,
     out: *std.ArrayList(Span),
 ) Allocator.Error!void {
-    const result = try evalSlice(arena, template, 0, false, base_style, status, max_group_depth);
+    const matched = try matchParens(arena, template);
+    const result = try evalSlice(arena, template, matched, 0, false, base_style, status, max_group_depth);
     try out.appendSlice(arena, result.spans);
+}
+
+/// Precomputes whether each `(` in `src` has a matching `)` so unclosed groups
+/// never trigger exponential backtracking.
+fn matchParens(arena: Allocator, src: []const u8) Allocator.Error![]const bool {
+    const has_close = try arena.alloc(bool, src.len);
+    @memset(has_close, false);
+    var opens: std.ArrayList(usize) = .empty;
+    var i: usize = 0;
+    while (i < src.len) {
+        const ch = src[i];
+        if (ch == '\\' and i + 1 < src.len) {
+            const next = src[i + 1];
+            if (next == '$' or next == '(' or next == ')' or next == '\\') {
+                i += 2;
+                continue;
+            }
+        }
+        if (ch == '(') {
+            try opens.append(arena, i);
+        } else if (ch == ')' and opens.items.len > 0) {
+            has_close[opens.pop().?] = true;
+        }
+        i += 1;
+    }
+    return has_close;
 }
 
 /// Expands a window title template against `status` and strips control
@@ -134,6 +161,7 @@ const EvalResult = struct {
 fn evalSlice(
     arena: Allocator,
     src: []const u8,
+    has_close: []const bool,
     start: usize,
     in_group: bool,
     base_style: content.Style,
@@ -160,8 +188,8 @@ fn evalSlice(
             try flushLiteral(arena, &literal, base_style, &spans);
             return .{ .end = i + 1, .closed = true, .has_var = has_var, .truthy = truthy, .spans = spans.items };
         }
-        if (ch == '(' and depth > 0) {
-            const child = try evalSlice(arena, src, i + 1, true, base_style, status, depth - 1);
+        if (ch == '(' and depth > 0 and has_close[i]) {
+            const child = try evalSlice(arena, src, has_close, i + 1, true, base_style, status, depth - 1);
             if (!child.closed) {
                 try literal.append(arena, '(');
                 i += 1;
@@ -618,6 +646,16 @@ test "templates expand hints, mode, and keys" {
     for (hints[0]) |span| try testing.expectEqual(content.Role.hint, span.style.role);
 
     try expectTemplateRows(&.{&.{ " transcript ", " ctrl+s " }}, &.{status_row}, status);
+}
+
+test "many unclosed parentheses expand in linear time" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const many: []const u8 = &(@as([64]u8, @splat('(')) ++ "ok".*);
+    var spans: std.ArrayList(Span) = .empty;
+    try expandText(arena, many, .{}, sample, &spans);
+    try testing.expectEqualStrings(many, try row_view.plain(arena, spans.items));
 }
 
 test "role template warns about a context that is nearly full" {

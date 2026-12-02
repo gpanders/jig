@@ -236,7 +236,95 @@ pub const Sandbox = struct {
     pub fn permits(self: *const Sandbox, arena: Allocator, io: Io, access: Access, path: []const u8) !bool {
         return self.policy.allows(access, try resolve(arena, io, self.cwd, path));
     }
+
+    /// Deep-copies policy and path slices into `arena` so background jobs stay
+    /// valid if the calling agent changes directory.
+    pub fn dupe(self: Sandbox, arena: Allocator) Allocator.Error!Sandbox {
+        return .{
+            .policy = try dupePolicy(arena, self.policy),
+            .cwd = try arena.dupe(u8, self.cwd),
+            .specs = try dupeSpecs(arena, self.specs),
+            .places = if (self.places) |p| try dupePlaces(arena, p) else null,
+            .launcher = if (self.launcher) |l| try arena.dupeSentinel(u8, l, 0) else null,
+            .profile = try arena.dupeSentinel(u8, self.profile, 0),
+            .watch = self.watch,
+            .calls = self.calls,
+            .hints = self.hints,
+        };
+    }
 };
+
+fn dupeStrings(arena: Allocator, items: []const []const u8) Allocator.Error![]const []const u8 {
+    const out = try arena.alloc([]const u8, items.len);
+    for (items, out) |item, *slot| slot.* = try arena.dupe(u8, item);
+    return out;
+}
+
+fn dupeRules(arena: Allocator, rules: []const Rule) Allocator.Error![]const Rule {
+    const out = try arena.alloc(Rule, rules.len);
+    for (rules, out) |rule, *slot| slot.* = .{
+        .pattern = try arena.dupe(u8, rule.pattern),
+        .effect = rule.effect,
+        .rank = rule.rank,
+    };
+    return out;
+}
+
+fn dupePolicy(arena: Allocator, policy: Policy) Allocator.Error!Policy {
+    return .{
+        .read = try dupeRules(arena, policy.read),
+        .write = try dupeRules(arena, policy.write),
+        .network = policy.network,
+        .env = try dupeStrings(arena, policy.env),
+        .shims = if (policy.shims) |s| try arena.dupe(u8, s) else null,
+        .blocked_exec = try dupeStrings(arena, policy.blocked_exec),
+        .hidden_sockets = try dupeStrings(arena, policy.hidden_sockets),
+    };
+}
+
+fn dupePlaces(arena: Allocator, places: Places) Allocator.Error!Places {
+    return .{
+        .cwd = try arena.dupe(u8, places.cwd),
+        .home = if (places.home) |h| try arena.dupe(u8, h) else null,
+        .closed = try dupeStrings(arena, places.closed),
+        .sealed = try dupeStrings(arena, places.sealed),
+        .readable = try dupeStrings(arena, places.readable),
+    };
+}
+
+fn dupeSpec(arena: Allocator, spec: Spec) Allocator.Error!Spec {
+    const commands = try arena.alloc(Command, spec.commands.len);
+    for (spec.commands, commands) |cmd, *slot| {
+        slot.* = .{
+            .name = try arena.dupe(u8, cmd.name),
+            .decision = switch (cmd.decision) {
+                .rules => |inner| .{ .rules = try dupeSpec(arena, inner) },
+                .deny => |reason| .{ .deny = try arena.dupe(u8, reason) },
+                .ask => |inner| .{ .ask = try dupeSpec(arena, inner) },
+                .function => |id| .{ .function = id },
+            },
+        };
+    }
+    return .{
+        .read = .{
+            .allow = try dupeStrings(arena, spec.read.allow),
+            .deny = try dupeStrings(arena, spec.read.deny),
+        },
+        .write = .{
+            .allow = try dupeStrings(arena, spec.write.allow),
+            .deny = try dupeStrings(arena, spec.write.deny),
+        },
+        .network = spec.network,
+        .env = .{ .allow = try dupeStrings(arena, spec.env.allow) },
+        .commands = commands,
+    };
+}
+
+fn dupeSpecs(arena: Allocator, specs: []const Spec) Allocator.Error![]const Spec {
+    const out = try arena.alloc(Spec, specs.len);
+    for (specs, out) |spec, *slot| slot.* = try dupeSpec(arena, spec);
+    return out;
+}
 
 /// The tool calls whose commands run, by number. A wait that follows a
 /// call ends when the call ends, or at once when the call does not run.

@@ -163,13 +163,18 @@ fn before(jig_first: bool, a: Section, b: Section) bool {
     return std.mem.lessThan(u8, a.name, b.name);
 }
 
+const depth_max = 16;
+
 /// Appends `section` to `out` separated by a blank line: XML tag at `depth` 0
 /// or a Markdown heading at deeper levels.
 fn write(arena: Allocator, out: *std.ArrayList(u8), section: Section, depth: usize) Allocator.Error!void {
+    std.debug.assert(depth <= depth_max);
     var body: std.ArrayList(u8) = .empty;
     const text = std.mem.trim(u8, try std.mem.join(arena, "\n", section.lines), "\n");
     if (std.mem.trim(u8, text, " \t\n").len > 0) try body.appendSlice(arena, text);
-    for (try sorted(arena, section.sections, false)) |inner| try write(arena, &body, inner, depth + 1);
+    if (depth < depth_max) {
+        for (try sorted(arena, section.sections, false)) |inner| try write(arena, &body, inner, depth + 1);
+    }
     if (body.items.len == 0) return;
     if (out.items.len > 0) try out.appendSlice(arena, "\n\n");
     if (depth > 0) {

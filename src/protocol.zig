@@ -582,7 +582,7 @@ pub const Message = union(enum) {
     /// An interrupt took the first `count` queued prompts off the queue. `text`
     /// joins them in queue order with blank lines. A `count` of 0 after an
     /// attach returns the prompts of an interrupt while no UI was attached.
-    prompts_returned: struct { count: usize, text: []const u8 },
+    prompts_returned: struct { count: u32, text: []const u8 },
 
     pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
         switch (self) {

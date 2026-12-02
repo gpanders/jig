@@ -3200,7 +3200,7 @@ fn returnQueued(self: *Loop, agent: *Node) void {
         self.sendNotice(.err, "out of memory; the queued prompts were lost");
         break :text "";
     };
-    self.send(.{ .prompts_returned = .{ .count = taken.len, .text = text } });
+    self.send(.{ .prompts_returned = .{ .count = @intCast(taken.len), .text = text } });
 }
 
 /// Sends the method result for `reply`.

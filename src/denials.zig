@@ -57,6 +57,8 @@ pub const Record = struct {
     gpa: Allocator,
     io: Io,
     lock: Io.Mutex = .init,
+    changed: Io.Condition = .init,
+    closed: bool = false,
     calls: std.ArrayList(Call) = .empty,
 
     /// A call that is never taken, such as one that was interrupted, makes
@@ -113,16 +115,43 @@ pub const Record = struct {
             .target = arena.dupe(u8, denial.target) catch return,
         };
         found.denials.append(arena, copy) catch return;
+        self.changed.broadcast(self.io);
+    }
+
+    pub fn close(self: *Record) void {
+        self.lock.lockUncancelable(self.io);
+        self.closed = true;
+        self.changed.broadcast(self.io);
+        self.lock.unlock(self.io);
+    }
+
+    fn hasLocked(self: *const Record, call: u64) bool {
+        for (self.calls.items) |item| {
+            if (item.id == call) return item.denials.items.len > 0;
+        }
+        return false;
     }
 
     /// Whether a denial of `call` came.
     pub fn has(self: *Record, call: u64) bool {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        for (self.calls.items) |item| {
-            if (item.id == call) return item.denials.items.len > 0;
+        return self.hasLocked(call);
+    }
+
+    /// Waits until a denial arrives for `call`, the record closes, or `timeout` elapses.
+    pub fn waitFor(self: *Record, call: u64, timeout: Io.Duration) void {
+        const deadline = Io.Clock.awake.now(self.io).addDuration(timeout);
+        self.lock.lockUncancelable(self.io);
+        defer self.lock.unlock(self.io);
+        while (!self.closed and !self.hasLocked(call)) {
+            const now = Io.Clock.awake.now(self.io);
+            const remaining = now.durationTo(deadline);
+            if (remaining.nanoseconds <= 0) break;
+            self.changed.waitTimeout(self.io, &self.lock, .{
+                .duration = .{ .raw = remaining, .clock = .awake },
+            }) catch break;
         }
-        return false;
     }
 
     /// Removes the denials of `call` and returns them in `arena`.
@@ -216,13 +245,8 @@ pub const Watch = struct {
         call: u64,
         expected: bool,
     ) Allocator.Error![]const Denial {
-        var waited: usize = 0;
-        while (expected and
-            !self.record.has(call) and
-            !self.done.load(.acquire) and
-            waited < expect_limit_ms) : (waited += 5)
-        {
-            Io.sleep(self.io, .fromMilliseconds(5), .awake) catch break;
+        if (expected) {
+            self.record.waitFor(call, .fromMilliseconds(expect_limit_ms));
         }
         if (!self.done.load(.acquire)) {
             // ziglint-ignore: Z026
@@ -240,6 +264,7 @@ pub const Watch = struct {
     fn readLog(self: *Watch, reader: *Io.Reader) void {
         defer {
             self.done.store(true, .release);
+            self.record.close();
             self.ready.set(self.io);
         }
         while (true) {

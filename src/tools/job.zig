@@ -3,9 +3,11 @@
 //! agent with a per-agent cap.
 
 const std = @import("std");
+const agents = @import("../agents.zig");
 const bash = @import("bash.zig");
 const content = @import("../ui/content.zig");
 const protocol = @import("../protocol.zig");
+const sandbox = @import("../sandbox.zig");
 const Latch = @import("../Latch.zig");
 const schema = @import("schema.zig");
 const tools = @import("../tools.zig");
@@ -243,6 +245,7 @@ pub const Jobs = struct {
     ended: ?Ended = null,
     /// How many end reports are on their way to `ended`.
     sending: usize = 0,
+    sending_done: Io.Condition = .init,
 
     /// Callbacks invoked on job lifecycle events. Callbacks must copy any
     /// retained data and never block on `Jobs`.
@@ -637,6 +640,7 @@ pub const Jobs = struct {
     fn finishSending(self: *Jobs) void {
         self.mutex.lockUncancelable(self.io);
         self.sending -= 1;
+        if (self.sending == 0) self.sending_done.broadcast(self.io);
         self.mutex.unlock(self.io);
     }
 
@@ -650,14 +654,9 @@ pub const Jobs = struct {
     /// report is on its way to the one before.
     pub fn listen(self: *Jobs, ended: ?Ended) void {
         self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         self.ended = ended;
-        while (self.sending > 0) {
-            self.mutex.unlock(self.io);
-            // ziglint-ignore: Z026
-            Io.sleep(self.io, .fromMilliseconds(1), .awake) catch {};
-            self.mutex.lockUncancelable(self.io);
-        }
-        self.mutex.unlock(self.io);
+        while (self.sending > 0) self.sending_done.waitUncancelable(self.io, &self.mutex);
     }
 
     /// Lists all jobs started by `agent_id`, in creation order.
@@ -1176,6 +1175,7 @@ const Job = struct {
         jobs.mutex.lockUncancelable(io);
         if (!ended.ack_on_deliver) self.notifying = false;
         jobs.sending -= 1;
+        if (jobs.sending == 0) jobs.sending_done.broadcast(io);
         jobs.mutex.unlock(io);
     }
 };
@@ -1193,6 +1193,11 @@ fn snapshotCall(io: Io, target: *CallState, ctx: tools.Context, args_json: []con
     copy.nested = null;
     copy.output = null;
     copy.call_id = try arena.dupe(u8, ctx.call_id);
+    if (ctx.sandbox) |sb| {
+        const cloned = try arena.create(sandbox.Sandbox);
+        cloned.* = try sb.dupe(arena);
+        copy.sandbox = cloned;
+    }
     if (ctx.spill) |spill| {
         copy.spill = .{
             .dir = spill.dir,
@@ -1205,7 +1210,11 @@ fn snapshotCall(io: Io, target: *CallState, ctx: tools.Context, args_json: []con
         .session = if (ctx.metadata.session) |s| try arena.dupe(u8, s) else null,
         .model = if (ctx.metadata.model) |s| try arena.dupe(u8, s) else null,
         .thinking = if (ctx.metadata.thinking) |s| try arena.dupe(u8, s) else null,
-        .agent = ctx.metadata.agent,
+        .agent = if (ctx.metadata.agent) |def| blk: {
+            const cloned = try arena.create(agents.Definition);
+            cloned.* = try def.dupe(arena);
+            break :blk cloned;
+        } else null,
         .agent_id = if (ctx.metadata.agent_id) |s| try arena.dupe(u8, s) else null,
         .cwd = if (ctx.metadata.cwd) |s| try arena.dupe(u8, s) else null,
         .parent = if (ctx.metadata.parent) |s| try arena.dupe(u8, s) else null,

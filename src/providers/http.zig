@@ -681,17 +681,23 @@ pub fn isObject(text: []const u8) bool {
 /// The message of an Anthropic or OpenAI `{"error":{"message":...}}`, a Cloudflare
 /// `{"errors":[{"message":...}]}` error, or the error as JSON text.
 pub fn errorMessage(arena: Allocator, value: std.json.Value) Allocator.Error![]const u8 {
-    switch (value) {
-        .string => |text| return text,
-        .array => |array| if (array.items.len > 0) {
-            return errorMessage(arena, array.items[0]);
-        },
-        .object => |object| if (object.get("error") orelse object.get("errors") orelse object.get("message")) |inner| {
-            return errorMessage(arena, inner);
-        },
-        else => {},
+    var current = value;
+    for (0..32) |_| {
+        switch (current) {
+            .string => |text| return text,
+            .array => |array| if (array.items.len > 0) {
+                current = array.items[0];
+                continue;
+            },
+            .object => |object| if (object.get("error") orelse object.get("errors") orelse object.get("message")) |in| {
+                current = in;
+                continue;
+            },
+            else => {},
+        }
+        break;
     }
-    return std.json.Stringify.valueAlloc(arena, value, .{});
+    return std.json.Stringify.valueAlloc(arena, current, .{});
 }
 
 const testing = std.testing;
