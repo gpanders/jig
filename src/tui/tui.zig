@@ -7717,7 +7717,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
 
     // Pressing x on running job 1 sends stop_job.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'x', .text = "x" } }));
-    const sent = harness.sent.requests.getLast();
+    const sent = harness.sent.requests.last().?;
     try testing.expectEqualStrings("s1/1", sent.method.stop_job.id);
 
     // Moving down selects job 2, moving up returns to job 1, enter opens call row in transcript mode.
