@@ -274,7 +274,6 @@ pub const Attached = struct {
     agents: []const Agent = &.{},
     /// Background jobs currently in the job table (running and ended), oldest first.
     jobs: []const Job = &.{},
-    actions: []const Available = &.{},
     /// Null before the first request of the session.
     usage: ?UsageReport = null,
 
@@ -485,9 +484,8 @@ pub const Message = union(enum) {
     /// Token usage from a completed provider request (including failed or
     /// interrupted requests).
     usage: UsageReport,
-    /// The actions of the core that can run now, which take the place of
-    /// the ones before. Sent after the response to `attach` and when they
-    /// change.
+    /// The actions that the subscribed agent can run now, which take the
+    /// place of the ones before. Sent before a replay and when they change.
     actions: []const Available,
     /// A semantic dialog opens and requests one reply from the user. Sent
     /// again for each open dialog after the response to `attach`. A UI
@@ -612,8 +610,7 @@ pub const Request = struct {
         /// Sets the title of the agent with this id. An empty title clears it.
         set_title: struct { agent: []const u8, title: []const u8 },
         /// Runs a named core, tool, or extension action with optional
-        /// arguments for the agent with this id. Only the root agent runs
-        /// actions.
+        /// arguments for the agent with this id.
         run_action: struct { agent: []const u8, name: []const u8, args: Json = .{} },
         /// Stops the running background job with this `<session>/<n>` id.
         stop_job: struct { id: []const u8 },

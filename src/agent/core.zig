@@ -115,9 +115,6 @@ pub const Core = struct {
     /// Everything the loop handles. Never closed.
     events: Doorbell.Queue(Event),
     events_buffer: [64]Event = undefined,
-    /// The actions that the loop passes to the running call.
-    actions: tools.Actions,
-    actions_buffer: [4]u8 = undefined,
     retry: RetryPolicy = .{},
     outbox_bytes: u32,
     serials: std.atomic.Value(u32) = .init(0),
@@ -575,7 +572,6 @@ pub const Core = struct {
             .out = .{ .ctx = self, .sendFn = post },
             .inbox = .init(&self.doorbell, &self.inbox_buffer),
             .events = .init(&self.doorbell, &self.events_buffer),
-            .actions = .init(&self.actions_buffer),
             .retry = options.retry,
             .outbox_bytes = options.outbox_bytes,
             .vars = options.vars,
@@ -599,6 +595,7 @@ pub const Core = struct {
                 .wanted = options.level,
             } else .{ .model = Selection.none, .level = options.level, .wanted = options.level },
         };
+        self.root.call_actions = .init(&self.root.call_actions_buffer);
         self.sessions.appendAssumeCapacity(&self.root);
         if (self.caller) |caller| if (caller.set_changed) |set| {
             set(caller.ctx, .{ .ctx = self, .notify = actionsChanged });
@@ -2951,7 +2948,7 @@ test "a submitted prompt queues, starts, and streams text while active" {
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
 }
 
-test "attach answers with the actions, and a replay starts with the status and ends with the queue" {
+test "a replay starts with the status and the actions and ends with the queue" {
     var second: EventLog = .{};
     defer second.deinit();
     var harness: Harness = undefined;
@@ -2965,8 +2962,6 @@ test "attach answers with the actions, and a replay starts with the status and e
 
     try harness.sendFrom(second.sink(), .{ .attach = .{} });
     try second.waitFor(.response, 1);
-    const attached = second.events.items[0].response.outcome.result.attach;
-    try testing.expect(attached.actions.len > 0);
     for (second.events.items[1..]) |event| switch (event) {
         .status, .actions, .queued_prompt => return error.TestUnexpectedResult,
         else => {},
@@ -2977,7 +2972,8 @@ test "attach answers with the actions, and a replay starts with the status and e
     const start = for (events, 0..) |event, index| {
         if (event == .replay_start) break index;
     } else unreachable;
-    try testing.expect(events[start - 1].status.run != null);
+    try testing.expect(events[start - 2].status.run != null);
+    try testing.expect(events[start - 1].actions.len > 0);
     try testing.expectEqual(1, second.count(.queued_prompt));
     try testing.expectEqualStrings("two", events[events.len - 2].queued_prompt);
     try harness.sendFrom(second.sink(), try harness.interruptRoot());
@@ -7040,7 +7036,7 @@ test "interrupt stops the function of an action while no prompt runs" {
     try expectActions(&harness, &.{"compact"});
 }
 
-test "UI receives actions on attach" {
+test "a UI receives actions when it subscribes" {
     var log: EventLog = .{};
     defer log.deinit();
     var harness: Harness = undefined;
@@ -7050,7 +7046,8 @@ test "UI receives actions on attach" {
     try harness.log.waitFor(.response, 1);
     try harness.sendFrom(log.sink(), .{ .attach = .{} });
     try log.waitFor(.response, 1);
-    try testing.expect(log.events.items[0].response.outcome.result.attach.actions.len > 0);
+    try harness.subscribeFrom(log.sink());
+    try log.waitFor(.actions, 1);
 }
 
 const RunHook = struct {
@@ -7944,6 +7941,50 @@ test "a subscriber to a subagent gets the subagent's status" {
     harness.script.release();
     try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
     try sub.waitForRunEnds(1);
+}
+
+test "a subscriber to a subagent gets its actions, and its interrupt ends the subagent's run" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var sub: EventLog = .{};
+    defer sub.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"first"}, .wait_for_abort = true, .prompt = "p" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+    const id = try arena.print("{s}/1", .{harness.core.id});
+    try harness.sendFrom(sub.sink(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try sub.waitFor(.replay_end, 1);
+    const offered = for (sub.events.items) |event| switch (event) {
+        .actions => |list| break list,
+        else => {},
+    } else return error.TestUnexpectedResult;
+    for (offered) |action| {
+        if (std.mem.eql(u8, action.name, actions.interrupt.name)) break;
+    } else return error.TestUnexpectedResult;
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .run_action = .{
+        .agent = try testing.allocator.dupe(u8, id),
+        .name = try testing.allocator.dupe(u8, actions.interrupt.name),
+    } }));
+    try sub.waitForRunEnds(1);
+    try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
 }
 
 test "a subagent with the agent tool starts a subagent above the depth limit" {

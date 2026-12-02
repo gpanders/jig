@@ -66,6 +66,9 @@ agent: ?*const agents.Definition = null,
 selection: Core.Selection,
 /// Ends the session's run.
 abort: Latch = .{},
+/// The actions that the loop passes to the running call.
+call_actions: tools.Actions = undefined,
+call_actions_buffer: [4]u8 = undefined,
 /// The agent's protocol id, `<session id>/<number>`, or the session id for
 /// the root. Set when the session is made and never changed.
 id: []const u8,
@@ -155,6 +158,7 @@ fn initSubagent(core: *Core, options: anytype) error{OutOfMemory}!*Session {
         .memory = .init(gpa),
         .place = options.place,
     };
+    self.call_actions = .init(&self.call_actions_buffer);
     errdefer self.deinit();
     const memory = self.memory.allocator();
     if (options.caller) |caller| self.caller = try memory.dupe(u8, caller);
@@ -1583,8 +1587,7 @@ fn runCall(self: *Session, batch: *const Batch, arena: std.mem.Allocator, call: 
     const span = trace.begin("agent.tool");
     defer span.end();
     const core = self.core;
-    // Only the root session forwards running-call actions.
-    const queue: ?*tools.Actions = if (batch.calls.len == 1 and self.isRoot()) &core.actions else null;
+    const queue: ?*tools.Actions = if (batch.calls.len == 1) &self.call_actions else null;
     const ctx = try self.callContext(batch, arena, call, queue);
     // The user can interrupt after the checks.
     if (ctx.abort.isSet()) return .allowed;

@@ -331,7 +331,6 @@ test "every message is one line and reads back as the same message" {
         .{ .response = .{ .id = 7, .outcome = .{ .result = .{ .attach = .{
             .session = .{ .model = "kimi", .level = .high, .cwd = "/work dir" },
             .options = .{ .text = "{\"cursor\":{\"blink\":false}}" },
-            .actions = &.{.{ .name = "interrupt", .label = "Interrupt" }},
         } } } } },
         .{ .response = .{ .id = 8, .outcome = .{ .result = .{ .attach = .{ .session = .{
             .model = "plain",

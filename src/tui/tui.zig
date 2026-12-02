@@ -1638,8 +1638,7 @@ pub const Tui = struct {
         rest.options = .{};
         defer rest.deinit(gpa);
         if (self.available) |old| old.deinit(gpa);
-        self.available = .{ .actions = rest.actions };
-        rest.actions = &.{};
+        self.available = null;
         if (rest.usage) |usage| {
             if (self.usage) |old| old.deinit(gpa);
             self.usage = .{ .usage = usage };
