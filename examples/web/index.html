@@ -58,6 +58,7 @@
 
   * { box-sizing: border-box; }
   html, body { height: 100%; }
+  body { height: 100dvh; }
   body {
     margin: 0; display: flex; background: var(--bg); color: var(--fg);
     font: 14px/1.55 var(--sans);
@@ -311,6 +312,14 @@
 
   @media (max-width: 760px) {
     #sidebar { position: absolute; z-index: 6; top: 0; bottom: 0; left: 0; box-shadow: 0 0 24px rgb(0 0 0 / 20%); }
+  }
+  /* iOS zooms into a field whose text is smaller than 16px. */
+  @media (pointer: coarse) {
+    input, select, textarea { font-size: 16px; }
+    .composer-meta select { font-size: 16px; }
+    .icon-button { padding: 8px; }
+    .queue-actions .link { padding: 6px 8px; font-size: 14px; }
+    #send { width: 36px; height: 36px; }
   }
 </style>
 </head>

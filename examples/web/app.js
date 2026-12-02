@@ -1515,8 +1515,12 @@ function send(interrupt) {
   fitPrompt();
 }
 
+// An on-screen keyboard has no Shift+Enter, so Enter adds a line and the button sends.
+const touchQuery = matchMedia("(pointer: coarse)");
+
 $("prompt").addEventListener("keydown", (event) => {
   if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  if (touchQuery.matches && !event.altKey) return;
   event.preventDefault();
   send(event.altKey);
 });
