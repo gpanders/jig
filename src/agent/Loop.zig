@@ -746,6 +746,8 @@ pub const Node = struct {
     journal: ?*Journal = null,
     /// Optional completion waiter for job-backed agents.
     waiter: ?*Core.AgentWaiter = null,
+    /// Pending interrupt kind set while a worker holds `session`, or null.
+    pending_interrupt: ?Run.Interrupt = null,
 
     /// Whether its run, hooks, or manual compaction is active.
     fn isActive(self: *const Node) bool {
@@ -1514,11 +1516,11 @@ fn refreshCustomActions(self: *Loop) void {
 }
 
 /// Contextual core and tool actions that can run now: those of the running
-/// call, then `recall` and `interrupt` or `compact`.
+/// call, then `recall`, `send_now`, and `interrupt` or `compact`.
 fn coreAvailable(self: *Loop, buffer: []actions.Available) []const actions.Available {
     var count: usize = 0;
     if (self.calls.newest(self.rootAgent())) |call| for (call.actions) |action| {
-        if (count == buffer.len - 2) break;
+        if (count == buffer.len - 3) break;
         buffer[count] = action;
         count += 1;
     };
@@ -1529,11 +1531,16 @@ fn coreAvailable(self: *Loop, buffer: []actions.Available) []const actions.Avail
         }
         return buffer[0..count];
     }
-    if (self.rootAgent().queued.items.len > 0) {
+    const root = self.rootAgent();
+    if (root.queued.items.len > 0) {
         buffer[count] = actions.recall;
         count += 1;
+        if (root.isActive() and !root.machine.interrupted) {
+            buffer[count] = actions.send_now;
+            count += 1;
+        }
     }
-    buffer[count] = if (self.rootAgent().isActive() or self.functions > 0) actions.interrupt else actions.compact;
+    buffer[count] = if (root.isActive() or self.functions > 0) actions.interrupt else actions.compact;
     count += 1;
     return buffer[0..count];
 }
@@ -1582,6 +1589,11 @@ fn runAction(self: *Loop, name: []const u8, args_json: []const u8) bool {
         self.publish();
         return true;
     }
+    if (std.mem.eql(u8, name, actions.send_now.name)) {
+        const root = self.rootAgent();
+        if (root.queued.items.len == 0) return false;
+        return self.steer(root);
+    }
     if (std.mem.eql(u8, name, actions.compact.name)) {
         if (self.rootAgent().isActive() or self.stopping or self.selection().isNone()) return false;
         return self.startCompact(args_json);
@@ -1619,7 +1631,28 @@ fn interrupt(self: *Loop, agent: *Node) bool {
     const waiting_jobs = agent.parent != null and self.hasRunningJobs(agent);
     if (!isBusy(agent) and !waiting_jobs) return false;
     agent.abort.set(self.core.io);
-    if (agent.session != null) self.advanceAgent(agent, .interrupt);
+    if (agent.session != null) {
+        agent.pending_interrupt = null;
+        self.advanceAgent(agent, .{ .interrupt = .stop });
+    } else {
+        agent.pending_interrupt = .stop;
+    }
+    return true;
+}
+
+/// Interrupts `agent`'s active turn without a notice so newly queued input runs
+/// immediately in the same run. False when `agent` is idle or already stopping.
+fn steer(self: *Loop, agent: *Node) bool {
+    if (!isBusy(agent) or self.stopping or agent.machine.interrupted) return false;
+    if (agent.manual_compact or agent.machine.state == .running or agent.machine.state == .before_end) {
+        agent.abort.set(self.core.io);
+    }
+    if (agent.session != null) {
+        if (agent.pending_interrupt != .stop) agent.pending_interrupt = null;
+        self.advanceAgent(agent, .{ .interrupt = .steer });
+    } else if (agent.pending_interrupt == null) {
+        agent.pending_interrupt = .steer;
+    }
     return true;
 }
 
@@ -1747,7 +1780,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
         },
         .submit => |prompt| {
             self.core.gpa.free(prompt.agent);
-            self.submit(reply, prompt.text);
+            self.submit(reply, prompt.text, prompt.interrupt);
         },
         .interrupt => |id| {
             defer self.core.gpa.free(id);
@@ -2708,6 +2741,10 @@ fn executeRun(
             if (self.continueCalls(agent, .change)) |event| return .{ .run = event };
             return null;
         },
+        .reset_abort => {
+            agent.abort.reset();
+            if (agent.pending_interrupt == .steer) agent.pending_interrupt = null;
+        },
         .add_prompts => {
             // After an interrupt, queued prompts return to the user instead of steering.
             if (!agent.abort.isSet()) {
@@ -2904,8 +2941,18 @@ fn workerAnswered(self: *Loop, agent: *Node, event: Run.Event) void {
             self.advanceAgentOnly(agent, .stop);
             if (agent.machine.state != .running) return self.applyTreeChanges();
         }
-    } else if (agent.session.?.abort.isSet() and !agent.machine.interrupted and event != .out_of_memory) {
-        self.advanceAgentOnly(agent, .interrupt);
+    } else if (agent.pending_interrupt) |kind| {
+        agent.pending_interrupt = null;
+        if (event != .out_of_memory) {
+            self.advanceAgentOnly(agent, .{ .interrupt = kind });
+            if (agent.machine.state != .running) return self.applyTreeChanges();
+        }
+    } else if (agent.session.?.abort.isSet() and
+        !agent.machine.interrupted and
+        !(if (agent.currentRunConst()) |run| run.interrupted != null else false) and
+        event != .out_of_memory)
+    {
+        self.advanceAgentOnly(agent, .{ .interrupt = .stop });
         if (agent.machine.state != .running) return self.applyTreeChanges();
     }
     var next = event;
@@ -2926,19 +2973,23 @@ fn compacted(self: *Loop, event: Run.Event) void {
         };
     }
     const aborted = root.session.?.abort.isSet();
+    const kind = root.pending_interrupt;
+    root.pending_interrupt = null;
+    const steered = aborted and kind == .steer and !self.stopping;
     if (oom) {
         self.sendNotice(.err, "out of memory");
-    } else if (aborted) {
+    } else if (aborted and !steered) {
         self.sendNotice(.warning, "interrupted");
     }
     root.session.?.release();
     root.streaming.clear(self.core.gpa);
     self.stopActivity(root);
-    if (aborted or oom) {
+    if ((aborted and !steered) or oom) {
         self.returnQueued(root);
         root.machine.waiting_for_user = true;
         return;
     }
+    if (steered) root.abort.reset();
     if (self.stopping) return;
     if (root.queued.items.len > 0) {
         self.advanceAgent(root, .{ .prompted = @intCast(root.queued.items.len) });
@@ -2989,7 +3040,7 @@ fn startCompact(self: *Loop, args_json: []const u8) bool {
     return true;
 }
 
-fn submit(self: *Loop, reply: Reply, prompt: []const u8) void {
+fn submit(self: *Loop, reply: Reply, prompt: []const u8, interrupt_now: bool) void {
     if (self.stopping) {
         self.core.gpa.free(prompt);
         return self.fail(reply, .refused);
@@ -3007,6 +3058,7 @@ fn submit(self: *Loop, reply: Reply, prompt: []const u8) void {
     if (root.isActive()) self.publish();
     self.answer(reply, .submit);
     if (!root.manual_compact) self.advanceAgent(root, .{ .prompted = 1 });
+    if (interrupt_now and root.queued.items.len > 0) _ = self.steer(root);
 }
 
 /// Drains all queued prompts and sends `prompt_start` for each.

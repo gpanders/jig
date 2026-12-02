@@ -16,8 +16,8 @@ const assert = std.debug.assert;
 const Run = @This();
 
 state: State = .waiting_model,
-/// Set on user interrupt; the run finishes after the active worker replies.
-interrupted: bool = false,
+/// Set on interrupt; the run stops or steers after the active worker replies.
+interrupted: ?Interrupt = null,
 /// Set after emitting `.keep_reply` until the next non-OOM event so OOM in
 /// `keep_reply` still drops shown calls.
 unkept_reply: bool = false,
@@ -89,6 +89,13 @@ pub const Compaction = enum {
     manual,
 };
 
+pub const Interrupt = enum {
+    /// End the run and notify the user.
+    stop,
+    /// Redirect the run to newly queued input without ending it or showing a notice.
+    steer,
+};
+
 pub const Event = union(enum) {
     /// Answer to `check_model` or later catalog news about a pending model.
     model: Model,
@@ -107,7 +114,7 @@ pub const Event = union(enum) {
     called: u32,
     /// The `turn_end` hooks ran.
     turn_ended,
-    interrupt,
+    interrupt: Interrupt,
     out_of_memory,
 };
 
@@ -130,6 +137,8 @@ pub const Streamed = union(enum) {
 };
 
 pub const Command = union(enum) {
+    /// Resets the agent's abort latch before starting a steered turn.
+    reset_abort,
     /// Adds waiting events to the history.
     add_events,
     /// Answers with `model`.
@@ -208,27 +217,27 @@ pub fn handle(self: *Run, event: Event, out: *Commands) void {
     assert(self.state != .done or event == .interrupt or event == .out_of_memory);
     if (event != .out_of_memory) self.unkept_reply = false;
     switch (event) {
-        .interrupt => self.interrupt(out),
+        .interrupt => |kind| self.interrupt(kind, out),
         .out_of_memory => self.fail(out),
         .model => |model| self.modelKnown(model, out),
         .compacted => |result| self.compacted(result, out),
         .tools_ready => {
             assert(self.state == .waiting_tools);
-            if (self.interrupted) return self.stop(out);
+            if (self.interrupted != null) return self.onInterrupted(out);
             self.state = .preparing;
             out.appendAssumeCapacity(.add_prompts);
             out.appendAssumeCapacity(.prepare);
         },
         .prepared => {
             assert(self.state == .preparing);
-            if (self.interrupted) return self.endTurn(.stop, out);
+            if (self.interrupted != null) return self.endTurn(.stop, out);
             self.state = .streaming;
             out.appendAssumeCapacity(.stream);
         },
         .streamed => |streamed| self.streamEnded(streamed, out),
         .retried => {
             assert(self.state == .retrying);
-            if (self.interrupted) return self.endTurn(.stop, out);
+            if (self.interrupted != null) return self.endTurn(.stop, out);
             self.state = .streaming;
             out.appendAssumeCapacity(.stream);
         },
@@ -250,12 +259,13 @@ fn requestModel(self: *Run, out: *Commands) void {
     out.appendAssumeCapacity(.check_model);
 }
 
-fn interrupt(self: *Run, out: *Commands) void {
+fn interrupt(self: *Run, kind: Interrupt, out: *Commands) void {
     if (self.state == .done) return;
-    if (self.interrupted) return;
-    self.interrupted = true;
+    if (self.interrupted == .stop) return;
+    if (self.interrupted == .steer and kind == .steer) return;
+    self.interrupted = kind;
     switch (self.state) {
-        .waiting_model => self.stop(out),
+        .waiting_model => self.onInterrupted(out),
         .waiting_tools, .compacting, .preparing, .streaming, .retrying, .calling, .ending_turn => {},
         .done => unreachable,
     }
@@ -298,7 +308,7 @@ fn compacted(self: *Run, result: @FieldType(Event, "compacted"), out: *Commands)
     const why = self.state.compacting;
     // A failed or interrupted summary request was billed too.
     out.appendAssumeCapacity(.record_summary);
-    if (self.interrupted) return self.stop(out);
+    if (self.interrupted != null) return self.onInterrupted(out);
     switch (why) {
         .auto => {
             if (result == .failed) self.auto_failed = true;
@@ -327,7 +337,7 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
         },
         .failed => |failed| {
             out.appendAssumeCapacity(.drop_shown);
-            if (self.interrupted) {
+            if (self.interrupted != null) {
                 out.appendAssumeCapacity(.keep_text);
                 return self.endTurn(.stop, out);
             }
@@ -349,7 +359,7 @@ fn streamEnded(self: *Run, streamed: Streamed, out: *Commands) void {
             self.retries = 0;
             self.overflowed = false;
             // A partial reply can hold incomplete calls.
-            if (self.interrupted) {
+            if (self.interrupted != null) {
                 out.appendAssumeCapacity(.drop_shown);
                 out.appendAssumeCapacity(.keep_text);
                 return self.endTurn(.stop, out);
@@ -391,7 +401,7 @@ fn replied(self: *Run, reply: @FieldType(Streamed, "finished"), out: *Commands) 
 
 fn checked(self: *Run, out: *Commands) void {
     assert(self.state.calling.step == .checking);
-    if (self.interrupted) {
+    if (self.interrupted != null) {
         self.state.calling.step = .changing;
         out.appendAssumeCapacity(.change);
     } else {
@@ -408,7 +418,7 @@ fn callsEnded(self: *Run, count: u32, out: *Commands) void {
     calling.next += count;
     calling.step = .checking;
     self.state = .{ .calling = calling };
-    if (self.interrupted) {
+    if (self.interrupted != null) {
         if (calling.next < calling.calls) out.appendAssumeCapacity(.{ .skip_calls = calling.next });
         return self.endTurn(.stop, out);
     }
@@ -424,16 +434,27 @@ fn endTurn(self: *Run, after: AfterTurn, out: *Commands) void {
 fn turnEnded(self: *Run, out: *Commands) void {
     const after = self.state.ending_turn;
     switch (after) {
-        .next_turn => if (self.interrupted) self.stop(out) else self.requestModel(out),
-        .compact_overflow => if (self.interrupted) self.stop(out) else self.compact(.overflow, out),
-        .stop => self.stop(out),
-        .finish => self.finish(.done, out),
+        .next_turn => if (self.interrupted != null) self.onInterrupted(out) else self.requestModel(out),
+        .compact_overflow => if (self.interrupted != null) self.onInterrupted(out) else self.compact(.overflow, out),
+        .stop => self.onInterrupted(out),
+        .finish => if (self.interrupted == .steer) self.onInterrupted(out) else self.finish(.done, out),
     }
 }
 
-fn stop(self: *Run, out: *Commands) void {
-    out.appendAssumeCapacity(.{ .notice = .interrupted });
-    self.finish(.done, out);
+fn onInterrupted(self: *Run, out: *Commands) void {
+    const kind = self.interrupted orelse unreachable;
+    switch (kind) {
+        .stop => {
+            out.appendAssumeCapacity(.{ .notice = .interrupted });
+            self.finish(.done, out);
+        },
+        .steer => {
+            self.interrupted = null;
+            self.truncations = 0;
+            out.appendAssumeCapacity(.reset_abort);
+            self.requestModel(out);
+        },
+    }
 }
 
 fn finish(self: *Run, outcome: Outcome, out: *Commands) void {
@@ -671,7 +692,7 @@ test "a retryable failure retries up to max_retries, resets after success, and s
     var interrupted_wait: Run = .{ .max_retries = 2 };
     try expectSteps(&interrupted_wait, &to_stream ++ [_]Step{
         .{ retryable, &.{ .record_usage, .drop_shown, .discard_stream, .{ .wait_retry = 1 } } },
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
         .{ .retried, &.{.end_turn} },
         .{ .turn_ended, &.{ .{ .notice = .interrupted }, .{ .end = .done } } },
     });
@@ -682,8 +703,8 @@ test "an interrupt ends the turn at once when no worker runs" {
     var model: Run = .{};
     try expectSteps(&model, &.{
         .{ .{ .model = .pending }, &.{} },
-        .{ .interrupt, &interrupted },
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &interrupted },
+        .{ .{ .interrupt = .stop }, &.{} },
     });
 }
 
@@ -692,31 +713,31 @@ test "an interrupt ends the turn after the worker answers" {
     var tools: Run = .{};
     try expectSteps(&tools, &.{
         .{ ready, &.{ .record_selection, .wait_tools } },
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
         .{ .tools_ready, &interrupted },
     });
     var compacting: Run = .{};
     try expectSteps(&compacting, &.{
         .{ .{ .model = .{ .ready = .{ .over_limit = true } } }, &.{ .record_selection, .{ .compact = .auto } } },
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
         .{ .{ .compacted = .ok }, &([_]Command{.record_summary} ++ interrupted) },
     });
     var preparing: Run = .{};
     try expectSteps(&preparing, &to_stream[0..2].* ++ [_]Step{
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
         .{ .prepared, &.{.end_turn} },
         .{ .turn_ended, &interrupted },
     });
     var streaming: Run = .{};
     try expectSteps(&streaming, &to_stream ++ [_]Step{
-        .{ .interrupt, &.{} },
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
         .{ finished(.tool_calls, 2), &.{ .record_usage, .drop_shown, .keep_text, .end_turn } },
         .{ .turn_ended, &interrupted },
     });
     var failing: Run = .{};
     try expectSteps(&failing, &to_stream ++ [_]Step{
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
         .{
             .{ .streamed = .{ .failed = .{ .overflow = false } } },
             &.{ .record_usage, .drop_shown, .keep_text, .end_turn },
@@ -726,7 +747,7 @@ test "an interrupt ends the turn after the worker answers" {
     var checking: Run = .{};
     try expectSteps(&checking, &to_stream ++ [_]Step{
         .{ finished(.tool_calls, 3), &.{ .record_usage, .keep_reply, .{ .check = 0 } } },
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
         .{ .checked, &.{.change} },
         .{ .{ .called = 2 }, &.{ .{ .skip_calls = 2 }, .end_turn } },
         .{ .turn_ended, &interrupted },
@@ -735,7 +756,7 @@ test "an interrupt ends the turn after the worker answers" {
     try expectSteps(&calling, &to_stream ++ [_]Step{
         .{ finished(.tool_calls, 3), &.{ .record_usage, .keep_reply, .{ .check = 0 } } },
         .{ .checked, &.{.call} },
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
         .{ .ran, &.{.change} },
         .{ .{ .called = 1 }, &.{ .{ .skip_calls = 1 }, .end_turn } },
         .{ .turn_ended, &interrupted },
@@ -745,7 +766,7 @@ test "an interrupt ends the turn after the worker answers" {
         .{ finished(.tool_calls, 1), &.{ .record_usage, .keep_reply, .{ .check = 0 } } },
         .{ .checked, &.{.call} },
         .{ .ran, &.{.change} },
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
         .{ .{ .called = 1 }, &.{.end_turn} },
         .{ .turn_ended, &interrupted },
     });
@@ -755,15 +776,54 @@ test "an interrupt ends the turn after the worker answers" {
         .{ .checked, &.{.call} },
         .{ .ran, &.{.change} },
         .{ .{ .called = 1 }, &.{.end_turn} },
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
         .{ .turn_ended, &interrupted },
     });
     var ending_overflow: Run = .{};
     const overflow: Event = .{ .streamed = .{ .failed = .{ .overflow = true } } };
     try expectSteps(&ending_overflow, &to_stream ++ [_]Step{
         .{ overflow, &.{ .record_usage, .drop_shown, .end_turn } },
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
         .{ .turn_ended, &interrupted },
+    });
+}
+
+test "a steer interrupt resets abort and requests the model again without a notice" {
+    const steered = [_]Command{ .reset_abort, .add_events, .check_model };
+    var streaming: Run = .{};
+    try expectSteps(&streaming, &to_stream ++ [_]Step{
+        .{ .{ .interrupt = .steer }, &.{} },
+        .{
+            .{ .streamed = .{ .failed = .{ .overflow = false } } },
+            &.{ .record_usage, .drop_shown, .keep_text, .end_turn },
+        },
+        .{ .turn_ended, &steered },
+    });
+    var calling: Run = .{};
+    try expectSteps(&calling, &to_stream ++ [_]Step{
+        .{ finished(.tool_calls, 3), &.{ .record_usage, .keep_reply, .{ .check = 0 } } },
+        .{ .checked, &.{.call} },
+        .{ .{ .interrupt = .steer }, &.{} },
+        .{ .ran, &.{.change} },
+        .{ .{ .called = 1 }, &.{ .{ .skip_calls = 1 }, .end_turn } },
+        .{ .turn_ended, &steered },
+    });
+    var finishing: Run = .{};
+    try expectSteps(&finishing, &to_stream ++ [_]Step{
+        .{ finished(.stop, 0), &.{ .record_usage, .keep_reply, .end_turn } },
+        .{ .{ .interrupt = .steer }, &.{} },
+        .{ .turn_ended, &steered },
+    });
+    // A stop interrupt overrides an in-flight steer interrupt.
+    var escalated: Run = .{};
+    try expectSteps(&escalated, &to_stream ++ [_]Step{
+        .{ .{ .interrupt = .steer }, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
+        .{
+            .{ .streamed = .{ .failed = .{ .overflow = false } } },
+            &.{ .record_usage, .drop_shown, .keep_text, .end_turn },
+        },
+        .{ .turn_ended, &.{ .{ .notice = .interrupted }, .{ .end = .done } } },
     });
 }
 

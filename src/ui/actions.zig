@@ -112,6 +112,12 @@ pub const recall: Available = .{
     .label = "Recall queued",
     .description = "Return queued prompts to the editor",
 };
+/// Interrupts the active turn and sends queued prompts immediately.
+pub const send_now: Available = .{
+    .name = "send_now",
+    .label = "Send now",
+    .description = "Interrupt the agent and send queued prompts now",
+};
 /// Accepts `{ instructions = "..." }` as JSON arguments.
 pub const compact: Available = .{
     .name = "compact",

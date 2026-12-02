@@ -793,7 +793,7 @@ pub fn execute(self: *Session, command: Run.Command) !?Run.Event {
         },
         .skip_calls => |index| try self.skipRemaining(&ctx.stream.?, index),
         .notice => |problem| self.showProblem(ctx, problem),
-        .check, .call, .change, .add_prompts, .add_events, .end => unreachable,
+        .reset_abort, .check, .call, .change, .add_prompts, .add_events, .end => unreachable,
     }
     return null;
 }

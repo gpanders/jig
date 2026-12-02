@@ -53,7 +53,11 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
         },
         .submit => |prompt| {
             try json.objectField("params");
-            try json.write(prompt);
+            if (prompt.interrupt) {
+                try json.write(prompt);
+            } else {
+                try json.write(.{ .agent = prompt.agent, .text = prompt.text });
+            }
         },
         .subscribe, .unsubscribe, .interrupt, .change_dir => |text| {
             try json.objectField("params");
@@ -799,7 +803,7 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 16, .method = .stop },
         .{ .id = 1, .method = .detach },
         .{ .id = 2, .method = .{ .submit = .{ .agent = "20260102T030405-0123abcd", .text = tricky } } },
-        .{ .id = 3, .method = .{ .submit = .{ .agent = "", .text = "" } } },
+        .{ .id = 3, .method = .{ .submit = .{ .agent = "", .text = "", .interrupt = true } } },
         .{ .id = 4, .method = .{ .interrupt = "call-1/b" } },
         .{ .id = 5, .method = .{ .set_model = .{ .agent = "call-1", .model = "kimi-k2.6" } } },
         .{ .id = 5, .method = .{ .subscribe = "20260102T030405-0123abcd" } },

@@ -78,8 +78,8 @@ pub const Event = union(enum) {
         /// The subagent's reply waits as an event.
         replied: bool,
     },
-    /// The loop set the agent's latch.
-    interrupt,
+    /// The loop interrupted the agent (`.stop` to end, `.steer` to redirect).
+    interrupt: Run.Interrupt,
     /// The loop set the agent's latch and dropped its queued prompts.
     stop,
     /// `take_input` failed for lack of memory. The loop skipped the commands
@@ -178,11 +178,11 @@ pub fn handle(self: *Agent, event: Event, out: *Commands) void {
             if (self.hasInput()) return self.start(out);
             if (self.children == 0 and (self.stopping or !self.has_jobs)) self.end(out);
         },
-        .interrupt => self.interrupt(out),
+        .interrupt => |kind| self.interrupt(kind, out),
         .stop => {
             self.stopping = true;
             self.queued = 0;
-            self.interrupt(out);
+            self.interrupt(.stop, out);
         },
         .out_of_memory => switch (self.state) {
             .starting => {
@@ -235,7 +235,7 @@ fn tookPrompts(self: *Agent) void {
 
 fn forward(self: *Agent, run_event: Run.Event, out: *Commands) void {
     assert(self.state == .running);
-    if (run_event == .interrupt) self.interrupted = true;
+    if (run_event == .interrupt and run_event.interrupt == .stop) self.interrupted = true;
     self.forwardRun(run_event, out);
 }
 
@@ -315,15 +315,21 @@ fn end(self: *Agent, out: *Commands) void {
     out.appendAssumeCapacity(.remove);
 }
 
-fn interrupt(self: *Agent, out: *Commands) void {
-    switch (self.state) {
-        .idle => if (self.children == 0 and (self.has_jobs or self.stopping)) {
-            self.has_jobs = false;
-            self.end(out);
+fn interrupt(self: *Agent, kind: Run.Interrupt, out: *Commands) void {
+    switch (kind) {
+        .stop => switch (self.state) {
+            .idle => if (self.children == 0 and (self.has_jobs or self.stopping)) {
+                self.has_jobs = false;
+                self.end(out);
+            },
+            .ended => {},
+            .running => self.forward(.{ .interrupt = .stop }, out),
+            .starting, .before_end, .ending => self.interrupted = true,
         },
-        .ended => {},
-        .running => self.forward(.interrupt, out),
-        .starting, .before_end, .ending => self.interrupted = true,
+        .steer => switch (self.state) {
+            .running => self.forward(.{ .interrupt = .steer }, out),
+            .idle, .starting, .before_end, .ending, .ended => {},
+        },
     }
 }
 
@@ -408,14 +414,14 @@ test "before_run_end prompts continue a run at most max_continues times in a row
 
 test "an interrupt ends the run or its hooks and gives the queued prompts back" {
     var idle: Agent = .{};
-    try expectSteps(&idle, &.{.{ .interrupt, &.{} }});
+    try expectSteps(&idle, &.{.{ .{ .interrupt = .stop }, &.{} }});
     try testing.expect(!idle.interrupted);
 
     var starting: Agent = .{};
     try expectSteps(&starting, &.{
         .{ .{ .prompted = 1 }, &started },
         .{ .{ .prompted = 1 }, &.{} },
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
         .{ .{ .hooks_ran = .start }, &.{ .{ .notice = .interrupted }, .{ .run_hooks = .end } } },
         .{ .{ .hooks_ran = .end }, &([_]Command{.return_prompts} ++ ended) },
     });
@@ -427,7 +433,7 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
         .{ .{ .run = .{ .model = .pending } }, &.{} },
         .{ .{ .prompted = 1 }, &.{} },
         .{
-            .interrupt,
+            .{ .interrupt = .stop },
             &.{ .{ .run = .{ .notice = .interrupted } }, .{ .run = .{ .end = .done } }, .{ .run_hooks = .end } },
         },
         .{ .{ .hooks_ran = .end }, &([_]Command{.return_prompts} ++ ended) },
@@ -438,7 +444,7 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
         .{ .{ .prompted = 1 }, &started },
         .{ .{ .hooks_ran = .start }, &begun_first },
         .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
         .{ .{ .hooks_ran = .{ .before_end = 2 } }, &.{.{ .run_hooks = .end }} },
         .{ .{ .hooks_ran = .end }, &ended },
     });
@@ -450,9 +456,32 @@ test "an interrupt ends the run or its hooks and gives the queued prompts back" 
         .{ unavailable, &(run_unavailable ++ [_]Command{.{ .run_hooks = .before_end }}) },
         .{ .{ .hooks_ran = .{ .before_end = 0 } }, &.{.{ .run_hooks = .end }} },
         .{ .{ .prompted = 1 }, &.{} },
-        .{ .interrupt, &.{} },
+        .{ .{ .interrupt = .stop }, &.{} },
         .{ .{ .hooks_ran = .end }, &([_]Command{.return_prompts} ++ ended) },
     });
+}
+
+test "a steer interrupt continues the same run without ending hooks or a notice" {
+    var running: Agent = .{};
+    try expectSteps(&running, &to_stream ++ [_]Step{
+        .{ .{ .prompted = 1 }, &.{} },
+        .{ .{ .interrupt = .steer }, &.{} },
+        .{
+            .{ .run = .{ .streamed = .{ .failed = .{ .overflow = false } } } },
+            &.{
+                .{ .run = .record_usage },
+                .{ .run = .drop_shown },
+                .{ .run = .keep_text },
+                .{ .run = .end_turn },
+            },
+        },
+        .{
+            .{ .run = .turn_ended },
+            &.{ .{ .run = .reset_abort }, .{ .run = .add_events }, .{ .run = .check_model } },
+        },
+    });
+    try testing.expect(!running.interrupted);
+    try testing.expectEqual(@as(u32, 1), running.queued);
 }
 
 test "an event wakes an idle agent, but not one that waits for the user" {
@@ -475,7 +504,7 @@ test "an event wakes an idle agent, but not one that waits for the user" {
         .{ .{ .hooks_ran = .start }, &begun_first },
         .{ .child_started, &.{} },
         .{
-            .interrupt,
+            .{ .interrupt = .stop },
             &.{ .{ .run = .{ .notice = .interrupted } }, .{ .run = .{ .end = .done } }, .{ .run_hooks = .end } },
         },
         .{ .{ .hooks_ran = .end }, &.{} },

@@ -11742,6 +11742,121 @@ test "recall returns queued prompts to editor while run continues" {
     try testing.expect(!harness.core.trigger("recall"));
 }
 
+test "submit with interrupt redirects a stream mid-turn without an interrupted notice" {
+    var harness: Harness = undefined;
+    try harness.init(&.{
+        .{ .text = &.{"partial"}, .wait_for_abort = true },
+        .{ .text = &.{"redirected"} },
+    });
+    defer harness.deinit();
+
+    try harness.submit("first");
+    try harness.log.waitFor(.text_delta, 1);
+
+    const req: Request.Method = .{ .submit = .{
+        .agent = try testing.allocator.dupe(u8, harness.core.id),
+        .text = try testing.allocator.dupe(u8, "actually do B"),
+        .interrupt = true,
+    } };
+    try testing.expectEqual(.ok, try harness.roundTrip(req));
+    try harness.log.waitForRunEnds(1);
+
+    try testing.expectEqual(0, harness.log.count(.notice));
+    try testing.expectEqual(1, harness.log.runEnds());
+    try testing.expectEqual(2, harness.script.requests.items.len);
+    try expectMessages(&.{
+        .{ .user = "first" },
+        .{ .assistant = .{ .text = "partial", .tool_calls = &.{} } },
+        .{ .user = "actually do B" },
+    }, harness.request(1).messages);
+}
+
+test "send_now interrupts a running tool call and sends queued prompts in the same run" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Abortable = struct {
+        entered: std.Io.Event = .unset,
+
+        const Self = @This();
+
+        fn exec(tool: *const tools.Tool, ctx: tools.Context, a: std.mem.Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            var wake: std.Io.Event = .unset;
+            var listener: Latch.Listener = .{ .event = &wake };
+            ctx.abort.listen(ctx.io, &listener);
+            defer ctx.abort.unlisten(ctx.io, &listener);
+            self.entered.set(ctx.io);
+            while (!ctx.abort.isSet()) {
+                wake.waitUncancelable(ctx.io);
+                wake.reset();
+            }
+            return tools.plainResult(a, "aborted by user", true);
+        }
+    };
+
+    var tool_state: Abortable = .{};
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "wait_abort",
+        .description = "Waits until aborted.",
+        .parameters_json = "{}",
+        .ctx = &tool_state,
+        .execute = Abortable.exec,
+    });
+    const registry = builder.registry();
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{
+                toolCall("call-1", "wait_abort", "{}"),
+                toolCall("call-2", "wait_abort", "{}"),
+            },
+            .finish = .tool_calls,
+        },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try tool_state.entered.waitTimeout(testing.io, within);
+    try testing.expect(!harness.core.trigger("send_now"));
+
+    try harness.submit("switch course");
+    try testing.expect(harness.core.trigger("send_now"));
+    try harness.log.waitForRunEnds(1);
+
+    try testing.expectEqual(0, harness.log.count(.notice));
+    try testing.expectEqual(1, harness.log.runEnds());
+    try testing.expectEqual(2, harness.script.requests.items.len);
+    const msgs = harness.request(1).messages;
+    try testing.expectEqualStrings("aborted by user", msgs[2].tool_result.text);
+    try testing.expectEqualStrings("not run: aborted by user", msgs[3].tool_result.text);
+    try testing.expectEqualStrings("switch course", msgs[4].user);
+    try testing.expect(!harness.core.trigger("send_now"));
+}
+
+test "submit with interrupt starts a normal run when idle" {
+    var harness: Harness = undefined;
+    try harness.init(&.{.{ .text = &.{"ok"} }});
+    defer harness.deinit();
+
+    const req: Request.Method = .{ .submit = .{
+        .agent = try testing.allocator.dupe(u8, harness.core.id),
+        .text = try testing.allocator.dupe(u8, "hello"),
+        .interrupt = true,
+    } };
+    try testing.expectEqual(.ok, try harness.roundTrip(req));
+    try harness.log.waitForRunEnds(1);
+
+    try testing.expectEqual(0, harness.log.count(.notice));
+    try testing.expectEqual(1, harness.script.requests.items.len);
+    try expectMessages(&.{.{ .user = "hello" }}, harness.request(0).messages);
+}
+
 test "a full queue refuses a prompt" {
     var harness: Harness = undefined;
     try harness.init(&.{.{ .text = &.{"a"}, .hold = true }});

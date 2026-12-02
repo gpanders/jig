@@ -709,8 +709,10 @@ pub const Request = struct {
         /// The core stops sending the transcript of the agent with this id.
         unsubscribe: []const u8,
         /// The user submitted a prompt to the agent with this id. Only the
-        /// root agent takes prompts.
-        submit: struct { agent: []const u8, text: []const u8 },
+        /// root agent takes prompts. When `interrupt` is true and the agent is
+        /// busy, interrupts the current turn without a notice and sends the
+        /// prompt immediately in the same run.
+        submit: struct { agent: []const u8, text: []const u8, interrupt: bool = false },
         /// Ends the run of the agent with this id. The root agent's id is
         /// the session's id. The agents that it started keep running. Its
         /// queued prompts come back.
