@@ -567,43 +567,25 @@ fn runCommand(
     stop: ?*Latch,
 ) error{ OutOfMemory, Canceled }!config.Credential {
     if (stop) |s| if (s.isSet()) return error.Canceled;
-    const argv: []const []const u8 = &.{ "/bin/sh", "-c", line };
-
-    const Done = union(enum) {
-        ran: std.process.RunError!std.process.RunResult,
-        late: Io.Cancelable!void,
-        stopped: bool,
-    };
-
-    var buffer: [3]Done = undefined;
-    var select: Io.Select(Done) = .init(io, &buffer);
+    var child: std.process.Child = undefined;
+    var buffer: [3]Run.Done = undefined;
+    var select: Io.Select(Run.Done) = .init(io, &buffer);
     defer select.cancelDiscard();
-    const limit: Io.Limit = .limited(64 * 1024);
 
-    select.concurrent(
-        .ran,
-        std.process.run,
-        .{
-            arena,
-            io,
-            .{
-                .argv = argv,
-                .environ_map = options.env,
-                .stdout_limit = limit,
-                .stderr_limit = limit,
-            },
-        },
-    ) catch {
-        return problem(arena, provider, "its auth command cannot run", .{});
+    const pid = pid: {
+        // Recording an allocation's stack trace can drop a pending cancel request.
+        const protection = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(protection);
+
+        break :pid Run.start(arena, io, options, line, &child, &select);
+    } catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return problem(arena, provider, "its auth command cannot run: {t}", .{err}),
     };
 
-    select.concurrent(
-        .late,
-        Io.sleep,
-        .{ io, options.timeout, .awake },
-    ) catch {
-        return problem(arena, provider, "its auth command cannot run", .{});
-    };
+    // The reader ends only when every process that holds the output ends.
+    var reaped = false;
+    defer if (!reaped) killGroup(pid);
 
     if (stop) |s| {
         select.concurrent(.stopped, Latch.wait, .{ s, io, .none }) catch {
@@ -611,9 +593,7 @@ fn runCommand(
         };
     }
 
-    const done = try select.await();
-
-    const result = switch (done) {
+    const result = switch (try select.await()) {
         .stopped => return error.Canceled,
         .late => |slept| {
             slept catch return error.Canceled;
@@ -624,15 +604,18 @@ fn runCommand(
                 .{@as(f64, @floatFromInt(options.timeout.toMilliseconds())) / 1000},
             );
         },
-        .ran => |ran| ran catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.Canceled => return error.Canceled,
-            else => return problem(
-                arena,
-                provider,
-                "its auth command cannot run: {t}",
-                .{err},
-            ),
+        .ran => |ran| ran: {
+            reaped = true;
+            break :ran ran catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Canceled => return error.Canceled,
+                else => return problem(
+                    arena,
+                    provider,
+                    "its auth command cannot run: {t}",
+                    .{err},
+                ),
+            };
         },
     };
 
@@ -661,6 +644,76 @@ fn runCommand(
         .token = token,
         .vars = vars,
     };
+}
+
+const Run = struct {
+    const Done = union(enum) {
+        ran: anyerror!std.process.RunResult,
+        late: Io.Cancelable!void,
+        stopped: bool,
+    };
+
+    const limit = 64 * 1024;
+
+    /// Starts the command in a new process group and returns its id.
+    fn start(
+        arena: Allocator,
+        io: Io,
+        options: Options,
+        line: []const u8,
+        child: *std.process.Child,
+        select: *Io.Select(Done),
+    ) !std.process.Child.Id {
+        child.* = try std.process.spawn(io, .{
+            .argv = &.{ "/bin/sh", "-c", line },
+            .environ_map = options.env,
+            .stdin = .ignore,
+            .stdout = .pipe,
+            .stderr = .pipe,
+            .pgid = 0,
+        });
+        const pid = child.id.?;
+        select.concurrent(.late, Io.sleep, .{ io, options.timeout, .awake }) catch |err| {
+            child.kill(io);
+            return err;
+        };
+        select.concurrent(.ran, collect, .{ arena, io, child }) catch |err| {
+            child.kill(io);
+            return err;
+        };
+        return pid;
+    }
+
+    fn collect(arena: Allocator, io: Io, child: *std.process.Child) anyerror!std.process.RunResult {
+        defer child.kill(io);
+
+        var buffer: Io.File.MultiReader.Buffer(2) = undefined;
+        var reader: Io.File.MultiReader = undefined;
+        reader.init(arena, io, buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
+        defer reader.deinit();
+
+        while (reader.fill(64, .none)) |_| {
+            for (0..2) |index| {
+                if (reader.reader(index).buffered().len > limit) return error.StreamTooLong;
+            }
+        } else |err| switch (err) {
+            error.EndOfStream => {},
+            else => |e| return e,
+        }
+
+        try reader.checkAnyError();
+        const term = try child.wait(io);
+        return .{
+            .term = term,
+            .stdout = try reader.toOwnedSlice(0),
+            .stderr = try reader.toOwnedSlice(1),
+        };
+    }
+};
+
+fn killGroup(pid: std.process.Child.Id) void {
+    // ziglint-ignore: Z026
+    std.posix.kill(-pid, .KILL) catch {};
 }
 
 pub const usage =
@@ -1034,14 +1087,19 @@ test "async auth commands resolve tokens, validate header values, report failure
 
     var stop_rec: Recorder = .{ .io = testing.io, .gpa = testing.allocator };
     defer stop_rec.deinit();
-    var slow = try Commands.init(testing.allocator, testing.io, &env, &.{
-        .{ .provider = "slow", .command = "sleep 5; echo late" },
-    }, null, .fromSeconds(5));
-    defer slow.deinit();
-    slow.start(.{ .ctx = &stop_rec, .report = Recorder.report });
-    slow.stop();
-    const stopped = try slow.find("slow").?.wait(testing.io);
-    try testing.expectEqualStrings("its auth command was stopped", stopped.problem);
+    for (0..5) |_| {
+        var slow = try Commands.init(testing.allocator, testing.io, &env, &.{
+            .{ .provider = "slow", .command = "sleep 5; echo late" },
+        }, null, .fromSeconds(5));
+        defer slow.deinit();
+        const started = Io.Clock.awake.now(testing.io);
+        slow.start(.{ .ctx = &stop_rec, .report = Recorder.report });
+        slow.stop();
+        const took = started.durationTo(Io.Clock.awake.now(testing.io));
+        try testing.expect(took.toSeconds() < 4);
+        const stopped = try slow.find("slow").?.wait(testing.io);
+        try testing.expectEqualStrings("its auth command was stopped", stopped.problem);
+    }
     try testing.expectEqual(0, stop_rec.items.items.len);
 }
 
