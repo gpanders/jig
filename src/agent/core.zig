@@ -5565,8 +5565,13 @@ test "the first request holds the system prompt, the prompt and every tool" {
     const request = harness.request(0);
     // The base, then the guidelines of the tools of the request.
     try testing.expect(
-        std.mem.startsWith(u8, request.system, "<section name=\"jig\">\nsystem\n\n# tools\n\n## bash\n\n- Use bash"),
+        std.mem.startsWith(
+            u8,
+            request.system,
+            "<section name=\"jig\">\nsystem\n\n# tools\n\nTools with a `background` argument",
+        ),
     );
+    try testing.expect(std.mem.find(u8, request.system, "\n## bash\n\n- Use bash") != null);
     try expectMessages(&.{.{ .user = "ping" }}, request.messages);
     try testing.expectEqual(tools.builtin.len, request.tools.len);
     for (tools.builtin, request.tools) |tool, name| try testing.expectEqualStrings(tool.name, name);

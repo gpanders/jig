@@ -311,6 +311,7 @@ pub const Definition = struct {
     /// Guidelines added to the system prompt when this tool is offered.
     prompt: []const []const u8 = &.{},
     visibility: Visibility = .both,
+    background: Tool.Background = .never,
     /// Optional summary of the tool's namespace (the prefix before `__`).
     namespace_description: ?[]const u8 = null,
 };
@@ -426,6 +427,7 @@ pub const Tool = struct {
             .parameters_json = params,
             .prompt = self.prompt,
             .visibility = self.visibility,
+            .background = self.background,
             .namespace_description = self.namespace_description,
         };
     }

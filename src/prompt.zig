@@ -75,13 +75,36 @@ pub const Source = struct {
 /// Maximum bytes included in the system prompt for one tool namespace's instructions.
 pub const max_namespace_bytes: usize = 4096;
 
+const background_intro_with_job: []const []const u8 = &.{
+    "Tools with a `background` argument accept `background=true` to run as a background job and return a job number " ++
+        "at once.",
+    "",
+    "- Use `background=true` for slow calls (builds, test suites, servers, large queries) when you have independent " ++
+        "work to do, want to run several slow calls at once, or expect a command to exceed its timeout.",
+    "- Skip `background=true` for quick calls or when the next step needs the result immediately.",
+    "- Do other work while jobs run, or end your reply to wait. An event arrives when a job finishes. Do not poll " ++
+        "`job` in a loop.",
+};
+
+const background_intro_without_job: []const []const u8 = &.{
+    "Tools with a `background` argument accept `background=true` to run as a background job and return a job number " ++
+        "at once.",
+    "",
+    "- Use `background=true` for slow calls (builds, test suites, servers, large queries) when you have independent " ++
+        "work to do, want to run several slow calls at once, or expect a command to exceed its timeout.",
+    "- Skip `background=true` for quick calls or when the next step needs the result immediately.",
+    "- Do other work while jobs run, or end your reply to wait. An event arrives when a job finishes.",
+};
+
 /// Returns `sections` with `jig`'s `tools` subsection replaced by bulleted
 /// guidelines and capped namespace instructions from `offered`.
 pub fn withTools(arena: Allocator, sections: []const Section, offered: tools.Set) Allocator.Error![]const Section {
     var guides: std.ArrayList(Section) = .empty;
     var guide_names: std.array_hash_map.String(void) = .empty;
     var namespaces: std.array_hash_map.String([]const u8) = .empty;
+    var has_background = false;
     for (offered.keys(), offered.values()) |name, tool| {
+        if (tool.background == .allowed) has_background = true;
         var lines: std.ArrayList([]const u8) = .empty;
         for (tool.prompt) |line| {
             const item = std.mem.trim(u8, line, " \n");
@@ -108,7 +131,13 @@ pub fn withTools(arena: Allocator, sections: []const Section, offered: tools.Set
         const body = try truncateNamespaceText(arena, text);
         try guides.append(arena, .{ .name = ns, .lines = try arena.dupe([]const u8, &.{body}) });
     }
-    const section: Section = .{ .name = "tools", .sections = guides.items };
+    const intro: []const []const u8 = if (!has_background)
+        &.{}
+    else if (offered.contains("job"))
+        background_intro_with_job
+    else
+        background_intro_without_job;
+    const section: Section = .{ .name = "tools", .lines = intro, .sections = guides.items };
     var out: std.ArrayList(Section) = try .initCapacity(arena, sections.len + 1);
     var found = false;
     for (sections) |top| {
@@ -411,21 +440,32 @@ test "the built-in tools have their guidelines, one bullet each" {
         try offered.put(
             arena,
             tool.name,
-            .{ .description = tool.description, .parameters_json = tool.parameters_json, .prompt = tool.prompt },
+            .{
+                .description = tool.description,
+                .parameters_json = tool.parameters_json,
+                .prompt = tool.prompt,
+                .background = tool.background,
+            },
         );
     }
     try testing.expectEqualStrings(
-        \\<section name="jig">
-        \\# tools
-        \\
-        \\## bash
-        \\
-        \\- Use bash for commands. Commands run in cwd (default: session working directory).
-        \\- Bash commands are killed when their timeout expires (default: 120 seconds).
-        \\- Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output in context.
-        \\- Run long bash commands with `background=true`, and check on them with job. An event arrives when a job ends.
-    ++ "\n- Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and " ++
-        "`JIG_THINKING`.\n" ++
+        "<section name=\"jig\">\n# tools\n\n" ++
+            "Tools with a `background` argument accept `background=true` to run as a background job and return a " ++
+            "job number at once.\n\n" ++
+            "- Use `background=true` for slow calls (builds, test suites, servers, large queries) when you have " ++
+            "independent work to do, want to run several slow calls at once, or expect a command to exceed its " ++
+            "timeout.\n" ++
+            "- Skip `background=true` for quick calls or when the next step needs the result immediately.\n" ++
+            "- Do other work while jobs run, or end your reply to wait. An event arrives when a job finishes. " ++
+            "Do not poll `job` in a loop.\n\n" ++
+            "## bash\n\n" ++
+            "- Use bash for commands. Commands run in cwd (default: session working directory).\n" ++
+            "- Bash commands are killed when their timeout expires (default: 120 seconds). Background commands " ++
+            "have no timeout.\n" ++
+            "- Filter bash command output with tools like grep, head, tail, or sed to only keep relevant output " ++
+            "in context.\n" ++
+            "- Commands get the session id, the model and the thinking level in `JIG_SESSION_ID`, `JIG_MODEL` and " ++
+            "`JIG_THINKING`.\n" ++
         \\
         \\## cd
         \\
@@ -459,6 +499,32 @@ test "the built-in tools have their guidelines, one bullet each" {
         \\- Parent directories are made for you.
         \\</section>
     , try render(arena, try withTools(arena, &.{}, offered)));
+}
+
+test "withTools gates background guidance on offered tools and job availability" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var no_bg: tools.Set = .empty;
+    try no_bg.put(arena, "ping", .{ .description = "", .parameters_json = "{}", .prompt = &.{"Ping."} });
+    const rendered_none = try render(arena, try withTools(arena, &.{}, no_bg));
+    try testing.expect(std.mem.find(u8, rendered_none, "background=true") == null);
+
+    var bg_no_job: tools.Set = .empty;
+    try bg_no_job.put(arena, "slow", .{
+        .description = "",
+        .parameters_json = "{}",
+        .prompt = &.{"Slow."},
+        .background = .allowed,
+    });
+    const rendered_no_job = try render(arena, try withTools(arena, &.{}, bg_no_job));
+    try testing.expect(std.mem.find(u8, rendered_no_job, "background=true") != null);
+    try testing.expect(std.mem.find(u8, rendered_no_job, "Do not poll `job` in a loop.") == null);
+
+    try bg_no_job.put(arena, "job", .{ .description = "", .parameters_json = "{}" });
+    const rendered_with_job = try render(arena, try withTools(arena, &.{}, bg_no_job));
+    try testing.expect(std.mem.find(u8, rendered_with_job, "Do not poll `job` in a loop.") != null);
 }
 
 test "base prompt names no tools while every built-in tool defines guidelines" {
