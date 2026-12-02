@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const auth = @import("auth.zig");
+const Core = @import("agent/core.zig").Core;
 const compaction = @import("compaction.zig");
 const agents = @import("agents.zig");
 const config = @import("config.zig");
@@ -94,18 +95,12 @@ pub const Host = struct {
     /// Notices buffered before `sink` is attached.
     notices: std.ArrayList(Notice) = .empty,
     sink: ?tools.Notify = null,
-    selector: ?Selector = null,
-    model: ?Model = null,
-    history: ?History = null,
+    core: CoreHooks = .{},
     jobs: ?*tools.Jobs = null,
-    reporter: ?Reporter = null,
     /// Callback invoked when custom actions are registered.
     actions_changed: ?actions.Caller.Changed = null,
     /// The values in `jig.var`.
     vars: Vars,
-    actor: ?Actor = null,
-    interrupter: ?Interrupter = null,
-    dialoger: ?Dialoger = null,
     /// Lua registry table of open dialogs keyed by dialog ID.
     open_dialogs: c_int = c.LUA_NOREF,
     /// Pending hook waits keyed by dialog ID.
@@ -269,16 +264,41 @@ pub const Host = struct {
         return self.registered(name);
     }
 
-    /// Reads or updates the active model, thinking level, and title. Safe from any task.
-    pub const Selector = struct {
-        ctx: *anyopaque,
-        get: *const fn (ctx: *anyopaque, arena: Allocator) Current,
-        /// Selects for the agent with the id `agent`.
-        set: *const fn (ctx: *anyopaque, agent: []const u8, model: ?[]const u8, level: ?models.Level) Error!void,
-        /// Reads the title of `agent` (empty string when unset). Empty `agent` names the root.
+    /// Optional callbacks into the running agent core. `CoreHooks.from` binds
+    /// a live `Core`; tests fill only the callbacks they exercise.
+    pub const CoreHooks = struct {
+        ctx: *anyopaque = undefined,
+        get_selection: ?*const fn (ctx: *anyopaque, arena: Allocator) Current = null,
+        set_selection: ?*const fn (
+            ctx: *anyopaque,
+            agent: []const u8,
+            model: ?[]const u8,
+            level: ?models.Level,
+        ) SelectionError!void = null,
         title: ?*const fn (ctx: *anyopaque, arena: Allocator, agent: []const u8) []const u8 = null,
-        /// Sets the title of `agent` (empty string clears it). Empty `agent` names the root.
         set_title: ?*const fn (ctx: *anyopaque, agent: []const u8, text: []const u8) TitleError!void = null,
+        chat: ?*const fn (ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome = null,
+        read_history: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            agent: []const u8,
+            at: ?u32,
+            context: bool,
+        ) HistoryError!?[]const Journal.Snapshot = null,
+        list_actions: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const ui_status.Hint = null,
+        trigger_action: ?*const fn (ctx: *anyopaque, name: []const u8) bool = null,
+        interrupt: ?*const fn (ctx: *anyopaque, agent: []const u8, cause: *const Core.InterruptCause) bool = null,
+        open_dialog: ?*const fn (
+            ctx: *anyopaque,
+            dialog: dialogs.Dialog,
+            handler: dialogs.Handler,
+        ) Allocator.Error!u32 = null,
+        close_dialog: ?*const fn (ctx: *anyopaque, id: u32) void = null,
+        fill_usage: ?*const fn (
+            ctx: *anyopaque,
+            arena: Allocator,
+            status: *ui_status.Status,
+        ) Allocator.Error!void = null,
 
         pub const Current = struct {
             /// `provider/name`, empty when no model is usable. Lives as long as the core.
@@ -289,55 +309,97 @@ pub const Host = struct {
             cwd: []const u8 = "",
         };
 
-        pub const Error = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
+        pub const SelectionError = error{ UnknownAgent, UnknownModel, AmbiguousModel, ProviderUnavailable, NoModel };
         pub const TitleError = error{ UnknownAgent, OutOfMemory };
-    };
+        pub const HistoryError = error{ OutOfMemory, ReadFailed };
 
-    /// Runs one-shot model calls on behalf of Lua extensions. Safe from any task.
-    pub const Model = struct {
-        ctx: *anyopaque,
-        chat: *const fn (ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome,
-    };
+        pub fn from(core: *Core) CoreHooks {
+            return .{
+                .ctx = core,
+                .get_selection = getSelection,
+                .set_selection = setSelection,
+                .title = getTitle,
+                .set_title = setTitle,
+                .chat = runChat,
+                .read_history = readHistory,
+                .list_actions = listActions,
+                .trigger_action = runTriggerAction,
+                .interrupt = runInterrupt,
+                .open_dialog = runOpenDialog,
+                .close_dialog = closeDialog,
+                .fill_usage = fillUsage,
+            };
+        }
 
-    /// Reads one branch of an agent's conversation history. Safe from any task.
-    pub const History = struct {
-        ctx: *anyopaque,
-        /// Copies entries of `agent`'s branch ending at `at` (or its current
-        /// position when null) into `arena`. Returns null when `agent` is unknown.
-        read: *const fn (
+        fn coreOf(ctx: *anyopaque) *Core {
+            return @ptrCast(@alignCast(ctx));
+        }
+
+        fn getSelection(ctx: *anyopaque, arena: Allocator) Current {
+            const c_ptr = coreOf(ctx);
+            const selected = c_ptr.current();
+            return .{
+                .model = selected.model,
+                .level = selected.level,
+                .reasons = selected.reasons,
+                .cwd = c_ptr.rootCwd(arena) catch "",
+            };
+        }
+
+        fn setSelection(
+            ctx: *anyopaque,
+            agent: []const u8,
+            model: ?[]const u8,
+            level: ?models.Level,
+        ) SelectionError!void {
+            return coreOf(ctx).choose(agent, model, level);
+        }
+
+        fn getTitle(ctx: *anyopaque, arena: Allocator, agent: []const u8) []const u8 {
+            return (coreOf(ctx).titleOf(agent, arena) catch null) orelse "";
+        }
+
+        fn setTitle(ctx: *anyopaque, agent: []const u8, text: []const u8) TitleError!void {
+            return coreOf(ctx).setTitle(agent, text);
+        }
+
+        fn runChat(ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
+            return coreOf(ctx).chat(arena, req);
+        }
+
+        fn readHistory(
             ctx: *anyopaque,
             arena: Allocator,
             agent: []const u8,
             at: ?u32,
             context: bool,
-        ) Error!?[]const Journal.Snapshot,
+        ) HistoryError!?[]const Journal.Snapshot {
+            return coreOf(ctx).readHistory(arena, agent, at, context);
+        }
 
-        pub const Error = error{ OutOfMemory, ReadFailed };
-    };
+        fn listActions(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const ui_status.Hint {
+            return coreOf(ctx).actionList(arena);
+        }
 
-    /// Lists and triggers currently available core actions. Safe from any task.
-    pub const Actor = struct {
-        ctx: *anyopaque,
-        list: *const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const ui_status.Hint,
-        trigger: *const fn (ctx: *anyopaque, name: []const u8) bool,
-    };
+        fn runTriggerAction(ctx: *anyopaque, name: []const u8) bool {
+            return coreOf(ctx).trigger(name);
+        }
 
-    /// Interrupts or steers an agent from a Lua callback. Safe from any task.
-    pub const Interrupter = struct {
-        ctx: *anyopaque,
-        interrupt: *const fn (ctx: *anyopaque, agent: []const u8, cause: *const Cause) bool,
+        fn runInterrupt(ctx: *anyopaque, agent: []const u8, cause: *const Core.InterruptCause) bool {
+            return coreOf(ctx).interruptAgent(agent, cause);
+        }
 
-        pub const Cause = union(enum) {
-            stop: ?[]const u8,
-            prompt: []const u8,
-            event: struct { source: []const u8, text: []const u8 },
-        };
-    };
+        fn runOpenDialog(ctx: *anyopaque, dialog: dialogs.Dialog, handler: dialogs.Handler) Allocator.Error!u32 {
+            return coreOf(ctx).openDialog(dialog, handler);
+        }
 
-    pub const Dialoger = struct {
-        ctx: *anyopaque,
-        open: *const fn (ctx: *anyopaque, dialog: dialogs.Dialog, handler: dialogs.Handler) Allocator.Error!u32,
-        close: *const fn (ctx: *anyopaque, id: u32) void,
+        fn closeDialog(ctx: *anyopaque, id: u32) void {
+            coreOf(ctx).closeDialog(id);
+        }
+
+        fn fillUsage(ctx: *anyopaque, arena: Allocator, status: *ui_status.Status) Allocator.Error!void {
+            return coreOf(ctx).fillUsage(arena, status);
+        }
     };
 
     const Wait = struct {
@@ -349,12 +411,6 @@ pub const Host = struct {
         reason: ?[]const u8 = null,
         /// Fallback block reason if the dialog closed without returning one.
         refused: ?[]const u8 = null,
-    };
-
-    /// Cumulative session usage exposed to `jig.usage`.
-    pub const Reporter = struct {
-        ctx: *anyopaque,
-        fill: *const fn (ctx: *anyopaque, arena: Allocator, status: *ui_status.Status) Allocator.Error!void,
     };
 
     pub fn create(
@@ -386,8 +442,8 @@ pub const Host = struct {
     }
 
     /// The root session's selection. Empty before a session runs.
-    fn current(self: *const Host) Selector.Current {
-        if (self.selector) |selector| return selector.get(selector.ctx, @constCast(self).jobArena());
+    fn current(self: *const Host) CoreHooks.Current {
+        if (self.core.get_selection) |get| return get(self.core.ctx, @constCast(self).jobArena());
         return .{ .model = "", .level = models.default_level, .reasons = false };
     }
 
@@ -1728,7 +1784,7 @@ pub const Host = struct {
 
     fn closeDialogOnActor(self: *Host, state: State, id: u32) void {
         if (self.awaitedBy(id) != null) return;
-        if (self.dialoger) |dialoger| dialoger.close(dialoger.ctx, id);
+        if (self.core.close_dialog) |close| close(self.core.ctx, id);
         self.finishDialog(state, id, null, false);
     }
 
@@ -1783,7 +1839,7 @@ pub const Host = struct {
 
     /// Closes dialog `id` and ends its hook's wait. Runs outside the VM.
     fn dropWait(self: *Host, id: u32) void {
-        if (self.dialoger) |dialoger| dialoger.close(dialoger.ctx, id);
+        if (self.core.close_dialog) |close| close(self.core.ctx, id);
         self.removeDialog(id);
         self.waits_lock.lockUncancelable(self.io);
         defer self.waits_lock.unlock(self.io);
@@ -1839,7 +1895,7 @@ pub const Host = struct {
         defer {
             if (run.wait) |id| self.dropWait(id);
             if (run.pending_dialog) |id| if (self.awaitedBy(id) == null) {
-                if (self.dialoger) |dialoger| dialoger.close(dialoger.ctx, id);
+                if (self.core.close_dialog) |close| close(self.core.ctx, id);
                 self.removeDialog(id);
             };
         }
@@ -2425,7 +2481,7 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     else
         @intCast(@divTrunc(Io.Clock.real.now(host.io).nanoseconds, std.time.ns_per_ms));
     pushNow(state, now_ms);
-    var current: ?Host.Selector.Current = null;
+    var current: ?Host.CoreHooks.Current = null;
     const cwd = run.cwd orelse cwd: {
         current = host.current();
         break :cwd if (current.?.cwd.len > 0) current.?.cwd else host.cwd;
@@ -2434,8 +2490,8 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     const session = run.session orelse "";
     if (session.len > 0) setString(state, "session", session);
     const agent_id = run.agent_id orelse session;
-    const title = if (host.selector) |selector|
-        if (selector.title) |get_title| get_title(selector.ctx, @constCast(host).jobArena(), agent_id) else ""
+    const title = if (host.core.title) |get_title|
+        get_title(host.core.ctx, @constCast(host).jobArena(), agent_id)
     else
         "";
     setString(state, "title", title);
@@ -2487,21 +2543,21 @@ fn ctxInterrupt(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
     const agent = lua.string(state, c.lua_upvalueindex(2)).?;
-    const cause: Host.Interrupter.Cause = switch (c.lua_type(state, 1)) {
+    const cause: Core.InterruptCause = switch (c.lua_type(state, 1)) {
         c.LUA_TNIL, c.LUA_TNONE => .{ .stop = null },
         c.LUA_TTABLE => parseInterruptCause(state, host.jobArena()),
         else => lua.raise(state, "ctx.interrupt: options must be a table or nil", .{}),
     };
-    const interrupter = host.interrupter orelse {
+    const interrupt = host.core.interrupt orelse {
         c.lua_pushboolean(state, 0);
         return 1;
     };
-    const ok = interrupter.interrupt(interrupter.ctx, agent, &cause);
+    const ok = interrupt(host.core.ctx, agent, &cause);
     c.lua_pushboolean(state, if (ok) 1 else 0);
     return 1;
 }
 
-fn parseInterruptCause(state: State, arena: Allocator) Host.Interrupter.Cause {
+fn parseInterruptCause(state: State, arena: Allocator) Core.InterruptCause {
     var count: u8 = 0;
     var reason: ?[]const u8 = null;
     var prompt: ?[]const u8 = null;
@@ -2565,9 +2621,8 @@ fn ctxSet(state_or_null: ?State) callconv(.c) c_int {
             c.LUA_TSTRING => lua.string(state, 2).?,
             else => lua.raise(state, "ctx.set: title must be a string or nil", .{}),
         };
-        const selector = host.selector orelse return 0;
-        const set_title = selector.set_title orelse return 0;
-        set_title(selector.ctx, agent, text) catch |err| switch (err) {
+        const set_title = host.core.set_title orelse return 0;
+        set_title(host.core.ctx, agent, text) catch |err| switch (err) {
             error.UnknownAgent => return 0,
             error.OutOfMemory => outOfMemory(state),
         };
@@ -2584,8 +2639,8 @@ fn ctxSet(state_or_null: ?State) callconv(.c) c_int {
     } else {
         lua.raise(state, "ctx.set: unknown key {s}; expected title, model, or thinking", .{key});
     }
-    const selector = host.selector orelse lua.raise(state, "ctx.set: no session runs", .{});
-    selector.set(selector.ctx, agent, model, level) catch |err| {
+    const set_selection = host.core.set_selection orelse lua.raise(state, "ctx.set: no session runs", .{});
+    set_selection(host.core.ctx, agent, model, level) catch |err| {
         const name = model orelse "";
         switch (err) {
             error.UnknownAgent => lua.raise(state, "ctx.set: the agent does not run any more", .{}),
@@ -2720,7 +2775,7 @@ fn modelChat(state_or_null: ?State) callconv(.c) c_int {
     }
     c.lua_pop(state, 1);
 
-    const model_host = host.model orelse {
+    const chat_fn = host.core.chat orelse {
         c.lua_pushnil(state);
         lua.pushString(state, "no session runs");
         return 2;
@@ -2728,7 +2783,8 @@ fn modelChat(state_or_null: ?State) callconv(.c) c_int {
 
     const run = arena.create(ModelChatRun) catch outOfMemory(state);
     run.* = .{
-        .model = model_host,
+        .ctx = host.core.ctx,
+        .chat = chat_fn,
         .arena = arena,
         .req = .{
             .model = model_name,
@@ -2745,7 +2801,7 @@ fn modelChat(state_or_null: ?State) callconv(.c) c_int {
     if (host.lua_actor.canWait(state)) {
         return host.lua_actor.wait(state, &run.wait, finishedModelChat, @intCast(@intFromPtr(run)));
     }
-    run.outcome = model_host.chat(model_host.ctx, arena, run.req);
+    run.outcome = chat_fn(host.core.ctx, arena, run.req);
     return run.push(state);
 }
 
@@ -2755,7 +2811,8 @@ fn finishedModelChat(state: ?State, _: c_int, context: c.lua_KContext) callconv(
 }
 
 const ModelChatRun = struct {
-    model: Host.Model,
+    ctx: *anyopaque,
+    chat: *const fn (ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome,
     arena: Allocator,
     req: provider.ChatRequest,
     outcome: provider.ChatOutcome = undefined,
@@ -2763,7 +2820,7 @@ const ModelChatRun = struct {
 
     fn run(ctx: *anyopaque, _: Io) void {
         const self: *ModelChatRun = @ptrCast(@alignCast(ctx));
-        self.outcome = self.model.chat(self.model.ctx, self.arena, self.req);
+        self.outcome = self.chat(self.ctx, self.arena, self.req);
     }
 
     fn push(self: *const ModelChatRun, state: State) c_int {
@@ -2829,7 +2886,7 @@ fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
         return 1;
     }
     const agent = lua.string(state, c.lua_upvalueindex(2)).?;
-    const reader = host.history orelse {
+    const read_history = host.core.read_history orelse {
         c.lua_pushnil(state);
         return 1;
     };
@@ -2843,7 +2900,7 @@ fn ctxHistory(state_or_null: ?State) callconv(.c) c_int {
         null;
 
     const arena = host.jobArena();
-    const branch = (reader.read(reader.ctx, arena, agent, at_id, opts.context) catch |err| switch (err) {
+    const branch = (read_history(host.core.ctx, arena, agent, at_id, opts.context) catch |err| switch (err) {
         error.OutOfMemory => outOfMemory(state),
         error.ReadFailed => lua.raise(state, "ctx.history: cannot read session history", .{}),
     }) orelse {
@@ -3711,7 +3768,7 @@ fn usage(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     var status: ui_status.Status = .{ .model = "", .cwd = "" };
-    if (host.reporter) |reporter| reporter.fill(reporter.ctx, host.jobArena(), &status) catch outOfMemory(state);
+    if (host.core.fill_usage) |fill| fill(host.core.ctx, host.jobArena(), &status) catch outOfMemory(state);
     pushUsage(state, status);
     return 1;
 }
@@ -3871,7 +3928,7 @@ fn pushHint(state: State, hint: ui_status.Hint) void {
 /// `trigger`.
 fn pushActions(state: State, host: *Host) void {
     const arena = host.jobArena();
-    const hints = if (host.actor) |actor| actor.list(actor.ctx, arena) catch outOfMemory(state) else &.{};
+    const hints = if (host.core.list_actions) |list| list(host.core.ctx, arena) catch outOfMemory(state) else &.{};
     c.lua_createtable(state, 0, @intCast(hints.len));
     for (hints) |hint| {
         const top = c.lua_gettop(state);
@@ -3902,7 +3959,7 @@ fn triggerAction(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
     const name = lua.string(state, c.lua_upvalueindex(2)).?;
-    const ran = if (host.actor) |actor| actor.trigger(actor.ctx, name) else false;
+    const ran = if (host.core.trigger_action) |trigger| trigger(host.core.ctx, name) else false;
     c.lua_pushboolean(state, @intFromBool(ran));
     return 1;
 }
@@ -3964,7 +4021,7 @@ fn dialogClose(state_or_null: ?State) callconv(.c) c_int {
     const id = handleId(state, 1);
     _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_dialogs);
     if (c.lua_rawgeti(state, -1, id) != c.LUA_TTABLE) return 0;
-    if (host.dialoger) |dialoger| dialoger.close(dialoger.ctx, id);
+    if (host.core.close_dialog) |close| close(host.core.ctx, id);
     const delivering = if (host.job()) |work| work.delivering else null;
     if (delivering != id) {
         host.finishDialog(state, id, null, false);
@@ -4057,8 +4114,8 @@ fn openDialog(state: State, body: dialogs.Body, fn_index: c_int, items_index: ?c
         const name = if (kind == .input) "ask" else @tagName(kind);
         lua.raise(state, "jig.ui.{s}: the last argument must be a function", .{name});
     }
-    const id: u32 = if (host.dialoger) |dialoger|
-        dialoger.open(dialoger.ctx, .{ .id = 0, .body = body }, host.dialogHandler()) catch outOfMemory(state)
+    const id: u32 = if (host.core.open_dialog) |open|
+        open(host.core.ctx, .{ .id = 0, .body = body }, host.dialogHandler()) catch outOfMemory(state)
     else
         0;
 
@@ -5618,7 +5675,6 @@ fn jsonArray(state_or_null: ?State) callconv(.c) c_int {
 
 const testing = std.testing;
 const helpers = @import("testing.zig");
-const Core = @import("agent/core.zig").Core;
 
 /// A host with a registry builder. Do not move it after `init`.
 pub const TestHost = struct {
@@ -7500,11 +7556,16 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
 
         const Self = @This();
 
-        fn get(_: *anyopaque, _: Allocator) Host.Selector.Current {
+        fn get(_: *anyopaque, _: Allocator) Host.CoreHooks.Current {
             return .{ .model = "cloud/big", .level = .medium };
         }
 
-        fn set(ctx: *anyopaque, agent: []const u8, model: ?[]const u8, level: ?models.Level) Host.Selector.Error!void {
+        fn set(
+            ctx: *anyopaque,
+            agent: []const u8,
+            model: ?[]const u8,
+            level: ?models.Level,
+        ) Host.CoreHooks.SelectionError!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             if (model) |name| if (std.mem.eql(u8, name, "nope")) return error.UnknownModel;
             self.agent.clearRetainingCapacity();
@@ -7521,7 +7582,7 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
             return self.title.items;
         }
 
-        fn setTitle(ctx: *anyopaque, agent: []const u8, text: []const u8) Host.Selector.TitleError!void {
+        fn setTitle(ctx: *anyopaque, agent: []const u8, text: []const u8) Host.CoreHooks.TitleError!void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             if (std.mem.eql(u8, agent, "ended")) return error.UnknownAgent;
             self.title_agent.clearRetainingCapacity();
@@ -7535,10 +7596,10 @@ test "ctx.set updates title, model, and thinking for the agent and ctx.title rea
     defer chooser.model.deinit(testing.allocator);
     defer chooser.title.deinit(testing.allocator);
     defer chooser.title_agent.deinit(testing.allocator);
-    t.host.selector = .{
+    t.host.core = .{
         .ctx = &chooser,
-        .get = Chooser.get,
-        .set = Chooser.set,
+        .get_selection = Chooser.get,
+        .set_selection = Chooser.set,
         .title = Chooser.getTitle,
         .set_title = Chooser.setTitle,
     };
@@ -8397,7 +8458,7 @@ test "jig.usage reports session and per-model metrics and zeros before core runs
     );
 
     var fixed: FixedUsage = .{};
-    t.host.reporter = .{ .ctx = &fixed, .fill = FixedUsage.fill };
+    t.host.core = .{ .ctx = &fixed, .fill_usage = FixedUsage.fill };
     try t.loadClean("assert(jig.usage().input == 0 and jig.usage().context == nil)");
     fixed.status.usage = .{ .input = 20, .output = 400, .cache_read = 75, .cache_write = 5 };
     fixed.status.cost = .{ .usd = 0.5, .unpriced = 1 };
@@ -8430,13 +8491,13 @@ test "callbacks receive context with time, cwd, session and model" {
     defer t.deinit();
     t.host.cwd = "/start";
     const Chooser = struct {
-        fn get(_: *anyopaque, _: Allocator) Host.Selector.Current {
+        fn get(_: *anyopaque, _: Allocator) Host.CoreHooks.Current {
             return .{ .model = "cloud/big", .level = .high, .reasons = true };
         }
-        fn set(_: *anyopaque, _: []const u8, _: ?[]const u8, _: ?models.Level) Host.Selector.Error!void {}
+        fn set(_: *anyopaque, _: []const u8, _: ?[]const u8, _: ?models.Level) Host.CoreHooks.SelectionError!void {}
     };
     var chooser: u8 = 0;
-    t.host.selector = .{ .ctx = &chooser, .get = Chooser.get, .set = Chooser.set };
+    t.host.core = .{ .ctx = &chooser, .get_selection = Chooser.get, .set_selection = Chooser.set };
     try t.loadClean(
         \\seen = {}
         \\local function see(name, ctx)
@@ -8485,14 +8546,14 @@ test "ctx.fs and ctx.exec start at ctx.cwd while jig.fs starts at the core's dir
     const Root = struct {
         const Self = @This();
         cwd: []const u8,
-        fn get(ctx: *anyopaque, _: Allocator) Host.Selector.Current {
+        fn get(ctx: *anyopaque, _: Allocator) Host.CoreHooks.Current {
             const self: *Self = @ptrCast(@alignCast(ctx));
             return .{ .model = "", .level = .high, .reasons = false, .cwd = self.cwd };
         }
-        fn set(_: *anyopaque, _: []const u8, _: ?[]const u8, _: ?models.Level) Host.Selector.Error!void {}
+        fn set(_: *anyopaque, _: []const u8, _: ?[]const u8, _: ?models.Level) Host.CoreHooks.SelectionError!void {}
     };
     var root: Root = .{ .cwd = try Io.Dir.path.join(arena, &.{ t.dir.root, "root" }) };
-    t.host.selector = .{ .ctx = &root, .get = Root.get, .set = Root.set };
+    t.host.core = .{ .ctx = &root, .get_selection = Root.get, .set_selection = Root.set };
     try t.loadClean(
         \\for _, name in ipairs({ "agent", "root" }) do
         \\  assert(jig.fs.mkdir(name))
@@ -8771,8 +8832,8 @@ const FakeActor = struct {
     hints: []const ui_status.Hint = &.{},
     triggered: std.ArrayList(u8) = .empty,
 
-    fn actor(self: *FakeActor) Host.Actor {
-        return .{ .ctx = self, .list = list, .trigger = trigger };
+    fn coreHooks(self: *FakeActor) Host.CoreHooks {
+        return .{ .ctx = self, .list_actions = list, .trigger_action = trigger };
     }
 
     fn list(ctx: *anyopaque, arena: Allocator) Allocator.Error![]const ui_status.Hint {
@@ -8915,7 +8976,7 @@ test "jig.actions lists active actions and runs them via trigger" {
         .{ .name = "mine.go", .label = "go" },
     } };
     defer fake.triggered.deinit(testing.allocator);
-    t.host.actor = fake.actor();
+    t.host.core = fake.coreHooks();
     try t.loadClean(
         \\local a = jig.actions
         \\assert(a.bash.background.label == "run in background")
@@ -9000,8 +9061,8 @@ const FakeDialoger = struct {
     opened: std.ArrayList(dialogs.Dialog) = .empty,
     closed: std.ArrayList(u32) = .empty,
 
-    fn dialoger(self: *FakeDialoger) Host.Dialoger {
-        return .{ .ctx = self, .open = open, .close = close };
+    fn coreHooks(self: *FakeDialoger) Host.CoreHooks {
+        return .{ .ctx = self, .open_dialog = open, .close_dialog = close };
     }
 
     fn open(ctx: *anyopaque, dialog: dialogs.Dialog, _: dialogs.Handler) Allocator.Error!u32 {
@@ -9060,7 +9121,7 @@ test "a dialog function waits for a command while other Lua code runs" {
     defer t.deinit();
     var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.dialoger = fake.dialoger();
+    t.host.core = fake.coreHooks();
     var gate: CommandGate = undefined;
     try gate.init(&t);
     defer gate.deinit();
@@ -9081,7 +9142,7 @@ test "dialogs preserve non-UTF-8 text and item values" {
     defer t.deinit();
     var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.dialoger = fake.dialoger();
+    t.host.core = fake.coreHooks();
 
     try t.loadClean(
         \\jig.ui.select(
@@ -9110,7 +9171,7 @@ test "a dialog that jig cannot read is an error that says why" {
     defer t.deinit();
     var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.dialoger = fake.dialoger();
+    t.host.core = fake.coreHooks();
     const wrong = [_]struct { []const u8, []const u8 }{
         .{ "jig.ui.select({ true })", "jig.ui.select: item 1 must be a string or a table with label" },
         .{ "jig.ui.confirm(true)", "jig.ui.confirm: a text must be a string, a span or a list of spans" },
@@ -9140,7 +9201,7 @@ test "the dialogs answer through their function once" {
     defer t.deinit();
     var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.dialoger = fake.dialoger();
+    t.host.core = fake.coreHooks();
 
     try t.loadClean(
         \\answers = { count = 0 }
@@ -9195,7 +9256,7 @@ test "the dialogs of jig send their semantic shape to the UI" {
     defer t.deinit();
     var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.dialoger = fake.dialoger();
+    t.host.core = fake.coreHooks();
 
     try t.loadClean(
         \\local yes = function() end
@@ -9225,7 +9286,7 @@ test "tool_call hook returning a dialog awaits and applies its answer" {
     defer t.deinit();
     var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.dialoger = fake.dialoger();
+    t.host.core = fake.coreHooks();
     try t.loadClean(
         \\jig.on("tool_call", function(_, call)
         \\  return jig.ui.confirm("Run " .. call.name .. "?", function(_, yes)
@@ -9267,7 +9328,7 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
     defer t.deinit();
     var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.dialoger = fake.dialoger();
+    t.host.core = fake.coreHooks();
     try t.loadClean(
         \\ran, answered = 0, 0
         \\jig.tool { name = "act", execute = function() ran = ran + 1 return "acted" end }
@@ -9348,7 +9409,7 @@ test "only a stop of the calling agent ends the wait of a tool_call hook for its
     defer t.deinit();
     var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.dialoger = fake.dialoger();
+    t.host.core = fake.coreHooks();
     var root: Latch = .{};
     t.host.abort = &root;
     try t.loadClean(
@@ -9398,7 +9459,7 @@ test "a tool_call hook that returns a dialog that already ended blocks the call"
     try testing.expectEqualStrings("the dialog ended without an answer", t.call("act", "{}").text);
     var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.dialoger = fake.dialoger();
+    t.host.core = fake.coreHooks();
     try testing.expectEqualStrings("the dialog ended without an answer", t.call("act", "{\"close\":true}").text);
     try t.loadClean("assert(not ran)");
 }
@@ -9409,7 +9470,7 @@ test "a dialog that a hook cannot wait for is closed and blocks the call" {
     defer t.deinit();
     var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.dialoger = fake.dialoger();
+    t.host.core = fake.coreHooks();
     try t.loadClean(
         \\ran = false
         \\jig.tool { name = "act", execute = function() ran = true return "acted" end }
@@ -9477,7 +9538,7 @@ test "a tool_call hook that catches the interrupt stops before its dialog" {
     defer t.deinit();
     var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.dialoger = fake.dialoger();
+    t.host.core = fake.coreHooks();
     t.host.abort = &t.dir.abort;
     try t.loadClean(
         \\ran = false
@@ -9716,7 +9777,7 @@ test "jig.model.chat validates args, returns reply or nil+err, and yields for ot
     };
 
     var fake: FakeModel = .{};
-    t.host.model = .{ .ctx = &fake, .chat = FakeModel.chat };
+    t.host.core = .{ .ctx = &fake, .chat = FakeModel.chat };
 
     // Run tool in a concurrent task so we can verify another hook runs while chat is yielded.
     const CallRunner = struct {
@@ -9944,7 +10005,7 @@ test "sandbox command function can return a dialog with or without rules and clo
     defer t.deinit();
     var fake: FakeDialoger = .{};
     defer fake.deinit();
-    t.host.dialoger = fake.dialoger();
+    t.host.core = fake.coreHooks();
     const arena = t.dir.arena();
 
     try t.loadClean(
@@ -10101,7 +10162,7 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
             agent: []const u8,
             at: ?u32,
             context: bool,
-        ) Host.History.Error!?[]const Journal.Snapshot {
+        ) Host.CoreHooks.HistoryError!?[]const Journal.Snapshot {
             const self: *Self = @ptrCast(@alignCast(ctx));
             if (!std.mem.eql(u8, agent, "s1")) return null;
             self.last_at = at;
@@ -10133,7 +10194,7 @@ test "ctx.history filters by kind and tool, slices by position or id, omits imag
         .{ .id = 9, .body = .{ .event = .{ .source = "agent", .text = "done" } } },
     };
     var source: Source = .{ .entries = &entries };
-    t.host.history = .{ .ctx = &source, .read = Source.read };
+    t.host.core = .{ .ctx = &source, .read_history = Source.read };
 
     try t.loadClean(
         \\outside = "unset"
@@ -10272,21 +10333,9 @@ test "ctx.history sees prompt in run_start, pre-compaction entries, and subagent
     defer core.deinit();
     kinds.spawner = core.spawner();
 
-    const Reader = struct {
-        fn read(
-            ctx: *anyopaque,
-            arena: Allocator,
-            agent: []const u8,
-            at: ?u32,
-            context: bool,
-        ) Host.History.Error!?[]const Journal.Snapshot {
-            const c_ptr: *Core = @ptrCast(@alignCast(ctx));
-            return c_ptr.readHistory(arena, agent, at, context);
-        }
-    };
     t.host.sink = core.notifier();
     t.host.abort = &core.root.abort;
-    t.host.history = .{ .ctx = core, .read = Reader.read };
+    t.host.core = .from(core);
     try core.start();
     const link = try core.connect(log.sink(), null);
     defer link.close();
@@ -10397,21 +10446,9 @@ test "turn_start event.events appends ephemeral events to one request without en
         .journal = journal,
     });
     defer core.deinit();
-    const Reader = struct {
-        fn read(
-            ctx: *anyopaque,
-            arena: Allocator,
-            agent: []const u8,
-            at: ?u32,
-            context: bool,
-        ) Host.History.Error!?[]const Journal.Snapshot {
-            const c_ptr: *Core = @ptrCast(@alignCast(ctx));
-            return c_ptr.readHistory(arena, agent, at, context);
-        }
-    };
     t.host.sink = core.notifier();
     t.host.abort = &core.root.abort;
-    t.host.history = .{ .ctx = core, .read = Reader.read };
+    t.host.core = .from(core);
     try core.start();
     const link = try core.connect(log.sink(), null);
     defer link.close();
@@ -10456,19 +10493,6 @@ test "turn_start event.events appends ephemeral events to one request without en
 }
 
 test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, text reset, subagents, and toggle" {
-    const Reader = struct {
-        fn read(
-            ctx: *anyopaque,
-            arena: Allocator,
-            agent: []const u8,
-            at: ?u32,
-            context: bool,
-        ) Host.History.Error!?[]const Journal.Snapshot {
-            const c_ptr: *Core = @ptrCast(@alignCast(ctx));
-            return c_ptr.readHistory(arena, agent, at, context);
-        }
-    };
-
     const hasProgress = struct {
         fn check(messages: []const provider.Message) bool {
             for (messages) |msg| switch (msg) {
@@ -10524,7 +10548,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         defer core.deinit();
         t.host.sink = core.notifier();
         t.host.abort = &core.root.abort;
-        t.host.history = .{ .ctx = core, .read = Reader.read };
+        t.host.core = .from(core);
         try core.start();
         const link = try core.connect(log.sink(), null);
         defer link.close();
@@ -10608,7 +10632,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         defer core.deinit();
         t.host.sink = core.notifier();
         t.host.abort = &core.root.abort;
-        t.host.history = .{ .ctx = core, .read = Reader.read };
+        t.host.core = .from(core);
         try core.start();
         const link = try core.connect(log.sink(), null);
         defer link.close();
@@ -10694,7 +10718,7 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
         kinds.spawner = core.spawner();
         t.host.sink = core.notifier();
         t.host.abort = &core.root.abort;
-        t.host.history = .{ .ctx = core, .read = Reader.read };
+        t.host.core = .from(core);
         try core.start();
         const link = try core.connect(log.sink(), null);
         defer link.close();
@@ -10728,55 +10752,6 @@ test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, 
 }
 
 test "examples/hooks/auto-title.lua titles on first prompt, trims output, respects existing title, and ignores errors" {
-    const Glue = struct {
-        fn read(
-            ctx: *anyopaque,
-            arena: Allocator,
-            agent: []const u8,
-            at: ?u32,
-            context: bool,
-        ) Host.History.Error!?[]const Journal.Snapshot {
-            const core: *Core = @ptrCast(@alignCast(ctx));
-            return core.readHistory(arena, agent, at, context);
-        }
-
-        fn current(ctx: *anyopaque, arena: Allocator) Host.Selector.Current {
-            const core: *Core = @ptrCast(@alignCast(ctx));
-            const selected = core.current();
-            return .{
-                .model = selected.model,
-                .level = selected.level,
-                .reasons = selected.reasons,
-                .cwd = core.rootCwd(arena) catch "",
-            };
-        }
-
-        fn choose(
-            ctx: *anyopaque,
-            agent: []const u8,
-            model: ?[]const u8,
-            level: ?models.Level,
-        ) Host.Selector.Error!void {
-            const core: *Core = @ptrCast(@alignCast(ctx));
-            return core.choose(agent, model, level);
-        }
-
-        fn getTitle(ctx: *anyopaque, arena: Allocator, agent: []const u8) []const u8 {
-            const core: *Core = @ptrCast(@alignCast(ctx));
-            return (core.titleOf(agent, arena) catch null) orelse "";
-        }
-
-        fn setTitle(ctx: *anyopaque, agent: []const u8, text: []const u8) Host.Selector.TitleError!void {
-            const core: *Core = @ptrCast(@alignCast(ctx));
-            return core.setTitle(agent, text);
-        }
-
-        fn chat(ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
-            const core: *Core = @ptrCast(@alignCast(ctx));
-            return core.chat(arena, req);
-        }
-    };
-
     const runCase = struct {
         fn run(
             initial_title: []const u8,
@@ -10819,15 +10794,7 @@ test "examples/hooks/auto-title.lua titles on first prompt, trims output, respec
             defer core.deinit();
             t.host.sink = core.notifier();
             t.host.abort = &core.root.abort;
-            t.host.history = .{ .ctx = core, .read = Glue.read };
-            t.host.selector = .{
-                .ctx = core,
-                .get = Glue.current,
-                .set = Glue.choose,
-                .title = Glue.getTitle,
-                .set_title = Glue.setTitle,
-            };
-            t.host.model = .{ .ctx = core, .chat = Glue.chat };
+            t.host.core = .from(core);
             try core.start();
             const link = try core.connect(log.sink(), null);
             defer link.close();
@@ -10899,7 +10866,7 @@ test "ctx.interrupt parses stop, reason, prompt, and event causes and rejects in
 
         const Self = @This();
 
-        fn interrupt(raw: *anyopaque, agent: []const u8, cause: *const Host.Interrupter.Cause) bool {
+        fn interrupt(raw: *anyopaque, agent: []const u8, cause: *const Core.InterruptCause) bool {
             const self: *Self = @ptrCast(@alignCast(raw));
             const a = self.arena.allocator();
             self.agent = a.dupe(u8, agent) catch "";
@@ -10928,7 +10895,7 @@ test "ctx.interrupt parses stop, reason, prompt, and event causes and rejects in
     var th: TestHost = undefined;
     try th.init(.{});
     defer th.deinit();
-    th.host.interrupter = .{ .ctx = &cap, .interrupt = Capture.interrupt };
+    th.host.core = .{ .ctx = &cap, .interrupt = Capture.interrupt };
 
     try th.loadClean(
         \\jig.tool({

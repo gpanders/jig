@@ -7,12 +7,9 @@ const Connection = @import("agent/connection.zig").Connection;
 const actions = @import("ui/actions.zig");
 const ui_options = @import("ui/options.zig");
 const ui_status = @import("ui/status.zig");
-const dialogs = @import("ui/dialog.zig");
 const Child = @import("child.zig").Child;
 const noSigpipe = @import("child.zig").noSigpipe;
 const Message = @import("provider.zig").Message;
-const ChatRequest = @import("provider.zig").ChatRequest;
-const ChatOutcome = @import("provider.zig").ChatOutcome;
 const helpers = @import("testing.zig");
 const auth = @import("auth.zig");
 const compaction = @import("compaction.zig");
@@ -481,17 +478,6 @@ fn credentialsFor(
     return .{ .credentials = credentials, .notice = notice };
 }
 
-fn currentOf(ctx: *anyopaque, arena: std.mem.Allocator) extension.Host.Selector.Current {
-    const core: *Core = @ptrCast(@alignCast(ctx));
-    const selected = core.current();
-    return .{
-        .model = selected.model,
-        .level = selected.level,
-        .reasons = selected.reasons,
-        .cwd = core.rootCwd(arena) catch "",
-    };
-}
-
 const SessionEnv = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
@@ -620,80 +606,9 @@ const SessionEnv = struct {
     }
 };
 
-fn openDialogOf(ctx: *anyopaque, dialog: dialogs.Dialog, handler: dialogs.Handler) std.mem.Allocator.Error!u32 {
-    const core: *Core = @ptrCast(@alignCast(ctx));
-    return core.openDialog(dialog, handler);
-}
-
-fn closeDialogOf(ctx: *anyopaque, id: u32) void {
-    const core: *Core = @ptrCast(@alignCast(ctx));
-    core.closeDialog(id);
-}
-
 fn confirmFor(ctx: *anyopaque, question: []const u8, ends: []const *const Latch) bool {
     const core: *Core = @ptrCast(@alignCast(ctx));
     return core.confirm(question, ends);
-}
-
-fn actionsOf(ctx: *anyopaque, arena: std.mem.Allocator) std.mem.Allocator.Error![]const ui_status.Hint {
-    const core: *Core = @ptrCast(@alignCast(ctx));
-    return core.actionList(arena);
-}
-
-fn triggerFor(ctx: *anyopaque, name: []const u8) bool {
-    const core: *Core = @ptrCast(@alignCast(ctx));
-    return core.trigger(name);
-}
-
-fn interruptFor(ctx: *anyopaque, agent: []const u8, cause: *const extension.Host.Interrupter.Cause) bool {
-    const core: *Core = @ptrCast(@alignCast(ctx));
-    const core_cause: Core.InterruptCause = switch (cause.*) {
-        .stop => |reason| .{ .stop = reason },
-        .prompt => |text| .{ .prompt = text },
-        .event => |ev| .{ .event = .{ .source = ev.source, .text = ev.text } },
-    };
-    return core.interruptAgent(agent, &core_cause);
-}
-
-fn fillUsage(ctx: *anyopaque, arena: std.mem.Allocator, status: *ui_status.Status) std.mem.Allocator.Error!void {
-    const core: *Core = @ptrCast(@alignCast(ctx));
-    return core.fillUsage(arena, status);
-}
-
-fn chooseFor(
-    ctx: *anyopaque,
-    agent: []const u8,
-    model: ?[]const u8,
-    level: ?models.Level,
-) extension.Host.Selector.Error!void {
-    const core: *Core = @ptrCast(@alignCast(ctx));
-    return core.choose(agent, model, level);
-}
-
-fn titleOf(ctx: *anyopaque, arena: std.mem.Allocator, agent: []const u8) []const u8 {
-    const core: *Core = @ptrCast(@alignCast(ctx));
-    return (core.titleOf(agent, arena) catch null) orelse "";
-}
-
-fn setTitleFor(ctx: *anyopaque, agent: []const u8, text: []const u8) extension.Host.Selector.TitleError!void {
-    const core: *Core = @ptrCast(@alignCast(ctx));
-    return core.setTitle(agent, text);
-}
-
-fn chatWith(ctx: *anyopaque, arena: std.mem.Allocator, req: ChatRequest) ChatOutcome {
-    const core: *Core = @ptrCast(@alignCast(ctx));
-    return core.chat(arena, req);
-}
-
-fn historyOf(
-    ctx: *anyopaque,
-    arena: std.mem.Allocator,
-    agent: []const u8,
-    at: ?u32,
-    as_context: bool,
-) extension.Host.History.Error!?[]const Journal.Snapshot {
-    const core: *Core = @ptrCast(@alignCast(ctx));
-    return core.readHistory(arena, agent, at, as_context);
 }
 
 fn isFake(name: []const u8) bool {
@@ -2199,14 +2114,8 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     defer if (options.host) |host| {
         host.sink = null;
         host.abort = null;
-        host.selector = null;
-        host.model = null;
-        host.history = null;
+        host.core = .{};
         host.jobs = null;
-        host.reporter = null;
-        host.actor = null;
-        host.interrupter = null;
-        host.dialoger = null;
     };
     if (policies) |found| found.asker = .{ .ctx = core, .ask = confirmFor };
     defer if (policies) |found| {
@@ -2215,20 +2124,8 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     if (options.host) |host| {
         host.sink = core.notifier();
         host.abort = &core.root.abort;
-        host.selector = .{
-            .ctx = core,
-            .get = currentOf,
-            .set = chooseFor,
-            .title = titleOf,
-            .set_title = setTitleFor,
-        };
-        host.model = .{ .ctx = core, .chat = chatWith };
-        host.history = .{ .ctx = core, .read = historyOf };
+        host.core = .from(core);
         host.jobs = &jobs;
-        host.reporter = .{ .ctx = core, .fill = fillUsage };
-        host.actor = .{ .ctx = core, .list = actionsOf, .trigger = triggerFor };
-        host.interrupter = .{ .ctx = core, .interrupt = interruptFor };
-        host.dialoger = .{ .ctx = core, .open = openDialogOf, .close = closeDialogOf };
     }
 
     var in_buffer: [4096]u8 = undefined;
