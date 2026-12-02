@@ -157,6 +157,11 @@ const tui_actions = [_]TuiActionSpec{
     .{ .name = "delete_forward", .hint = "Delete char" },
     .{ .name = "page_up", .keys = &.{"pageup"}, .hint = "Page up" },
     .{ .name = "page_down", .keys = &.{"pagedown"}, .hint = "Page down" },
+    .{
+        .name = "scroll_bottom",
+        .label = "Jump to bottom",
+        .description = "Scroll to the end of the transcript and follow new output",
+    },
     .{ .name = "new_session", .label = "New session", .description = "Start a fresh conversation" },
     .{ .name = "resume_session", .label = "Resume session", .description = "Switch to a saved session" },
     .{ .name = "rename_session", .label = "Rename session", .description = "Set or clear the session title" },
@@ -1312,6 +1317,7 @@ pub const Tui = struct {
                             );
                         }
                         self.transcript.apply(update);
+                        if (!self.replaying) self.view.noteOutput();
                     },
                     // The replay that follows fills the transcript again.
                     .resync => {
@@ -1333,6 +1339,7 @@ pub const Tui = struct {
                             at -= 1;
                             if (items[at] == .tool and items[at].tool.id.ptr == id) break self.view.inserted(at);
                         }
+                        if (!self.replaying) self.view.noteOutput();
                     },
                     .reply_start => self.transcript.apply(update),
                     .text_delta,
@@ -1346,6 +1353,9 @@ pub const Tui = struct {
                     => {
                         self.view.last = null;
                         self.transcript.apply(update);
+                        if (!self.replaying and tag != .stream_discard and tag != .tool_start) {
+                            self.view.noteOutput();
+                        }
                     },
                 }
                 switch (tag) {
@@ -1555,6 +1565,7 @@ pub const Tui = struct {
         self.view.last = null;
         self.view.memo.reset();
         self.view.unselect();
+        self.view.unseen_below = false;
         self.transcript.clear();
         if (self.usage) |old| {
             old.deinit(self.gpa);
@@ -2262,7 +2273,14 @@ pub const Tui = struct {
         }
         self.ctx.phase = .at_target;
         try target.widget.handleEvent(&self.ctx, .{ .mouse = localTo(mouse, target) });
-        if (self.ctx.consume_event) return self.runCommands();
+        if (self.ctx.consume_event) {
+            try self.runCommands();
+            if (self.hasActiveMode("transcript") and self.view.focus == null) {
+                self.popModeNamed("transcript");
+                try self.showChrome();
+            }
+            return;
+        }
         self.ctx.phase = .bubbling;
         while (hits.pop()) |hit| {
             try hit.widget.handleEvent(&self.ctx, .{ .mouse = localTo(mouse, hit) });
@@ -3561,6 +3579,7 @@ pub const Tui = struct {
             quit,
             page_up,
             page_down,
+            scroll_bottom,
             cycle_tools,
             cycle_thinking,
             set_view,
@@ -3598,7 +3617,15 @@ pub const Tui = struct {
         // Modal dialogs block global bindings except terminal job control and
         // read-only transcript inspection needed while answering a dialog.
         if (!self.dialogs.isEmpty()) switch (action) {
-            .@"suspend", .page_up, .page_down, .cycle_tools, .cycle_thinking, .set_view, .toggle_timestamps => {},
+            .@"suspend",
+            .page_up,
+            .page_down,
+            .scroll_bottom,
+            .cycle_tools,
+            .cycle_thinking,
+            .set_view,
+            .toggle_timestamps,
+            => {},
             else => return .passed,
         };
         switch (action) {
@@ -3653,6 +3680,10 @@ pub const Tui = struct {
             .@"suspend" => return .@"suspend",
             .page_up => self.view.pageUp(),
             .page_down => self.view.pageDown(),
+            .scroll_bottom => {
+                if (self.hasActiveMode("transcript")) self.popModeNamed("transcript");
+                self.view.toBottom();
+            },
             .copy_to_prompt => {
                 if (self.view.selection == null) return .passed;
                 const how = copyOf(self.gpa, args) catch |err| {
@@ -6655,6 +6686,90 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
         try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), step[1]));
         try testing.expectEqual(step[2], tool.scroll);
     }
+}
+
+test "clicking not-tailing pill and tui:scroll_bottom jump back to live tailing" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    for (&[_][]const u8{ "one", "two", "three", "four", "five", "six" }) |msg| {
+        try harness.apply(.{ .user_message = .{ .text = try testing.allocator.dupe(u8, msg), .time = 1 } });
+        try harness.apply(.{ .reply_start = .{ .time = 1 } });
+        try harness.apply(.{ .text_delta = try testing.allocator.dupe(u8, msg) });
+    }
+    var screen: Fixture = undefined;
+    try screen.init(10, 40);
+    defer screen.deinit();
+
+    try tui.draw(screen.win);
+    try testing.expect(tui.view.follow);
+    try testing.expectEqual(@as(?View.PillRect, null), tui.view.pill);
+
+    // Wheel up stops tailing and shows the paused pill.
+    try testing.expect(try tui.handle(.{ .mouse = .{
+        .col = 4,
+        .row = 2,
+        .button = .wheel_up,
+        .mods = .{},
+        .type = .press,
+    } }));
+    try tui.draw(screen.win);
+    try testing.expect(!tui.view.follow);
+    try testing.expect(!tui.view.unseen_below);
+    const paused = tui.view.pill orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, try screen.row(paused.row, arena), "\u{2193} Jump to bottom") != null);
+
+    // Streaming new output while scrolled up marks unseen_below and highlights the pill.
+    try harness.apply(.{ .text_delta = try testing.allocator.dupe(u8, " more") });
+    try tui.draw(screen.win);
+    try testing.expect(tui.view.unseen_below);
+    const pill = tui.view.pill orelse return error.TestUnexpectedResult;
+    try testing.expect(std.mem.find(u8, try screen.row(pill.row, arena), "\u{2193} New output") != null);
+
+    // Hovering over the pill requests the pointer cursor.
+    try testing.expect(try tui.handle(.{ .mouse = .{
+        .col = @intCast(pill.col + 2),
+        .row = @intCast(pill.row),
+        .button = .none,
+        .mods = .{},
+        .type = .motion,
+    } }));
+    try testing.expectEqual(vaxis.Mouse.Shape.pointer, tui.mouse_shape);
+
+    // Clicking the pill jumps back to bottom and clears unseen_below.
+    try testing.expect(try tui.handle(.{ .mouse = .{
+        .col = @intCast(pill.col + 2),
+        .row = @intCast(pill.row),
+        .button = .left,
+        .mods = .{},
+        .type = .press,
+    } }));
+    try testing.expect(try tui.handle(.{ .mouse = .{
+        .col = @intCast(pill.col + 2),
+        .row = @intCast(pill.row),
+        .button = .left,
+        .mods = .{},
+        .type = .release,
+    } }));
+    try tui.draw(screen.win);
+    try testing.expect(tui.view.follow);
+    try testing.expect(!tui.view.unseen_below);
+    try testing.expectEqual(@as(?View.PillRect, null), tui.view.pill);
+
+    // Entering transcript mode pauses tailing; tui:scroll_bottom exits transcript mode and resumes tailing.
+    try testing.expect(try tui.handle(ctrl('s')));
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
+    try testing.expect(tui.hasActiveMode("transcript"));
+    try testing.expect(!tui.view.follow);
+    try testing.expectEqual(.handled, try tui.runUiAction("scroll_bottom", ""));
+    try tui.draw(screen.win);
+    try testing.expect(!tui.hasActiveMode("transcript"));
+    try testing.expect(tui.view.follow);
 }
 
 test "clicking open call icon toggles between full output and row limit" {

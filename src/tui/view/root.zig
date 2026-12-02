@@ -325,6 +325,10 @@ pub const View = struct {
     working: bool = false,
     /// True while the view follows new output, i.e. while it sits at the bottom.
     follow: bool = true,
+    /// True when new transcript output arrived while not following the bottom.
+    unseen_below: bool = false,
+    /// Bounds of the overlaid not-tailing pill from the last frame, if shown.
+    pill: ?PillRect = null,
     /// Whether prompts, replies and calls show their time.
     timestamps: bool = false,
     /// Transcript rows drawn last frame; a page is one viewport.
@@ -367,6 +371,12 @@ pub const View = struct {
         key: []const u8,
         label: []const u8,
         more: bool = false,
+    };
+
+    pub const PillRect = struct {
+        row: u16,
+        col: u16,
+        width: u16,
     };
 
     /// A scroll large enough to run past the last item, so that a last item
@@ -428,6 +438,11 @@ pub const View = struct {
     /// clicks.
     fn select(self: *View, ctx: *vxfw.EventContext, mouse: vaxis.Mouse) !void {
         if (mouse.button != .left) return;
+        if (self.pressed == null and self.folding == null and !self.dismissed and
+            self.inPill(mouse.row, mouse.col))
+        {
+            return;
+        }
         const area = self.bounds();
         const point: selections.Point = .{
             .row = std.math.clamp(mouse.row, 0, @as(i32, area.rows) - 1),
@@ -668,6 +683,8 @@ pub const View = struct {
         const list = bars.children[0].surface;
         // New output does not move text that a selection or focus cursor holds.
         self.follow = self.selection == null and self.focus == null and self.atBottom(list, list_rows);
+        if (self.follow) self.unseen_below = false;
+        self.pill = null;
         const border: row_view.Frame = .{
             .fill = "─",
             .pad = 1,
@@ -677,6 +694,13 @@ pub const View = struct {
 
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = bars });
+        if (!self.follow and list_rows > 0 and self.builder.transcript.items.items.len > 0 and
+            (self.dialogs == null or self.dialogs.?.isEmpty()) and self.key_hints.len == 0)
+        {
+            if (try self.drawFollowPill(ctx, size.width, list_rows)) |pill| {
+                try children.append(ctx.arena, pill);
+            }
+        }
         if (retry_surface) |drawn| {
             try children.append(ctx.arena, .{
                 .origin = .{ .row = @intCast(retry_top), .col = 0 },
@@ -823,6 +847,67 @@ pub const View = struct {
         }
         return .{
             .origin = .{ .row = @intCast(max_rows - box_h), .col = @intCast(total_width - box_w) },
+            .surface = box,
+            .z_index = 1,
+        };
+    }
+
+    fn inPill(self: *const View, row: i32, col: i32) bool {
+        const rect = self.pill orelse return false;
+        return row == rect.row and col >= rect.col and col < @as(i32, rect.col) + rect.width;
+    }
+
+    fn pillWidget(self: *View) vxfw.Widget {
+        return .{
+            .userdata = self,
+            .eventHandler = pillEvent,
+            .drawFn = drawNothing,
+        };
+    }
+
+    fn drawNothing(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *View = @ptrCast(@alignCast(ptr));
+        return vxfw.Surface.empty(self.pillWidget());
+    }
+
+    fn pillEvent(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+        const self: *View = @ptrCast(@alignCast(ptr));
+        if (event != .mouse) return;
+        const mouse = event.mouse;
+        // Not setMouseShape, which asks for a frame on each motion.
+        try ctx.addCmd(.{ .set_mouse_shape = .pointer });
+        if (mouse.button != .left) return ctx.consumeEvent();
+        if (mouse.type == .press) return ctx.consumeEvent();
+        if (mouse.type == .release) {
+            self.toBottom();
+            ctx.consumeAndRedraw();
+        }
+    }
+
+    fn drawFollowPill(
+        self: *View,
+        ctx: vxfw.DrawContext,
+        total_width: u16,
+        list_rows: u16,
+    ) std.mem.Allocator.Error!?vxfw.SubSurface {
+        const label = if (self.unseen_below) " \u{2193} New output " else " \u{2193} Jump to bottom ";
+        const pill_w: u16 = @intCast(ctx.stringWidth(label));
+        const text_width = total_width -| 1;
+        if (text_width < pill_w or list_rows == 0) return null;
+        const style: vaxis.Style = if (self.unseen_below)
+            .{ .bold = true, .reverse = true }
+        else
+            .{ .dim = true, .reverse = true };
+        var box = try vxfw.Surface.init(ctx.arena, self.pillWidget(), .{ .width = pill_w, .height = 1 });
+        for (0..pill_w) |c| {
+            box.writeCell(@intCast(c), 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
+        }
+        writeClipped(&box, ctx, 0, 0, pill_w, label, style);
+        const col = (text_width - pill_w) / 2;
+        const row = list_rows - 1;
+        self.pill = .{ .row = row, .col = col, .width = pill_w };
+        return .{
+            .origin = .{ .row = @intCast(row), .col = @intCast(col) },
             .surface = box,
             .z_index = 1,
         };
@@ -1261,9 +1346,19 @@ pub const View = struct {
         self.scrollDown(self.viewport);
     }
 
+    /// Records that new transcript output arrived while not following the bottom.
+    pub fn noteOutput(self: *View) void {
+        if (!self.follow) self.unseen_below = true;
+    }
+
     /// Jumps to the newest output and keeps following it.
     pub fn toBottom(self: *View) void {
+        self.selection = null;
+        self.pressed = null;
+        self.dismissed = false;
+        self.focus = null;
         self.follow = true;
+        self.unseen_below = false;
     }
 };
 
@@ -2330,6 +2425,51 @@ test "a scrolled up view keeps its rows and follows again at the bottom" {
     draw_state.assistant("five");
     try draw_state.redraw();
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "\u{25b6} five"));
+}
+
+test "not-tailing pill appears when scrolled up, highlights on new output, and clears at bottom" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var draw_state: Draw = undefined;
+    try draw_state.init(10, 36);
+    defer draw_state.deinit();
+    for (&[_][]const u8{ "one", "two", "three", "four", "five", "six" }) |msg| draw_state.assistant(msg);
+
+    try draw_state.redraw();
+    try testing.expect(draw_state.view.follow);
+    try testing.expectEqual(@as(?View.PillRect, null), draw_state.view.pill);
+
+    draw_state.view.scrollUp(3);
+    try draw_state.redraw();
+    try testing.expect(!draw_state.view.follow);
+    const paused_rect = draw_state.view.pill orelse return error.TestUnexpectedResult;
+    try testing.expectEqual((35 - paused_rect.width) / 2, paused_rect.col);
+    const paused_row = try draw_state.fixture.row(paused_rect.row, arena);
+    try testing.expect(std.mem.find(u8, paused_row, "\u{2193} Jump to bottom") != null);
+    const paused_style = draw_state.fixture.style(paused_rect.col, paused_rect.row);
+    try testing.expect(paused_style.reverse);
+    try testing.expect(paused_style.dim);
+    try testing.expectEqual(vaxis.Color.default, paused_style.fg);
+
+    draw_state.assistant("seven");
+    draw_state.view.noteOutput();
+    try draw_state.redraw();
+    const unseen_rect = draw_state.view.pill orelse return error.TestUnexpectedResult;
+    try testing.expectEqual((35 - unseen_rect.width) / 2, unseen_rect.col);
+    const unseen_row = try draw_state.fixture.row(unseen_rect.row, arena);
+    try testing.expect(std.mem.find(u8, unseen_row, "\u{2193} New output") != null);
+    const unseen_style = draw_state.fixture.style(unseen_rect.col, unseen_rect.row);
+    try testing.expect(unseen_style.reverse);
+    try testing.expect(unseen_style.bold);
+    try testing.expectEqual(vaxis.Color.default, unseen_style.fg);
+
+    draw_state.view.toBottom();
+    try draw_state.redraw();
+    try testing.expect(draw_state.view.follow);
+    try testing.expect(!draw_state.view.unseen_below);
+    try testing.expectEqual(@as(?View.PillRect, null), draw_state.view.pill);
 }
 
 test "a twenty line prompt draws eight rows and keeps the transcript height" {

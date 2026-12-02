@@ -19,6 +19,7 @@ let jobs = new Map();
 let jobsTimer = null;
 let retryState = null;
 let retryTimer = null;
+let unseenBelow = false;
 let items = [];
 let tools = new Map();
 let open = null;
@@ -302,11 +303,37 @@ function renderBlock(block, className = "block") {
   return node;
 }
 
+function isAtBottom() {
+  const view = $("transcript");
+  return view.scrollHeight - view.scrollTop - view.clientHeight < 40;
+}
+
+function updateJumpBottom() {
+  const button = $("jump-bottom");
+  if (!button) return;
+  const view = $("transcript");
+  const scrollable = view.scrollHeight > view.clientHeight + 4;
+  if (!scrollable || isAtBottom()) {
+    unseenBelow = false;
+    button.hidden = true;
+    button.classList.remove("unseen");
+    return;
+  }
+  button.hidden = false;
+  button.textContent = unseenBelow ? "↓ New output" : "↓ Jump to bottom";
+  button.classList.toggle("unseen", unseenBelow);
+}
+
 function follow(action) {
   const view = $("transcript");
-  const atEnd = view.scrollHeight - view.scrollTop - view.clientHeight < 40;
+  const atEnd = isAtBottom();
   action();
-  if (atEnd) view.scrollTop = view.scrollHeight;
+  if (atEnd) {
+    view.scrollTop = view.scrollHeight;
+  } else {
+    unseenBelow = true;
+  }
+  updateJumpBottom();
 }
 
 function add(item, parent) {
@@ -325,6 +352,8 @@ function clearTranscript() {
   replyTime = 0;
   latest = 0;
   queued = [];
+  unseenBelow = false;
+  updateJumpBottom();
   renderQueue();
 }
 
@@ -1174,6 +1203,13 @@ $("level").onchange = (event) => request("set_thinking", { agent: session.id ?? 
 $("timestamps").onclick = () => setTimestamps(!options.timestamps);
 $("tools").onclick = () => setTools(nextTools[options.tools]);
 $("thinking").onclick = () => setThinking(nextThinking[options.thinking]);
+$("transcript").addEventListener("scroll", updateJumpBottom);
+$("jump-bottom").onclick = () => {
+  const view = $("transcript");
+  view.scrollTop = view.scrollHeight;
+  unseenBelow = false;
+  updateJumpBottom();
+};
 function closeTitleInput() {
   $("title-input").hidden = true;
   $("title").hidden = false;
