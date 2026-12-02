@@ -5,6 +5,7 @@ const vaxis = @import("vaxis");
 const vxfw = vaxis.vxfw;
 
 const protocol = @import("../protocol.zig");
+const owned = @import("../owned.zig");
 const trace = @import("../trace.zig");
 const actions = @import("../ui/actions.zig");
 const content = @import("../ui/content.zig");
@@ -1045,7 +1046,7 @@ pub const Tui = struct {
             null;
         const outcome = self.activity.update(now, wanted);
         if (outcome.next_ms) |at| {
-            try self.timers.arm(vxfw.Tick.in(self.io, @intCast(@max(at - now, 0)), self.activityWidget()).tick);
+            try self.armTimer(at - now, onActivityTick);
         }
         return outcome.changed;
     }
@@ -1064,7 +1065,7 @@ pub const Tui = struct {
             .keep => return false,
             .wait => |at| {
                 const wait: u32 = @intCast(@max(at - now, 0));
-                try self.timers.arm(vxfw.Tick.in(self.io, wait, self.hintsWidget()).tick);
+                try self.armTimer(wait, onHintsTick);
                 return false;
             },
             .show => try actions.copyList(self.gpa, latest),
@@ -1095,29 +1096,57 @@ pub const Tui = struct {
         }
     }
 
-    fn hintsWidget(self: *Tui) vxfw.Widget {
-        return .{ .userdata = self, .eventHandler = hintsTick, .drawFn = drawNothing };
+    fn armTimer(self: *Tui, wait_ms: i64, comptime on_tick: fn (*Tui, *vxfw.EventContext) anyerror!void) !void {
+        const wait: u32 = @intCast(std.math.clamp(wait_ms, 0, std.math.maxInt(u32)));
+        try self.timers.arm(vxfw.Tick.in(self.io, wait, self.timerWidget(on_tick)).tick);
     }
 
-    fn hintsTick(ptr: *anyopaque, _: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        const self: *Tui = @ptrCast(@alignCast(ptr));
-        if (event != .tick) return;
+    fn timerWidget(self: *Tui, comptime on_tick: fn (*Tui, *vxfw.EventContext) anyerror!void) vxfw.Widget {
+        return .{
+            .userdata = self,
+            .eventHandler = struct {
+                fn handle(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
+                    if (event == .tick) try on_tick(@ptrCast(@alignCast(ptr)), ctx);
+                }
+            }.handle,
+            .drawFn = drawNothing,
+        };
+    }
+
+    fn onHintsTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
         if (try self.showHints(.waited)) try self.showChrome();
     }
 
-    fn activityWidget(self: *Tui) vxfw.Widget {
-        return .{ .userdata = self, .eventHandler = activityTick, .drawFn = drawNothing };
+    fn onActivityTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
+        if (try self.showActivity()) try self.showChrome();
     }
 
-    fn activityTick(ptr: *anyopaque, _: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        const self: *Tui = @ptrCast(@alignCast(ptr));
-        if (event != .tick) return;
-        if (try self.showActivity()) try self.showChrome();
+    fn onClockTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
+        try self.showChrome();
+    }
+
+    fn onJobsTick(self: *Tui, ctx: *vxfw.EventContext) anyerror!void {
+        try self.showChrome();
+        ctx.redraw = true;
+    }
+
+    fn onGroupTick(self: *Tui, ctx: *vxfw.EventContext) anyerror!void {
+        ctx.redraw = true;
+        try self.armGroupReveal();
+    }
+
+    fn onKeyHintsTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
+        const due = self.key_hints_due_ms orelse return;
+        if (std.Io.Clock.awake.now(self.io).toMilliseconds() < due) return;
+        self.key_hints_due_ms = null;
+        if (self.pending_keys_len == 0 or !self.dialogs.isEmpty()) return;
+        self.key_hints_visible = true;
+        try self.showChrome();
     }
 
     fn drawNothing(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
         const self: *Tui = @ptrCast(@alignCast(ptr));
-        return vxfw.Surface.empty(self.activityWidget());
+        return vxfw.Surface.empty(self.timerWidget(onActivityTick));
     }
 
     const app_name = "jig";
@@ -1546,21 +1575,7 @@ pub const Tui = struct {
     pub fn attach(self: *Tui, core: protocol.Sink(protocol.Request, .blocking)) !void {
         self.core = core;
         self.core_answered = false;
-        const name = try self.gpa.dupe(u8, tui_options.name);
-        const options = std.json.Stringify.valueAlloc(
-            self.gpa,
-            tui_options.Options{},
-            .{},
-        ) catch |err| {
-            self.gpa.free(name);
-            return err;
-        };
-        const own = actions.dupeUiActions(self.gpa, &own_actions) catch |err| {
-            self.gpa.free(name);
-            self.gpa.free(options);
-            return err;
-        };
-        const tui_accept = [_][]const u8{
+        const tui_accept: []const []const u8 = &.{
             protocol.ui_content.mime_code,
             protocol.ui_content.mime_diff,
             protocol.ui_content.mime_segments,
@@ -1581,31 +1596,17 @@ pub const Tui = struct {
             "application/xml",
             "application/sql",
         };
-        const accept = try self.gpa.alloc([]const u8, tui_accept.len);
-        var built_accept: usize = 0;
-        errdefer {
-            for (accept[0..built_accept]) |mime| self.gpa.free(mime);
-            self.gpa.free(accept);
-            self.gpa.free(name);
-            self.gpa.free(options);
-            actions.freeUiActions(self.gpa, own);
-        }
-        for (tui_accept, 0..) |mime, idx| {
-            accept[idx] = try self.gpa.dupe(u8, mime);
-            built_accept = idx + 1;
-        }
-        const option_maps = try self.gpa.alloc([]const u8, 1);
-        errdefer self.gpa.free(option_maps);
-        option_maps[0] = try self.gpa.dupe(u8, "modes");
-        errdefer self.gpa.free(option_maps[0]);
-        const method: protocol.Request.Method = .{ .attach = .{
-            .name = name,
+        const options = try std.json.Stringify.valueAlloc(self.gpa, tui_options.Options{}, .{});
+        defer self.gpa.free(options);
+        const method = try owned.dupe(self.gpa, protocol.Request.Method{ .attach = .{
+            .name = tui_options.name,
             .options = .{ .text = options },
-            .actions = own,
-            .accept = accept,
-            .option_maps = option_maps,
-        } };
+            .actions = &own_actions,
+            .accept = tui_accept,
+            .option_maps = &.{"modes"},
+        } });
         if (!self.request(method, null)) {
+            (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
             return error.CoreStopped;
         }
         self.clearTranscript();
@@ -1672,9 +1673,7 @@ pub const Tui = struct {
         }
     }
 
-    /// Detaches the core, restores unrun prompts to the editor oldest-first
-    /// and displays the core's final output as a notice.
-    fn coreEnded(self: *Tui, output: []const u8) !void {
+    fn resetConnection(self: *Tui) void {
         self.attached = false;
         self.dialogs.clear();
         self.clearPaletteEntries();
@@ -1684,6 +1683,12 @@ pub const Tui = struct {
         self.core_status.deinit(self.gpa);
         self.core_status = .{};
         _ = self.view.animate(null);
+    }
+
+    /// Detaches the core, restores unrun prompts to the editor oldest-first
+    /// and displays the core's final output as a notice.
+    fn coreEnded(self: *Tui, output: []const u8) !void {
+        self.resetConnection();
 
         var waiting: std.ArrayList(u8) = .empty;
         defer waiting.deinit(self.gpa);
@@ -1727,15 +1732,7 @@ pub const Tui = struct {
         if (!self.attached) {
             return;
         }
-        self.attached = false;
-        self.dialogs.clear();
-        self.clearPaletteEntries();
-        self.clearSessionChoices();
-        self.view.working = false;
-        self.view.retry_text = null;
-        self.core_status.deinit(self.gpa);
-        self.core_status = .{};
-        _ = self.view.animate(null);
+        self.resetConnection();
         defer self.clearPending();
         const id = self.next_id;
         if (!self.request(method, null)) {
@@ -1873,7 +1870,7 @@ pub const Tui = struct {
             self.view.key_hints_prefix = "";
             self.view.key_hints = &.{};
         }
-        if (changes_at) |at| try self.armClock(at - status.now_ms);
+        if (changes_at) |at| try self.armTimer(at - status.now_ms, onClockTick);
         try self.animate();
         if (self.opened) {
             // ziglint-ignore: Z026
@@ -1887,7 +1884,9 @@ pub const Tui = struct {
         now_ms: i64,
         changes_at: ?*?i64,
     ) std.mem.Allocator.Error![]const u8 {
+        var out: std.ArrayList(u8) = .empty;
         const label = if (retry.compaction) "Retrying compaction" else "Retrying";
+        try out.print(arena, "{s} ({d}/{d})", .{ label, retry.attempt, retry.max_attempts });
         const remaining_ms: i64 = if (retry.next_attempt_ms) |at| at - now_ms else 0;
         if (remaining_ms > 0) {
             const secs: u64 = @intCast(@divTrunc(remaining_ms + 999, std.time.ms_per_s));
@@ -1895,46 +1894,18 @@ pub const Tui = struct {
                 const next_ms = retry.next_attempt_ms.? - @as(i64, @intCast(secs - 1)) * std.time.ms_per_s;
                 slot.* = if (slot.*) |prev| @min(prev, next_ms) else next_ms;
             }
-            if (retry.reason.len > 0) {
-                return arena.print("{s} ({d}/{d}) in {d}s: {s}", .{
-                    label,
-                    retry.attempt,
-                    retry.max_attempts,
-                    secs,
-                    retry.reason,
-                });
-            }
-            return arena.print("{s} ({d}/{d}) in {d}s", .{ label, retry.attempt, retry.max_attempts, secs });
+            try out.print(arena, " in {d}s", .{secs});
         }
-        if (retry.reason.len > 0) {
-            return arena.print("{s} ({d}/{d}): {s}", .{ label, retry.attempt, retry.max_attempts, retry.reason });
-        }
-        return arena.print("{s} ({d}/{d})", .{ label, retry.attempt, retry.max_attempts });
+        if (retry.reason.len > 0) try out.print(arena, ": {s}", .{retry.reason});
+        return out.items;
     }
 
     fn armKeyHints(self: *Tui) !void {
         const delay = self.options.key_hints;
-        if (delay == 0) return;
-        if (self.key_hints_visible) return;
+        if (delay == 0 or self.key_hints_visible) return;
         const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
         self.key_hints_due_ms = now_ms + delay;
-        try self.timers.arm(vxfw.Tick.in(self.io, delay, self.keyHintsWidget()).tick);
-    }
-
-    fn keyHintsWidget(self: *Tui) vxfw.Widget {
-        return .{ .userdata = self, .eventHandler = keyHintsTick, .drawFn = drawNothing };
-    }
-
-    fn keyHintsTick(ptr: *anyopaque, _: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        const self: *Tui = @ptrCast(@alignCast(ptr));
-        if (event != .tick) return;
-        const due = self.key_hints_due_ms orelse return;
-        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        if (now_ms < due) return;
-        self.key_hints_due_ms = null;
-        if (self.pending_keys_len == 0 or !self.dialogs.isEmpty()) return;
-        self.key_hints_visible = true;
-        try self.showChrome();
+        try self.armTimer(delay, onKeyHintsTick);
     }
 
     /// Collects the deduplicated next keys available after `self.pending_keys`
@@ -2024,21 +1995,6 @@ pub const Tui = struct {
             }
         }
         return null;
-    }
-
-    fn armClock(self: *Tui, ms: i64) !void {
-        const wait: u32 = @intCast(std.math.clamp(ms, 0, std.math.maxInt(u32)));
-        try self.timers.arm(vxfw.Tick.in(self.io, wait, self.clockWidget()).tick);
-    }
-
-    /// Shows the chrome again when a value in it changes with the time.
-    fn clockWidget(self: *Tui) vxfw.Widget {
-        return .{ .userdata = self, .eventHandler = clockTick, .drawFn = drawNothing };
-    }
-
-    fn clockTick(ptr: *anyopaque, _: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        const self: *Tui = @ptrCast(@alignCast(ptr));
-        if (event == .tick) try self.showChrome();
     }
 
     /// Sets the values named in the JSON object `json` and removes the ones
@@ -2147,37 +2103,13 @@ pub const Tui = struct {
             earliest = @min(at, earliest orelse at);
         }
         const at = earliest orelse return;
-        const wait: u32 = @intCast(std.math.clamp(at - now_ms, 0, std.math.maxInt(u32)));
-        try self.timers.arm(vxfw.Tick.in(self.io, wait, self.jobsWidget()).tick);
-    }
-
-    fn jobsWidget(self: *Tui) vxfw.Widget {
-        return .{ .userdata = self, .eventHandler = jobsTick, .drawFn = drawNothing };
-    }
-
-    fn jobsTick(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        const self: *Tui = @ptrCast(@alignCast(ptr));
-        if (event != .tick) return;
-        try self.showChrome();
-        ctx.redraw = true;
+        try self.armTimer(at - now_ms, onJobsTick);
     }
 
     fn armGroupReveal(self: *Tui) !void {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
         const at = self.transcript.nextGroupRevealAt(now_ms) orelse return;
-        const wait: u32 = @intCast(std.math.clamp(at - now_ms, 0, std.math.maxInt(u32)));
-        try self.timers.arm(vxfw.Tick.in(self.io, wait, self.groupWidget()).tick);
-    }
-
-    fn groupWidget(self: *Tui) vxfw.Widget {
-        return .{ .userdata = self, .eventHandler = groupTick, .drawFn = drawNothing };
-    }
-
-    fn groupTick(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        const self: *Tui = @ptrCast(@alignCast(ptr));
-        if (event != .tick) return;
-        ctx.redraw = true;
-        try self.armGroupReveal();
+        try self.armTimer(at - now_ms, onGroupTick);
     }
 
     /// How often the fastest spinner turns: one in a widget, or the mark of a
@@ -2266,6 +2198,12 @@ pub const Tui = struct {
 
     fn notify(self: *Tui, text: []const u8) !void {
         return self.note(.err, text);
+    }
+
+    fn notifyFmt(self: *Tui, comptime fmt: []const u8, args: anytype) !void {
+        const msg = try self.gpa.print(fmt, args);
+        defer self.gpa.free(msg);
+        try self.notify(msg);
     }
 
     fn note(self: *Tui, kind: protocol.Notice.Kind, text: []const u8) !void {
@@ -2543,9 +2481,7 @@ pub const Tui = struct {
         while (i > 0) {
             i -= 1;
             if (std.mem.eql(u8, self.mode_stack[i].name, name)) {
-                var j = i;
-                while (j + 1 < self.mode_depth) : (j += 1) self.mode_stack[j] = self.mode_stack[j + 1];
-                self.mode_depth -= 1;
+                self.removeModeAt(i);
                 return;
             }
         }
@@ -2775,11 +2711,7 @@ pub const Tui = struct {
         self.bindings.clearRetainingCapacity();
         if (notify_errors) {
             for (self.options.modes.items) |mode| {
-                if (!keys.isValidMode(mode.name)) {
-                    const msg = try self.gpa.print("the TUI cannot use the mode {s}", .{mode.name});
-                    defer self.gpa.free(msg);
-                    try self.notify(msg);
-                }
+                if (!keys.isValidMode(mode.name)) try self.notifyFmt("the TUI cannot use the mode {s}", .{mode.name});
             }
         }
         try self.bindings.ensureTotalCapacity(self.gpa, list.len);
@@ -2787,31 +2719,19 @@ pub const Tui = struct {
             const bound = Bound.of(self.options_arena.allocator(), binding) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 error.InvalidKey => {
-                    if (notify_errors) {
-                        const msg = try self.gpa.print("the TUI cannot read the key {s}", .{binding.key});
-                        defer self.gpa.free(msg);
-                        try self.notify(msg);
-                    }
+                    if (notify_errors) try self.notifyFmt("the TUI cannot read the key {s}", .{binding.key});
                     continue;
                 },
             };
             if (bound.mode) |mode_name| {
                 if (!self.hasMode(mode_name)) {
-                    if (notify_errors) {
-                        const msg = try self.gpa.print("the TUI has no mode {s}", .{mode_name});
-                        defer self.gpa.free(msg);
-                        try self.notify(msg);
-                    }
+                    if (notify_errors) try self.notifyFmt("the TUI has no mode {s}", .{mode_name});
                     continue;
                 }
             }
             if (bound.action) |action_name| if (ownAction(action_name)) |wanted| {
                 if (!isKnownUiAction(wanted)) {
-                    if (notify_errors) {
-                        const msg = try self.gpa.print("the TUI has no action {s}", .{wanted});
-                        defer self.gpa.free(msg);
-                        try self.notify(msg);
-                    }
+                    if (notify_errors) try self.notifyFmt("the TUI has no action {s}", .{wanted});
                     continue;
                 }
             };
@@ -3171,43 +3091,33 @@ pub const Tui = struct {
         return false;
     }
 
+    fn showDialog(self: *Tui, dialog: dialogs_ui.Dialog, source: dialog_view.Source) !void {
+        const copy = try dialog.dupe(self.gpa);
+        errdefer copy.deinit(self.gpa);
+        try self.dialogs.show(copy, source);
+    }
+
     fn openAgentPicker(self: *Tui) !void {
-        const gpa = self.gpa;
-        var count: usize = 0;
-        for (self.agents.items) |agent| if (agent.parent.len > 0) {
-            count += 1;
-        };
-        const ids = try gpa.alloc([]const u8, count);
-        var made: usize = 0;
-        errdefer {
-            for (ids[0..made]) |id| gpa.free(id);
-            gpa.free(ids);
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const arena = scratch_state.allocator();
+        var ids_buf: std.ArrayList([]const u8) = .empty;
+        var items: std.ArrayList(dialogs_ui.Item) = .empty;
+        for (self.agents.items) |agent| {
+            if (agent.parent.len == 0) continue;
+            try ids_buf.append(arena, agent.id);
+            try items.append(arena, .{
+                .label = agent.title,
+                .detail = try arena.print("{s} {s}", .{ agent.name, agent.id }),
+            });
         }
-        const dialog: dialogs_ui.Dialog = blk: {
-            const title = try gpa.dupe(u8, "Stop an agent");
-            errdefer gpa.free(title);
-            const items = try gpa.alloc(dialogs_ui.Item, ids.len);
-            errdefer {
-                for (items[0..made]) |item| {
-                    gpa.free(item.label);
-                    gpa.free(item.detail);
-                }
-                gpa.free(items);
-            }
-            for (self.agents.items) |agent| {
-                if (agent.parent.len == 0) continue;
-                const label = try gpa.dupe(u8, agent.title);
-                errdefer gpa.free(label);
-                const detail = try gpa.print("{s} {s}", .{ agent.name, agent.id });
-                errdefer gpa.free(detail);
-                ids[made] = try gpa.dupe(u8, agent.id);
-                items[made] = .{ .label = label, .detail = detail };
-                made += 1;
-            }
-            break :blk .{ .id = 0, .body = .{ .select = .{ .title = title, .items = items, .selected = 0 } } };
-        };
+        const ids = try owned.dupe(self.gpa, ids_buf.items);
+        errdefer owned.deinit(self.gpa, ids);
         self.dialogs.close(.agent_picker, 0);
-        try self.dialogs.show(dialog, .agent_picker);
+        try self.showDialog(
+            .{ .id = 0, .body = .{ .select = .{ .title = "Stop an agent", .items = items.items, .selected = 0 } } },
+            .agent_picker,
+        );
         self.clearAgentChoices();
         self.agent_choices = ids;
     }
@@ -3268,106 +3178,75 @@ pub const Tui = struct {
         self.clearPaletteEntries();
         errdefer self.clearPaletteEntries();
 
-        const dialog: dialogs_ui.Dialog = blk: {
-            var items: std.ArrayList(dialogs_ui.Item) = .empty;
-            errdefer {
-                for (items.items) |item| {
-                    self.gpa.free(item.label);
-                    self.gpa.free(item.detail);
-                }
-                items.deinit(self.gpa);
-            }
-            const model_count = if (self.session) |session| session.models.len else 0;
-            const level_count = self.activeModelLevels().len;
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const arena = scratch_state.allocator();
+        var items: std.ArrayList(dialogs_ui.Item) = .empty;
+        const model_count = if (self.session) |session| session.models.len else 0;
+        const level_count = self.activeModelLevels().len;
 
-            for (tui_actions) |spec| {
-                if (spec.label.len == 0) continue;
-                const visible = switch (spec.when) {
-                    .always => true,
-                    .has_models => model_count > 0,
-                    .multi_models => model_count >= 2,
-                    .has_levels => level_count > 0,
-                    .multi_levels => level_count >= 2,
-                    .has_agents => self.hasSubagents(),
+        for (tui_actions) |spec| {
+            if (spec.label.len == 0) continue;
+            const visible = switch (spec.when) {
+                .always => true,
+                .has_models => model_count > 0,
+                .multi_models => model_count >= 2,
+                .has_levels => level_count > 0,
+                .multi_levels => level_count >= 2,
+                .has_agents => self.hasSubagents(),
+            };
+            if (!visible) continue;
+            var name_buf: [64]u8 = undefined;
+            const full_name = std.mem.print(
+                &name_buf,
+                "{s}:{s}",
+                .{ tui_options.name, spec.name() },
+            ) catch spec.name();
+            try items.append(arena, .{
+                .label = spec.label,
+                .detail = try formatPaletteDetail(arena, self.keyForAction(full_name), spec.description),
+            });
+            try self.palette_entries.append(self.gpa, .{ .tui = spec.name() });
+        }
+
+        if (self.available) |message| {
+            for (message.actions) |action| {
+                const is_compact = std.mem.eql(u8, action.name, actions.compact.name);
+                try items.append(arena, .{
+                    .label = action.label,
+                    .detail = try formatPaletteDetail(arena, self.keyForAction(action.name), action.description),
+                });
+                const entry: PaletteEntry = if (is_compact)
+                    .compact
+                else
+                    .{ .core = try self.gpa.dupe(u8, action.name) };
+                self.palette_entries.append(self.gpa, entry) catch |err| {
+                    entry.deinit(self.gpa);
+                    return err;
                 };
-                if (!visible) continue;
-                var name_buf: [64]u8 = undefined;
-                const full_name = std.mem.print(
-                    &name_buf,
-                    "{s}:{s}",
-                    .{ tui_options.name, spec.name() },
-                ) catch spec.name();
-                try items.ensureUnusedCapacity(self.gpa, 1);
-                try self.palette_entries.ensureUnusedCapacity(self.gpa, 1);
-                const label = try self.gpa.dupe(u8, spec.label);
-                errdefer self.gpa.free(label);
-                const detail = try formatPaletteDetail(self.gpa, self.keyForAction(full_name), spec.description);
-                items.appendAssumeCapacity(.{ .label = label, .detail = detail });
-                self.palette_entries.appendAssumeCapacity(.{ .tui = spec.name() });
             }
+        }
 
-            if (self.available) |message| {
-                for (message.actions) |action| {
-                    const is_compact = std.mem.eql(u8, action.name, actions.compact.name);
-                    try items.ensureUnusedCapacity(self.gpa, 1);
-                    try self.palette_entries.ensureUnusedCapacity(self.gpa, 1);
-                    const label = try self.gpa.dupe(u8, action.label);
-                    errdefer self.gpa.free(label);
-                    const detail = try formatPaletteDetail(
-                        self.gpa,
-                        self.keyForAction(action.name),
-                        action.description,
-                    );
-                    errdefer self.gpa.free(detail);
-                    const entry: PaletteEntry = if (is_compact)
-                        .compact
-                    else
-                        .{ .core = try self.gpa.dupe(u8, action.name) };
-                    items.appendAssumeCapacity(.{ .label = label, .detail = detail });
-                    self.palette_entries.appendAssumeCapacity(entry);
-                }
-            }
-
-            const title = try self.gpa.dupe(u8, "Commands");
-            errdefer self.gpa.free(title);
-            const owned_items = try items.toOwnedSlice(self.gpa);
-            break :blk .{ .id = 0, .body = .{ .select = .{
-                .title = title,
-                .items = owned_items,
-                .selected = 0,
-            } } };
-        };
-        try self.dialogs.show(dialog, .command_palette);
+        try self.showDialog(
+            .{ .id = 0, .body = .{ .select = .{ .title = "Commands", .items = items.items, .selected = 0 } } },
+            .command_palette,
+        );
     }
 
     fn openCompactInput(self: *Tui) !void {
-        const dialog: dialogs_ui.Dialog = blk: {
-            const prompt = try self.gpa.dupe(u8, "Compact instructions (optional)");
-            errdefer self.gpa.free(prompt);
-            const placeholder = try self.gpa.dupe(u8, "Enter for default compaction");
-            break :blk .{ .id = 0, .body = .{ .input = .{
-                .prompt = prompt,
-                .placeholder = placeholder,
-            } } };
-        };
-        try self.dialogs.show(dialog, .compact_input);
+        try self.showDialog(.{ .id = 0, .body = .{ .input = .{
+            .prompt = "Compact instructions (optional)",
+            .placeholder = "Enter for default compaction",
+        } } }, .compact_input);
     }
 
     fn openRenameInput(self: *Tui) !void {
         if (self.session == null) return;
-        const dialog: dialogs_ui.Dialog = blk: {
-            const prompt = try self.gpa.dupe(u8, "Session title");
-            errdefer self.gpa.free(prompt);
-            const value = try self.gpa.dupe(u8, self.rootTitle());
-            errdefer self.gpa.free(value);
-            const placeholder = try self.gpa.dupe(u8, "Leave empty to clear");
-            break :blk .{ .id = 0, .body = .{ .input = .{
-                .prompt = prompt,
-                .value = value,
-                .placeholder = placeholder,
-            } } };
-        };
-        try self.dialogs.show(dialog, .rename_session);
+        try self.showDialog(.{ .id = 0, .body = .{ .input = .{
+            .prompt = "Session title",
+            .value = self.rootTitle(),
+            .placeholder = "Leave empty to clear",
+        } } }, .rename_session);
     }
 
     /// Opens a picker for the active model's supported thinking levels.
@@ -3375,37 +3254,26 @@ pub const Tui = struct {
         const session = self.session orelse return;
         const levels = self.activeModelLevels();
         if (levels.len == 0) return;
-        const dialog: dialogs_ui.Dialog = blk: {
-            const title = try self.gpa.dupe(u8, "Thinking level");
-            errdefer self.gpa.free(title);
-            const items = try self.gpa.alloc(dialogs_ui.Item, levels.len);
-            var made: usize = 0;
-            errdefer {
-                for (items[0..made]) |item| self.gpa.free(item.label);
-                self.gpa.free(items);
-            }
-            var selected: u32 = 0;
-            for (levels, items, 0..) |level, *item, index| {
-                item.* = .{ .label = try self.gpa.dupe(u8, @tagName(level)) };
-                made += 1;
-                if (session.level == level) selected = @intCast(index);
-            }
-            break :blk .{ .id = 0, .body = .{ .select = .{
-                .title = title,
-                .items = items,
-                .selected = selected,
-            } } };
-        };
-        try self.dialogs.show(dialog, .thinking_picker);
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const arena = scratch_state.allocator();
+        const items = try arena.alloc(dialogs_ui.Item, levels.len);
+        var selected: u32 = 0;
+        for (levels, items, 0..) |level, *item, index| {
+            item.* = .{ .label = @tagName(level) };
+            if (session.level == level) selected = @intCast(index);
+        }
+        try self.showDialog(
+            .{ .id = 0, .body = .{ .select = .{ .title = "Thinking level", .items = items, .selected = selected } } },
+            .thinking_picker,
+        );
     }
 
     fn openSessions(self: *Tui, all: bool) !void {
         const provider = self.sessions orelse return self.notify("sessions are not available");
         const current_cwd = if (self.session) |session| session.cwd else "";
         const list = provider.list(provider.ctx, self.gpa, all, current_cwd) catch |err| {
-            var buf: [128]u8 = undefined;
-            const msg = std.mem.print(&buf, "cannot list sessions: {t}", .{err}) catch "cannot list sessions";
-            return self.notify(msg);
+            return self.notifyFmt("cannot list sessions: {t}", .{err});
         };
         self.openSessionPicker(list, all) catch |err| {
             session_list.freeEntries(self.gpa, list);
@@ -3416,44 +3284,26 @@ pub const Tui = struct {
     fn openSessionPicker(self: *Tui, list: []const session_list.Entry, all: bool) !void {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
         const current_id = if (self.session) |session| session.id else "";
-        const dialog: dialogs_ui.Dialog = blk: {
-            const title = try self.gpa.dupe(
-                u8,
-                if (all) "Sessions (all · alt+a: cwd)" else "Sessions (cwd · alt+a: all)",
-            );
-            errdefer self.gpa.free(title);
-
-            const items = try self.gpa.alloc(dialogs_ui.Item, list.len);
-            var made: usize = 0;
-            errdefer {
-                for (items[0..made]) |item| {
-                    self.gpa.free(item.label);
-                    self.gpa.free(item.detail);
-                }
-                self.gpa.free(items);
-            }
-            for (list, items) |entry, *item| {
-                const text = if (entry.title.len > 0)
-                    entry.title
-                else if (entry.preview.len > 0)
-                    entry.preview
-                else
-                    entry.id;
-                const label = try self.gpa.dupe(u8, text);
-                errdefer self.gpa.free(label);
-                const detail = try formatSessionDetail(self.gpa, entry, now_ms, all, current_id);
-                item.* = .{ .label = label, .detail = detail };
-                made += 1;
-            }
-            break :blk .{ .id = 0, .body = .{ .select = .{
-                .title = title,
-                .items = items,
-                .selected = 0,
-            } } };
-        };
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const arena = scratch_state.allocator();
+        const title = if (all) "Sessions (all · alt+a: cwd)" else "Sessions (cwd · alt+a: all)";
+        const items = try arena.alloc(dialogs_ui.Item, list.len);
+        for (list, items) |entry, *item| {
+            const text = if (entry.title.len > 0)
+                entry.title
+            else if (entry.preview.len > 0)
+                entry.preview
+            else
+                entry.id;
+            item.* = .{ .label = text, .detail = try formatSessionDetail(arena, entry, now_ms, all, current_id) };
+        }
         self.sessions_all = all;
         self.dialogs.close(.session_picker, 0);
-        try self.dialogs.show(dialog, .session_picker);
+        try self.showDialog(
+            .{ .id = 0, .body = .{ .select = .{ .title = title, .items = items, .selected = 0 } } },
+            .session_picker,
+        );
         self.clearSessionChoices();
         self.session_choices = list;
     }
@@ -3496,28 +3346,19 @@ pub const Tui = struct {
     fn pickModel(self: *Tui) !void {
         const session = self.session orelse return;
         if (session.models.len == 0) return;
-        const dialog: dialogs_ui.Dialog = blk: {
-            const title = try self.gpa.dupe(u8, "Model");
-            errdefer self.gpa.free(title);
-            const items = try self.gpa.alloc(dialogs_ui.Item, session.models.len);
-            var made: usize = 0;
-            errdefer {
-                for (items[0..made]) |item| self.gpa.free(item.label);
-                self.gpa.free(items);
-            }
-            var selected: u32 = 0;
-            for (session.models, items, 0..) |choice, *item, index| {
-                item.* = .{ .label = try self.gpa.dupe(u8, choice.name) };
-                made += 1;
-                if (std.mem.eql(u8, choice.name, session.model)) selected = @intCast(index);
-            }
-            break :blk .{ .id = 0, .body = .{ .select = .{
-                .title = title,
-                .items = items,
-                .selected = selected,
-            } } };
-        };
-        try self.dialogs.show(dialog, .model_picker);
+        var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer scratch_state.deinit();
+        const arena = scratch_state.allocator();
+        const items = try arena.alloc(dialogs_ui.Item, session.models.len);
+        var selected: u32 = 0;
+        for (session.models, items, 0..) |choice, *item, index| {
+            item.* = .{ .label = choice.name };
+            if (std.mem.eql(u8, choice.name, session.model)) selected = @intCast(index);
+        }
+        try self.showDialog(
+            .{ .id = 0, .body = .{ .select = .{ .title = "Model", .items = items, .selected = selected } } },
+            .model_picker,
+        );
     }
 
     /// Sends a request that needs no more than its response, or tells the
@@ -3566,9 +3407,7 @@ pub const Tui = struct {
     fn cycleLevel(self: *Tui) !void {
         const session = self.session orelse return;
         const current = session.level orelse return;
-        const levels = for (session.models) |choice| {
-            if (std.mem.eql(u8, choice.name, session.model)) break choice.levels;
-        } else return;
+        const levels = self.activeModelLevels();
         if (levels.len < 2) return;
         const at = std.mem.findScalar(protocol.Level, levels, current) orelse levels.len - 1;
         try self.setThinking(levels[(at + 1) % levels.len]);
@@ -7467,7 +7306,7 @@ test "pending key sequence shows next-key popup after delay, closes on finish, a
 
     // Delivering the tick once due opens the non-modal popup listing next keys and "more".
     tui.key_hints_due_ms = 0;
-    try testing.expect(try tui.handle(.{ .tick = tui.keyHintsWidget() }));
+    try testing.expect(try tui.handle(.{ .tick = tui.timerWidget(Tui.onKeyHintsTick) }));
     try testing.expect(tui.key_hints_visible);
     try testing.expectEqualStrings("ctrl+s", tui.view.key_hints_prefix);
     try testing.expectEqual(@as(usize, 3), tui.view.key_hints.len);
