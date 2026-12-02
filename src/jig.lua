@@ -564,6 +564,17 @@ jig.actions = {}
 ---@type jig.Paths
 jig.paths = {}
 
+---Host operating system and CPU architecture.
+jig.platform = {}
+
+---Operating system name, such as `"macos"` or `"linux"`.
+---@type string
+jig.platform.os = ""
+
+---CPU architecture name, such as `"aarch64"` or `"x86_64"`.
+---@type string
+jig.platform.arch = ""
+
 ---@class jig.ToolAnnotations Semantic hints about a tool's effects (for example, from MCP `annotations`). Unspecified fields are nil.
 ---@field title? string
 ---@field read_only? boolean

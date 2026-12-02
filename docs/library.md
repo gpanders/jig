@@ -90,6 +90,15 @@ jig.crypto.randomuuid()      -- such as "3b241101-e2bb-4255-8caf-4136c566a962"
 jig.crypto.randombytes(16)   -- 16 random bytes, at most 1 MiB
 ```
 
+## Platform
+
+`jig.platform` holds the host operating system and CPU architecture as read-only strings:
+
+```lua
+jig.platform.os    -- "macos", "linux", ...
+jig.platform.arch  -- "aarch64", "x86_64", ...
+```
+
 ## Model calls
 
 ```lua

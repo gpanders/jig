@@ -1,6 +1,7 @@
 //! The `jig` table of Lua: what `init.lua` uses to add tools, hooks and
 //! settings to a core.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const auth = @import("auth.zig");
 const Core = @import("agent/core.zig").Core;
@@ -520,6 +521,10 @@ pub const Host = struct {
         self.open_dialogs = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
         c.lua_createtable(state, 0, 0);
         c.lua_setfield(state, -2, "paths");
+        c.lua_createtable(state, 0, 2);
+        setString(state, "os", @tagName(builtin.os.tag));
+        setString(state, "arch", @tagName(builtin.cpu.arch));
+        c.lua_setfield(state, -2, "platform");
         c.lua_createtable(state, 0, 0);
         c.lua_createtable(state, 0, 2);
         c.lua_createtable(state, 0, 0);
@@ -7960,6 +7965,17 @@ test "jig.paths holds the places of jig, for rules that keep the agent out of th
     try t.loadClean("assert(jig.paths.config == nil and jig.paths.program == '/usr/bin/jig')");
 }
 
+test "jig.platform exposes the compile-time host OS and architecture" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(std.fmt.comptimePrint(
+        \\assert(type(jig.platform) == "table")
+        \\assert(jig.platform.os == "{s}", tostring(jig.platform.os))
+        \\assert(jig.platform.arch == "{s}", tostring(jig.platform.arch))
+    , .{ @tagName(builtin.os.tag), @tagName(builtin.cpu.arch) }));
+}
+
 test "a Lua tool can have guidelines for the system prompt" {
     var t: TestHost = undefined;
     try t.init(.{});
@@ -9462,6 +9478,7 @@ test "the type definitions have an entry for every function of jig" {
     try testing.expect(std.mem.find(u8, types, "\njig.model = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.json.null") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.paths = ") != null);
+    try testing.expect(std.mem.find(u8, types, "\njig.platform = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.actions = ") != null);
     try testing.expect(std.mem.find(u8, types, "\njig.tools = ") != null);
     inline for (comptime @typeInfo(Host.Settings).@"struct".field_names) |name| {
@@ -9469,7 +9486,7 @@ test "the type definitions have an entry for every function of jig" {
     }
 
     // And the table has nothing else: the functions, `json`, `ui`, `fs`, `exec`,
-    // `crypto`, `paths`, `tools`, `prompt`, `var` and the settings. `sandbox` is nil.
+    // `crypto`, `paths`, `platform`, `tools`, `prompt`, `var` and the settings. `sandbox` is nil.
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
@@ -9495,8 +9512,11 @@ test "the type definitions have an entry for every function of jig" {
         \\count = 0
         \\for _ in pairs(jig.model) do count = count + 1 end
         \\assert(count == {d}, count)
+        \\count = 0
+        \\for _ in pairs(jig.platform) do count = count + 1 end
+        \\assert(count == 2, count)
     , .{
-        functions.len + 10 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 1,
+        functions.len + 11 + comptime @typeInfo(Host.Settings).@"struct".field_names.len - 1,
         json_functions.len + 1,
         ui_functions.len,
         library.fs_functions.len + 1,
