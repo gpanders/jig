@@ -54,7 +54,7 @@ const lookLabels = {
   hidden: "Hidden", collapsed: "Collapsed", expanded: "Expanded", coalesced: "Grouped",
   false: "Hidden", true: "Shown",
 };
-const look = { theme: "neutral", font: "sans", scheme: "system", sidebar: true };
+const look = { theme: "neutral", font: "sans", scheme: "system", sidebar: true, sidebarWidth: 250 };
 try {
   const saved = JSON.parse(localStorage.getItem("jig.web.look") ?? "{}");
   for (const name of Object.keys(look)) {
@@ -514,6 +514,7 @@ function applyLook() {
   const dark = look.scheme === "dark" || (look.scheme === "system" && darkQuery.matches);
   root.classList.toggle("dark", dark);
   root.classList.toggle("no-sidebar", !sidebarOpen);
+  root.style.setProperty("--sidebar-width", `${look.sidebarWidth}px`);
   localStorage.setItem("jig.web.look", JSON.stringify(look));
   for (const name of Object.keys(lookChoices)) {
     segmented(name, lookChoices[name], look[name], (value) => {
@@ -1571,6 +1572,27 @@ function showSidebar(on) {
 }
 
 $("hide-sidebar").onclick = () => showSidebar(false);
+$("sidebar-edge").onpointerdown = (event) => {
+  const edge = event.currentTarget;
+  edge.setPointerCapture(event.pointerId);
+  edge.classList.add("dragging");
+  document.body.classList.add("resizing");
+  const left = $("sidebar").getBoundingClientRect().left;
+  edge.onpointermove = (move) => {
+    look.sidebarWidth = Math.round(Math.min(Math.max(move.clientX - left, 180), innerWidth * 0.6));
+    document.body.style.setProperty("--sidebar-width", `${look.sidebarWidth}px`);
+  };
+  edge.onpointerup = edge.onpointercancel = () => {
+    edge.onpointermove = edge.onpointerup = edge.onpointercancel = null;
+    edge.classList.remove("dragging");
+    document.body.classList.remove("resizing");
+    applyLook();
+  };
+};
+$("sidebar-edge").ondblclick = () => {
+  look.sidebarWidth = 250;
+  applyLook();
+};
 $("new-session").onclick = () => {
   openSession("new");
   if (narrowQuery.matches) showSidebar(false);

@@ -78,10 +78,13 @@
   [hidden] { display: none !important; }
 
   #sidebar {
-    width: 250px; flex-shrink: 0; display: flex; flex-direction: column;
+    position: relative; width: var(--sidebar-width, 250px); max-width: 60vw; flex-shrink: 0; display: flex; flex-direction: column;
     background: var(--panel); border-right: 1px solid var(--line); font-size: 13px;
   }
   body.no-sidebar #sidebar { display: none; }
+  #sidebar-edge { position: absolute; z-index: 1; top: 0; bottom: 0; right: -3px; width: 6px; cursor: col-resize; touch-action: none; }
+  #sidebar-edge:hover, #sidebar-edge.dragging { background: var(--accent); opacity: .4; }
+  body.resizing { cursor: col-resize; user-select: none; }
   #sidebar .brand { display: flex; align-items: center; padding: 10px 10px 4px 16px; font-weight: 600; }
   #sidebar .brand .grow { flex: 1; }
   #cwd { padding: 0 16px 8px; color: var(--muted); font: 11.5px/1.4 var(--mono); overflow-wrap: anywhere; }
@@ -344,6 +347,7 @@
   <div id="cwd"></div>
   <label id="sessions-all"><input type="checkbox"> All directories</label>
   <nav id="session-list"></nav>
+  <div id="sidebar-edge" title="Drag to resize. Double-click to reset."></div>
 </aside>
 <div id="main">
   <header>
