@@ -29,7 +29,7 @@ The sidebar lists the sessions in the current directory, or in all directories. 
 
 The settings menu (the gear icon) sets the theme, the reply font, light or dark, and how tool calls, thinking and timestamps show. The browser keeps the theme, the font and the light or dark choice.
 
-The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow` and `$ COMMAND`. The `tools` script writes `fake.txt` in the working directory.
+The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent` and `$ COMMAND`. The `tools` script writes `fake.txt` in the working directory. The `agent` script starts a subagent that runs `slow`.
 
 ## How it connects
 

@@ -3,6 +3,7 @@
 const std = @import("std");
 const provider = @import("../provider.zig");
 const Latch = @import("../Latch.zig");
+const agent_tool = @import("../tools/agent.zig");
 
 pub const Fake = struct {
     io: std.Io,
@@ -24,11 +25,12 @@ pub const Fake = struct {
     ) provider.StreamError!provider.Finish {
         _ = diagnostics;
         const self: *Fake = @ptrCast(@alignCast(ctx));
-        // A message after a tool result is the closing answer of the script.
-        if (request.messages.len > 0 and request.messages[request.messages.len - 1] == .tool_result) {
-            return replyText(out, "done");
-        }
-        const prompt = lastUser(request.messages);
+        // A message after a tool result or an event is the closing answer of the script.
+        if (request.messages.len > 0) switch (request.messages[request.messages.len - 1]) {
+            .tool_result, .event => return replyText(out, "done"),
+            else => {},
+        };
+        const prompt = withoutPreamble(lastUser(request.messages));
 
         if (std.mem.eql(u8, prompt, "ping")) {
             return replyText(out, "pong");
@@ -41,6 +43,9 @@ pub const Fake = struct {
         }
         if (std.mem.eql(u8, prompt, "slow")) {
             return self.slow(out, abort);
+        }
+        if (std.mem.eql(u8, prompt, "agent")) {
+            return startAgent(out);
         }
         if (std.mem.startsWith(u8, prompt, "$ ")) {
             return self.command(out, prompt["$ ".len..]);
@@ -107,6 +112,24 @@ pub const Fake = struct {
         return .stop;
     }
 
+    /// Starts a subagent that runs the `slow` script.
+    fn startAgent(out: provider.StreamSink) provider.Finish {
+        out.textDelta("starting a subagent");
+        out.toolCall(.{
+            .id = "call-agent",
+            .name = agent_tool.tool_name,
+            .args_json = "{\"description\":\"Count slowly\",\"prompt\":\"slow\"}",
+        });
+        return .tool_calls;
+    }
+
+    /// A subagent's task starts with the agent tool's preamble.
+    fn withoutPreamble(prompt: []const u8) []const u8 {
+        const prefix = agent_tool.preamble ++ "\n\n";
+        if (std.mem.startsWith(u8, prompt, prefix)) return prompt[prefix.len..];
+        return prompt;
+    }
+
     fn replyText(out: provider.StreamSink, text: []const u8) provider.Finish {
         out.textDelta(text);
         return .stop;
@@ -147,3 +170,25 @@ pub const Fake = struct {
         return "";
     }
 };
+
+const testing = std.testing;
+const models = @import("../models.zig");
+const Recorder = @import("http.zig").Recorder;
+
+test "an event after the agent script gets the closing answer" {
+    const model: models.Entry = .{ .name = "fake", .id = "fake", .provider = "fake", .max_output = 1024 };
+    const messages = [_]provider.Message{
+        .{ .user = "agent" },
+        .{ .event = .{ .source = "agent", .text = "the subagent ended" } },
+    };
+    var fake: Fake = .{ .io = testing.io };
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var abort: Latch = .{};
+    var diagnostics: provider.Diagnostics = .{};
+    const request: provider.Request = .{ .system = "", .messages = &messages, .tools = .empty, .model = &model };
+    const finish = try fake.asProvider().stream(request, recorder.sink(), &abort, &diagnostics);
+    try testing.expectEqual(provider.Finish.stop, finish);
+    try testing.expectEqual(0, recorder.calls.items.len);
+    try testing.expectEqualStrings("done", recorder.text.items);
+}

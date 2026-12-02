@@ -185,6 +185,20 @@ class ServeTest(unittest.TestCase):
         reply = client.until(lambda message: message.get("method") == "text_delta")
         self.assertEqual("pong", reply["params"])
 
+    def test_a_subscriber_follows_a_subagent(self):
+        client = self.proxy.connect()
+        self.addCleanup(client.close)
+        root = client.attach()["result"]["session"]["id"]
+        self.assertIsNone(client.call("submit", {"agent": root, "text": "agent"})["result"])
+        started = client.until(lambda message: message.get("method") == "agent_start")["params"]
+        self.assertTrue(started["parent"])
+        viewer = self.proxy.connect()
+        self.addCleanup(viewer.close)
+        viewer.call("attach", {"version": 1, "name": "web"})
+        self.assertIsNone(viewer.call("subscribe", started["id"])["result"])
+        reply = viewer.until(lambda message: message.get("method") == "text_delta")
+        self.assertEqual(".", reply["params"])
+
     def test_responses_keep_the_ids_of_the_client(self):
         client = self.proxy.connect()
         self.addCleanup(client.close)
