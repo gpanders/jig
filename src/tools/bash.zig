@@ -2013,7 +2013,14 @@ test "a job finishes when its leader exits but another writer holds the pipe ope
 
         const Self = @This();
 
-        fn send(ctx: *anyopaque, _: []const u8, _: []const u8, _: u32, text: []const u8) void {
+        fn send(
+            ctx: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: u32,
+            text: []const u8,
+            _: tools.content.Body,
+        ) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.incomplete = std.mem.find(u8, text, "output may be incomplete") != null;
             self.done.set(testing.io);
@@ -2207,7 +2214,14 @@ test "a job reads again the start of a character that the output before it ends 
 
         const Self = @This();
 
-        fn send(ctx: *anyopaque, _: []const u8, _: []const u8, _: u32, _: []const u8) void {
+        fn send(
+            ctx: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: u32,
+            _: []const u8,
+            _: tools.content.Body,
+        ) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.done.set(testing.io);
         }
@@ -2298,7 +2312,14 @@ test "Jobs.deinit kills running jobs and reports each completion once" {
 
         const Self = @This();
 
-        fn send(ctx: *anyopaque, _: []const u8, _: []const u8, id: u32, text: []const u8) void {
+        fn send(
+            ctx: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            id: u32,
+            text: []const u8,
+            _: tools.content.Body,
+        ) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             _ = id;
             // ziglint-ignore: Z026
@@ -2367,7 +2388,14 @@ test "background bash end events include short output inline and truncate long o
 
         const Self = @This();
 
-        fn send(ctx: *anyopaque, _: []const u8, _: []const u8, _: u32, text: []const u8) void {
+        fn send(
+            ctx: *anyopaque,
+            _: []const u8,
+            _: []const u8,
+            _: u32,
+            text: []const u8,
+            _: tools.content.Body,
+        ) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
             self.lock.lockUncancelable(testing.io);
             defer self.lock.unlock(testing.io);

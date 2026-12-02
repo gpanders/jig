@@ -244,7 +244,14 @@ pub const Jobs = struct {
     /// retained data and never block on `Jobs`.
     pub const Ended = struct {
         ctx: *anyopaque,
-        send: *const fn (ctx: *anyopaque, agent_id: []const u8, tool: []const u8, id: u32, text: []const u8) void,
+        send: *const fn (
+            ctx: *anyopaque,
+            agent_id: []const u8,
+            tool: []const u8,
+            id: u32,
+            text: []const u8,
+            body: tools.content.Body,
+        ) void,
         /// When true, the receiver clears `notifying` via `markNotified(id)`
         /// when it handles the delivered event.
         ack_on_deliver: bool = false,
@@ -1151,7 +1158,7 @@ const Job = struct {
             outcome.command_event,
             outcome.event_header,
         );
-        ended.send(ended.ctx, self.agent_id, self.tool, self.id, text);
+        ended.send(ended.ctx, self.agent_id, self.tool, self.id, text, self.end_body);
         jobs.mutex.lockUncancelable(io);
         if (!ended.ack_on_deliver) self.notifying = false;
         jobs.sending -= 1;

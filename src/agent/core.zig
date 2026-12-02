@@ -143,12 +143,15 @@ pub const Core = struct {
         /// the loop when non-null.
         agent: ?[]const u8 = null,
         event: provider.Event,
+        /// Optional MIME-bundled body for UI rendering and journaling.
+        body: tools.content.Body = &.{},
         /// Background job id whose notification is acknowledged on delivery.
         job_id: u32 = 0,
 
         pub fn deinit(self: Wake, gpa: std.mem.Allocator) void {
             if (self.agent) |id| gpa.free(id);
             self.event.deinit(gpa);
+            tools.content.deinitBody(gpa, self.body);
         }
     };
 
@@ -1288,7 +1291,14 @@ pub const Core = struct {
         self.events.putUncancelable(self.io, .{ .message = .{ .job_remove = wire_id } }) catch unreachable;
     }
 
-    fn jobEnded(ctx: *anyopaque, agent_id: []const u8, tool: []const u8, id: u32, text: []const u8) void {
+    fn jobEnded(
+        ctx: *anyopaque,
+        agent_id: []const u8,
+        tool: []const u8,
+        id: u32,
+        text: []const u8,
+        body: tools.content.Body,
+    ) void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         const event = self.textEvent(tool, text) catch {
             if (self.jobs) |jobs| jobs.markNotified(id);
@@ -1299,9 +1309,11 @@ pub const Core = struct {
             if (self.jobs) |jobs| jobs.markNotified(id);
             return;
         } else null;
+        const owned_body = tools.content.dupeBody(self.gpa, body) catch &.{};
         self.events.putUncancelable(self.io, .{ .wake = .{
             .agent = target,
             .event = event,
+            .body = owned_body,
             .job_id = id,
         } }) catch unreachable;
     }
@@ -8806,12 +8818,15 @@ test "background jobs use the tool call summary for generic tools and bash, and 
     accept[1] = try testing.allocator.dupe(u8, tools.content.mime_markdown);
     try harness.sendFrom(second.sink(), .{ .attach = .{ .accept = accept } });
     try second.waitFor(.response, 1);
+    try harness.sendFrom(second.sink(), .{ .subscribe = try testing.allocator.dupe(u8, harness.core.id) });
+    try second.waitFor(.response, 2);
 
     try harness.submit("go");
     try second.waitFor(.job_end, 3);
+    try second.waitFor(.event, 3);
     try harness.log.waitForRunEnds(2);
     try harness.sendFrom(second.sink(), .detach);
-    try second.waitFor(.response, 2);
+    try second.waitFor(.response, 3);
 
     var saw_build = false;
     var saw_bash = false;
@@ -8848,6 +8863,19 @@ test "background jobs use the tool call summary for generic tools and bash, and 
         }
     }
     try testing.expect(saw_build_diff and saw_agent_md);
+    var saw_build_event_diff = false;
+    var saw_agent_event_md = false;
+    for (second.events.items) |ev| {
+        if (ev != .event) continue;
+        if (std.mem.eql(u8, ev.event.source, "build")) {
+            try testing.expectEqualStrings("-old\n+new\n", ev.event.body[0].bundle.diff().?);
+            saw_build_event_diff = true;
+        } else if (std.mem.eql(u8, ev.event.source, "agent")) {
+            try testing.expectEqualStrings("sub reply", ev.event.body[0].bundle.markdown().?);
+            saw_agent_event_md = true;
+        }
+    }
+    try testing.expect(saw_build_event_diff and saw_agent_event_md);
 }
 
 test "a nested subagent's reply goes to the agent that started it, whatever its call id" {

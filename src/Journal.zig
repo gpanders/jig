@@ -395,6 +395,8 @@ pub const Event = struct {
     /// What raised it, such as the name of a tool.
     source: []const u8,
     text: []const u8,
+    /// Optional MIME-bundled body for UI rendering.
+    body: content.Body = &.{},
 };
 
 /// A summary took the place of the conversation before the last `kept`
@@ -1269,10 +1271,15 @@ pub fn close(self: *Journal) void {
     self.file.close(self.io);
 }
 
-pub fn event(self: *Journal, source: []const u8, text: []const u8) Error!u32 {
-    return self.appendRecord(
-        Event{ .id = self.next_id, .parent = self.leaf, .time = self.now(), .source = source, .text = text },
-    );
+pub fn event(self: *Journal, source: []const u8, text: []const u8, body: content.Body) Error!u32 {
+    return self.appendRecord(Event{
+        .id = self.next_id,
+        .parent = self.leaf,
+        .time = self.now(),
+        .source = source,
+        .text = text,
+        .body = body,
+    });
 }
 
 /// `time` is in Unix milliseconds.
@@ -1621,7 +1628,7 @@ test "a session that was written loads with the same history, selection and tota
     try journal.usage("gpt-oss-120b", .{ .input = 2_000_000 });
     try journal.usage("gone", .{ .input = 3 });
     _ = try journal.assistant("gpt-oss-120b", .{ .text = "done", .tool_calls = &.{} }, &.{}, 0);
-    _ = try journal.event("bash", "job 1 ended");
+    _ = try journal.event("bash", "job 1 ended", &.{});
     journal.close();
 
     var reopened: Journal = undefined;

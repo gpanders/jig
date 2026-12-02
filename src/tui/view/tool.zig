@@ -111,6 +111,79 @@ pub const Options = struct {
     sources: bool = false,
 };
 
+/// Draws `header` above `body` wrapped in the same rounded box used by open tool calls.
+pub fn framed(
+    arena: std.mem.Allocator,
+    active_theme: *const Theme,
+    header: vxfw.Widget,
+    body: vxfw.Widget,
+) std.mem.Allocator.Error!vxfw.Widget {
+    const out = try arena.create(Framed);
+    out.* = .{ .theme = active_theme, .header = header, .body = body };
+    return out.widget();
+}
+
+const Framed = struct {
+    theme: *const Theme,
+    header: vxfw.Widget,
+    body: vxfw.Widget,
+
+    fn widget(self: *const Framed) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *const Framed = @ptrCast(@alignCast(ptr));
+        const head = try self.header.draw(ctx);
+        const width = ctx.max.width orelse head.size.width;
+        if (width < 5) {
+            const body = try self.body.draw(ctx);
+            const children = try ctx.arena.dupe(vxfw.SubSurface, &.{
+                .{ .origin = .{ .row = 0, .col = 0 }, .surface = head },
+                .{ .origin = .{ .row = head.size.height, .col = 0 }, .surface = body },
+            });
+            return .{
+                .size = .{
+                    .width = @max(head.size.width, body.size.width),
+                    .height = head.size.height + body.size.height,
+                },
+                .widget = self.widget(),
+                .buffer = &.{},
+                .children = children,
+            };
+        }
+        const inner = width - 4;
+        const body = try self.body.draw(ctx.withConstraints(
+            .{ .width = inner, .height = 0 },
+            .{ .width = inner, .height = null },
+        ));
+        const style = self.theme.decoration;
+        var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 6);
+        children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = head });
+        const top = head.size.height;
+        children.appendAssumeCapacity(.{
+            .origin = .{ .row = top, .col = 0 },
+            .surface = try Region.line(ctx.arena, width, .{ "\u{256d}", "\u{2500}", "\u{256e}" }, style),
+        });
+        const body_row = top + 1;
+        if (body.size.height > 0) {
+            try Region.sides(ctx.arena, &children, width, body_row, body.size.height, style);
+            children.appendAssumeCapacity(.{ .origin = .{ .row = body_row, .col = 2 }, .surface = body });
+        }
+        const bottom = body_row + body.size.height;
+        children.appendAssumeCapacity(.{
+            .origin = .{ .row = bottom, .col = 0 },
+            .surface = try Region.line(ctx.arena, width, .{ "\u{2570}", "\u{2500}", "\u{256f}" }, style),
+        });
+        return .{
+            .size = .{ .width = width, .height = bottom + 1 },
+            .widget = self.widget(),
+            .buffer = &.{},
+            .children = children.items,
+        };
+    }
+};
+
 /// Visible row slice of a boxed body: starting row offset and count.
 pub const Scrolled = struct {
     scroll: u32,

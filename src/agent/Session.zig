@@ -551,9 +551,10 @@ fn snapshotJournalEntries(
     return self.readUnrecorded(scratch, journal, at, context);
 }
 
-/// Adds an event to the history. Frees it when it cannot. A note at the end
-/// of its text tells the model which files that it read changed.
-pub fn addEvent(self: *Session, given: provider.Event) !void {
+/// Adds an event to the history. Frees `given` when it cannot. A note at the end
+/// of its text tells the model which files that it read changed. `body` is borrowed
+/// for journaling only.
+pub fn addEvent(self: *Session, given: provider.Event, body: tools.content.Body) !void {
     const gpa = self.core.gpa;
     var event = given;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
@@ -571,7 +572,7 @@ pub fn addEvent(self: *Session, given: provider.Event) !void {
             return err;
         };
     }
-    const id = self.recordEntry(if (self.recorder()) |journal| journal.event(event.source, event.text) else null);
+    const id = self.recordEntry(if (self.recorder()) |journal| journal.event(event.source, event.text, body) else null);
     self.history_lock.lockUncancelable(self.core.io);
     defer self.history_lock.unlock(self.core.io);
     self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .event = event } });

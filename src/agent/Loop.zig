@@ -373,6 +373,11 @@ const Clients = struct {
                 tools.content.deinitBody(gpa, ended.result);
                 ended.result = filtered;
             },
+            .event => |*event| {
+                const filtered = tools.content.filterBody(gpa, event.body, accept) catch return out;
+                tools.content.deinitBody(gpa, event.body);
+                event.body = filtered;
+            },
             else => {},
         }
         return out;
@@ -434,6 +439,17 @@ const Clients = struct {
                     .code = ended.code,
                     .result = try tools.content.filterBody(gpa, ended.result, accept),
                     .ended_ms = ended.ended_ms,
+                } };
+            },
+            .event => |event| {
+                const source = try gpa.dupe(u8, event.source);
+                errdefer gpa.free(source);
+                const text = try gpa.dupe(u8, event.text);
+                errdefer gpa.free(text);
+                return .{ .event = .{
+                    .source = source,
+                    .text = text,
+                    .body = try tools.content.filterBody(gpa, event.body, accept),
                 } };
             },
             else => return wire.own(protocol.Message, gpa, message),
@@ -674,6 +690,16 @@ const Reported = struct {
     }
 };
 
+const PendingEvent = struct {
+    event: provider.Event,
+    body: tools.content.Body = &.{},
+
+    fn deinit(self: PendingEvent, gpa: Allocator) void {
+        self.event.deinit(gpa);
+        tools.content.deinitBody(gpa, self.body);
+    }
+};
+
 /// One agent of the tree: its session, lifecycle state machine, and display state.
 pub const Node = struct {
     loop: *Loop,
@@ -696,7 +722,7 @@ pub const Node = struct {
     /// The agent that started it. Null for the root.
     parent: ?*Node = null,
     /// Events for its model. They go into the history before its next request.
-    events: std.ArrayList(provider.Event) = .empty,
+    events: std.ArrayList(PendingEvent) = .empty,
     /// Prompts for its next request. Only the root's take prompts, from UIs.
     queued: std.ArrayList([]const u8) = .empty,
     /// Prompts returned by `before_run_end` hooks, waiting for `show_prompts` and `take_input`.
@@ -1905,11 +1931,11 @@ fn replay(self: *Loop, agent: *Node) void {
     defer self.send(.replay_end);
     self.replayFile(agent) catch |err| self.cannotReplay(err);
     const gpa = self.core.gpa;
-    for (agent.events.items) |event| {
+    for (agent.events.items) |pending| {
         const copy = wire.own(
             @FieldType(protocol.Message, "event"),
             gpa,
-            .{ .source = event.source, .text = event.text },
+            .{ .source = pending.event.source, .text = pending.event.text, .body = pending.body },
         ) catch continue;
         self.send(.{ .event = copy });
     }
@@ -2034,7 +2060,7 @@ fn replayRecords(self: *Loop, arena: Allocator, file: Journal.File) !void {
                 .event = try wire.own(
                     @FieldType(protocol.Message, "event"),
                     gpa,
-                    .{ .source = event.source, .text = event.text },
+                    .{ .source = event.source, .text = event.text, .body = event.body },
                 ),
             },
         ),
@@ -2214,11 +2240,12 @@ fn endIfAlone(self: *Loop) void {
 fn deliverWake(self: *Loop, given: Core.Wake) void {
     const gpa = self.core.gpa;
     if (given.job_id != 0) if (self.core.jobs) |jobs| jobs.markNotified(given.job_id);
+    const pending: PendingEvent = .{ .event = given.event, .body = given.body };
     const target = if (given.agent) |id| target: {
         defer gpa.free(id);
-        break :target self.agentWith(id) orelse return given.event.deinit(gpa);
+        break :target self.agentWith(id) orelse return pending.deinit(gpa);
     } else self.rootAgent();
-    self.wakeAgent(target, given.event);
+    self.wakeAgent(target, pending);
 }
 
 fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
@@ -2226,25 +2253,26 @@ fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
     return jobs.runningFor(agent.id) > 0;
 }
 
-/// Gives `event` to the model of `agent`. Takes ownership of it.
-fn wakeAgent(self: *Loop, agent: *Node, event: provider.Event) void {
-    if (agent.parent == null) return self.wake(event);
-    if (self.stopping) return event.deinit(self.core.gpa);
-    agent.events.append(self.core.gpa, event) catch {
-        event.deinit(self.core.gpa);
+/// Gives `pending` to the model of `agent`. Takes ownership of it.
+fn wakeAgent(self: *Loop, agent: *Node, pending: PendingEvent) void {
+    if (agent.parent == null) return self.wake(pending);
+    if (self.stopping) return pending.deinit(self.core.gpa);
+    agent.events.append(self.core.gpa, pending) catch {
+        pending.deinit(self.core.gpa);
         return self.sendNotice(.err, "out of memory; an event for a subagent was lost");
     };
     self.advanceAgent(agent, .event_added);
 }
 
-fn wake(self: *Loop, event: provider.Event) void {
+fn wake(self: *Loop, pending: PendingEvent) void {
     const gpa = self.core.gpa;
-    if (event.dupe(gpa)) |shown| {
-        self.send(.{ .event = .{ .source = shown.source, .text = shown.text } });
+    if (pending.event.dupe(gpa)) |shown| {
+        const body = tools.content.dupeBody(gpa, pending.body) catch &.{};
+        self.send(.{ .event = .{ .source = shown.source, .text = shown.text, .body = body } });
     } else |_| {}
-    if (self.stopping) return event.deinit(gpa);
+    if (self.stopping) return pending.deinit(gpa);
     const root = self.rootAgent();
-    root.events.append(gpa, event) catch return event.deinit(gpa);
+    root.events.append(gpa, pending) catch return pending.deinit(gpa);
     if (root.manual_compact or self.restarting != null or self.selection().isNone()) return;
     self.advanceAgent(root, .event_added);
 }
@@ -2285,8 +2313,9 @@ fn addEvents(self: *Loop, agent: *Node) !void {
     const gpa = self.core.gpa;
     const waiting = &agent.events;
     defer waiting.clearRetainingCapacity();
-    for (waiting.items, 0..) |event, index| {
-        agent.session.?.addEvent(event) catch |err| {
+    for (waiting.items, 0..) |pending, index| {
+        defer tools.content.deinitBody(gpa, pending.body);
+        agent.session.?.addEvent(pending.event, pending.body) catch |err| {
             for (waiting.items[index + 1 ..]) |rest| rest.deinit(gpa);
             return err;
         };
@@ -2381,7 +2410,7 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     const gpa = self.core.gpa;
     const parent = agent.parent.?;
     const waiter = agent.waiter;
-    const reply: ?provider.Event = if (waiter != null or reply_kind == .none)
+    const reply: ?PendingEvent = if (waiter != null or reply_kind == .none)
         null
     else
         replyEvent(gpa, agent, reply_kind) catch reply: {
@@ -2410,20 +2439,21 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     }
 
     var replied = false;
-    if (reply) |event| {
+    if (reply) |pending| {
         if (parent.parent == null) {
-            if (event.dupe(gpa)) |shown| {
-                self.send(.{ .event = .{ .source = shown.source, .text = shown.text } });
+            if (pending.event.dupe(gpa)) |shown| {
+                const body = tools.content.dupeBody(gpa, pending.body) catch &.{};
+                self.send(.{ .event = .{ .source = shown.source, .text = shown.text, .body = body } });
             } else |_| {}
         }
         if (self.stopping) {
-            event.deinit(gpa);
-        } else if (parent.events.append(gpa, event)) {
+            pending.deinit(gpa);
+        } else if (parent.events.append(gpa, pending)) {
             const held = parent.parent == null and
                 (parent.manual_compact or self.restarting != null or self.selection().isNone());
             if (!held) replied = true;
         } else |_| {
-            event.deinit(gpa);
+            pending.deinit(gpa);
             self.sendNotice(.err, "out of memory; the reply of a subagent was lost");
         }
     }
@@ -2480,7 +2510,7 @@ fn subagentOutcome(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) 
 }
 
 /// The event that tells the parent of `agent` that it ended, with its last reply.
-fn replyEvent(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) Allocator.Error!provider.Event {
+fn replyEvent(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) Allocator.Error!PendingEvent {
     const session = agent.session.?;
     var reply: []const u8 = "";
     const messages = session.history.items(.message);
@@ -2509,7 +2539,18 @@ fn replyEvent(gpa: Allocator, agent: *const Node, reply_kind: Agent.Reply) Alloc
     defer gpa.free(said);
     const text = if (ending.len > 0) try gpa.print("{s}\n\n[{s}]", .{ said, ending }) else try gpa.dupe(u8, said);
     errdefer gpa.free(text);
-    return .{ .source = try gpa.dupe(u8, "agent"), .text = text };
+    const body: tools.content.Body = if (reply.len > 0) blk: {
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        const rendered = if (ending.len > 0)
+            arena.allocator().print("{s}\n\n[{s}]", .{ reply, ending }) catch ""
+        else
+            reply;
+        const parts = tools.content.markdownBody(arena.allocator(), rendered) catch break :blk &.{};
+        break :blk tools.content.dupeBody(gpa, parts) catch &.{};
+    } else &.{};
+    errdefer tools.content.deinitBody(gpa, body);
+    return .{ .event = .{ .source = try gpa.dupe(u8, "agent"), .text = text }, .body = body };
 }
 
 /// Advances `agent` through `initial` and applies any pending tree changes.

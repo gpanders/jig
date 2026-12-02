@@ -510,7 +510,8 @@ pub const Message = union(enum) {
     /// Conversation history was compacted.
     compaction: Compaction,
     /// Something happened outside the conversation. The model gets it as an event, not as a prompt.
-    event: struct { source: []const u8, text: []const u8 },
+    /// `body` holds optional MIME-bundled parts for rich rendering in UIs.
+    event: struct { source: []const u8, text: []const u8, body: Body = &.{} },
     /// The root agent's working directory changed, after `change_dir` or the
     /// root agent's `cd` tool call.
     session: struct { id: []const u8, cwd: []const u8 },
@@ -626,6 +627,7 @@ pub const Message = union(enum) {
             .event => |event| {
                 gpa.free(event.source);
                 gpa.free(event.text);
+                ui_content.deinitBody(gpa, event.body);
             },
             .selection => |selection| {
                 gpa.free(selection.agent);

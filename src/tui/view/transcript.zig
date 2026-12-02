@@ -181,7 +181,7 @@ fn keyOf(
             key.revision = @truncate(hasher.final());
         },
         .event => |event| {
-            key.texts = .{ event.source, event.text, "" };
+            key.texts = .{ event.source, event.text, event.expanded.text };
             key.open = event.open;
         },
         .tool => |tool| {
@@ -284,7 +284,7 @@ pub const Heights = struct {
             .thinking => |thinking| .{ thinking.text.items, thinking.open },
             .notice => |notice| .{ notice.text, true },
             .compaction => .{ "", true },
-            .event => |event| .{ event.text, event.open },
+            .event => |event| .{ if (event.expanded.runs.len > 0) event.expanded.text else event.text, event.open },
             .tool => |tool| .{ if (tool.streams()) tool.output.items else tool.expanded.text, tool.open },
         };
     }
@@ -295,7 +295,8 @@ pub const Heights = struct {
         const text, const open = shown(item);
         const lines: u32 = @intCast(std.mem.count(u8, text, "\n") + 1 + text.len / @max(width, 1));
         const rows: u32 = switch (item) {
-            .thinking, .event => if (open) lines else 1,
+            .thinking => if (open) lines else 1,
+            .event => if (!open) 1 else if (item.event.expanded.runs.len > 0) 3 + lines else lines,
             // Open tool bodies render inside a box (2 border rows plus the call row).
             .tool => if (!open) 1 else if (limit > 0 and lines > limit) 3 + limit else 3 + lines,
             else => lines,
@@ -861,19 +862,41 @@ const Item = struct {
             },
             .event => |event| {
                 const parts = event.parts();
+                const has_rich = event.expanded.runs.len > 0;
+                const expandable = has_rich or parts.body.len > 0;
                 var segments: std.ArrayList(vaxis.Segment) = .empty;
                 try segments.append(arena, .{ .text = event.source, .style = self.theme.tool_name });
                 try segments.append(arena, .{ .text = "  " });
                 try segments.append(arena, .{ .text = parts.header, .style = self.theme.role(.muted) });
-                if (parts.body.len > 0) {
+                if (expandable) {
                     try segments.append(arena, .{
                         .text = if (event.open) " \u{25be}" else " \u{25b8}",
                         .style = self.theme.decoration,
                     });
-                    if (event.open) {
-                        try segments.append(arena, .{ .text = "\n\n" });
-                        try segments.append(arena, .{ .text = parts.body, .style = self.theme.role(.muted) });
-                    }
+                }
+                if (event.open and has_rich) {
+                    const header = try view_text.text(arena, segments.items, .{}, true);
+                    const body_widget: ?vxfw.Widget = if (event.markdown)
+                        try view_markdown.widget(
+                            arena,
+                            event.expanded.text,
+                            self.theme,
+                            self.transcript.languages,
+                            .{},
+                            .join,
+                            self.sources,
+                        )
+                    else
+                        try view_text.layoutStyled(arena, event.expanded, event.tokens, self.theme);
+                    const content_widget = if (body_widget) |body|
+                        try view_tool.framed(arena, self.theme, header, body)
+                    else
+                        header;
+                    return try gutters.gutter(arena, self.look.event, content_widget);
+                }
+                if (event.open and parts.body.len > 0) {
+                    try segments.append(arena, .{ .text = "\n\n" });
+                    try segments.append(arena, .{ .text = parts.body, .style = self.theme.role(.muted) });
                 }
                 return try gutters.gutter(arena, self.look.event, try view_text.text(arena, segments.items, .{}, true));
             },
@@ -2048,4 +2071,42 @@ test "an item taller than the row limit is cut at the limit" {
     prompt.* = .{ .transcript = &owned, .index = 1, .separator = true };
     const surface = try prompt.widget().draw(context(arena, 4));
     try testing.expectEqual(@as(u16, std.math.maxInt(u16) - 2), surface.size.height);
+}
+
+test "open event with a markdown body renders formatted inside a rounded box" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const ui_content = @import("../../ui/content.zig");
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    const parts = try ui_content.markdownBody(arena, "**bold** answer");
+    owned.apply(.{ .event = .{
+        .source = try testing.allocator.dupe(u8, "agent"),
+        .text = try testing.allocator.dupe(u8, "agent 6 ended with this reply:\n\n**bold** answer"),
+        .body = try ui_content.dupeBody(testing.allocator, parts),
+    } });
+    try testing.expect(owned.items.items[0].event.expandable());
+    owned.toggleItem(0);
+
+    const item_widget = try arena.create(Item);
+    item_widget.* = .{ .transcript = &owned, .index = 0, .separator = false };
+    const surface = try item_widget.widget().draw(context(arena, 50));
+
+    var saw_top_border = false;
+    var saw_bold_b = false;
+    var saw_asterisk = false;
+    for (0..surface.size.height) |row| {
+        for (0..surface.size.width) |col| {
+            const cell = cellAt(surface, @intCast(col), @intCast(row)) orelse continue;
+            if (std.mem.eql(u8, cell.char.grapheme, "\u{256d}")) saw_top_border = true;
+            if (std.mem.eql(u8, cell.char.grapheme, "b") and cell.style.bold) saw_bold_b = true;
+            if (std.mem.eql(u8, cell.char.grapheme, "*")) saw_asterisk = true;
+        }
+    }
+    try testing.expect(saw_top_border);
+    try testing.expect(saw_bold_b);
+    try testing.expect(!saw_asterisk);
 }

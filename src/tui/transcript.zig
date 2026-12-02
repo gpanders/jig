@@ -219,7 +219,18 @@ pub const Transcript = struct {
                 tool.tokens = rendered.tokens;
                 tool.markdown = rendered.markdown;
             },
-            .event => |happened| self.addAside(.{ .event = .{ .source = happened.source, .text = happened.text } }),
+            .event => |happened| {
+                const rendered = body_view.render(self.gpa, self.languages, happened.body) catch body_view.Rendered{};
+                self.drainSyntaxNotice();
+                ui_content.deinitBody(self.gpa, happened.body);
+                self.addAside(.{ .event = .{
+                    .source = happened.source,
+                    .text = happened.text,
+                    .expanded = rendered.block,
+                    .tokens = rendered.tokens,
+                    .markdown = rendered.markdown,
+                } });
+            },
             .notice => |notice| self.addAside(.{ .notice = notice }),
             .compaction => |done| self.addAside(.{ .compaction = done }),
             .response,
@@ -699,6 +710,12 @@ pub const Transcript = struct {
     pub const Event = struct {
         source: []const u8,
         text: []const u8,
+        /// Rendered MIME body when present; empty for plain text events.
+        expanded: ui_content.Block = .{},
+        /// Highlight token per byte of `expanded.text`, or empty.
+        tokens: []const ?syntax.Kind = &.{},
+        /// True when `expanded.text` should be rendered as Markdown.
+        markdown: bool = false,
         open: bool = false,
 
         pub const Parts = struct {
@@ -716,7 +733,7 @@ pub const Transcript = struct {
         }
 
         pub fn expandable(self: Event) bool {
-            return self.parts().body.len > 0;
+            return self.expanded.runs.len > 0 or self.parts().body.len > 0;
         }
     };
 
@@ -755,6 +772,8 @@ pub const Transcript = struct {
                 .event => |event| {
                     gpa.free(event.source);
                     gpa.free(event.text);
+                    event.expanded.deinit(gpa);
+                    if (event.tokens.len > 0) gpa.free(event.tokens);
                 },
             }
         }
