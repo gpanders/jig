@@ -5,6 +5,7 @@ const protocol = @import("../protocol.zig");
 const ui_content = @import("../ui/content.zig");
 const syntax = @import("syntax.zig");
 const body_view = @import("view/body.zig");
+const images = @import("images.zig");
 
 pub const State = enum { running, ok, failed };
 
@@ -34,6 +35,8 @@ pub const ToolResult = struct {
     actions: []const protocol.Action = &.{},
     expanded: protocol.Block = .{},
     tokens: []const ?syntax.Kind = &.{},
+    /// The PNG images in the result, which show after `expanded`.
+    pictures: []const images.Picture = &.{},
     /// Whether the user opened the call to see its expanded result.
     open: bool = false,
     /// Whether the group of calls that this call heads is open.
@@ -109,6 +112,8 @@ pub const Transcript = struct {
     /// The time of the latest `reply_start`, in Unix milliseconds. The
     /// reply's text and thinking items get it.
     reply_time: i64 = 0,
+    /// The data of the images in the items.
+    images: images.Images = .{},
     /// Monotonic counter incremented on every transcript mutation so views can
     /// reuse cached layout across unchanged frames.
     generation: u64 = 0,
@@ -122,6 +127,7 @@ pub const Transcript = struct {
         self.items.deinit(self.gpa);
         for (self.held.items) |item| item.deinit(self.gpa);
         self.held.deinit(self.gpa);
+        self.images.deinit(self.gpa);
         self.* = undefined;
     }
 
@@ -131,6 +137,7 @@ pub const Transcript = struct {
         self.items.clearRetainingCapacity();
         for (self.held.items) |item| item.deinit(self.gpa);
         self.held.clearRetainingCapacity();
+        self.images.clear(self.gpa);
         self.running = false;
         self.generation +%= 1;
     }
@@ -228,6 +235,8 @@ pub const Transcript = struct {
                     tool.elapsed_ms = result.elapsed_ms;
                     tool.summary = result.summary;
                     const rendered = body_view.render(self.gpa, self.languages, result.body) catch body_view.Rendered{};
+                    self.gpa.free(tool.pictures);
+                    tool.pictures = self.pictures(result.body) catch &.{};
                     ui_content.deinitBody(self.gpa, result.body);
                     tool.expanded = rendered.block;
                     tool.tokens = rendered.tokens;
@@ -276,6 +285,19 @@ pub const Transcript = struct {
             .prompts_returned,
             => event.deinit(self.gpa),
         }
+    }
+
+    /// Stores the PNG images in `body`.
+    fn pictures(self: *Transcript, body: ui_content.Body) std.mem.Allocator.Error![]const images.Picture {
+        var found: std.ArrayList(images.Picture) = .empty;
+        errdefer found.deinit(self.gpa);
+        for (body) |part| {
+            const value = part.bundle.get(images.mime_png) orelse continue;
+            if (value != .text) continue;
+            const picture = try self.images.add(self.gpa, value.text) orelse continue;
+            try found.append(self.gpa, picture);
+        }
+        return found.toOwnedSlice(self.gpa);
     }
 
     /// Where a call goes: after the subtree of calls that its parent made so
@@ -821,6 +843,7 @@ pub const Transcript = struct {
                     tool.summary.deinit(gpa);
                     tool.expanded.deinit(gpa);
                     if (tool.tokens.len > 0) gpa.free(tool.tokens);
+                    gpa.free(tool.pictures);
                     gpa.free(tool.output.allocatedSlice());
                 },
                 .notice => |notice| gpa.free(notice.text),
@@ -897,6 +920,30 @@ test "a reply's items and a call's result keep the times that the core sent" {
     try testing.expectEqual(20, items[1].assistant.time);
     try testing.expectEqual(30, items[2].tool.ended_ms.?);
     try testing.expectEqual(40, items[3].assistant.time);
+}
+
+test "a call's result keeps its PNG images, and clearing the transcript drops them" {
+    const gpa = testing.allocator;
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+    transcript.apply(try makeCall(gpa, "a"));
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    var result = try makeResult(gpa, "a", "done", "", false);
+    result.tool_result.body = try ui_content.dupeBody(gpa, &.{
+        try ui_content.imagePart(arena_state.allocator(), images.mime_png, images.test_png, "shot.png"),
+    });
+    transcript.apply(result);
+
+    const tool = transcript.items.items[0].tool;
+    try testing.expectEqualStrings("shot.png", tool.expanded.text);
+    try testing.expectEqual(1, tool.pictures.len);
+    try testing.expectEqual(2, tool.pictures[0].width);
+    try testing.expectEqual(3, tool.pictures[0].height);
+    try testing.expectEqualStrings(images.test_png, transcript.images.get(tool.pictures[0].id).?);
+
+    transcript.clear();
+    try testing.expectEqual(null, transcript.images.get(1));
 }
 
 test "text deltas join one assistant item" {

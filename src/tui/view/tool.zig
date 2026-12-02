@@ -17,6 +17,7 @@ const Memo = @import("Memo.zig");
 const selections = @import("selection.zig");
 const syntax = @import("../syntax.zig");
 const view_markdown = @import("markdown.zig");
+const view_picture = @import("picture.zig");
 const view_text = @import("text.zig");
 const gutters = @import("gutter.zig");
 const Prefixed = view_text.Prefixed;
@@ -283,6 +284,11 @@ const Body = struct {
                 if (tool.streams()) &.{} else tool.tokens,
                 theme,
             )) |expanded| try out.append(arena, expanded);
+            if (!tool.streams()) for (tool.pictures) |picture| {
+                const shown = try arena.create(view_picture.Picture);
+                shown.* = .{ .picture = picture };
+                try out.append(arena, shown.widget());
+            };
         }
     }
 
@@ -1187,6 +1193,30 @@ test "the call of a body in a box keeps its part of the box while the result scr
     );
     try testing.expectEqualStrings("  \u{2502} a", (try rowText(arena, tall, 2))[0..7]);
     try testing.expectEqualStrings("  \u{2502} 1", (try rowText(arena, tall, 6))[0..7]);
+}
+
+test "an open call shows the pictures of its result below its text" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var shot = try TestTool.init(arena, .ok, "shot.png", &.{}, "shot.png: image/png", true);
+    shot.tool.pictures = &.{.{ .id = 3, .width = 20, .height = 40 }};
+    const surface = try shot.draw(arena, 30);
+
+    var placed: std.ArrayList(struct { col: u16, row: u16 }) = .empty;
+    for (0..surface.size.height) |row| for (0..surface.size.width) |col| {
+        const cell = cellAt(surface, @intCast(col), @intCast(row)) orelse continue;
+        const placement = cell.image orelse continue;
+        try testing.expectEqual(3, placement.img_id);
+        try placed.append(arena, .{ .col = @intCast(col), .row = @intCast(row) });
+    };
+    try testing.expectEqual(2, placed.items.len);
+    const above = try rowText(arena, surface, placed.items[0].row - 1);
+    try testing.expectEqualStrings("shot.png: image/png", std.mem.trim(u8, above, " \u{2502}"));
+    try testing.expectEqual(placed.items[0].col, placed.items[1].col);
+    try testing.expectEqual(placed.items[0].row + 1, placed.items[1].row);
 }
 
 test "a failed call shows the first line of its error while collapsed" {

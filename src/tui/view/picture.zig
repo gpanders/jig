@@ -1,0 +1,100 @@
+//! A PNG image that the terminal draws over cells with the kitty graphics
+//! protocol.
+
+const std = @import("std");
+const vaxis = @import("vaxis");
+const images = @import("../images.zig");
+
+const vxfw = vaxis.vxfw;
+
+/// The most rows a picture covers.
+pub const max_rows = 20;
+
+/// The cell size when the terminal does not report one.
+const default_cell: vxfw.Size = .{ .width = 10, .height = 20 };
+
+/// The cells that `picture` covers, for cells of `cell` pixels. A picture
+/// shrinks to `columns` and `max_rows` and keeps its shape. It never grows.
+pub fn fit(picture: images.Picture, cell_in: vxfw.Size, columns: u16) vxfw.Size {
+    const cell = if (cell_in.width == 0 or cell_in.height == 0) default_cell else cell_in;
+    const natural_cols = @as(f64, @floatFromInt(picture.width)) / @as(f64, @floatFromInt(cell.width));
+    const natural_rows = @as(f64, @floatFromInt(picture.height)) / @as(f64, @floatFromInt(cell.height));
+    const scale = @min(1.0, @as(f64, @floatFromInt(columns)) / natural_cols, max_rows / natural_rows);
+    const cols: u16 = @intFromFloat(@max(1.0, @ceil(natural_cols * scale)));
+    const rows: u16 = @intFromFloat(@max(1.0, @ceil(natural_rows * scale)));
+    return .{ .width = @min(cols, @max(columns, 1)), .height = rows };
+}
+
+pub const Picture = struct {
+    picture: images.Picture,
+
+    pub fn widget(self: *const Picture) vxfw.Widget {
+        return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
+    }
+
+    fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *const Picture = @ptrCast(@alignCast(ptr));
+        return self.draw(ctx);
+    }
+
+    /// Places one slice of the image on each row, so the rows that a scroll
+    /// leaves in view still show their part.
+    fn draw(self: *const Picture, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const width = ctx.max.width orelse return vxfw.Surface.empty(self.widget());
+        if (width == 0) return vxfw.Surface.empty(self.widget());
+        const size = fit(self.picture, ctx.cell_size, width);
+        const surface = try vxfw.Surface.init(ctx.arena, self.widget(), size);
+        const height: u32 = self.picture.height;
+        for (0..size.height) |row| {
+            const top: u16 = @intCast(row * height / size.height);
+            const bottom: u16 = @intCast((row + 1) * height / size.height);
+            surface.buffer[row * size.width].image = .{
+                .img_id = self.picture.id,
+                .options = .{
+                    .clip_region = .{ .x = 0, .y = top, .width = self.picture.width, .height = bottom - top },
+                    .size = .{ .rows = 1, .cols = size.width },
+                },
+            };
+        }
+        return surface;
+    }
+};
+
+const testing = std.testing;
+
+test "a picture keeps its size when it fits, and shrinks to the width or the row limit" {
+    const cell: vxfw.Size = .{ .width = 10, .height = 20 };
+    const cases = [_]struct { u16, u16, vxfw.Size, vxfw.Size }{
+        .{ 200, 100, cell, .{ .width = 20, .height = 5 } },
+        .{ 1000, 100, cell, .{ .width = 40, .height = 2 } },
+        .{ 100, 2000, cell, .{ .width = 2, .height = 20 } },
+        .{ 2, 3, cell, .{ .width = 1, .height = 1 } },
+        .{ 200, 100, .{}, .{ .width = 20, .height = 5 } },
+    };
+    for (cases) |case| {
+        const picture: images.Picture = .{ .id = 1, .width = case[0], .height = case[1] };
+        try testing.expectEqual(case[3], fit(picture, case[2], 40));
+    }
+}
+
+test "each row of a picture shows its own slice of the image" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const picture: Picture = .{ .picture = .{ .id = 4, .width = 200, .height = 100 } };
+    const surface = try picture.widget().draw(.{
+        .arena = arena_state.allocator(),
+        .min = .{},
+        .max = .{ .width = 40, .height = null },
+        .cell_size = .{ .width = 10, .height = 20 },
+    });
+    try testing.expectEqual(vxfw.Size{ .width = 20, .height = 5 }, surface.size);
+    for (0..5) |row| {
+        const placement = surface.buffer[row * 20].image.?;
+        try testing.expectEqual(4, placement.img_id);
+        try testing.expectEqual(@as(?u16, @intCast(row * 20)), placement.options.clip_region.?.y);
+        try testing.expectEqual(@as(?u16, 20), placement.options.clip_region.?.height);
+        try testing.expectEqual(@as(?u16, 1), placement.options.size.?.rows);
+        try testing.expectEqual(@as(?u16, 20), placement.options.size.?.cols);
+        try testing.expectEqual(null, surface.buffer[row * 20 + 1].image);
+    }
+}

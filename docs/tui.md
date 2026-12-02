@@ -153,6 +153,10 @@ Omitted `markdown` and `ui` slots derive from `roles` (for example, `done` uses 
 
 In the TUI, the arrow keys, `tab`, `shift+tab`, `ctrl+p`, and `ctrl+n` move in a list, and `enter` answers. In a confirm dialog, `y` and `n` answer too. Pressing `esc` or `ctrl+c` cancels a dialog.
 
+## Images
+
+In a terminal that supports the kitty graphics protocol, such as kitty or Ghostty, an open tool call shows the PNG images in its result below its text. For example, an open `read` call of a PNG file shows the image. An image keeps its size when it fits. A larger image shrinks to the width of the call and to 20 rows. Other terminals show the text of the result only.
+
 ## Syntax highlighting
 
 The TUI highlights `read`, `write`, `edit`, `bash`, and `lua` tool bodies (plus code parts from Lua tools) using tree-sitter grammars loaded dynamically at run time.

@@ -16,6 +16,7 @@ const models = @import("../models.zig");
 const chrome = @import("chrome.zig");
 const editors = @import("editor.zig");
 const transcripts = @import("transcript.zig");
+const images = @import("images.zig");
 const transcript_view = @import("view/transcript.zig");
 const syntax = @import("syntax.zig");
 const View = @import("view/root.zig").View;
@@ -583,6 +584,8 @@ pub const Tui = struct {
     tty_buffer: [4096]u8 = undefined,
     tty: vaxis.Tty = undefined,
     vx: vaxis.Vaxis = undefined,
+    /// The images that the terminal holds.
+    uploads: images.Uploads = .{},
     /// Its queue is the one queue the TUI reads, also before `open`.
     loop: vaxis.Loop(Event),
     signal_resize: bool = false,
@@ -738,6 +741,7 @@ pub const Tui = struct {
     /// Frees the TUI, its state and the events nobody read.
     pub fn deinit(self: *Tui) void {
         self.timers.deinit();
+        self.uploads.deinit(self.gpa);
         while (self.loop.queue.tryPop() catch null) |event| switch (event) {
             .core => |unread| unread.deinit(self.gpa),
             .core_ended => |output| self.gpa.free(output),
@@ -840,6 +844,7 @@ pub const Tui = struct {
         try self.vx.setMouseMode(writer, true);
         try self.vx.setBracketedPaste(writer, true);
         try self.vx.queryTerminal(writer, .fromSeconds(1));
+        self.uploads.forget();
         // The shell, not jig, got the signals of a resize while jig was stopped.
         try self.resize(try self.tty.getWinsize());
         try self.showChrome();
@@ -862,6 +867,10 @@ pub const Tui = struct {
         // ziglint-ignore: Z026
         self.vx.clearProgramStatus(writer, null) catch {};
         self.writePopTitle(writer);
+        if (self.vx.caps.kitty_graphics) {
+            // ziglint-ignore: Z026
+            writer.writeAll(images.delete_all) catch {};
+        }
         self.timers.stop();
         if (self.signal_resize) {
             self.loop.uninstallResizeHandler();
@@ -996,6 +1005,9 @@ pub const Tui = struct {
                 try self.draw(self.vx.window());
             }
             self.vx.setMouseShape(self.mouse_shape);
+            if (self.vx.caps.kitty_graphics) {
+                try self.uploads.send(self.gpa, self.tty.writer(), &self.transcript.images, self.vx.screen.buf);
+            }
             const span = trace.begin("tui.render");
             defer span.end();
             try self.vx.render(self.tty.writer());
@@ -1584,7 +1596,7 @@ pub const Tui = struct {
     pub fn attach(self: *Tui, core: protocol.Sink(protocol.Request, .blocking)) !void {
         self.core = core;
         self.core_answered = false;
-        const tui_accept: []const []const u8 = &.{
+        const tui_accept = [_][]const u8{
             protocol.ui_content.mime_code,
             protocol.ui_content.mime_diff,
             protocol.ui_content.mime_segments,
@@ -1611,7 +1623,10 @@ pub const Tui = struct {
             .name = tui_options.name,
             .options = .{ .text = options },
             .actions = &own_actions,
-            .accept = tui_accept,
+            .accept = if (self.opened and self.vx.caps.kitty_graphics)
+                &(tui_accept ++ [_][]const u8{images.mime_png})
+            else
+                &tui_accept,
             .option_maps = &.{"modes"},
         } });
         if (!self.request(method, null)) {

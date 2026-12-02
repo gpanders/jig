@@ -104,6 +104,7 @@ fn renderBundle(
         for (bundle.entries) |entry| {
             if (entry.value != .text) continue;
             if (std.mem.eql(u8, entry.mime, content.mime_plain)) continue;
+            if (std.mem.startsWith(u8, entry.mime, "image/")) continue;
             if (syntax.resolve(entry.mime)) |lang| {
                 const lines = try content.codeLines(arena, entry.value.text, null);
                 return renderCode(arena, languages, out, .{ .language = lang, .lines = lines });
@@ -591,6 +592,17 @@ test "body.render formats code lines with right-aligned muted prefixes and trail
     try testing.expectEqualStrings(" 9  ", block.slice(block.runs[0]));
     try testing.expectEqual(Role.muted, block.runs[block.runs.len - 1].style.role);
     try testing.expectEqual(@as(usize, 0), rendered.tokens.len);
+}
+
+test "body.render shows an image part as its text" {
+    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    defer languages.deinit();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const part = try content.imagePart(arena_state.allocator(), "image/png", "iVBORw0KGgo=", "shot.png");
+    const rendered = try render(testing.allocator, &languages, &.{part});
+    defer rendered.deinit(testing.allocator);
+    try testing.expectEqualStrings("shot.png", rendered.block.text);
 }
 
 test "body.render highlights lua code parts and keeps line-number prefixes uncolored" {

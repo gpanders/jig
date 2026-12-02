@@ -3264,6 +3264,8 @@ test {
     _ = @import("providers/fake.zig");
     _ = @import("testing.zig");
     _ = @import("tools.zig");
+    _ = @import("tui/images.zig");
+    _ = @import("tui/view/picture.zig");
     _ = @import("tui/transcript.zig");
     _ = @import("tui/local_time.zig");
     _ = @import("trace.zig");
