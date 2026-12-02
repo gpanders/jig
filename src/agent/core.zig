@@ -2694,6 +2694,15 @@ const Harness = struct {
         return seen;
     }
 
+    /// Waits until the root agent has no run.
+    fn waitIdle(self: *Harness) !void {
+        const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(10));
+        while (self.inspect(self.core.id).running) {
+            if (!std.Io.Clock.awake.now(testing.io).compare(.lt, deadline)) return error.Timeout;
+            try testing.io.sleep(.fromMilliseconds(1), .awake);
+        }
+    }
+
     fn submit(self: *Harness, prompt: []const u8) !void {
         self.log.collect();
         const answered = self.log.count(.response);
@@ -10401,12 +10410,7 @@ test "attaching after a detached interrupt delivers the notice once and returns 
     try harness.send(.detach);
     try harness.log.waitFor(.response, 3);
     try harness.interrupt();
-    // Wait until the detached run finishes before attaching the next UI.
-    const deadline = std.Io.Clock.awake.now(testing.io).addDuration(.fromSeconds(5));
-    while (harness.inspect("").running) {
-        if (!std.Io.Clock.awake.now(testing.io).compare(.lt, deadline)) return error.Timeout;
-        try testing.io.sleep(.fromMilliseconds(1), .awake);
-    }
+    try harness.waitIdle();
 
     try harness.sendFrom(second.sink(), .{ .attach = .{} });
     try harness.subscribeFrom(second.sink());
