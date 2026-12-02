@@ -65,18 +65,25 @@ pub fn reset(self: *Latch) void {
 /// wait was canceled first.
 pub fn wait(self: *Latch, io: std.Io, timeout: std.Io.Timeout) bool {
     const deadline = timeout.toDeadline(io);
-    while (true) {
+    const set_now = while (true) {
         self.event.waitTimeout(io, deadline) catch |err| switch (err) {
-            error.Canceled => return self.event.isSet(),
+            error.Canceled => break self.event.isSet(),
             // A spurious wakeup also reports a timeout.
             error.Timeout => if (expired(io, deadline)) {
-                return self.event.isSet();
+                break self.event.isSet();
             } else {
                 continue;
             },
         };
-        return true;
+        break true;
+    };
+    if (set_now) {
+        // Wait for `set` to finish notifying listeners and release `lock` before
+        // returning so callers can safely destroy a stack-allocated latch.
+        self.lock.lockUncancelable(io);
+        self.lock.unlock(io);
     }
+    return set_now;
 }
 
 /// Whether `deadline` has passed. It must be `.none`, which never expires, or a
@@ -138,4 +145,24 @@ test "a wait times out until the signal is set, then reset clears it" {
 
     latch.reset();
     try testing.expect(!latch.isSet());
+}
+
+test "wait does not return while set still holds the latch" {
+    const io = testing.io;
+    const Runner = struct {
+        fn setLatch(target: *Latch, run_io: std.Io) void {
+            target.set(run_io);
+        }
+    };
+    var group: std.Io.Group = .init;
+    defer group.cancel(io);
+    for (0..500) |_| {
+        const latch = try testing.allocator.create(Latch);
+        latch.* = .{};
+        group.async(io, Runner.setLatch, .{ latch, io });
+        try testing.expect(latch.wait(io, .none));
+        @memset(std.mem.asBytes(latch), 0xaa);
+        testing.allocator.destroy(latch);
+    }
+    try group.await(io);
 }

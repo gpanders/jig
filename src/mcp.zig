@@ -241,9 +241,10 @@ const StoredToken = struct {
 };
 
 const StdioPending = struct {
-    done: Latch = .{},
+    done: Io.Event = .unset,
     raw_json: ?[]u8 = null,
     failed: bool = false,
+    answered: bool = false,
 };
 
 const StdioClient = struct {
@@ -423,30 +424,42 @@ const StdioClient = struct {
             if (!self.running or self.closed) return failHttp(diagnostics, "stdio server disconnected", .{});
             try self.pending.put(self.owner.gpa, id, &wait);
         }
-        self.writeLine(body) catch {
-            self.state_lock.lockUncancelable(io);
-            _ = self.pending.remove(id);
-            self.state_lock.unlock(io);
-            return failHttp(diagnostics, "stdio server disconnected", .{});
+        var answered = false;
+        var failed = false;
+        var raw_json: ?[]u8 = null;
+        defer if (raw_json) |buf| self.owner.gpa.free(buf);
+        const write_ok = blk: {
+            defer {
+                self.state_lock.lockUncancelable(io);
+                defer self.state_lock.unlock(io);
+                _ = self.pending.remove(id);
+                answered = wait.answered;
+                failed = wait.failed;
+                raw_json = wait.raw_json;
+                wait.raw_json = null;
+            }
+            self.writeLine(body) catch break :blk false;
+            if (abort) |latch| {
+                var on_abort: Latch.Listener = .{ .event = &wait.done };
+                latch.listen(io, &on_abort);
+                defer latch.unlisten(io, &on_abort);
+                // ziglint-ignore: Z026
+                wait.done.wait(io) catch {};
+            } else {
+                // ziglint-ignore: Z026
+                wait.done.wait(io) catch {};
+            }
+            break :blk true;
         };
-
-        const got_reply = waitLatchOrAbort(io, &wait.done, abort);
-        if (!got_reply) {
-            self.state_lock.lockUncancelable(io);
-            _ = self.pending.remove(id);
-            const late_raw = wait.raw_json;
-            wait.raw_json = null;
-            self.state_lock.unlock(io);
-            if (late_raw) |buf| self.owner.gpa.free(buf);
+        if (!write_ok) return failHttp(diagnostics, "stdio server disconnected", .{});
+        if (!answered) {
             self.sendCancel(arena, id);
             return error.Aborted;
         }
-        if (wait.failed or wait.raw_json == null) {
+        if (failed or raw_json == null) {
             return failHttp(diagnostics, "stdio server disconnected", .{});
         }
-        const raw = wait.raw_json.?;
-        defer self.owner.gpa.free(raw);
-        return std.json.parseFromSliceLeaky(std.json.Value, arena, raw, .{}) catch |err| switch (err) {
+        return std.json.parseFromSliceLeaky(std.json.Value, arena, raw_json.?, .{}) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => return failHttp(diagnostics, "stdio server sent invalid JSON", .{}),
         };
@@ -528,6 +541,7 @@ const StdioClient = struct {
         defer self.state_lock.unlock(io);
         const entry = self.pending.fetchRemove(id) orelse return;
         const waiter = entry.value;
+        waiter.answered = true;
         waiter.raw_json = self.owner.gpa.dupe(u8, trimmed) catch {
             waiter.failed = true;
             waiter.done.set(io);
@@ -592,6 +606,7 @@ const StdioClient = struct {
         var it = self.pending.valueIterator();
         while (it.next()) |waiter| {
             waiter.*.failed = true;
+            waiter.*.answered = true;
             waiter.*.done.set(self.owner.io);
         }
         self.pending.clearRetainingCapacity();
@@ -705,22 +720,6 @@ const StdioClient = struct {
         std.posix.kill(-pid, sig) catch {};
     }
 };
-
-fn waitLatchOrAbort(io: Io, done: *Latch, abort: ?*Latch) bool {
-    const stop = abort orelse {
-        _ = done.wait(io, .none);
-        return done.isSet();
-    };
-    var wake: Io.Event = .unset;
-    var on_done: Latch.Listener = .{ .event = &wake };
-    var on_abort: Latch.Listener = .{ .event = &wake };
-    done.listen(io, &on_done);
-    defer done.unlisten(io, &on_done);
-    stop.listen(io, &on_abort);
-    defer stop.unlisten(io, &on_abort);
-    while (!done.isSet() and !stop.isSet()) wake.wait(io) catch break;
-    return done.isSet();
-}
 
 const Connection = struct {
     owner: *Servers,
