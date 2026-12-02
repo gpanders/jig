@@ -556,7 +556,7 @@ pub const Host = struct {
         fn body(vm: *lua.Vm, self: *PathsRequest) void {
             const state = vm.state;
             _ = c.lua_getglobal(state, "jig");
-            c.lua_createtable(state, 0, 6);
+            c.lua_createtable(state, 0, @typeInfo(Paths).@"struct".field_names.len);
             inline for (comptime @typeInfo(Paths).@"struct".field_names) |name| {
                 if (@field(self.paths, name)) |path| {
                     lua.pushString(state, path);

@@ -194,7 +194,7 @@ fn formatReport(
         .file = if (report.file != null and file.failure == null) file.path else null,
         .file_bytes = file.bytes,
         .file_total = file.total,
-        .body = if (report.body.len > 0 and report.omitted == 0 and lines.len == 0 and report.file == null)
+        .body = if (report.body.len > 0 and shaped.omitted == 0 and lines.len == 0 and report.file == null)
             report.body
         else
             &.{},
@@ -1041,31 +1041,35 @@ const Job = struct {
         var shown = new[skip..];
         const held = if (self.ended == null) content.partialEnd(shown) else 0;
         shown = shown[0 .. shown.len - held];
-        self.read_to = self.total - held;
-
+        const next_read_to = self.total - held;
+        var mark_result_read = false;
         var text = try arena.dupe(u8, shown);
         var body: tools.content.Body = &.{};
         if (self.status != null and !self.result_read and (self.result_text.len > 0 or self.has_outcome_body)) {
-            self.result_read = true;
+            mark_result_read = true;
             if (text.len == 0) {
                 text = try arena.dupe(u8, self.result_text);
                 if (self.has_outcome_body) body = try tools.content.dupeBody(arena, self.end_body);
-            } else if (!std.mem.eql(u8, text, self.result_text)) {
+            } else if (self.result_text.len > 0 and !std.mem.eql(u8, text, self.result_text)) {
                 const gap = if (std.mem.endsWith(u8, text, "\n")) "\n" else "\n\n";
                 text = try std.mem.concat(arena, u8, &.{ text, gap, self.result_text });
             } else if (self.has_outcome_body) {
                 body = try tools.content.dupeBody(arena, self.end_body);
             }
         }
+        const tool_name = try arena.dupe(u8, self.tool);
+        const file = if (self.spill_fn) |read_spill| try read_spill(self.state, arena, io, self.total) else null;
+        self.read_to = next_read_to;
+        if (mark_result_read) self.result_read = true;
         return .{
-            .tool = try arena.dupe(u8, self.tool),
+            .tool = tool_name,
             .text = text,
             .omitted = lost + skip,
             .status = self.status,
             .incomplete = self.incomplete,
             .elapsed_ms = self.elapsedMs(io),
             .call = self.sandbox_call,
-            .file = if (self.spill_fn) |read_spill| try read_spill(self.state, arena, io, self.total) else null,
+            .file = file,
             .body = body,
         };
     }

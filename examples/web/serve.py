@@ -185,6 +185,9 @@ class SocketBridge:
         self.core_gone = threading.Event()
 
     def connect(self):
+        with self.lock:
+            if self.stopping.is_set():
+                raise OSError("bridge is stopping")
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             sock.connect(self.sock_path)
@@ -193,6 +196,10 @@ class SocketBridge:
             raise
         client = SocketClient(sock)
         with self.lock:
+            if self.stopping.is_set():
+                client.closed = True
+                client.close_socket()
+                raise OSError("bridge is stopping")
             self.clients[client.token] = client
         threading.Thread(target=self._read, args=(client,), daemon=True).start()
         return client
@@ -255,12 +262,27 @@ class SocketBridge:
             to_close = list(self.clients.values()) + list(self.pending_close)
             self.clients.clear()
             self.pending_close.clear()
+            for client in to_close:
+                client.closed = True
         for client in to_close:
-            client.closed = True
             if client.close_timer is not None:
                 client.close_timer.cancel()
             client.put("close", None)
             client.close_socket()
+
+    def _core_alive_fast(self):
+        if not os.path.exists(self.sock_path):
+            return False
+        pid_path = os.path.join(os.path.dirname(self.sock_path), "pid")
+        try:
+            with open(pid_path, "r", encoding="utf-8") as f:
+                pid = int(f.read().strip())
+            if pid > 0:
+                os.kill(pid, 0)
+                return True
+        except (OSError, ValueError):
+            pass
+        return _socket_accepts(self.sock_path)
 
     def watch(self, shutdown_fn):
         while not self.stopping.is_set():
@@ -272,7 +294,7 @@ class SocketBridge:
                 return
             with self.lock:
                 has_clients = bool(self.clients)
-            if not has_clients and not _socket_accepts(self.sock_path):
+            if not has_clients and not self._core_alive_fast():
                 shutdown_fn()
                 return
 
@@ -443,7 +465,7 @@ def main():
         print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
         if args.background:
             _daemonize()
-        signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+        signal.signal(signal.SIGTERM, lambda *_: bridge.core_gone.set())
         threading.Thread(target=bridge.watch, args=(server.shutdown,), daemon=True).start()
         try:
             server.serve_forever()
@@ -455,20 +477,24 @@ def main():
         return
 
     if args.background:
-        print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
-        _daemonize()
+        sys.exit("--background requires --socket or --session")
 
     bridge = Bridge([args.jig, "serve", "--stdio", *args.core_args])
     server.RequestHandlerClass = handler(bridge, token, port)
-    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+    stop_event = threading.Event()
+    signal.signal(signal.SIGTERM, lambda *_: stop_event.set())
+
+    def stop_watcher():
+        stop_event.wait()
+        server.shutdown()
 
     def read():
         bridge.read()
-        server.shutdown()
+        stop_event.set()
 
+    threading.Thread(target=stop_watcher, daemon=True).start()
     threading.Thread(target=read, daemon=True).start()
-    if not args.background:
-        print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
+    print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -2381,7 +2381,7 @@ const SessionSlot = struct {
         self.lock.unlock(self.io);
         if (claim_parent) |parent| {
             const sid = message.response.outcome.result.attach.session.id;
-            if (sid.len > 0) {
+            if (shims.isSafeName(sid)) {
                 var buf: [std.fs.max_path_bytes]u8 = undefined;
                 if (std.mem.print(&buf, "{s}/{s}", .{ parent, sid })) |dir| {
                     if (shims.readPid(self.io, dir)) |pid| self.child.claim(pid);

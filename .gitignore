@@ -3,3 +3,5 @@ zig-out/
 zig-pkg/
 scratch/
 uucode_generate
+__pycache__/
+*.pyc

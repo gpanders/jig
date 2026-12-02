@@ -1769,10 +1769,12 @@ pub const Tui = struct {
 
     const busy = "the agent is busy; try again";
 
+    const SubmitMode = enum { normal, interrupt };
+
     /// Sends the prompt in the editor to the core, or keeps it in the editor
-    /// and reports why not. When `interrupt` is true, interrupts an active run
+    /// and reports why not. With `.interrupt`, interrupts an active run
     /// without a notice so the prompt sends immediately.
-    fn submit(self: *Tui, interrupt: bool) !void {
+    fn submit(self: *Tui, mode: SubmitMode) !void {
         if (self.editor.isEmpty()) {
             return;
         }
@@ -1784,7 +1786,7 @@ pub const Tui = struct {
         const agent = try self.gpa.dupe(u8, self.rootId());
         errdefer self.gpa.free(agent);
         const copy = try self.gpa.dupe(u8, prompt);
-        if (self.request(.{ .submit = .{ .agent = agent, .text = copy, .interrupt = interrupt } }, prompt)) {
+        if (self.request(.{ .submit = .{ .agent = agent, .text = copy, .interrupt = mode == .interrupt } }, prompt)) {
             self.editor.clear();
             return;
         }
@@ -3639,10 +3641,10 @@ pub const Tui = struct {
                 if (self.editor.isEmpty()) return .passed;
                 self.editor.clear();
             },
-            .submit => try self.submit(false),
+            .submit => try self.submit(.normal),
             .submit_now => {
                 if (self.editor.isEmpty()) return .passed;
-                try self.submit(true);
+                try self.submit(.interrupt);
             },
             .newline => try self.editor.newline(),
             .cursor_home => try self.editor.cursorHome(self.width),

@@ -1,10 +1,12 @@
 import json
 import os
 import select
+import shlex
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.request
@@ -284,32 +286,35 @@ class JournalSummaryTest(unittest.TestCase):
 class RuntimeParentTest(unittest.TestCase):
     def test_runtime_parent_matches_platform_rules(self):
         with tempfile.TemporaryDirectory() as tmp:
-            old_tmp = os.environ.get("TMPDIR")
-            old_xdg = os.environ.get("XDG_RUNTIME_DIR")
-            try:
-                if sys.platform == "darwin":
-                    os.environ["TMPDIR"] = tmp
-                    self.assertEqual(os.path.join(os.path.realpath(tmp), "jig"), serve._runtime_parent())
-                    os.environ["TMPDIR"] = "/tmp"
-                    self.assertEqual(f"/private/tmp/jig-{os.getuid()}", serve._runtime_parent())
-                else:
-                    os.environ["XDG_RUNTIME_DIR"] = tmp
-                    self.assertEqual(os.path.join(tmp, "jig"), serve._runtime_parent())
-                    os.environ.pop("XDG_RUNTIME_DIR", None)
-                    self.assertEqual(f"/tmp/jig-{os.getuid()}", serve._runtime_parent())
-            finally:
-                if old_tmp is None:
-                    os.environ.pop("TMPDIR", None)
-                else:
-                    os.environ["TMPDIR"] = old_tmp
-                if old_xdg is None:
-                    os.environ.pop("XDG_RUNTIME_DIR", None)
-                else:
-                    os.environ["XDG_RUNTIME_DIR"] = old_xdg
+            if sys.platform == "darwin":
+                self.assertEqual(os.path.join(os.path.realpath(tmp), "jig"), serve._runtime_parent_for({"TMPDIR": tmp}))
+                self.assertEqual(f"/private/tmp/jig-{os.getuid()}", serve._runtime_parent_for({"TMPDIR": "/tmp"}))
+            else:
+                self.assertEqual(os.path.join(tmp, "jig"), serve._runtime_parent_for({"XDG_RUNTIME_DIR": tmp}))
+                self.assertEqual(f"/tmp/jig-{os.getuid()}", serve._runtime_parent_for({}))
 
 
 @unittest.skipUnless(os.path.exists(JIG), "jig is not built")
 class SocketAttachTest(unittest.TestCase):
+    def _isolated_env(self, tmp, extra=None):
+        env = {
+            **os.environ,
+            "HOME": tmp,
+            "TMPDIR": tmp,
+            "XDG_RUNTIME_DIR": tmp,
+            "XDG_STATE_HOME": os.path.join(tmp, "state"),
+            "XDG_CONFIG_HOME": os.path.join(tmp, "config"),
+        }
+        if extra:
+            env.update(extra)
+        return env
+
+    def _readline_timeout(self, stream, timeout=10.0):
+        ready, _, _ = select.select([stream], [], [], timeout)
+        if not ready:
+            self.fail(f"timed out waiting for line after {timeout}s")
+        return stream.readline()
+
     def _start_core(self, env):
         core = subprocess.Popen(
             [JIG, "serve", "--no-session", "--no-init", "--model", "fake"],
@@ -319,29 +324,34 @@ class SocketAttachTest(unittest.TestCase):
         )
         self.addCleanup(self._stop_core, core)
         parent = serve._runtime_parent_for(env)
-        deadline = os.times().elapsed + 5.0
-        while os.times().elapsed < deadline:
+        deadline = time.monotonic() + 5.0
+        while time.monotonic() < deadline:
             if os.path.isdir(parent):
                 with os.scandir(parent) as entries:
                     for entry in entries:
                         sock_path = os.path.join(entry.path, "sock")
                         if entry.is_dir() and serve._probe_socket(sock_path) is not None:
                             return core, entry.name, sock_path
-            subprocess.run([sys.executable, "-c", "import time; time.sleep(0.05)"], check=True)
-        core.terminate()
-        core.wait(timeout=5)
+            time.sleep(0.05)
+        self._stop_core(core)
         self.fail("core socket did not appear")
 
     def _stop_core(self, core):
         if core.poll() is None:
             core.terminate()
-            core.wait(timeout=10)
+            try:
+                core.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                core.kill()
+                core.wait(timeout=5)
+        for stream in (core.stdin, core.stdout, core.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
 
     def test_socket_mode_attaches_streams_and_leaves_core_running_on_proxy_exit(self):
         with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "TMPDIR": tmp, "XDG_RUNTIME_DIR": tmp}
+            env = self._isolated_env(tmp)
             core, sid, sock_path = self._start_core(env)
-            self.addCleanup(self._stop_core, core)
 
             proc = subprocess.Popen(
                 [sys.executable, os.path.join(HERE, "serve.py"), "--port", "0", "--socket", sock_path],
@@ -349,7 +359,8 @@ class SocketAttachTest(unittest.TestCase):
                 text=True,
                 env=env,
             )
-            url = proc.stdout.readline().strip()
+            self.addCleanup(self._stop_core, proc)
+            url = self._readline_timeout(proc.stdout).strip()
             base, _, query = url.partition("/?")
             token = query.removeprefix("token=")
 
@@ -363,6 +374,7 @@ class SocketAttachTest(unittest.TestCase):
 
             handle = Handle()
             client = Client(handle, handle.get("/events"))
+            self.addCleanup(client.close)
             attached = client.attach()
             self.assertEqual(sid, attached["result"]["session"]["id"])
             self.assertIsNone(client.call("submit", {"agent": sid, "text": "ping"})["result"])
@@ -370,18 +382,15 @@ class SocketAttachTest(unittest.TestCase):
             self.assertEqual("pong", reply["params"])
             client.close()
 
-            proc.terminate()
-            proc.wait(timeout=10)
-            proc.stdout.close()
+            self._stop_core(proc)
             # Terminating the proxy does not kill the core it attached to.
             self.assertIsNone(core.poll())
             self.assertIsNotNone(serve._probe_socket(sock_path))
 
     def test_session_background_mode_returns_url_and_exits_when_core_stops(self):
         with tempfile.TemporaryDirectory() as tmp:
-            env = {**os.environ, "TMPDIR": tmp, "XDG_RUNTIME_DIR": tmp}
+            env = self._isolated_env(tmp)
             core, sid, _ = self._start_core(env)
-            self.addCleanup(self._stop_core, core)
 
             result = subprocess.run(
                 [sys.executable, os.path.join(HERE, "serve.py"), "--port", "0", "--session", sid, "--background"],
@@ -416,13 +425,13 @@ class SocketAttachTest(unittest.TestCase):
             core.wait(timeout=10)
 
             # Background proxy shuts down once the core socket disappears.
-            deadline = os.times().elapsed + 5.0
-            while os.times().elapsed < deadline:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
                 try:
                     urllib.request.urlopen(f"{base}/", timeout=1)
                 except OSError:
                     break
-                subprocess.run([sys.executable, "-c", "import time; time.sleep(0.05)"], check=True)
+                time.sleep(0.05)
             else:
                 self.fail("background proxy did not shut down after core stopped")
 
@@ -440,6 +449,7 @@ class SocketAttachTest(unittest.TestCase):
             config_dir = os.path.join(tmp, "config")
             bin_dir = os.path.join(tmp, "bin")
             url_file = os.path.join(tmp, "opened.url")
+            url_tmp = os.path.join(tmp, "opened.url.tmp")
             os.makedirs(os.path.join(config_dir, "jig"))
             os.makedirs(bin_dir)
             with open(os.path.join(config_dir, "jig", "init.lua"), "w", encoding="utf-8") as f:
@@ -452,16 +462,17 @@ class SocketAttachTest(unittest.TestCase):
             for opener in ("open", "xdg-open"):
                 path = os.path.join(bin_dir, opener)
                 with open(path, "w", encoding="utf-8") as f:
-                    f.write(f"#!/bin/sh\nprintf '%s\\n' \"$1\" > {url_file}\n")
+                    f.write(
+                        f"#!/bin/sh\n"
+                        f"printf '%s\\n' \"$1\" > {shlex.quote(url_tmp)} && "
+                        f"mv {shlex.quote(url_tmp)} {shlex.quote(url_file)}\n"
+                    )
                 os.chmod(path, 0o755)
 
-            env = {
-                **os.environ,
-                "TMPDIR": tmp,
-                "XDG_RUNTIME_DIR": tmp,
+            env = self._isolated_env(tmp, {
                 "XDG_CONFIG_HOME": config_dir,
                 "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
-            }
+            })
             core = subprocess.Popen(
                 [JIG, "serve", "--stdio", "--no-session", "--model", "fake"],
                 stdin=subprocess.PIPE,
@@ -478,14 +489,15 @@ class SocketAttachTest(unittest.TestCase):
             rpc({"id": 1, "method": "attach", "params": {"version": 1, "name": "test"}})
             sid = None
             while sid is None:
-                msg = json.loads(core.stdout.readline().decode())
+                raw = self._readline_timeout(core.stdout)
+                msg = json.loads(raw.decode())
                 if msg.get("id") == 1:
                     sid = msg["result"]["session"]["id"]
 
             rpc({"id": 2, "method": "run_action", "params": {"agent": sid, "name": "web"}})
-            deadline = os.times().elapsed + 10.0
-            while os.times().elapsed < deadline and not os.path.exists(url_file):
-                subprocess.run([sys.executable, "-c", "import time; time.sleep(0.05)"], check=True)
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline and not os.path.exists(url_file):
+                time.sleep(0.05)
             self.assertTrue(os.path.exists(url_file), "web action did not open browser URL")
             with open(url_file, "r", encoding="utf-8") as f:
                 url = f.read().strip()
@@ -514,13 +526,13 @@ class SocketAttachTest(unittest.TestCase):
             core.stdout.close()
             core.stderr.close()
 
-            deadline = os.times().elapsed + 5.0
-            while os.times().elapsed < deadline:
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
                 try:
                     urllib.request.urlopen(f"{base}/", timeout=1)
                 except OSError:
                     break
-                subprocess.run([sys.executable, "-c", "import time; time.sleep(0.05)"], check=True)
+                time.sleep(0.05)
             else:
                 self.fail("background proxy launched by web action did not exit after core stopped")
 

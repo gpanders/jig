@@ -18,7 +18,7 @@ const Io = std.Io;
 const net = Io.net;
 
 pub const socket_name = "sock";
-pub const pid_name = "pid";
+const pid_name = "pid";
 
 /// A Unix socket address for `path`, checking the platform's `sun_path` limit
 /// so macOS returns `error.NameTooLong` instead of panicking in `std.Io`.
@@ -106,7 +106,7 @@ pub const Runtime = struct {
 };
 
 /// Atomically writes `pid` to `<root>/pid` with mode 0600.
-pub fn writePid(io: Io, root: []const u8, pid: std.posix.pid_t) !void {
+pub fn writePid(io: Io, root: []const u8, pid: std.c.pid_t) !void {
     var data_buf: [32]u8 = undefined;
     const data = try std.mem.print(&data_buf, "{d}", .{pid});
     var temp_buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -116,6 +116,8 @@ pub fn writePid(io: Io, root: []const u8, pid: std.posix.pid_t) !void {
         .data = data,
         .flags = .{ .permissions = .fromMode(0o600) },
     });
+    // ziglint-ignore: Z026
+    errdefer Io.Dir.cwd().deleteFile(io, temp) catch {};
     var final_buf: [std.fs.max_path_bytes]u8 = undefined;
     const final = try std.mem.print(&final_buf, "{s}/{s}", .{ root, pid_name });
     try Io.Dir.rename(.cwd(), temp, .cwd(), final, io);
@@ -133,14 +135,14 @@ pub fn readPid(io: Io, root: []const u8) ?u32 {
 }
 
 /// Returns whether a listening server accepts a connection on Unix socket `path`.
-pub fn socketAccepts(io: Io, path: []const u8) bool {
+fn socketAccepts(io: Io, path: []const u8) bool {
     const address = unixAddress(path) catch return false;
     const stream = address.connect(io) catch return false;
     stream.close(io);
     return true;
 }
 
-fn isSafeName(name: []const u8) bool {
+pub fn isSafeName(name: []const u8) bool {
     if (name.len == 0) return false;
     if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
     return std.mem.findScalar(u8, name, '/') == null;
@@ -374,7 +376,8 @@ pub fn runtimeParent(arena: Allocator, io: Io, env: *const std.process.Environ.M
         return arena.print("{s}/jig", .{real});
     }
     if (env.get("XDG_RUNTIME_DIR")) |dir| if (dir.len > 0) {
-        return arena.print("{s}/jig", .{dir});
+        const trimmed = std.mem.trimEnd(u8, dir, "/");
+        return arena.print("{s}/jig", .{trimmed});
     };
     return arena.print("/tmp/jig-{d}", .{std.c.getuid()});
 }
@@ -570,6 +573,8 @@ fn commandLine(arena: Allocator, request: Check) Allocator.Error![]const u8 {
     return line.items;
 }
 
+const remove_batch_max = 256;
+
 /// Removes runtime directories left behind by dead core or UI processes.
 pub fn removeStale(gpa: Allocator, io: Io, parent: []const u8) void {
     var dir = Io.Dir.cwd().openDir(io, parent, .{ .iterate = true }) catch return;
@@ -580,12 +585,17 @@ pub fn removeStale(gpa: Allocator, io: Io, parent: []const u8) void {
         names.deinit(gpa);
     }
     var entries = dir.iterate();
-    while (entries.next(io) catch null) |entry| {
+    while (names.items.len < remove_batch_max) {
+        const entry = (entries.next(io) catch null) orelse break;
         if (entry.kind != .directory and entry.kind != .unknown) continue;
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         const sub = std.mem.print(&dir_buf, "{s}/{s}", .{ parent, entry.name }) catch continue;
         if (isLiveRuntimeDir(io, sub)) continue;
-        names.append(gpa, gpa.dupe(u8, entry.name) catch return) catch return;
+        const copy = gpa.dupe(u8, entry.name) catch return;
+        names.append(gpa, copy) catch {
+            gpa.free(copy);
+            return;
+        };
     }
     // ziglint-ignore: Z026
     for (names.items) |name| dir.deleteTree(io, name) catch {};
@@ -602,13 +612,18 @@ pub fn removeOwned(gpa: Allocator, io: Io, parent: []const u8) void {
         names.deinit(gpa);
     }
     var entries = dir.iterate();
-    while (entries.next(io) catch null) |entry| {
+    while (names.items.len < remove_batch_max) {
+        const entry = (entries.next(io) catch null) orelse break;
         if (entry.kind != .directory and entry.kind != .unknown) continue;
         if (std.mem.startsWith(u8, entry.name, "ui-")) continue;
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         const sub = std.mem.print(&dir_buf, "{s}/{s}", .{ parent, entry.name }) catch continue;
         if (readPid(io, sub) != self_pid) continue;
-        names.append(gpa, gpa.dupe(u8, entry.name) catch return) catch return;
+        const copy = gpa.dupe(u8, entry.name) catch return;
+        names.append(gpa, copy) catch {
+            gpa.free(copy);
+            return;
+        };
     }
     // ziglint-ignore: Z026
     for (names.items) |name| dir.deleteTree(io, name) catch {};
@@ -621,7 +636,7 @@ fn isLiveRuntimeDir(io: Io, dir_path: []const u8) bool {
         return socketAccepts(io, sock);
     } else |_| {}
     const pid_u32 = readPid(io, dir_path) orelse return false;
-    const pid = std.math.cast(std.posix.pid_t, pid_u32) orelse return false;
+    const pid = std.math.cast(std.c.pid_t, pid_u32) orelse return false;
     return alive(pid);
 }
 

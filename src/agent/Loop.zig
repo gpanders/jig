@@ -1045,6 +1045,9 @@ pub fn main(core: *Core, root: *Session) void {
                 self.workers.ended();
                 const member = ending.agent;
                 assert(member.hook_prompts.len == 0);
+                if (!member.machine.interrupted and !self.stopping and member.pending_interrupt != .stop) {
+                    member.abort.reset();
+                }
                 member.hook_prompts = ending.prompts;
                 self.advanceAgentOnly(member, .{ .hooks_ran = .{ .before_end = @intCast(ending.prompts.len) } });
                 for (member.hook_prompts.items()) |prompt| core.gpa.free(prompt);
@@ -1527,6 +1530,7 @@ fn refreshCustomActions(self: *Loop) void {
 /// Contextual core and tool actions that can run now: those of the running
 /// call, then `recall`, `send_now`, and `interrupt` or `compact`.
 fn coreAvailable(self: *Loop, buffer: []actions.Available) []const actions.Available {
+    assert(buffer.len >= 3);
     var count: usize = 0;
     if (self.calls.newest(self.rootAgent())) |call| for (call.actions) |action| {
         if (count == buffer.len - 3) break;
@@ -1544,7 +1548,7 @@ fn coreAvailable(self: *Loop, buffer: []actions.Available) []const actions.Avail
     if (root.queued.items.len > 0) {
         buffer[count] = actions.recall;
         count += 1;
-        if (root.isActive() and !root.machine.interrupted) {
+        if (root.isActive() and !self.stopping and !root.machine.interrupted and root.pending_interrupt != .stop) {
             buffer[count] = actions.send_now;
             count += 1;
         }
@@ -1652,12 +1656,12 @@ fn interrupt(self: *Loop, agent: *Node) bool {
 /// Interrupts `agent`'s active turn without a notice so newly queued input runs
 /// immediately in the same run. False when `agent` is idle or already stopping.
 fn steer(self: *Loop, agent: *Node) bool {
-    if (!isBusy(agent) or self.stopping or agent.machine.interrupted) return false;
-    if (agent.manual_compact or agent.machine.state == .running or agent.machine.state == .before_end) {
-        agent.abort.set(self.core.io);
-    }
+    if (!isBusy(agent) or self.stopping or agent.machine.interrupted or agent.pending_interrupt == .stop) return false;
+    const steerable = agent.manual_compact or agent.machine.state == .running or agent.machine.state == .before_end;
+    if (!steerable) return false;
+    agent.abort.set(self.core.io);
     if (agent.session != null) {
-        if (agent.pending_interrupt != .stop) agent.pending_interrupt = null;
+        agent.pending_interrupt = null;
         self.advanceAgent(agent, .{ .interrupt = .steer });
     } else if (agent.pending_interrupt == null) {
         agent.pending_interrupt = .steer;

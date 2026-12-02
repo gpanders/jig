@@ -23,6 +23,7 @@ pub const Child = struct {
     io: Io,
     process: std.process.Child,
     process_lock: Io.Mutex = .init,
+    stopping: bool = false,
     /// The client's end of the connection.
     connection: Io.File,
     stderr: ?Io.File,
@@ -130,7 +131,7 @@ pub const Child = struct {
         }
         self.process_lock.lockUncancelable(self.io);
         defer self.process_lock.unlock(self.io);
-        if (self.process.id != null) return;
+        if (self.stopping or self.process.id != null) return;
         // std.process.Child.wait takes a process that is not a child for a
         // bug, and std cannot ask without a wait; use std once it can.
         if (std.c.waitpid(pid, null, std.c.W.NOHANG) == 0) {
@@ -237,6 +238,7 @@ pub const Child = struct {
     fn reap(self: *Child) void {
         const io = self.io;
         self.process_lock.lockUncancelable(io);
+        self.stopping = true;
         const id = self.process.id;
         self.process_lock.unlock(io);
         if (id == null) return;

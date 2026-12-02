@@ -16,7 +16,7 @@ const assert = std.debug.assert;
 const Run = @This();
 
 state: State = .waiting_model,
-/// Set on interrupt; the run stops or steers after the active worker replies.
+/// Set on interrupt. The run stops or steers after the active worker replies.
 interrupted: ?Interrupt = null,
 /// Set after emitting `.keep_reply` until the next non-OOM event so OOM in
 /// `keep_reply` still drops shown calls.
