@@ -203,31 +203,37 @@ pub const Transcript = struct {
             },
             .tool_output => |output| {
                 defer event.deinit(self.gpa);
+                self.items.lockPointers();
+                defer self.items.unlockPointers();
                 const tool = self.findToolResult(output.call_id) orelse return;
                 if (tool.state != .running) return;
                 self.appendToolOutput(tool, output.text);
             },
             .tool_result => |result| {
-                const tool = self.findToolResult(result.call_id) orelse return event.deinit(self.gpa);
-                freeActions(self.gpa, tool.actions);
-                tool.actions = &.{};
-                if (!tool.job_running) tool.output.clearAndFree(self.gpa);
-                tool.revision +%= 1;
-                tool.scroll = 0;
-                self.gpa.free(result.call_id);
-                tool.summary.deinit(self.gpa);
-                tool.expanded.deinit(self.gpa);
-                if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
-                tool.state = if (result.is_error) .failed else .ok;
-                tool.ended_ms = result.time;
-                tool.elapsed_ms = result.elapsed_ms;
-                tool.summary = result.summary;
-                const rendered = body_view.render(self.gpa, self.languages, result.body) catch body_view.Rendered{};
+                {
+                    self.items.lockPointers();
+                    defer self.items.unlockPointers();
+                    const tool = self.findToolResult(result.call_id) orelse return event.deinit(self.gpa);
+                    freeActions(self.gpa, tool.actions);
+                    tool.actions = &.{};
+                    if (!tool.job_running) tool.output.clearAndFree(self.gpa);
+                    tool.revision +%= 1;
+                    tool.scroll = 0;
+                    self.gpa.free(result.call_id);
+                    tool.summary.deinit(self.gpa);
+                    tool.expanded.deinit(self.gpa);
+                    if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
+                    tool.state = if (result.is_error) .failed else .ok;
+                    tool.ended_ms = result.time;
+                    tool.elapsed_ms = result.elapsed_ms;
+                    tool.summary = result.summary;
+                    const rendered = body_view.render(self.gpa, self.languages, result.body) catch body_view.Rendered{};
+                    ui_content.deinitBody(self.gpa, result.body);
+                    tool.expanded = rendered.block;
+                    tool.tokens = rendered.tokens;
+                    tool.markdown = rendered.markdown;
+                }
                 self.drainSyntaxNotice();
-                ui_content.deinitBody(self.gpa, result.body);
-                tool.expanded = rendered.block;
-                tool.tokens = rendered.tokens;
-                tool.markdown = rendered.markdown;
             },
             .event => |happened| {
                 const rendered = body_view.render(self.gpa, self.languages, happened.body) catch body_view.Rendered{};
@@ -629,20 +635,27 @@ pub const Transcript = struct {
         result: ui_content.Body,
     ) void {
         if (call_id.len == 0) return;
-        const tool = self.findToolResult(call_id) orelse return;
-        tool.job_running = status == null;
-        tool.job_status = status;
-        tool.job_code = code;
-        if (status != null and result.len > 0) {
-            self.setJobBody(tool, result);
-        }
-        tool.revision +%= 1;
-        self.generation +%= 1;
+        const rendered = blk: {
+            self.items.lockPointers();
+            defer self.items.unlockPointers();
+            const tool = self.findToolResult(call_id) orelse return;
+            tool.job_running = status == null;
+            tool.job_status = status;
+            tool.job_code = code;
+            const has_body = status != null and result.len > 0;
+            if (has_body) self.setJobBody(tool, result);
+            tool.revision +%= 1;
+            self.generation +%= 1;
+            break :blk has_body;
+        };
+        if (rendered) self.drainSyntaxNotice();
     }
 
     /// Appends live output from a running background job to its call row.
     pub fn appendJobOutput(self: *Transcript, call_id: []const u8, text: []const u8) void {
         if (call_id.len == 0 or text.len == 0) return;
+        self.items.lockPointers();
+        defer self.items.unlockPointers();
         const tool = self.findToolResult(call_id) orelse return;
         tool.job_running = true;
         self.appendToolOutput(tool, text);
@@ -658,23 +671,28 @@ pub const Transcript = struct {
         result: ui_content.Body,
     ) void {
         if (call_id.len == 0) return;
-        const tool = self.findToolResult(call_id) orelse return;
-        tool.job_running = false;
-        tool.job_status = status;
-        tool.job_code = code;
-        if (result.len > 0) {
-            self.setJobBody(tool, result);
-        } else if (tool.output.items.len > 0) {
-            self.setJobPlain(tool, tool.output.items);
-        }
-        tool.output.clearAndFree(self.gpa);
-        tool.revision +%= 1;
-        self.generation +%= 1;
+        const rendered = blk: {
+            self.items.lockPointers();
+            defer self.items.unlockPointers();
+            const tool = self.findToolResult(call_id) orelse return;
+            tool.job_running = false;
+            tool.job_status = status;
+            tool.job_code = code;
+            if (result.len > 0) {
+                self.setJobBody(tool, result);
+            } else if (tool.output.items.len > 0) {
+                self.setJobPlain(tool, tool.output.items);
+            }
+            tool.output.clearAndFree(self.gpa);
+            tool.revision +%= 1;
+            self.generation +%= 1;
+            break :blk result.len > 0;
+        };
+        if (rendered) self.drainSyntaxNotice();
     }
 
     fn setJobBody(self: *Transcript, tool: *ToolResult, body: ui_content.Body) void {
         const rendered = body_view.render(self.gpa, self.languages, body) catch return;
-        self.drainSyntaxNotice();
         tool.expanded.deinit(self.gpa);
         if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
         tool.expanded = rendered.block;
@@ -1322,4 +1340,40 @@ test "a result with no call and a repeated result free their strings" {
 
     try testing.expectEqual(@as(usize, 1), transcript.items.items.len);
     try testing.expectEqualStrings("second", transcript.items.items[0].tool.expanded.text);
+}
+
+test "syntax notice during tool result and job updates does not invalidate tool pointer" {
+    const gpa = testing.allocator;
+    var langs = try syntax.Languages.init(gpa, testing.io, &.{});
+    defer langs.deinit();
+
+    var transcript = Transcript.init(gpa);
+    defer transcript.deinit();
+    transcript.languages = &langs;
+
+    // Case 1: tool_result while items is at capacity so drainSyntaxNotice reallocates items.
+    transcript.apply(try makeCall(gpa, "call-1"));
+    transcript.items.shrinkAndFree(gpa, transcript.items.items.len);
+    langs.pending_notice = try gpa.dupe(u8, "syntax notice 1");
+    transcript.apply(try makeResult(gpa, "call-1", "sum-1", "body-1", false));
+    try testing.expectEqualStrings("body-1", transcript.items.items[0].tool.expanded.text);
+
+    // Case 2: startJob with result body while items is at capacity.
+    transcript.apply(try makeCall(gpa, "call-2"));
+    transcript.items.shrinkAndFree(gpa, transcript.items.items.len);
+    langs.pending_notice = try gpa.dupe(u8, "syntax notice 2");
+    const job_body_1: ui_content.Body = &.{.{
+        .bundle = .{ .entries = &.{.{ .mime = ui_content.mime_plain, .value = .{ .text = "job-start-body" } }} },
+    }};
+    transcript.startJob("call-2", .completed, 0, job_body_1);
+    try testing.expectEqualStrings("job-start-body", transcript.items.items[2].tool.expanded.text);
+
+    // Case 3: endJob with result body while items is at capacity.
+    transcript.items.shrinkAndFree(gpa, transcript.items.items.len);
+    langs.pending_notice = try gpa.dupe(u8, "syntax notice 3");
+    const job_body_2: ui_content.Body = &.{.{
+        .bundle = .{ .entries = &.{.{ .mime = ui_content.mime_plain, .value = .{ .text = "job-end-body" } }} },
+    }};
+    transcript.endJob("call-2", .completed, 0, job_body_2);
+    try testing.expectEqualStrings("job-end-body", transcript.items.items[2].tool.expanded.text);
 }
