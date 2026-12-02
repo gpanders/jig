@@ -118,7 +118,7 @@ pub const default_keys = [_]KeyBinding{
     .{ .key = "ctrl+c", .action = "tui:clear_prompt" },
     .{ .key = "enter", .action = "tui:submit" },
     .{ .key = "shift+enter", .action = "tui:newline" },
-    .{ .key = "alt+enter", .action = "tui:newline" },
+    .{ .key = "ctrl+j", .action = "tui:newline" },
     .{ .key = "ctrl+a", .action = "tui:cursor_home" },
     .{ .key = "ctrl+e", .action = "tui:cursor_end" },
     .{ .key = "ctrl+b", .action = "tui:cursor_left" },
@@ -167,6 +167,8 @@ pub const default_keys = [_]KeyBinding{
     .{ .key = "ctrl+c", .action = "interrupt" },
     .{ .key = "esc", .action = "interrupt" },
     .{ .key = "alt+up", .action = "recall" },
+    .{ .key = "alt+enter", .action = "send_now" },
+    .{ .key = "alt+enter", .action = "tui:submit_now" },
     .{ .key = "alt+x", .action = "bash.stop" },
     .{ .key = "alt+b", .action = "bash.background" },
 };

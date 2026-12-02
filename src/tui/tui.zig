@@ -143,7 +143,8 @@ const tui_actions = [_]TuiActionSpec{
     .{ .name = "quit", .keys = &.{"ctrl+c"}, .label = "Quit", .description = "Exit jig" },
     .{ .name = "clear_prompt", .keys = &.{"ctrl+c"}, .hint = "Clear prompt" },
     .{ .name = "submit", .keys = &.{"enter"}, .hint = "Submit prompt" },
-    .{ .name = "newline", .keys = &.{ "shift+enter", "alt+enter" }, .hint = "Insert newline" },
+    .{ .name = "submit_now", .keys = &.{"alt+enter"}, .hint = "Send now" },
+    .{ .name = "newline", .keys = &.{ "shift+enter", "ctrl+j" }, .hint = "Insert newline" },
     .{ .name = "cursor_home", .hint = "Line start" },
     .{ .name = "cursor_end", .hint = "Line end" },
     .{ .name = "cursor_left", .hint = "Cursor left" },
@@ -1770,8 +1771,9 @@ pub const Tui = struct {
     const busy = "the agent is busy; try again";
 
     /// Sends the prompt in the editor to the core, or keeps it in the editor
-    /// and reports why not.
-    fn submit(self: *Tui) !void {
+    /// and reports why not. When `interrupt` is true, interrupts an active run
+    /// without a notice so the prompt sends immediately.
+    fn submit(self: *Tui, interrupt: bool) !void {
         if (self.editor.isEmpty()) {
             return;
         }
@@ -1783,7 +1785,7 @@ pub const Tui = struct {
         const agent = try self.gpa.dupe(u8, self.rootId());
         errdefer self.gpa.free(agent);
         const copy = try self.gpa.dupe(u8, prompt);
-        if (self.request(.{ .submit = .{ .agent = agent, .text = copy } }, prompt)) {
+        if (self.request(.{ .submit = .{ .agent = agent, .text = copy, .interrupt = interrupt } }, prompt)) {
             self.editor.clear();
             return;
         }
@@ -3563,6 +3565,7 @@ pub const Tui = struct {
     fn runUiAction(self: *Tui, name: []const u8, args: []const u8) !KeyResult {
         const Name = enum {
             submit,
+            submit_now,
             newline,
             cursor_home,
             cursor_end,
@@ -3634,7 +3637,11 @@ pub const Tui = struct {
                 if (self.editor.isEmpty()) return .passed;
                 self.editor.clear();
             },
-            .submit => try self.submit(),
+            .submit => try self.submit(false),
+            .submit_now => {
+                if (self.editor.isEmpty()) return .passed;
+                try self.submit(true);
+            },
             .newline => try self.editor.newline(),
             .cursor_home => try self.editor.cursorHome(self.width),
             .cursor_end => try self.editor.cursorEnd(self.width),
@@ -4421,11 +4428,35 @@ test "enter submits, modified enter inserts newline and page/ctrl+o reach view" 
 
     try tui.editor.insert("a");
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } } }));
-    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } } }));
+    try testing.expect(try tui.handle(ctrl('j')));
     try tui.editor.insert("b");
     try testing.expectEqualStrings("a\n\nb", tui.editor.slice());
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"a\n\nb"});
+    try testing.expect(!lastMethod(&harness).submit.interrupt);
+}
+
+test "alt+enter submits with interrupt when editor has text, and triggers send_now when empty" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    // Non-empty editor submits with interrupt=true.
+    try tui.editor.insert("urgent");
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } } }));
+    try harness.expectSubmitted(&.{"urgent"});
+    try testing.expect(lastMethod(&harness).submit.interrupt);
+
+    // Empty editor falls through to the queued `send_now` action when available.
+    try harness.allow(&.{"send_now"});
+    try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter, .mods = .{ .alt = true } } }));
+    try testing.expectEqualDeep(
+        @as([]const []const u8, &.{"send_now"}),
+        try harness.ran(arena_state.allocator()),
+    );
 }
 
 test "core bindings replace prior ones and the newest that can run sends its action" {

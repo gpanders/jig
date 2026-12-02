@@ -84,8 +84,9 @@ If the core stops unexpectedly during a saved session, the terminal UI starts a 
 
 | Key | Action |
 | --- | --- |
-| `enter` | Send the prompt. |
-| `shift+enter`, `alt+enter` | Insert a new line. |
+| `enter` | Send the prompt (queues if a run is active). |
+| `alt+enter` | Interrupt the active turn and send the prompt now (or send queued prompts if the editor is empty). |
+| `shift+enter`, `ctrl+j` | Insert a new line. |
 | `esc` | Stop the active run or any running extension action. |
 | `alt+up` | Return queued prompts to the editor without stopping the run. |
 | `ctrl+c` | Stop the run, or clear the editor if idle, or quit if the editor is empty. |
@@ -108,7 +109,7 @@ See [Keys and actions](keys.md) to change bindings or add custom actions.
 
 Prompts submitted while a run is active wait in a queue. Jig sends queued prompts with the next tool results. If the reply has no tool calls, Jig sends the queued prompts next, in the same run.
 
-Press `alt+up` to move queued prompts back into the editor while the run continues. Press `esc` to stop the run and move queued prompts back into the editor.
+Press `alt+enter` with a prompt in the editor to interrupt the current turn and send it immediately without an interrupted notice. With prompts already queued, press `alt+enter` (with an empty editor) to send them now, press `alt+up` to move them back into the editor while the run continues, or press `esc` to stop the run and return them to the editor.
 
 ## Transcript interactions
 

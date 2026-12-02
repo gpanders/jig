@@ -49,7 +49,8 @@ Each UI defines and executes its own actions. Bind them as `<ui>:<action>` (for 
 The TUI has these actions, with their default keys:
 
 - `tui:submit` (`enter`)
-- `tui:newline` (`shift+enter`, `alt+enter`)
+- `tui:submit_now` (`alt+enter`): sends the editor's prompt and interrupts an active turn without an interrupted notice. When the editor is empty, passes through to `send_now`.
+- `tui:newline` (`shift+enter`, `ctrl+j`)
 - `tui:cursor_home` (`ctrl+a`), `tui:cursor_end` (`ctrl+e`), `tui:cursor_left` (`ctrl+b`), `tui:cursor_right` (`ctrl+f`), `tui:word_left` (`alt+b`), `tui:word_right` (`alt+f`)
 - `tui:delete_word_back` (`ctrl+w`), `tui:delete_word_forward` (`alt+d`), `tui:delete_to_start` (`ctrl+u`), `tui:delete_to_end` (`ctrl+k`), `tui:delete_forward` (`ctrl+d`)
 - `tui:clear_prompt`, `tui:quit` (`ctrl+c`)
@@ -100,6 +101,7 @@ Core actions are available only in specific states:
 
 - `interrupt` (`ctrl+c`, `esc`): available during an active run or while an extension action's function runs. Stops both.
 - `recall` (`alt+up`): available while prompts are queued. Returns queued prompts to the editor while the run continues.
+- `send_now` (`alt+enter` when editor is empty): available while prompts are queued during an active run. Interrupts the current turn without a notice and sends queued prompts immediately in the same run.
 - `compact` (unbound): available while idle with a usable model. Accepts `{ instructions = "..." }` to guide the summary:
 
 ```lua
@@ -137,7 +139,7 @@ jig.on("ui_attach", function(_, event)
 end)
 ```
 
-- `name` must be non-empty, cannot contain `:`, cannot have empty `.` segments, and cannot reuse built-in core action names (`interrupt`, `recall`, `compact`).
+- `name` must be non-empty, cannot contain `:`, cannot have empty `.` segments, and cannot reuse built-in core action names (`interrupt`, `recall`, `send_now`, `compact`).
 - `label` is shown in the command palette. `description` is optional.
 - `execute(ctx, args)` runs asynchronously: the editor and other keys stay responsive while it runs. `interrupt` stops it.
 - Registering an existing name replaces its label, description, and function.

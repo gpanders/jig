@@ -3759,7 +3759,12 @@ fn registerAction(state_or_null: ?State) callconv(.c) c_int {
     while (parts.next()) |part| {
         if (part.len == 0) lua.raise(state, "jig.action: invalid action name {s}", .{name});
     }
-    for ([_][]const u8{ actions.interrupt.name, actions.recall.name, actions.compact.name }) |reserved| {
+    for ([_][]const u8{
+        actions.interrupt.name,
+        actions.recall.name,
+        actions.send_now.name,
+        actions.compact.name,
+    }) |reserved| {
         if (std.mem.eql(u8, name, reserved)) {
             lua.raise(state, "jig.action: {s} is reserved", .{name});
         }
