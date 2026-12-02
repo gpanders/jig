@@ -1198,8 +1198,14 @@ $("prompt").addEventListener("keydown", (event) => {
   if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
   event.preventDefault();
   const text = $("prompt").value;
-  if (!text.trim()) return;
-  request("submit", { agent: session?.id ?? "", text });
+  const interrupt = event.altKey;
+  if (!text.trim()) {
+    if (interrupt && queued.length > 0) request("run_action", { agent: session?.id ?? "", name: "send_now" });
+    return;
+  }
+  const params = { agent: session?.id ?? "", text };
+  if (interrupt) params.interrupt = true;
+  request("submit", params);
   $("prompt").value = "";
 });
 $("model").onchange = (event) => request("set_model", { agent: session.id ?? "", model: event.target.value });
