@@ -161,10 +161,23 @@ pub const TrustStore = struct {
         };
         defer gpa.free(pem);
 
+        const before = countCerts(&self.chain);
         const rc = c.mbedtls_x509_crt_parse(&self.chain, pem.ptr, pem.len + 1);
         if (rc == c.MBEDTLS_ERR_X509_ALLOC_FAILED) return error.OutOfMemory;
         if (rc < 0) return error.CertParseFailed;
-        self.loaded_count += 1;
+        const added = countCerts(&self.chain) - before;
+        if (added == 0) return error.CertParseFailed;
+        self.loaded_count += added;
+    }
+
+    fn countCerts(chain: *const c.mbedtls_x509_crt) u32 {
+        var count: u32 = 0;
+        var current: ?*const c.mbedtls_x509_crt = chain;
+        while (current) |node| {
+            if (node.raw.len > 0) count +|= 1;
+            current = node.next;
+        }
+        return count;
     }
 };
 
@@ -495,7 +508,10 @@ pub const Stream = struct {
             r.end = len;
         }
         const dest = r.buffer[r.end..];
-        assert(dest.len > 0);
+        if (dest.len == 0) {
+            self.read_err = error.TlsProtocolError;
+            return error.ReadFailed;
+        }
 
         for (0..io_steps_max) |_| {
             const res = self.engine.read(dest) catch |err| {

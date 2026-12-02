@@ -76,6 +76,7 @@ const Signposts = struct {
         size: u32,
     ) void;
 
+    var initialized: bool = false;
     var log: c.os_log_t = undefined;
     /// Where the program's image starts. The system finds the names and
     /// formats from it. `__dso_handle` has the wrong address in Zig, so
@@ -104,9 +105,11 @@ const Signposts = struct {
         }
         image = info.fbase;
         log = c.os_log_create("dev.jig", "PointsOfInterest");
+        initialized = true;
     }
 
     fn begin(comptime name: [:0]const u8) Signposts.Span {
+        std.debug.assert(initialized);
         if (!c.os_signpost_enabled(log)) {
             return .{ .name = name, .id = .none };
         }
@@ -116,6 +119,7 @@ const Signposts = struct {
     }
 
     fn mark(comptime name: [:0]const u8) void {
+        std.debug.assert(initialized);
         if (!c.os_signpost_enabled(log)) {
             return;
         }
@@ -123,6 +127,7 @@ const Signposts = struct {
     }
 
     fn count(comptime name: [:0]const u8, value: u64) void {
+        std.debug.assert(initialized);
         if (!c.os_signpost_enabled(log)) {
             return;
         }

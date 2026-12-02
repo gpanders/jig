@@ -10,7 +10,6 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 
 pub const State = *c.lua_State;
-pub const Function = fn (state: ?State) callconv(.c) c_int;
 
 pub const Error = error{
     /// Error string is left on top of the stack.
@@ -210,7 +209,7 @@ pub const Vm = struct {
             \\  function coroutine.resume(...) return checked(raw_resume(...)) end
             \\end
         ;
-        if (c.luaL_loadbufferx(state, limits, limits.len, "=jig", null) != c.LUA_OK) {
+        if (c.luaL_loadbufferx(state, limits, limits.len, "=jig", "t") != c.LUA_OK) {
             _ = c.lua_error(state);
         }
         c.lua_pushcclosure(state, raiseStop, 0);
@@ -270,7 +269,10 @@ pub const Vm = struct {
         }
         // Without a block, the old size is a kind of object and not a size.
         const held = if (old) |memory| memory.len else 0;
-        if (new_size > held and self.used - held + new_size > self.limit) {
+        std.debug.assert(held <= self.used);
+        const base = self.used - held;
+        std.debug.assert(base <= self.limit);
+        if (new_size > held and new_size > self.limit - base) {
             return null;
         }
         const new: [*]u8 = new: {

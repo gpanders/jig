@@ -640,15 +640,8 @@ fn killGroup(pid: std.process.Child.Id) void {
 }
 
 fn signalGroup(pid: std.process.Child.Id, signal: std.posix.SIG) void {
-    if (builtin.os.tag == .windows) {
-        std.os.windows.TerminateProcess(pid, 1) catch |err| switch (err) {
-            else => {},
-        };
-    } else {
-        std.posix.kill(-pid, signal) catch |err| switch (err) {
-            error.ProcessNotFound, error.PermissionDenied, error.Unexpected => {},
-        };
-    }
+    // ziglint-ignore: Z026
+    std.posix.kill(-pid, signal) catch {};
 }
 
 fn readAll(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, out: *std.ArrayList(u8), limit: usize) !void {
@@ -665,9 +658,8 @@ fn readAll(gpa: std.mem.Allocator, io: std.Io, file: std.Io.File, out: *std.Arra
 
 fn writeInput(io: std.Io, file: std.Io.File, input: []const u8) void {
     // Ignore broken pipe if the child exits without reading all of stdin.
-    file.writeStreamingAll(io, input) catch |err| switch (err) {
-        else => {},
-    };
+    // ziglint-ignore: Z026
+    file.writeStreamingAll(io, input) catch {};
     file.close(io);
 }
 

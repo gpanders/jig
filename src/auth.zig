@@ -238,6 +238,7 @@ pub fn save(arena: Allocator, io: Io, path: []const u8, store: Store) !void {
     var file = try Io.Dir.cwd().createFileAtomic(io, path, .{ .permissions = private_file, .replace = true });
     defer file.deinit(io);
     try file.file.writeStreamingAll(io, text.written());
+    try file.file.sync(io);
     try file.replace(io);
 }
 
@@ -709,7 +710,34 @@ pub fn command(
         }
     } else null;
 
-    var store = load(arena, io, path) catch |err| switch (err) {
+    if (std.mem.eql(u8, args[0], "logout")) {
+        var guard = try FileLock.acquire(arena, io, path);
+        defer guard.release(io);
+        var store = load(arena, io, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadFile => {
+                try out.print("Credential file {s} is not valid; fix or remove it\n", .{path});
+                return 1;
+            },
+            error.Unreadable => {
+                try out.print("Cannot read the credential file {s}\n", .{path});
+                return 1;
+            },
+        };
+        if (!store.map.orderedRemove(provider)) {
+            try out.print("No credential for {s} is stored\n", .{
+                provider,
+            });
+            return 1;
+        }
+        try save(arena, io, path, store);
+        try out.print("Removed credentials for {s}\n", .{
+            provider,
+        });
+        return 0;
+    }
+
+    _ = load(arena, io, path) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.BadFile => {
             try out.print("Credential file {s} is not valid; fix or remove it\n", .{
@@ -724,20 +752,6 @@ pub fn command(
             return 1;
         },
     };
-
-    if (std.mem.eql(u8, args[0], "logout")) {
-        if (!store.map.orderedRemove(provider)) {
-            try out.print("No credential for {s} is stored\n", .{
-                provider,
-            });
-            return 1;
-        }
-        try save(arena, io, path, store);
-        try out.print("Removed credentials for {s}\n", .{
-            provider,
-        });
-        return 0;
-    }
 
     const key = terminal.promptUser(
         arena,
@@ -816,16 +830,30 @@ pub fn command(
         return 1;
     }
 
-    try store.map.put(
-        arena,
-        try arena.dupe(u8, provider),
-        .{
-            .kind = kind,
-            .vars = if (vars.map.entries.len > 0) vars else null,
-        },
-    );
-
-    try save(arena, io, path, store);
+    {
+        var guard = try FileLock.acquire(arena, io, path);
+        defer guard.release(io);
+        var store = load(arena, io, path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BadFile => {
+                try out.print("Credential file {s} is not valid; fix or remove it\n", .{path});
+                return 1;
+            },
+            error.Unreadable => {
+                try out.print("Cannot read the credential file {s}\n", .{path});
+                return 1;
+            },
+        };
+        try store.map.put(
+            arena,
+            try arena.dupe(u8, provider),
+            .{
+                .kind = kind,
+                .vars = if (vars.map.entries.len > 0) vars else null,
+            },
+        );
+        try save(arena, io, path, store);
+    }
     try out.print("Stored credentials for {s} in {s}\n", .{
         provider,
         path,

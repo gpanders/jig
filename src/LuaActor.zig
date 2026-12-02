@@ -192,7 +192,9 @@ const Inbox = struct {
     fn put(self: *Inbox, io: Io, request: *Request) void {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        assert(!self.closed or request.phase == .waiting);
+        if (self.closed) {
+            assert(request.phase == .waiting);
+        }
         assert(request.next == null);
         if (self.last) |last| {
             last.next = request;
@@ -263,7 +265,8 @@ fn proceedWith(self: *LuaActor, request: *Request, args: c_int) void {
     self.vm.stopped = null;
     const resumed = self.vm.resumeThread(request.thread, args);
     self.running = null;
-    request.used.nanoseconds += started.untilNow(self.io, .awake).nanoseconds;
+    const elapsed_ns = started.untilNow(self.io, .awake).nanoseconds;
+    if (elapsed_ns > 0) request.used.nanoseconds +|= elapsed_ns;
     if (self.vm.stopped) |stop| request.stopped = stop;
     self.vm.abort = null;
     self.vm.cancel = null;

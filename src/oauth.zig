@@ -519,7 +519,7 @@ pub fn discoverResource(
         } else |_| {}
     };
     const path = mcp_uri.path.percent_encoded;
-    const origin = try formatOrigin(arena, mcp_uri);
+    const origin = try formatOrigin(arena, mcp_uri, diagnostics);
     if (path.len > 0 and !std.mem.eql(u8, path, "/")) {
         candidates[count] = try arena.print("{s}/.well-known/oauth-protected-resource{s}", .{ origin, path });
         count += 1;
@@ -596,7 +596,7 @@ pub fn discoverServer(
     const issuer_uri = std.Uri.parse(issuer_url) catch return fail(diagnostics, "invalid issuer URL", .{});
     if (!isAllowedEndpoint(issuer_uri)) return fail(diagnostics, "issuer must use HTTPS", .{});
 
-    const origin = try formatOrigin(arena, issuer_uri);
+    const origin = try formatOrigin(arena, issuer_uri, diagnostics);
     const path = std.mem.trimEnd(u8, issuer_uri.path.percent_encoded, "/");
     var candidates: [3][]const u8 = undefined;
     var count: usize = 0;
@@ -866,7 +866,13 @@ fn postTokenRequest(
         null;
     const expires: ?i64 = if (doc.object.get("expires_in")) |v| switch (v) {
         .integer => |secs| if (secs > 0) now_ms +| (secs *| 1000) else now_ms,
-        .float => |secs| if (secs > 0) now_ms +| @as(i64, @intFromFloat(secs * 1000.0)) else now_ms,
+        .float => |secs| blk: {
+            if (!std.math.isFinite(secs)) break :blk null;
+            if (secs <= 0) break :blk now_ms;
+            const max_secs: f64 = @floatFromInt(@divFloor(std.math.maxInt(i64), 1000));
+            const ms: i64 = if (secs >= max_secs) std.math.maxInt(i64) else @intFromFloat(secs * 1000.0);
+            break :blk now_ms +| ms;
+        },
         else => null,
     } else null;
     const scope = if (doc.object.get("scope")) |v|
@@ -1078,9 +1084,10 @@ fn pkceChallenge(verifier: *const [43]u8, out: *[43]u8) void {
     _ = base64url.Encoder.encode(out, &digest);
 }
 
-fn formatOrigin(arena: Allocator, uri: std.Uri) Allocator.Error![]const u8 {
+fn formatOrigin(arena: Allocator, uri: std.Uri, diagnostics: *Diagnostics) Error![]const u8 {
     var host_buf: [256]u8 = undefined;
-    const host = uri.host.?.toRaw(&host_buf) catch unreachable;
+    const raw_host = uri.host.?.toRaw(&host_buf) catch return fail(diagnostics, "host is too long", .{});
+    const host = unbracketHost(raw_host);
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, uri.scheme);
     try out.appendSlice(arena, "://");

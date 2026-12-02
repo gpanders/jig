@@ -4,6 +4,7 @@
 const std = @import("std");
 const content = @import("ui/content.zig");
 const FileCache = @import("FileCache.zig");
+const resources = @import("resources.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -60,7 +61,7 @@ pub fn find(
         if (known) continue;
         try seen.append(arena, entry.real);
         try files.append(arena, .{
-            .path = try utf8(arena, path),
+            .path = try resources.utf8(arena, path),
             .text = entry.bytes,
             .cut = entry.stat.size > max_bytes,
         });
@@ -72,12 +73,7 @@ fn read(arena: Allocator, io: Io, file: Io.File, stat: Io.File.Stat) Allocator.E
     const buffer = try arena.alloc(u8, @min(stat.size, max_bytes + 1));
     var length = file.readPositionalAll(io, buffer, 0) catch return null;
     if (length > max_bytes) length = content.cut(buffer[0..length], max_bytes);
-    return try utf8(arena, buffer[0..length]);
-}
-
-fn utf8(arena: Allocator, bytes: []const u8) Allocator.Error![]const u8 {
-    if (std.unicode.utf8ValidateSlice(bytes)) return bytes;
-    return arena.print("{f}", .{std.unicode.fmtUtf8(bytes)});
+    return try resources.utf8(arena, buffer[0..length]);
 }
 
 /// Renders `files` into the `context` system prompt subsection, or `""` if empty.

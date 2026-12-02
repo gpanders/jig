@@ -73,7 +73,9 @@ pub const Events = struct {
         if (!std.mem.eql(u8, line[0..colon], "data")) return null;
         var value = line[@min(colon + 1, line.len)..];
         if (value.len > 0 and value[0] == ' ') value = value[1..];
-        if (self.data.items.len + value.len + 1 > max_event_bytes) return error.EventTooLong;
+        if (self.data.items.len + value.len + @intFromBool(self.has_data) > max_event_bytes) {
+            return error.EventTooLong;
+        }
         if (self.has_data) try self.data.append(gpa, '\n');
         try self.data.appendSlice(gpa, value);
         self.has_data = true;

@@ -97,7 +97,7 @@ pub const Entry = struct {
     images: bool = false,
 
     /// Whether `name` is the full name of the model, `provider/name`.
-    pub fn isNamed(self: Entry, name: []const u8) bool {
+    pub fn isNamed(self: *const Entry, name: []const u8) bool {
         return name.len == self.provider.len + 1 + self.name.len and
             std.mem.startsWith(u8, name, self.provider) and
             name[self.provider.len] == '/' and
@@ -109,7 +109,7 @@ pub const Entry = struct {
 /// name alone when only one provider has a model with that name. Of models
 /// with the same name, one that was given wins over those of catalogs.
 pub fn indexOf(list: []const Entry, name: []const u8) ?usize {
-    for (list, 0..) |entry, at| {
+    for (list, 0..) |*entry, at| {
         if (entry.isNamed(name)) return at;
     }
     var found: ?usize = null;

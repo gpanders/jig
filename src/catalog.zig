@@ -156,13 +156,20 @@ fn receive(
 
     var req = client.request(.GET, uri, .{
         .extra_headers = headers.items,
-    }) catch |err| return fail(arena, reason, "{t}", .{err});
+    }) catch |err| switch (err) {
+        error.Canceled => return error.Canceled,
+        else => return fail(arena, reason, "{t}", .{err}),
+    };
     defer req.deinit();
     req.sendBodiless() catch |err| {
-        return fail(arena, reason, "{t}", .{req.connection.?.cause(err)});
+        const cause = req.connection.?.cause(err);
+        if (cause == error.Canceled) return error.Canceled;
+        return fail(arena, reason, "{t}", .{cause});
     };
     var response = req.receiveHead() catch |err| {
-        return fail(arena, reason, "{t}", .{req.connection.?.cause(err)});
+        const cause = req.connection.?.cause(err);
+        if (cause == error.Canceled) return error.Canceled;
+        return fail(arena, reason, "{t}", .{cause});
     };
     const status = response.head.status;
     if (status == .not_modified) {

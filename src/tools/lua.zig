@@ -1020,13 +1020,32 @@ fn cloneContent(arena: Allocator, spans: content.Content) Allocator.Error!conten
     return copy;
 }
 
+fn cloneImages(arena: Allocator, images: []const tools.Image) Allocator.Error![]const tools.Image {
+    if (images.len == 0) return &.{};
+    const copy = try arena.alloc(tools.Image, images.len);
+    for (images, copy) |image, *target| {
+        target.* = .{
+            .media_type = try arena.dupe(u8, image.media_type),
+            .data = try arena.dupe(u8, image.data),
+        };
+    }
+    return copy;
+}
+
 fn cloneResult(arena: Allocator, result: tools.Result) Allocator.Error!tools.Result {
+    const nested = if (result.nested.len > 0) blk: {
+        const copy = try arena.alloc(tools.NestedCall, result.nested.len);
+        for (result.nested, copy) |item, *target| target.* = try cloneNestedCall(arena, item);
+        break :blk copy;
+    } else &.{};
     return .{
         .text = try arena.dupe(u8, result.text),
+        .images = try cloneImages(arena, result.images),
         .is_error = result.is_error,
         .details_json = if (result.details_json.len > 0) try arena.dupe(u8, result.details_json) else "",
         .summary = try cloneContent(arena, result.summary),
         .body = try content.dupeBody(arena, result.body),
+        .nested = nested,
     };
 }
 
@@ -1135,27 +1154,12 @@ fn tokenizeQuery(query: []const u8, buf: *[max_search_tokens][]const u8) []const
     return buf[0..count];
 }
 
-fn findIgnoreCase(haystack: []const u8, needle: []const u8) ?usize {
-    if (needle.len == 0) return 0;
-    if (needle.len > haystack.len) return null;
-    const last = haystack.len - needle.len;
-    var i: usize = 0;
-    while (i <= last) : (i += 1) {
-        var j: usize = 0;
-        while (j < needle.len) : (j += 1) {
-            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(needle[j])) break;
-        }
-        if (j == needle.len) return i;
-    }
-    return null;
-}
-
 fn tokenNameScore(name: []const u8, token: []const u8) u32 {
     if (token.len == 0 or token.len > name.len) return 0;
     var best: u32 = 0;
     var pos: usize = 0;
     while (pos + token.len <= name.len) {
-        const rel = findIgnoreCase(name[pos..], token) orelse break;
+        const rel = std.ascii.findIgnoreCase(name[pos..], token) orelse break;
         const idx = pos + rel;
         const left_ok = idx == 0 or isQuerySeparator(name[idx - 1]);
         const end = idx + token.len;
@@ -1169,12 +1173,12 @@ fn tokenNameScore(name: []const u8, token: []const u8) u32 {
 
 fn scoreTool(tool: *const tools.Tool, trimmed_query: []const u8, tokens: []const []const u8) u32 {
     var score: u32 = 0;
-    if (findIgnoreCase(tool.name, trimmed_query) != null) score += 100;
-    if (findIgnoreCase(tool.description, trimmed_query) != null) score += 40;
+    if (std.ascii.findIgnoreCase(tool.name, trimmed_query) != null) score += 100;
+    if (std.ascii.findIgnoreCase(tool.description, trimmed_query) != null) score += 40;
     var all_matched = true;
     for (tokens) |token| {
         const name_pts = tokenNameScore(tool.name, token);
-        const desc_pts: u32 = if (findIgnoreCase(tool.description, token) != null) 8 else 0;
+        const desc_pts: u32 = if (std.ascii.findIgnoreCase(tool.description, token) != null) 8 else 0;
         if (name_pts == 0 and desc_pts == 0) {
             all_matched = false;
         } else {
@@ -1466,9 +1470,10 @@ fn formatError(
     try out.appendSlice(arena, message);
 
     var frames: std.ArrayList([]const u8) = .empty;
+    const error_frames_max: c_int = 64;
     var level: c_int = 0;
     var ar: lua.c.lua_Debug = undefined;
-    while (lua.c.lua_getstack(state, level, &ar) != 0) : (level += 1) {
+    while (level < error_frames_max and lua.c.lua_getstack(state, level, &ar) != 0) : (level += 1) {
         if (lua.c.lua_getinfo(state, "Sln", &ar) == 0) continue;
         const source = if (ar.source != null) std.mem.span(ar.source) else continue;
         if (!std.mem.eql(u8, source, "=script")) continue;
@@ -1512,7 +1517,8 @@ const Formatter = struct {
         if (self.truncated or bytes.len == 0) return;
         const room = self.budget -| self.spent;
         if (bytes.len > room) {
-            if (room > 0) try dst.appendSlice(self.arena, bytes[0..room]);
+            const kept = content.cut(bytes, room);
+            if (kept > 0) try dst.appendSlice(self.arena, bytes[0..kept]);
             self.spent = self.budget;
             self.truncated = true;
             return;
@@ -1664,10 +1670,14 @@ fn formatTable(
 
     std.mem.sort(MapEntry, entries.items, {}, MapEntry.lessThan);
     for (entries.items) |entry| {
-        if (!first) try out.appendSlice(fmt.arena, ", ");
+        if (!first) {
+            try fmt.appendSlice(out, ", ");
+            if (fmt.truncated) break;
+        }
         first = false;
         try out.appendSlice(fmt.arena, entry.formatted_key);
-        try out.appendSlice(fmt.arena, " = ");
+        try fmt.appendSlice(out, " = ");
+        if (fmt.truncated) break;
         try out.appendSlice(fmt.arena, entry.formatted_val);
     }
     if (!fmt.truncated) try fmt.appendByte(out, '}');

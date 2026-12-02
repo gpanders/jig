@@ -176,10 +176,12 @@ pub const Watch = struct {
         errdefer {
             process.stdin.?.close(io);
             process.stdin = null;
+            // ziglint-ignore: Z026
             _ = process.wait(io) catch {};
         }
         const stdout = process.stdout.?;
         process.stdout = null;
+        errdefer stdout.close(io);
         const self = try gpa.create(Watch);
         errdefer gpa.destroy(self);
         self.* = .{ .gpa = gpa, .io = io, .pid = pid, .record = .init(gpa, io), .process = process, .stdout = stdout };

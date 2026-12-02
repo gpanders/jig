@@ -57,6 +57,7 @@ pub fn search(arena: Allocator, io: Io, root: []const u8, query: []const u8) ![]
     var matches: std.ArrayList(Match) = .empty;
     for (pages.items) |page| {
         const text = try docs.readFileAlloc(io, page, arena, .limited(16 * 1024 * 1024));
+        const full_path = try Io.Dir.path.join(arena, &.{ root, page });
         var lines = std.mem.splitScalar(u8, text, '\n');
         var number: usize = 0;
         while (lines.next()) |line| {
@@ -64,7 +65,7 @@ pub fn search(arena: Allocator, io: Io, root: []const u8, query: []const u8) ![]
             if (std.ascii.findIgnoreCase(line, query) == null) continue;
             try matches.append(
                 arena,
-                .{ .path = try Io.Dir.path.join(arena, &.{ root, page }), .line = number, .text = line },
+                .{ .path = full_path, .line = number, .text = line },
             );
         }
     }

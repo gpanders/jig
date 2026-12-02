@@ -248,10 +248,13 @@ pub const Socket = struct {
     pub fn listen(gpa: Allocator, io: Io, root: []const u8, decider: ?Decider, ui: ?Ui) !*Socket {
         const path = try Io.Dir.path.join(gpa, &.{ root, socket_name });
         defer gpa.free(path);
-        errdefer Io.Dir.cwd().deleteFile(io, path) catch {};
         const address = try unixAddress(path);
         var server = try address.listen(io, .{});
-        errdefer server.deinit(io);
+        errdefer {
+            server.deinit(io);
+            // ziglint-ignore: Z026
+            Io.Dir.cwd().deleteFile(io, path) catch {};
+        }
         return serve(gpa, io, server, decider, ui);
     }
 
@@ -841,10 +844,15 @@ fn query(arena: Allocator, io: Io, socket: []const u8, check: Check) !protocol.R
     var in_buffer: [4096]u8 = undefined;
     var reader = stream.reader(io, &in_buffer);
     var answer: Io.Writer.Allocating = .init(arena);
-    _ = reader.interface.streamDelimiter(&answer.writer, '\n') catch |err| return switch (err) {
+    _ = reader.interface.streamDelimiterLimit(
+        &answer.writer,
+        '\n',
+        .limited(max_line),
+    ) catch |err| return switch (err) {
         error.WriteFailed => error.OutOfMemory,
         else => error.NoAnswer,
     };
+    _ = reader.interface.takeByte() catch return error.NoAnswer;
     const line = answer.written();
     return switch (try wire.readMessage(arena, line, .{ .of = checkOf })) {
         .response => |response| response.outcome,

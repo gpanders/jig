@@ -705,10 +705,15 @@ const StdioClient = struct {
             signalGroup(pid, .KILL);
             stage = 2;
         };
-        while (true) {
+        for (0..3) |_| {
             const done = select.await() catch {
+                select.cancelDiscard();
+                const prior = io.swapCancelProtection(.blocked);
+                defer _ = io.swapCancelProtection(prior);
                 signalGroup(pid, .KILL);
-                continue;
+                // ziglint-ignore: Z026
+                _ = child.wait(io) catch {};
+                return;
             };
             switch (done) {
                 .exited => return,
@@ -727,6 +732,12 @@ const StdioClient = struct {
                 },
             }
         }
+        select.cancelDiscard();
+        const prior = io.swapCancelProtection(.blocked);
+        defer _ = io.swapCancelProtection(prior);
+        signalGroup(pid, .KILL);
+        // ziglint-ignore: Z026
+        _ = child.wait(io) catch {};
     }
 
     fn signalGroup(pid: std.process.Child.Id, sig: std.posix.SIG) void {
@@ -1838,7 +1849,13 @@ const Connection = struct {
             });
             return error.Http;
         }
-        const wanted = id orelse return null;
+        const wanted = id orelse {
+            if (reader != Io.Reader.ending) {
+                // ziglint-ignore: Z026
+                _ = reader.discardRemaining() catch {};
+            }
+            return null;
+        };
         if (!streams) {
             const text = reader.allocRemaining(arena, .limited(64 * 1024 * 1024)) catch |err| {
                 return httpFail(req.connection, diagnostics, err);
