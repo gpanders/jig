@@ -10,17 +10,20 @@ mise run web -- -- --model fake --no-session
 
 `serve.py` starts `jig serve --stdio` with the arguments after `--` and prints a URL with a token. Open the URL. The server listens only on `127.0.0.1`. The proxy exits when no core that it started runs. Each core runs until the proxy exits and the last browser tab on it closes.
 
-To attach to an already running core instead of starting a new one:
+To attach to an already running core instead of starting a new one, or run a single proxy that connects to any session on the machine:
 
 ```sh
 python3 examples/web/serve.py --port 0 --session <session-id>
 python3 examples/web/serve.py --port 0 --socket /path/to/sock --background
+python3 examples/web/serve.py --hub --port 7419 --token-file ~/.local/state/jig/web-token
 ```
 
 - `--port PORT` sets the port (default `7419`, `0` picks a free port).
 - `--jig PATH` sets the jig binary. The default is `$JIG`, then `zig-out/bin/jig`, then `jig` on `PATH`.
 - `--socket PATH` attaches to an existing core Unix socket instead of spawning `jig serve --stdio`.
 - `--session ID` attaches to the live core socket for session `ID`.
+- `--hub` stays running across all sessions without starting an initial core.
+- `--token-file PATH` reads or generates the auth token in a private (`0600`) file so the URL stays stable across restarts. `JIG_WEB_TOKEN` also supplies a token.
 - `--background` binds the HTTP port, prints the URL, and forks the proxy into the background. In socket mode, the proxy exits automatically after the core stops.
 
 To launch the web UI from a running Jig session's command palette, copy `examples/web/init.lua` into your configuration directory as `web.lua` and add `require("web")` to `init.lua`.
@@ -44,7 +47,8 @@ The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent
 - In the prompt box, press `Enter` to send, `Shift+Enter` for a newline, and `Alt+Enter` to interrupt an active run and send immediately.
 - On a touch screen, `Enter` adds a newline. Tap the send button to send.
 - A prompt sent during a run waits in a queue and shows dimmed above the prompt box. `Send now` interrupts the run and sends it. The pencil button puts it back in the prompt box.
-- `/events`, `/rpc`, `/open`, `/sessions`, `/status`, and `/upload` need the token. All requests need a `Host` of `127.0.0.1` or `localhost`. Without these checks, any web page could send prompts to the agent.
+- `/events`, `/rpc`, `/open`, `/sessions`, `/status`, `/upload`, and `/reload` need the token. All requests need a `Host` of `127.0.0.1` or `localhost`. Without these checks, any web page could send prompts to the agent.
+- Reload from Settings or the command palette restarts the active core and reloads `serve.py` in-place with the same port and token, then refreshes the page. Sending `SIGHUP` to `serve.py` also reloads the proxy in-place and refreshes connected tabs.
 - Paste, drag-and-drop, or attach images from the composer. `/upload` saves each image to a private temporary directory and prepends its path to the prompt so the agent can inspect it with `read`.
 
 ## Vendored libraries

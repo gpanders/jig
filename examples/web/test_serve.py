@@ -3,6 +3,7 @@ import os
 import select
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -668,6 +669,116 @@ class SocketAttachTest(unittest.TestCase):
             timeout=10,
         )
         self.assertNotEqual(0, result.returncode)
+
+    def test_hub_mode_serves_all_sessions_persists_token_and_reloads_in_place(self):
+        with temp_dir() as tmp:
+            env = self._isolated_env(tmp)
+            token_file = os.path.join(tmp, "web-token")
+            proc = subprocess.Popen(
+                [
+                    sys.executable,
+                    os.path.join(HERE, "serve.py"),
+                    "--hub",
+                    "--port",
+                    "0",
+                    "--token-file",
+                    token_file,
+                    "--jig",
+                    JIG,
+                    "--",
+                    "--no-init",
+                    "--model",
+                    "fake",
+                ],
+                stdout=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            self.addCleanup(self._stop_core, proc)
+            url = self._readline_timeout(proc.stdout).strip()
+            base, _, query = url.partition("/?")
+            token = query.removeprefix("token=")
+
+            # Token file was created privately and holds the same token.
+            self.assertEqual(0o600, os.stat(token_file).st_mode & 0o777)
+            with open(token_file, "r", encoding="utf-8") as f:
+                self.assertEqual(token, f.read().strip())
+
+            # Without any live session, POST /open {} returns {"session": null} and hub stays alive.
+            req = urllib.request.Request(f"{base}/open?token={token}", data=b"{}", method="POST")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                self.assertEqual({"session": None}, json.loads(resp.read().decode()))
+            self.assertIsNone(proc.poll())
+
+            # Once a live core starts elsewhere, POST /open {} picks it up automatically.
+            core, sid, _ = self._start_core(env)
+            req = urllib.request.Request(f"{base}/open?token={token}", data=b"{}", method="POST")
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                self.assertEqual({"session": sid}, json.loads(resp.read().decode()))
+
+            # POST /reload requires the token and local Host.
+            with self.assertRaises(urllib.error.HTTPError) as caught:
+                urllib.request.urlopen(urllib.request.Request(f"{base}/reload?token=wrong", data=b"", method="POST"), timeout=5)
+            self.assertEqual(403, caught.exception.code)
+
+            # Connect an SSE client, trigger POST /reload, verify reload event and same PID/port/token.
+            class Handle:
+                def __init__(self):
+                    self.base = base
+                    self.token = token
+
+                def get(self, path):
+                    return urllib.request.urlopen(f"{self.base}{path}?token={self.token}&session={sid}", timeout=10)
+
+            handle = Handle()
+            client = Client(handle, handle.get("/events"))
+            self.addCleanup(client.close)
+            client.attach()
+
+            orig_pid = proc.pid
+            urllib.request.urlopen(urllib.request.Request(f"{base}/reload?token={token}", data=b"", method="POST"), timeout=5)
+            seen_reload = False
+            while True:
+                ev, _ = client.event()
+                if ev == "reload":
+                    seen_reload = True
+                if ev == "eof":
+                    break
+            self.assertTrue(seen_reload, "expected SSE reload event before EOF")
+            client.close()
+
+            # Wait for reloaded proxy on the exact same port & token, with the same PID.
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                try:
+                    with urllib.request.urlopen(f"{base}/status?token={token}", timeout=2) as resp:
+                        if resp.status == 200 and sid in json.loads(resp.read().decode()):
+                            break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                self.fail("reloaded proxy did not come back on the same port and token")
+
+            self.assertEqual(orig_pid, proc.pid)
+            self.assertIsNone(proc.poll())
+            # Reloading the proxy left the attached live core untouched.
+            self.assertIsNone(core.poll())
+
+            # SIGHUP also reloads in-place with the same PID, port, and token.
+            os.kill(proc.pid, signal.SIGHUP)
+            time.sleep(0.2)
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                try:
+                    with urllib.request.urlopen(f"{base}/status?token={token}", timeout=2) as resp:
+                        if resp.status == 200 and sid in json.loads(resp.read().decode()):
+                            break
+                except OSError:
+                    time.sleep(0.05)
+            else:
+                self.fail("SIGHUP-reloaded proxy did not come back")
+            self.assertEqual(orig_pid, proc.pid)
+            self.assertIsNone(core.poll())
 
     def test_example_web_action_launches_bundled_proxy_and_opens_url(self):
         with temp_dir() as tmp:

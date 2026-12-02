@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
-"""Serves the web UI of jig on localhost, either spawning a core over stdio
-or attaching to a running core's Unix socket.
+"""Serves the web UI of jig on localhost, either spawning a core over stdio,
+attaching to a running core's Unix socket, or running in multi-session hub mode.
 
 Usage:
-  serve.py [--port PORT] [--jig PATH] [-- CORE ARGS...]
+  serve.py [--port PORT] [--jig PATH] [--token-file PATH] [-- CORE ARGS...]
   serve.py [--port PORT] [--background] (--socket PATH | --session ID)
+  serve.py --hub [--port PORT] [--background] [--jig PATH] [--token-file PATH] [-- CORE ARGS...]
 
 Core messages go to the browser as server-sent events on /events. Requests come
 back as POSTs to /rpc. A POST to /open opens a session, starting a core for it
-when no core runs it.
+when no core runs it. A POST to /reload or SIGHUP reloads the proxy in-place
+with the same port and token.
 """
 
 import argparse
@@ -324,9 +326,13 @@ class Cores:
 
     def open(self, sid):
         """Makes sure a core runs the session and returns its id. "new" starts
-        a new session. Raises LookupError for an unknown session."""
+        a new session. Returns None in hub mode when no live session exists.
+        Raises LookupError for an unknown session."""
         with self.open_lock:
             if not sid:
+                if self.first is None:
+                    live = next((e for e in list_sessions(show_all=True) if e["live"] is not None), None)
+                    return live["id"] if live else None
                 if isinstance(self.first, SpawnedCore):
                     self.first.socket_path()
                     return self.first.id
@@ -484,6 +490,17 @@ class SocketBridge:
         with self.lock:
             return bool(self.clients)
 
+    def notify_reload(self, timeout=0.25):
+        self.stopping.set()
+        with self.lock:
+            active = list(self.clients.values())
+        for client in active:
+            client.put("reload", "{}")
+            client.put("close", None)
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline and self.has_clients():
+            time.sleep(0.01)
+
     def close_all(self):
         self.stopping.set()
         with self.lock:
@@ -499,7 +516,7 @@ class SocketBridge:
             client.close_socket()
 
 
-def handler(bridge, cores, token, port):
+def handler(bridge, cores, token, port, on_reload=None):
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     class Handler(BaseHTTPRequestHandler):
@@ -560,6 +577,10 @@ def handler(bridge, cores, token, port):
             path, query = checked
             if path == "/upload":
                 return self.upload()
+            if path == "/reload":
+                if on_reload is not None:
+                    on_reload()
+                return self.reply(204, b"")
             if path not in ("/rpc", "/open"):
                 return self.reply(404, b"not found\n")
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -610,8 +631,11 @@ def handler(bridge, cores, token, port):
             sid = query.get("session", [""])[0]
             if sid and not _valid_session_id(sid):
                 return self.reply(404, b"unknown session\n")
+            target = cores.target(sid)
+            if target is None:
+                return self.reply(404, b"no active session\n")
             try:
-                client = bridge.connect(cores.target(sid))
+                client = bridge.connect(target)
             except OSError:
                 return self.reply(503, b"core unavailable\n")
             self.send_response(200)
@@ -680,25 +704,91 @@ def _resolve_socket_arg(sock_arg, session_arg):
     return sock_arg
 
 
+def _load_token(token_file):
+    if token_file:
+        try:
+            with open(token_file, "r", encoding="utf-8") as f:
+                existing = f.read().strip()
+            if existing:
+                return existing
+        except FileNotFoundError:
+            pass
+        token = secrets.token_urlsafe(16)
+        parent = os.path.dirname(os.path.abspath(token_file))
+        if parent:
+            os.makedirs(parent, mode=0o700, exist_ok=True)
+        try:
+            fd = os.open(token_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(token + "\n")
+            return token
+        except FileExistsError:
+            with open(token_file, "r", encoding="utf-8") as f:
+                existing = f.read().strip()
+            if existing:
+                return existing
+        return token
+    env_token = os.environ.get("JIG_WEB_TOKEN", "").strip()
+    if env_token:
+        return env_token
+    return secrets.token_urlsafe(16)
+
+
+def _reload_argv(argv, port):
+    out = [argv[0]]
+    i = 1
+    saw_port = False
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--":
+            if not saw_port:
+                out.extend(["--port", str(port)])
+                saw_port = True
+            out.extend(argv[i:])
+            return out
+        if arg == "--background":
+            i += 1
+            continue
+        if arg == "--port":
+            out.extend(["--port", str(port)])
+            saw_port = True
+            i += 2
+            continue
+        if arg.startswith("--port="):
+            out.extend(["--port", str(port)])
+            saw_port = True
+            i += 1
+            continue
+        out.append(arg)
+        i += 1
+    if not saw_port:
+        out.extend(["--port", str(port)])
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=7419)
     parser.add_argument("--jig", default=os.environ.get("JIG") or default_jig())
     parser.add_argument("--socket", help="Attach to an existing core Unix socket instead of starting a core.")
     parser.add_argument("--session", help="Attach to the live core for this session id.")
+    parser.add_argument("--hub", action="store_true", help="Stay running across all sessions without starting an initial core.")
+    parser.add_argument("--token-file", help="Read or create the auth token in this private file.")
     parser.add_argument("--background", action="store_true", help="Print the URL and fork the proxy into the background.")
     parser.add_argument("core_args", nargs="*")
     args = parser.parse_args()
 
     sock_path = _resolve_socket_arg(args.socket, args.session)
+    if args.hub and sock_path:
+        sys.exit("serve.py: --hub cannot be used with --socket or --session")
     if sock_path and args.core_args:
         sys.exit("serve.py: core arguments cannot be used with --socket or --session")
-    if args.background and not sock_path:
-        sys.exit("serve.py: --background requires --socket or --session")
+    if args.background and not (sock_path or args.hub):
+        sys.exit("serve.py: --background requires --socket, --session, or --hub")
     if sock_path and not _socket_accepts(sock_path):
         sys.exit(f"serve.py: cannot connect to core socket {sock_path}")
 
-    token = secrets.token_urlsafe(16)
+    token = _load_token(args.token_file)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), None)
     port = server.server_address[1]
     server.daemon_threads = True
@@ -710,44 +800,59 @@ def main():
     cores = Cores(args.jig, args.core_args)
     if sock_path:
         cores.first = LiveCore(sock_path)
-    else:
+    elif not args.hub:
         try:
             cores.first = cores.start(args.core_args)
         except OSError as err:
             sys.exit(f"serve.py: {err}")
     bridge = SocketBridge()
-    server.RequestHandlerClass = handler(bridge, cores, token, port)
-    if not args.background:
-        print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
     stop = threading.Event()
+    reload_requested = threading.Event()
 
     def on_term(*_):
         stop.set()
         cores.changed.set()
 
+    def on_reload(*_):
+        reload_requested.set()
+        stop.set()
+        cores.changed.set()
+
+    server.RequestHandlerClass = handler(bridge, cores, token, port, on_reload=on_reload)
+    if not args.background:
+        print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
+
     signal.signal(signal.SIGTERM, on_term)
+    if hasattr(signal, "SIGHUP"):
+        signal.signal(signal.SIGHUP, on_reload)
     threading.Thread(target=watch, args=(cores, bridge, stop, server.shutdown), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        if reload_requested.is_set():
+            bridge.notify_reload()
         bridge.close_all()
         server.server_close()
     code = cores.close()
-    if not sock_path:
+    if reload_requested.is_set():
+        os.environ["JIG_WEB_TOKEN"] = token
+        exec_argv = _reload_argv(sys.argv, port)
+        os.execv(sys.executable, [sys.executable, *exec_argv])
+    if not (sock_path or args.hub):
         sys.exit(code)
 
 
 def watch(cores, bridge, stop, shutdown):
-    """Shuts the server down on SIGTERM, or when no core that the proxy
+    """Shuts the server down on SIGTERM/reload, or when no core that the proxy
     started runs and no tab uses the first core of another process."""
     while not bridge.stopping.is_set():
         cores.changed.wait(timeout=0.5)
         cores.changed.clear()
         if stop.is_set():
             break
-        if cores.running():
+        if cores.first is None or cores.running():
             continue
         first = cores.first
         if isinstance(first, SpawnedCore) or (not bridge.has_clients() and not first.alive()):

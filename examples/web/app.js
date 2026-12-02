@@ -41,6 +41,7 @@ let sessionsTimer = null;
 let runSince = 0;
 let statusTimer = null;
 let running = false;
+let reloading = false;
 let attachments = [];
 let nextAttachmentId = 1;
 
@@ -1528,8 +1529,54 @@ async function openSession(id) {
     return;
   }
   const opened = (await response.json()).session;
+  if (!opened) {
+    sessionsAll = true;
+    const toggle = $("sessions-all")?.querySelector("input");
+    if (toggle) toggle.checked = true;
+    showSidebar(true);
+    listSessions();
+    statusLine("Select a session", "");
+    return;
+  }
   history.replaceState(null, "", `${location.pathname}${location.search}#${encodeURIComponent(opened)}`);
   connect(opened);
+}
+
+async function waitForReload() {
+  if (reloading) return;
+  reloading = true;
+  if (events) {
+    events.close();
+    events = null;
+  }
+  statusLine("Reloading…", "working");
+  const deadline = Date.now() + 10000;
+  while (Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    const response = await fetch(`/status?token=${encodeURIComponent(token)}`).catch(() => null);
+    if (response?.ok) {
+      location.reload();
+      return;
+    }
+  }
+  reloading = false;
+  statusLine("Reload timed out", "");
+}
+
+function reloadProxy() {
+  fetch(`/reload?token=${encodeURIComponent(token)}`, { method: "POST" }).catch(() => null);
+  waitForReload();
+}
+
+function reloadAll() {
+  if (!session || !events) {
+    reloadProxy();
+    return;
+  }
+  request("restart", undefined, (_result, err) => {
+    if (err && err.code !== "detached") return;
+    reloadProxy();
+  });
 }
 
 function connect(id) {
@@ -1545,6 +1592,9 @@ function connect(id) {
     $("dialogs").replaceChildren();
     attach();
   });
+  source.addEventListener("reload", () => {
+    waitForReload();
+  });
   source.addEventListener("end", () => {
     source.close();
     renderStatus({ idle: {} });
@@ -1557,6 +1607,7 @@ function connect(id) {
     else settle(message);
   };
   source.onerror = () => {
+    if (reloading) return;
     if (source.readyState === EventSource.CLOSED) statusLine("Cannot connect to the session", "");
     else statusLine("Reconnecting", "");
   };
@@ -1918,7 +1969,7 @@ function paletteCommands() {
   add(options.timestamps ? "Hide timestamps" : "Show timestamps", () => setTimestamps(!options.timestamps));
   add("Jump to bottom", () => $("jump-bottom").onclick());
   add("Settings", () => { $("settings").hidden = false; });
-  add("Restart core", () => $("restart").onclick());
+  add("Reload", () => $("restart").onclick());
   return commands;
 }
 
@@ -2057,7 +2108,7 @@ $("title-input").addEventListener("blur", closeTitleInput);
 $("crumb").onclick = () => view(null);
 $("restart").onclick = () => {
   $("settings").hidden = true;
-  request("restart");
+  reloadAll();
 };
 
 applyLook();
