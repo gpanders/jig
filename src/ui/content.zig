@@ -1,6 +1,7 @@
 //! Styled content produced by tool renderers and owned by protocol messages.
 
 const std = @import("std");
+const deep = @import("../owned.zig");
 
 /// Styled spans. A newline inside a span starts a new line.
 pub const Content = []const Span;
@@ -174,14 +175,11 @@ pub const Block = struct {
 
     /// A copy that `gpa` owns.
     pub fn dupe(self: Block, gpa: std.mem.Allocator) std.mem.Allocator.Error!Block {
-        const copy = try gpa.dupe(u8, self.text);
-        errdefer gpa.free(copy);
-        return .{ .text = copy, .runs = try gpa.dupe(Run, self.runs) };
+        return deep.dupe(gpa, self);
     }
 
     pub fn deinit(self: Block, gpa: std.mem.Allocator) void {
-        gpa.free(self.text);
-        gpa.free(self.runs);
+        deep.deinit(gpa, self);
     }
 
     pub fn slice(self: Block, run: Run) []const u8 {
@@ -226,29 +224,11 @@ pub const Code = struct {
     };
 
     pub fn dupe(self: Code, gpa: std.mem.Allocator) std.mem.Allocator.Error!Code {
-        const language = try gpa.dupe(u8, self.language);
-        errdefer gpa.free(language);
-        const lines = try gpa.alloc(Line, self.lines.len);
-        var built: usize = 0;
-        errdefer {
-            for (lines[0..built]) |line| gpa.free(line.text);
-            gpa.free(lines);
-        }
-        for (self.lines, 0..) |line, i| {
-            lines[i] = .{
-                .number = line.number,
-                .text = try gpa.dupe(u8, line.text),
-                .change = line.change,
-            };
-            built = i + 1;
-        }
-        return .{ .language = language, .lines = lines };
+        return deep.dupe(gpa, self);
     }
 
     pub fn deinit(self: Code, gpa: std.mem.Allocator) void {
-        gpa.free(self.language);
-        for (self.lines) |line| gpa.free(line.text);
-        gpa.free(self.lines);
+        deep.deinit(gpa, self);
     }
 };
 
@@ -261,14 +241,11 @@ pub const Bundle = struct {
         value: Value,
 
         pub fn dupe(self: Entry, gpa: std.mem.Allocator) std.mem.Allocator.Error!Entry {
-            const mime = try gpa.dupe(u8, self.mime);
-            errdefer gpa.free(mime);
-            return .{ .mime = mime, .value = try self.value.dupe(gpa) };
+            return deep.dupe(gpa, self);
         }
 
         pub fn deinit(self: Entry, gpa: std.mem.Allocator) void {
-            gpa.free(self.mime);
-            self.value.deinit(gpa);
+            deep.deinit(gpa, self);
         }
     };
 
@@ -283,21 +260,11 @@ pub const Bundle = struct {
         json: []const u8,
 
         pub fn dupe(self: Value, gpa: std.mem.Allocator) std.mem.Allocator.Error!Value {
-            return switch (self) {
-                .text => |t| .{ .text = try gpa.dupe(u8, t) },
-                .segments => |b| .{ .segments = try b.dupe(gpa) },
-                .code => |c| .{ .code = try c.dupe(gpa) },
-                .json => |j| .{ .json = try gpa.dupe(u8, j) },
-            };
+            return deep.dupe(gpa, self);
         }
 
         pub fn deinit(self: Value, gpa: std.mem.Allocator) void {
-            switch (self) {
-                .text => |t| gpa.free(t),
-                .segments => |b| b.deinit(gpa),
-                .code => |c| c.deinit(gpa),
-                .json => |j| gpa.free(j),
-            }
+            deep.deinit(gpa, self);
         }
     };
 
@@ -448,22 +415,11 @@ pub const Bundle = struct {
     }
 
     pub fn dupe(self: Bundle, gpa: std.mem.Allocator) std.mem.Allocator.Error!Bundle {
-        const entries = try gpa.alloc(Entry, self.entries.len);
-        var built: usize = 0;
-        errdefer {
-            for (entries[0..built]) |entry| entry.deinit(gpa);
-            gpa.free(entries);
-        }
-        for (self.entries, 0..) |entry, i| {
-            entries[i] = try entry.dupe(gpa);
-            built = i + 1;
-        }
-        return .{ .entries = entries };
+        return deep.dupe(gpa, self);
     }
 
     pub fn deinit(self: Bundle, gpa: std.mem.Allocator) void {
-        for (self.entries) |entry| entry.deinit(gpa);
-        gpa.free(self.entries);
+        deep.deinit(gpa, self);
     }
 };
 
@@ -484,14 +440,11 @@ pub const Part = struct {
     }
 
     pub fn dupe(self: Part, gpa: std.mem.Allocator) std.mem.Allocator.Error!Part {
-        const title = if (self.title) |t| try gpa.dupe(u8, t) else null;
-        errdefer if (title) |t| gpa.free(t);
-        return .{ .title = title, .bundle = try self.bundle.dupe(gpa) };
+        return deep.dupe(gpa, self);
     }
 
     pub fn deinit(self: Part, gpa: std.mem.Allocator) void {
-        if (self.title) |t| gpa.free(t);
-        self.bundle.deinit(gpa);
+        deep.deinit(gpa, self);
     }
 };
 
@@ -500,23 +453,12 @@ pub const Body = []const Part;
 
 /// Duplicates a `Body` into `gpa`.
 pub fn dupeBody(gpa: std.mem.Allocator, body: Body) std.mem.Allocator.Error!Body {
-    const out = try gpa.alloc(Part, body.len);
-    var built: usize = 0;
-    errdefer {
-        for (out[0..built]) |part| part.deinit(gpa);
-        gpa.free(out);
-    }
-    for (body, 0..) |part, i| {
-        out[i] = try part.dupe(gpa);
-        built = i + 1;
-    }
-    return out;
+    return deep.dupe(gpa, body);
 }
 
 /// Frees a `Body` owned by `gpa`.
 pub fn deinitBody(gpa: std.mem.Allocator, body: Body) void {
-    for (body) |part| part.deinit(gpa);
-    gpa.free(body);
+    deep.deinit(gpa, body);
 }
 
 /// Returns whether `accept` permits `mime`. `text/plain` is always accepted.

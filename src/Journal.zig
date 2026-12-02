@@ -6,6 +6,7 @@
 //! the last record back to the root.
 
 const std = @import("std");
+const deep = @import("owned.zig");
 
 const content = @import("ui/content.zig");
 const CountingAllocator = @import("CountingAllocator.zig");
@@ -867,43 +868,7 @@ pub fn parseLine(comptime T: type, arena: Allocator, line: []const u8) ParseErro
 /// Appends a copy of `message` with `id` that `gpa` owns.
 fn appendOwned(gpa: Allocator, history: *History, id: u32, message: Message) Allocator.Error!void {
     try history.ensureUnusedCapacity(gpa, 1);
-    const owned: Message = switch (message) {
-        .user => |text| .{ .user = try gpa.dupe(u8, text) },
-        .assistant => |reply| copy: {
-            const text = try gpa.dupe(u8, reply.text);
-            errdefer gpa.free(text);
-            const thinking = try gpa.dupe(u8, reply.thinking);
-            errdefer gpa.free(thinking);
-            const state: ?provider.State = if (reply.state) |state| try state.dupe(gpa) else null;
-            errdefer if (state) |owned_state| owned_state.deinit(gpa);
-            const calls = try gpa.alloc(provider.ToolCall, reply.tool_calls.len);
-            var done: usize = 0;
-            errdefer {
-                for (calls[0..done]) |call| call.deinit(gpa);
-                gpa.free(calls);
-            }
-            while (done < calls.len) : (done += 1) {
-                calls[done] = try reply.tool_calls[done].dupe(gpa);
-            }
-            break :copy .{ .assistant = .{ .text = text, .thinking = thinking, .tool_calls = calls, .state = state } };
-        },
-        .tool_result => |result| copy: {
-            const call_id = try gpa.dupe(u8, result.call_id);
-            errdefer gpa.free(call_id);
-            const text = try gpa.dupe(u8, result.text);
-            errdefer gpa.free(text);
-            break :copy .{
-                .tool_result = .{
-                    .call_id = call_id,
-                    .text = text,
-                    .images = try provider.dupeImages(gpa, result.images),
-                },
-            };
-        },
-        .event => |raised| .{ .event = try raised.dupe(gpa) },
-        .summary => |text| .{ .summary = try gpa.dupe(u8, text) },
-    };
-    history.appendAssumeCapacity(.{ .id = id, .message = owned });
+    history.appendAssumeCapacity(.{ .id = id, .message = try deep.dupe(gpa, message) });
 }
 
 /// Puts the summary of `record` in the place of all but the last messages of `history`.

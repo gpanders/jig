@@ -389,70 +389,20 @@ const Clients = struct {
         message: protocol.Message,
     ) Allocator.Error!protocol.Message {
         const accept = self.acceptOf(peer.serial);
-        switch (message) {
-            .tool_call => |call| {
-                const id = try gpa.dupe(u8, call.id);
-                errdefer gpa.free(id);
-                const parent = if (call.parent) |p| try gpa.dupe(u8, p) else null;
-                errdefer if (parent) |p| gpa.free(p);
-                const name = try gpa.dupe(u8, call.name);
-                errdefer gpa.free(name);
-                const summary = try call.summary.dupe(gpa);
-                errdefer summary.deinit(gpa);
-                return .{ .tool_call = .{
-                    .id = id,
-                    .parent = parent,
-                    .name = name,
-                    .summary = summary,
-                    .body = try tools.content.filterBody(gpa, call.body, accept),
-                } };
-            },
-            .tool_result => |result| {
-                const call_id = try gpa.dupe(u8, result.call_id);
-                errdefer gpa.free(call_id);
-                const summary = try result.summary.dupe(gpa);
-                errdefer summary.deinit(gpa);
-                return .{ .tool_result = .{
-                    .call_id = call_id,
-                    .is_error = result.is_error,
-                    .summary = summary,
-                    .body = try tools.content.filterBody(gpa, result.body, accept),
-                    .time = result.time,
-                    .elapsed_ms = result.elapsed_ms,
-                } };
-            },
-            .job_start => |job| {
-                var copy = try wire.own(protocol.Job, gpa, job);
-                errdefer copy.deinit(gpa);
-                const filtered = try tools.content.filterBody(gpa, copy.result, accept);
-                tools.content.deinitBody(gpa, copy.result);
-                copy.result = filtered;
-                return .{ .job_start = copy };
-            },
-            .job_end => |ended| {
-                const id = try gpa.dupe(u8, ended.id);
-                errdefer gpa.free(id);
-                return .{ .job_end = .{
-                    .id = id,
-                    .status = ended.status,
-                    .code = ended.code,
-                    .result = try tools.content.filterBody(gpa, ended.result, accept),
-                    .ended_ms = ended.ended_ms,
-                } };
-            },
-            .event => |event| {
-                const source = try gpa.dupe(u8, event.source);
-                errdefer gpa.free(source);
-                const text = try gpa.dupe(u8, event.text);
-                errdefer gpa.free(text);
-                return .{ .event = .{
-                    .source = source,
-                    .text = text,
-                    .body = try tools.content.filterBody(gpa, event.body, accept),
-                } };
-            },
-            else => return wire.own(protocol.Message, gpa, message),
-        }
+        var copy = try wire.own(protocol.Message, gpa, message);
+        errdefer copy.deinit(gpa);
+        const body_ptr: *tools.content.Body = switch (copy) {
+            .tool_call => |*v| &v.body,
+            .tool_result => |*v| &v.body,
+            .event => |*v| &v.body,
+            .job_start => |*v| &v.result,
+            .job_end => |*v| &v.result,
+            else => return copy,
+        };
+        const filtered = try tools.content.filterBody(gpa, body_ptr.*, accept);
+        tools.content.deinitBody(gpa, body_ptr.*);
+        body_ptr.* = filtered;
+        return copy;
     }
 
     /// Sends a copy of `message` to `last.*` and makes `peer` the last client.

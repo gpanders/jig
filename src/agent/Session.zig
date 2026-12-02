@@ -3,6 +3,7 @@
 //! of notices.
 
 const std = @import("std");
+const deep = @import("../owned.zig");
 const logging = @import("../log.zig");
 
 const log = logging.Scoped(.session);
@@ -1358,29 +1359,9 @@ fn buildNestedStart(
     started_ms: i64,
     call_actions: []const tools.Action,
 ) std.mem.Allocator.Error!protocol.Message {
-    const id = try gpa.dupe(u8, call_id);
-    errdefer gpa.free(id);
-    const list = try gpa.alloc(protocol.Action, call_actions.len);
-    var filled: usize = 0;
-    errdefer {
-        for (list[0..filled]) |item| {
-            gpa.free(item.name);
-            gpa.free(item.label);
-        }
-        gpa.free(list);
-    }
-    for (call_actions, 0..) |action, index| {
-        const name = try gpa.dupe(u8, action.name);
-        errdefer gpa.free(name);
-        const label = try gpa.dupe(u8, action.label);
-        list[index] = .{ .name = name, .label = label };
-        filled = index + 1;
-    }
-    return .{ .tool_start = .{
-        .call_id = id,
-        .started_ms = started_ms,
-        .actions = list,
-    } };
+    return deep.dupe(gpa, protocol.Message{
+        .tool_start = .{ .call_id = call_id, .started_ms = started_ms, .actions = call_actions },
+    });
 }
 
 fn nestedOnResult(

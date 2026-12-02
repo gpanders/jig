@@ -5,6 +5,7 @@
 //! prompts are queued, and active tool actions as `tool.action`.
 
 const std = @import("std");
+const owned = @import("../owned.zig");
 
 pub const Ended = @import("Ended.zig");
 
@@ -47,25 +48,12 @@ pub fn copyConcat(gpa: Allocator, first: []const Available, second: []const Avai
     const copied = try gpa.alloc(Available, first.len + second.len);
     var made: usize = 0;
     errdefer {
-        for (copied[0..made]) |action| {
-            gpa.free(action.name);
-            gpa.free(action.label);
-            gpa.free(action.description);
-        }
+        for (copied[0..made]) |action| owned.deinit(gpa, action);
         gpa.free(copied);
     }
     for ([_][]const Available{ first, second }) |slice| {
         for (slice) |action| {
-            const name = try gpa.dupe(u8, action.name);
-            errdefer gpa.free(name);
-            const label = try gpa.dupe(u8, action.label);
-            errdefer gpa.free(label);
-            copied[made] = .{
-                .name = name,
-                .label = label,
-                .description = try gpa.dupe(u8, action.description),
-                .source = action.source,
-            };
+            copied[made] = try owned.dupe(gpa, action);
             made += 1;
         }
     }
@@ -73,12 +61,7 @@ pub fn copyConcat(gpa: Allocator, first: []const Available, second: []const Avai
 }
 
 pub fn freeList(gpa: Allocator, list: []const Available) void {
-    for (list) |action| {
-        gpa.free(action.name);
-        gpa.free(action.label);
-        gpa.free(action.description);
-    }
-    gpa.free(list);
+    owned.deinit(gpa, list);
 }
 
 /// Action handled locally by a UI.
@@ -87,22 +70,11 @@ pub const UiAction = struct {
 };
 
 pub fn dupeUiActions(gpa: Allocator, list: []const UiAction) Allocator.Error![]const UiAction {
-    const copy = try gpa.alloc(UiAction, list.len);
-    var made: usize = 0;
-    errdefer {
-        for (copy[0..made]) |action| gpa.free(action.name);
-        gpa.free(copy);
-    }
-    for (list, copy) |action, *out| {
-        out.* = .{ .name = try gpa.dupe(u8, action.name) };
-        made += 1;
-    }
-    return copy;
+    return owned.dupe(gpa, list);
 }
 
 pub fn freeUiActions(gpa: Allocator, list: []const UiAction) void {
-    for (list) |action| gpa.free(action.name);
-    gpa.free(list);
+    owned.deinit(gpa, list);
 }
 
 pub const interrupt: Available = .{ .name = "interrupt", .label = "Interrupt", .description = "Stop the active run" };

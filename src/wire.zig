@@ -7,16 +7,20 @@
 //! Readers ignore unknown fields for forward compatibility.
 
 const std = @import("std");
+const owned = @import("owned.zig");
 const trace = @import("trace.zig");
 
 const protocol = @import("protocol.zig");
-const dialogs = @import("ui/dialog.zig");
-const actions = @import("ui/actions.zig");
 const Request = protocol.Request;
 const Message = protocol.Message;
 const Result = protocol.Response.Result;
 
 const Allocator = std.mem.Allocator;
+
+/// A copy of `value` whose slices and maps are owned by `gpa`.
+pub fn own(comptime T: type, gpa: Allocator, value: T) Allocator.Error!T {
+    return owned.dupe(gpa, value);
+}
 
 pub const ReadError = error{
     /// The line is not a message of this protocol.
@@ -36,21 +40,6 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
     try json.objectField("method");
     try json.write(@tagName(request.method));
     switch (request.method) {
-        .attach => |attach| {
-            try json.objectField("params");
-            try json.write(.{
-                .version = attach.version,
-                .name = attach.name,
-                .options = attach.options,
-                .actions = attach.actions,
-                .accept = attach.accept,
-                .option_maps = attach.option_maps,
-            });
-        },
-        .set_model => |selected| {
-            try json.objectField("params");
-            try json.write(selected);
-        },
         .submit => |prompt| {
             try json.objectField("params");
             if (prompt.interrupt) {
@@ -59,35 +48,10 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
                 try json.write(.{ .agent = prompt.agent, .text = prompt.text });
             }
         },
-        .subscribe, .unsubscribe, .interrupt, .change_dir => |text| {
+        inline else => |payload| if (@TypeOf(payload) != void) {
             try json.objectField("params");
-            try json.write(text);
+            try json.write(payload);
         },
-        .run_action => |action| {
-            try json.objectField("params");
-            try json.write(action);
-        },
-        .stop_job => |job| {
-            try json.objectField("params");
-            try json.write(job);
-        },
-        .dialog_reply => |reply| {
-            try json.objectField("params");
-            try json.write(reply);
-        },
-        .sandbox_run => |check| {
-            try json.objectField("params");
-            try json.write(check);
-        },
-        .set_thinking => |selected| {
-            try json.objectField("params");
-            try json.write(selected);
-        },
-        .set_title => |rename| {
-            try json.objectField("params");
-            try json.write(rename);
-        },
-        .detach, .restart, .status, .stop => {},
     }
     try json.endObject();
     try writer.writeByte('\n');
@@ -113,100 +77,19 @@ pub fn readRequest(
     ) orelse return error.Invalid;
     const method: Request.Method = switch (tag) {
         .attach => attach: {
-            const params = try fromValue(struct {
-                version: u32,
-                name: []const u8 = "",
-                options: protocol.Json = .{},
-                actions: []const protocol.UiAction = &.{},
-                accept: []const []const u8 = &.{},
-                option_maps: []const []const u8 = &.{},
-            }, arena, envelope.params);
-            const name = try gpa.dupe(u8, params.name);
-            errdefer gpa.free(name);
-            const options = try gpa.dupe(u8, params.options.text);
-            errdefer gpa.free(options);
-            const ui_actions = try actions.dupeUiActions(gpa, params.actions);
-            errdefer actions.freeUiActions(gpa, ui_actions);
-            const accept = try own([]const []const u8, gpa, params.accept);
-            errdefer release([]const []const u8, gpa, accept);
-            const option_maps = try own([]const []const u8, gpa, params.option_maps);
-            break :attach .{ .attach = .{
-                .version = params.version,
-                .name = name,
-                .options = .{ .text = options },
-                .actions = ui_actions,
-                .accept = accept,
-                .option_maps = option_maps,
-            } };
+            if (envelope.params != .object or envelope.params.object.get("version") == null) return error.Invalid;
+            const Payload = @FieldType(Request.Method, "attach");
+            break :attach .{ .attach = try owned.dupe(gpa, try fromValue(Payload, arena, envelope.params)) };
         },
-        .detach => .detach,
-        .submit => .{
-            .submit = try own(
-                @FieldType(Request.Method, "submit"),
-                gpa,
-                try fromValue(@FieldType(Request.Method, "submit"), arena, envelope.params),
-            ),
+        inline else => |known| blk: {
+            const Payload = @FieldType(Request.Method, @tagName(known));
+            if (Payload == void) break :blk @unionInit(Request.Method, @tagName(known), {});
+            break :blk @unionInit(
+                Request.Method,
+                @tagName(known),
+                try owned.dupe(gpa, try fromValue(Payload, arena, envelope.params)),
+            );
         },
-        .change_dir => .{
-            .change_dir = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
-        },
-        .set_model => .{
-            .set_model = try own(
-                @FieldType(Request.Method, "set_model"),
-                gpa,
-                try fromValue(@FieldType(Request.Method, "set_model"), arena, envelope.params),
-            ),
-        },
-        .subscribe => .{
-            .subscribe = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
-        },
-        .unsubscribe => .{
-            .unsubscribe = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
-        },
-        .set_thinking => .{
-            .set_thinking = try own(
-                @FieldType(Request.Method, "set_thinking"),
-                gpa,
-                try fromValue(@FieldType(Request.Method, "set_thinking"), arena, envelope.params),
-            ),
-        },
-        .set_title => .{
-            .set_title = try own(
-                @FieldType(Request.Method, "set_title"),
-                gpa,
-                try fromValue(@FieldType(Request.Method, "set_title"), arena, envelope.params),
-            ),
-        },
-        .run_action => .{
-            .run_action = try own(
-                @FieldType(Request.Method, "run_action"),
-                gpa,
-                try fromValue(@FieldType(Request.Method, "run_action"), arena, envelope.params),
-            ),
-        },
-        .stop_job => .{
-            .stop_job = try own(
-                @FieldType(Request.Method, "stop_job"),
-                gpa,
-                try fromValue(@FieldType(Request.Method, "stop_job"), arena, envelope.params),
-            ),
-        },
-        .dialog_reply => .{
-            .dialog_reply = try (try fromValue(dialogs.Reply, arena, envelope.params)).dupe(gpa),
-        },
-        .sandbox_run => .{
-            .sandbox_run = try own(
-                protocol.SandboxRun,
-                gpa,
-                try fromValue(protocol.SandboxRun, arena, envelope.params),
-            ),
-        },
-        .interrupt => .{
-            .interrupt = try gpa.dupe(u8, try fromValue([]const u8, arena, envelope.params)),
-        },
-        .restart => .restart,
-        .status => .status,
-        .stop => .stop,
     };
     return .{ .id = id, .method = method };
 }
@@ -386,95 +269,6 @@ fn fromValue(comptime T: type, arena: Allocator, value: std.json.Value) ReadErro
         error.OutOfMemory => error.OutOfMemory,
         else => error.Invalid,
     };
-}
-
-/// A copy of `value` in which `gpa` owns every slice, so that the `deinit`
-/// of a message can free each one.
-pub fn own(comptime T: type, gpa: Allocator, value: T) Allocator.Error!T {
-    if (comptime mapValue(T)) |Value| {
-        var copy: T = .{};
-        errdefer release(T, gpa, copy);
-        try copy.map.ensureTotalCapacity(gpa, value.map.count());
-        for (value.map.keys(), value.map.values()) |key, item| {
-            const owned_key = try gpa.dupe(u8, key);
-            const owned = own(Value, gpa, item) catch |err| {
-                gpa.free(owned_key);
-                return err;
-            };
-            copy.map.putAssumeCapacity(owned_key, owned);
-        }
-        return copy;
-    }
-    switch (@typeInfo(T)) {
-        .void, .bool, .int, .float, .@"enum" => return value,
-        .optional => |optional| return if (value) |inner| try own(optional.child, gpa, inner) else null,
-        .pointer => |pointer| {
-            comptime std.debug.assert(pointer.size == .slice);
-            const copy = try gpa.alloc(pointer.child, value.len);
-            var done: usize = 0;
-            errdefer {
-                for (copy[0..done]) |item| release(pointer.child, gpa, item);
-                gpa.free(copy);
-            }
-            while (done < value.len) : (done += 1) {
-                copy[done] = try own(pointer.child, gpa, value[done]);
-            }
-            return copy;
-        },
-        .@"struct" => |info| {
-            var copy: T = undefined;
-            inline for (info.field_names, info.field_types, 0..) |name, Field, index| {
-                @field(copy, name) = own(Field, gpa, @field(value, name)) catch |err| {
-                    inline for (info.field_names[0..index], info.field_types[0..index]) |earlier, Earlier| {
-                        release(Earlier, gpa, @field(copy, earlier));
-                    }
-                    return err;
-                };
-            }
-            return copy;
-        },
-        .@"union" => |info| {
-            comptime std.debug.assert(info.tag_type != null);
-            return switch (value) {
-                inline else => |payload, tag| @unionInit(T, @tagName(tag), try own(@TypeOf(payload), gpa, payload)),
-            };
-        },
-        else => @compileError("the wire cannot carry " ++ @typeName(T)),
-    }
-}
-
-fn release(comptime T: type, gpa: Allocator, value: T) void {
-    if (comptime mapValue(T)) |Value| {
-        for (value.map.keys(), value.map.values()) |key, item| {
-            gpa.free(key);
-            release(Value, gpa, item);
-        }
-        var map = value.map;
-        map.deinit(gpa);
-        return;
-    }
-    switch (@typeInfo(T)) {
-        .void, .bool, .int, .float, .@"enum" => {},
-        .optional => |optional| if (value) |inner| release(optional.child, gpa, inner),
-        .pointer => |pointer| {
-            for (value) |item| release(pointer.child, gpa, item);
-            gpa.free(value);
-        },
-        .@"struct" => |info| inline for (info.field_names, info.field_types) |name, Field| {
-            release(Field, gpa, @field(value, name));
-        },
-        .@"union" => switch (value) {
-            inline else => |payload| release(@TypeOf(payload), gpa, payload),
-        },
-        else => comptime unreachable,
-    }
-}
-
-/// The type of the values of `T` when it is a JSON object of names.
-fn mapValue(comptime T: type) ?type {
-    if (@typeInfo(T) != .@"struct" or !@hasField(T, "map")) return null;
-    const Value = @FieldType(@FieldType(T, "map").KV, "value");
-    return if (T == std.json.ArrayHashMap(Value)) Value else null;
 }
 
 const testing = std.testing;

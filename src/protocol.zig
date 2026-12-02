@@ -2,6 +2,7 @@
 //! and responses and messages from the core.
 
 const std = @import("std");
+const owned = @import("owned.zig");
 
 const models = @import("models.zig");
 const tools = @import("tools.zig");
@@ -129,7 +130,7 @@ pub const Status = struct {
         compaction: bool = false,
 
         pub fn deinit(self: Retry, gpa: std.mem.Allocator) void {
-            gpa.free(self.reason);
+            owned.deinit(gpa, self);
         }
     };
 
@@ -140,8 +141,7 @@ pub const Status = struct {
     };
 
     pub fn deinit(self: Status, gpa: std.mem.Allocator) void {
-        if (self.activity) |activity| gpa.free(activity.text);
-        if (self.retry) |retry| retry.deinit(gpa);
+        owned.deinit(gpa, self);
     }
 };
 
@@ -176,11 +176,7 @@ pub const Checked = struct {
     pub const Verdict = enum { allow, deny };
 
     pub fn deinit(self: Checked, gpa: std.mem.Allocator) void {
-        gpa.free(self.path);
-        gpa.free(self.profile);
-        gpa.free(self.reason);
-        for (self.env) |pair| gpa.free(pair);
-        gpa.free(self.env);
+        owned.deinit(gpa, self);
     }
 };
 
@@ -211,15 +207,7 @@ pub const Session = struct {
     };
 
     pub fn deinit(self: Session, gpa: std.mem.Allocator) void {
-        gpa.free(self.id);
-        gpa.free(self.model);
-        gpa.free(self.cwd);
-        gpa.free(self.vars.text);
-        for (self.models) |choice| {
-            gpa.free(choice.name);
-            gpa.free(choice.levels);
-        }
-        gpa.free(self.models);
+        owned.deinit(gpa, self);
     }
 };
 
@@ -238,11 +226,7 @@ pub const Agent = struct {
     title: []const u8,
 
     pub fn deinit(self: Agent, gpa: std.mem.Allocator) void {
-        gpa.free(self.id);
-        gpa.free(self.parent);
-        gpa.free(self.call);
-        gpa.free(self.name);
-        gpa.free(self.title);
+        owned.deinit(gpa, self);
     }
 };
 
@@ -272,12 +256,7 @@ pub const Job = struct {
     pub const Status = enum { completed, failed, stopped, exited, signal };
 
     pub fn deinit(self: Job, gpa: std.mem.Allocator) void {
-        gpa.free(self.id);
-        gpa.free(self.agent);
-        gpa.free(self.call);
-        gpa.free(self.tool);
-        gpa.free(self.summary);
-        ui_content.deinitBody(gpa, self.result);
+        owned.deinit(gpa, self);
     }
 };
 
@@ -300,16 +279,7 @@ pub const Attached = struct {
     usage: ?UsageReport = null,
 
     pub fn deinit(self: Attached, gpa: std.mem.Allocator) void {
-        self.session.deinit(gpa);
-        gpa.free(self.options.text);
-        for (self.dialogs) |dialog| dialog.deinit(gpa);
-        gpa.free(self.dialogs);
-        for (self.agents) |agent| agent.deinit(gpa);
-        gpa.free(self.agents);
-        for (self.jobs) |job| job.deinit(gpa);
-        gpa.free(self.jobs);
-        actions.freeList(gpa, self.actions);
-        if (self.usage) |usage| (Message{ .usage = usage }).deinit(gpa);
+        owned.deinit(gpa, self);
     }
 };
 
@@ -408,15 +378,7 @@ pub const Response = struct {
     };
 
     pub fn deinit(self: Response, gpa: std.mem.Allocator) void {
-        switch (self.outcome) {
-            .result => |result| switch (result) {
-                .attach => |attached| attached.deinit(gpa),
-                .sandbox_run => |checked| checked.deinit(gpa),
-                .status => |info| info.deinit(gpa),
-                else => {},
-            },
-            .err => |err| gpa.free(err.message),
-        }
+        owned.deinit(gpa, self);
     }
 };
 
@@ -429,11 +391,7 @@ pub const SessionInfo = struct {
     status: Status = .{},
 
     pub fn deinit(self: SessionInfo, gpa: std.mem.Allocator) void {
-        gpa.free(self.id);
-        gpa.free(self.cwd);
-        gpa.free(self.title);
-        gpa.free(self.preview);
-        self.status.deinit(gpa);
+        owned.deinit(gpa, self);
     }
 };
 
@@ -580,85 +538,7 @@ pub const Message = union(enum) {
     prompts_returned: struct { count: u32, text: []const u8 },
 
     pub fn deinit(self: Message, gpa: std.mem.Allocator) void {
-        switch (self) {
-            .response => |response| response.deinit(gpa),
-            .user_message, .prompt_start => |prompt| gpa.free(prompt.text),
-            .queued_prompt, .subscription_end, .agent_end, .job_remove => |text| gpa.free(text),
-            .reply_start => {},
-            .agent_start, .agent_update => |agent| agent.deinit(gpa),
-            .job_start => |job| job.deinit(gpa),
-            .job_end => |ended| {
-                gpa.free(ended.id);
-                ui_content.deinitBody(gpa, ended.result);
-            },
-            .job_output => |output| {
-                gpa.free(output.id);
-                gpa.free(output.call);
-                gpa.free(output.text);
-            },
-            .session => |info| {
-                gpa.free(info.id);
-                gpa.free(info.cwd);
-            },
-            .text_delta => |text| gpa.free(text),
-            .thinking_delta => |text| gpa.free(text),
-            .tool_call => |call| {
-                gpa.free(call.id);
-                if (call.parent) |parent| gpa.free(parent);
-                gpa.free(call.name);
-                call.summary.deinit(gpa);
-                ui_content.deinitBody(gpa, call.body);
-            },
-            .tool_start => |start| {
-                gpa.free(start.call_id);
-                for (start.actions) |action| {
-                    gpa.free(action.name);
-                    gpa.free(action.label);
-                }
-                gpa.free(start.actions);
-            },
-            .tool_output => |output| {
-                gpa.free(output.call_id);
-                gpa.free(output.text);
-            },
-            .tool_result => |result| {
-                gpa.free(result.call_id);
-                result.summary.deinit(gpa);
-                ui_content.deinitBody(gpa, result.body);
-            },
-            .notice => |notice| gpa.free(notice.text),
-            .event => |event| {
-                gpa.free(event.source);
-                gpa.free(event.text);
-                ui_content.deinitBody(gpa, event.body);
-            },
-            .selection => |selection| {
-                gpa.free(selection.agent);
-                gpa.free(selection.model);
-            },
-            .models => |list| {
-                for (list) |choice| {
-                    gpa.free(choice.name);
-                    gpa.free(choice.levels);
-                }
-                gpa.free(list);
-            },
-            .vars => |vars| gpa.free(vars.text),
-            .status => |status| status.deinit(gpa),
-            .dialog_open => |dialog| dialog.deinit(gpa),
-            .dialog_close => {},
-            .actions => |available| actions.freeList(gpa, available),
-            .prompts_returned => |returned| gpa.free(returned.text),
-            .usage => |report| {
-                gpa.free(report.model);
-                var session = report.session;
-                models.freeUsed(gpa, &session);
-                var costs = report.costs;
-                for (costs.map.keys()) |name| gpa.free(name);
-                costs.map.deinit(gpa);
-            },
-            .replay_start, .replay_end, .resync, .stream_discard, .compaction => {},
-        }
+        owned.deinit(gpa, self);
     }
 };
 
@@ -761,53 +641,7 @@ pub const Request = struct {
     };
 
     pub fn deinit(self: Request, gpa: std.mem.Allocator) void {
-        switch (self.method) {
-            .set_model => |selected| {
-                gpa.free(selected.agent);
-                gpa.free(selected.model);
-            },
-            .set_thinking => |selected| gpa.free(selected.agent),
-            .set_title => |rename| {
-                gpa.free(rename.agent);
-                gpa.free(rename.title);
-            },
-            .submit => |prompt| {
-                gpa.free(prompt.agent);
-                gpa.free(prompt.text);
-            },
-            .subscribe,
-            .unsubscribe,
-            .interrupt,
-            .change_dir,
-            => |text| gpa.free(text),
-            .dialog_reply => |reply| reply.deinit(gpa),
-            .run_action => |action| {
-                gpa.free(action.agent);
-                gpa.free(action.name);
-                gpa.free(action.args.text);
-            },
-            .stop_job => |job| gpa.free(job.id),
-            .sandbox_run => |check| {
-                gpa.free(check.command);
-                for (check.args) |arg| gpa.free(arg);
-                gpa.free(check.args);
-                gpa.free(check.cwd);
-            },
-            .attach => |attach| {
-                gpa.free(attach.name);
-                gpa.free(attach.options.text);
-                actions.freeUiActions(gpa, attach.actions);
-                for (attach.accept) |mime| gpa.free(mime);
-                gpa.free(attach.accept);
-                for (attach.option_maps) |path| gpa.free(path);
-                gpa.free(attach.option_maps);
-            },
-            .detach,
-            .restart,
-            .status,
-            .stop,
-            => {},
-        }
+        owned.deinit(gpa, self);
     }
 };
 

@@ -2,6 +2,7 @@
 //! and sends one reply (or cancellation) back to the core.
 
 const std = @import("std");
+const owned = @import("../owned.zig");
 
 const content = @import("content.zig");
 pub const Ended = @import("Ended.zig");
@@ -36,75 +37,13 @@ pub const Body = union(enum) {
     input: Input,
 
     pub fn dupe(self: Body, gpa: Allocator) Allocator.Error!Body {
-        return switch (self) {
-            .confirm => |confirm| .{ .confirm = .{ .text = try confirm.text.dupe(gpa) } },
-            .select => |select| select: {
-                const title = try gpa.dupe(u8, select.title);
-                errdefer gpa.free(title);
-                const items = try dupeItems(gpa, select.items);
-                break :select .{ .select = .{
-                    .title = title,
-                    .items = items,
-                    .selected = select.selected,
-                } };
-            },
-            .input => |input| input: {
-                const prompt = try gpa.dupe(u8, input.prompt);
-                errdefer gpa.free(prompt);
-                const value = try gpa.dupe(u8, input.value);
-                errdefer gpa.free(value);
-                const placeholder = try gpa.dupe(u8, input.placeholder);
-                break :input .{ .input = .{
-                    .prompt = prompt,
-                    .value = value,
-                    .placeholder = placeholder,
-                } };
-            },
-        };
+        return owned.dupe(gpa, self);
     }
 
     pub fn deinit(self: Body, gpa: Allocator) void {
-        switch (self) {
-            .confirm => |confirm| confirm.text.deinit(gpa),
-            .select => |select| {
-                gpa.free(select.title);
-                freeItems(gpa, select.items);
-            },
-            .input => |input| {
-                gpa.free(input.prompt);
-                gpa.free(input.value);
-                gpa.free(input.placeholder);
-            },
-        }
+        owned.deinit(gpa, self);
     }
 };
-
-fn dupeItems(gpa: Allocator, items: []const Item) Allocator.Error![]const Item {
-    const copy = try gpa.alloc(Item, items.len);
-    var made: usize = 0;
-    errdefer {
-        for (copy[0..made]) |item| {
-            gpa.free(item.label);
-            gpa.free(item.detail);
-        }
-        gpa.free(copy);
-    }
-    for (items, copy) |item, *out| {
-        const label = try gpa.dupe(u8, item.label);
-        errdefer gpa.free(label);
-        out.* = .{ .label = label, .detail = try gpa.dupe(u8, item.detail) };
-        made += 1;
-    }
-    return copy;
-}
-
-fn freeItems(gpa: Allocator, items: []const Item) void {
-    for (items) |item| {
-        gpa.free(item.label);
-        gpa.free(item.detail);
-    }
-    gpa.free(items);
-}
 
 pub const Dialog = struct {
     /// Monotonic dialog ID, never reused.
@@ -112,11 +51,11 @@ pub const Dialog = struct {
     body: Body,
 
     pub fn dupe(self: Dialog, gpa: Allocator) Allocator.Error!Dialog {
-        return .{ .id = self.id, .body = try self.body.dupe(gpa) };
+        return owned.dupe(gpa, self);
     }
 
     pub fn deinit(self: Dialog, gpa: Allocator) void {
-        self.body.deinit(gpa);
+        owned.deinit(gpa, self);
     }
 };
 
@@ -127,19 +66,11 @@ pub const Answer = union(enum) {
     cancel,
 
     pub fn dupe(self: Answer, gpa: Allocator) Allocator.Error!Answer {
-        return switch (self) {
-            .confirm => |yes| .{ .confirm = yes },
-            .select => |index| .{ .select = index },
-            .input => |text| .{ .input = try gpa.dupe(u8, text) },
-            .cancel => .cancel,
-        };
+        return owned.dupe(gpa, self);
     }
 
     pub fn deinit(self: Answer, gpa: Allocator) void {
-        switch (self) {
-            .input => |text| gpa.free(text),
-            .confirm, .select, .cancel => {},
-        }
+        owned.deinit(gpa, self);
     }
 };
 
@@ -149,11 +80,11 @@ pub const Reply = struct {
     answer: Answer,
 
     pub fn dupe(self: Reply, gpa: Allocator) Allocator.Error!Reply {
-        return .{ .id = self.id, .answer = try self.answer.dupe(gpa) };
+        return owned.dupe(gpa, self);
     }
 
     pub fn deinit(self: Reply, gpa: Allocator) void {
-        self.answer.deinit(gpa);
+        owned.deinit(gpa, self);
     }
 };
 
