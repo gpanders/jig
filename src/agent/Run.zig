@@ -216,7 +216,9 @@ pub fn begin(self: *Run, out: *Commands) void {
 /// Processes `event` and appends resulting commands to `out` (capacity
 /// `max_commands`). After `end`, only `interrupt` and `out_of_memory` are valid.
 pub fn handle(self: *Run, event: Event, out: *Commands) void {
-    assert(self.state != .done or event == .interrupt or event == .out_of_memory);
+    if (self.state == .done) {
+        assert(event == .interrupt or event == .out_of_memory);
+    }
     if (event != .out_of_memory) self.unkept_reply = false;
     switch (event) {
         .interrupt => |kind| self.interrupt(kind, out),

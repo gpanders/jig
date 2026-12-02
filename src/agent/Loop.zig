@@ -1291,10 +1291,14 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
         return .{};
     };
     var preview: []u8 = &.{};
-    for (self.core.root.history.items(.message)) |message| {
-        if (message == .user and message.user.len > 0) {
-            preview = session_dirs.formatPreview(gpa, message.user) catch &.{};
-            break;
+    {
+        self.core.root.history_lock.lockUncancelable(self.core.io);
+        defer self.core.root.history_lock.unlock(self.core.io);
+        for (self.core.root.history.items(.message)) |message| {
+            if (message == .user and message.user.len > 0) {
+                preview = session_dirs.formatPreview(gpa, message.user) catch &.{};
+                break;
+            }
         }
     }
     const title = self.core.titleOf("", gpa) catch &.{};
@@ -3338,7 +3342,7 @@ fn endedAgentText(self: *Loop, arena: Allocator, id: []const u8) ?[]const u8 {
     const number = std.fmt.parseInt(u32, rest[1..], 10) catch return null;
     if (number == 0) return null;
     const path = arena.print("{s}/agents/{d}.jsonl", .{ core.id, number }) catch return null;
-    return dir.readFileAlloc(self.core.io, path, arena, .unlimited) catch null;
+    return dir.readFileAlloc(self.core.io, path, arena, .limited(1 << 30)) catch null;
 }
 
 fn sendNotice(self: *Loop, kind: Notice.Kind, text: []const u8) void {

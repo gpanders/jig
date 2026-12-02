@@ -99,6 +99,7 @@ const Sync = enum {
 
 /// Creates an outbox for `client`. Caller must start `write` on a separate task.
 pub fn create(gpa: Allocator, io: Io, client: ClientSink, limit_bytes: u32, report: Report) Allocator.Error!*Outbox {
+    assert(limit_bytes > 0);
     const self = try gpa.create(Outbox);
     self.* = .{ .gpa = gpa, .io = io, .client = client, .limit_bytes = limit_bytes, .report = report };
     return self;
@@ -128,6 +129,7 @@ pub fn mark(self: *Outbox) void {
 }
 
 fn queue(self: *Outbox, message: Message, budget: Budget) enum { queued, gave_up } {
+    const full = sizeOf(message);
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
     assert(!self.closed);
@@ -135,7 +137,6 @@ fn queue(self: *Outbox, message: Message, budget: Budget) enum { queued, gave_up
         message.deinit(self.gpa);
         return .queued;
     }
-    const full = sizeOf(message);
     if (self.queued + full > @as(u64, self.limit_bytes) * hard_factor) {
         for (self.entries.items) |*entry| entry.settle(self.gpa).deinit(self.gpa);
         self.entries.clearRetainingCapacity();

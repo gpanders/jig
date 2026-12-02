@@ -104,12 +104,20 @@ pub fn list(
         defer session_dirs.freeSummaries(gpa, saved);
         try entries.ensureTotalCapacity(gpa, saved.len);
         for (saved) |summary| {
+            const id = try gpa.dupe(u8, summary.id);
+            errdefer gpa.free(id);
+            const cwd = try gpa.dupe(u8, summary.cwd);
+            errdefer gpa.free(cwd);
+            const title = try gpa.dupe(u8, summary.title);
+            errdefer gpa.free(title);
+            const preview = try gpa.dupe(u8, summary.preview);
+            errdefer gpa.free(preview);
             entries.appendAssumeCapacity(.{
-                .id = try gpa.dupe(u8, summary.id),
-                .cwd = try gpa.dupe(u8, summary.cwd),
+                .id = id,
+                .cwd = cwd,
                 .mtime_ms = summary.mtime_ms,
-                .title = try gpa.dupe(u8, summary.title),
-                .preview = try gpa.dupe(u8, summary.preview),
+                .title = title,
+                .preview = preview,
                 .locked = summary.locked,
             });
         }
@@ -182,20 +190,24 @@ fn mergeLive(
         const entry = &entries.items[idx];
         entry.live = item.state;
         if (item.socket) |sock| {
+            const copy = try gpa.dupe(u8, sock);
             if (entry.socket) |old| gpa.free(old);
-            entry.socket = try gpa.dupe(u8, sock);
+            entry.socket = copy;
         }
         if (entry.cwd.len == 0 and item.cwd.len > 0) {
+            const copy = try gpa.dupe(u8, item.cwd);
             gpa.free(entry.cwd);
-            entry.cwd = try gpa.dupe(u8, item.cwd);
+            entry.cwd = copy;
         }
         if (item.title.len > 0) {
+            const copy = try gpa.dupe(u8, item.title);
             gpa.free(entry.title);
-            entry.title = try gpa.dupe(u8, item.title);
+            entry.title = copy;
         }
         if (entry.preview.len == 0 and item.preview.len > 0) {
+            const copy = try gpa.dupe(u8, item.preview);
             gpa.free(entry.preview);
-            entry.preview = try gpa.dupe(u8, item.preview);
+            entry.preview = copy;
         }
         return;
     }
@@ -250,7 +262,7 @@ pub fn probeSocket(gpa: Allocator, io: Io, socket_path: []const u8) ?protocol.Se
     const file: Io.File = .{ .handle = stream.socket.handle, .flags = .{ .nonblocking = false } };
     defer file.close(io);
 
-    setSocketTimeout(file.handle, probe_timeout_ms);
+    if (!setSocketTimeout(file.handle, probe_timeout_ms)) return null;
 
     var write_buf: [128]u8 = undefined;
     var writer = file.writerStreaming(io, &write_buf);
@@ -291,13 +303,26 @@ fn probeMethod(_: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(protocol.Re
     return if (id == 0) .status else null;
 }
 
-fn setSocketTimeout(fd: std.posix.fd_t, ms: c_int) void {
+fn setSocketTimeout(fd: std.posix.fd_t, ms: c_int) bool {
     const tv: std.posix.timeval = .{
         .sec = @divTrunc(ms, 1000),
         .usec = @rem(ms, 1000) * 1000,
     };
-    _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.RCVTIMEO, @ptrCast(&tv), @sizeOf(std.posix.timeval));
-    _ = std.c.setsockopt(fd, std.posix.SOL.SOCKET, std.posix.SO.SNDTIMEO, @ptrCast(&tv), @sizeOf(std.posix.timeval));
+    const rcv = std.c.setsockopt(
+        fd,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.RCVTIMEO,
+        @ptrCast(&tv),
+        @sizeOf(std.posix.timeval),
+    );
+    const snd = std.c.setsockopt(
+        fd,
+        std.posix.SOL.SOCKET,
+        std.posix.SO.SNDTIMEO,
+        @ptrCast(&tv),
+        @sizeOf(std.posix.timeval),
+    );
+    return rcv == 0 and snd == 0;
 }
 
 const testing = std.testing;

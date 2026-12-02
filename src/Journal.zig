@@ -1467,7 +1467,6 @@ fn materialize(self: *Journal) Error!void {
     errdefer file.close(self.io);
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
-    self.file = file;
     self.writer = file.writer(self.io, &self.buffer);
     self.writer.pos = 0;
     try writeLine(&self.writer.interface, Header{
@@ -1477,11 +1476,7 @@ fn materialize(self: *Journal) Error!void {
         .cwd = pending.cwd,
         .time = pending.time,
     });
-    const pending_title = pending.title;
-    defer if (pending_title) |t| pending.gpa.free(t);
-    pending.gpa.free(pending.cwd);
-    self.pending = null;
-    if (pending_title) |t| {
+    if (pending.title) |t| {
         try writeLine(&self.writer.interface, Title{
             .id = self.next_id,
             .parent = self.leaf,
@@ -1491,6 +1486,10 @@ fn materialize(self: *Journal) Error!void {
         self.leaf = self.next_id;
         self.next_id += 1;
     }
+    self.file = file;
+    self.pending = null;
+    if (pending.title) |t| pending.gpa.free(t);
+    pending.gpa.free(pending.cwd);
 }
 
 fn write(self: *Journal, value: anytype) Error!void {

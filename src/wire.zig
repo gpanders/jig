@@ -127,13 +127,16 @@ pub fn readRequest(
             errdefer gpa.free(options);
             const ui_actions = try actions.dupeUiActions(gpa, params.actions);
             errdefer actions.freeUiActions(gpa, ui_actions);
+            const accept = try own([]const []const u8, gpa, params.accept);
+            errdefer release([]const []const u8, gpa, accept);
+            const option_maps = try own([]const []const u8, gpa, params.option_maps);
             break :attach .{ .attach = .{
                 .version = params.version,
                 .name = name,
                 .options = .{ .text = options },
                 .actions = ui_actions,
-                .accept = try own([]const []const u8, gpa, params.accept),
-                .option_maps = try own([]const []const u8, gpa, params.option_maps),
+                .accept = accept,
+                .option_maps = option_maps,
             } };
         },
         .detach => .detach,

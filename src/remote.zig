@@ -229,9 +229,12 @@ pub const SocketUi = struct {
         };
         const link = core.connect(end.sink(), end.hangup()) catch return;
         defer link.close();
-        end.serveUntilHangup(&reader.interface, link.requests()) catch |err| switch (err) {
-            error.Canceled => return error.Canceled,
-            else => {},
+        end.serveUntilHangup(&reader.interface, link.requests()) catch |err| {
+            if (err == error.Canceled) return error.Canceled;
+            // ziglint-ignore: Z026
+            log.interface.print("socket client error: {s}\n", .{@errorName(err)}) catch {};
+            // ziglint-ignore: Z026
+            log.interface.flush() catch {};
         };
     }
 };
@@ -249,6 +252,8 @@ pub const ClientEnd = struct {
     closed: bool = false,
     /// Guards `waiting` and `closed`.
     lock: Io.Mutex = .init,
+    /// Maximum inbound line length in bytes. Longer lines stop `pump` with `Untrusted`.
+    line_bytes_max: usize = 64 << 20,
 
     pub fn deinit(self: *ClientEnd) void {
         self.waiting.deinit(self.gpa);
@@ -291,8 +296,8 @@ pub const ClientEnd = struct {
         }
         var line: Io.Writer.Allocating = .init(self.gpa);
         defer line.deinit();
-        while (nextLine(in, &line, .unlimited) catch |err| return switch (err) {
-            error.LineTooLong => unreachable,
+        while (nextLine(in, &line, .limited(self.line_bytes_max + 1)) catch |err| return switch (err) {
+            error.LineTooLong => error.Untrusted,
             else => |failure| failure,
         }) |text| {
             if (text.len == 0) {
@@ -659,8 +664,6 @@ test "a request that cannot be written waits for no response" {
 fn refuseMessage(_: *anyopaque, _: Message) bool {
     return false;
 }
-
-const no_reply: protocol.Sink(Message, .blocking) = .{ .ctx = undefined, .sendFn = refuseMessage };
 
 test "the client's end stops when the client refuses a message" {
     var out: Io.Writer.Allocating = .init(testing.allocator);

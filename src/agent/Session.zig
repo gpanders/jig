@@ -187,13 +187,12 @@ pub fn reopen(core: *Core, options: ReopenOptions) error{OutOfMemory}!*Session {
         .selection = options.selection,
         .depth = options.depth,
         .quiet = options.quiet,
-        .history = options.loaded.history.toMultiArrayList(),
+        .history = .empty,
         .next_id = nextId(options.loaded.history, options.file),
         .seen = .init(gpa, options.place.cwd),
         .memory = .init(gpa),
         .place = options.place,
     };
-    self.useFile(options.file);
     errdefer self.deinit();
     const memory = self.memory.allocator();
     if (options.caller) |caller| self.caller = try memory.dupe(u8, caller);
@@ -203,18 +202,36 @@ pub fn reopen(core: *Core, options: ReopenOptions) error{OutOfMemory}!*Session {
     const agent = try memory.create(agents.Definition);
     agent.* = try options.agent.dupe(memory);
     self.agent = agent;
+    const prompt_copy = try gpa.dupe(u8, options.prompt);
+    errdefer gpa.free(prompt_copy);
     const saved_cwd = options.loaded.cwd orelse if (options.loaded.header_cwd.len > 0)
         options.loaded.header_cwd
     else
         null;
     if (saved_cwd) |cwd| {
-        // ziglint-ignore: Z026
-        self.restoreCwd(cwd) catch {};
+        const before = self.place.cwd;
+        if (self.moveTo(cwd)) |_| {
+            if (options.file.pending == null) self.journaled_cwd = before;
+        } else |_| {}
     }
-    try self.addPrompt(try gpa.dupe(u8, options.prompt), self.clock());
-    core.status_lock.lockUncancelable(core.io);
-    defer core.status_lock.unlock(core.io);
-    try core.sessions.append(gpa, self);
+    {
+        core.status_lock.lockUncancelable(core.io);
+        defer core.status_lock.unlock(core.io);
+        try core.sessions.ensureUnusedCapacity(gpa, 1);
+        var history = options.loaded.history.toMultiArrayList();
+        try history.ensureUnusedCapacity(gpa, 1);
+        self.history = history;
+        self.useFile(options.file);
+        core.sessions.appendAssumeCapacity(self);
+    }
+    if (options.file.pending != null and !std.mem.eql(u8, self.place.cwd, options.place.cwd)) {
+        // ziglint-ignore: Z026
+        options.file.changeDir(self.place.cwd) catch {};
+    }
+    const id = self.recordEntry(if (self.recorder()) |journal| journal.user(prompt_copy, self.clock()) else null);
+    self.history_lock.lockUncancelable(core.io);
+    defer self.history_lock.unlock(core.io);
+    self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .user = prompt_copy } });
     return self;
 }
 
@@ -931,6 +948,7 @@ fn keepReply(self: *Session, ctx: *RunContext) !void {
         defer self.history_lock.unlock(self.core.io);
         try self.history.ensureUnusedCapacity(gpa, 1);
     }
+    const hidden = try hiddenCalls(stream.arena.allocator(), stream.calls.items, stream.shown.items);
     const text = try stream.text.toOwnedSlice(gpa);
     errdefer gpa.free(text);
     const thinking = try stream.thinking.toOwnedSlice(gpa);
@@ -953,7 +971,7 @@ fn keepReply(self: *Session, ctx: *RunContext) !void {
         self.history.appendAssumeCapacity(.{ .id = id, .message = .{ .assistant = answer } });
     }
     stream.kept_calls = calls;
-    stream.hidden = try hiddenCalls(stream.arena.allocator(), calls, stream.shown.items);
+    stream.hidden = hidden;
 }
 
 /// The thinking of an interrupted reply has no signature, and its calls did
@@ -1047,7 +1065,7 @@ fn waitRetry(self: *Session, ctx: *RunContext, attempt: u8) void {
         core.setRetry(.{
             .attempt = attempt,
             .max_attempts = core.retry.max_retries,
-            .next_attempt_ms = if (delay_ms > 0) self.clock() + @as(i64, @intCast(delay_ms)) else null,
+            .next_attempt_ms = if (delay_ms > 0) self.clock() +| @as(i64, @intCast(delay_ms)) else null,
             .reason = reason,
             .compaction = false,
         });
@@ -1756,7 +1774,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
                 core.setRetry(.{
                     .attempt = next_attempt,
                     .max_attempts = core.retry.max_retries,
-                    .next_attempt_ms = if (bounded_ms > 0) self.clock() + @as(i64, @intCast(bounded_ms)) else null,
+                    .next_attempt_ms = if (bounded_ms > 0) self.clock() +| @as(i64, @intCast(bounded_ms)) else null,
                     .reason = reason,
                     .compaction = true,
                 });
@@ -2103,13 +2121,18 @@ pub const Stream = struct {
             owned.deinit(gpa);
             return self.failOutOfMemory();
         };
-        const shown = renderCall(self.arena.allocator(), self.session, call.name, call.args_json) catch null;
+        const shown = renderCall(
+            self.arena.allocator(),
+            self.session,
+            call.name,
+            call.args_json,
+        ) catch return self.failOutOfMemory();
         self.shown.append(self.arena.allocator(), shown) catch return self.failOutOfMemory();
         if (self.session.quiet) return;
-        if (shown) |rendered| switch (rendered) {
+        switch (shown) {
             .view => |view| self.show(call, view) catch self.failOutOfMemory(),
             .nothing => {},
-        };
+        }
     }
 
     fn failOutOfMemory(self: *Stream) void {

@@ -489,6 +489,8 @@ pub const Core = struct {
     /// Allocates the core with `gpa`. `deinit` frees it. The strings in
     /// `options` must outlive the core.
     pub fn init(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Core {
+        std.debug.assert(options.models.len <= Selection.none);
+        if (options.model) |index| std.debug.assert(index < options.models.len);
         errdefer {
             Journal.deinitHistorySlice(gpa, options.history);
             if (options.journal) |file| {
@@ -751,11 +753,6 @@ pub const Core = struct {
             self.keepLast(name, usage, context);
         }
         return self.usageReport();
-    }
-
-    pub fn readEarlier(self: *Core, arena: std.mem.Allocator) anyerror!?Journal.File {
-        const journal = self.root.journal orelse return null;
-        return try Journal.read(arena, try journal.snapshot(arena));
     }
 
     pub const Current = struct {
@@ -1201,16 +1198,6 @@ pub const Core = struct {
     pub fn raise(self: *Core, source: []const u8, text: []const u8) void {
         const event = self.textEvent(source, text) catch return;
         self.events.putUncancelable(self.io, .{ .wake = .{ .event = event } }) catch unreachable;
-    }
-
-    fn raiseFor(self: *Core, agent_id: []const u8, source: []const u8, text: []const u8) void {
-        if (agent_id.len == 0) return self.raise(source, text);
-        const id = self.gpa.dupe(u8, agent_id) catch return;
-        const event = self.textEvent(source, text) catch {
-            self.gpa.free(id);
-            return;
-        };
-        self.events.putUncancelable(self.io, .{ .wake = .{ .agent = id, .event = event } }) catch unreachable;
     }
 
     fn textEvent(self: *Core, source: []const u8, text: []const u8) !provider.Event {
@@ -1803,6 +1790,7 @@ pub const Core = struct {
             header: []const u8,
             reply: []const u8,
         ) void {
+            std.debug.assert(!self.done.isSet());
             const core = self.core;
             self.status = status;
             self.header = header;
@@ -1814,6 +1802,7 @@ pub const Core = struct {
         pub fn release(self: *AgentWaiter) void {
             const core = self.core;
             self.lock.lockUncancelable(core.io);
+            std.debug.assert(self.refs > 0);
             self.refs -= 1;
             const last = self.refs == 0;
             self.lock.unlock(core.io);
