@@ -28,6 +28,10 @@ let toolsTimer = null;
 let retryState = null;
 let retryTimer = null;
 let unseenBelow = false;
+// Whether the transcript keeps its end in view. Scrolling up unpins it, and
+// reaching the end pins it again. The code itself only scrolls down.
+let pinned = true;
+let lastTop = 0;
 let items = [];
 let tools = new Map();
 let open = null;
@@ -367,7 +371,7 @@ function updateJumpBottom() {
 
 function follow(action) {
   const view = $("transcript");
-  const atEnd = isAtBottom();
+  const atEnd = pinned;
   action();
   if (atEnd) {
     view.scrollTop = view.scrollHeight;
@@ -401,6 +405,8 @@ function clearTranscript() {
   latest = 0;
   queued = [];
   unseenBelow = false;
+  pinned = true;
+  lastTop = 0;
   updateJumpBottom();
   renderQueue();
 }
@@ -1315,6 +1321,7 @@ function handle(message) {
       releaseHeld();
       $("transcript").classList.remove("replaying");
       $("transcript").scrollTop = $("transcript").scrollHeight;
+      pinned = true;
       for (const job of jobs.values()) applyJobToTool(job);
       renderJobs();
       updateJumpBottom();
@@ -1931,7 +1938,19 @@ $("sessions-all").querySelector("input").onchange = (event) => {
 darkQuery.addEventListener("change", applyLook);
 sessionsTimer = setInterval(listSessions, 30000);
 setInterval(pollStatus, 2000);
-$("transcript").addEventListener("scroll", updateJumpBottom);
+$("transcript").addEventListener("scroll", () => {
+  const top = $("transcript").scrollTop;
+  if (isAtBottom()) pinned = true;
+  else if (top < lastTop) pinned = false;
+  lastTop = top;
+  updateJumpBottom();
+});
+// The footer grows with the queue, dialogs and the prompt, which shortens the transcript.
+new ResizeObserver(() => {
+  const view = $("transcript");
+  if (pinned) view.scrollTop = view.scrollHeight;
+  updateJumpBottom();
+}).observe($("transcript"));
 
 function paletteCommands() {
   const commands = [];
