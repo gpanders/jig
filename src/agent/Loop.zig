@@ -325,18 +325,24 @@ const Clients = struct {
             return self.sendFiltered(gpa, audience, message);
         }
         var last: ?Peer = null;
-        if (audience != .transcript) for (self.uis.items) |ui| {
-            self.sendBefore(gpa, &last, ui.peer, message);
-        };
-        if (audience != .uis) for (self.subscriptions.items) |subscription| {
-            const wanted = switch (audience) {
-                .transcript => |route| std.mem.eql(u8, subscription.agent, route.agent) or
-                    if (route.root) |root| std.mem.eql(u8, subscription.agent, root) else false,
-                .tree => self.uiIndex(subscription.peer.serial) == null,
-                .uis => unreachable,
-            };
-            if (wanted) self.sendBefore(gpa, &last, subscription.peer, message);
-        };
+        if (audience != .transcript) {
+            self.uis.lockPointers();
+            defer self.uis.unlockPointers();
+            for (self.uis.items) |ui| self.sendBefore(gpa, &last, ui.peer, message);
+        }
+        if (audience != .uis) {
+            self.subscriptions.lockPointers();
+            defer self.subscriptions.unlockPointers();
+            for (self.subscriptions.items) |subscription| {
+                const wanted = switch (audience) {
+                    .transcript => |route| std.mem.eql(u8, subscription.agent, route.agent) or
+                        if (route.root) |root| std.mem.eql(u8, subscription.agent, root) else false,
+                    .tree => self.uiIndex(subscription.peer.serial) == null,
+                    .uis => unreachable,
+                };
+                if (wanted) self.sendBefore(gpa, &last, subscription.peer, message);
+            }
+        }
         const peer = last orelse return false;
         peer.send(self.filterForPeer(gpa, peer, message), self.budget);
         return true;
@@ -346,14 +352,18 @@ const Clients = struct {
     /// to every matching subscriber and frees `message` once sent.
     fn sendFiltered(self: *Clients, gpa: Allocator, audience: Audience, message: protocol.Message) bool {
         var sent = false;
-        for (self.subscriptions.items) |subscription| {
-            const route = audience.transcript;
-            const wanted = std.mem.eql(u8, subscription.agent, route.agent) or
-                if (route.root) |root| std.mem.eql(u8, subscription.agent, root) else false;
-            if (!wanted) continue;
-            sent = true;
-            const copy = self.cloneFiltered(gpa, subscription.peer, message) catch continue;
-            subscription.peer.send(copy, self.budget);
+        {
+            self.subscriptions.lockPointers();
+            defer self.subscriptions.unlockPointers();
+            for (self.subscriptions.items) |subscription| {
+                const route = audience.transcript;
+                const wanted = std.mem.eql(u8, subscription.agent, route.agent) or
+                    if (route.root) |root| std.mem.eql(u8, subscription.agent, root) else false;
+                if (!wanted) continue;
+                sent = true;
+                const copy = self.cloneFiltered(gpa, subscription.peer, message) catch continue;
+                subscription.peer.send(copy, self.budget);
+            }
         }
         if (sent) message.deinit(gpa);
         return sent;
@@ -1128,6 +1138,8 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .catalog => |state| {
                 self.catalog = state;
+                self.tree.list.lockPointers();
+                defer self.tree.list.unlockPointers();
                 for (self.tree.all()) |agent| self.showActivity(agent);
             },
             .inspect => |seen| self.inspect(seen),
@@ -1272,6 +1284,8 @@ fn sendStatus(self: *Loop, agent: *Node) void {
 
 /// Tells the subscribers of each agent its status.
 fn sendStatuses(self: *Loop) void {
+    self.tree.list.lockPointers();
+    defer self.tree.list.unlockPointers();
     for (self.tree.all()) |agent| self.sendStatus(agent);
 }
 
@@ -1505,11 +1519,15 @@ fn deliver(self: *Loop, handler: Core.DialogHandler, dialog_reply: dialogs.Reply
 /// Cancels and closes every open dialog.
 fn cancelDialogs(self: *Loop) void {
     const before = self.open_dialogs.blocked();
-    for (self.open_dialogs.open.items) |open| {
-        const id = open.dialog.id;
-        open.dialog.deinit(self.core.gpa);
-        self.deliver(open.handler, .{ .id = id, .answer = .cancel });
-        self.send(.{ .dialog_close = id });
+    {
+        self.open_dialogs.open.lockPointers();
+        defer self.open_dialogs.open.unlockPointers();
+        for (self.open_dialogs.open.items) |open| {
+            const id = open.dialog.id;
+            open.dialog.deinit(self.core.gpa);
+            self.deliver(open.handler, .{ .id = id, .answer = .cancel });
+            self.send(.{ .dialog_close = id });
+        }
     }
     self.open_dialogs.open.clearRetainingCapacity();
     if (before != null) self.sendStatuses();
@@ -1560,6 +1578,8 @@ fn coreAvailable(self: *Loop, agent: *const Node, buffer: []actions.Available) [
 
 /// Tells the subscribers of each agent which actions it can run now.
 fn publish(self: *Loop) void {
+    self.tree.list.lockPointers();
+    defer self.tree.list.unlockPointers();
     for (self.tree.all()) |agent| self.publishFor(agent);
 }
 
@@ -2011,16 +2031,24 @@ fn replay(self: *Loop, agent: *Node) void {
     defer self.send(.replay_end);
     self.replayFile(agent) catch |err| self.cannotReplay(err);
     const gpa = self.core.gpa;
-    defer for (agent.queued.items) |prompt| {
-        self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
-    };
-    for (agent.events.items) |pending| {
-        const copy = wire.own(
-            @FieldType(protocol.Message, "event"),
-            gpa,
-            .{ .source = pending.event.source, .text = pending.event.text, .body = pending.body },
-        ) catch continue;
-        self.send(.{ .event = copy });
+    defer {
+        agent.queued.lockPointers();
+        defer agent.queued.unlockPointers();
+        for (agent.queued.items) |prompt| {
+            self.send(.{ .queued_prompt = gpa.dupe(u8, prompt) catch continue });
+        }
+    }
+    {
+        agent.events.lockPointers();
+        defer agent.events.unlockPointers();
+        for (agent.events.items) |pending| {
+            const copy = wire.own(
+                @FieldType(protocol.Message, "event"),
+                gpa,
+                .{ .source = pending.event.source, .text = pending.event.text, .body = pending.body },
+            ) catch continue;
+            self.send(.{ .event = copy });
+        }
     }
     const streaming = &agent.streaming;
     if (streaming.time) |time| self.send(.{ .reply_start = .{ .time = time } });
@@ -2030,21 +2058,29 @@ fn replay(self: *Loop, agent: *Node) void {
     if (streaming.text.items.len > 0) {
         self.send(.{ .text_delta = gpa.dupe(u8, streaming.text.items) catch return });
     }
-    for (streaming.calls.items) |call| {
-        const shown = call.tool_call;
-        self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
+    {
+        streaming.calls.lockPointers();
+        defer streaming.calls.unlockPointers();
+        for (streaming.calls.items) |call| {
+            const shown = call.tool_call;
+            self.send(.{ .tool_call = wire.own(@TypeOf(shown), gpa, shown) catch return });
+        }
     }
-    for (self.calls.running.items) |call| {
-        if (call.agent != agent) continue;
-        const start: @FieldType(protocol.Message, "tool_start") = .{
-            .call_id = call.id,
-            .started_ms = call.started_ms,
-            .actions = call.actions,
-        };
-        self.send(.{ .tool_start = wire.own(@TypeOf(start), gpa, start) catch return });
-        if (call.output.items.len == 0) continue;
-        const output: @FieldType(protocol.Message, "tool_output") = .{ .call_id = call.id, .text = call.tail() };
-        self.send(.{ .tool_output = wire.own(@TypeOf(output), gpa, output) catch return });
+    {
+        self.calls.running.lockPointers();
+        defer self.calls.running.unlockPointers();
+        for (self.calls.running.items) |call| {
+            if (call.agent != agent) continue;
+            const start: @FieldType(protocol.Message, "tool_start") = .{
+                .call_id = call.id,
+                .started_ms = call.started_ms,
+                .actions = call.actions,
+            };
+            self.send(.{ .tool_start = wire.own(@TypeOf(start), gpa, start) catch return });
+            if (call.output.items.len == 0) continue;
+            const output: @FieldType(protocol.Message, "tool_output") = .{ .call_id = call.id, .text = call.tail() };
+            self.send(.{ .tool_output = wire.own(@TypeOf(output), gpa, output) catch return });
+        }
     }
     if (self.core.jobs) |jobs| {
         var tail_arena: std.heap.ArenaAllocator = .init(gpa);
@@ -2226,7 +2262,11 @@ fn sendEvents(self: *Loop) void {
         self.send(.{ .prompts_returned = .{ .count = 0, .text = text } });
     }
     for (self.core.problems) |problem| self.sendNotice(problem.kind, problem.text);
-    for (self.clients.unseen.items) |notice| self.send(.{ .notice = notice });
+    {
+        self.clients.unseen.lockPointers();
+        defer self.clients.unseen.unlockPointers();
+        for (self.clients.unseen.items) |notice| self.send(.{ .notice = notice });
+    }
     self.clients.unseen.clearRetainingCapacity();
 }
 
@@ -2394,6 +2434,8 @@ fn addEvents(self: *Loop, agent: *Node) !void {
     const gpa = self.core.gpa;
     const waiting = &agent.events;
     defer waiting.clearRetainingCapacity();
+    waiting.lockPointers();
+    defer waiting.unlockPointers();
     for (waiting.items, 0..) |pending, index| {
         defer tools.content.deinitBody(gpa, pending.body);
         agent.session.?.addEvent(pending.event, pending.body) catch |err| {
@@ -3003,10 +3045,14 @@ fn compacted(self: *Loop, agent: *Node, event: Run.Event) void {
 }
 
 fn checkModelAgain(self: *Loop) void {
-    for (self.tree.all()) |agent| {
-        const run = agent.currentRunConst() orelse continue;
-        if (run.state != .waiting_model) continue;
-        self.advanceAgentOnly(agent, .{ .run = .{ .model = agent.session.?.checkModel() } });
+    {
+        self.tree.list.lockPointers();
+        defer self.tree.list.unlockPointers();
+        for (self.tree.all()) |agent| {
+            const run = agent.currentRunConst() orelse continue;
+            if (run.state != .waiting_model) continue;
+            self.advanceAgentOnly(agent, .{ .run = .{ .model = agent.session.?.checkModel() } });
+        }
     }
     self.applyTreeChanges();
 }
@@ -3109,9 +3155,13 @@ fn stop(self: *Loop) void {
     self.cancelDialogs();
     self.abortAll();
     if (core.caller) |caller| caller.stop(caller.ctx);
-    for (self.tree.all()) |agent| {
-        if (agent.session == null) continue;
-        self.advanceAgentOnly(agent, .stop);
+    {
+        self.tree.list.lockPointers();
+        defer self.tree.list.unlockPointers();
+        for (self.tree.all()) |agent| {
+            if (agent.session == null) continue;
+            self.advanceAgentOnly(agent, .stop);
+        }
     }
     self.applyTreeChanges();
 }
@@ -3128,6 +3178,8 @@ fn returnQueued(self: *Loop, agent: *Node) void {
         for (taken) |prompt| gpa.free(prompt);
         agent.queued.clearRetainingCapacity();
     }
+    agent.queued.lockPointers();
+    defer agent.queued.unlockPointers();
     assert(taken.len <= Core.max_queued);
     var parts: [Core.max_queued][]const u8 = undefined;
     var kept: usize = 0;
@@ -3252,8 +3304,12 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node) void {
     if (self.clients.uiIndex(peer.serial) != null) return self.replay(agent);
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     if (self.core.selectionWith(agent.id)) |selected| self.announce(agent.id, selected);
-    for (self.tree.all()) |each| {
-        self.send(.{ .agent_start = wire.own(protocol.Agent, gpa, each.describe()) catch continue });
+    {
+        self.tree.list.lockPointers();
+        defer self.tree.list.unlockPointers();
+        for (self.tree.all()) |each| {
+            self.send(.{ .agent_start = wire.own(protocol.Agent, gpa, each.describe()) catch continue });
+        }
     }
     self.replay(agent);
 }
