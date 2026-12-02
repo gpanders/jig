@@ -10,7 +10,7 @@ import urllib.request
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import serve
-JIG = os.environ.get("JIG", os.path.join(HERE, "..", "zig-out", "bin", "jig"))
+JIG = os.environ.get("JIG", os.path.join(HERE, "..", "..", "zig-out", "bin", "jig"))
 
 
 class Proxy:
@@ -282,6 +282,223 @@ class RuntimeParentTest(unittest.TestCase):
                     os.environ.pop("XDG_RUNTIME_DIR", None)
                 else:
                     os.environ["XDG_RUNTIME_DIR"] = old_xdg
+
+
+@unittest.skipUnless(os.path.exists(JIG), "jig is not built")
+class SocketAttachTest(unittest.TestCase):
+    def _start_core(self, env):
+        core = subprocess.Popen(
+            [JIG, "serve", "--no-session", "--no-init", "--model", "fake"],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env=env,
+        )
+        self.addCleanup(self._stop_core, core)
+        parent = serve._runtime_parent_for(env)
+        deadline = os.times().elapsed + 5.0
+        while os.times().elapsed < deadline:
+            if os.path.isdir(parent):
+                with os.scandir(parent) as entries:
+                    for entry in entries:
+                        sock_path = os.path.join(entry.path, "sock")
+                        if entry.is_dir() and serve._probe_socket(sock_path) is not None:
+                            return core, entry.name, sock_path
+            subprocess.run([sys.executable, "-c", "import time; time.sleep(0.05)"], check=True)
+        core.terminate()
+        core.wait(timeout=5)
+        self.fail("core socket did not appear")
+
+    def _stop_core(self, core):
+        if core.poll() is None:
+            core.terminate()
+            core.wait(timeout=10)
+
+    def test_socket_mode_attaches_streams_and_leaves_core_running_on_proxy_exit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "TMPDIR": tmp, "XDG_RUNTIME_DIR": tmp}
+            core, sid, sock_path = self._start_core(env)
+            self.addCleanup(self._stop_core, core)
+
+            proc = subprocess.Popen(
+                [sys.executable, os.path.join(HERE, "serve.py"), "--port", "0", "--socket", sock_path],
+                stdout=subprocess.PIPE,
+                text=True,
+                env=env,
+            )
+            url = proc.stdout.readline().strip()
+            base, _, query = url.partition("/?")
+            token = query.removeprefix("token=")
+
+            class Handle:
+                def __init__(self):
+                    self.base = base
+                    self.token = token
+
+                def get(self, path):
+                    return urllib.request.urlopen(f"{self.base}{path}?token={self.token}", timeout=10)
+
+            handle = Handle()
+            client = Client(handle, handle.get("/events"))
+            attached = client.attach()
+            self.assertEqual(sid, attached["result"]["session"]["id"])
+            self.assertIsNone(client.call("submit", {"agent": sid, "text": "ping"})["result"])
+            reply = client.until(lambda msg: msg.get("method") == "text_delta")
+            self.assertEqual("pong", reply["params"])
+            client.close()
+
+            proc.terminate()
+            proc.wait(timeout=10)
+            proc.stdout.close()
+            # Terminating the proxy does not kill the core it attached to.
+            self.assertIsNone(core.poll())
+            self.assertIsNotNone(serve._probe_socket(sock_path))
+
+    def test_session_background_mode_returns_url_and_exits_when_core_stops(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = {**os.environ, "TMPDIR": tmp, "XDG_RUNTIME_DIR": tmp}
+            core, sid, _ = self._start_core(env)
+            self.addCleanup(self._stop_core, core)
+
+            result = subprocess.run(
+                [sys.executable, os.path.join(HERE, "serve.py"), "--port", "0", "--session", sid, "--background"],
+                capture_output=True,
+                text=True,
+                env=env,
+                timeout=10,
+            )
+            self.assertEqual(0, result.returncode, result.stderr)
+            url = result.stdout.strip()
+            base, _, query = url.partition("/?")
+            token = query.removeprefix("token=")
+
+            class Handle:
+                def __init__(self):
+                    self.base = base
+                    self.token = token
+
+                def get(self, path):
+                    return urllib.request.urlopen(f"{self.base}{path}?token={self.token}", timeout=10)
+
+            handle = Handle()
+            client = Client(handle, handle.get("/events"))
+            self.addCleanup(client.close)
+            attached = client.attach()
+            self.assertEqual(sid, attached["result"]["session"]["id"])
+            client.call("stop")
+            event = None
+            while event not in ("end", "eof"):
+                event, _ = client.event()
+            self.assertEqual("end", event)
+            core.wait(timeout=10)
+
+            # Background proxy shuts down once the core socket disappears.
+            deadline = os.times().elapsed + 5.0
+            while os.times().elapsed < deadline:
+                try:
+                    urllib.request.urlopen(f"{base}/", timeout=1)
+                except OSError:
+                    break
+                subprocess.run([sys.executable, "-c", "import time; time.sleep(0.05)"], check=True)
+            else:
+                self.fail("background proxy did not shut down after core stopped")
+
+    def test_missing_socket_fails_fast(self):
+        result = subprocess.run(
+            [sys.executable, os.path.join(HERE, "serve.py"), "--port", "0", "--socket", "/nonexistent/jig/sock"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(0, result.returncode)
+
+    def test_example_web_action_launches_bundled_proxy_and_opens_url(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config_dir = os.path.join(tmp, "config")
+            bin_dir = os.path.join(tmp, "bin")
+            url_file = os.path.join(tmp, "opened.url")
+            os.makedirs(os.path.join(config_dir, "jig"))
+            os.makedirs(bin_dir)
+            with open(os.path.join(config_dir, "jig", "init.lua"), "w", encoding="utf-8") as f:
+                f.write('require("web")\n')
+            example_src = os.path.join(HERE, "init.lua")
+            with open(example_src, "r", encoding="utf-8") as src, open(
+                os.path.join(config_dir, "jig", "web.lua"), "w", encoding="utf-8"
+            ) as dst:
+                dst.write(src.read())
+            for opener in ("open", "xdg-open"):
+                path = os.path.join(bin_dir, opener)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(f"#!/bin/sh\nprintf '%s\\n' \"$1\" > {url_file}\n")
+                os.chmod(path, 0o755)
+
+            env = {
+                **os.environ,
+                "TMPDIR": tmp,
+                "XDG_RUNTIME_DIR": tmp,
+                "XDG_CONFIG_HOME": config_dir,
+                "PATH": f"{bin_dir}:{os.environ.get('PATH', '')}",
+            }
+            core = subprocess.Popen(
+                [JIG, "serve", "--stdio", "--no-session", "--model", "fake"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+            )
+            self.addCleanup(self._stop_core, core)
+
+            def rpc(req):
+                core.stdin.write((json.dumps(req) + "\n").encode())
+                core.stdin.flush()
+
+            rpc({"id": 1, "method": "attach", "params": {"version": 1, "name": "test"}})
+            sid = None
+            while sid is None:
+                msg = json.loads(core.stdout.readline().decode())
+                if msg.get("id") == 1:
+                    sid = msg["result"]["session"]["id"]
+
+            rpc({"id": 2, "method": "run_action", "params": {"agent": sid, "name": "web"}})
+            deadline = os.times().elapsed + 10.0
+            while os.times().elapsed < deadline and not os.path.exists(url_file):
+                subprocess.run([sys.executable, "-c", "import time; time.sleep(0.05)"], check=True)
+            self.assertTrue(os.path.exists(url_file), "web action did not open browser URL")
+            with open(url_file, "r", encoding="utf-8") as f:
+                url = f.read().strip()
+
+            base, _, query = url.partition("/?")
+            token = query.removeprefix("token=")
+
+            class Handle:
+                def __init__(self):
+                    self.base = base
+                    self.token = token
+
+                def get(self, path):
+                    return urllib.request.urlopen(f"{self.base}{path}?token={self.token}", timeout=10)
+
+            handle = Handle()
+            client = Client(handle, handle.get("/events"))
+            self.addCleanup(client.close)
+            attached = client.attach()
+            self.assertEqual(sid, attached["result"]["session"]["id"])
+
+            # Closing stdin + stopping via web UI ends both the core and the background proxy.
+            core.stdin.close()
+            client.call("stop")
+            core.wait(timeout=10)
+            core.stdout.close()
+            core.stderr.close()
+
+            deadline = os.times().elapsed + 5.0
+            while os.times().elapsed < deadline:
+                try:
+                    urllib.request.urlopen(f"{base}/", timeout=1)
+                except OSError:
+                    break
+                subprocess.run([sys.executable, "-c", "import time; time.sleep(0.05)"], check=True)
+            else:
+                self.fail("background proxy launched by web action did not exit after core stopped")
 
 
 if __name__ == "__main__":

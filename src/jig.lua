@@ -551,6 +551,7 @@ jig.actions = {}
 ---@field program? string Path to the Jig binary.
 ---@field docs? string Installed documentation directory.
 ---@field data? string Data directory of Jig and its extensions, such as `~/.local/share/jig`.
+---@field socket? string Path to this core's listening Unix socket, populated once the core is listening (nil during init or when unavailable).
 
 ---Paths used by Jig, useful in sandbox rules.
 ---@type jig.Paths

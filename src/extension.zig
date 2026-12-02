@@ -520,6 +520,8 @@ pub const Host = struct {
         docs: ?[]const u8 = null,
         /// The directory of the data of jig and its extensions.
         data: ?[]const u8 = null,
+        /// The listening Unix socket of this core.
+        socket: ?[]const u8 = null,
     };
 
     /// Sets `jig.paths`, so that Lua code can name the places of jig.
@@ -528,13 +530,19 @@ pub const Host = struct {
         try self.runSetUp(PathsRequest, PathsRequest.body, &request);
     }
 
+    /// Updates a single field on `jig.paths` in place.
+    pub fn setPath(self: *Host, name: [:0]const u8, path: []const u8) error{OutOfMemory}!void {
+        var request: PathUpdateRequest = .{ .name = name, .path = path };
+        try self.runSetUp(PathUpdateRequest, PathUpdateRequest.body, &request);
+    }
+
     const PathsRequest = struct {
         paths: Paths,
 
         fn body(vm: *lua.Vm, self: *PathsRequest) void {
             const state = vm.state;
             _ = c.lua_getglobal(state, "jig");
-            c.lua_createtable(state, 0, 3);
+            c.lua_createtable(state, 0, 6);
             inline for (comptime @typeInfo(Paths).@"struct".field_names) |name| {
                 if (@field(self.paths, name)) |path| {
                     lua.pushString(state, path);
@@ -542,6 +550,21 @@ pub const Host = struct {
                 }
             }
             c.lua_setfield(state, -2, "paths");
+            c.lua_settop(state, 0);
+        }
+    };
+
+    const PathUpdateRequest = struct {
+        name: [:0]const u8,
+        path: []const u8,
+
+        fn body(vm: *lua.Vm, self: *PathUpdateRequest) void {
+            const state = vm.state;
+            _ = c.lua_getglobal(state, "jig");
+            if (c.lua_getfield(state, -1, "paths") == c.LUA_TTABLE) {
+                lua.pushString(state, self.path);
+                c.lua_setfield(state, -2, self.name.ptr);
+            }
             c.lua_settop(state, 0);
         }
     };
@@ -7932,8 +7955,12 @@ test "jig.paths holds the places of jig, for rules that keep the agent out of th
     try t.loadClean(
         \\jig.sandbox = { write = { deny = { jig.paths.config, jig.paths.sessions, jig.paths.program } } }
         \\assert(jig.paths.data == "/home/me/.local/share/jig")
+        \\assert(jig.paths.socket == nil)
         \\assert(jig.paths.missing == nil)
+        \\saved_paths = jig.paths
     );
+    try t.host.setPath("socket", "/tmp/jig/s1/sock");
+    try t.loadClean("assert(saved_paths.socket == '/tmp/jig/s1/sock' and jig.paths.socket == '/tmp/jig/s1/sock')");
     const denied = (try t.host.readSettings(t.dir.arena(), .{})).sandbox.?.write.deny;
     try testing.expectEqualStrings("/home/me/.config/jig", denied[0]);
     try testing.expectEqualStrings("/home/me/.local/state/jig/sessions", denied[1]);
@@ -8020,6 +8047,14 @@ test "example extensions load and run their tools and hooks" {
 
     // A tool that declares background = "always".
     try testing.expectEqual(tools.Tool.Background.always, made.find("build").?.background);
+
+    // An extension action that launches the web UI.
+    const registered = t.host.extensionActions();
+    var saw_web = false;
+    for (registered) |action| {
+        if (std.mem.eql(u8, action.name, "web")) saw_web = true;
+    }
+    try testing.expect(saw_web);
 
     // A tool that keeps state between calls and shows itself in short.
     try testing.expectEqualStrings(

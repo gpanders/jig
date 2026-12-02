@@ -16,7 +16,7 @@ lint = "ziglint"
 depends = ["test", "lint"]
 
 [tasks.web]
-run = "python3 web/serve.py"
+run = "python3 examples/web/serve.py"
 
 [tasks.test-web]
-run = "python3 web/test_serve.py"
+run = "python3 examples/web/test_serve.py"

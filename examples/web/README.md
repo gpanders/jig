@@ -10,8 +10,20 @@ mise run web -- --model fake --no-session
 
 `serve.py` starts `jig serve --stdio` with the arguments after `--` and prints a URL with a token. Open the URL. The server listens only on `127.0.0.1`.
 
+To attach to an already running core instead of starting a new one:
+
+```sh
+python3 examples/web/serve.py --port 0 --session <session-id>
+python3 examples/web/serve.py --port 0 --socket /path/to/sock --background
+```
+
 - `--port PORT` sets the port (default `7419`, `0` picks a free port).
 - `--jig PATH` sets the jig binary. The default is `$JIG`, then `zig-out/bin/jig`, then `jig` on `PATH`.
+- `--socket PATH` attaches to an existing core Unix socket instead of spawning `jig serve --stdio`.
+- `--session ID` attaches to the live core socket for session `ID`.
+- `--background` binds the HTTP port, prints the URL, and forks the proxy into the background. In socket mode, the proxy exits automatically after the core stops.
+
+To launch the web UI from a running Jig session's command palette, copy `examples/web/init.lua` into your configuration directory as `web.lua` and add `require("web")` to `init.lua`.
 
 The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow` and `$ COMMAND`. The `tools` script writes `fake.txt` in the working directory.
 
@@ -26,10 +38,10 @@ The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow` and `$ 
 
 ## Vendored libraries
 
-Syntax highlighting uses local copies in `web/vendor/` with no network requests at run time:
+Syntax highlighting uses local copies in `examples/web/vendor/` with no network requests at run time:
 
-- `web/vendor/highlight.min.js` (`highlight.js` 11.11.1, BSD-3-Clause in `highlight.js.LICENSE`)
-- `web/vendor/zig.min.js` (`highlightjs-zig` 1.0.2, MIT in `zig.LICENSE`)
+- `examples/web/vendor/highlight.min.js` (`highlight.js` 11.11.1, BSD-3-Clause in `highlight.js.LICENSE`)
+- `examples/web/vendor/zig.min.js` (`highlightjs-zig` 1.0.2, MIT in `zig.LICENSE`)
 
 ## Test
 

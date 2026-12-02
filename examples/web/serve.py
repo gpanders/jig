@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Serves the web UI of jig on localhost and connects it to a core over stdio.
+"""Serves the web UI of jig on localhost, either spawning a core over stdio
+or attaching to a running core's Unix socket.
 
-Usage: serve.py [--port PORT] [--jig PATH] [-- CORE ARGS...]
+Usage:
+  serve.py [--port PORT] [--jig PATH] [-- CORE ARGS...]
+  serve.py [--port PORT] [--background] (--socket PATH | --session ID)
 
-The core runs as `jig serve --stdio CORE ARGS...`. Core messages go to the browser
-as server-sent events on /events. Requests come back as POSTs to /rpc. One
-browser connection is the UI at a time. A new one takes the place of the old
-one, and the proxy detaches a UI whose connection closes.
+Core messages go to the browser as server-sent events on /events. Requests come
+back as POSTs to /rpc.
 """
 
 import argparse
@@ -15,6 +16,7 @@ import json
 import os
 import queue
 import secrets
+import signal
 import socket
 import subprocess
 import sys
@@ -144,6 +146,137 @@ class Bridge:
         self.ended.set()
 
 
+class SocketClient:
+    def __init__(self, sock):
+        self.token = secrets.token_hex(8)
+        self.sock = sock
+        self.queue = queue.Queue()
+        self.write_lock = threading.Lock()
+        self.closed = False
+        self.close_timer = None
+
+    def put(self, event, data):
+        self.queue.put((event, data))
+
+    def send(self, request):
+        line = (json.dumps(request) + "\n").encode()
+        with self.write_lock:
+            self.sock.sendall(line)
+
+    def close_socket(self):
+        try:
+            self.sock.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+class SocketBridge:
+    def __init__(self, sock_path, disconnect_grace=2.0):
+        self.sock_path = sock_path
+        self.disconnect_grace = disconnect_grace
+        self.lock = threading.Lock()
+        self.clients = {}
+        self.pending_close = set()
+        self.stopping = threading.Event()
+        self.core_gone = threading.Event()
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            sock.connect(self.sock_path)
+        except OSError:
+            sock.close()
+            raise
+        client = SocketClient(sock)
+        with self.lock:
+            self.clients[client.token] = client
+        threading.Thread(target=self._read, args=(client,), daemon=True).start()
+        return client
+
+    def disconnect(self, client):
+        with self.lock:
+            self.clients.pop(client.token, None)
+            if client.closed:
+                return
+            client.closed = True
+            if self.stopping.is_set() or self.disconnect_grace <= 0:
+                immediate = True
+            else:
+                immediate = False
+                self.pending_close.add(client)
+                timer = threading.Timer(self.disconnect_grace, self._finish_close, args=(client,))
+                timer.daemon = True
+                client.close_timer = timer
+                timer.start()
+        if immediate:
+            client.close_socket()
+
+    def _finish_close(self, client):
+        with self.lock:
+            self.pending_close.discard(client)
+        client.close_socket()
+
+    def send(self, token, request):
+        with self.lock:
+            client = self.clients.get(token)
+        if client is None:
+            return False
+        try:
+            client.send(request)
+            return True
+        except OSError:
+            return False
+
+    def _read(self, client):
+        try:
+            with client.sock.makefile("rb") as stream:
+                for raw in stream:
+                    line = raw.decode("utf-8", errors="replace").rstrip("\n")
+                    if line:
+                        client.put("message", line)
+        except OSError:
+            pass
+        with self.lock:
+            expected = client.closed or self.stopping.is_set()
+        if not expected:
+            client.put("end", "{}")
+            client.put("close", None)
+            if not _socket_accepts(self.sock_path):
+                self.core_gone.set()
+
+    def close_all(self):
+        self.stopping.set()
+        self.core_gone.set()
+        with self.lock:
+            to_close = list(self.clients.values()) + list(self.pending_close)
+            self.clients.clear()
+            self.pending_close.clear()
+        for client in to_close:
+            client.closed = True
+            if client.close_timer is not None:
+                client.close_timer.cancel()
+            client.put("close", None)
+            client.close_socket()
+
+    def watch(self, shutdown_fn):
+        while not self.stopping.is_set():
+            self.core_gone.wait(timeout=0.5)
+            if self.stopping.is_set():
+                return
+            if self.core_gone.is_set():
+                shutdown_fn()
+                return
+            with self.lock:
+                has_clients = bool(self.clients)
+            if not has_clients and not _socket_accepts(self.sock_path):
+                shutdown_fn()
+                return
+
+
 def handler(bridge, token, port):
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
@@ -214,12 +347,15 @@ def handler(bridge, token, port):
             self.reply(204, b"")
 
         def events(self):
+            try:
+                client = bridge.connect()
+            except OSError:
+                return self.reply(503, b"core unavailable\n")
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.close_connection = True
-            client = bridge.connect()
             client.put("hello", json.dumps({"client": client.token}))
             try:
                 while True:
@@ -242,26 +378,97 @@ def handler(bridge, token, port):
     return Handler
 
 
+def _daemonize():
+    pid = os.fork()
+    if pid > 0:
+        os._exit(0)
+    os.setsid()
+    devnull = os.open(os.devnull, os.O_RDWR)
+    try:
+        for fd in (0, 1, 2):
+            os.dup2(devnull, fd)
+    finally:
+        if devnull > 2:
+            os.close(devnull)
+
+
+def _socket_accepts(sock_path):
+    if not os.path.exists(sock_path):
+        return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(0.5)
+    try:
+        s.connect(sock_path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+
+
+def _resolve_socket_arg(sock_arg, session_arg):
+    if sock_arg and session_arg:
+        sys.exit("serve.py: pass at most one of --socket and --session")
+    if session_arg:
+        if not session_arg or "/" in session_arg or session_arg in (".", ".."):
+            sys.exit(f"serve.py: invalid session id: {session_arg}")
+        return os.path.join(_runtime_parent(), session_arg, "sock")
+    return sock_arg
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--port", type=int, default=7419)
     parser.add_argument("--jig", default=os.environ.get("JIG") or default_jig())
+    parser.add_argument("--socket", help="Attach to an existing core Unix socket instead of starting a core.")
+    parser.add_argument("--session", help="Attach to the live core for this session id.")
+    parser.add_argument("--background", action="store_true", help="Print the URL and fork the proxy into the background.")
     parser.add_argument("core_args", nargs="*")
     args = parser.parse_args()
 
-    bridge = Bridge([args.jig, "serve", "--stdio", *args.core_args])
+    sock_path = _resolve_socket_arg(args.socket, args.session)
+    if sock_path and args.core_args:
+        sys.exit("serve.py: core arguments cannot be used with --socket or --session")
+    if sock_path and not _socket_accepts(sock_path):
+        sys.exit(f"serve.py: cannot connect to core socket {sock_path}")
+
     token = secrets.token_urlsafe(16)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), None)
     port = server.server_address[1]
-    server.RequestHandlerClass = handler(bridge, token, port)
     server.daemon_threads = True
+
+    if sock_path:
+        bridge = SocketBridge(sock_path)
+        server.RequestHandlerClass = handler(bridge, token, port)
+        print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
+        if args.background:
+            _daemonize()
+        signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
+        threading.Thread(target=bridge.watch, args=(server.shutdown,), daemon=True).start()
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            bridge.close_all()
+            server.server_close()
+        return
+
+    if args.background:
+        print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
+        _daemonize()
+
+    bridge = Bridge([args.jig, "serve", "--stdio", *args.core_args])
+    server.RequestHandlerClass = handler(bridge, token, port)
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(target=server.shutdown, daemon=True).start())
 
     def read():
         bridge.read()
         server.shutdown()
 
     threading.Thread(target=read, daemon=True).start()
-    print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
+    if not args.background:
+        print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -275,7 +482,7 @@ def main():
 
 
 def default_jig():
-    built = os.path.join(HERE, "..", "zig-out", "bin", "jig")
+    built = os.path.join(HERE, "..", "..", "zig-out", "bin", "jig")
     return built if os.path.exists(built) else "jig"
 
 
@@ -287,16 +494,20 @@ def _sessions_root():
     return os.path.join(home, ".local", "state", "jig", "sessions") if home else None
 
 
-def _runtime_parent():
+def _runtime_parent_for(env):
     if sys.platform == "darwin":
-        base = os.environ.get("TMPDIR") or "/tmp"
+        base = env.get("TMPDIR") or "/tmp"
         real = os.path.realpath(base)
         name = f"jig-{os.getuid()}" if real in ("/tmp", "/private/tmp") else "jig"
         return os.path.join(real, name)
-    xdg = os.environ.get("XDG_RUNTIME_DIR")
+    xdg = env.get("XDG_RUNTIME_DIR")
     if xdg:
         return os.path.join(xdg.rstrip("/") or "/", "jig")
     return os.path.join("/tmp", f"jig-{os.getuid()}")
+
+
+def _runtime_parent():
+    return _runtime_parent_for(os.environ)
 
 
 def _format_preview(text):

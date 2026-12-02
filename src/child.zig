@@ -2213,7 +2213,11 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
         \\jig.agents.default = { model = "fake" }
         \\jig.on("turn_start", function(_, event)
         \\  local section = jig.paths.docs .. ": start with index.md"
-        \\  jig.notify(event.prompt.jig.docs[1]:find(section, 1, true) and "docs" or "no docs")
+        \\  local has_docs = event.prompt.jig.docs[1]:find(section, 1, true) ~= nil
+        \\  local web_proxy = jig.fs.path.join(jig.paths.docs, "examples", "web", "serve.py")
+        \\  local has_web = jig.fs.stat(web_proxy) ~= nil
+        \\  local has_sock = jig.paths.socket ~= nil and jig.paths.socket:sub(-5) == "/sock"
+        \\  jig.notify((has_docs and has_web and has_sock) and "docs" or "no docs")
         \\end)
     });
     const environ = try tmp.env(arena);
