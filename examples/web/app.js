@@ -1399,7 +1399,6 @@ function attach() {
     clearJobs();
     for (const job of result.jobs ?? []) jobs.set(job.id, { ...job });
     renderJobs();
-    handle({ method: "status", params: result.status ?? {} });
     handle({ method: "actions", params: result.actions ?? [] });
     if (result.usage) handle({ method: "usage", params: result.usage });
     for (const dialog of result.dialogs ?? []) handle({ method: "dialog_open", params: dialog });

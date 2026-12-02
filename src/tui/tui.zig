@@ -1608,9 +1608,6 @@ pub const Tui = struct {
             for (shown[index + 1 ..]) |left| left.deinit(gpa);
             return err;
         };
-        const status = rest.status;
-        rest.status = .{};
-        try self.setStatus(status);
         _ = try self.showHints(.fresh);
         try self.showChrome();
     }
@@ -5829,7 +5826,7 @@ test "refused restart reports reason without exiting TUI" {
     try testing.expect(tui.outcome != .restart);
 }
 
-test "an attach response shows the status and the dialogs of the session" {
+test "an attach response shows the dialogs of the session" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
@@ -5840,11 +5837,9 @@ test "an attach response shows the status and the dialogs of the session" {
     shown[0] = (try dialogOpen(.{ .id = 5, .body = .{ .select = .{ .items = &.{.{ .label = "one" }} } } })).dialog_open;
     try harness.respond(.{ .attach = .{
         .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") },
-        .status = .{ .run = test_run },
         .dialogs = shown,
     } });
 
-    try testing.expect(tui.core_status.run != null);
     try testing.expect(!tui.dialogs.isEmpty());
 }
 

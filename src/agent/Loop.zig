@@ -52,8 +52,6 @@ calls: Calls = .{},
 /// Cached extension actions, refreshed at startup and on `.actions_changed`.
 custom_actions: []actions.Available = &.{},
 open_dialogs: Dialogs = .{},
-/// The activity that the last status reported.
-reported: ?Reported = null,
 catalog: Core.CatalogState = .idle,
 
 /// How many times in a row `before_run_end` hooks can continue a run.
@@ -467,7 +465,6 @@ const Clients = struct {
     /// the subscribers get.
     fn forTree(message: protocol.Message) bool {
         return switch (message) {
-            .status,
             .usage,
             .selection,
             .agent_start,
@@ -503,6 +500,7 @@ const Clients = struct {
             .queued_prompt,
             .prompt_start,
             .prompts_returned,
+            .status,
             => true,
             else => false,
         };
@@ -725,7 +723,7 @@ pub const Node = struct {
     parent: ?*Node = null,
     /// Events for its model. They go into the history before its next request.
     events: std.ArrayList(PendingEvent) = .empty,
-    /// Prompts for its next request. Only the root's take prompts, from UIs.
+    /// Prompts for its next request.
     queued: std.ArrayList([]const u8) = .empty,
     /// Prompts returned by `before_run_end` hooks, waiting for `show_prompts` and `take_input`.
     hook_prompts: Core.Prompts = .{},
@@ -739,8 +737,10 @@ pub const Node = struct {
     manual_compact: bool = false,
     /// The text of its run's activity, as a tool set it. Null for "Working".
     activity_text: ?[]const u8 = null,
-    /// Active retry state for the root session. Null when not retrying.
+    /// Its retry state. Null when not retrying.
     retry: ?protocol.Status.Retry = null,
+    /// The activity that its last status reported.
+    reported: ?Reported = null,
     /// Its reply so far, for a replay.
     streaming: Streaming = .{},
     /// Its history, for a replay. Null for the root, whose journal
@@ -1117,27 +1117,32 @@ pub fn main(core: *Core, root: *Session) void {
             .published => if (core.vars) |vars| {
                 if (vars.changes(core.gpa) catch null) |text| self.send(.{ .vars = .{ .text = text } });
             },
-            .activity => |text| {
-                const shown = self.rootAgent();
-                if (!shown.isActive() or text.len == 0) {
-                    self.setActivityText(shown, null);
-                    core.gpa.free(text);
+            .activity => |set| {
+                defer core.gpa.free(set.agent);
+                const shown = self.agentWith(set.agent);
+                if (shown != null and shown.?.isActive() and set.text.len > 0) {
+                    self.setActivityText(shown.?, set.text);
                 } else {
-                    self.setActivityText(shown, text);
+                    if (shown) |agent| self.setActivityText(agent, null);
+                    core.gpa.free(set.text);
                 }
             },
-            .retry => |maybe| {
-                const shown = self.rootAgent();
-                if (!shown.isActive()) {
-                    self.setRetry(shown, null);
-                    if (maybe) |retry| retry.deinit(core.gpa);
+            .retry => |set| {
+                defer core.gpa.free(set.agent);
+                const shown = self.agentWith(set.agent);
+                if (shown != null and shown.?.isActive()) {
+                    self.setRetry(shown.?, set.retry);
                 } else {
-                    self.setRetry(shown, maybe);
+                    if (shown) |agent| self.setRetry(agent, null);
+                    if (set.retry) |retry| retry.deinit(core.gpa);
                 }
             },
-            .compacting => |now| {
-                self.rootAgent().compacting = now;
-                self.showActivity();
+            .compacting => |set| {
+                defer core.gpa.free(set.agent);
+                if (self.agentWith(set.agent)) |agent| {
+                    agent.compacting = set.now;
+                    self.showActivity(agent);
+                }
             },
             .models => |list| {
                 self.replaceModels(list.entries, list.full_names, list.fallback);
@@ -1145,7 +1150,7 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .catalog => |state| {
                 self.catalog = state;
-                self.showActivity();
+                for (self.tree.all()) |agent| self.showActivity(agent);
             },
             .inspect => |seen| self.inspect(seen),
             .trigger => |name| {
@@ -1157,7 +1162,7 @@ pub fn main(core: *Core, root: *Session) void {
                 const before = self.open_dialogs.blocked();
                 _ = self.open_dialogs.remove(self.core.gpa, index);
                 self.send(.{ .dialog_close = id });
-                if (self.open_dialogs.blocked() != before) self.sendStatus();
+                if (self.open_dialogs.blocked() != before) self.sendStatuses();
             },
         }
     }
@@ -1256,35 +1261,39 @@ fn anyRuns(self: *const Loop) bool {
 fn setActivityText(self: *Loop, agent: *Node, text: ?[]const u8) void {
     if (agent.activity_text) |old| self.core.gpa.free(old);
     agent.activity_text = text;
-    self.showActivity();
+    self.showActivity(agent);
 }
 
 fn setRetry(self: *Loop, agent: *Node, retry: ?protocol.Status.Retry) void {
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = retry;
-    self.sendStatus();
+    self.sendStatus(agent);
 }
 
-/// Sends the status when the activity changed.
-fn showActivity(self: *Loop) void {
-    const root = self.rootAgent();
+/// Sends the status of `agent` when its activity changed.
+fn showActivity(self: *Loop, agent: *Node) void {
     const wanted: ?protocol.Activity = switch (self.catalog) {
         .loading => |progress| .{ .text = "Downloading model catalog", .progress = progress },
-        .idle => if (root.compacting) .{
+        .idle => if (agent.compacting) .{
             .text = "Compacting",
-        } else if (root.isActive()) .{
-            .text = root.activity_text orelse "Working",
+        } else if (agent.isActive()) .{
+            .text = agent.activity_text orelse "Working",
         } else null,
     };
     const next: ?Reported = if (wanted) |activity| .from(activity) else null;
-    if (Reported.same(self.reported, next)) return;
-    self.reported = next;
-    self.sendStatus();
+    if (Reported.same(agent.reported, next)) return;
+    agent.reported = next;
+    self.sendStatus(agent);
 }
 
-/// Tells the UI the current core status.
-fn sendStatus(self: *Loop) void {
-    self.send(.{ .status = self.status() catch return });
+/// Tells the subscribers of `agent` its status.
+fn sendStatus(self: *Loop, agent: *Node) void {
+    self.sendTo(agent, .{ .status = self.status(agent) catch return });
+}
+
+/// Tells the subscribers of each agent its status.
+fn sendStatuses(self: *Loop) void {
+    for (self.tree.all()) |agent| self.sendStatus(agent);
 }
 
 fn sessionInfo(self: *Loop) protocol.SessionInfo {
@@ -1311,20 +1320,19 @@ fn sessionInfo(self: *Loop) protocol.SessionInfo {
         .cwd = cwd,
         .title = title orelse &.{},
         .preview = preview,
-        .status = self.status() catch .{},
+        .status = self.status(self.rootAgent()) catch .{},
     };
 }
 
-fn status(self: *Loop) error{OutOfMemory}!protocol.Status {
+fn status(self: *Loop, agent: *const Node) error{OutOfMemory}!protocol.Status {
     const gpa = self.core.gpa;
-    const root = self.rootAgent();
     var now: protocol.Status = .{ .blocked = self.open_dialogs.blocked() };
     errdefer now.deinit(gpa);
-    if (root.run_started_ms) |ms| now.run = .{ .started_ms = ms };
-    if (self.reported) |*shown| {
+    if (agent.run_started_ms) |ms| now.run = .{ .started_ms = ms };
+    if (agent.reported) |*shown| {
         now.activity = .{ .text = try gpa.dupe(u8, shown.text()), .progress = shown.progress };
     }
-    if (root.retry) |retry| {
+    if (agent.retry) |retry| {
         now.retry = .{
             .attempt = retry.attempt,
             .max_attempts = retry.max_attempts,
@@ -1341,7 +1349,6 @@ fn status(self: *Loop) error{OutOfMemory}!protocol.Status {
 fn snapshot(self: *Loop, accept: []const []const u8) protocol.Attached {
     const gpa = self.core.gpa;
     var attached: protocol.Attached = .{ .session = self.describeSession() };
-    attached.status = self.status() catch .{};
     attached.actions = actions.copyList(gpa, self.core.available) catch &.{};
     attached.usage = self.core.usageReport();
     attached.dialogs = self.open_dialogs.copies(gpa);
@@ -1404,7 +1411,7 @@ fn parseJobId(session_id: []const u8, raw: []const u8) ?u32 {
 fn showRun(self: *Loop, agent: *Node) void {
     const now = std.Io.Clock.real.now(self.core.io).toMilliseconds();
     agent.run_started_ms = now;
-    self.sendStatus();
+    self.sendStatus(agent);
 }
 
 /// Tracks the active tool call from its messages so actions route
@@ -1471,7 +1478,7 @@ fn openDialog(self: *Loop, dialog: dialogs.Dialog, handler: Core.DialogHandler) 
         const before = self.open_dialogs.blocked();
         self.open_dialogs.add(gpa, dialog, handler) catch break :show;
         self.send(.{ .dialog_open = dialog });
-        if (self.open_dialogs.blocked() != before) self.sendStatus();
+        if (self.open_dialogs.blocked() != before) self.sendStatuses();
         return;
     }
     const id = dialog.id;
@@ -1503,7 +1510,7 @@ fn cancelDialogs(self: *Loop) void {
         self.send(.{ .dialog_close = id });
     }
     self.open_dialogs.open.clearRetainingCapacity();
-    if (before != null) self.sendStatus();
+    if (before != null) self.sendStatuses();
 }
 
 fn refreshCustomActions(self: *Loop) void {
@@ -1793,7 +1800,7 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             const handler = self.open_dialogs.remove(self.core.gpa, index);
             self.answer(reply, .dialog_reply);
             self.send(.{ .dialog_close = dialog_reply.id });
-            if (self.open_dialogs.blocked() != before) self.sendStatus();
+            if (self.open_dialogs.blocked() != before) self.sendStatuses();
             self.deliver(handler, dialog_reply);
         },
         .stop_job => |req| {
@@ -1998,6 +2005,7 @@ fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
 
 /// Replays the history and the run state of `agent`.
 fn replay(self: *Loop, agent: *Node) void {
+    if (self.status(agent)) |now| self.send(.{ .status = now }) else |_| {}
     self.send(.replay_start);
     defer self.send(.replay_end);
     self.replayFile(agent) catch |err| self.cannotReplay(err);
@@ -2198,7 +2206,6 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
 
 /// Sends the core's state to `ui`, which resyncs.
 fn greet(self: *Loop, ui: Peer) void {
-    self.sendStatus();
     const gpa = self.core.gpa;
     if (self.clients.subscriberIndex(ui.serial)) |index| {
         self.replayTo(ui, self.agentWith(self.clients.subscriptions.items[index].agent).?);
@@ -2659,7 +2666,7 @@ fn startActivity(self: *Loop, agent: *Node) void {
     agent.retry = null;
     self.publish();
     if (agent.run_started_ms == null) self.showRun(agent);
-    self.showActivity();
+    self.showActivity(agent);
 }
 
 fn stopActivity(self: *Loop, agent: *Node) void {
@@ -2671,8 +2678,8 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = null;
     agent.run_started_ms = null;
-    self.sendStatus();
-    self.showActivity();
+    self.sendStatus(agent);
+    self.showActivity(agent);
     self.publish();
 }
 
@@ -3318,7 +3325,6 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node) void {
     const before = self.clients.focus(peer);
     defer self.clients.unfocus(before);
     if (self.clients.uiIndex(peer.serial) != null) return self.replay(agent);
-    self.sendStatus();
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     self.announce(self.core.id, self.selection());
     for (self.tree.all()) |each| {

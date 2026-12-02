@@ -1347,6 +1347,7 @@ test "a new core goes on with the session file of an earlier core" {
             try testing.expectEqualStrings(id, session.id);
         }
         id = try arena.dupe(u8, session.id);
+        try subscribeRoot(core, &messages);
 
         try testing.expect(
             core.send(
@@ -1397,6 +1398,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     const core = child.sink();
 
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try subscribeRoot(core, &messages);
     try testing.expect(
         core.send(
             .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
@@ -1406,7 +1408,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     const first = messages.events.items[0].response.outcome.result.attach.session;
 
     try testing.expect(core.send(.{ .id = 2, .method = .restart }));
-    try messages.waitFor(.response, 3);
+    try messages.waitFor(.response, 4);
     messages.collect();
     const before = messages.events.items.len;
     try testing.expectEqual(
@@ -1417,7 +1419,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     try testing.expect(core.send(.{ .id = 3, .method = .{ .attach = .{} } }));
     const root = try testing.allocator.dupe(u8, first.id);
     try testing.expect(core.send(.{ .id = 4, .method = .{ .subscribe = root } }));
-    try messages.waitFor(.replay_end, 1);
+    try messages.waitFor(.replay_end, 2);
     const after = messages.events.items[before..];
     try testing.expectEqualStrings(first.id, after[0].response.outcome.result.attach.session.id);
     try testing.expectEqualStrings("fake/fake", after[0].response.outcome.result.attach.session.model);
@@ -1536,6 +1538,7 @@ test "a core that restarts before the first prompt keeps the model that it start
             "fake/fake",
             messages.events.items[before].response.outcome.result.attach.session.model,
         );
+        try subscribeRoot(core, &messages);
         if (case == 0) {
             const empty_list = try session_dirs.list(testing.allocator, io, sessions_root, state);
             defer session_dirs.freeSummaries(testing.allocator, empty_list);
@@ -1664,6 +1667,7 @@ test "built jig --no-init skips init.lua" {
     );
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try subscribeRoot(child.sink(), &messages);
     try testing.expect(
         child.sink().send(
             .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
@@ -2165,6 +2169,7 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
     );
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try subscribeRoot(child.sink(), &messages);
     try testing.expect(
         child.sink().send(
             .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
@@ -2228,6 +2233,7 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     );
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try subscribeRoot(child.sink(), &messages);
     try testing.expect(
         child.sink().send(
             .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
@@ -2311,6 +2317,7 @@ test "built jig includes context files and skills in prompt and warns on duplica
     );
     defer child.stop();
     try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try subscribeRoot(child.sink(), &messages);
     try testing.expect(
         child.sink().send(
             .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },

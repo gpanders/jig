@@ -884,7 +884,7 @@ fn streamReply(self: *Session, ctx: *RunContext) !Run.Streamed {
         .session = self,
         .model = now.name,
         .arena = .init(core.gpa),
-        .clear_retry = ctx.retrying and self.isRoot(),
+        .clear_retry = ctx.retrying,
     };
     const stream = &ctx.stream.?;
     const history_messages = self.history.items(.message);
@@ -1021,7 +1021,7 @@ fn clearRetry(self: *Session, ctx: *RunContext) void {
         break :blk active;
     } else ctx.retrying;
     ctx.retrying = false;
-    if (needs_clear and self.isRoot()) self.core.setRetry(null);
+    if (needs_clear) self.core.setRetry(self.id, null);
 }
 
 fn cleanRetryReason(buffer: []u8, raw: []const u8, strip_retry_after: bool) []const u8 {
@@ -1059,37 +1059,37 @@ fn waitRetry(self: *Session, ctx: *RunContext, attempt: u8) void {
         delay_ms,
         reason,
     });
-    const shows = self.isRoot();
-    if (shows) {
-        ctx.retrying = true;
-        core.setRetry(.{
-            .attempt = attempt,
-            .max_attempts = core.retry.max_retries,
-            .next_attempt_ms = if (delay_ms > 0) self.clock() +| @as(i64, @intCast(delay_ms)) else null,
-            .reason = reason,
-            .compaction = false,
-        });
-    }
+    ctx.retrying = true;
+    core.setRetry(self.id, .{
+        .attempt = attempt,
+        .max_attempts = core.retry.max_retries,
+        .next_attempt_ms = if (delay_ms > 0) self.clock() +| @as(i64, @intCast(delay_ms)) else null,
+        .reason = reason,
+        .compaction = false,
+    });
     if (delay_ms > 0) {
         _ = self.abort.wait(
             core.io,
             .{ .duration = .{ .raw = .fromMilliseconds(@intCast(delay_ms)), .clock = .awake } },
         );
     }
-    if (shows) {
-        if (self.abort.isSet()) {
-            ctx.retrying = false;
-            core.setRetry(null);
-        } else if (delay_ms > 0) {
-            core.setRetry(.{
-                .attempt = attempt,
-                .max_attempts = core.retry.max_retries,
-                .next_attempt_ms = null,
-                .reason = reason,
-                .compaction = false,
-            });
-        }
+    if (self.abort.isSet()) {
+        ctx.retrying = false;
+        core.setRetry(self.id, null);
+    } else if (delay_ms > 0) {
+        core.setRetry(self.id, .{
+            .attempt = attempt,
+            .max_attempts = core.retry.max_retries,
+            .next_attempt_ms = null,
+            .reason = reason,
+            .compaction = false,
+        });
     }
+}
+
+fn setActivity(ctx: *anyopaque, text: []const u8) void {
+    const self: *Session = @ptrCast(@alignCast(ctx));
+    self.core.setActivity(self.id, text);
 }
 
 fn firstLine(raw: []const u8, max_bytes: usize) []const u8 {
@@ -1206,7 +1206,7 @@ fn callContext(
         .environ = core.environ,
         .abort = &self.abort,
         .notify = core.notifier(),
-        .activity = if (self.isRoot()) core.activitySetter() else null,
+        .activity = .{ .ctx = self, .set = setActivity },
         .sandbox = self.place.sandbox,
         .actions = queue,
         .jobs = core.jobs,
@@ -1732,13 +1732,8 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     @memcpy(messages[0..at], self.history.items(.message)[0..at]);
     messages[at] = .{ .user = try compaction.request(arena, core.compaction, ctx.instructions) };
 
-    const shows = self.isRoot();
-    if (shows) {
-        core.events.putUncancelable(core.io, .{ .compacting = true }) catch unreachable;
-    }
-    defer if (shows) {
-        core.events.putUncancelable(core.io, .{ .compacting = false }) catch unreachable;
-    };
+    core.setCompacting(self.id, true);
+    defer core.setCompacting(self.id, false);
     const started = std.Io.Timestamp.now(core.io, .awake);
     var summary: Summary = .{ .gpa = gpa };
     defer summary.deinit();
@@ -1746,7 +1741,7 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
     var diagnostics: provider.Diagnostics = .{};
     var reply: provider.StreamError!provider.Finish = undefined;
     var retrying = false;
-    defer if (shows and retrying) core.setRetry(null);
+    defer if (retrying) core.setRetry(self.id, null);
     for (0..@as(usize, core.retry.max_retries) + 1) |attempt| {
         summary.text.clearRetainingCapacity();
         summary.usage = null;
@@ -1788,30 +1783,26 @@ fn summarize(self: *Session, ctx: *RunContext, why: Run.Compaction) !bool {
                 bounded_ms,
                 reason,
             });
-            if (shows) {
-                retrying = true;
-                core.setRetry(.{
-                    .attempt = next_attempt,
-                    .max_attempts = core.retry.max_retries,
-                    .next_attempt_ms = if (bounded_ms > 0) self.clock() +| @as(i64, @intCast(bounded_ms)) else null,
-                    .reason = reason,
-                    .compaction = true,
-                });
-            }
+            retrying = true;
+            core.setRetry(self.id, .{
+                .attempt = next_attempt,
+                .max_attempts = core.retry.max_retries,
+                .next_attempt_ms = if (bounded_ms > 0) self.clock() +| @as(i64, @intCast(bounded_ms)) else null,
+                .reason = reason,
+                .compaction = true,
+            });
             if (bounded_ms > 0) {
                 if (self.abort.wait(
                     core.io,
                     .{ .duration = .{ .raw = .fromMilliseconds(@intCast(bounded_ms)), .clock = .awake } },
                 )) break;
-                if (shows) {
-                    core.setRetry(.{
-                        .attempt = next_attempt,
-                        .max_attempts = core.retry.max_retries,
-                        .next_attempt_ms = null,
-                        .reason = reason,
-                        .compaction = true,
-                    });
-                }
+                core.setRetry(self.id, .{
+                    .attempt = next_attempt,
+                    .max_attempts = core.retry.max_retries,
+                    .next_attempt_ms = null,
+                    .reason = reason,
+                    .compaction = true,
+                });
             }
         }
     }
@@ -2106,7 +2097,7 @@ pub const Stream = struct {
         trace.mark("agent.first_token");
         if (self.clear_retry) {
             self.clear_retry = false;
-            self.session.core.setRetry(null);
+            self.session.core.setRetry(self.session.id, null);
         }
         const time = self.session.clock();
         self.time = time;

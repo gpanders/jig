@@ -99,15 +99,15 @@ pub const Activity = struct {
     progress: ?u8 = null,
 };
 
-/// Current core status, sent on change and after the `attach` response.
+/// The status of an agent.
 pub const Status = struct {
-    /// The run of the root session. Null while the core is idle.
+    /// Its run. Null while it is idle.
     run: ?Run = null,
-    /// Current activity shown by the core. Null when idle.
+    /// Its current activity. Null when idle.
     activity: ?Activity = null,
-    /// Why the run waits for the user. Null when it does not wait.
+    /// Why a run in the tree waits for the user. Null when none waits.
     blocked: ?Reason = null,
-    /// Active retry state for the root session. Null when not retrying.
+    /// Its retry state. Null when not retrying.
     retry: ?Retry = null,
 
     pub const Run = struct {
@@ -288,7 +288,6 @@ pub const Attached = struct {
     /// The options of the UI, after the `ui_attach` hooks. Empty when the
     /// UI sent none.
     options: Json = .{},
-    status: Status = .{},
     /// The open dialogs, oldest first.
     dialogs: []const Dialog = &.{},
     /// The agents in the tree, the root first and each subagent after the
@@ -303,7 +302,6 @@ pub const Attached = struct {
     pub fn deinit(self: Attached, gpa: std.mem.Allocator) void {
         self.session.deinit(gpa);
         gpa.free(self.options.text);
-        self.status.deinit(gpa);
         for (self.dialogs) |dialog| dialog.deinit(gpa);
         gpa.free(self.dialogs);
         for (self.agents) |agent| agent.deinit(gpa);
@@ -569,8 +567,8 @@ pub const Message = union(enum) {
     /// Values that extensions published, by name, which take the place of
     /// the ones before. A null value removes one. Values not named stay.
     vars: Json,
-    /// Current core status. Sent when it changes and after the `attach`
-    /// response, before a replay. A run starts before its `prompt_start`.
+    /// The subscribed agent's status. Sent when it changes and before a
+    /// replay. A run starts before its `prompt_start`.
     status: Status,
     /// The first prompt in the subscribed agent's queue started running.
     /// `time` is when the session recorded it, in Unix milliseconds.

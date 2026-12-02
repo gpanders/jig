@@ -216,12 +216,15 @@ pub const Core = struct {
         /// The `before_run_end` hooks of the agent's run ran and gave these
         /// prompts. The loop owns them.
         ending: struct { agent: *Loop.Node, prompts: Prompts },
-        /// A tool set the text of the activity of the run. The loop owns it.
-        activity: []const u8,
-        /// Active retry state for the root session. Null clears it. The loop owns `reason`.
-        retry: ?protocol.Status.Retry,
-        /// A worker started or ended a compaction.
-        compacting: bool,
+        /// A tool set the text of the activity of an agent's run. The loop
+        /// owns both.
+        activity: struct { agent: []const u8, text: []const u8 },
+        /// An agent's retry state. Null clears it. The loop owns `agent`
+        /// and `reason`.
+        retry: struct { agent: []const u8, retry: ?protocol.Status.Retry },
+        /// A worker started or ended an agent's compaction. The loop owns
+        /// `agent`.
+        compacting: struct { agent: []const u8, now: bool },
         /// A new list of models.
         models: struct { entries: []const models.Entry, full_names: []const []const u8, fallback: []const u8 },
         catalog: CatalogState,
@@ -1387,8 +1390,16 @@ pub const Core = struct {
             .agent_message => |tagged| tagged.message.deinit(self.gpa),
             .job_output => |out| out.deinit(self.gpa),
             .wake => |given| given.deinit(self.gpa),
-            .trigger, .activity => |text| self.gpa.free(text),
-            .retry => |maybe| if (maybe) |retry| retry.deinit(self.gpa),
+            .trigger => |text| self.gpa.free(text),
+            .activity => |set| {
+                self.gpa.free(set.agent);
+                self.gpa.free(set.text);
+            },
+            .retry => |set| {
+                self.gpa.free(set.agent);
+                if (set.retry) |retry| retry.deinit(self.gpa);
+            },
+            .compacting => |set| self.gpa.free(set.agent),
             .dialog_open => |open| open.dialog.deinit(self.gpa),
             .attached => |attached| attached.deinit(self.gpa),
             .ending => |ending| for (ending.prompts.items()) |prompt| self.gpa.free(prompt),
@@ -1402,7 +1413,7 @@ pub const Core = struct {
                 spawned.outcome = .stopping;
                 spawned.answered.set(self.io);
             },
-            .dialog_close, .catalog, .models, .compacting => {},
+            .dialog_close, .catalog, .models => {},
             .action_ended, .delivered, .stale, .marked, .root_moved, .worked => {},
             .disconnected => |closed| closed.forgotten.set(self.io),
             .inspect => |seen| seen.done.set(self.io),
@@ -1718,27 +1729,37 @@ pub const Core = struct {
         self.events.tryPut(self.io, event) catch event.message.deinit(self.gpa);
     }
 
-    /// Sets the text of the activity of the run, on any task.
-    pub fn activitySetter(self: *Core) tools.Activity {
-        return .{ .ctx = self, .set = setActivity };
+    /// Sets the text of the activity of the run of the agent `agent`, on
+    /// any task.
+    pub fn setActivity(self: *Core, agent: []const u8, text: []const u8) void {
+        const id = self.gpa.dupe(u8, agent) catch return;
+        const copy = self.gpa.dupe(u8, text) catch return self.gpa.free(id);
+        self.events.put(self.io, .{ .activity = .{ .agent = id, .text = copy } }) catch {
+            self.gpa.free(id);
+            self.gpa.free(copy);
+        };
     }
 
-    fn setActivity(ctx: *anyopaque, text: []const u8) void {
-        const self: *Core = @ptrCast(@alignCast(ctx));
-        const copy = self.gpa.dupe(u8, text) catch return;
-        self.events.put(self.io, .{ .activity = copy }) catch self.gpa.free(copy);
-    }
-
-    /// Sets or clears active retry state for the root session.
-    pub fn setRetry(self: *Core, retry: ?protocol.Status.Retry) void {
+    /// Sets or clears the retry state of the agent `agent`.
+    pub fn setRetry(self: *Core, agent: []const u8, retry: ?protocol.Status.Retry) void {
+        const id = self.gpa.dupe(u8, agent) catch return;
         const owned: ?protocol.Status.Retry = if (retry) |value| .{
             .attempt = value.attempt,
             .max_attempts = value.max_attempts,
             .next_attempt_ms = value.next_attempt_ms,
-            .reason = self.gpa.dupe(u8, value.reason) catch return,
+            .reason = self.gpa.dupe(u8, value.reason) catch return self.gpa.free(id),
             .compaction = value.compaction,
         } else null;
-        self.events.put(self.io, .{ .retry = owned }) catch if (owned) |kept| kept.deinit(self.gpa);
+        self.events.put(self.io, .{ .retry = .{ .agent = id, .retry = owned } }) catch {
+            self.gpa.free(id);
+            if (owned) |kept| kept.deinit(self.gpa);
+        };
+    }
+
+    /// Tells the loop that the agent `agent` started or ended a compaction.
+    pub fn setCompacting(self: *Core, agent: []const u8, now: bool) void {
+        const id = self.gpa.dupe(u8, agent) catch return;
+        self.events.put(self.io, .{ .compacting = .{ .agent = id, .now = now } }) catch self.gpa.free(id);
     }
 
     /// Takes a line for the user from a hook, a tool or an extension, on any task.
@@ -2422,12 +2443,6 @@ fn expectActivity(log: *EventLog, text: ?[]const u8) !void {
         var last: ?protocol.Status = null;
         for (log.events.items) |event| switch (event) {
             .status => |status| last = status,
-            .response => |response| switch (response.outcome) {
-                .result => |result| if (result == .attach) {
-                    last = result.attach.status;
-                },
-                .err => {},
-            },
             else => {},
         };
         if (last) |status| {
@@ -2445,12 +2460,6 @@ fn expectRetry(log: *EventLog, attempt: ?u8) !?protocol.Status.Retry {
         var last: ?protocol.Status = null;
         for (log.events.items) |event| switch (event) {
             .status => |status| last = status,
-            .response => |response| switch (response.outcome) {
-                .result => |result| if (result == .attach) {
-                    last = result.attach.status;
-                },
-                .err => {},
-            },
             else => {},
         };
         if (last) |status| {
@@ -2482,7 +2491,7 @@ fn expectStatus(log: *EventLog, expected: protocol.Status) !void {
     }
 }
 
-test "a UI receives a run's activity, and a UI that attaches later receives its end" {
+test "a UI receives a run's activity, and a UI that subscribes later receives its end" {
     const options = testOptions(&.{});
     var next: EventLog = .{ .skip = helpers.isActionState };
     defer next.deinit();
@@ -2500,10 +2509,12 @@ test "a UI receives a run's activity, and a UI that attaches later receives its 
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
-    try testing.expectEqual(null, next.events.items[0].response.outcome.result.attach.status.activity);
+    try harness.subscribeFrom(next.sink());
+    try next.waitFor(.replay_end, 1);
+    try expectActivity(&next, null);
     // The response to a detach is the last message, so none arrives after the log is gone.
     try harness.sendFrom(next.sink(), .detach);
-    try next.waitFor(.response, 2);
+    try next.waitFor(.response, 3);
 }
 
 test "a UI that attaches later gets the selection and the usage of the session" {
@@ -2968,7 +2979,7 @@ test "a text reply streams while a run is active" {
     try testing.expectEqualStrings("pong", try harness.log.text(arena));
 }
 
-test "attach answers with the status and the actions, and a replay ends with the queue" {
+test "attach answers with the actions, and a replay starts with the status and ends with the queue" {
     var second: EventLog = .{};
     defer second.deinit();
     var harness: Harness = undefined;
@@ -2983,7 +2994,6 @@ test "attach answers with the status and the actions, and a replay ends with the
     try harness.sendFrom(second.sink(), .{ .attach = .{} });
     try second.waitFor(.response, 1);
     const attached = second.events.items[0].response.outcome.result.attach;
-    try testing.expect(attached.status.run != null);
     try testing.expect(attached.actions.len > 0);
     for (second.events.items[1..]) |event| switch (event) {
         .status, .actions, .queued_prompt => return error.TestUnexpectedResult,
@@ -2992,6 +3002,10 @@ test "attach answers with the status and the actions, and a replay ends with the
     try harness.subscribeFrom(second.sink());
     try second.waitFor(.replay_end, 1);
     const events = second.events.items;
+    const start = for (events, 0..) |event, index| {
+        if (event == .replay_start) break index;
+    } else unreachable;
+    try testing.expect(events[start - 1].status.run != null);
     try testing.expectEqual(1, second.count(.queued_prompt));
     try testing.expectEqualStrings("two", events[events.len - 2].queued_prompt);
     try harness.sendFrom(second.sink(), try harness.interruptRoot());
@@ -3592,6 +3606,7 @@ test "agent resumes earlier history and usage on next request" {
     try testing.expectEqual(65, resumed.context_tokens);
     try harness.sendFrom(replayed.sink(), .detach);
     try harness.send(.{ .attach = .{} });
+    try harness.subscribeFrom(harness.log.sink());
 
     try harness.run("two");
 
@@ -3984,7 +3999,8 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
 
     try harness.sendFrom(second.sink(), .{ .attach = .{} });
     try harness.sendFrom(second.sink(), try harness.rootPrompt("first"));
-    try second.waitForRunEnds(1);
+    try second.waitFor(.response, 2);
+    try harness.waitIdle();
     try testing.expectEqual(0, second.count(.text_delta));
     try testing.expectEqual(0, second.count(.prompt_start));
 
@@ -3997,7 +4013,7 @@ test "a UI gets the transcript of an agent only while it subscribes, after a rep
     try testing.expectEqual(1, second.count(.text_delta));
 
     try harness.sendFrom(second.sink(), try harness.rootPrompt("second"));
-    try second.waitForRunEnds(2);
+    try second.waitForRunEnds(1);
     try testing.expectEqual(2, second.count(.text_delta));
     try harness.sendFrom(second.sink(), .{ .unsubscribe = try testing.allocator.dupe(u8, harness.core.id) });
     try second.waitFor(.response, 6);
@@ -4378,10 +4394,10 @@ test "an attach during a streaming reply replays the reply so far" {
         .replay_end, .tool_result, .reply_start,  .text_delta,
     }, try withoutStatus(arena, try joinedTags(arena, &second)));
     const events = second.events.items;
-    try testing.expectEqualStrings("hm", events[5].thinking_delta);
-    try testing.expectEqualStrings("partial", events[6].text_delta);
-    try testing.expectEqualStrings("call-1", events[7].tool_call.id);
-    try testing.expectEqualStrings("done", events[11].text_delta);
+    try testing.expectEqualStrings("hm", events[6].thinking_delta);
+    try testing.expectEqualStrings("partial", events[7].text_delta);
+    try testing.expectEqualStrings("call-1", events[8].tool_call.id);
+    try testing.expectEqualStrings("done", events[12].text_delta);
 }
 
 /// Holds its call until the test sets `open`.
@@ -4452,10 +4468,10 @@ test "an attach during a call gets the call, its start and its output so far, th
         .tool_start => |start| live_start = start.started_ms,
         else => {},
     };
-    try testing.expectEqualStrings("call-1", events[6].tool_start.call_id);
-    try testing.expectEqual(live_start.?, events[6].tool_start.started_ms);
-    try testing.expectEqualStrings("half\n", events[7].tool_output.text);
-    try testing.expectEqualStrings("call-1", events[9].tool_result.call_id);
+    try testing.expectEqualStrings("call-1", events[7].tool_start.call_id);
+    try testing.expectEqual(live_start.?, events[7].tool_start.started_ms);
+    try testing.expectEqualStrings("half\n", events[8].tool_output.text);
+    try testing.expectEqualStrings("call-1", events[10].tool_result.call_id);
 }
 
 test "a replay leaves out the running calls of subagents" {
@@ -5495,6 +5511,8 @@ test "detach is the last message on a sink while the run continues for the next 
     try harness.log.waitFor(.response, 2);
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
+    try harness.subscribeFrom(next.sink());
+    try next.waitFor(.replay_end, 1);
     harness.script.release();
     try next.waitForRunEnds(1);
 
@@ -6874,7 +6892,6 @@ test "a dialog stays open while no UI is attached and opens again in the next UI
         else => {},
     } else return error.TestUnexpectedResult;
     try testing.expectEqual(open, attached.dialogs[0].id);
-    try testing.expectEqual(.question, attached.status.blocked);
     // The core can take the request before it opens the second dialog.
     if (attached.dialogs.len == 1) {
         try harness.log.waitFor(.dialog_open, 2);
@@ -7915,6 +7932,46 @@ test "a prompt to a running subagent waits in its queue and runs after its turn"
         .prompt_start => |started| try testing.expectEqualStrings("go", started.text),
         else => {},
     };
+}
+
+test "a subscriber to a subagent gets the subagent's status" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try subagentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var sub: EventLog = .{};
+    defer sub.deinit();
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"first"}, .hold = true, .prompt = "p" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+    const id = try arena.print("{s}/1", .{harness.core.id});
+    try harness.sendFrom(sub.sink(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try sub.waitFor(.replay_end, 1);
+    const running = for (sub.events.items) |event| switch (event) {
+        .status => |status| break status,
+        else => {},
+    } else return error.TestUnexpectedResult;
+    try testing.expect(running.run != null);
+    try testing.expectEqualStrings("Working", running.activity.?.text);
+
+    harness.script.release();
+    try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
+    try sub.waitForRunEnds(1);
 }
 
 test "a subagent with the agent tool starts a subagent above the depth limit" {
@@ -11633,7 +11690,7 @@ const Stating = struct {
     }
 };
 
-test "tool activity text reaches current and attaching UIs without persisting across runs" {
+test "tool activity text reaches current and subscribing UIs without persisting across runs" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     var stating: Stating = .{};
@@ -11675,13 +11732,14 @@ test "tool activity text reaches current and attaching UIs without persisting ac
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
+    try harness.subscribeFrom(next.sink());
     try expectActivity(&next, "Working");
     try testing.expect(harness.core.trigger("interrupt"));
     try harness.sendFrom(next.sink(), .detach);
-    try next.waitFor(.response, 2);
+    try next.waitFor(.response, 3);
 }
 
-test "a UI that attaches during a run gets the activity, and a repeated activity is sent once" {
+test "a UI that subscribes during a run gets the activity, and a repeated activity is sent once" {
     const Repeating = struct {
         const Self = @This();
         go: std.Io.Event = .unset,
@@ -11727,6 +11785,7 @@ test "a UI that attaches during a run gets the activity, and a repeated activity
     try harness.log.waitFor(.response, harness.log.count(.response) + 1);
     try harness.sendFrom(next.sink(), .{ .attach = .{} });
     try next.waitFor(.response, 1);
+    try harness.subscribeFrom(next.sink());
     try expectActivity(&next, "Reading tests");
     const shown = next.events.items.len;
     repeating.go.set(testing.io);
