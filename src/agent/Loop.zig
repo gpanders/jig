@@ -15,6 +15,7 @@ const tools = @import("../tools.zig");
 const Latch = @import("../Latch.zig");
 const DirectoryChange = @import("../registry.zig").DirectoryChange;
 const wire = @import("../wire.zig");
+const replay_records = @import("replay.zig");
 const Notice = protocol.Notice;
 const Request = protocol.Request;
 const ClientSink = protocol.Sink(protocol.Message, .blocking);
@@ -485,7 +486,6 @@ const Clients = struct {
         if (last.*) |before| before.send(self.cloneFiltered(gpa, before.peer, message) catch return, self.budget);
         last.* = target;
     }
-
 
     /// Whether `message` belongs to an agent's transcript, which only its
     /// subscribers get.
@@ -2163,78 +2163,16 @@ fn replayFile(self: *Loop, agent: *const Node) !void {
 }
 
 fn replayRecords(self: *Loop, arena: Allocator, file: Journal.File) !void {
-    const gpa = self.core.gpa;
-    var hidden: std.ArrayList([]const u8) = .empty;
-    for (file.path) |record| switch (record) {
-        .user => |user| self.send(.{ .user_message = .{ .text = try gpa.dupe(u8, user.text), .time = user.time } }),
-        .assistant => |assistant| {
-            self.send(.{ .reply_start = .{ .time = assistant.time } });
-            if (assistant.thinking.len > 0) self.send(.{ .thinking_delta = try gpa.dupe(u8, assistant.thinking) });
-            if (assistant.text.len > 0) self.send(.{ .text_delta = try gpa.dupe(u8, assistant.text) });
-            for (assistant.calls) |call| {
-                const raw: Journal.Assistant.Shown = .{ .view = .{ .summary = .{ .text = call.args } } };
-                const shown = switch (call.shown orelse raw) {
-                    .view => |view| view,
-                    .nothing => {
-                        try hidden.append(arena, call.id);
-                        continue;
-                    },
-                };
-                self.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
-                    .id = call.id,
-                    .name = shown.name orelse call.name,
-                    .summary = shown.summary,
-                    .body = shown.body,
-                }) });
-            }
-        },
-        .tool_result => |result| {
-            for (hidden.items) |id| {
-                if (std.mem.eql(u8, id, result.call_id)) break;
-            } else self.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
-                .call_id = result.call_id,
-                .is_error = result.is_error,
-                .summary = result.summary,
-                .body = result.body,
-                .time = result.time,
-            }) });
-        },
-        .nested_call => |nested| switch (nested.shown) {
-            .nothing => {},
-            .view => |view| {
-                self.send(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), gpa, .{
-                    .id = nested.call_id,
-                    .parent = nested.parent_call_id,
-                    .name = view.name orelse nested.name,
-                    .summary = view.summary,
-                    .body = view.body,
-                }) });
-                self.send(.{ .tool_result = try wire.own(@FieldType(protocol.Message, "tool_result"), gpa, .{
-                    .call_id = nested.call_id,
-                    .is_error = nested.is_error,
-                    .summary = nested.summary,
-                    .body = nested.body,
-                    .time = nested.time,
-                    .elapsed_ms = nested.elapsed_ms,
-                }) });
-            },
-        },
-        .event => |event| self.send(
-            .{
-                .event = try wire.own(
-                    @FieldType(protocol.Message, "event"),
-                    gpa,
-                    .{ .source = event.source, .text = event.text, .body = event.body },
-                ),
-            },
-        ),
-        .compaction => |done| self.send(.{ .compaction = .{
-            .tokens_before = done.tokens_before,
-            .tokens_after = done.tokens_after,
-            .elapsed_ms = done.elapsed_ms,
-        } }),
-        .selection, .usage, .cwd, .title => {},
+    const Sink = struct {
+        const Self = @This();
+
+        loop: *Loop,
+
+        pub fn send(sink: Self, message: protocol.Message) void {
+            sink.loop.send(message);
+        }
     };
+    try replay_records.messages(self.core.gpa, arena, file, Sink{ .loop = self });
 }
 
 /// Answers after the ui_attach hooks ran. The messages for the UI that
