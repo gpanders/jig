@@ -5,7 +5,7 @@ A reference UI for jig in a browser. It uses only the protocol, so it shows wher
 ## Run
 
 ```sh
-mise run web -- --model fake --no-session
+mise run web -- -- --model fake --no-session
 ```
 
 `serve.py` starts `jig serve --stdio` with the arguments after `--` and prints a URL with a token. Open the URL. The server listens only on `127.0.0.1`. The core runs until the proxy exits and the last browser tab closes.
