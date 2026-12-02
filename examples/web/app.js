@@ -1430,6 +1430,7 @@ function viewed() {
 function view(id) {
   const next = id && rootId(id) !== session?.id ? id : null;
   if (next === viewing) return;
+  request("unsubscribe", viewed());
   viewing = next;
   clearTranscript();
   subscribe();
@@ -1551,6 +1552,7 @@ function connect(id) {
   });
   source.onmessage = (event) => {
     const message = JSON.parse(event.data);
+    if (message.agent && rootId(message.agent) !== rootId(viewed())) return;
     if ("method" in message) handle(message);
     else settle(message);
   };

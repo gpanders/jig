@@ -598,12 +598,16 @@ pub const Request = struct {
         /// of the agent's transcript, then its live messages. An attached
         /// UI has the session's state already and gets the replay first.
         /// An agent that ended gets its replay, then `subscription_end`.
-        /// Each sender follows one agent, so a new subscription ends the
-        /// one before. The sender does not have to attach. An agent's id is
+        /// A sender can follow several agents. Each message of a transcript
+        /// names the subscribed agent in its `agent` field, and a sender
+        /// that follows two agents gets a copy for each. A subscription to
+        /// an agent that the sender follows already replays it again. The
+        /// sender does not have to attach. An agent's id is
         /// `<session id>/<n>`. The root agent's is `<session id>/0`, or the
         /// session id alone.
         subscribe: []const u8,
         /// The core stops sending the transcript of the agent with this id.
+        /// The sender's other subscriptions stay.
         unsubscribe: []const u8,
         /// The user submitted a prompt to the agent with this id. A
         /// child agent that ended runs again with its history, and its reply

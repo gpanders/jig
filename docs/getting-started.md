@@ -70,7 +70,7 @@ The `pid` file next to the socket holds the core's process id. Multiple UIs can 
 Clients interact with a core through `attach` and `subscribe`:
 
 - `attach` registers an interactive UI so it receives session state, actions, and dialogs.
-- `subscribe` streams one agent's transcript after replaying its history.
+- `subscribe` streams an agent's transcript after replaying its history. A client can subscribe to several agents. Each message of a transcript names its agent.
 
 Core lifetime depends on how the core started:
 

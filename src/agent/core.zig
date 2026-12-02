@@ -8046,6 +8046,54 @@ test "a prompt to an ended child agent runs it with its history and its parent g
     );
 }
 
+test "a connection subscribed to two agents gets both transcripts, each tagged with its agent" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    var gate: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("call-1", "agent", "{\"description\":\"d\",\"prompt\":\"p\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"first"}, .gate = &gate, .prompt = "p" },
+        .{ .text = &.{"done"}, .prompt = "go" },
+    }, options);
+    defer harness.deinit();
+    defer gate.set(testing.io);
+    kinds.spawner = harness.core.spawner();
+
+    try harness.run("go");
+    const root = harness.core.id;
+    const child = try arena.print("{s}/1", .{root});
+    const replays = harness.log.count(.replay_end);
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .subscribe = try testing.allocator.dupe(u8, child) }));
+    try harness.log.waitFor(.replay_end, replays + 1);
+    const deltas = harness.log.count(.text_delta);
+    gate.set(testing.io);
+    try harness.log.waitFor(.text_delta, deltas + 2);
+
+    var first: ?[]const u8 = null;
+    var done: ?[]const u8 = null;
+    for (harness.log.events.items, harness.log.agents.items) |event, agent| switch (event) {
+        .replay_end => try testing.expectEqualStrings(child, agent.?),
+        .text_delta => |text| {
+            if (std.mem.eql(u8, text, "first")) first = agent.?;
+            if (std.mem.eql(u8, text, "done")) done = agent.?;
+        },
+        else => {},
+    };
+    try testing.expectEqualStrings(child, first.?);
+    try testing.expectEqualStrings(root, done.?);
+}
+
 test "a subscriber to a child agent gets the child agent's status and selection" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
