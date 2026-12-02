@@ -170,13 +170,13 @@ pub const Cd = struct {
     change: *const fn (ctx: *anyopaque, cwd: []const u8) anyerror!void,
 };
 
-/// Sends a single notification line to the user. Copies retained text.
-/// Sets the text of the activity of a run, on any task.
+/// Sets the run's activity text from any task.
 pub const Activity = struct {
     ctx: *anyopaque,
     set: *const fn (ctx: *anyopaque, text: []const u8) void,
 };
 
+/// Sends a single notification line to the user. Copies retained text.
 pub const Notify = struct {
     ctx: *anyopaque,
     send: *const fn (ctx: *anyopaque, level: Level, text: []const u8) void,
@@ -184,9 +184,7 @@ pub const Notify = struct {
     pub const Level = enum { info, warning, err };
 };
 
-/// Result of a tool call. `text` goes to the model. `summary`, `expanded` and
-/// `details_json` are for the UI and extensions only (never sent to the model).
-/// An image for a model.
+/// An image payload for a model.
 pub const Image = struct {
     /// Such as `image/png`.
     media_type: []const u8,

@@ -202,10 +202,8 @@ pub const Watch = struct {
         self.gpa.destroy(self);
     }
 
-    /// Waits for denials on their way, then removes the denials of `call`
-    /// and returns them in `arena`.
-    /// The log is sometimes late by half a second, so a call that got a denial
-    /// error waits this long for its first denial record.
+    /// The log is sometimes late by half a second, so a call that received a
+    /// denial error waits this long for its first denial record.
     pub const expect_limit_ms = 1000;
 
     /// Waits for denials on their way, then removes the denials of `call`

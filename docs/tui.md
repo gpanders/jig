@@ -187,4 +187,4 @@ Omit `src/scanner.c` if the grammar has no external scanner. On Linux, name the 
 
 Compiled parsers from Neovim work directly. Neovim's query files often use `#lua-match?`. Patterns with unsupported predicates are skipped while the rest of the query still runs.
 
-The grammar folder has no default sandbox write restriction, so agents can install grammars there. To keep the folder read-only for sandboxed commands, add a deny rule for it in your [sandbox configuration](sandbox.md).
+The grammar folder is outside the default sandbox write rules, so sandboxed commands cannot write to it unless your [sandbox configuration](sandbox.md) allows writes there.

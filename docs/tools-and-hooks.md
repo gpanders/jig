@@ -73,7 +73,7 @@ Because a Lua `renderresult` also runs when `execute` returns `nil, err`, check 
 
 ## Callback context
 
-Callbacks invoked by Jig receive a context table `ctx` as their first argument (except `catalog.parse`, which receives only the JSON document). Functions in UI options receive only `ctx`. Other callbacks receive `ctx` and a second argument. Name unused parameters `_`. A field of `ctx` is there only where it works.
+Callbacks invoked by Jig receive a context table `ctx` as their first argument (except `catalog.parse`, which receives only the JSON document). Other callbacks receive `ctx` and a second argument. Name unused parameters `_`. A field of `ctx` is present only where it applies.
 
 | Field | Available in | Description |
 | --- | --- | --- |

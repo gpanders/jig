@@ -283,8 +283,7 @@ pub const Core = struct {
         }
     };
 
-    /// The loop passes the prompts to the taker and then sets `done`.
-    /// Whether a catalog of models downloads that no copy stands in for.
+    /// Whether a model catalog is downloading without a cached copy.
     pub const CatalogState = union(enum) {
         idle,
         /// In percent, when it is known.
@@ -423,7 +422,6 @@ pub const Core = struct {
         }
     };
 
-    /// Callback notified when the active session ID changes in-process.
     /// A problem that holds until its source is read again.
     pub const Problem = struct {
         source: Source,
@@ -1107,9 +1105,8 @@ pub const Core = struct {
         return selected;
     }
 
-    /// The session of the agent with the id `agent`. The caller holds
-    /// `status_lock`.
-    /// The place of `cwd`, with one more user. `leave` drops the user.
+    /// Returns the place for `cwd` with its reference count incremented.
+    /// Call `leave` to release the reference.
     pub fn placeFor(self: *Core, cwd: []const u8) !*Place {
         self.places_lock.lockUncancelable(self.io);
         defer self.places_lock.unlock(self.io);

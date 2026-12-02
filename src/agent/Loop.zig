@@ -2320,7 +2320,7 @@ fn endIfAlone(self: *Loop) void {
     self.core.end();
 }
 
-/// Displays an event to the user and delivers it to the model per `raise`.
+/// Displays an event to the user and delivers it to the target agent.
 fn deliverWake(self: *Loop, given: Core.Wake) void {
     const gpa = self.core.gpa;
     if (given.job_id != 0) if (self.core.jobs) |jobs| jobs.markNotified(given.job_id);

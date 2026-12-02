@@ -28,7 +28,7 @@ When the sandbox is enabled:
 - The directory where a session keeps long command output is always readable and never writable, so the model can read output files referenced in tool result notes.
 - On macOS, a write deny also blocks renaming or removing ancestor directories above the denied path.
 
-Path patterns may be absolute, relative to `~` (home directory), or relative to the agent's working directory. Each agent's tools and commands get the rules of its own directory, so `"."` is the directory of the agent that runs the tool.
+Path patterns may be absolute, relative to `~` (home directory), or relative to the agent's working directory. Each agent's tools and commands use its directory's rules, so `"."` is the working directory of the agent running the tool.
 
 - `*` and `?` match within one path segment.
 - `**` matches across path segments.
@@ -111,7 +111,7 @@ jig.sandbox = {
 ```
 
 - `"ask"` opens a confirmation dialog each time the command starts. Confirming runs the command with the base rules, or with `rules` for `{ "ask", rules }`. Declining denies the command. While no UI is attached, the dialog waits for one. If the command exits before the user answers (for example, on timeout), the dialog closes. If the `bash` call that ran the command ends first, the dialog closes and the command is denied. An `"ask"` command that starts after its `bash` call ended is denied without a dialog.
-- A function receives `ctx` and `run = { command, args, cwd, call }`. `args` holds the arguments after the command name. `call` holds the number that jig gives the `bash` call that started the command, or `nil` when unset.
+- A function receives `ctx` and `run = { command, args, cwd, call }`. `args` holds the arguments after the command name. `call` holds the number assigned to the `bash` call that started the command, or `nil` when unset.
 - A dialog that the function returns closes when the command exits. It stays open when only the `bash` call ends.
 - The function yields on waiting calls (such as `jig.exec`) without blocking the UI or other hooks.
 - The function may return `nil` (use base rules), `"deny"`, `{ "deny", { reason? } }`, `"ask"`, `{ "ask", rules }`, a dialog handle (from `jig.ui.confirm`, `select`, or `ask`), `{ dialog, rules }`, or a rules table. It cannot return another function.

@@ -12,6 +12,7 @@ For example, set `PREFIX="$HOME/.local"` for a user-local install. This installs
 
 - The `jig` binary in `$PREFIX/bin`
 - Documentation in `$PREFIX/share/jig/doc`
+- Example configurations and extensions in `$PREFIX/share/jig/doc/examples`
 - Lua type declarations in `$PREFIX/share/jig/types`
 
 Add `$PREFIX/bin` to `PATH`, or run `$PREFIX/bin/jig`.
@@ -100,6 +101,8 @@ If the core stops unexpectedly during a saved session, the terminal UI starts a 
 | `alt+x` | Stop a running `bash` command. |
 | `ctrl+shift+r` | Restart Jig and reload `init.lua`. |
 | `ctrl+z` | Suspend Jig and return to the shell. Run `fg` to resume it. |
+| `ctrl+s>t` | Enter `transcript` mode (navigate, expand, and copy transcript items). |
+| `ctrl+s>b` | Enter `jobs` mode (inspect and stop background jobs). |
 | `pageup`, `pagedown` | Scroll the transcript. |
 | `ctrl+y` | Quote the selected transcript text in the prompt. |
 

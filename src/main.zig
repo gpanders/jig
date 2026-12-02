@@ -2304,11 +2304,6 @@ fn reportAuthFailure(ctx: *anyopaque, provider: []const u8, reason: []const u8) 
     core.sendNotice(.err, text);
 }
 
-/// Runs the TUI with the core on `adopted`, or with this executable as its
-/// core in a child process. Starts a new core when one ends that kept a
-/// session file. The core writes its problems to the log file of `flags`, or
-/// to a private log file of the TUI's own. Returns the active session ID and
-/// any failure reason. The terminal is free again on return.
 /// One core connection kept open by the TUI during its run. While active, its
 /// messages and end signal forward to the TUI; while in the background, its
 /// connection stays open so the core keeps running, and any stray messages are
@@ -2524,6 +2519,10 @@ fn connectUnixSocket(io: std.Io, path: []const u8) ?std.Io.File {
     return connection;
 }
 
+/// Runs the TUI with the core on `adopted`, or with this executable as a child
+/// core process. Restarts the core when one ends while keeping a saved session
+/// file. The core logs to `flags.log_file` or a private TUI log file. Returns
+/// the active session ID and any failure reason, with the terminal restored.
 fn runUi(init: std.process.Init, ui_args: []const []const u8, flags: Flags, adopted: ?Adopted) !Ending {
     const gpa = init.gpa;
     const io = init.io;

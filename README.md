@@ -24,7 +24,7 @@ jig --session <id>
 
 ## Building
 
-Compiling jig requires Zig 0.17.
+Compiling jig requires Zig 0.17.1 or later.
 
 Build in debug mode:
 

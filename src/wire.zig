@@ -94,7 +94,7 @@ pub fn writeRequest(writer: *std.Io.Writer, request: Request) std.Io.Writer.Erro
 }
 
 /// Reads one request from a line without its line break. The caller owns the
-/// request. `channel` becomes its sender.
+/// returned request.
 pub fn readRequest(
     gpa: Allocator,
     line: []const u8,

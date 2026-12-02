@@ -221,8 +221,7 @@ pub const Host = struct {
         if (work.request.failure != null) return error.Lua;
     }
 
-    /// Runs a yieldable `T.start`/`T.finish` request synchronously on `lua_actor`.
-    /// Runs `T` with `start`, `finish`, and optional `cleanup` on the actor thread.
+    /// Runs `T` with `start`, `finish`, and optional `cleanup` on `lua_actor`.
     fn runWith(self: *Host, work: *Job, comptime T: type, ctx: *anyopaque) error{Lua}!void {
         work.request.ctx = ctx;
         work.request.start = T.start;
@@ -1814,8 +1813,7 @@ pub const Host = struct {
         if (ended.reason) |text| self.gpa.free(text);
     }
 
-    /// Shows one line to the user: at once when the core runs.
-    /// Shows the notices it gets as `showLine` does.
+    /// Returns a `tools.Notify` handle that forwards notices to `showLine`.
     pub fn notifier(self: *Host) tools.Notify {
         return .{ .ctx = self, .send = sendLine };
     }
@@ -3491,8 +3489,9 @@ fn renderToolResult(state_or_null: ?State) callconv(.c) c_int {
     }
 }
 
-/// `jig.tools.<name>`: `{ name, description, prompt, parameters, actions, read_only, annotations }`
-/// for the tool registered as `name`, made afresh, or nil.
+/// `jig.tools.<name>`: `{ name, description, prompt, parameters, actions,
+/// read_only, visibility, background, annotations }` for the tool registered
+/// as `name`, constructed fresh, or nil.
 fn describeTool(state_or_null: ?State) callconv(.c) c_int {
     const state = state_or_null.?;
     const host = Host.of(state);
@@ -3693,7 +3692,7 @@ fn showCall(
     defer work.deinit();
     work.rendering = .{ .ctx = ctx };
     host.runBody(&work, CallShow, CallShow.body, &show) catch {
-        // A render that no one waits for any more fails quietly.
+        // A cancelled render drops its error without emitting a notice.
         if (work.request.stopped != .interrupted) {
             host.showLine(.err, renderFailure(arena, self.name, "rendercall", work.message()));
         }
@@ -3722,7 +3721,7 @@ fn countField(state: State, index: c_int, comptime who: []const u8, comptime key
     return countAt(state, -1, who ++ "." ++ key);
 }
 
-/// Pushes what `jig.usage` returns.
+/// Pushes the `jig.usage` table onto the Lua stack.
 fn pushUsage(state: State, status: ui_status.Status) void {
     c.lua_createtable(state, 0, 7);
     inline for (usage_fields) |name| {
@@ -10462,7 +10461,7 @@ test "turn_start event.events appends ephemeral events to one request without en
     try testing.expectEqualStrings("hook", first[3].event.source);
     try testing.expectEqualStrings("third note", first[3].event.text);
 
-    // Request 2 has only user, assistant, tool_result — no ephemeral events carried over.
+    // Request 2 has only user, assistant, and tool_result; ephemeral events do not carry over.
     const second = script.requests.items[1].messages;
     try testing.expectEqual(3, second.len);
     try testing.expectEqualStrings("pong", second[2].tool_result.text);

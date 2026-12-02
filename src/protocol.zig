@@ -103,7 +103,7 @@ pub const Activity = struct {
 pub const Status = struct {
     /// The run of the root session. Null while the core is idle.
     run: ?Run = null,
-    /// What the core does now. Null when it does nothing to show.
+    /// Current activity shown by the core. Null when idle.
     activity: ?Activity = null,
     /// Why the run waits for the user. Null when it does not wait.
     blocked: ?Reason = null,

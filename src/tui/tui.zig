@@ -3811,10 +3811,8 @@ pub const Tui = struct {
     }
 };
 
-/// Posts a `.tick` event when the deadline of a widget's timer passes. A
-/// widget has at most one timer: arming it again moves the deadline.
-/// Whether two timers are one: the same widget and the same handler. A
-/// widget can arm a timer for each of its handlers.
+/// Reports whether two timers target the same widget and event handler.
+/// A widget can arm one timer per handler.
 fn sameTimer(a: vxfw.Widget, b: vxfw.Widget) bool {
     return a.eql(b) and a.eventHandler == b.eventHandler;
 }

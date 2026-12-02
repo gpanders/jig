@@ -130,8 +130,8 @@ pub const Policy = struct {
         );
         for (self.write) |rule| try profileRule(arena, &out, rule, "file-write*");
         for (self.read) |rule| try profileRule(arena, &out, rule, "file-read*");
-        // A rename of a directory above a write deny would move what it
-        // closes out of its reach, so each such directory stays in place.
+        // Renaming a directory above a write deny would move protected paths
+        // outside the rule, so block writes on each ancestor directory too.
         var above: std.ArrayList([]const u8) = .empty;
         for (self.write) |rule| {
             if (rule.effect != .deny) continue;

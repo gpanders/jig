@@ -846,8 +846,7 @@ const Header = struct {
     }
 };
 
-/// A duration for a person: "3s", "1m 05s", "2h 01m".
-/// The first line of the block.
+/// Returns the first line of the block.
 fn oneLine(arena: std.mem.Allocator, block: Block) std.mem.Allocator.Error!Block {
     const end = std.mem.findScalar(u8, block.text, '\n') orelse return block;
     var runs: std.ArrayList(Block.Run) = .empty;

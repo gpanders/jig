@@ -1,6 +1,6 @@
 # Library
 
-Extensions get files, paths, commands and hashes from tables under `jig`. Each function works the same way on each system.
+Extensions access files, paths, commands, hashes, and random values through tables under `jig`. Each function behaves consistently across platforms.
 
 ## Paths and errors
 

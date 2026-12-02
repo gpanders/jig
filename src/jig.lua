@@ -579,6 +579,7 @@ jig.paths = {}
 ---@field actions jig.ToolAction[]
 ---@field read_only boolean Whether the tool is marked read-only.
 ---@field visibility jig.ToolVisibility Where the tool is offered (`"both"`, `"direct"`, `"lua"`, or `"deferred"`).
+---@field background jig.ToolBackground Whether the tool runs as a background job (`"allowed"`, `"always"`, or `"never"`).
 ---@field annotations jig.ToolAnnotations Semantic hints about the tool's effects.
 
 ---@class jig.ToolAction
@@ -717,10 +718,10 @@ function jig.crypto.sha256(text) end
 ---@field stderr? false
 
 ---Runs the program `argv[1]` with the arguments in `argv` and waits for it to
----exit. Runs in its own process group. On timeout, the group gets SIGTERM, then
----SIGKILL 2 seconds later. Yields so other Lua code keeps running except in
----functions in UI options and Lua coroutines. Returns nil and an error if the
----command cannot start, is interrupted, or exceeds 64 MiB on stdout or stderr.
+---exit. Runs in its own process group. On timeout, the group receives SIGTERM,
+---then SIGKILL 2 seconds later. Yields so other Lua code keeps running except
+---in Lua coroutines. Returns nil and an error if the command cannot start, is
+---interrupted, or exceeds 64 MiB on stdout or stderr.
 ---@param argv string[]
 ---@param options? jig.ExecOptions
 ---@return jig.ExecResult?, string?

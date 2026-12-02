@@ -505,7 +505,7 @@ test "list scans cwd or all project dirs with previews, counts, lock state and s
     j.close();
     try setModified(io, beta_dir, b1, 300);
 
-    // Corrupt file should be skipped quietly.
+    // Corrupt files are skipped without failing the listing.
     try alpha_dir.writeFile(io, .{ .sub_path = "20260102T040000-00000005" ++ Journal.extension, .data = "not json\n" });
 
     // Cwd-only listing for alpha: a2 (mtime 200, locked), then a1 (mtime 100, unlocked).

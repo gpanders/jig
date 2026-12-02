@@ -54,7 +54,7 @@ The TUI has these actions, with their default keys:
 - `tui:cursor_home` (`ctrl+a`), `tui:cursor_end` (`ctrl+e`), `tui:cursor_left` (`ctrl+b`), `tui:cursor_right` (`ctrl+f`), `tui:word_left` (`alt+b`), `tui:word_right` (`alt+f`)
 - `tui:delete_word_back` (`ctrl+w`), `tui:delete_word_forward` (`alt+d`), `tui:delete_to_start` (`ctrl+u`), `tui:delete_to_end` (`ctrl+k`), `tui:delete_forward` (`ctrl+d`)
 - `tui:clear_prompt`, `tui:quit` (`ctrl+c`)
-- `tui:page_up`, `tui:page_down` (`pageup`, `pagedown`)
+- `tui:page_up`, `tui:page_down` (`pageup`, `pagedown`, `transcript/pageup`, `transcript/pagedown`)
 - `tui:scroll_bottom` (unbound, also in the command palette): jumps to the bottom of the transcript and resumes following new output.
 - `tui:cycle_tools` (`ctrl+o`), `tui:cycle_thinking` (`shift+tab`): step through the values of the `tools` and `thinking` [TUI options](tui.md#options).
 - `tui:toggle_timestamps` (unbound, also in the command palette): shows or hides the time of each prompt, reply and tool call.
@@ -71,7 +71,7 @@ table.insert(event.options.keys, {
 - `tui:cycle_model` (`ctrl+p`), `tui:cycle_level` (`ctrl+t`), `tui:pick_model` (`ctrl+l`), `tui:pick_thinking` (unbound)
 - `tui:command_palette` (`ctrl+shift+p`)
 - `tui:new_session`, `tui:resume_session`, `tui:rename_session` (unbound, also in the command palette): start a new session in a fresh core, open the session picker to switch to another saved or live session without stopping the current run, or set and clear the current session title.
-- `tui:stop_agent` (unbound, also in the command palette): available while a subagent runs. Opens a list of the running subagents. The chosen subagent stops with the subagents that it started. See [Subagents](configuration.md#subagents).
+- `tui:stop_agent` (unbound, also in the command palette): available while a subagent runs. Opens a list of the running subagents. Interrupts the chosen subagent's run; subagents that it started keep running until they end. See [Subagents](configuration.md#subagents).
 - `tui:restart` (`ctrl+shift+r`)
 - `tui:suspend` (`ctrl+z`)
 - `tui:enter_mode` (`ctrl+s>t` for `transcript`, `ctrl+s>b` for `jobs`): pushes a named mode onto the mode stack. Accepts `{ name = "mode", once = false }`. With `once = true`, the mode exits automatically after one action runs.

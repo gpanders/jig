@@ -114,7 +114,7 @@ pub const Problem = enum {
     out_of_memory,
 };
 
-/// What the agent that started it gets.
+/// Reply delivered to the parent agent when this subagent ends.
 pub const Reply = enum {
     /// Its last reply.
     last_reply,

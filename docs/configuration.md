@@ -104,7 +104,7 @@ URLs and header values expand variables:
 
 By default, Jig sends the provider credential in `Authorization: Bearer <credential>`, in `x-api-key: <credential>` for `anthropic_messages`, or in `x-goog-api-key: <credential>` for `gemini`. An explicit entry in `headers` with the same name (case-insensitive) takes precedence.
 
-Jig automatically retries transient provider failures up to 3 times per request with exponential backoff and jitter (honoring numeric `Retry-After` headers up to 60 seconds). Retried failures include HTTP 408, 429, 500–504, 520–524, and 529, transient transport or stream truncations (such as `HttpChunkTruncated`), idle timeouts, premature SSE stream endings, and transient SSE error events.
+Jig automatically retries transient provider failures up to 3 times per request with exponential backoff and jitter (honoring numeric `Retry-After` headers up to 60 seconds). Retried failures include HTTP 408, 429, 500, 502-504, 520-524, and 529, transient transport or stream truncations (such as `HttpChunkTruncated`), idle timeouts, premature SSE stream endings, and transient SSE error events.
 
 ### Model fields
 
@@ -327,7 +327,7 @@ The system prompt lists each skill's name and description. The model reads `SKIL
 
 ### Subagents
 
-The model starts a subagent with the `agent` tool. The call returns at once. The subagent runs in the background. It starts with the given prompt and an empty conversation. When it ends, its last reply comes to the agent that started it as an event. The event starts a run if that agent is idle. An agent does not end while the subagents that it started still run. Several subagents run at the same time. `esc` interrupts the root agent's run. The TUI's "Stop agent" command interrupts a chosen subagent's run. An interrupt ends only the run of that agent. The subagents that it started keep running. An interrupted subagent ends when its subagents end. Its parent gets its reply so far. Jig refuses a restart or a session switch while a subagent runs. An agent can start subagents when its tools include `agent` and it is above the depth limit.
+The model starts a subagent with the `agent` tool. The call returns at once. The subagent runs in the background. It starts with the given prompt and an empty conversation. When it ends, its last reply comes to the agent that started it as an event. The event starts a run if that agent is idle. An agent does not end while the subagents that it started still run. Several subagents run at the same time. `esc` interrupts the root agent's run. The TUI's "Stop agent" command interrupts a chosen subagent's run. An interrupt ends only that agent's run. The subagents that it started keep running. An interrupted subagent ends when its subagents end. Its parent receives its reply so far. Jig refuses a restart or a session switch while a subagent runs. An agent can start subagents when its tools include `agent` and it is below the depth limit.
 
 Define a subagent as a Markdown file (maximum 256 KiB), such as `.agents/agents/reviewer.md`:
 
