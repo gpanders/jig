@@ -9,6 +9,7 @@ const sandbox = @import("sandbox.zig");
 const shims = @import("shims.zig");
 const remote = @import("remote.zig");
 const Journal = @import("Journal.zig");
+const logging = @import("log.zig");
 const session_dirs = @import("session_dirs.zig");
 const tools = @import("tools.zig");
 const extension = @import("extension.zig");
@@ -1120,6 +1121,11 @@ test "resuming a saved session with title and usage exits with no allocator leak
     child.hangUp();
 
     try testing.expectEqualStrings("", try ending.wait());
+
+    const log_path = try logging.defaultPath(arena, &environ);
+    const log_text = try Io.Dir.cwd().readFileAlloc(testing.io, log_path, arena, .limited(64 * 1024));
+    try testing.expect(std.mem.find(u8, log_text, sid) != null);
+    try testing.expect(std.mem.find(u8, log_text, "core: start cwd=") != null);
 }
 
 test "adopted core answers requests and stop reaps its PID" {
@@ -2200,4 +2206,9 @@ test "built jig with --log-file writes structured HTTP and retry logs" {
     try testing.expect(std.mem.find(u8, logged, "Z warn http: request_http_error model=fast status=503") != null);
     try testing.expect(std.mem.find(u8, logged, "Z warn session: retry model=demo/fast attempt=1/") != null);
     try testing.expect(std.mem.find(u8, logged, "Z info http: request_done model=fast status=200") != null);
+
+    const persistent_path = try logging.defaultPath(arena, &tc.environ);
+    const persistent = try Io.Dir.cwd().readFileAlloc(io, persistent_path, arena, .limited(64 * 1024));
+    try testing.expect(std.mem.find(u8, persistent, "] http: request_http_error model=fast status=503") != null);
+    try testing.expect(std.mem.find(u8, persistent, "] http: request_done model=fast status=200") != null);
 }

@@ -838,6 +838,7 @@ fn logTo(io: std.Io, path: []const u8) !void {
 }
 
 fn fail(comptime format: []const u8, args: anytype) noreturn {
+    logging.writeFileOnly(.err, .default, format, args);
     std.debug.print(format ++ "\n", args);
     std.process.exit(1);
 }
@@ -978,7 +979,10 @@ pub fn main(init: std.process.Init) !void {
         std.process.exit(try docsCommand(arena, io, args[2..]));
     }
     if (args.len > 1 and std.mem.eql(u8, args[1], "web")) {
-        std.process.exit(try web.command(gpa, arena, io, init.environ_map, args));
+        logging.configureProcess(arena, io, init.environ_map, .{ .role = "web" });
+        const code = try web.command(gpa, arena, io, init.environ_map, args);
+        if (code != 0) std.process.exit(code);
+        return;
     }
     if (std.mem.eql(u8, std.Io.Dir.path.basename(args[0]), sandbox.launcher_name)) {
         var detail: []const u8 = "";
@@ -1062,7 +1066,10 @@ pub fn main(init: std.process.Init) !void {
     }
     noSigpipe(std.posix.STDOUT_FILENO);
     if (flags.log_file) |path| logTo(io, path) catch |err| fail("cannot write to {s}: {t}", .{ path, err });
-    logging.configureCore(init.environ_map, flags.log_file != null);
+    logging.configureProcess(arena, io, init.environ_map, .{
+        .role = "core",
+        .explicit_log_file = flags.log_file,
+    });
 
     const config_dir: ?[]const u8 = config.dir(arena, init.environ_map) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
@@ -1226,6 +1233,8 @@ pub fn main(init: std.process.Init) !void {
         session_id = &new_id;
         journal.createMemory(gpa, io, cwd) catch fail("cannot start the session in memory", .{});
     }
+    logging.setContext(io, "core", session_id);
+    logging.writeFileOnly(.info, .core, "start cwd={s}", .{cwd});
     // The core takes ownership of the file in `runCore`.
     var file_kept = true;
     defer if (file_kept) {
@@ -2511,6 +2520,12 @@ fn runUi(
     const arena = init.arena.allocator();
     const saved = flags.session != .none;
 
+    logging.configureProcess(arena, io, init.environ_map, .{
+        .role = "tui",
+        .stderr_mode = .off,
+    });
+    defer logging.setStderrMode(.errors_only);
+
     // A TUI that started again keeps the log of the TUI before it.
     const own_log = if (flags.log_file == null) logPath(gpa, arena, io, init.environ_map, adopted == null) else null;
     defer if (own_log) |path| shims.removeRoot(io, std.Io.Dir.path.dirname(path).?);
@@ -2662,6 +2677,7 @@ fn runUi(
                 rapid = false;
             },
             .core_ended => {
+                if (output.len > 0) logging.writeFileOnly(.err, .tui, "core stopped: {s}", .{output});
                 fallback = null;
                 pool.remove(active, false);
                 const session = ui.session.?;
@@ -2702,6 +2718,7 @@ fn runUi(
                 active = try pool.openSlot(own_log, .{ .spawn = .{ .argv = core_args, .cwd = core_cwd } });
             },
             .core_failed => {
+                if (output.len > 0) logging.writeFileOnly(.err, .tui, "core failed: {s}", .{output});
                 pool.remove(active, false);
                 if (fallback) |prev| if (!prev.isEnded()) {
                     fallback = null;
