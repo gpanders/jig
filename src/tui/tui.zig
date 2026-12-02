@@ -1471,7 +1471,7 @@ pub const Tui = struct {
                     .job_remove,
                     .status,
                     .replay_end,
-                    => try self.animate(),
+                    => if (!self.replaying) try self.animate(),
                     else => {},
                 }
                 switch (tag) {
