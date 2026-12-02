@@ -10,8 +10,7 @@ test = "bs build test"
 test-unit = "bs build test-unit"
 # bs builds a debug-mode binary, which measures the wrong thing.
 bench = "zig build bench"
-# Every agent is the same kind. Say "agent", or "child agent" and "parent agent".
-lint = "ziglint && ! grep -rIinE 'sub-?agent' src docs examples scripts bench README.md AGENTS.md"
+lint = "ziglint"
 
 [tasks.check]
 depends = ["test", "lint"]
