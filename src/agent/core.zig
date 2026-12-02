@@ -8889,7 +8889,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
     try harness.submit("go");
     try second.waitFor(.job_end, 3);
     try second.waitFor(.event, 3);
-    try harness.log.waitForRunEnds(2);
+    try harness.waitIdle();
     try harness.sendFrom(second.sink(), .detach);
     try second.waitFor(.response, 3);
 
