@@ -311,6 +311,7 @@ pub const Commands = struct {
     timeout: Io.Duration,
     entries: []Pending,
     group: Io.Group = .init,
+    stopped: Latch = .{},
     on_failure: ?Failure = null,
 
     pub const Failure = struct {
@@ -389,6 +390,7 @@ pub const Commands = struct {
 
     /// Cancels and joins all running auth commands.
     pub fn stop(self: *Commands) void {
+        self.stopped.set(self.io);
         self.group.cancel(self.io);
         self.on_failure = null;
     }
@@ -403,6 +405,7 @@ pub const Commands = struct {
             entry.provider,
             .empty,
             entry.line,
+            &self.stopped,
         ) catch |err| switch (err) {
             error.Canceled => return,
             error.OutOfMemory => {
@@ -472,20 +475,12 @@ fn resolveOne(
 
     if (source.command) |cmd| {
         if (options.defer_commands) {
-            return .{
-                .provider = provider,
-                .pending = true,
-                .vars = vars,
-            };
+            return .{ .provider = provider, .pending = true, .vars = vars };
         }
-        return run(
-            arena,
-            io,
-            options,
-            provider,
-            vars,
-            cmd,
-        );
+        return runCommand(arena, io, options, provider, vars, cmd, null) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.Canceled => return problem(arena, provider, "its auth command was stopped", .{}),
+        };
     }
 
     switch (stored.kind) {
@@ -562,20 +557,6 @@ fn problem(
     return .{ .provider = provider, .problem = try arena.print(format, args) };
 }
 
-fn run(
-    arena: Allocator,
-    io: Io,
-    options: Options,
-    provider: []const u8,
-    vars: std.array_hash_map.String([]const u8),
-    line: []const u8,
-) Allocator.Error!config.Credential {
-    return runCommand(arena, io, options, provider, vars, line) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.Canceled => return problem(arena, provider, "its auth command was stopped", .{}),
-    };
-}
-
 fn runCommand(
     arena: Allocator,
     io: Io,
@@ -583,15 +564,18 @@ fn runCommand(
     provider: []const u8,
     vars: std.array_hash_map.String([]const u8),
     line: []const u8,
+    stop: ?*Latch,
 ) error{ OutOfMemory, Canceled }!config.Credential {
+    if (stop) |s| if (s.isSet()) return error.Canceled;
     const argv: []const []const u8 = &.{ "/bin/sh", "-c", line };
 
     const Done = union(enum) {
         ran: std.process.RunError!std.process.RunResult,
         late: Io.Cancelable!void,
+        stopped: bool,
     };
 
-    var buffer: [2]Done = undefined;
+    var buffer: [3]Done = undefined;
     var select: Io.Select(Done) = .init(io, &buffer);
     defer select.cancelDiscard();
     const limit: Io.Limit = .limited(64 * 1024);
@@ -621,9 +605,16 @@ fn runCommand(
         return problem(arena, provider, "its auth command cannot run", .{});
     };
 
+    if (stop) |s| {
+        select.concurrent(.stopped, Latch.wait, .{ s, io, .none }) catch {
+            return problem(arena, provider, "its auth command cannot run", .{});
+        };
+    }
+
     const done = try select.await();
 
     const result = switch (done) {
+        .stopped => return error.Canceled,
         .late => |slept| {
             slept catch return error.Canceled;
             return problem(
@@ -678,6 +669,33 @@ pub const usage =
     \\
 ;
 
+fn reportLoadError(path: []const u8, out: *Io.Writer, err: anyerror) !u8 {
+    switch (err) {
+        error.BadFile => try out.print("Credential file {s} is not valid; fix or remove it\n", .{path}),
+        error.Unreadable => try out.print("Cannot read the credential file {s}\n", .{path}),
+        else => return err,
+    }
+    return 1;
+}
+
+fn promptVars(
+    arena: Allocator,
+    terminal: Terminal,
+    input: *Io.Reader,
+    out: *Io.Writer,
+    template: []const u8,
+    secret: bool,
+    seen: *std.array_hash_map.String(void),
+    vars: *std.json.ArrayHashMap([]const u8),
+) !void {
+    var it: config.VarIterator = .init(template);
+    while (it.next()) |v| {
+        if (try seen.fetchPut(arena, v.name, {}) != null) continue;
+        const value = try terminal.promptUser(arena, input, out, v.fallback, secret, "Value of {s}", .{v.name});
+        if (value.len > 0) try vars.map.put(arena, v.name, value);
+    }
+}
+
 /// `jig auth` with `args`, the arguments after `auth`, on the credential
 /// file at `path`. `login` reads the key from one line of `input`. Returns
 /// the exit code: 2 for a wrong use.
@@ -699,54 +717,17 @@ pub fn command(
     }
 
     const provider = args[1];
-    const provider_entry = for (providers) |p| {
-        if (std.mem.eql(u8, p.name, provider)) {
-            break p;
-        }
-    } else null;
-
     if (std.mem.eql(u8, args[0], "logout")) {
-        var guard = try FileLock.acquire(arena, io, path);
-        defer guard.release(io);
-        var store = load(arena, io, path) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.BadFile => {
-                try out.print("Credential file {s} is not valid; fix or remove it\n", .{path});
-                return 1;
-            },
-            error.Unreadable => {
-                try out.print("Cannot read the credential file {s}\n", .{path});
-                return 1;
-            },
-        };
-        if (!store.map.orderedRemove(provider)) {
-            try out.print("No credential for {s} is stored\n", .{
-                provider,
-            });
+        const removed = removeEntry(arena, io, path, provider) catch |err| return reportLoadError(path, out, err);
+        if (!removed) {
+            try out.print("No credential for {s} is stored\n", .{provider});
             return 1;
         }
-        try save(arena, io, path, store);
-        try out.print("Removed credentials for {s}\n", .{
-            provider,
-        });
+        try out.print("Removed credentials for {s}\n", .{provider});
         return 0;
     }
 
-    _ = load(arena, io, path) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.BadFile => {
-            try out.print("Credential file {s} is not valid; fix or remove it\n", .{
-                path,
-            });
-            return 1;
-        },
-        error.Unreadable => {
-            try out.print("Cannot read the credential file {s}\n", .{
-                path,
-            });
-            return 1;
-        },
-    };
+    _ = load(arena, io, path) catch |err| return reportLoadError(path, out, err);
 
     const key = terminal.promptUser(
         arena,
@@ -765,95 +746,28 @@ pub fn command(
     };
 
     var vars: std.json.ArrayHashMap([]const u8) = .{};
-
+    const provider_entry = for (providers) |p| {
+        if (std.mem.eql(u8, p.name, provider)) break p;
+    } else null;
     if (provider_entry) |entry| {
-        // Keep track of which env vars we've already seen and prompted the user for so we don't ask for the
-        // same value twice.
         var seen: std.array_hash_map.String(void) = .empty;
-
-        var url_it: config.VarIterator = .init(entry.url);
-        while (url_it.next()) |v| {
-            if (try seen.fetchPut(arena, v.name, {}) != null) {
-                continue;
-            }
-
-            const value = try terminal.promptUser(
-                arena,
-                input,
-                out,
-                v.fallback,
-                false,
-                "Value of {s}",
-                .{v.name},
-            );
-            if (value.len > 0) {
-                try vars.map.put(arena, v.name, value);
-            }
-        }
-
+        try promptVars(arena, terminal, input, out, entry.url, false, &seen, &vars);
         for (entry.headers) |header| {
-            var header_it: config.VarIterator = .init(header.value);
-            while (header_it.next()) |v| {
-                if (try seen.fetchPut(arena, v.name, {}) != null) {
-                    continue;
-                }
-
-                const value = try terminal.promptUser(
-                    arena,
-                    input,
-                    out,
-                    v.fallback,
-                    true,
-                    "Value of {s}",
-                    .{v.name},
-                );
-
-                if (value.len > 0) {
-                    try vars.map.put(arena, v.name, value);
-                }
-            }
+            try promptVars(arena, terminal, input, out, header.value, true, &seen, &vars);
         }
     }
 
-    const kind: Stored.Kind = if (key.len > 0)
-        .{ .key = try arena.dupe(u8, key) }
-    else
-        .none;
-
+    const kind: Stored.Kind = if (key.len > 0) .{ .key = try arena.dupe(u8, key) } else .none;
     if (kind == .none and vars.map.entries.len == 0) {
         try out.print("Nothing saved for {s}\n", .{provider});
         return 1;
     }
 
-    {
-        var guard = try FileLock.acquire(arena, io, path);
-        defer guard.release(io);
-        var store = load(arena, io, path) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.BadFile => {
-                try out.print("Credential file {s} is not valid; fix or remove it\n", .{path});
-                return 1;
-            },
-            error.Unreadable => {
-                try out.print("Cannot read the credential file {s}\n", .{path});
-                return 1;
-            },
-        };
-        try store.map.put(
-            arena,
-            try arena.dupe(u8, provider),
-            .{
-                .kind = kind,
-                .vars = if (vars.map.entries.len > 0) vars else null,
-            },
-        );
-        try save(arena, io, path, store);
-    }
-    try out.print("Stored credentials for {s} in {s}\n", .{
-        provider,
-        path,
-    });
-
+    saveEntry(arena, io, path, provider, .{
+        .kind = kind,
+        .vars = if (vars.map.entries.len > 0) vars else null,
+    }) catch |err| return reportLoadError(path, out, err);
+    try out.print("Stored credentials for {s} in {s}\n", .{ provider, path });
     return 0;
 }
 

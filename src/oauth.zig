@@ -4,6 +4,7 @@
 const std = @import("std");
 const config = @import("config.zig");
 const http_client = @import("http.zig");
+const owned = @import("owned.zig");
 const provider = @import("provider.zig");
 
 const Allocator = std.mem.Allocator;
@@ -165,14 +166,7 @@ pub const Flow = struct {
             self.lock.lockUncancelable(self.io);
             defer self.lock.unlock(self.io);
             if (self.params != null) return false;
-            const arena = self.arena_state.allocator();
-            self.params = .{
-                .code = if (params.code) |v| arena.dupe(u8, v) catch return false else null,
-                .state = if (params.state) |v| arena.dupe(u8, v) catch return false else null,
-                .iss = if (params.iss) |v| arena.dupe(u8, v) catch return false else null,
-                .err = if (params.err) |v| arena.dupe(u8, v) catch return false else null,
-                .error_description = if (params.error_description) |v| arena.dupe(u8, v) catch return false else null,
-            };
+            self.params = owned.dupe(self.arena_state.allocator(), params) catch return false;
             self.ready.set(self.io);
             return true;
         }
@@ -221,13 +215,7 @@ pub const Flow = struct {
             error.Canceled => return error.Canceled,
         };
         const found = slot.params orelse return error.Timeout;
-        return .{
-            .code = if (found.code) |v| try arena.dupe(u8, v) else null,
-            .state = if (found.state) |v| try arena.dupe(u8, v) else null,
-            .iss = if (found.iss) |v| try arena.dupe(u8, v) else null,
-            .err = if (found.err) |v| try arena.dupe(u8, v) else null,
-            .error_description = if (found.error_description) |v| try arena.dupe(u8, v) else null,
-        };
+        return owned.dupe(arena, found);
     }
 };
 
@@ -346,27 +334,21 @@ pub fn refresh(
     if (stored.resource) |res| try appendFormParam(out_arena, &form, "resource", res, false);
 
     const auth_method = stored.token_auth_method orelse "none";
-    var basic_header: ?[]const u8 = null;
-    if (std.mem.eql(u8, auth_method, "client_secret_basic")) {
-        basic_header = try buildBasicAuth(out_arena, client_id, stored.client_secret orelse "");
-    } else {
-        try appendFormParam(out_arena, &form, "client_id", client_id, false);
-        if (stored.client_secret) |secret| try appendFormParam(out_arena, &form, "client_secret", secret, false);
-    }
+    const basic_header = try applyClientAuth(out_arena, &form, auth_method, client_id, stored.client_secret);
 
     const token = try postTokenRequest(out_arena, client, uri, form.items, basic_header, now_ms, diagnostics);
-    return .{
+    return owned.dupe(out_arena, Grant{
         .access = token.access,
-        .refresh = token.refresh orelse try out_arena.dupe(u8, refresh_token),
+        .refresh = token.refresh orelse refresh_token,
         .expires = token.expires,
-        .issuer = if (stored.issuer) |v| try out_arena.dupe(u8, v) else null,
-        .resource = if (stored.resource) |v| try out_arena.dupe(u8, v) else null,
-        .token_endpoint = try out_arena.dupe(u8, token_endpoint),
-        .client_id = try out_arena.dupe(u8, client_id),
-        .client_secret = if (stored.client_secret) |v| try out_arena.dupe(u8, v) else null,
-        .token_auth_method = try out_arena.dupe(u8, auth_method),
-        .scope = token.scope orelse if (stored.scope) |v| try out_arena.dupe(u8, v) else null,
-    };
+        .issuer = stored.issuer,
+        .resource = stored.resource,
+        .token_endpoint = token_endpoint,
+        .client_id = client_id,
+        .client_secret = stored.client_secret,
+        .token_auth_method = auth_method,
+        .scope = token.scope orelse stored.scope,
+    });
 }
 
 /// Parses a `Bearer` challenge from a `WWW-Authenticate` header value.
@@ -530,12 +512,17 @@ pub fn discoverResource(
     for (candidates[0..count]) |url| {
         const uri = std.Uri.parse(url) catch continue;
         if (!isAllowedEndpoint(uri)) continue;
-        const doc = try fetchJsonOptional(arena, client, uri, diagnostics) orelse continue;
-        if (doc != .object) continue;
-        return parseResourceMetadata(arena, doc.object, canonical, diagnostics);
+        const raw = try fetchJsonOptional(RawResourceMetadata, arena, client, uri, diagnostics) orelse continue;
+        return parseResourceMetadata(arena, raw, canonical, diagnostics);
     }
     return fail(diagnostics, "protected resource metadata not found for {s}", .{canonical});
 }
+
+const RawResourceMetadata = struct {
+    resource: ?[]const u8 = null,
+    authorization_servers: []const []const u8 = &.{},
+    scopes_supported: []const []const u8 = &.{},
+};
 
 fn isResourcePrefix(arena: Allocator, advertised: []const u8, canonical: []const u8) Allocator.Error!bool {
     const norm = canonicalResource(arena, advertised) catch return false;
@@ -549,42 +536,27 @@ fn isResourcePrefix(arena: Allocator, advertised: []const u8, canonical: []const
 
 fn parseResourceMetadata(
     arena: Allocator,
-    obj: std.json.ObjectMap,
+    raw: RawResourceMetadata,
     canonical: []const u8,
     diagnostics: *Diagnostics,
 ) Error!ResourceMetadata {
-    const resource = if (obj.get("resource")) |v| blk: {
-        if (v != .string or v.string.len == 0) {
-            return fail(diagnostics, "protected resource metadata has invalid resource", .{});
-        }
-        if (!try isResourcePrefix(arena, v.string, canonical)) {
+    const resource = if (raw.resource) |res| blk: {
+        if (res.len == 0) return fail(diagnostics, "protected resource metadata has invalid resource", .{});
+        if (!try isResourcePrefix(arena, res, canonical)) {
             return fail(diagnostics, "protected resource metadata resource does not match server URL", .{});
         }
-        break :blk try arena.dupe(u8, v.string);
+        break :blk res;
     } else canonical;
-    const servers = obj.get("authorization_servers") orelse
-        return fail(diagnostics, "protected resource metadata missing authorization_servers", .{});
-    if (servers != .array or servers.array.items.len == 0) {
+    if (raw.authorization_servers.len == 0) {
         return fail(diagnostics, "protected resource metadata has no authorization servers", .{});
     }
-    const first = servers.array.items[0];
-    if (first != .string or first.string.len == 0) {
+    const first = raw.authorization_servers[0];
+    if (first.len == 0) return fail(diagnostics, "invalid authorization server URL in metadata", .{});
+    const as_uri = std.Uri.parse(first) catch
         return fail(diagnostics, "invalid authorization server URL in metadata", .{});
-    }
-    const as_uri = std.Uri.parse(first.string) catch
-        return fail(diagnostics, "invalid authorization server URL in metadata", .{});
-    if (!isAllowedEndpoint(as_uri)) {
-        return fail(diagnostics, "authorization server must use HTTPS", .{});
-    }
-    var scopes: ?[]const u8 = null;
-    if (obj.get("scopes_supported")) |sc| if (sc == .array and sc.array.items.len > 0) {
-        scopes = try joinStringArray(arena, sc.array.items);
-    };
-    return .{
-        .resource = resource,
-        .authorization_server = try arena.dupe(u8, first.string),
-        .scopes = scopes,
-    };
+    if (!isAllowedEndpoint(as_uri)) return fail(diagnostics, "authorization server must use HTTPS", .{});
+    const scopes = if (raw.scopes_supported.len > 0) try joinNonEmpty(arena, raw.scopes_supported) else null;
+    return .{ .resource = resource, .authorization_server = first, .scopes = scopes };
 }
 
 pub fn discoverServer(
@@ -613,54 +585,57 @@ pub fn discoverServer(
 
     for (candidates[0..count]) |url| {
         const uri = std.Uri.parse(url) catch continue;
-        const doc = try fetchJsonOptional(arena, client, uri, diagnostics) orelse continue;
-        if (doc != .object) continue;
-        return parseServerMetadata(arena, doc.object, issuer_url, diagnostics);
+        const raw = try fetchJsonOptional(RawServerMetadata, arena, client, uri, diagnostics) orelse continue;
+        return parseServerMetadata(raw, issuer_url, diagnostics);
     }
     return fail(diagnostics, "authorization server metadata not found for {s}", .{issuer_url});
 }
 
+const RawServerMetadata = struct {
+    issuer: ?[]const u8 = null,
+    authorization_endpoint: ?[]const u8 = null,
+    token_endpoint: ?[]const u8 = null,
+    registration_endpoint: ?[]const u8 = null,
+    code_challenge_methods_supported: []const []const u8 = &.{},
+    authorization_response_iss_parameter_supported: bool = false,
+    token_endpoint_auth_methods_supported: ?[]const []const u8 = null,
+};
+
 fn parseServerMetadata(
-    arena: Allocator,
-    obj: std.json.ObjectMap,
+    raw: RawServerMetadata,
     expected_issuer: []const u8,
     diagnostics: *Diagnostics,
 ) Error!ServerMetadata {
-    const issuer_val = obj.get("issuer") orelse return fail(diagnostics, "AS metadata missing issuer", .{});
-    if (issuer_val != .string or !sameIssuer(issuer_val.string, expected_issuer)) {
-        return fail(diagnostics, "AS metadata issuer mismatch", .{});
-    }
-    const auth_ep = try requireEndpoint(arena, obj, "authorization_endpoint", diagnostics);
-    const token_ep = try requireEndpoint(arena, obj, "token_endpoint", diagnostics);
-    const reg_ep = try optionalEndpoint(arena, obj, "registration_endpoint", diagnostics);
+    const issuer = raw.issuer orelse return fail(diagnostics, "AS metadata missing issuer", .{});
+    if (!sameIssuer(issuer, expected_issuer)) return fail(diagnostics, "AS metadata issuer mismatch", .{});
+    const auth_ep = try validateEndpoint(
+        raw.authorization_endpoint orelse return fail(diagnostics, "AS metadata missing authorization_endpoint", .{}),
+        "authorization_endpoint",
+        diagnostics,
+    );
+    const token_ep = try validateEndpoint(
+        raw.token_endpoint orelse return fail(diagnostics, "AS metadata missing token_endpoint", .{}),
+        "token_endpoint",
+        diagnostics,
+    );
+    const reg_ep = if (raw.registration_endpoint) |ep|
+        if (ep.len > 0) try validateEndpoint(ep, "registration_endpoint", diagnostics) else null
+    else
+        null;
 
-    const methods = obj.get("code_challenge_methods_supported") orelse
-        return fail(diagnostics, "authorization server does not advertise PKCE S256", .{});
-    if (!arrayContainsString(methods, "S256")) {
+    if (!sliceContains(raw.code_challenge_methods_supported, "S256")) {
         return fail(diagnostics, "authorization server does not support PKCE S256", .{});
     }
-
-    const iss_supported = if (obj.get("authorization_response_iss_parameter_supported")) |v|
-        v == .bool and v.bool
-    else
-        false;
-    var supports_none = true;
-    var supports_post = false;
-    var supports_basic = false;
-    if (obj.get("token_endpoint_auth_methods_supported")) |auth_methods| if (auth_methods == .array) {
-        supports_none = arrayContainsString(auth_methods, "none");
-        supports_post = arrayContainsString(auth_methods, "client_secret_post");
-        supports_basic = arrayContainsString(auth_methods, "client_secret_basic");
-    };
+    const auth_methods = raw.token_endpoint_auth_methods_supported;
     return .{
-        .issuer = try arena.dupe(u8, issuer_val.string),
+        .issuer = issuer,
         .authorization_endpoint = auth_ep,
         .token_endpoint = token_ep,
         .registration_endpoint = reg_ep,
-        .iss_parameter_supported = iss_supported,
-        .supports_none_auth = supports_none,
-        .supports_post_auth = supports_post,
-        .supports_basic_auth = supports_basic,
+        .iss_parameter_supported = raw.authorization_response_iss_parameter_supported,
+        .supports_none_auth = if (auth_methods) |m| sliceContains(m, "none") else true,
+        .supports_post_auth = if (auth_methods) |m| sliceContains(m, "client_secret_post") else false,
+        .supports_basic_auth = if (auth_methods) |m| sliceContains(m, "client_secret_basic") else false,
     };
 }
 
@@ -706,29 +681,21 @@ fn resolveClient(
         .token_endpoint_auth_method = auth_method,
     }, .{});
     const uri = std.Uri.parse(reg_url) catch return fail(diagnostics, "invalid registration endpoint", .{});
-    const doc = try postJson(arena, client, uri, body, diagnostics);
-    if (doc != .object) return fail(diagnostics, "invalid dynamic registration response", .{});
-    const cid = doc.object.get("client_id") orelse
+    const raw = try postJson(RawRegistration, arena, client, uri, body, diagnostics);
+    const cid = raw.client_id orelse
         return fail(diagnostics, "dynamic registration response missing client_id", .{});
-    if (cid != .string or cid.string.len == 0) {
-        return fail(diagnostics, "dynamic registration response has invalid client_id", .{});
-    }
-    const secret = if (doc.object.get("client_secret")) |v|
-        if (v == .string and v.string.len > 0) try arena.dupe(u8, v.string) else null
-    else
-        null;
-    const effective_method = if (doc.object.get("token_endpoint_auth_method")) |v|
-        if (v == .string and v.string.len > 0) try arena.dupe(u8, v.string) else auth_method
-    else if (secret != null and std.mem.eql(u8, auth_method, "none"))
-        "client_secret_post"
-    else
-        auth_method;
-    return .{
-        .client_id = try arena.dupe(u8, cid.string),
-        .client_secret = secret,
-        .token_auth_method = effective_method,
-    };
+    if (cid.len == 0) return fail(diagnostics, "dynamic registration response has invalid client_id", .{});
+    const secret = nonEmpty(raw.client_secret);
+    const effective_method = nonEmpty(raw.token_endpoint_auth_method) orelse
+        if (secret != null and std.mem.eql(u8, auth_method, "none")) "client_secret_post" else auth_method;
+    return .{ .client_id = cid, .client_secret = secret, .token_auth_method = effective_method };
 }
+
+const RawRegistration = struct {
+    client_id: ?[]const u8 = null,
+    client_secret: ?[]const u8 = null,
+    token_endpoint_auth_method: ?[]const u8 = null,
+};
 
 fn exchangeCode(
     self: *Flow,
@@ -748,27 +715,42 @@ fn exchangeCode(
     try appendFormParam(out_arena, &form, "code_verifier", &self.code_verifier, false);
     try appendFormParam(out_arena, &form, "resource", self.resource, false);
 
-    var basic_header: ?[]const u8 = null;
-    if (std.mem.eql(u8, self.token_auth_method, "client_secret_basic")) {
-        basic_header = try buildBasicAuth(out_arena, self.client_id, self.client_secret orelse "");
-    } else {
-        try appendFormParam(out_arena, &form, "client_id", self.client_id, false);
-        if (self.client_secret) |secret| try appendFormParam(out_arena, &form, "client_secret", secret, false);
-    }
+    const basic_header = try applyClientAuth(
+        out_arena,
+        &form,
+        self.token_auth_method,
+        self.client_id,
+        self.client_secret,
+    );
 
     const token = try postTokenRequest(out_arena, self.client, uri, form.items, basic_header, now_ms, diagnostics);
-    return .{
+    return owned.dupe(out_arena, Grant{
         .access = token.access,
         .refresh = token.refresh,
         .expires = token.expires,
-        .issuer = try out_arena.dupe(u8, self.server_meta.issuer),
-        .resource = try out_arena.dupe(u8, self.resource),
-        .token_endpoint = try out_arena.dupe(u8, self.server_meta.token_endpoint),
-        .client_id = try out_arena.dupe(u8, self.client_id),
-        .client_secret = if (self.client_secret) |s| try out_arena.dupe(u8, s) else null,
-        .token_auth_method = try out_arena.dupe(u8, self.token_auth_method),
-        .scope = token.scope orelse if (self.scope) |sc| try out_arena.dupe(u8, sc) else null,
-    };
+        .issuer = self.server_meta.issuer,
+        .resource = self.resource,
+        .token_endpoint = self.server_meta.token_endpoint,
+        .client_id = self.client_id,
+        .client_secret = self.client_secret,
+        .token_auth_method = self.token_auth_method,
+        .scope = token.scope orelse self.scope,
+    });
+}
+
+fn applyClientAuth(
+    arena: Allocator,
+    form: *std.ArrayList(u8),
+    auth_method: []const u8,
+    client_id: []const u8,
+    client_secret: ?[]const u8,
+) Allocator.Error!?[]const u8 {
+    if (std.mem.eql(u8, auth_method, "client_secret_basic")) {
+        return try buildBasicAuth(arena, client_id, client_secret orelse "");
+    }
+    try appendFormParam(arena, form, "client_id", client_id, false);
+    if (client_secret) |secret| try appendFormParam(arena, form, "client_secret", secret, false);
+    return null;
 }
 
 const TokenResult = struct {
@@ -847,24 +829,28 @@ fn postTokenRequest(
         }
         return error.OAuth;
     }
-    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena, resp.body, .{}) catch |err| switch (err) {
+    const RawToken = struct {
+        access_token: ?[]const u8 = null,
+        token_type: ?[]const u8 = null,
+        refresh_token: ?[]const u8 = null,
+        expires_in: ?std.json.Value = null,
+        scope: ?[]const u8 = null,
+    };
+    const raw = std.json.parseFromSliceLeaky(RawToken, arena, resp.body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return fail(diagnostics, "token response is not valid JSON", .{}),
     };
-    if (doc != .object) return fail(diagnostics, "token response is not a JSON object", .{});
-    const access = doc.object.get("access_token") orelse
-        return fail(diagnostics, "token response missing access_token", .{});
-    if (access != .string or access.string.len == 0 or !config.isValue(access.string)) {
+    const access = raw.access_token orelse return fail(diagnostics, "token response missing access_token", .{});
+    if (access.len == 0 or !config.isValue(access)) {
         return fail(diagnostics, "token response has invalid access_token", .{});
     }
-    if (doc.object.get("token_type")) |tt| if (tt == .string and !std.ascii.eqlIgnoreCase(tt.string, "bearer")) {
-        return fail(diagnostics, "unsupported token_type: {s}", .{tt.string});
+    if (raw.token_type) |tt| if (!std.ascii.eqlIgnoreCase(tt, "bearer")) {
+        return fail(diagnostics, "unsupported token_type: {s}", .{tt});
     };
-    const refresh_tok = if (doc.object.get("refresh_token")) |v|
-        if (v == .string and v.string.len > 0) try arena.dupe(u8, v.string) else null
-    else
-        null;
-    const expires: ?i64 = if (doc.object.get("expires_in")) |v| switch (v) {
+    const expires: ?i64 = if (raw.expires_in) |v| switch (v) {
         .integer => |secs| if (secs > 0) now_ms +| (secs *| 1000) else now_ms,
         .float => |secs| blk: {
             if (!std.math.isFinite(secs)) break :blk null;
@@ -875,24 +861,21 @@ fn postTokenRequest(
         },
         else => null,
     } else null;
-    const scope = if (doc.object.get("scope")) |v|
-        if (v == .string and v.string.len > 0) try arena.dupe(u8, v.string) else null
-    else
-        null;
     return .{
-        .access = try arena.dupe(u8, access.string),
-        .refresh = refresh_tok,
+        .access = access,
+        .refresh = nonEmpty(raw.refresh_token),
         .expires = expires,
-        .scope = scope,
+        .scope = nonEmpty(raw.scope),
     };
 }
 
 fn fetchJsonOptional(
+    comptime T: type,
     arena: Allocator,
     client: *http_client.Client,
     uri: std.Uri,
     diagnostics: *Diagnostics,
-) Error!?std.json.Value {
+) Error!?T {
     const resp = try sendHttp(
         arena,
         client,
@@ -904,19 +887,23 @@ fn fetchJsonOptional(
         diagnostics,
     );
     if (resp.status.class() != .success) return null;
-    return std.json.parseFromSliceLeaky(std.json.Value, arena, resp.body, .{}) catch |err| switch (err) {
+    return std.json.parseFromSliceLeaky(T, arena, resp.body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => null,
     };
 }
 
 fn postJson(
+    comptime T: type,
     arena: Allocator,
     client: *http_client.Client,
     uri: std.Uri,
     body: []const u8,
     diagnostics: *Diagnostics,
-) Error!std.json.Value {
+) Error!T {
     const resp = try sendHttp(
         arena,
         client,
@@ -934,7 +921,10 @@ fn postJson(
         const msg = extractOAuthError(arena, resp.body) orelse std.mem.trim(u8, resp.body, &std.ascii.whitespace);
         return fail(diagnostics, "registration HTTP {d}: {s}", .{ @backingInt(resp.status), msg });
     }
-    return std.json.parseFromSliceLeaky(std.json.Value, arena, resp.body, .{}) catch |err| switch (err) {
+    return std.json.parseFromSliceLeaky(T, arena, resp.body, .{
+        .ignore_unknown_fields = true,
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return fail(diagnostics, "registration response is not valid JSON", .{}),
     };
@@ -1103,60 +1093,43 @@ fn sameIssuer(a: []const u8, b: []const u8) bool {
     return std.mem.eql(u8, std.mem.trimEnd(u8, a, "/"), std.mem.trimEnd(u8, b, "/"));
 }
 
-fn requireEndpoint(
-    arena: Allocator,
-    obj: std.json.ObjectMap,
-    name: []const u8,
-    diagnostics: *Diagnostics,
-) Error![]const u8 {
-    const val = obj.get(name) orelse return fail(diagnostics, "AS metadata missing {s}", .{name});
-    if (val != .string or val.string.len == 0) return fail(diagnostics, "AS metadata has invalid {s}", .{name});
-    const uri = std.Uri.parse(val.string) catch return fail(diagnostics, "AS metadata has invalid {s}", .{name});
-    if (!isAllowedEndpoint(uri)) return fail(diagnostics, "{s} must use HTTPS", .{name});
-    return try arena.dupe(u8, val.string);
+fn nonEmpty(value: ?[]const u8) ?[]const u8 {
+    const s = value orelse return null;
+    return if (s.len > 0) s else null;
 }
 
-fn optionalEndpoint(
-    arena: Allocator,
-    obj: std.json.ObjectMap,
-    name: []const u8,
-    diagnostics: *Diagnostics,
-) Error!?[]const u8 {
-    const val = obj.get(name) orelse return null;
-    if (val == .null) return null;
-    if (val != .string or val.string.len == 0) return null;
-    const uri = std.Uri.parse(val.string) catch return fail(diagnostics, "AS metadata has invalid {s}", .{name});
+fn validateEndpoint(value: []const u8, name: []const u8, diagnostics: *Diagnostics) Error![]const u8 {
+    if (value.len == 0) return fail(diagnostics, "AS metadata has invalid {s}", .{name});
+    const uri = std.Uri.parse(value) catch return fail(diagnostics, "AS metadata has invalid {s}", .{name});
     if (!isAllowedEndpoint(uri)) return fail(diagnostics, "{s} must use HTTPS", .{name});
-    return try arena.dupe(u8, val.string);
+    return value;
 }
 
-fn arrayContainsString(val: std.json.Value, target: []const u8) bool {
-    if (val != .array) return false;
-    for (val.array.items) |item| {
-        if (item == .string and std.mem.eql(u8, item.string, target)) return true;
-    }
+fn sliceContains(items: []const []const u8, target: []const u8) bool {
+    for (items) |item| if (std.mem.eql(u8, item, target)) return true;
     return false;
 }
 
-fn joinStringArray(arena: Allocator, items: []const std.json.Value) Allocator.Error!?[]const u8 {
+fn joinNonEmpty(arena: Allocator, items: []const []const u8) Allocator.Error!?[]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (items) |item| {
-        if (item != .string or item.string.len == 0) continue;
+        if (item.len == 0) continue;
         if (out.items.len > 0) try out.append(arena, ' ');
-        try out.appendSlice(arena, item.string);
+        try out.appendSlice(arena, item);
     }
-    if (out.items.len == 0) return null;
-    return out.items;
+    return if (out.items.len > 0) out.items else null;
 }
 
 fn extractOAuthError(arena: Allocator, body: []const u8) ?[]const u8 {
-    const doc = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return null;
-    if (doc != .object) return null;
-    const code = if (doc.object.get("error")) |v| if (v == .string) v.string else "" else "";
-    const desc = if (doc.object.get("error_description")) |v| if (v == .string) v.string else "" else "";
-    if (code.len > 0 and desc.len > 0) return arena.print("{s}: {s}", .{ code, desc }) catch null;
-    if (desc.len > 0) return desc;
-    if (code.len > 0) return code;
+    const ErrBody = struct { @"error": []const u8 = "", error_description: []const u8 = "" };
+    const parsed = std.json.parseFromSliceLeaky(ErrBody, arena, body, .{
+        .ignore_unknown_fields = true,
+    }) catch return null;
+    if (parsed.@"error".len > 0 and parsed.error_description.len > 0) {
+        return arena.print("{s}: {s}", .{ parsed.@"error", parsed.error_description }) catch null;
+    }
+    if (parsed.error_description.len > 0) return parsed.error_description;
+    if (parsed.@"error".len > 0) return parsed.@"error";
     return null;
 }
 
