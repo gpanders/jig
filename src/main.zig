@@ -3260,6 +3260,7 @@ test {
     _ = @import("session_dirs.zig");
     _ = @import("session_list.zig");
     _ = @import("web.zig");
+    _ = @import("web/Bridge.zig");
     _ = @import("providers/http.zig");
     _ = @import("providers/fake.zig");
     _ = @import("testing.zig");

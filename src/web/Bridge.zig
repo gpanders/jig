@@ -39,6 +39,7 @@ pub const Client = struct {
     write_lock: Io.Mutex = .init,
     queue_lock: Io.Mutex = .init,
     queue_ready: Io.Event = .unset,
+    queue_room: Io.Event = .unset,
     queue: std.ArrayList(Event) = .empty,
     queue_head: usize = 0,
     queue_closed: bool = false,
@@ -46,6 +47,7 @@ pub const Client = struct {
     disconnect_started: std.atomic.Value(bool) = .init(false),
     refs: std.atomic.Value(u32) = .init(1),
     reader_task: ?Io.Future(void) = null,
+    queue_limit: usize = max_queued_events,
 
     pub fn tokenSlice(self: *const Client) []const u8 {
         return &self.token;
@@ -70,7 +72,8 @@ pub const Client = struct {
     pub fn push(self: *Client, ev: Event) void {
         self.queue_lock.lockUncancelable(self.io);
         defer self.queue_lock.unlock(self.io);
-        if (self.queue_closed or self.queue.items.len - self.queue_head >= max_queued_events) {
+        const full = self.queue.items.len - self.queue_head >= self.queue_limit;
+        if (self.queue_closed or (full and ev == .message)) {
             ev.deinit(self.gpa);
             return;
         }
@@ -86,6 +89,27 @@ pub const Client = struct {
         defer self.queue_lock.unlock(self.io);
         self.queue_closed = true;
         self.queue_ready.set(self.io);
+        self.queue_room.set(self.io);
+    }
+
+    /// Waits until the queue has room for a message, so that a browser that
+    /// reads slowly slows the reads from the core instead of losing messages.
+    /// Returns false when the queue closed.
+    fn awaitRoom(self: *Client) bool {
+        while (true) {
+            self.queue_lock.lockUncancelable(self.io);
+            if (self.queue_closed) {
+                self.queue_lock.unlock(self.io);
+                return false;
+            }
+            if (self.queue.items.len - self.queue_head < self.queue_limit) {
+                self.queue_lock.unlock(self.io);
+                return true;
+            }
+            self.queue_room.reset();
+            self.queue_lock.unlock(self.io);
+            self.queue_room.wait(self.io) catch return false;
+        }
     }
 
     pub const PopResult = union(enum) {
@@ -101,6 +125,7 @@ pub const Client = struct {
             if (self.queue_head < self.queue.items.len) {
                 const ev = self.queue.items[self.queue_head];
                 self.queue_head += 1;
+                self.queue_room.set(self.io);
                 if (self.queue_head == self.queue.items.len) {
                     self.queue.clearRetainingCapacity();
                     self.queue_head = 0;
@@ -158,6 +183,7 @@ pub const Client = struct {
             _ = reader.interface.takeByte() catch break;
             const trimmed = std.mem.trimEnd(u8, line.written(), "\r");
             if (trimmed.len == 0) continue;
+            if (!self.awaitRoom()) break;
             const copy = self.gpa.dupe(u8, trimmed) catch continue;
             self.push(.{ .message = copy });
         }
@@ -344,4 +370,48 @@ fn snapshotClients(self: *Bridge) []*Client {
 fn releaseSnapshot(self: *Bridge, snapshot: []*Client) void {
     for (snapshot) |client| client.release();
     if (snapshot.len > 0) self.gpa.free(snapshot);
+}
+
+const testing = std.testing;
+
+test "a browser that reads slowly gets every message from the core" {
+    const io = testing.io;
+    var bridge: Bridge = undefined;
+    bridge.init(testing.allocator, io, "");
+    defer bridge.deinit();
+    bridge.stopping.store(true, .release);
+    const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const client = try testing.allocator.create(Client);
+    client.* = .{
+        .gpa = testing.allocator,
+        .io = io,
+        .bridge = &bridge,
+        .token = @splat('0'),
+        .fd = fds[0],
+        .target = .{ .live = "" },
+        .live_path = null,
+        .runtime_parent = "",
+        .queue_limit = 4,
+    };
+    defer client.release();
+    var reader = try io.concurrent(Client.readLoop, .{client});
+    defer reader.cancel(io);
+
+    const count = 64;
+    {
+        const core: Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+        defer core.close(io);
+        var buffer: [256]u8 = undefined;
+        var writer = core.writerStreaming(io, &buffer);
+        for (0..count) |index| try writer.interface.print("{d}\n", .{index});
+        try writer.interface.flush();
+    }
+    var expected: [8]u8 = undefined;
+    for (0..count) |index| switch (client.popTimeout(10_000)) {
+        .event => |event| {
+            defer event.deinit(testing.allocator);
+            try testing.expectEqualStrings(try std.mem.print(&expected, "{d}", .{index}), event.message);
+        },
+        .timeout, .closed => return error.TestUnexpectedResult,
+    };
 }
