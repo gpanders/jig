@@ -8037,7 +8037,7 @@ test "a prompt to an ended child agent runs it with its history and its parent g
             .prompt = "go",
         },
         .{ .text = &.{"started"}, .prompt = "go" },
-        .{ .text = &.{"first"}, .prompt = "p" },
+        .{ .text = &.{"first"}, .hold = true, .prompt = "p" },
         .{ .text = &.{"noted"}, .prompt = "go" },
         .{ .text = &.{"second"}, .prompt = "p" },
         .{ .text = &.{"done"}, .prompt = "go" },
@@ -8046,6 +8046,8 @@ test "a prompt to an ended child agent runs it with its history and its parent g
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
+    try harness.log.waitForRunEnds(1);
+    harness.script.release();
     try harness.log.waitForRunEnds(2);
 
     const id = try arena.print("{s}/1", .{harness.core.id});
