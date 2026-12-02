@@ -256,7 +256,10 @@
   #queue { display: flex; flex-direction: column; gap: 6px; }
   #queue .queued { opacity: .55; }
   .queue-actions { align-self: flex-end; display: flex; gap: 4px; align-items: center; }
-  .queue-actions button { font-size: 12px; padding: 1px 8px; color: var(--muted); }
+  .queue-actions .link {
+    border: 0; padding: 2px 4px; font-size: 12px; color: var(--muted);
+  }
+  .queue-actions .link:hover { background: transparent; color: var(--fg); text-decoration: underline; }
   .queue-actions .icon-button svg, #compact svg { width: 15px; height: 15px; }
   .dialog {
     border: 1px solid var(--accent); border-radius: 10px; padding: 10px 12px;

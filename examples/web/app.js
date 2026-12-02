@@ -894,7 +894,7 @@ function renderQueue() {
     row.append(recall);
   }
   if (queued.length > 0 && available.has("send_now")) {
-    const now = el("button", "", "Send now");
+    const now = el("button", "link", "Send now");
     now.title = "Interrupt the current turn and send the queued prompts (Alt+Enter)";
     now.onclick = () => request("run_action", { agent: viewed(), name: "send_now" });
     row.append(now);
