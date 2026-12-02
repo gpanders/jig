@@ -2215,7 +2215,7 @@ test "lua tool stops a script waiting on a slow tool call when Esc aborts or tim
     const timed_registry = timed_builder.registry();
     var timed_ctx = dir.context();
     timed_ctx.tools = .{ .registry = &timed_registry };
-    timed_ctx.lua.timeout = 0.03;
+    timed_ctx.lua.timeout = 0.25;
 
     const timed = timed_registry.call(timed_ctx, dir.arena(), "lua", args);
     try testing.expect(timed.is_error);

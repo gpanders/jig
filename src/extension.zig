@@ -9105,7 +9105,7 @@ test "tool_call hook returning a dialog awaits and applies its answer" {
     var waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
     // The hook released the VM while it waits, so a deliver can enter it.
     for (0..2000) |_| {
-        if (fake.opened.items.len > 0) break;
+        if (fake.openedCount() > 0) break;
         try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
     }
     deliver(&t, .{ .id = 1, .answer = .cancel });
@@ -9115,7 +9115,7 @@ test "tool_call hook returning a dialog awaits and applies its answer" {
 
     var second = try testing.io.concurrent(Check.run, .{ &t, &answer });
     for (0..2000) |_| {
-        if (fake.opened.items.len > 1) break;
+        if (fake.openedCount() > 1) break;
         try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
     }
     deliver(&t, .{ .id = 2, .answer = .{ .confirm = true } });
@@ -9184,10 +9184,10 @@ test "a dialog that a tool_call hook waits for blocks the call once unless it ga
         var answer: tools.Result = .{ .text = "unset", .is_error = false };
         var waiting = try testing.io.concurrent(Check.run, .{ &t, case.args, &answer });
         for (0..2000) |_| {
-            if (fake.opened.items.len >= opened) break;
+            if (fake.openedCount() >= opened) break;
             try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
         }
-        try testing.expectEqual(opened, fake.opened.items.len);
+        try testing.expectEqual(opened, fake.openedCount());
         if (case.event) |event| deliver(&t, event) else try t.loadClean("pending:close()");
         // A late cancel, as when the UI detaches, finds nothing to answer.
         deliver(&t, .{ .id = @intCast(opened), .answer = .cancel });
@@ -9227,10 +9227,10 @@ test "only a stop of the calling agent ends the wait of a tool_call hook for its
         var answer: tools.Result = .{ .text = "unset", .is_error = false };
         var waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
         for (0..2000) |_| {
-            if (fake.opened.items.len == opened) break;
+            if (fake.openedCount() == opened) break;
             try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
         }
-        try testing.expectEqual(opened, fake.opened.items.len);
+        try testing.expectEqual(opened, fake.openedCount());
         root.set(testing.io);
         if (stops) t.dir.abort.set(testing.io) else deliver(&t, .{
             .id = @intCast(opened),

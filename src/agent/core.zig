@@ -8864,6 +8864,7 @@ test "follow-up refuses running or unknown child agents and job stop ends a runn
     options.session_dir = tmp.dir;
     options.jobs = &jobs;
 
+    var allow_step2: std.Io.Event = .unset;
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         // 0: root starts child agent 1
@@ -8882,6 +8883,7 @@ test "follow-up refuses running or unknown child agents and job stop ends a runn
                 toolCall("s1", "job", "{\"action\":\"stop\",\"id\":1}"),
             },
             .finish = .tool_calls,
+            .gate = &allow_step2,
             .prompt = "go",
         },
         // 3: root finishes run 1
@@ -8893,7 +8895,10 @@ test "follow-up refuses running or unknown child agents and job stop ends a runn
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
+    try harness.script.waitForCount(3);
+    allow_step2.set(testing.io);
     try harness.script.waitForCount(4);
+    try harness.log.waitForRunEnds(1);
     harness.script.release();
     try harness.script.waitForCount(5);
     try harness.log.waitForRunEnds(2);
