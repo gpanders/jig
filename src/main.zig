@@ -1157,6 +1157,7 @@ pub fn main(init: std.process.Init) !void {
 
     const journal = try gpa.create(Journal);
     var earlier: ?Journal.Loaded = null;
+    defer if (earlier) |loaded_session| loaded_session.deinit(gpa);
     var new_id: [Journal.id_len]u8 = undefined;
     var session_id: []const u8 = "";
     var session_dir: ?std.Io.Dir = null;
@@ -1259,13 +1260,10 @@ pub fn main(init: std.process.Init) !void {
                     },
                 );
             }
-            gpa.free(selection.model);
         }
         if (earlier_session.cwd) |path| {
-            defer gpa.free(path);
             root_cwd = try arena.dupe(u8, path);
         }
-        gpa.free(earlier_session.id);
     }
     name = flags.model orelse name;
     level = flags.level orelse level;
@@ -1431,10 +1429,7 @@ pub fn main(init: std.process.Init) !void {
         .session_id = session_id,
         .places = session_env.builder(),
         .journal = journal,
-        .title = if (earlier) |earlier_session| earlier_session.title orelse "" else "",
-        .history = if (earlier) |earlier_session| earlier_session.history else .empty,
-        .used = if (earlier) |earlier_session| earlier_session.used else .{},
-        .last_request = if (earlier) |earlier_session| earlier_session.last_request else null,
+        .earlier = &earlier,
         .root_cwd = root_cwd,
         .compaction = settings.compaction,
         .limits = settings.limits,
@@ -2070,12 +2065,9 @@ const CoreSetup = struct {
     /// Inputs used to assemble the `jig` system prompt section.
     prompt: *const system_prompt.Source,
     session_id: []const u8,
-    title: []const u8 = "",
     places: ?Place.Builder = null,
     journal: ?*Journal,
-    history: Journal.History.Slice,
-    used: models.Used,
-    last_request: ?Journal.Request,
+    earlier: *?Journal.Loaded,
     /// The root agent's last directory in the session that it resumes.
     root_cwd: ?[]const u8 = null,
     compaction: compaction.Settings = .{},
@@ -2113,14 +2105,14 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .level = options.level,
         .cwd = options.cwd,
         .session_id = options.session_id,
-        .title = options.title,
+        .title = if (options.earlier.*) |loaded_session| loaded_session.title orelse "" else "",
         .places = options.places,
         .journal = options.journal,
         .session_dir = options.session_dir,
         .spill = options.spill,
-        .history = options.history,
-        .used = options.used,
-        .last_request = options.last_request,
+        .history = if (options.earlier.*) |loaded_session| loaded_session.history else .empty,
+        .used = if (options.earlier.*) |loaded_session| loaded_session.used else .{},
+        .last_request = if (options.earlier.*) |loaded_session| loaded_session.last_request else null,
         .restart = options.replacer.hook(),
         .problems = options.problems,
         .events = options.events,
@@ -2131,6 +2123,11 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
         .lua = options.lua,
         .ends_alone = options.stdio,
     });
+    if (options.earlier.*) |*loaded_session| {
+        loaded_session.history = .empty;
+        loaded_session.deinit(init.gpa);
+        options.earlier.* = null;
+    }
     defer core.deinit();
     if (options.root_cwd) |cwd| core.root.restoreCwd(cwd) catch |err| {
         const text = try init.arena.allocator().print(

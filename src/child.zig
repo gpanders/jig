@@ -1076,6 +1076,52 @@ test "the built jig ends when the client hangs up" {
     try testing.expectEqualStrings("", try ending.wait());
 }
 
+test "resuming a saved session with title and usage exits with no allocator leaks" {
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const environ = try tmp.env(arena);
+    const exe = try builtJig();
+    defer testing.allocator.free(exe);
+
+    const sessions_root = try session_dirs.root(arena, &environ);
+    const sdir = try session_dirs.openDir(testing.io, sessions_root, tmp.path());
+    defer sdir.close(testing.io);
+    const sid = "20261202T180000-01234567";
+    var journal: Journal = undefined;
+    try journal.create(testing.io, sdir, sid, tmp.path());
+    _ = try journal.user("hello", 0);
+    _ = try journal.assistant("fake/fake", .{ .text = "hi", .tool_calls = &.{} }, &.{}, 0);
+    try journal.usage("fake/fake", .{ .input = 10, .output = 5 });
+    try journal.selection("fake/fake", .medium);
+    try journal.setTitle("Resumed session title for leak test");
+    journal.close();
+
+    var messages: Messages = .{ .skip = helpers.isState };
+    defer messages.deinit();
+    var ending: Ending = .{};
+    defer ending.deinit();
+
+    const child = try Child.start(
+        testing.allocator,
+        testing.io,
+        &.{ exe, "serve", "--stdio", "--no-init", "--session", sid, "--model", "fake" },
+        .{ .dir = tmp.dir },
+        &environ,
+        null,
+        messages.sink(),
+        ending.sink(),
+    );
+    defer child.stop();
+    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    _ = try rootId(&messages);
+    child.hangUp();
+
+    try testing.expectEqualStrings("", try ending.wait());
+}
+
 test "adopted core answers requests and stop reaps its PID" {
     var tmp = try helpers.TempDir.init();
     defer tmp.cleanup();

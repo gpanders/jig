@@ -1,8 +1,9 @@
 //! Runtime-filtered structured `std.log` sink.
 //!
 //! Writes single-line UTC-timestamped entries to standard error, which
-//! `jig serve --log-file` redirects to the core log file. Starts disabled so
-//! CLI commands, the TUI, and unit tests stay silent unless enabled.
+//! `jig serve --log-file` redirects to the core log file. Starts at `.err`
+//! so errors and allocator leak reports are never silently dropped unless
+//! `JIG_LOG=off` is set.
 
 const std = @import("std");
 
@@ -32,18 +33,18 @@ pub const Level = enum(u8) {
     }
 };
 
-var current_level: std.atomic.Value(u8) = .init(@intFromEnum(Level.off));
+var current_level: std.atomic.Value(u8) = .init(@backingInt(Level.err));
 
 pub fn setLevel(level: Level) void {
-    current_level.store(@intFromEnum(level), .release);
+    current_level.store(@backingInt(level), .release);
 }
 
 pub fn getLevel() Level {
-    return @enumFromInt(current_level.load(.acquire));
+    return @fromBackingInt(@intCast(current_level.load(.acquire)));
 }
 
 pub fn enabled(level: std.log.Level) bool {
-    return @intFromEnum(Level.fromStd(level)) <= current_level.load(.acquire);
+    return @backingInt(Level.fromStd(level)) <= current_level.load(.acquire);
 }
 
 /// Returns a scoped logger that checks the runtime log level before forwarding
@@ -74,7 +75,7 @@ pub fn Scoped(comptime scope: @EnumLiteral()) type {
 }
 
 /// Sets the core log level from `JIG_LOG` when valid. Otherwise uses `.info`
-/// with a log file and `.off` without one.
+/// with a log file and `.err` without one.
 pub fn configureCore(environ: *const std.process.Environ.Map, has_log_file: bool) void {
     if (environ.get("JIG_LOG")) |raw| {
         if (Level.parse(std.mem.trim(u8, raw, &std.ascii.whitespace))) |parsed| {
@@ -82,7 +83,7 @@ pub fn configureCore(environ: *const std.process.Environ.Map, has_log_file: bool
             return;
         }
     }
-    setLevel(if (has_log_file) .info else .off);
+    setLevel(if (has_log_file) .info else .err);
 }
 
 pub fn write(
@@ -195,8 +196,9 @@ test "configureCore chooses level from JIG_LOG and log file presence" {
     defer env.deinit();
 
     configureCore(&env, false);
-    try testing.expectEqual(Level.off, getLevel());
-    try testing.expect(!enabled(.err));
+    try testing.expectEqual(Level.err, getLevel());
+    try testing.expect(enabled(.err));
+    try testing.expect(!enabled(.warn));
 
     configureCore(&env, true);
     try testing.expectEqual(Level.info, getLevel());
