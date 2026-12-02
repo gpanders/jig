@@ -237,6 +237,9 @@ pub const Core = struct {
         catalog: CatalogState,
         /// `trigger` asks for an action by name. The loop owns the name.
         trigger: []const u8,
+        /// `compactAgent` asks to compact `agent`'s tree with optional `instructions`.
+        /// The loop owns both strings.
+        compact: struct { agent: []const u8, instructions: []const u8 },
         /// The loop owns the dialog.
         dialog_open: struct { dialog: dialogs.Dialog, handler: DialogHandler },
         dialog_close: u32,
@@ -1456,6 +1459,10 @@ pub const Core = struct {
             .job_output => |out| out.deinit(self.gpa),
             .wake => |given| given.deinit(self.gpa),
             .trigger => |text| self.gpa.free(text),
+            .compact => |req| {
+                self.gpa.free(req.agent);
+                self.gpa.free(req.instructions);
+            },
             .activity => |set| {
                 self.gpa.free(set.agent);
                 self.gpa.free(set.text);
@@ -1563,6 +1570,31 @@ pub const Core = struct {
         }
         const copy = self.gpa.dupe(u8, name) catch return false;
         self.events.putUncancelable(self.io, .{ .trigger = copy }) catch unreachable;
+        return true;
+    }
+
+    /// Schedules a compaction of the root of `agent`'s tree with optional
+    /// `instructions`. Returns false when the core is not running, `agent` is
+    /// unknown, or compaction cannot run right now (busy or no usable model).
+    pub fn compactAgent(self: *Core, agent: []const u8, instructions: []const u8) bool {
+        if (!self.loop_running.load(.acquire)) return false;
+        {
+            self.status_lock.lockUncancelable(self.io);
+            defer self.status_lock.unlock(self.io);
+            if (self.sessionWith(agent) == null) return false;
+            for (self.available) |action| {
+                if (std.mem.eql(u8, action.name, actions.compact.name)) break;
+            } else return false;
+        }
+        const owned_agent = self.gpa.dupe(u8, agent) catch return false;
+        const owned_instructions = self.gpa.dupe(u8, instructions) catch {
+            self.gpa.free(owned_agent);
+            return false;
+        };
+        self.events.putUncancelable(self.io, .{ .compact = .{
+            .agent = owned_agent,
+            .instructions = owned_instructions,
+        } }) catch unreachable;
         return true;
     }
 

@@ -1182,6 +1182,15 @@ pub fn main(core: *Core, root: *Session) void {
                 defer core.gpa.free(name);
                 _ = self.runNamedAction(self.rootAgent(), name, "");
             },
+            .compact => |req| {
+                defer {
+                    core.gpa.free(req.agent);
+                    core.gpa.free(req.instructions);
+                }
+                const target = self.rootAgent();
+                if (target.isActive() or target.session == null or self.stopping or self.selection().isNone()) continue;
+                _ = self.startCompactWith(target, req.instructions);
+            },
             .dialog_open => |open| self.openDialog(open.dialog, open.handler),
             .dialog_close => |id| if (self.open_dialogs.index(id)) |index| {
                 const before = self.open_dialogs.blocked();
@@ -3137,8 +3146,6 @@ fn clock(self: *const Loop) i64 {
 }
 
 fn startCompact(self: *Loop, agent: *Node, args_json: []const u8) bool {
-    assert(!agent.isActive());
-    assert(agent.session.?.run_context == null);
     const core = self.core;
     const Args = struct { instructions: []const u8 = "" };
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
@@ -3149,7 +3156,14 @@ fn startCompact(self: *Loop, agent: *Node, args_json: []const u8) bool {
         args_json,
         .{ .ignore_unknown_fields = true },
     ) catch .{};
-    const instructions = core.gpa.dupe(u8, args.instructions) catch return false;
+    return self.startCompactWith(agent, args.instructions);
+}
+
+fn startCompactWith(self: *Loop, agent: *Node, instructions_in: []const u8) bool {
+    assert(!agent.isActive());
+    assert(agent.session.?.run_context == null);
+    const core = self.core;
+    const instructions = core.gpa.dupe(u8, instructions_in) catch return false;
     agent.abort.reset();
     agent.session.?.run_context = .{
         .waited = null,

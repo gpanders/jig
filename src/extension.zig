@@ -324,6 +324,7 @@ pub const Host = struct {
         ) HistoryError!?[]const Journal.Snapshot = null,
         list_actions: ?*const fn (ctx: *anyopaque, arena: Allocator) Allocator.Error![]const ui_status.Hint = null,
         trigger_action: ?*const fn (ctx: *anyopaque, name: []const u8) bool = null,
+        compact: ?*const fn (ctx: *anyopaque, agent: []const u8, instructions: []const u8) bool = null,
         interrupt: ?*const fn (ctx: *anyopaque, agent: []const u8, cause: *const Core.InterruptCause) bool = null,
         open_dialog: ?*const fn (
             ctx: *anyopaque,
@@ -374,6 +375,7 @@ pub const Host = struct {
                 .read_history = readHistory,
                 .list_actions = listActions,
                 .trigger_action = runTriggerAction,
+                .compact = runCompact,
                 .interrupt = runInterrupt,
                 .open_dialog = runOpenDialog,
                 .close_dialog = closeDialog,
@@ -436,6 +438,10 @@ pub const Host = struct {
 
         fn runTriggerAction(ctx: *anyopaque, name: []const u8) bool {
             return coreOf(ctx).trigger(name);
+        }
+
+        fn runCompact(ctx: *anyopaque, agent: []const u8, instructions: []const u8) bool {
+            return coreOf(ctx).compactAgent(agent, instructions);
         }
 
         fn runInterrupt(ctx: *anyopaque, agent: []const u8, cause: *const Core.InterruptCause) bool {
@@ -2707,6 +2713,15 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     c.lua_setfield(state, -2, "usage");
 
     c.lua_pushlightuserdata(state, @constCast(host));
+    if (run.agent != null) {
+        lua.pushString(state, agent_id);
+    } else {
+        c.lua_pushnil(state);
+    }
+    c.lua_pushcclosure(state, ctxCompact, 2);
+    c.lua_setfield(state, -2, "compact");
+
+    c.lua_pushlightuserdata(state, @constCast(host));
     lua.pushString(state, agent_id);
     c.lua_pushcclosure(state, ctxInterrupt, 2);
     c.lua_setfield(state, -2, "interrupt");
@@ -2738,6 +2753,45 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     if (now.reasons) {
         setString(state, "thinking", @tagName(now.level));
     }
+}
+
+/// `ctx.compact(options?)`: queues a compaction of this agent's tree.
+fn ctxCompact(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host: *Host = @ptrCast(@alignCast(c.lua_touserdata(state, c.lua_upvalueindex(1))));
+    const instructions: []const u8 = switch (c.lua_type(state, 1)) {
+        c.LUA_TNIL, c.LUA_TNONE => "",
+        c.LUA_TTABLE => parseCompactInstructions(state, host.jobArena()),
+        else => lua.raise(state, "ctx.compact: options must be a table or nil", .{}),
+    };
+    const agent = lua.string(state, c.lua_upvalueindex(2)) orelse {
+        c.lua_pushboolean(state, 0);
+        return 1;
+    };
+    const compact = host.core.compact orelse {
+        c.lua_pushboolean(state, 0);
+        return 1;
+    };
+    const ok = compact(host.core.ctx, agent, instructions);
+    c.lua_pushboolean(state, if (ok) 1 else 0);
+    return 1;
+}
+
+fn parseCompactInstructions(state: State, arena: Allocator) []const u8 {
+    var instructions: []const u8 = "";
+    c.lua_pushnil(state);
+    while (c.lua_next(state, 1) != 0) {
+        defer c.lua_settop(state, -2);
+        const key = lua.string(state, -2) orelse lua.raise(state, "ctx.compact: option key must be a string", .{});
+        if (!std.mem.eql(u8, key, "instructions")) {
+            lua.raise(state, "ctx.compact: unknown option {s}", .{key});
+        }
+        if (c.lua_type(state, -1) != c.LUA_TSTRING) {
+            lua.raise(state, "ctx.compact: instructions must be a string", .{});
+        }
+        instructions = readUtf8Text(state, arena, -1);
+    }
+    return instructions;
 }
 
 /// `ctx.interrupt(options?)`: stops or redirects this context's agent.
@@ -11650,4 +11704,160 @@ test "ctx.usage returns usage for the agent's tree and nil outside an agent" {
         \\assert(got["tree-b"].input == 500 and got["tree-b"].context.tokens == 4000)
         \\assert(got["gone"] == nil)
     );
+}
+
+test "ctx.compact validates options, returns false without an agent, and forwards instructions" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    const Capture = struct {
+        calls: usize = 0,
+        last_agent: [32]u8 = undefined,
+        last_agent_len: usize = 0,
+        last_instructions: [64]u8 = undefined,
+        last_instructions_len: usize = 0,
+        allow: bool = true,
+        def: agents.Definition = .{ .name = "default", .description = "root" },
+
+        const Self = @This();
+
+        fn compact(ctx: *anyopaque, agent: []const u8, instructions: []const u8) bool {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            const an = @min(agent.len, self.last_agent.len);
+            @memcpy(self.last_agent[0..an], agent[0..an]);
+            self.last_agent_len = an;
+            const in = @min(instructions.len, self.last_instructions.len);
+            @memcpy(self.last_instructions[0..in], instructions[0..in]);
+            self.last_instructions_len = in;
+            return self.allow;
+        }
+    };
+    var cap: Capture = .{};
+    t.host.core = .{ .ctx = &cap, .compact = Capture.compact };
+
+    try t.loadClean(
+        \\ui_ok = "unset"
+        \\res_default = nil
+        \\res_custom = nil
+        \\res_busy = nil
+        \\jig.on("ui_attach", function(ctx)
+        \\  ui_ok = ctx.compact()
+        \\end)
+        \\jig.on("run_end", function(ctx)
+        \\  assert(not pcall(ctx.compact, "bad"))
+        \\  assert(not pcall(ctx.compact, { instructions = 123 }))
+        \\  assert(not pcall(ctx.compact, { unknown = true }))
+        \\  if res_default == nil then
+        \\    res_default = ctx.compact()
+        \\  elseif res_custom == nil then
+        \\    res_custom = ctx.compact({ instructions = "keep test names" })
+        \\  else
+        \\    res_busy = ctx.compact()
+        \\  end
+        \\end)
+    );
+    _ = try t.uiOptions();
+    const made = t.builder.registry();
+    const meta: tools.Context.Metadata = .{ .session = "s1", .cwd = "/w", .agent = &cap.def, .agent_id = "s1" };
+    made.runEnd(meta, t.host.sink);
+    try testing.expectEqual(@as(usize, 1), cap.calls);
+    try testing.expectEqualStrings("s1", cap.last_agent[0..cap.last_agent_len]);
+    try testing.expectEqualStrings("", cap.last_instructions[0..cap.last_instructions_len]);
+
+    made.runEnd(meta, t.host.sink);
+    try testing.expectEqual(@as(usize, 2), cap.calls);
+    try testing.expectEqualStrings("keep test names", cap.last_instructions[0..cap.last_instructions_len]);
+
+    cap.allow = false;
+    made.runEnd(meta, t.host.sink);
+    try t.loadClean("assert(ui_ok == false and res_default == true and res_custom == true and res_busy == false)");
+}
+
+test "ctx.compact compacts an idle tree with instructions and returns false while busy" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+    t.host.timer_now_ns = &timer_clock;
+
+    try t.loadClean(
+        \\busy_compact = "unset"
+        \\idle_compact = "unset"
+        \\jig.on("run_start", function(ctx)
+        \\  busy_compact = ctx.compact()
+        \\end)
+        \\jig.on("run_end", function(ctx)
+        \\  if ctx.agent and not ctx.agent.parent then
+        \\    ctx.after(10, function(tctx)
+        \\      idle_compact = tctx.compact({ instructions = "keep widget names" })
+        \\    end)
+        \\  end
+        \\end)
+    );
+    const made = t.builder.registry();
+
+    var script: helpers.Scripted = .init(&.{
+        .{ .text = &.{"first reply"}, .usage = .{ .input = 80, .output = 20 } },
+        .{ .text = &.{"summary keeping widget names"}, .usage = .{ .input = 40, .output = 10 } },
+    });
+    defer script.deinit();
+    var log: helpers.EventLog(protocol.Message) = .{ .skip = helpers.isState };
+    defer log.deinit();
+    const model: models.Entry = .{
+        .name = "model",
+        .id = "provider/model",
+        .provider = "fake",
+        .context_window = 1000,
+        .max_output = 0,
+    };
+    const sid = "20260102T030405-deadbeef";
+    const core = try Core.init(testing.allocator, testing.io, .{
+        .environ = .empty,
+        .providers = &.{.{ .name = "fake", .provider = script.asProvider() }},
+        .base_prompt = "system",
+        .registry = &made,
+        .models = (&model)[0..1],
+        .model = 0,
+        .cwd = t.dir.root,
+        .session_id = sid,
+        .compaction = .{ .auto = false, .reserve = 200, .keep_recent = 1 },
+    });
+    defer core.deinit();
+    defer {
+        t.host.stopTimers();
+        t.host.sink = null;
+        t.host.abort = null;
+        t.host.core = .{};
+    }
+    t.host.sink = core.notifier();
+    t.host.abort = &core.root.abort;
+    t.host.core = .from(core);
+    try core.start();
+    const link = try core.connect(log.deliveries(), null);
+    defer link.close();
+
+    try testing.expect(link.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
+    try testing.expect(
+        link.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, sid) } }),
+    );
+    try testing.expect(link.requests().send(.{
+        .id = 2,
+        .method = .{ .submit = .{
+            .agent = try testing.allocator.dupe(u8, sid),
+            .text = try testing.allocator.dupe(u8, "hello widget"),
+        } },
+    }));
+    try log.waitForRunEnds(1);
+
+    timer_clock.store(1_000_000_000 + 20 * std.time.ns_per_s, .release);
+    t.host.lua_actor.wake();
+    try log.waitFor(.compaction, 1);
+
+    try t.loadClean("assert(busy_compact == false and idle_compact == true)");
+    const compact_req = script.requests.items[1];
+    const last_msg = compact_req.messages[compact_req.messages.len - 1].user;
+    try testing.expect(std.mem.find(u8, last_msg, "keep widget names") != null);
 }
