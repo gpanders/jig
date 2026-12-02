@@ -9,6 +9,8 @@ dependencies:
   - extrepo
   - ca-certificates
   - python3-minimal
+  # Gives ThreadSanitizer reports function names and lines.
+  - llvm
 cache: true
 steps:
   - name: Install
