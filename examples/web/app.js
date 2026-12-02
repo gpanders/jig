@@ -927,10 +927,22 @@ function renderHeader() {
     option.selected = name === selection.level;
     return option;
   }));
+  fitSelect(model);
+  fitSelect(level);
   $("cwd").textContent = session?.cwd ?? "";
   $("title").title = session?.id ? `Rename session ${session.id}` : "Rename session";
   renderTitle();
   renderUsage();
+}
+
+// A select is as wide as its longest option. Fit it to the chosen one.
+function fitSelect(select) {
+  const text = select.selectedOptions[0]?.textContent ?? "";
+  const style = getComputedStyle(select);
+  fitSelect.canvas ??= document.createElement("canvas").getContext("2d");
+  fitSelect.canvas.font = `${style.fontWeight} ${style.fontSize} ${style.fontFamily}`;
+  const padding = parseFloat(style.paddingLeft) + parseFloat(style.paddingRight);
+  select.style.width = `${Math.ceil(fitSelect.canvas.measureText(text).width + padding)}px`;
 }
 
 function renderUsage() {
