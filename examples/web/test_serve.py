@@ -75,6 +75,14 @@ class Proxy:
             request.add_header("Host", host)
         return urllib.request.urlopen(request, timeout=10)
 
+    def upload(self, data, token=None, host=None, content_type="application/octet-stream"):
+        query = f"?token={token or self.token}"
+        request = urllib.request.Request(f"{self.base}/upload{query}", data=data, method="POST")
+        request.add_header("Content-Type", content_type)
+        if host:
+            request.add_header("Host", host)
+        return urllib.request.urlopen(request, timeout=10)
+
     def connect(self, session=None):
         return Client(self, self.get("/events", session=session))
 
@@ -325,6 +333,59 @@ class ServeTest(unittest.TestCase):
         self.assertEqual([], attached["jobs"])
         self.assertEqual("invalid", client.call("stop_job", {"id": "bad"})["error"]["code"])
         self.assertEqual("unknown_job", client.call("stop_job", {"id": f"{sid}/99"})["error"]["code"])
+
+    def test_upload_saves_valid_image_and_checks_auth_type_and_size(self):
+        png = (
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+            b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc\x00\x01"
+            b"\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
+        )
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.proxy.upload(png, token="wrong")
+        self.assertEqual(403, caught.exception.code)
+
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.proxy.upload(png, host="attacker.example")
+        self.assertEqual(403, caught.exception.code)
+
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.proxy.upload(b"not an image")
+        self.assertEqual(415, caught.exception.code)
+
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.proxy.upload(b"\x89PNG\r\n\x1a\n" + b"\x00" * (5 * 1024 * 1024))
+        self.assertEqual(413, caught.exception.code)
+
+        with self.proxy.upload(png, content_type="image/png") as response:
+            self.assertEqual(200, response.status)
+            info = json.loads(response.read().decode())
+        self.assertTrue(info["path"].endswith(".png"), info)
+        self.assertEqual(len(png), info["bytes"])
+        self.assertTrue(os.path.isfile(info["path"]))
+        with open(info["path"], "rb") as f:
+            self.assertEqual(png, f.read())
+        self.addCleanup(lambda: os.path.exists(info["path"]) and os.unlink(info["path"]))
+
+        if sys.platform == "darwin" and shutil.which("sips"):
+            with tempfile.TemporaryDirectory() as tmp:
+                src_png = os.path.join(tmp, "in.png")
+                src_tiff = os.path.join(tmp, "in.tiff")
+                with open(src_png, "wb") as f:
+                    f.write(png)
+                subprocess.run(
+                    ["sips", "-s", "format", "tiff", src_png, "--out", src_tiff],
+                    check=True,
+                    capture_output=True,
+                )
+                with open(src_tiff, "rb") as f:
+                    tiff = f.read()
+            with self.proxy.upload(tiff, content_type="image/tiff") as response:
+                self.assertEqual(200, response.status)
+                converted = json.loads(response.read().decode())
+            self.assertTrue(converted["path"].endswith(".png"), converted)
+            with open(converted["path"], "rb") as f:
+                self.assertTrue(f.read(8).startswith(b"\x89PNG\r\n\x1a\n"))
+            self.addCleanup(lambda: os.path.exists(converted["path"]) and os.unlink(converted["path"]))
 
 
 def session_of(client):
@@ -875,6 +936,43 @@ console.log(JSON.stringify({ kinds, text: items[0].text }));
 """)
         self.assertEqual(["assistant", "event", "tool"], out["kinds"])
         self.assertEqual("Checking now.", out["text"])
+
+    def test_pasted_image_uploads_and_prepends_path_on_send(self):
+        out = self._run_js("""
+(async () => {
+  const sent = [];
+  const origFetch = fetch;
+  fetch = (url, opts) => {
+    if (String(url).startsWith("/upload")) {
+      const kind = opts?.headers?.["Content-Type"] || "unknown";
+      return Promise.resolve({
+        ok: true,
+        json: () => Promise.resolve({ path: `/tmp/jig-web/${kind.replace("/", "-")}.png`, bytes: 42 }),
+        text: () => Promise.resolve(""),
+      });
+    }
+    if (String(url).startsWith("/rpc")) {
+      sent.push(JSON.parse(opts.body));
+      return Promise.resolve({ ok: true, json: () => Promise.resolve({}), text: () => Promise.resolve("") });
+    }
+    return origFetch(url, opts);
+  };
+  session = { id: "s1" };
+  await attachImages([
+    { name: "clipboard.tiff", type: "image/tiff", size: 42 },
+    { name: "drop.png", type: "image/png", size: 42 },
+  ]);
+  removeAttachment(attachments[1].id);
+  $("prompt").value = "look at this";
+  await send(false);
+  await attachImages([{ name: "only.png", type: "image/png", size: 42 }]);
+  await send(false);
+  console.log(JSON.stringify({ sent, remaining: attachments.length }));
+})();
+""")
+        self.assertEqual(0, out["remaining"])
+        submits = [m["params"]["text"] for m in out["sent"] if m.get("method") == "submit"]
+        self.assertEqual(["/tmp/jig-web/image-tiff.png\n\nlook at this", "/tmp/jig-web/image-png.png"], submits)
 
 
 if __name__ == "__main__":

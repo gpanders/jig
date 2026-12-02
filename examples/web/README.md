@@ -44,7 +44,8 @@ The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent
 - In the prompt box, press `Enter` to send, `Shift+Enter` for a newline, and `Alt+Enter` to interrupt an active run and send immediately.
 - On a touch screen, `Enter` adds a newline. Tap the send button to send.
 - A prompt sent during a run waits in a queue and shows dimmed above the prompt box. `Send now` interrupts the run and sends it. The pencil button puts it back in the prompt box.
-- `/events`, `/rpc`, `/open`, `/sessions` and `/status` need the token. All requests need a `Host` of `127.0.0.1` or `localhost`. Without these checks, any web page could send prompts to the agent.
+- `/events`, `/rpc`, `/open`, `/sessions`, `/status`, and `/upload` need the token. All requests need a `Host` of `127.0.0.1` or `localhost`. Without these checks, any web page could send prompts to the agent.
+- Paste, drag-and-drop, or attach images from the composer. `/upload` saves each image to a private temporary directory and prepends its path to the prompt so the agent can inspect it with `read`.
 
 ## Vendored libraries
 

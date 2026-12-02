@@ -41,6 +41,8 @@ let sessionsTimer = null;
 let runSince = 0;
 let statusTimer = null;
 let running = false;
+let attachments = [];
+let nextAttachmentId = 1;
 
 const defaults = { thinking: "hidden", tools: "coalesced", divider: 900, timestamps: false };
 const choices = {
@@ -1090,7 +1092,7 @@ function renderStatus(status) {
 
 function renderSend() {
   const button = $("send");
-  const stop = running && !$("prompt").value.trim();
+  const stop = running && !$("prompt").value.trim() && attachments.length === 0;
   button.replaceChildren();
   button.insertAdjacentHTML("afterbegin", stop
     ? '<svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1" fill="currentColor"/></svg>'
@@ -1565,21 +1567,199 @@ function fitPrompt() {
   renderSend();
 }
 
-function send(interrupt) {
+const DIRECT_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+const IMAGE_NAME_RE = /\.(png|jpe?g|gif|webp|tiff?|heic|heif|bmp|avif)$/i;
+
+function isImageFile(file, mime) {
+  const kind = (mime || file?.type || "").toLowerCase();
+  if (kind.startsWith("image/")) return true;
+  if (file?.name && IMAGE_NAME_RE.test(file.name)) return true;
+  return false;
+}
+
+function imageFilesFromTransfer(transfer) {
+  if (!transfer) return [];
+  const files = [];
+  if (transfer.items) {
+    for (const item of transfer.items) {
+      if (item.kind !== "file") continue;
+      const file = item.getAsFile();
+      if (file && isImageFile(file, item.type)) files.push(file);
+    }
+  }
+  if (files.length === 0 && transfer.files) {
+    for (const file of transfer.files) {
+      if (isImageFile(file, file.type)) files.push(file);
+    }
+  }
+  return files;
+}
+
+function canvasToBlob(canvas, type, quality) {
+  return new Promise((resolve) => canvas.toBlob(resolve, type, quality));
+}
+
+async function prepareImageBlob(file) {
+  const kind = (file.type || "").toLowerCase();
+  if (DIRECT_IMAGE_TYPES.has(kind) && (file.size ?? 0) <= MAX_IMAGE_BYTES) return file;
+  if (typeof createImageBitmap !== "function" || typeof document === "undefined") return file;
+  let bitmap;
+  try {
+    bitmap = await createImageBitmap(file);
+  } catch {
+    return file;
+  }
+  try {
+    let { width, height } = bitmap;
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return file;
+    const render = async (type, quality) => {
+      canvas.width = Math.max(1, Math.round(width));
+      canvas.height = Math.max(1, Math.round(height));
+      ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+      return canvasToBlob(canvas, type, quality);
+    };
+    const png = await render("image/png");
+    if (png && png.size <= MAX_IMAGE_BYTES) return png;
+    for (const scale of [1, 0.75, 0.5, 0.35]) {
+      width = bitmap.width * scale;
+      height = bitmap.height * scale;
+      const jpeg = await render("image/jpeg", 0.85);
+      if (jpeg && jpeg.size <= MAX_IMAGE_BYTES) return jpeg;
+    }
+    return file;
+  } finally {
+    bitmap.close?.();
+  }
+}
+
+function renderAttachments() {
+  const box = $("attachments");
+  if (!box) return;
+  const nodes = attachments.map((item) => {
+    const chip = el("div", `attachment${item.uploading ? " uploading" : ""}${item.error ? " failed" : ""}`);
+    if (item.previewUrl) {
+      const img = el("img");
+      img.src = item.previewUrl;
+      img.alt = item.name;
+      chip.append(img);
+    }
+    const label = item.error ? item.error : item.uploading ? `Uploading ${item.name}…` : item.name;
+    chip.append(el("span", "label", label));
+    const remove = el("button", "remove", "×");
+    remove.type = "button";
+    remove.title = "Remove image";
+    remove.setAttribute("aria-label", `Remove ${item.name}`);
+    remove.onclick = () => removeAttachment(item.id);
+    chip.append(remove);
+    return chip;
+  });
+  box.replaceChildren(...nodes);
+  renderSend();
+}
+
+function removeAttachment(id) {
+  const index = attachments.findIndex((item) => item.id === id);
+  if (index < 0) return;
+  const [removed] = attachments.splice(index, 1);
+  if (removed.previewUrl && typeof URL !== "undefined" && URL.revokeObjectURL) {
+    URL.revokeObjectURL(removed.previewUrl);
+  }
+  renderAttachments();
+}
+
+function clearAttachments() {
+  for (const item of attachments) {
+    if (item.previewUrl && typeof URL !== "undefined" && URL.revokeObjectURL) {
+      URL.revokeObjectURL(item.previewUrl);
+    }
+  }
+  attachments = [];
+  renderAttachments();
+}
+
+function attachImages(files) {
+  const uploads = [];
+  for (const file of files) {
+    const id = nextAttachmentId++;
+    const previewUrl = typeof URL !== "undefined" && URL.createObjectURL && typeof Blob !== "undefined" && file instanceof Blob
+      ? URL.createObjectURL(file)
+      : "";
+    const entry = {
+      id,
+      name: file.name || "image.png",
+      previewUrl,
+      path: "",
+      error: "",
+      uploading: true,
+      promise: null,
+    };
+    entry.promise = (async () => {
+      try {
+        const payload = await prepareImageBlob(file);
+        const response = await fetch(`/upload?token=${encodeURIComponent(token)}`, {
+          method: "POST",
+          headers: { "Content-Type": payload.type || file.type || "application/octet-stream" },
+          body: payload,
+        });
+        if (!response.ok) {
+          entry.error = (await response.text()).trim() || `upload failed (${response.status})`;
+        } else {
+          const info = await response.json();
+          entry.path = info.path || "";
+          if (!entry.path) entry.error = "upload returned no path";
+        }
+      } catch (err) {
+        entry.error = err?.message || "upload failed";
+      } finally {
+        entry.uploading = false;
+        renderAttachments();
+      }
+    })();
+    attachments.push(entry);
+    uploads.push(entry.promise);
+  }
+  renderAttachments();
+  return Promise.all(uploads);
+}
+
+async function send(interrupt) {
+  if (attachments.some((item) => item.uploading)) {
+    await Promise.all(attachments.map((item) => item.promise));
+  }
+  const failed = attachments.find((item) => item.error);
+  if (failed) {
+    note("err", `image upload failed: ${failed.error}`);
+    return;
+  }
   const text = $("prompt").value;
-  if (!text.trim()) {
+  const paths = attachments.map((item) => item.path).filter(Boolean);
+  if (!text.trim() && paths.length === 0) {
     if (interrupt && queued.length > 0) request("run_action", { agent: viewed(), name: "send_now" });
     return;
   }
-  const params = { agent: viewed(), text };
+  const combined = paths.length > 0
+    ? (text.trim() ? `${paths.join("\n")}\n\n${text}` : paths.join("\n"))
+    : text;
+  const params = { agent: viewed(), text: combined };
   if (interrupt) params.interrupt = true;
   request("submit", params);
   $("prompt").value = "";
+  clearAttachments();
   fitPrompt();
 }
 
 // An on-screen keyboard has no Shift+Enter, so Enter adds a line and the button sends.
 const touchQuery = matchMedia("(pointer: coarse)");
+
+function handlePaste(event) {
+  const files = imageFilesFromTransfer(event.clipboardData);
+  if (files.length === 0) return;
+  event.preventDefault();
+  attachImages(files);
+}
 
 $("prompt").addEventListener("keydown", (event) => {
   if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
@@ -1588,8 +1768,48 @@ $("prompt").addEventListener("keydown", (event) => {
   send(event.altKey);
 });
 $("prompt").addEventListener("input", fitPrompt);
+$("prompt").addEventListener("paste", handlePaste);
+document.addEventListener("paste", (event) => {
+  const target = event.target;
+  if (target === $("prompt")) return;
+  if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+  handlePaste(event);
+});
+$("attach").onclick = () => $("image-input").click();
+$("image-input").onchange = (event) => {
+  const files = [...(event.target.files ?? [])];
+  if (files.length > 0) attachImages(files);
+  event.target.value = "";
+};
+const composer = document.querySelector(".composer");
+if (composer) {
+  composer.addEventListener("dragover", (event) => {
+    if (event.dataTransfer?.types?.includes("Files")) {
+      event.preventDefault();
+      composer.classList.add("drop");
+    }
+  });
+  composer.addEventListener("dragleave", () => composer.classList.remove("drop"));
+  composer.addEventListener("drop", (event) => {
+    composer.classList.remove("drop");
+    const files = imageFilesFromTransfer(event.dataTransfer);
+    if (files.length === 0) return;
+    event.preventDefault();
+    attachImages(files);
+  });
+}
+document.addEventListener("dragover", (event) => {
+  if (event.dataTransfer?.types?.includes("Files")) event.preventDefault();
+});
+document.addEventListener("drop", (event) => {
+  if (composer?.contains(event.target)) return;
+  const files = imageFilesFromTransfer(event.dataTransfer);
+  if (files.length === 0) return;
+  event.preventDefault();
+  attachImages(files);
+});
 $("send").onclick = () => {
-  if (running && !$("prompt").value.trim()) request("interrupt", viewed());
+  if (running && !$("prompt").value.trim() && attachments.length === 0) request("interrupt", viewed());
   else send(false);
   $("prompt").focus();
 };

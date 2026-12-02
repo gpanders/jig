@@ -17,10 +17,12 @@ import json
 import os
 import queue
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -37,6 +39,112 @@ VENDOR_TYPES = {
     ".css": "text/css; charset=utf-8",
 }
 HEARTBEAT_SECONDS = 15
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_UPLOAD_BYTES = 15 * 1024 * 1024
+
+
+class UploadError(Exception):
+    def __init__(self, status, message):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def _image_ext(data):
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    return None
+
+
+def _convertible_image_ext(data):
+    if data.startswith((b"II*\x00", b"MM\x00*")):
+        return ".tiff"
+    if data.startswith(b"BM"):
+        return ".bmp"
+    if len(data) >= 12 and data[4:8] == b"ftyp" and data[8:12] in (
+        b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1", b"avif", b"avis",
+    ):
+        return ".heic"
+    return None
+
+
+def _upload_dir():
+    directory = os.path.join(tempfile.gettempdir(), f"jig-web-{os.getuid()}")
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    return directory
+
+
+def _write_private_file(directory, ext, data):
+    stamp = time.strftime("%Y%m%dT%H%M%S")
+    name = f"image-{stamp}-{secrets.token_hex(4)}{ext}"
+    path = os.path.join(directory, name)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+    except BaseException:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def _save_uploaded_image(data):
+    if not data:
+        raise UploadError(400, "empty upload")
+    ext = _image_ext(data)
+    if ext is not None:
+        if len(data) > MAX_IMAGE_BYTES:
+            raise UploadError(413, "image exceeds 5 MB limit")
+        directory = _upload_dir()
+        path = _write_private_file(directory, ext, data)
+        return path, len(data)
+
+    raw_ext = _convertible_image_ext(data)
+    if raw_ext is None or sys.platform != "darwin" or not shutil.which("sips"):
+        raise UploadError(415, "unsupported image type")
+
+    directory = _upload_dir()
+    src_path = _write_private_file(directory, raw_ext, data)
+    try:
+        for fmt, out_ext, extra in (
+            ("png", ".png", ()),
+            ("jpeg", ".jpg", ("-s", "formatOptions", "85")),
+        ):
+            stamp = time.strftime("%Y%m%dT%H%M%S")
+            out_path = os.path.join(directory, f"image-{stamp}-{secrets.token_hex(4)}{out_ext}")
+            proc = subprocess.run(
+                ["sips", "-s", "format", fmt, *extra, src_path, "--out", out_path],
+                capture_output=True,
+                timeout=15,
+            )
+            if proc.returncode != 0 or not os.path.isfile(out_path):
+                if os.path.exists(out_path):
+                    os.unlink(out_path)
+                continue
+            os.chmod(out_path, 0o600)
+            size = os.path.getsize(out_path)
+            if size <= MAX_IMAGE_BYTES:
+                return out_path, size
+            os.unlink(out_path)
+        raise UploadError(413, "image exceeds 5 MB limit")
+    finally:
+        try:
+            os.unlink(src_path)
+        except OSError:
+            pass
 
 
 def vendor_file(path):
@@ -450,6 +558,8 @@ def handler(bridge, cores, token, port):
             if checked is None:
                 return
             path, query = checked
+            if path == "/upload":
+                return self.upload()
             if path not in ("/rpc", "/open"):
                 return self.reply(404, b"not found\n")
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -464,6 +574,25 @@ def handler(bridge, cores, token, port):
             if not bridge.send(query.get("client", [""])[0], request):
                 return self.reply(409, b"unknown client\n")
             self.reply(204, b"")
+
+        def upload(self):
+            try:
+                length = int(self.headers.get("Content-Length", "0"))
+            except ValueError:
+                return self.reply(400, b"invalid content length\n")
+            if length <= 0:
+                return self.reply(400, b"empty upload\n")
+            if length > MAX_UPLOAD_BYTES:
+                return self.reply(413, b"upload too large\n")
+            data = self.rfile.read(length)
+            try:
+                saved_path, size = _save_uploaded_image(data)
+            except UploadError as err:
+                return self.reply(err.status, f"{err.message}\n".encode())
+            except (OSError, subprocess.SubprocessError):
+                return self.reply(500, b"failed to save image\n")
+            body = json.dumps({"path": saved_path, "bytes": size}).encode()
+            self.reply(200, body, "application/json; charset=utf-8")
 
         def open(self, request):
             sid = request.get("session") if isinstance(request, dict) else None
