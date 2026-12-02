@@ -686,10 +686,69 @@ fn checkedContentLengthDiscard(io_r: *Reader, limit: Io.Limit) Reader.Error!usiz
 
 const testing = std.testing;
 
+fn listenLoopback(io: Io) !Io.net.Server {
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    return addr.listen(io, .{ .reuse_address = true });
+}
+
+fn fetchBody(client: *Client, url: []const u8, expect_reused: ?bool) ![]u8 {
+    var req = try client.request(.GET, try Uri.parse(url), .{});
+    defer req.deinit();
+    if (expect_reused) |want| try testing.expectEqual(want, req.reused);
+    try req.sendBodiless();
+    var resp = try req.receiveHead();
+    try testing.expectEqual(Status.ok, resp.head.status);
+    var transfer: [1024]u8 = undefined;
+    return resp.reader(&transfer).allocRemaining(testing.allocator, .limited(256));
+}
+
+const TestTlsConn = struct {
+    io: Io,
+    stream: Io.net.Stream,
+    r_buf: [4096]u8 = undefined,
+    w_buf: [4096]u8 = undefined,
+    reader: Io.net.Stream.Reader = undefined,
+    writer: Io.net.Stream.Writer = undefined,
+    srv: tls.TestServer = undefined,
+
+    fn accept(self: *TestTlsConn, listener: *Io.net.Server, io: Io) !void {
+        self.* = .{ .io = io, .stream = try listener.accept(io) };
+        errdefer self.stream.close(io);
+        self.reader = self.stream.reader(io, &self.r_buf);
+        self.writer = self.stream.writer(io, &self.w_buf);
+        try self.srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
+        errdefer self.srv.deinit();
+        try self.srv.accept(&self.reader.interface, &self.writer.interface);
+    }
+
+    fn deinit(self: *TestTlsConn) void {
+        self.srv.deinit();
+        self.stream.close(self.io);
+        self.* = undefined;
+    }
+
+    fn readUntil(self: *TestTlsConn, buf: []u8, needle: []const u8) ![]const u8 {
+        var got: usize = 0;
+        while (std.mem.find(u8, buf[0..got], needle) == null) {
+            const n = try self.srv.readSome(&self.reader.interface, &self.writer.interface, buf[got..]);
+            if (n == 0) break;
+            got += n;
+        }
+        return buf[0..got];
+    }
+
+    fn writeAll(self: *TestTlsConn, data: []const u8) !void {
+        try self.srv.writeAll(&self.writer.interface, data);
+    }
+
+    fn closeNotify(self: *TestTlsConn) !void {
+        try self.srv.closeNotify(&self.writer.interface);
+    }
+};
+
 test "http.Client performs GET and POST over plain HTTP with keep-alive reuse" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
-    var listener = try addr.listen(io, .{ .reuse_address = true });
+    var listener = try listenLoopback(io);
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
 
@@ -737,13 +796,7 @@ test "http.Client performs GET and POST over plain HTTP with keep-alive reuse" {
     var url_buf: [64]u8 = undefined;
     const url1 = try std.mem.print(&url_buf, "http://127.0.0.1:{d}/ping?x=1", .{port});
     {
-        var req = try client.request(.GET, try Uri.parse(url1), .{});
-        defer req.deinit();
-        try req.sendBodiless();
-        var resp = try req.receiveHead();
-        try testing.expectEqual(Status.ok, resp.head.status);
-        var transfer: [1024]u8 = undefined;
-        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
+        const body = try fetchBody(&client, url1, null);
         defer testing.allocator.free(body);
         try testing.expectEqualStrings("pong", body);
     }
@@ -769,8 +822,7 @@ test "http.Client performs GET and POST over plain HTTP with keep-alive reuse" {
 
 test "http.Client pools a connection only after a complete response" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
-    var listener = try addr.listen(io, .{ .reuse_address = true });
+    var listener = try listenLoopback(io);
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
 
@@ -849,47 +901,28 @@ test "http.Client pools a connection only after a complete response" {
 
 test "http.Client performs HTTPS POST and chunked streaming over P-521 root CA" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
-    var listener = try addr.listen(io, .{ .reuse_address = true });
+    var listener = try listenLoopback(io);
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
 
     const Server = struct {
         fn run(l: *Io.net.Server, io_arg: Io) !void {
-            var conn = try l.accept(io_arg);
-            defer conn.close(io_arg);
-
-            var r_buf: [4096]u8 = undefined;
-            var w_buf: [4096]u8 = undefined;
-            var s_reader = conn.reader(io_arg, &r_buf);
-            var s_writer = conn.writer(io_arg, &w_buf);
-
-            const in = &s_reader.interface;
-            const out = &s_writer.interface;
-
-            var srv: tls.TestServer = undefined;
-            try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
-            defer srv.deinit();
-            try srv.accept(in, out);
+            var conn: TestTlsConn = undefined;
+            try conn.accept(l, io_arg);
+            defer conn.deinit();
 
             var req_bytes: [1024]u8 = undefined;
-            var got: usize = 0;
-            while (std.mem.find(u8, req_bytes[0..got], "{\"ok\":true}") == null) {
-                const count = try srv.readSome(in, out, req_bytes[got..]);
-                if (count == 0) break;
-                got += count;
-            }
-
-            try testing.expect(std.mem.startsWith(u8, req_bytes[0..got], "POST /v1/messages HTTP/1.1\r\n"));
-            try testing.expect(std.mem.find(u8, req_bytes[0..got], "x-test: 1\r\n") != null);
-            try srv.writeAll(out, "HTTP/1.1 100 Continue\r\n\r\n" ++
+            const req = try conn.readUntil(&req_bytes, "{\"ok\":true}");
+            try testing.expect(std.mem.startsWith(u8, req, "POST /v1/messages HTTP/1.1\r\n"));
+            try testing.expect(std.mem.find(u8, req, "x-test: 1\r\n") != null);
+            try conn.writeAll("HTTP/1.1 100 Continue\r\n\r\n" ++
                 "HTTP/1.1 200 OK\r\n" ++
                 "Content-Type: text/event-stream\r\n" ++
                 "Transfer-Encoding: chunked\r\n" ++
                 "Connection: close\r\n\r\n" ++
                 "d\r\ndata: hello\n\n\r\n" ++
                 "0\r\n\r\n");
-            try srv.closeNotify(out);
+            try conn.closeNotify();
         }
     };
 
@@ -1138,8 +1171,7 @@ test "http.Client handles HEAD, 204, unsupported encoding, and too many 1xx resp
 
 test "http.Client reuses HTTPS keep-alive connections and rejects truncated close-delimited TLS" {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
-    var listener = try addr.listen(io, .{ .reuse_address = true });
+    var listener = try listenLoopback(io);
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
 
@@ -1147,50 +1179,26 @@ test "http.Client reuses HTTPS keep-alive connections and rejects truncated clos
         fn run(l: *Io.net.Server, io_arg: Io, accepted: *u32) !void {
             // Connection 1: two keep-alive requests over one TLS session.
             {
-                var conn = try l.accept(io_arg);
-                defer conn.close(io_arg);
+                var conn: TestTlsConn = undefined;
+                try conn.accept(l, io_arg);
+                defer conn.deinit();
                 accepted.* += 1;
-                var r_buf: [4096]u8 = undefined;
-                var w_buf: [4096]u8 = undefined;
-                var sr = conn.reader(io_arg, &r_buf);
-                var sw = conn.writer(io_arg, &w_buf);
-                var srv: tls.TestServer = undefined;
-                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
-                defer srv.deinit();
-                try srv.accept(&sr.interface, &sw.interface);
                 for (0..2) |_| {
                     var req_buf: [512]u8 = undefined;
-                    var got: usize = 0;
-                    while (std.mem.find(u8, req_buf[0..got], "\r\n\r\n") == null) {
-                        const n = try srv.readSome(&sr.interface, &sw.interface, req_buf[got..]);
-                        if (n == 0) break;
-                        got += n;
-                    }
-                    try srv.writeAll(&sw.interface, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
+                    _ = try conn.readUntil(&req_buf, "\r\n\r\n");
+                    try conn.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
                 }
-                try srv.closeNotify(&sw.interface);
+                try conn.closeNotify();
             }
             // Connection 2: close-delimited response truncated without close_notify.
             {
-                var conn = try l.accept(io_arg);
-                defer conn.close(io_arg);
+                var conn: TestTlsConn = undefined;
+                try conn.accept(l, io_arg);
+                defer conn.deinit();
                 accepted.* += 1;
-                var r_buf: [4096]u8 = undefined;
-                var w_buf: [4096]u8 = undefined;
-                var sr = conn.reader(io_arg, &r_buf);
-                var sw = conn.writer(io_arg, &w_buf);
-                var srv: tls.TestServer = undefined;
-                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
-                defer srv.deinit();
-                try srv.accept(&sr.interface, &sw.interface);
                 var req_buf: [512]u8 = undefined;
-                var got: usize = 0;
-                while (std.mem.find(u8, req_buf[0..got], "\r\n\r\n") == null) {
-                    const n = try srv.readSome(&sr.interface, &sw.interface, req_buf[got..]);
-                    if (n == 0) break;
-                    got += n;
-                }
-                try srv.writeAll(&sw.interface, "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial");
+                _ = try conn.readUntil(&req_buf, "\r\n\r\n");
+                try conn.writeAll("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\npartial");
                 // Deliberately close TCP without TLS close_notify.
             }
         }
@@ -1204,22 +1212,13 @@ test "http.Client reuses HTTPS keep-alive connections and rejects truncated clos
     try trust.initPem(tls.test_p521_root_pem);
     defer trust.deinit(testing.allocator);
 
-    var client: Client = .{
-        .allocator = testing.allocator,
-        .io = io,
-        .custom_trust = &trust,
-    };
+    var client: Client = .{ .allocator = testing.allocator, .io = io, .custom_trust = &trust };
     defer client.deinit();
 
     var url_buf: [64]u8 = undefined;
     const url = try std.mem.print(&url_buf, "https://localhost:{d}/ka", .{port});
     for (0..2) |_| {
-        var req = try client.request(.GET, try Uri.parse(url), .{});
-        defer req.deinit();
-        try req.sendBodiless();
-        var resp = try req.receiveHead();
-        var transfer: [64]u8 = undefined;
-        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
+        const body = try fetchBody(&client, url, null);
         defer testing.allocator.free(body);
         try testing.expectEqualStrings("ok", body);
     }
@@ -1389,10 +1388,9 @@ test "http.Client evicts server-closed idle connection before reuse" {
     try testing.expectEqual(@as(u32, 2), accepted);
 }
 
-test "http.Client evicts pooled TLS connection after server sends close_notify" {
+fn expectTlsCloseNotifyEviction(delayed: bool) !void {
     const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
-    var listener = try addr.listen(io, .{ .reuse_address = true });
+    var listener = try listenLoopback(io);
     defer listener.deinit(io);
     const port = listener.socket.address.getPort();
 
@@ -1400,182 +1398,31 @@ test "http.Client evicts pooled TLS connection after server sends close_notify" 
         fn run(
             l: *Io.net.Server,
             io_arg: Io,
-            accepted: *u32,
-            notified: *Io.Event,
-            done: *Io.Event,
-        ) !void {
-            var conn1 = try l.accept(io_arg);
-            defer conn1.close(io_arg);
-            accepted.* += 1;
-            {
-                var r_buf: [4096]u8 = undefined;
-                var w_buf: [4096]u8 = undefined;
-                var sr = conn1.reader(io_arg, &r_buf);
-                var sw = conn1.writer(io_arg, &w_buf);
-                var srv: tls.TestServer = undefined;
-                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
-                defer srv.deinit();
-                try srv.accept(&sr.interface, &sw.interface);
-                var req_buf: [512]u8 = undefined;
-                var got: usize = 0;
-                while (std.mem.find(u8, req_buf[0..got], "\r\n\r\n") == null) {
-                    const n = try srv.readSome(&sr.interface, &sw.interface, req_buf[got..]);
-                    if (n == 0) break;
-                    got += n;
-                }
-                try srv.writeAll(&sw.interface, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
-                // Send close_notify while keeping TCP open (no FIN yet).
-                try srv.closeNotify(&sw.interface);
-                notified.set(io_arg);
-            }
-            {
-                var conn2 = try l.accept(io_arg);
-                defer conn2.close(io_arg);
-                accepted.* += 1;
-                var r_buf: [4096]u8 = undefined;
-                var w_buf: [4096]u8 = undefined;
-                var sr = conn2.reader(io_arg, &r_buf);
-                var sw = conn2.writer(io_arg, &w_buf);
-                var srv: tls.TestServer = undefined;
-                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
-                defer srv.deinit();
-                try srv.accept(&sr.interface, &sw.interface);
-                var req_buf: [512]u8 = undefined;
-                var got: usize = 0;
-                while (std.mem.find(u8, req_buf[0..got], "\r\n\r\n") == null) {
-                    const n = try srv.readSome(&sr.interface, &sw.interface, req_buf[got..]);
-                    if (n == 0) break;
-                    got += n;
-                }
-                try srv.writeAll(&sw.interface, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
-                try srv.closeNotify(&sw.interface);
-            }
-            try done.wait(io_arg);
-        }
-    };
-
-    var accepted: u32 = 0;
-    var notified: Io.Event = .unset;
-    var done: Io.Event = .unset;
-    var task = try io.concurrent(Server.run, .{ &listener, io, &accepted, &notified, &done });
-    defer {
-        done.set(io);
-        task.cancel(io) catch {}; // ziglint-ignore: Z026
-    }
-
-    var trust: tls.TrustStore = undefined;
-    try trust.initPem(tls.test_p521_root_pem);
-    defer trust.deinit(testing.allocator);
-
-    var client: Client = .{ .allocator = testing.allocator, .io = io, .custom_trust = &trust };
-    defer client.deinit();
-
-    var url_buf: [64]u8 = undefined;
-    const url = try std.mem.print(&url_buf, "https://localhost:{d}/", .{port});
-    {
-        var req = try client.request(.GET, try Uri.parse(url), .{});
-        defer req.deinit();
-        try req.sendBodiless();
-        var resp = try req.receiveHead();
-        var transfer: [64]u8 = undefined;
-        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
-        defer testing.allocator.free(body);
-        try testing.expectEqualStrings("one", body);
-    }
-
-    try notified.wait(io);
-    const pooled: *Connection = @alignCast(@fieldParentPtr("pool_node", client.free.last.?));
-    const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(2));
-    var detected = false;
-    while (Io.Clock.awake.now(io).compare(.lt, deadline)) {
-        if (probeConnection(pooled) != .alive) {
-            detected = true;
-            break;
-        }
-        try Io.sleep(io, .fromMilliseconds(1), .awake);
-    }
-    try testing.expect(detected);
-
-    {
-        var req = try client.request(.GET, try Uri.parse(url), .{});
-        defer req.deinit();
-        try testing.expect(!req.reused);
-        try req.sendBodiless();
-        var resp = try req.receiveHead();
-        var transfer: [64]u8 = undefined;
-        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
-        defer testing.allocator.free(body);
-        try testing.expectEqualStrings("two", body);
-    }
-    done.set(io);
-    try task.await(io);
-    try testing.expectEqual(@as(u32, 2), accepted);
-}
-
-test "http.Client evicts pooled TLS connection after delayed close_notify in kernel socket" {
-    const io = testing.io;
-    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
-    var listener = try addr.listen(io, .{ .reuse_address = true });
-    defer listener.deinit(io);
-    const port = listener.socket.address.getPort();
-
-    const Server = struct {
-        fn run(
-            l: *Io.net.Server,
-            io_arg: Io,
+            wait_before_close: bool,
             accepted: *u32,
             send_close: *Io.Event,
             notified: *Io.Event,
             done: *Io.Event,
         ) !void {
-            {
-                var conn1 = try l.accept(io_arg);
-                defer conn1.close(io_arg);
-                accepted.* += 1;
-                var r_buf: [4096]u8 = undefined;
-                var w_buf: [4096]u8 = undefined;
-                var sr = conn1.reader(io_arg, &r_buf);
-                var sw = conn1.writer(io_arg, &w_buf);
-                var srv: tls.TestServer = undefined;
-                try srv.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
-                defer srv.deinit();
-                try srv.accept(&sr.interface, &sw.interface);
-                var req_buf: [512]u8 = undefined;
-                var got: usize = 0;
-                while (std.mem.find(u8, req_buf[0..got], "\r\n\r\n") == null) {
-                    const n = try srv.readSome(&sr.interface, &sw.interface, req_buf[got..]);
-                    if (n == 0) break;
-                    got += n;
-                }
-                try srv.writeAll(&sw.interface, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
-                // Wait until the client pools the connection, so close_notify lands in the kernel socket.
-                try send_close.wait(io_arg);
-                try srv.closeNotify(&sw.interface);
-                notified.set(io_arg);
-                {
-                    var conn2 = try l.accept(io_arg);
-                    defer conn2.close(io_arg);
-                    accepted.* += 1;
-                    var r_buf2: [4096]u8 = undefined;
-                    var w_buf2: [4096]u8 = undefined;
-                    var sr2 = conn2.reader(io_arg, &r_buf2);
-                    var sw2 = conn2.writer(io_arg, &w_buf2);
-                    var srv2: tls.TestServer = undefined;
-                    try srv2.init(tls.test_p384_leaf_pem, tls.test_p384_key_pem);
-                    defer srv2.deinit();
-                    try srv2.accept(&sr2.interface, &sw2.interface);
-                    var req_buf2: [512]u8 = undefined;
-                    var got2: usize = 0;
-                    while (std.mem.find(u8, req_buf2[0..got2], "\r\n\r\n") == null) {
-                        const n = try srv2.readSome(&sr2.interface, &sw2.interface, req_buf2[got2..]);
-                        if (n == 0) break;
-                        got2 += n;
-                    }
-                    try srv2.writeAll(&sw2.interface, "HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
-                    try srv2.closeNotify(&sw2.interface);
-                }
-                try done.wait(io_arg);
-            }
+            var conn1: TestTlsConn = undefined;
+            try conn1.accept(l, io_arg);
+            defer conn1.deinit();
+            accepted.* += 1;
+            var req_buf: [512]u8 = undefined;
+            _ = try conn1.readUntil(&req_buf, "\r\n\r\n");
+            try conn1.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\none");
+            if (wait_before_close) try send_close.wait(io_arg);
+            try conn1.closeNotify();
+            notified.set(io_arg);
+
+            var conn2: TestTlsConn = undefined;
+            try conn2.accept(l, io_arg);
+            defer conn2.deinit();
+            accepted.* += 1;
+            _ = try conn2.readUntil(&req_buf, "\r\n\r\n");
+            try conn2.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\ntwo");
+            try conn2.closeNotify();
+            try done.wait(io_arg);
         }
     };
 
@@ -1583,7 +1430,7 @@ test "http.Client evicts pooled TLS connection after delayed close_notify in ker
     var send_close: Io.Event = .unset;
     var notified: Io.Event = .unset;
     var done: Io.Event = .unset;
-    var task = try io.concurrent(Server.run, .{ &listener, io, &accepted, &send_close, &notified, &done });
+    var task = try io.concurrent(Server.run, .{ &listener, io, delayed, &accepted, &send_close, &notified, &done });
     defer {
         send_close.set(io);
         done.set(io);
@@ -1600,21 +1447,17 @@ test "http.Client evicts pooled TLS connection after delayed close_notify in ker
     var url_buf: [64]u8 = undefined;
     const url = try std.mem.print(&url_buf, "https://localhost:{d}/", .{port});
     {
-        var req = try client.request(.GET, try Uri.parse(url), .{});
-        defer req.deinit();
-        try req.sendBodiless();
-        var resp = try req.receiveHead();
-        var transfer: [64]u8 = undefined;
-        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
+        const body = try fetchBody(&client, url, null);
         defer testing.allocator.free(body);
         try testing.expectEqualStrings("one", body);
     }
 
     const pooled: *Connection = @alignCast(@fieldParentPtr("pool_node", client.free.last.?));
-    try testing.expectEqual(ProbeResult.alive, probeConnection(pooled));
-    send_close.set(io);
+    if (delayed) {
+        try testing.expectEqual(ProbeResult.alive, probeConnection(pooled));
+        send_close.set(io);
+    }
     try notified.wait(io);
-
     const deadline = Io.Clock.awake.now(io).addDuration(.fromSeconds(2));
     var detected = false;
     while (Io.Clock.awake.now(io).compare(.lt, deadline)) {
@@ -1627,19 +1470,21 @@ test "http.Client evicts pooled TLS connection after delayed close_notify in ker
     try testing.expect(detected);
 
     {
-        var req = try client.request(.GET, try Uri.parse(url), .{});
-        defer req.deinit();
-        try testing.expect(!req.reused);
-        try req.sendBodiless();
-        var resp = try req.receiveHead();
-        var transfer: [64]u8 = undefined;
-        const body = try resp.reader(&transfer).allocRemaining(testing.allocator, .limited(64));
+        const body = try fetchBody(&client, url, false);
         defer testing.allocator.free(body);
         try testing.expectEqualStrings("two", body);
     }
     done.set(io);
     try task.await(io);
     try testing.expectEqual(@as(u32, 2), accepted);
+}
+
+test "http.Client evicts pooled TLS connection after server sends close_notify" {
+    try expectTlsCloseNotifyEviction(false);
+}
+
+test "http.Client evicts pooled TLS connection after delayed close_notify in kernel socket" {
+    try expectTlsCloseNotifyEviction(true);
 }
 
 test "http.Client evicts pooled connections past max_idle_age" {

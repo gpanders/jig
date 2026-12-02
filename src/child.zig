@@ -648,56 +648,98 @@ fn builtJig() ![:0]const u8 {
     return helpers.builtJig(testing.allocator);
 }
 
+const TestCore = struct {
+    arena_state: std.heap.ArenaAllocator,
+    tmp: helpers.TempDir,
+    environ: std.process.Environ.Map = undefined,
+    exe: [:0]const u8 = "",
+    messages: Messages = .{ .skip = helpers.isState },
+    ending: Ending = .{},
+    child: ?*Child = null,
+
+    fn init(self: *TestCore) !void {
+        self.arena_state = .init(testing.allocator);
+        errdefer self.arena_state.deinit();
+        self.tmp = try helpers.TempDir.init();
+        errdefer self.tmp.cleanup();
+        self.environ = try self.tmp.env(self.arena());
+        self.exe = try builtJig();
+        self.messages = .{ .skip = helpers.isState };
+        self.ending = .{};
+        self.child = null;
+    }
+
+    fn arena(self: *TestCore) Allocator {
+        return self.arena_state.allocator();
+    }
+
+    fn writeInit(self: *TestCore, data: []const u8) !void {
+        try self.tmp.dir.createDirPath(testing.io, "jig");
+        try self.tmp.dir.writeFile(testing.io, .{ .sub_path = "jig/init.lua", .data = data });
+    }
+
+    fn start(self: *TestCore, args: []const []const u8) !void {
+        const argv = try self.arena().alloc([]const u8, args.len + 1);
+        argv[0] = self.exe;
+        @memcpy(argv[1..], args);
+        self.child = try Child.start(
+            testing.allocator,
+            testing.io,
+            argv,
+            .{ .dir = self.tmp.dir },
+            &self.environ,
+            null,
+            self.messages.sink(),
+            self.ending.sink(),
+        );
+    }
+
+    fn stop(self: *TestCore) void {
+        if (self.child) |c| {
+            self.child = null;
+            c.stop();
+        }
+    }
+
+    fn attachAndRun(self: *TestCore, prompt: []const u8) !void {
+        const core = self.child.?.sink();
+        try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
+        try subscribeRoot(core, &self.messages);
+        try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try promptFor(&self.messages, prompt) } }));
+        try self.messages.waitForRunEnds(1);
+    }
+
+    fn deinit(self: *TestCore) void {
+        self.stop();
+        self.ending.deinit();
+        self.messages.deinit();
+        if (self.exe.len > 0) testing.allocator.free(self.exe);
+        self.tmp.cleanup();
+        self.arena_state.deinit();
+        self.* = undefined;
+    }
+};
+
 test "the built jig serve --stdio is a core that answers a prompt and ends on stop" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    const environ = try tmp.env(arena_state.allocator());
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-
-    const child = try Child.start(
-        testing.allocator,
-        testing.io,
-        &.{ exe, "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" },
-        .{ .dir = tmp.dir },
-        &environ,
-        null,
-        messages.sink(),
-        ending.sink(),
+    var tc: TestCore = undefined;
+    try tc.init();
+    defer tc.deinit();
+    try tc.start(&.{ "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" });
+    try tc.attachAndRun("ping");
+    try testing.expectEqualStrings(
+        "fake/fake",
+        tc.messages.events.items[0].response.outcome.result.attach.session.model,
     );
-    var stopped = false;
-    defer if (!stopped) child.stop();
+    try testing.expectEqualStrings("pong", try tc.messages.text(tc.arena()));
 
-    const core = child.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try messages.waitFor(.response, 1);
-    const attached = messages.events.items[0].response.outcome.result.attach.session;
-    try testing.expectEqualStrings("fake/fake", attached.model);
-
-    try subscribeRoot(core, &messages);
-    try testing.expect(
-        core.send(
-            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
-        ),
-    );
-    try messages.waitForRunEnds(1);
-    try testing.expectEqualStrings("pong", try messages.text(arena_state.allocator()));
-
-    try testing.expect(core.send(.{ .id = 2, .method = .stop }));
-    try messages.waitFor(.response, 4);
+    try testing.expect(tc.child.?.sink().send(.{ .id = 2, .method = .stop }));
+    try tc.messages.waitFor(.response, 4);
     try testing.expectEqual(
         protocol.Response{ .id = 2, .outcome = .{ .result = .stop } },
-        messages.events.items[messages.events.items.len - 1].response,
+        tc.messages.events.items[tc.messages.events.items.len - 1].response,
     );
-    try testing.expectEqualStrings("", try ending.wait());
-    stopped = true;
-    child.stop();
+    try testing.expectEqualStrings("", try tc.ending.wait());
+    tc.stop();
 }
 
 /// A client on a core's socket. Do not move it after `init`.
@@ -771,85 +813,48 @@ fn waitForSocket(arena: Allocator, environ: *const std.process.Environ.Map) ![]c
 }
 
 test "a second client finds a core by its session and gets its transcript through the core's socket" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    const environ = try tmp.env(arena);
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
+    var tc: TestCore = undefined;
+    try tc.init();
+    defer tc.deinit();
+    const arena = tc.arena();
     var watcher: Messages = .{ .skip = helpers.isState };
     defer watcher.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-    const child = try Child.start(
-        testing.allocator,
-        io,
-        &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
-        .{ .dir = tmp.dir },
-        &environ,
-        null,
-        messages.sink(),
-        ending.sink(),
-    );
-    defer child.stop();
-    const core = child.sink();
+    try tc.start(&.{ "serve", "--stdio", "--no-init", "--model", "fake" });
+    const core = tc.child.?.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    const id = try arena.dupe(u8, try rootId(&messages));
+    const id = try arena.dupe(u8, try rootId(&tc.messages));
 
-    const parent = try shims.runtimeParent(arena, io, &environ);
+    const parent = try shims.runtimeParent(arena, testing.io, &tc.environ);
     var client: SocketClient = undefined;
-    try client.init((try shims.liveSocket(arena, io, parent, id)).?, &watcher);
+    try client.init((try shims.liveSocket(arena, testing.io, parent, id)).?, &watcher);
     defer client.deinit();
     try client.send(.{ .subscribe = try testing.allocator.dupe(u8, id) });
     try watcher.waitFor(.replay_end, 1);
 
-    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } }));
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try promptFor(&tc.messages, "ping") } }));
     try watcher.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try watcher.text(arena));
 }
 
 test "a core spawned with a client runs for a UI on its socket after that client hangs up" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    const environ = try tmp.env(arena);
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
+    var tc: TestCore = undefined;
+    try tc.init();
+    defer tc.deinit();
+    const arena = tc.arena();
     var watcher: Messages = .{ .skip = helpers.isState };
     defer watcher.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-    const child = try Child.start(
-        testing.allocator,
-        testing.io,
-        &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
-        .{ .dir = tmp.dir },
-        &environ,
-        null,
-        messages.sink(),
-        ending.sink(),
-    );
-    defer child.stop();
-    const core = child.sink();
+    try tc.start(&.{ "serve", "--stdio", "--no-init", "--model", "fake" });
+    const core = tc.child.?.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    const id = try arena.dupe(u8, try rootId(&messages));
+    const id = try arena.dupe(u8, try rootId(&tc.messages));
 
     var client: SocketClient = undefined;
-    try client.init(try socketOf(arena, &environ, id), &watcher);
+    try client.init(try socketOf(arena, &tc.environ, id), &watcher);
     var connected = true;
     defer if (connected) client.deinit();
     try client.send(.{ .attach = .{} });
     try watcher.waitFor(.response, 1);
-    child.hangUp();
+    tc.child.?.hangUp();
 
     try client.send(.{ .subscribe = try testing.allocator.dupe(u8, id) });
     try watcher.waitFor(.replay_end, 1);
@@ -859,11 +864,11 @@ test "a core spawned with a client runs for a UI on its socket after that client
     } });
     try watcher.waitForRunEnds(1);
     try testing.expectEqualStrings("pong", try watcher.text(arena));
-    try testing.expect(!ending.happened.isSet());
+    try testing.expect(!tc.ending.happened.isSet());
 
     client.deinit();
     connected = false;
-    _ = try ending.wait();
+    _ = try tc.ending.wait();
 }
 
 test "Child.disconnect leaves a core running for another attached client" {
@@ -999,31 +1004,11 @@ test "a core runs in a new process group" {
 extern "c" fn getpgid(pid: std.c.pid_t) std.c.pid_t;
 
 test "a core that cannot start reports why" {
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const environ = try tmp.env(arena_state.allocator());
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-
-    const child = try Child.start(
-        testing.allocator,
-        testing.io,
-        &.{ exe, "serve", "--stdio", "--no-init", "--session", "nope" },
-        .{ .dir = tmp.dir },
-        &environ,
-        null,
-        messages.sink(),
-        ending.sink(),
-    );
-    defer child.stop();
-
-    try testing.expect(std.mem.startsWith(u8, try ending.wait(), "cannot continue session nope"));
+    var tc: TestCore = undefined;
+    try tc.init();
+    defer tc.deinit();
+    try tc.start(&.{ "serve", "--stdio", "--no-init", "--session", "nope" });
+    try testing.expect(std.mem.startsWith(u8, try tc.ending.wait(), "cannot continue session nope"));
 }
 
 test "the built jig with --log-file writes its problems to the file, but not a bad flag" {
@@ -1369,58 +1354,28 @@ test "a new core goes on with the session file of an earlier core" {
 }
 
 test "the built jig restarts into a new core that goes on with the session and shows it again" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
-
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    const environ = try tmp.env(arena);
-
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-    const child = try Child.start(
-        testing.allocator,
-        io,
-        &.{ exe, "serve", "--stdio", "--no-init", "--model", "fake" },
-        .{ .dir = tmp.dir },
-        &environ,
-        null,
-        messages.sink(),
-        ending.sink(),
-    );
-    defer child.stop();
-    const core = child.sink();
-
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try subscribeRoot(core, &messages);
-    try testing.expect(
-        core.send(
-            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
-        ),
-    );
-    try messages.waitForRunEnds(1);
-    const first = messages.events.items[0].response.outcome.result.attach.session;
+    var tc: TestCore = undefined;
+    try tc.init();
+    defer tc.deinit();
+    try tc.start(&.{ "serve", "--stdio", "--no-init", "--model", "fake" });
+    const core = tc.child.?.sink();
+    try tc.attachAndRun("ping");
+    const first = tc.messages.events.items[0].response.outcome.result.attach.session;
 
     try testing.expect(core.send(.{ .id = 2, .method = .restart }));
-    try messages.waitFor(.response, 4);
-    messages.collect();
-    const before = messages.events.items.len;
+    try tc.messages.waitFor(.response, 4);
+    tc.messages.collect();
+    const before = tc.messages.events.items.len;
     try testing.expectEqual(
         protocol.Response{ .id = 2, .outcome = .{ .result = .restart } },
-        messages.events.items[before - 1].response,
+        tc.messages.events.items[before - 1].response,
     );
 
     try testing.expect(core.send(.{ .id = 3, .method = .{ .attach = .{} } }));
     const root = try testing.allocator.dupe(u8, first.id);
     try testing.expect(core.send(.{ .id = 4, .method = .{ .subscribe = root } }));
-    try messages.waitFor(.replay_end, 2);
-    const after = messages.events.items[before..];
+    try tc.messages.waitFor(.replay_end, 2);
+    const after = tc.messages.events.items[before..];
     try testing.expectEqualStrings(first.id, after[0].response.outcome.result.attach.session.id);
     try testing.expectEqualStrings("fake/fake", after[0].response.outcome.result.attach.session.model);
     try testing.expectEqual(.response, std.meta.activeTag(after[1]));
@@ -1429,60 +1384,34 @@ test "the built jig restarts into a new core that goes on with the session and s
     try testing.expectEqual(.reply_start, std.meta.activeTag(after[4]));
     try testing.expectEqualStrings("pong", after[5].text_delta);
 
-    try testing.expect(
-        core.send(
-            .{ .id = 4, .method = .{ .submit = try promptFor(&messages, "ping") } },
-        ),
-    );
-    try messages.waitForRunEnds(2);
+    try testing.expect(core.send(.{ .id = 4, .method = .{ .submit = try promptFor(&tc.messages, "ping") } }));
+    try tc.messages.waitForRunEnds(2);
 }
 
 test "built jig reports unusable provider while working with another" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(testing.io, "jig");
-    try tmp.dir.writeFile(testing.io, .{ .sub_path = "jig/init.lua", .data =
+    var tc: TestCore = undefined;
+    try tc.init();
+    defer tc.deinit();
+    try tc.writeInit(
         \\jig.providers["hosted"] = { url = "https://llm.example/${HOSTED_ACCOUNT}/v1", models = { big = {} } }
-    });
-    const environ = try tmp.env(arena);
-
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-    const child = try Child.start(
-        testing.allocator,
-        testing.io,
-        &.{ exe, "serve", "--stdio", "--no-session", "--model", "fake" },
-        .{ .dir = tmp.dir },
-        &environ,
-        null,
-        messages.sink(),
-        ending.sink(),
     );
-    defer child.stop();
-    const core = child.sink();
+    try tc.start(&.{ "serve", "--stdio", "--no-session", "--model", "fake" });
+    const core = tc.child.?.sink();
 
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try messages.waitFor(.notice, 1);
-    try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.session.model);
+    try tc.messages.waitFor(.notice, 1);
+    try testing.expectEqualStrings(
+        "fake/fake",
+        tc.messages.events.items[0].response.outcome.result.attach.session.model,
+    );
     try testing.expectEqualStrings(
         "the provider hosted is not available: HOSTED_ACCOUNT is not set",
-        messages.events.items[1].notice.text,
+        tc.messages.events.items[1].notice.text,
     );
-    try subscribeRoot(core, &messages);
-    try testing.expect(
-        core.send(
-            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
-        ),
-    );
-    try messages.waitForRunEnds(1);
-    try testing.expectEqualStrings("pong", try messages.text(arena));
+    try subscribeRoot(core, &tc.messages);
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try promptFor(&tc.messages, "ping") } }));
+    try tc.messages.waitForRunEnds(1);
+    try testing.expectEqualStrings("pong", try tc.messages.text(tc.arena()));
 }
 
 test "a core that restarts before the first prompt keeps the model that it started with" {
@@ -1559,18 +1488,15 @@ test "a core that restarts before the first prompt keeps the model that it start
 }
 
 test "built jig runs init.lua defaults, notices and hooks" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
-
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "jig");
-    try tmp.dir.writeFile(io, .{ .sub_path = "jig/words.lua", .data = "return { ended = 'the run ended' }" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
+    var tc: TestCore = undefined;
+    try tc.init();
+    defer tc.deinit();
+    try tc.tmp.dir.createDirPath(testing.io, "jig");
+    try tc.tmp.dir.writeFile(testing.io, .{
+        .sub_path = "jig/words.lua",
+        .data = "return { ended = 'the run ended' }",
+    });
+    try tc.writeInit(
         \\local words = require("words")
         \\jig.agents.default = { model = "fake" }
         \\jig.providers["local"] = { url = "http://127.0.0.1:9/v1", models = { small = {} } }
@@ -1578,45 +1504,28 @@ test "built jig runs init.lua defaults, notices and hooks" {
         \\jig.on("run_end", function(ctx) jig.notify(words.ended); ctx.set("model", "local/small") end)
         \\jig.on("tool_call", function(_, call) return "no " .. call.name end)
         \\error("the rest is skipped")
-    });
-    var environ = try tmp.env(arena);
-
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-    const child = try Child.start(
-        testing.allocator,
-        io,
-        &.{ exe, "serve", "--stdio", "--no-session" },
-        .{ .dir = tmp.dir },
-        &environ,
-        null,
-        messages.sink(),
-        ending.sink(),
     );
-    defer child.stop();
-    const core = child.sink();
+    try tc.start(&.{ "serve", "--stdio", "--no-session" });
+    const core = tc.child.?.sink();
 
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try messages.waitFor(.notice, 2);
-    try testing.expectEqualStrings("fake/fake", messages.events.items[0].response.outcome.result.attach.session.model);
-    try testing.expectEqualStrings("init.lua:7: the rest is skipped", messages.events.items[1].notice.text);
-    try testing.expectEqualStrings("loaded", messages.events.items[2].notice.text);
-    try testing.expectEqual(.info, messages.events.items[2].notice.kind);
-
-    try subscribeRoot(core, &messages);
-    try testing.expect(
-        core.send(
-            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "tools") } },
-        ),
+    try tc.messages.waitFor(.notice, 2);
+    try testing.expectEqualStrings(
+        "fake/fake",
+        tc.messages.events.items[0].response.outcome.result.attach.session.model,
     );
-    try messages.waitForRunEnds(1);
-    messages.collect();
+    try testing.expectEqualStrings("init.lua:7: the rest is skipped", tc.messages.events.items[1].notice.text);
+    try testing.expectEqualStrings("loaded", tc.messages.events.items[2].notice.text);
+    try testing.expectEqual(.info, tc.messages.events.items[2].notice.kind);
+
+    try subscribeRoot(core, &tc.messages);
+    try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try promptFor(&tc.messages, "tools") } }));
+    try tc.messages.waitForRunEnds(1);
+    tc.messages.collect();
     // The hook blocks every call, so the script of the fake model writes no file here.
     var blocked: usize = 0;
     var ended = false;
-    for (messages.events.items) |event| switch (event) {
+    for (tc.messages.events.items) |event| switch (event) {
         .tool_result => |result| {
             try testing.expect(result.is_error);
             blocked += 1;
@@ -1628,9 +1537,9 @@ test "built jig runs init.lua defaults, notices and hooks" {
     try testing.expect(ended);
 
     // The hook selected a model, as a UI does.
-    try messages.waitFor(.selection, 1);
-    messages.collect();
-    const selected = for (messages.events.items) |event| switch (event) {
+    try tc.messages.waitFor(.selection, 1);
+    tc.messages.collect();
+    const selected = for (tc.messages.events.items) |event| switch (event) {
         .selection => |selection| break selection,
         else => {},
     } else unreachable;
@@ -1638,53 +1547,20 @@ test "built jig runs init.lua defaults, notices and hooks" {
 }
 
 test "built jig --no-init skips init.lua" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
-
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "jig");
-    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data = "jig.notify('loaded')" });
-    var environ = try tmp.env(arena);
-
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-    const child = try Child.start(
-        testing.allocator,
-        io,
-        &.{ exe, "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" },
-        .{ .dir = tmp.dir },
-        &environ,
-        null,
-        messages.sink(),
-        ending.sink(),
-    );
-    defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try subscribeRoot(child.sink(), &messages);
-    try testing.expect(
-        child.sink().send(
-            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
-        ),
-    );
-    try messages.waitForRunEnds(1);
-    try testing.expectEqual(0, messages.count(.notice));
+    var tc: TestCore = undefined;
+    try tc.init();
+    defer tc.deinit();
+    try tc.writeInit("jig.notify('loaded')");
+    try tc.start(&.{ "serve", "--stdio", "--no-session", "--no-init", "--model", "fake" });
+    try tc.attachAndRun("ping");
+    try testing.expectEqual(0, tc.messages.count(.notice));
 }
 
 test "the built jig freezes Lua tool and hook registration after init" {
-    var temp = try tools.TestDir.init();
-    defer temp.deinit();
-    const io = testing.io;
-    const dir = temp.tmp.dir;
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
-    _ = try temp.write("jig/init.lua",
+    var tc: TestCore = undefined;
+    try tc.init();
+    defer tc.deinit();
+    try tc.writeInit(
         \\local runs = 0
         \\jig.tool { name = "bash", execute = function() return "original " .. runs end }
         \\jig.on("turn_start", function()
@@ -1696,32 +1572,9 @@ test "the built jig freezes Lua tool and hook registration after init" {
         \\  runs = runs + 1
         \\end)
     );
-    const environ = try temp.tmp.env(temp.arena());
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-    const child = try Child.start(
-        testing.allocator,
-        io,
-        &.{ exe, "serve", "--stdio", "--no-session", "--model", "fake" },
-        .{ .dir = dir },
-        &environ,
-        null,
-        messages.sink(),
-        ending.sink(),
-    );
-    defer child.stop();
-    const core = child.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try subscribeRoot(core, &messages);
-    try testing.expect(
-        core.send(
-            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "$ ignored") } },
-        ),
-    );
-    try messages.waitForRunEnds(1);
-    for (messages.events.items) |event| {
+    try tc.start(&.{ "serve", "--stdio", "--no-session", "--model", "fake" });
+    try tc.attachAndRun("$ ignored");
+    for (tc.messages.events.items) |event| {
         if (event == .tool_result) {
             try testing.expectEqualStrings("original 1", event.tool_result.body[0].bundle.plain().?);
             return;
@@ -2000,57 +1853,25 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
 }
 
 test "the built jig holds the tools to the sandbox policy of init.lua and tells the model about it" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
-
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "jig");
-    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
+    var tc: TestCore = undefined;
+    try tc.init();
+    defer tc.deinit();
+    try tc.writeInit(
         \\jig.agents.default = { model = "fake" }
         \\jig.sandbox = { write = { deny = { ".", "" } } }
         \\jig.on("turn_start", function(_, event)
         \\  if event.prompt.jig.sandbox[1]:find("- Writes are not allowed below: ", 1, true) then
         \\    jig.notify("the prompt has the policy") end
         \\end)
-    });
-    var environ = try tmp.env(arena);
-
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-    const child = try Child.start(
-        testing.allocator,
-        io,
-        &.{ exe, "serve", "--stdio", "--no-session" },
-        .{ .dir = tmp.dir },
-        &environ,
-        null,
-        messages.sink(),
-        ending.sink(),
     );
-    defer child.stop();
-    const core = child.sink();
-
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try subscribeRoot(core, &messages);
-    try testing.expect(
-        core.send(
-            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "tools") } },
-        ),
-    );
-    try messages.waitForRunEnds(1);
-    messages.collect();
+    try tc.start(&.{ "serve", "--stdio", "--no-session" });
+    try tc.attachAndRun("tools");
+    tc.messages.collect();
 
     var refused: usize = 0;
     var told = false;
     var problem = false;
-    for (messages.events.items) |event| switch (event) {
+    for (tc.messages.events.items) |event| switch (event) {
         .tool_result => |result| if (result.body.len > 0 and std.mem.endsWith(
             u8,
             result.body[0].bundle.plain() orelse "",
@@ -2069,7 +1890,7 @@ test "the built jig holds the tools to the sandbox policy of init.lua and tells 
     try testing.expectEqual(2, refused);
     try testing.expect(told);
     try testing.expect(problem);
-    try testing.expectError(error.FileNotFound, tmp.dir.statFile(io, "fake.txt", .{}));
+    try testing.expectError(error.FileNotFound, tc.tmp.dir.statFile(testing.io, "fake.txt", .{}));
 }
 
 test "jig named jig-sandbox runs a program in the sandbox of the profile on fd 3" {
@@ -2129,17 +1950,10 @@ test "zig build installs the Lua type definitions below the prefix of jig" {
 }
 
 test "built jig leaves sandbox off by default and includes jig.prompt sections" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = testing.io;
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
-
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "jig");
-    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
+    var tc: TestCore = undefined;
+    try tc.init();
+    defer tc.deinit();
+    try tc.writeInit(
         \\jig.agents.default = { model = "fake" }
         \\jig.prompt.project = "Rules of the project."
         \\jig.on("turn_start", function(_, event)
@@ -2150,36 +1964,13 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
         \\    end
         \\  if prompt.project[1] ~= "Rules of the project." then jig.notify("missing: project") end
         \\end)
-    });
-    var environ = try tmp.env(arena);
-
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-    const child = try Child.start(
-        testing.allocator,
-        io,
-        &.{ exe, "serve", "--stdio", "--no-session" },
-        .{ .dir = tmp.dir },
-        &environ,
-        null,
-        messages.sink(),
-        ending.sink(),
     );
-    defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try subscribeRoot(child.sink(), &messages);
-    try testing.expect(
-        child.sink().send(
-            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
-        ),
-    );
-    try messages.waitForRunEnds(1);
-    messages.collect();
+    try tc.start(&.{ "serve", "--stdio", "--no-session" });
+    try tc.attachAndRun("ping");
+    tc.messages.collect();
 
     var told: ?[]const u8 = null;
-    for (messages.events.items) |event| switch (event) {
+    for (tc.messages.events.items) |event| switch (event) {
         .notice => |notice| {
             if (std.mem.eql(u8, notice.text, "sandbox") or std.mem.eql(u8, notice.text, "none")) told = notice.text;
             try testing.expect(!std.mem.startsWith(u8, notice.text, "missing"));
@@ -2191,20 +1982,16 @@ test "built jig leaves sandbox off by default and includes jig.prompt sections" 
 }
 
 test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    var tc: TestCore = undefined;
+    try tc.init();
+    defer tc.deinit();
+    const arena = tc.arena();
     const io = testing.io;
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
-    const prefix = Io.Dir.path.dirname(Io.Dir.path.dirname(exe).?).?;
+    const prefix = Io.Dir.path.dirname(Io.Dir.path.dirname(tc.exe).?).?;
     const docs = try Io.Dir.path.join(arena, &.{ prefix, "share", "jig", "doc" });
     const root = try Io.Dir.cwd().realPathFileAlloc(io, docs, arena);
 
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "jig");
-    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data =
+    try tc.writeInit(
         \\jig.agents.default = { model = "fake" }
         \\jig.on("turn_start", function(_, event)
         \\  local section = jig.paths.docs .. ": start with index.md"
@@ -2214,35 +2001,12 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
         \\  local has_sock = jig.paths.socket ~= nil and jig.paths.socket:sub(-5) == "/sock"
         \\  jig.notify((has_docs and has_web and has_sock) and "docs" or "no docs")
         \\end)
-    });
-    const environ = try tmp.env(arena);
-
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-    const child = try Child.start(
-        testing.allocator,
-        io,
-        &.{ exe, "serve", "--stdio", "--no-session" },
-        .{ .dir = tmp.dir },
-        &environ,
-        null,
-        messages.sink(),
-        ending.sink(),
     );
-    defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try subscribeRoot(child.sink(), &messages);
-    try testing.expect(
-        child.sink().send(
-            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
-        ),
-    );
-    try messages.waitForRunEnds(1);
-    messages.collect();
+    try tc.start(&.{ "serve", "--stdio", "--no-session" });
+    try tc.attachAndRun("ping");
+    tc.messages.collect();
     var told: ?[]const u8 = null;
-    for (messages.events.items) |event| switch (event) {
+    for (tc.messages.events.items) |event| switch (event) {
         .notice => |notice| if (std.mem.endsWith(u8, notice.text, "docs")) {
             told = notice.text;
         },
@@ -2253,27 +2017,23 @@ test "built jig exposes installed docs in prompt, jig.paths.docs and jig docs" {
     const run = try std.process.run(
         arena,
         io,
-        .{ .cwd = .{ .dir = tmp.dir }, .environ_map = &environ, .argv = &.{ exe, "docs" } },
+        .{ .cwd = .{ .dir = tc.tmp.dir }, .environ_map = &tc.environ, .argv = &.{ tc.exe, "docs" } },
     );
     try testing.expectEqualStrings(try arena.print("{s}\n", .{root}), run.stdout);
     const found = try std.process.run(
         arena,
         io,
-        .{ .cwd = .{ .dir = tmp.dir }, .environ_map = &environ, .argv = &.{ exe, "docs", "jig docs" } },
+        .{ .cwd = .{ .dir = tc.tmp.dir }, .environ_map = &tc.environ, .argv = &.{ tc.exe, "docs", "jig docs" } },
     );
     try testing.expect(std.mem.find(u8, found.stdout, "index.md:") != null);
 }
 
 test "built jig includes context files and skills in prompt and warns on duplicate skill" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    var tc: TestCore = undefined;
+    try tc.init();
+    defer tc.deinit();
+    const arena = tc.arena();
     const io = testing.io;
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
-
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
     const files = [_][2][]const u8{
         .{ "config/jig/AGENTS.md", "GLOBAL RULES" },
         .{ "config/jig/NOTES.md", "GLOBAL NOTES" },
@@ -2293,41 +2053,19 @@ test "built jig includes context files and skills in prompt and warns on duplica
         },
     };
     for (files) |file| {
-        try tmp.dir.createDirPath(io, Io.Dir.path.dirname(file[0]).?);
-        try tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
+        try tc.tmp.dir.createDirPath(io, Io.Dir.path.dirname(file[0]).?);
+        try tc.tmp.dir.writeFile(io, .{ .sub_path = file[0], .data = file[1] });
     }
-    const root = tmp.path();
-    var environ = try tmp.env(arena);
-    try environ.put("XDG_CONFIG_HOME", try Io.Dir.path.join(arena, &.{ root, "config" }));
-    try environ.put("XDG_DATA_HOME", try Io.Dir.path.join(arena, &.{ root, "data" }));
+    const root = tc.tmp.path();
+    try tc.environ.put("XDG_CONFIG_HOME", try Io.Dir.path.join(arena, &.{ root, "config" }));
+    try tc.environ.put("XDG_DATA_HOME", try Io.Dir.path.join(arena, &.{ root, "data" }));
 
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-    const child = try Child.start(
-        testing.allocator,
-        io,
-        &.{ exe, "serve", "--stdio", "--no-session" },
-        .{ .dir = tmp.dir },
-        &environ,
-        null,
-        messages.sink(),
-        ending.sink(),
-    );
-    defer child.stop();
-    try testing.expect(child.sink().send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try subscribeRoot(child.sink(), &messages);
-    try testing.expect(
-        child.sink().send(
-            .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
-        ),
-    );
-    try messages.waitForRunEnds(1);
-    messages.collect();
+    try tc.start(&.{ "serve", "--stdio", "--no-session" });
+    try tc.attachAndRun("ping");
+    tc.messages.collect();
 
     var duplicate = false;
-    for (messages.events.items) |event| switch (event) {
+    for (tc.messages.events.items) |event| switch (event) {
         .notice => |notice| {
             errdefer std.debug.print("{s}\n", .{notice.text});
             try testing.expect(!std.mem.startsWith(u8, notice.text, "missing: "));
@@ -2343,12 +2081,11 @@ test "built jig includes context files and skills in prompt and warns on duplica
 }
 
 test "built jig with --log-file writes structured HTTP and retry logs" {
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+    var tc: TestCore = undefined;
+    try tc.init();
+    defer tc.deinit();
+    const arena = tc.arena();
     const io = testing.io;
-    const exe = try builtJig();
-    defer testing.allocator.free(exe);
 
     const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
     var listener = try addr.listen(io, .{ .reuse_address = true });
@@ -2402,47 +2139,20 @@ test "built jig with --log-file writes structured HTTP and retry logs" {
     var task = try io.concurrent(Server.run, .{ &listener, io });
     defer task.cancel(io) catch {}; // ziglint-ignore: Z026
 
-    var tmp = try helpers.TempDir.init();
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(io, "jig");
-    const init_lua = try arena.print(
+    try tc.writeInit(try arena.print(
         \\jig.providers["demo"] = {{
         \\  url = "http://127.0.0.1:{d}/v1/chat/completions",
         \\  shape = "chat_completions",
         \\  models = {{ fast = {{}} }},
         \\}}
         \\jig.agents.default = {{ model = "demo/fast" }}
-    , .{port});
-    try tmp.dir.writeFile(io, .{ .sub_path = "jig/init.lua", .data = init_lua });
-    const environ = try tmp.env(arena);
-
-    var messages: Messages = .{ .skip = helpers.isState };
-    defer messages.deinit();
-    var ending: Ending = .{};
-    defer ending.deinit();
-    const child = try Child.start(
-        testing.allocator,
-        io,
-        &.{ exe, "serve", "--stdio", "--no-session", "--log-file", "core.log" },
-        .{ .dir = tmp.dir },
-        &environ,
-        null,
-        messages.sink(),
-        ending.sink(),
-    );
-    defer child.stop();
-
-    const core = child.sink();
-    try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
-    try subscribeRoot(core, &messages);
-    try testing.expect(
-        core.send(.{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } }),
-    );
-    try messages.waitForRunEnds(1);
-    try testing.expectEqualStrings("ok", try messages.text(arena));
+    , .{port}));
+    try tc.start(&.{ "serve", "--stdio", "--no-session", "--log-file", "core.log" });
+    try tc.attachAndRun("ping");
+    try testing.expectEqualStrings("ok", try tc.messages.text(arena));
     try task.await(io);
 
-    const logged = try tmp.dir.readFileAlloc(io, "core.log", arena, .limited(16 * 1024));
+    const logged = try tc.tmp.dir.readFileAlloc(io, "core.log", arena, .limited(16 * 1024));
     try testing.expect(std.mem.find(u8, logged, "Z warn http: request_http_error model=fast status=503") != null);
     try testing.expect(std.mem.find(u8, logged, "Z warn session: retry model=demo/fast attempt=1/") != null);
     try testing.expect(std.mem.find(u8, logged, "Z info http: request_done model=fast status=200") != null);
