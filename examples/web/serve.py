@@ -7,7 +7,8 @@ Usage:
   serve.py [--port PORT] [--background] (--socket PATH | --session ID)
 
 Core messages go to the browser as server-sent events on /events. Requests come
-back as POSTs to /rpc.
+back as POSTs to /rpc. A POST to /open opens a session, starting a core for it
+when no core runs it.
 """
 
 import argparse
@@ -58,8 +59,9 @@ class SpawnedCore:
     """A core that the proxy starts. The proxy keeps its standard input open,
     so the core runs while the proxy runs or a UI is connected."""
 
-    def __init__(self, argv):
-        self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    def __init__(self, argv, cwd=None):
+        self.process = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, cwd=cwd)
+        self.id = None
         self.lock = threading.Lock()
         self.next_id = 1
         self.waiting = {}
@@ -110,6 +112,7 @@ class SpawnedCore:
             if info and info.get("id"):
                 path = os.path.join(_runtime_parent(), info["id"], "sock")
                 if _socket_accepts(path):
+                    self.id = info["id"]
                     return path
             self.ended.wait(0.05)
         raise OSError("the core's socket is not available")
@@ -133,10 +136,136 @@ class SpawnedCore:
         return self.process.wait()
 
 
+class LiveCore:
+    """A core that another process started, found by its socket's path."""
+
+    def __init__(self, path):
+        self.path = path
+
+    def socket_path(self):
+        return self.path
+
+    def settle(self, timeout=2.0):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if _socket_accepts(self.path):
+                return "restart"
+            time.sleep(0.1)
+        return "end"
+
+    def alive(self):
+        if not os.path.exists(self.path):
+            return False
+        pid_path = os.path.join(os.path.dirname(self.path), "pid")
+        try:
+            with open(pid_path, "r", encoding="utf-8") as f:
+                pid = int(f.read().strip())
+            if pid > 0:
+                os.kill(pid, 0)
+                return True
+        except (OSError, ValueError):
+            pass
+        return _socket_accepts(self.path)
+
+
+class Cores:
+    """The cores that browser tabs use: the first core, the cores the proxy
+    starts, and live cores of other processes."""
+
+    def __init__(self, jig, core_args):
+        self.jig = jig
+        self.base_args = _without_session(core_args)
+        self.lock = threading.Lock()
+        self.open_lock = threading.Lock()
+        self.started = []
+        self.first = None
+        self.changed = threading.Event()
+
+    def start(self, args, cwd=None):
+        core = SpawnedCore([self.jig, "serve", "--stdio", *args], cwd)
+        try:
+            core.socket_path()
+        except OSError:
+            core.close()
+            raise
+        with self.lock:
+            self.started.append(core)
+        threading.Thread(target=self._watch, args=(core,), daemon=True).start()
+        return core
+
+    def _watch(self, core):
+        core.ended.wait()
+        self.changed.set()
+
+    def running(self):
+        with self.lock:
+            return any(not core.ended.is_set() for core in self.started)
+
+    def find(self, sid):
+        with self.lock:
+            for core in self.started:
+                if core.id == sid and not core.ended.is_set():
+                    return core
+        return None
+
+    def target(self, sid):
+        """The core for a session id, or the first core without one."""
+        if not sid:
+            return self.first
+        return self.find(sid) or LiveCore(os.path.join(_runtime_parent(), sid, "sock"))
+
+    def open(self, sid):
+        """Makes sure a core runs the session and returns its id. "new" starts
+        a new session. Raises LookupError for an unknown session."""
+        with self.open_lock:
+            if not sid:
+                if isinstance(self.first, SpawnedCore):
+                    self.first.socket_path()
+                    return self.first.id
+                info = _probe_socket(self.first.path)
+                if not info or not info.get("id"):
+                    raise OSError("the core's socket is not available")
+                return info["id"]
+            if sid == "new":
+                return self.start(self.base_args).id
+            if not _valid_session_id(sid):
+                raise LookupError(sid)
+            if self.find(sid) or _socket_accepts(os.path.join(_runtime_parent(), sid, "sock")):
+                return sid
+            entry = next((e for e in list_sessions(show_all=True) if e["id"] == sid), None)
+            if entry is None or entry["older_core"]:
+                raise LookupError(sid)
+            return self.start([*self.base_args, "--session", sid], entry["cwd"] or None).id
+
+    def close(self):
+        with self.lock:
+            started = list(self.started)
+        codes = [core.close() for core in started]
+        return codes[0] if codes else 0
+
+
+def _without_session(args):
+    out = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg == "--session":
+            skip = True
+        elif arg not in ("--continue", "-c"):
+            out.append(arg)
+    return out
+
+
+def _valid_session_id(sid):
+    return bool(sid) and "/" not in sid and sid not in (".", "..")
+
+
 class SocketClient:
-    def __init__(self, sock):
+    def __init__(self, sock, core):
         self.token = secrets.token_hex(8)
         self.sock = sock
+        self.core = core
         self.queue = queue.Queue()
         self.write_lock = threading.Lock()
         self.closed = False
@@ -162,29 +291,27 @@ class SocketClient:
 
 
 class SocketBridge:
-    """Serves each browser connection as a separate UI on the core's socket.
-    `locate` returns the socket's path. `settle` says what a closed socket
-    means: "end" when the core ended, "restart" when a new core listens."""
+    """Serves each browser connection as a separate UI on a core's socket."""
 
-    def __init__(self, locate, settle, disconnect_grace=2.0):
-        self.locate = locate
-        self.settle = settle
+    def __init__(self, disconnect_grace=2.0):
         self.disconnect_grace = disconnect_grace
         self.lock = threading.Lock()
         self.clients = {}
         self.pending_close = set()
         self.stopping = threading.Event()
-        self.core_gone = threading.Event()
 
-    def connect(self):
-        path = self.locate()
+    def connect(self, core):
+        """Connects a new UI to `core`, which has `socket_path()` and
+        `settle()`. `settle` says what a closed socket means: "end" when the
+        core ended, "restart" when a new core listens."""
+        path = core.socket_path()
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             sock.connect(path)
         except OSError:
             sock.close()
             raise
-        client = SocketClient(sock)
+        client = SocketClient(sock, core)
         with self.lock:
             if self.stopping.is_set():
                 client.closed = True
@@ -241,21 +368,16 @@ class SocketBridge:
             expected = client.closed or self.stopping.is_set()
         if not expected:
             # After a restart the browser reconnects and attaches to the new core.
-            if self.settle() == "end":
+            if client.core.settle() == "end":
                 client.put("end", "{}")
-                if not self._accepts():
-                    self.core_gone.set()
             client.put("close", None)
 
-    def _accepts(self):
-        try:
-            return _socket_accepts(self.locate())
-        except OSError:
-            return False
+    def has_clients(self):
+        with self.lock:
+            return bool(self.clients)
 
     def close_all(self):
         self.stopping.set()
-        self.core_gone.set()
         with self.lock:
             to_close = list(self.clients.values()) + list(self.pending_close)
             self.clients.clear()
@@ -268,40 +390,8 @@ class SocketBridge:
             client.put("close", None)
             client.close_socket()
 
-    def _core_alive_fast(self):
-        try:
-            path = self.locate()
-        except OSError:
-            return False
-        if not os.path.exists(path):
-            return False
-        pid_path = os.path.join(os.path.dirname(path), "pid")
-        try:
-            with open(pid_path, "r", encoding="utf-8") as f:
-                pid = int(f.read().strip())
-            if pid > 0:
-                os.kill(pid, 0)
-                return True
-        except (OSError, ValueError):
-            pass
-        return _socket_accepts(path)
 
-    def watch(self, shutdown_fn):
-        while not self.stopping.is_set():
-            self.core_gone.wait(timeout=0.5)
-            if self.stopping.is_set():
-                return
-            if self.core_gone.is_set():
-                shutdown_fn()
-                return
-            with self.lock:
-                has_clients = bool(self.clients)
-            if not has_clients and not self._core_alive_fast():
-                shutdown_fn()
-                return
-
-
-def handler(bridge, token, port):
+def handler(bridge, cores, token, port):
     hosts = {f"127.0.0.1:{port}", f"localhost:{port}"}
 
     class Handler(BaseHTTPRequestHandler):
@@ -335,7 +425,7 @@ def handler(bridge, token, port):
                 return
             path, query = checked
             if path == "/events":
-                return self.events()
+                return self.events(query)
             if path == "/sessions":
                 show_all = query.get("all", ["0"])[0] in ("1", "true")
                 cwd = query.get("cwd", [""])[0]
@@ -357,22 +447,39 @@ def handler(bridge, token, port):
             if checked is None:
                 return
             path, query = checked
-            if path != "/rpc":
+            if path not in ("/rpc", "/open"):
                 return self.reply(404, b"not found\n")
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
             try:
                 request = json.loads(body)
             except ValueError:
                 return self.reply(400, b"invalid JSON\n")
+            if path == "/open":
+                return self.open(request)
             if not isinstance(request, dict) or "method" not in request:
                 return self.reply(400, b"not a request\n")
             if not bridge.send(query.get("client", [""])[0], request):
                 return self.reply(409, b"unknown client\n")
             self.reply(204, b"")
 
-        def events(self):
+        def open(self, request):
+            sid = request.get("session") if isinstance(request, dict) else None
+            if sid is not None and not isinstance(sid, str):
+                return self.reply(400, b"invalid session\n")
             try:
-                client = bridge.connect()
+                sid = cores.open(sid)
+            except LookupError:
+                return self.reply(404, b"unknown session\n")
+            except OSError:
+                return self.reply(503, b"core unavailable\n")
+            self.reply(200, json.dumps({"session": sid}).encode(), "application/json; charset=utf-8")
+
+        def events(self, query):
+            sid = query.get("session", [""])[0]
+            if sid and not _valid_session_id(sid):
+                return self.reply(404, b"unknown session\n")
+            try:
+                client = bridge.connect(cores.target(sid))
             except OSError:
                 return self.reply(503, b"core unavailable\n")
             self.send_response(200)
@@ -468,30 +575,26 @@ def main():
         print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
         _daemonize()
 
-    core = None
+    cores = Cores(args.jig, args.core_args)
     if sock_path:
-        bridge = SocketBridge(lambda: sock_path, lambda: "end")
+        cores.first = LiveCore(sock_path)
     else:
-        core = SpawnedCore([args.jig, "serve", "--stdio", *args.core_args])
         try:
-            core.socket_path()
+            cores.first = cores.start(args.core_args)
         except OSError as err:
-            core.close()
             sys.exit(f"serve.py: {err}")
-        bridge = SocketBridge(core.socket_path, core.settle)
-    server.RequestHandlerClass = handler(bridge, token, port)
+    bridge = SocketBridge()
+    server.RequestHandlerClass = handler(bridge, cores, token, port)
     if not args.background:
         print(f"http://127.0.0.1:{port}/?token={token}", flush=True)
-    stop = core.ended if core else bridge.core_gone
-    signal.signal(signal.SIGTERM, lambda *_: stop.set())
-    if core:
-        def watch():
-            core.ended.wait()
-            server.shutdown()
+    stop = threading.Event()
 
-        threading.Thread(target=watch, daemon=True).start()
-    else:
-        threading.Thread(target=bridge.watch, args=(server.shutdown,), daemon=True).start()
+    def on_term(*_):
+        stop.set()
+        cores.changed.set()
+
+    signal.signal(signal.SIGTERM, on_term)
+    threading.Thread(target=watch, args=(cores, bridge, stop, server.shutdown), daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -499,8 +602,25 @@ def main():
     finally:
         bridge.close_all()
         server.server_close()
-    if core:
-        sys.exit(core.close())
+    code = cores.close()
+    if not sock_path:
+        sys.exit(code)
+
+
+def watch(cores, bridge, stop, shutdown):
+    """Shuts the server down on SIGTERM, or when no core that the proxy
+    started runs and no tab uses the first core of another process."""
+    while not bridge.stopping.is_set():
+        cores.changed.wait(timeout=0.5)
+        cores.changed.clear()
+        if stop.is_set():
+            break
+        if cores.running():
+            continue
+        first = cores.first
+        if isinstance(first, SpawnedCore) or (not bridge.has_clients() and not first.alive()):
+            break
+    shutdown()
 
 
 def default_jig():

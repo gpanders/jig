@@ -6,6 +6,7 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 
 let client = "";
+let events = null;
 let nextId = 1;
 const pending = new Map();
 
@@ -984,6 +985,7 @@ function renderStatus(status) {
   retryState = status.retry ?? null;
   renderRetry();
   if (status.run && !running) runSince = Date.now();
+  if (!status.run && running) listSessions();
   running = Boolean(status.run);
   if (statusTimer) {
     clearInterval(statusTimer);
@@ -1123,9 +1125,10 @@ function showSessions(list) {
     button.onclick = () => {
       if (entry.older_core) {
         note("err", "cannot open session: it is held by an older jig");
-      } else if (!current) {
-        note("info", `start jig with --session ${entry.id} to open another session in the web UI`);
+        return;
       }
+      if (!current) openSession(entry.id);
+      if (narrowQuery.matches) showSidebar(false);
     };
     nodes.push(button);
   }
@@ -1302,25 +1305,57 @@ function attach() {
   });
 }
 
-function connect() {
-  const events = new EventSource(`/events?token=${encodeURIComponent(token)}`);
-  events.addEventListener("hello", (event) => {
+function sessionInHash() {
+  try {
+    return decodeURIComponent(location.hash.slice(1));
+  } catch {
+    return "";
+  }
+}
+
+async function openSession(id) {
+  const response = await fetch(`/open?token=${encodeURIComponent(token)}`, {
+    method: "POST",
+    body: JSON.stringify(id ? { session: id } : {}),
+  }).catch(() => null);
+  if (!response?.ok) {
+    const reason = response ? (await response.text()).trim() : "the proxy is not reachable";
+    note("err", `cannot open session: ${reason}`);
+    if (!events && id) openSession("");
+    else if (!events) statusLine("Cannot reach the core", "");
+    return;
+  }
+  const opened = (await response.json()).session;
+  history.replaceState(null, "", `${location.pathname}${location.search}#${encodeURIComponent(opened)}`);
+  connect(opened);
+}
+
+function connect(id) {
+  if (events) events.close();
+  pending.clear();
+  const params = new URLSearchParams({ token, session: id });
+  const source = new EventSource(`/events?${params}`);
+  events = source;
+  source.addEventListener("hello", (event) => {
     client = JSON.parse(event.data).client;
     for (const [id] of pending) settle({ id, error: { code: "detached", message: "reconnected" } });
     $("dialogs").replaceChildren();
     attach();
   });
-  events.addEventListener("end", () => {
-    events.close();
+  source.addEventListener("end", () => {
+    source.close();
     renderStatus({ idle: {} });
     statusLine("The core ended", "");
   });
-  events.onmessage = (event) => {
+  source.onmessage = (event) => {
     const message = JSON.parse(event.data);
     if ("method" in message) handle(message);
     else settle(message);
   };
-  events.onerror = () => statusLine("Reconnecting", "");
+  source.onerror = () => {
+    if (source.readyState === EventSource.CLOSED) statusLine("Cannot connect to the session", "");
+    else statusLine("Reconnecting", "");
+  };
 }
 
 function fitPrompt() {
@@ -1374,6 +1409,14 @@ function showSidebar(on) {
 }
 
 $("hide-sidebar").onclick = () => showSidebar(false);
+$("new-session").onclick = () => {
+  openSession("new");
+  if (narrowQuery.matches) showSidebar(false);
+};
+addEventListener("hashchange", () => {
+  const id = sessionInHash();
+  if (id && id !== session?.id) openSession(id);
+});
 $("show-sidebar").onclick = (event) => {
   event.stopPropagation();
   showSidebar(true);
@@ -1432,4 +1475,4 @@ setThinking(options.thinking);
 setTools(options.tools);
 setTimestamps(options.timestamps);
 renderSend();
-connect();
+openSession(sessionInHash());

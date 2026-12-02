@@ -8,7 +8,7 @@ A reference UI for jig in a browser. It uses only the protocol, so it shows wher
 mise run web -- -- --model fake --no-session
 ```
 
-`serve.py` starts `jig serve --stdio` with the arguments after `--` and prints a URL with a token. Open the URL. The server listens only on `127.0.0.1`. The core runs until the proxy exits and the last browser tab closes.
+`serve.py` starts `jig serve --stdio` with the arguments after `--` and prints a URL with a token. Open the URL. The server listens only on `127.0.0.1`. The proxy exits when no core that it started runs. Each core runs until the proxy exits and the last browser tab on it closes.
 
 To attach to an already running core instead of starting a new one:
 
@@ -25,6 +25,8 @@ python3 examples/web/serve.py --port 0 --socket /path/to/sock --background
 
 To launch the web UI from a running Jig session's command palette, copy `examples/web/init.lua` into your configuration directory as `web.lua` and add `require("web")` to `init.lua`.
 
+The sidebar lists the sessions in the current directory, or in all directories. Click a session to open it in the tab. If the session has a live core, the tab attaches to that core. If not, the proxy starts `jig serve --stdio --session ID` in the session's directory. The `+` button starts a new session in a new core. The URL's fragment holds the session's ID, so a reload or a copied link opens the same session.
+
 The settings menu (the gear icon) sets the theme, the reply font, light or dark, and how tool calls, thinking and timestamps show. The browser keeps the theme, the font and the light or dark choice.
 
 The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow` and `$ COMMAND`. The `tools` script writes `fake.txt` in the working directory.
@@ -34,10 +36,11 @@ The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow` and `$ 
 - The browser reads core messages from `/events` as server-sent events.
 - The browser sends each request as a POST to `/rpc`.
 - The browser reads saved and live sessions from `/sessions`.
-- Each browser tab is a separate UI on the core's socket, so several tabs can be open at once.
+- A POST to `/open` with a session ID, `"new"` or no session makes sure that a core runs the session and returns its ID. The browser then reads `/events?session=ID`.
+- Each browser tab is a separate UI on its core's socket, so several tabs can be open at once on the same or different sessions.
 - When the core restarts, each tab reconnects and attaches to the new core.
 - In the prompt box, press `Enter` to send, `Shift+Enter` for a newline, and `Alt+Enter` to interrupt an active run and send immediately.
-- `/events`, `/rpc`, and `/sessions` need the token. All requests need a `Host` of `127.0.0.1` or `localhost`. Without these checks, any web page could send prompts to the agent.
+- `/events`, `/rpc`, `/open` and `/sessions` need the token. All requests need a `Host` of `127.0.0.1` or `localhost`. Without these checks, any web page could send prompts to the agent.
 
 ## Vendored libraries
 

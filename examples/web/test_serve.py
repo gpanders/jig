@@ -34,6 +34,7 @@ class Proxy:
         env["XDG_RUNTIME_DIR"] = os.path.join(root, "rt")
         env["TMPDIR"] = env["XDG_RUNTIME_DIR"]
         os.makedirs(env["XDG_RUNTIME_DIR"], mode=0o700, exist_ok=True)
+        self.env = env
         self.process = subprocess.Popen(
             [sys.executable, os.path.join(HERE, "serve.py"), "--port", "0", "--jig", JIG, "--", *core_args],
             stdout=subprocess.PIPE,
@@ -64,14 +65,24 @@ class Proxy:
             self.process.stdout.close()
         self._tmp.cleanup()
 
-    def get(self, path, token=None, host=None):
-        request = urllib.request.Request(f"{self.base}{path}?token={token or self.token}")
+    def get(self, path, token=None, host=None, session=None):
+        query = f"?token={token or self.token}"
+        if session:
+            query += f"&session={session}"
+        request = urllib.request.Request(f"{self.base}{path}{query}")
         if host:
             request.add_header("Host", host)
         return urllib.request.urlopen(request, timeout=10)
 
-    def connect(self):
-        return Client(self, self.get("/events"))
+    def connect(self, session=None):
+        return Client(self, self.get("/events", session=session))
+
+    def open(self, session=None):
+        body = json.dumps({} if session is None else {"session": session}).encode()
+        url = f"{self.base}/open?token={self.token}"
+        request = urllib.request.Request(url, data=body, method="POST")
+        with urllib.request.urlopen(request, timeout=20) as response:
+            return json.loads(response.read())["session"]
 
 
 class Client:
@@ -284,6 +295,103 @@ class ServeTest(unittest.TestCase):
         self.assertEqual([], attached["jobs"])
         self.assertEqual("invalid", client.call("stop_job", {"id": "bad"})["error"]["code"])
         self.assertEqual("unknown_job", client.call("stop_job", {"id": f"{sid}/99"})["error"]["code"])
+
+
+def session_of(client):
+    return client.attach()["result"]["session"]["id"]
+
+
+@unittest.skipUnless(os.path.exists(JIG), "jig is not built")
+class SwitchTest(unittest.TestCase):
+    def setUp(self):
+        self.proxy = Proxy("--no-init", "--model", "fake")
+        self.addCleanup(self.proxy.close)
+
+    def saved_session(self):
+        core = subprocess.Popen(
+            [JIG, "serve", "--stdio", "--no-init", "--model", "fake"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env=self.proxy.env,
+        )
+
+        def send(request):
+            core.stdin.write((json.dumps(request) + "\n").encode())
+            core.stdin.flush()
+
+        def until(test):
+            while True:
+                ready, _, _ = select.select([core.stdout], [], [], 10.0)
+                self.assertTrue(ready, "the core did not answer")
+                message = json.loads(core.stdout.readline())
+                if test(message):
+                    return message
+
+        send({"id": 1, "method": "attach", "params": {"version": 1, "name": "test"}})
+        sid = until(lambda m: m.get("id") == 1)["result"]["session"]["id"]
+        send({"id": 2, "method": "subscribe", "params": sid})
+        send({"id": 3, "method": "submit", "params": {"agent": sid, "text": "ping"}})
+        until(lambda m: m.get("method") == "text_delta")
+        until(lambda m: m.get("method") == "status" and not m["params"].get("run"))
+        core.stdin.close()
+        core.wait(timeout=10)
+        core.stdout.close()
+        return sid
+
+    def test_open_without_a_session_returns_the_first_core(self):
+        client = self.proxy.connect()
+        self.addCleanup(client.close)
+        self.assertEqual(session_of(client), self.proxy.open())
+
+    def test_a_tab_opens_a_new_session(self):
+        first = self.proxy.open()
+        fresh = self.proxy.open("new")
+        self.assertNotEqual(first, fresh)
+        client = self.proxy.connect(fresh)
+        self.addCleanup(client.close)
+        self.assertEqual(fresh, session_of(client))
+        self.assertIsNone(client.call("submit", {"agent": fresh, "text": "ping"})["result"])
+        reply = client.until(lambda message: message.get("method") == "text_delta")
+        self.assertEqual("pong", reply["params"])
+
+    def test_a_tab_opens_a_live_session_on_its_core(self):
+        first = self.proxy.open()
+        fresh = self.proxy.open("new")
+        self.assertEqual(first, self.proxy.open(first))
+        back = self.proxy.connect(first)
+        self.addCleanup(back.close)
+        self.assertEqual(first, session_of(back))
+        other = self.proxy.connect(fresh)
+        self.addCleanup(other.close)
+        self.assertEqual(fresh, session_of(other))
+
+    def test_a_tab_opens_a_saved_session_in_a_new_core(self):
+        saved = self.saved_session()
+        self.assertEqual(saved, self.proxy.open(saved))
+        client = self.proxy.connect(saved)
+        self.addCleanup(client.close)
+        self.assertEqual(saved, session_of(client))
+
+    def test_open_rejects_an_unknown_session(self):
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            self.proxy.open("nope")
+        self.assertEqual(404, caught.exception.code)
+
+    def test_the_proxy_runs_while_a_core_it_started_runs(self):
+        first = self.proxy.connect()
+        self.addCleanup(first.close)
+        session_of(first)
+        fresh = self.proxy.open("new")
+        first.call("stop")
+        event = None
+        while event not in ("end", "eof"):
+            event, _ = first.event()
+        self.assertEqual("end", event)
+        client = self.proxy.connect(fresh)
+        self.addCleanup(client.close)
+        self.assertEqual(fresh, session_of(client))
+        client.call("stop")
+        self.assertEqual(0, self.proxy.process.wait(timeout=10))
 
 
 class JournalSummaryTest(unittest.TestCase):
