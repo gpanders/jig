@@ -1043,10 +1043,7 @@ fn basenameOf(path: []const u8) []const u8 {
 
 fn toLowerBuf(text: []const u8, buf: *[64]u8) ?[]const u8 {
     if (text.len > buf.len) return null;
-    for (text, 0..) |byte, index| {
-        buf[index] = std.ascii.toLower(byte);
-    }
-    return buf[0..text.len];
+    return std.ascii.lowerString(buf, text);
 }
 
 fn isLowerIdent(text: []const u8) bool {
@@ -1092,33 +1089,103 @@ fn hasTokenKind(code: []const u8, ranges: []const Range, token: []const u8, kind
     return false;
 }
 
-test "syntax: bash highlights keywords, strings, comments, numbers, functions, and operators" {
+test "syntax: bundled grammars highlight expected token kinds" {
     var languages = try testLanguages();
     defer languages.deinit();
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
 
-    const code =
-        \\# greet
-        \\if true; then
-        \\  echo -n "hello" 2>/dev/null | cat
-        \\fi
-    ;
-    const ranges = try languages.highlight(arena_state.allocator(), "bash", code);
-    try testing.expectEqual(null, languages.takeNotice());
-    try expectValidRanges(code, ranges);
-    try expectTokenKind(code, ranges, "# greet", .comment);
-    try expectTokenKind(code, ranges, "if", .keyword);
-    try expectTokenKind(code, ranges, "then", .keyword);
-    try expectTokenKind(code, ranges, "fi", .keyword);
-    try expectTokenKind(code, ranges, "echo", .function);
-    try expectTokenKind(code, ranges, "\"hello\"", .string);
-    try expectTokenKind(code, ranges, "2", .number);
-    try expectTokenKind(code, ranges, ">", .operator);
-    try expectTokenKind(code, ranges, "|", .operator);
-    // Bash highlights.scm uses #match? for flags starting with "-"; skipped safely.
-    try testing.expect(!hasTokenKind(code, ranges, "-n", .number));
+    const Token = struct { []const u8, Kind };
+    const Case = struct {
+        hint: []const u8,
+        code: []const u8,
+        want: []const Token,
+        absent: []const Token = &.{},
+    };
+    const cases = [_]Case{
+        .{
+            .hint = "bash",
+            .code =
+            \\# greet
+            \\if true; then
+            \\  echo -n "hello" 2>/dev/null | cat
+            \\fi
+            ,
+            .want = &.{
+                .{ "# greet", .comment }, .{ "if", .keyword },   .{ "then", .keyword },     .{ "fi", .keyword },
+                .{ "echo", .function },   .{ "\"hello\"", .string }, .{ "2", .number },     .{ ">", .operator },
+                .{ "|", .operator },
+            },
+            // Bash highlights.scm uses #match? for flags starting with "-"; skipped safely.
+            .absent = &.{.{ "-n", .number }},
+        },
+        .{
+            .hint = "application/json",
+            .code = "{\"name\": \"jig\", \"count\": 42, \"ok\": true, \"empty\": null}",
+            .want = &.{
+                .{ "\"name\"", .string }, .{ "\"jig\"", .string }, .{ "42", .number },
+                .{ "true", .number },     .{ "null", .number },
+            },
+        },
+        .{
+            .hint = "js",
+            .code =
+            \\// add numbers
+            \\function add(a, b) {
+            \\  const msg = `hi ${a + 1}`;
+            \\  return msg;
+            \\}
+            ,
+            .want = &.{
+                .{ "// add numbers", .comment }, .{ "function", .keyword }, .{ "add", .function },
+                .{ "const", .keyword },          .{ "return", .keyword },   .{ "1", .number },
+                .{ "+", .operator },             .{ "${", .punctuation },   .{ "`hi ", .string },
+            },
+        },
+        .{
+            .hint = "lua",
+            .code =
+            \\-- greet user
+            \\local function greet(name)
+            \\  if name == "jig" then
+            \\    print(42, true)
+            \\  end
+            \\  return name
+            \\end
+            ,
+            .want = &.{
+                .{ "-- greet user", .comment }, .{ "local", .keyword },   .{ "function", .keyword },
+                .{ "if", .keyword },            .{ "then", .keyword },    .{ "return", .keyword },
+                .{ "greet", .function },        .{ "print", .function },  .{ "\"jig\"", .string },
+                .{ "42", .number },             .{ "true", .number },     .{ "==", .operator },
+                .{ ",", .punctuation },
+            },
+        },
+        .{
+            .hint = "src/math.zig",
+            .code =
+            \\// add two numbers
+            \\pub fn add(a: u32, b: u32) u32 {
+            \\    const label = "sum";
+            \\    _ = label;
+            \\    return a + b + 1;
+            \\}
+            ,
+            .want = &.{
+                .{ "// add two numbers", .comment }, .{ "pub", .keyword },    .{ "fn", .keyword },
+                .{ "add", .function },               .{ "u32", .type },       .{ "const", .keyword },
+                .{ "\"sum\"", .string },             .{ "return", .keyword }, .{ "1", .number },
+            },
+        },
+    };
+    for (cases) |case| {
+        const ranges = try languages.highlight(arena_state.allocator(), case.hint, case.code);
+        try testing.expectEqual(null, languages.takeNotice());
+        try expectValidRanges(case.code, ranges);
+        for (case.want) |tok| try expectTokenKind(case.code, ranges, tok[0], tok[1]);
+        for (case.absent) |tok| try testing.expect(!hasTokenKind(case.code, ranges, tok[0], tok[1]));
+    }
 }
 
 test "syntax: grammars load lazily and later overlapping patterns win" {
@@ -1146,112 +1213,6 @@ test "syntax: grammars load lazily and later overlapping patterns win" {
     try expectValidRanges(code, ranges);
     try expectTokenKind(code, ranges, "x", .keyword);
     try testing.expect(!hasTokenKind(code, ranges, "x", .string));
-}
-
-test "syntax: json highlights strings, numbers, and builtin constants" {
-    var languages = try testLanguages();
-    defer languages.deinit();
-
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-
-    const code = "{\"name\": \"jig\", \"count\": 42, \"ok\": true, \"empty\": null}";
-    const ranges = try languages.highlight(arena_state.allocator(), "application/json", code);
-    try expectValidRanges(code, ranges);
-    try expectTokenKind(code, ranges, "\"name\"", .string);
-    try expectTokenKind(code, ranges, "\"jig\"", .string);
-    try expectTokenKind(code, ranges, "42", .number);
-    try expectTokenKind(code, ranges, "true", .number);
-    try expectTokenKind(code, ranges, "null", .number);
-}
-
-test "syntax: javascript highlights keywords, strings, comments, numbers, functions, operators, and punctuation" {
-    var languages = try testLanguages();
-    defer languages.deinit();
-
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-
-    const code =
-        \\// add numbers
-        \\function add(a, b) {
-        \\  const msg = `hi ${a + 1}`;
-        \\  return msg;
-        \\}
-    ;
-    const ranges = try languages.highlight(arena_state.allocator(), "js", code);
-    try expectValidRanges(code, ranges);
-    try expectTokenKind(code, ranges, "// add numbers", .comment);
-    try expectTokenKind(code, ranges, "function", .keyword);
-    try expectTokenKind(code, ranges, "add", .function);
-    try expectTokenKind(code, ranges, "const", .keyword);
-    try expectTokenKind(code, ranges, "return", .keyword);
-    try expectTokenKind(code, ranges, "1", .number);
-    try expectTokenKind(code, ranges, "+", .operator);
-    try expectTokenKind(code, ranges, "${", .punctuation);
-    try expectTokenKind(code, ranges, "`hi ", .string);
-}
-
-test "syntax: lua highlights keywords, strings, comments, numbers, functions, operators, and punctuation" {
-    var languages = try testLanguages();
-    defer languages.deinit();
-
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-
-    const code =
-        \\-- greet user
-        \\local function greet(name)
-        \\  if name == "jig" then
-        \\    print(42, true)
-        \\  end
-        \\  return name
-        \\end
-    ;
-    const ranges = try languages.highlight(arena_state.allocator(), "lua", code);
-    try expectValidRanges(code, ranges);
-    try expectTokenKind(code, ranges, "-- greet user", .comment);
-    try expectTokenKind(code, ranges, "local", .keyword);
-    try expectTokenKind(code, ranges, "function", .keyword);
-    try expectTokenKind(code, ranges, "if", .keyword);
-    try expectTokenKind(code, ranges, "then", .keyword);
-    try expectTokenKind(code, ranges, "return", .keyword);
-    try expectTokenKind(code, ranges, "greet", .function);
-    try expectTokenKind(code, ranges, "print", .function);
-    try expectTokenKind(code, ranges, "\"jig\"", .string);
-    try expectTokenKind(code, ranges, "42", .number);
-    try expectTokenKind(code, ranges, "true", .number);
-    try expectTokenKind(code, ranges, "==", .operator);
-    try expectTokenKind(code, ranges, ",", .punctuation);
-}
-
-test "syntax: zig highlights keywords, strings, comments, numbers, types, and functions" {
-    var languages = try testLanguages();
-    defer languages.deinit();
-
-    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena_state.deinit();
-
-    const code =
-        \\// add two numbers
-        \\pub fn add(a: u32, b: u32) u32 {
-        \\    const label = "sum";
-        \\    _ = label;
-        \\    return a + b + 1;
-        \\}
-    ;
-    const ranges = try languages.highlight(arena_state.allocator(), "src/math.zig", code);
-    try testing.expectEqual(null, languages.takeNotice());
-    try expectValidRanges(code, ranges);
-    try expectTokenKind(code, ranges, "// add two numbers", .comment);
-    try expectTokenKind(code, ranges, "pub", .keyword);
-    try expectTokenKind(code, ranges, "fn", .keyword);
-    try expectTokenKind(code, ranges, "add", .function);
-    try expectTokenKind(code, ranges, "u32", .type);
-    try expectTokenKind(code, ranges, "const", .keyword);
-    try expectTokenKind(code, ranges, "\"sum\"", .string);
-    try expectTokenKind(code, ranges, "return", .keyword);
-    try expectTokenKind(code, ranges, "1", .number);
 }
 
 test "syntax: missing grammar gives empty ranges with no notice and broken grammar gives one notice" {

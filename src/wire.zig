@@ -323,67 +323,36 @@ test "every message is one line and reads back as the same message" {
             .{ .start = 4, .len = 10, .style = .{ .italic = true, .role = .removed } },
         },
     };
+    const block_bundle: protocol.ui_content.Bundle = .{ .entries = &.{
+        .{ .mime = "text/plain", .value = .{ .text = "bash ls\nsecond" } },
+        .{ .mime = "application/vnd.jig.segments+json", .value = .{ .segments = block } },
+    } };
     const messages = [_]Message{
-        .{
-            .response = .{
-                .id = 7,
-                .outcome = .{
-                    .result = .{
-                        .attach = .{
-                            .session = .{ .model = "kimi", .level = .high, .cwd = "/work dir" },
-                            .options = .{ .text = "{\"cursor\":{\"blink\":false}}" },
-                            .actions = &.{.{ .name = "interrupt", .label = "Interrupt" }},
-                        },
-                    },
-                },
+        .{ .response = .{ .id = 7, .outcome = .{ .result = .{ .attach = .{
+            .session = .{ .model = "kimi", .level = .high, .cwd = "/work dir" },
+            .options = .{ .text = "{\"cursor\":{\"blink\":false}}" },
+            .actions = &.{.{ .name = "interrupt", .label = "Interrupt" }},
+        } } } } },
+        .{ .response = .{ .id = 8, .outcome = .{ .result = .{ .attach = .{ .session = .{
+            .model = "plain",
+            .level = null,
+            .cwd = "/",
+            .models = &.{
+                .{ .name = "fake/plain" },
+                .{ .name = "fake/wide", .levels = &.{ .off, .high }, .cost = .{ .input = 1.5, .output = 6 } },
             },
-        },
-        .{
-            .response = .{
-                .id = 8,
-                .outcome = .{
-                    .result = .{
-                        .attach = .{
-                            .session = .{
-                                .model = "plain",
-                                .level = null,
-                                .cwd = "/",
-                                .models = &.{
-                                    .{ .name = "fake/plain" },
-                                    .{
-                                        .name = "fake/wide",
-                                        .levels = &.{ .off, .high },
-                                        .cost = .{ .input = 1.5, .output = 6 },
-                                    },
-                                },
-                            },
-                        },
-                    },
-                },
-            },
-        },
+        } } } } } },
         .{ .response = .{ .id = 2, .outcome = .{ .result = .submit } } },
-        .{
-            .response = .{
-                .id = 12,
-                .outcome = .{
-                    .result = .{
-                        .sandbox_run = .{
-                            .verdict = .allow,
-                            .path = "/usr/bin/jj",
-                            .profile = "(version 1)",
-                            .env = &.{"JJ_EDITOR=vi"},
-                        },
-                    },
-                },
-            },
-        },
-        .{
-            .response = .{
-                .id = 13,
-                .outcome = .{ .result = .{ .sandbox_run = .{ .verdict = .deny, .reason = tricky } } },
-            },
-        },
+        .{ .response = .{ .id = 12, .outcome = .{ .result = .{ .sandbox_run = .{
+            .verdict = .allow,
+            .path = "/usr/bin/jj",
+            .profile = "(version 1)",
+            .env = &.{"JJ_EDITOR=vi"},
+        } } } } },
+        .{ .response = .{ .id = 13, .outcome = .{ .result = .{ .sandbox_run = .{
+            .verdict = .deny,
+            .reason = tricky,
+        } } } } },
         .{ .response = .{ .id = 17, .outcome = .{ .result = .{ .status = .{
             .id = "20260102T030405-0123abcd",
             .cwd = "/work dir",
@@ -402,57 +371,38 @@ test "every message is one line and reads back as the same message" {
         .{ .text_delta = tricky },
         .{ .text_delta = "" },
         .{ .thinking_delta = "hm" },
-        .{
-            .tool_call = .{
-                .id = "call-1",
-                .name = "bash",
-                .summary = block,
-                .body = &.{.{
-                    .bundle = .{ .entries = &.{
-                        .{ .mime = "text/plain", .value = .{ .text = "bash ls\nsecond" } },
-                        .{ .mime = "application/vnd.jig.segments+json", .value = .{ .segments = block } },
-                    } },
-                }},
-            },
-        },
+        .{ .tool_call = .{
+            .id = "call-1",
+            .name = "bash",
+            .summary = block,
+            .body = &.{.{ .bundle = block_bundle }},
+        } },
         .{ .tool_call = .{ .id = "", .name = "", .summary = .{} } },
-        .{
-            .tool_start = .{
-                .call_id = "call-1",
-                .started_ms = 1_794_000_000_123,
-                .actions = &.{
-                    .{ .name = "bash.stop", .label = "stop" },
-                    .{ .name = "bash.background", .label = "run in background" },
-                },
+        .{ .tool_start = .{
+            .call_id = "call-1",
+            .started_ms = 1_794_000_000_123,
+            .actions = &.{
+                .{ .name = "bash.stop", .label = "stop" },
+                .{ .name = "bash.background", .label = "run in background" },
             },
-        },
+        } },
         .{ .tool_start = .{ .call_id = "call-2", .started_ms = 0, .actions = &.{} } },
         .{ .tool_output = .{ .call_id = "call-1", .text = "line 1\n" } },
-        .{
-            .tool_result = .{
-                .call_id = "call-1",
-                .is_error = true,
-                .summary = .{ .text = "short" },
-                .body = &.{.{
-                    .title = "out",
-                    .bundle = .{ .entries = &.{
-                        .{ .mime = "text/plain", .value = .{ .text = "bash ls\nsecond" } },
-                        .{ .mime = "application/vnd.jig.segments+json", .value = .{ .segments = block } },
-                    } },
-                }},
-                .time = 1_794_000_000_456,
-                .elapsed_ms = 340,
-            },
-        },
-        .{
-            .tool_result = .{
-                .call_id = "call-2",
-                .is_error = false,
-                .summary = .{},
-                .time = 1_794_000_000_789,
-                .elapsed_ms = null,
-            },
-        },
+        .{ .tool_result = .{
+            .call_id = "call-1",
+            .is_error = true,
+            .summary = .{ .text = "short" },
+            .body = &.{.{ .title = "out", .bundle = block_bundle }},
+            .time = 1_794_000_000_456,
+            .elapsed_ms = 340,
+        } },
+        .{ .tool_result = .{
+            .call_id = "call-2",
+            .is_error = false,
+            .summary = .{},
+            .time = 1_794_000_000_789,
+            .elapsed_ms = null,
+        } },
         .{ .notice = .{ .kind = .err, .text = tricky } },
         .{ .notice = .{ .kind = .warning, .text = "interrupted" } },
         .{ .notice = .{ .kind = .info, .text = "kimi" } },
@@ -645,35 +595,16 @@ test "every request is one line and reads back as the same request" {
         .{ .id = 23, .method = .{ .stop_job = .{ .id = "s/1" } } },
         .{ .id = std.math.maxInt(protocol.RequestId), .method = .{ .interrupt = "" } },
     };
+    const MethodTag = std.meta.Tag(Request.Method);
+    var seen: std.EnumSet(MethodTag) = .empty;
     for (requests) |request| {
+        seen.insert(std.meta.activeTag(request.method));
         const line = try oneLine(try encodeRequest(arena, request));
         const read = try readRequest(testing.allocator, line);
         defer read.deinit(testing.allocator);
-        try testing.expectEqual(request.id, read.id);
-        try testing.expectEqual(std.meta.activeTag(request.method), std.meta.activeTag(read.method));
-        switch (read.method) {
-            .attach => |attach| {
-                try testing.expectEqual(@as(u32, 41), attach.version);
-                try testing.expectEqualStrings("tui", attach.name);
-                try testing.expectEqualStrings(tricky_json, attach.options.text);
-                try testing.expectEqualDeep(request.method.attach.actions, attach.actions);
-                try testing.expectEqualDeep(request.method.attach.accept, attach.accept);
-            },
-            .submit => |prompt| try testing.expectEqualDeep(request.method.submit, prompt),
-            .set_model => |selected| try testing.expectEqualDeep(request.method.set_model, selected),
-            .subscribe => |id| try testing.expectEqualStrings(request.method.subscribe, id),
-            .unsubscribe => |id| try testing.expectEqualStrings(request.method.unsubscribe, id),
-            .interrupt => |id| try testing.expectEqualStrings(request.method.interrupt, id),
-            .change_dir => |path| try testing.expectEqualStrings(request.method.change_dir, path),
-            .run_action => |action| try testing.expectEqualDeep(request.method.run_action, action),
-            .stop_job => |job| try testing.expectEqualDeep(request.method.stop_job, job),
-            .sandbox_run => |check| try testing.expectEqualDeep(request.method.sandbox_run, check),
-            .dialog_reply => |reply| try testing.expectEqualDeep(request.method.dialog_reply, reply),
-            .set_thinking => |selected| try testing.expectEqualDeep(request.method.set_thinking, selected),
-            .set_title => |rename| try testing.expectEqualDeep(request.method.set_title, rename),
-            .detach, .restart, .status, .stop => {},
-        }
+        try testing.expectEqualDeep(request, read);
     }
+    try testing.expectEqual(std.EnumSet(MethodTag).full, seen);
 }
 
 test "the lines have the documented form" {

@@ -1588,159 +1588,11 @@ const testing = std.testing;
 const Case = struct { []const u8, []const u8 };
 
 const conformance = [_]Case{
-    // Paragraphs and line breaks
-    .{ "aaa\n\nbbb", "<p>aaa</p>\n<p>bbb</p>\n" },
-    .{ "aaa\nbbb", "<p>aaa\nbbb</p>\n" },
-    .{ "  aaa\n bbb", "<p>aaa\nbbb</p>\n" },
-    .{ "aaa  \nbbb", "<p>aaa<br />\nbbb</p>\n" },
-    .{ "aaa\\\nbbb", "<p>aaa<br />\nbbb</p>\n" },
-    .{ "aaa     ", "<p>aaa</p>\n" },
-    .{ "\n\naaa\n\n", "<p>aaa</p>\n" },
-    // Thematic breaks
-    .{ "***\n---\n___", "<hr />\n<hr />\n<hr />\n" },
-    .{ " - - -", "<hr />\n" },
-    .{ "--", "<p>--</p>\n" },
-    .{ "_____________________________________", "<hr />\n" },
-    .{ "Foo\n***\nbar", "<p>Foo</p>\n<hr />\n<p>bar</p>\n" },
-    // ATX headings
-    .{ "# foo\n## foo\n###### foo", "<h1>foo</h1>\n<h2>foo</h2>\n<h6>foo</h6>\n" },
-    .{ "####### foo", "<p>####### foo</p>\n" },
-    .{ "#5 bolt", "<p>#5 bolt</p>\n" },
-    .{ "# foo *bar* \\*baz\\*", "<h1>foo <em>bar</em> *baz*</h1>\n" },
-    .{ "## foo ##", "<h2>foo</h2>\n" },
-    .{ "### foo ### b", "<h3>foo ### b</h3>\n" },
-    .{ "# foo#", "<h1>foo#</h1>\n" },
-    .{ "#", "<h1></h1>\n" },
-    .{ "Foo bar\n# baz\nBar foo", "<p>Foo bar</p>\n<h1>baz</h1>\n<p>Bar foo</p>\n" },
-    // Setext headings
-    .{ "Foo *bar*\n=========\n\nFoo *bar*\n---------", "<h1>Foo <em>bar</em></h1>\n<h2>Foo <em>bar</em></h2>\n" },
-    .{ "Foo\nbar\n===", "<h1>Foo\nbar</h1>\n" },
-    // Indented code
-    .{ "    a simple\n      indented code block", "<pre><code>a simple\n  indented code block\n</code></pre>\n" },
-    .{ "    chunk1\n\n    chunk2", "<pre><code>chunk1\n\nchunk2\n</code></pre>\n" },
-    .{ "Foo\n    bar", "<p>Foo\nbar</p>\n" },
-    // Fenced code
-    .{ "```\n<\n >\n```", "<pre><code>&lt;\n &gt;\n</code></pre>\n" },
-    .{ "~~~\naaa\n~~~", "<pre><code>aaa\n</code></pre>\n" },
-    .{ "```\naaa\n~~~\n```", "<pre><code>aaa\n~~~\n</code></pre>\n" },
-    .{ "````\naaa\n```\n``````", "<pre><code>aaa\n```\n</code></pre>\n" },
-    .{ "```\n\n  \n```", "<pre><code>\n  \n</code></pre>\n" },
-    .{ "```\n```", "<pre><code></code></pre>\n" },
-    .{ "```", "<pre><code></code></pre>\n" },
-    .{ " ```\n aaa\naaa\n```", "<pre><code>aaa\naaa\n</code></pre>\n" },
-    .{
-        "```ruby\ndef foo(x)\n  return 3\nend\n```",
-        "<pre><code class=\"language-ruby\">def foo(x)\n  return 3\nend\n</code></pre>\n",
-    },
-    .{ "```zig startline=3\nx\n```", "<pre><code class=\"language-zig\">x\n</code></pre>\n" },
-    .{ "foo\n```\nbar\n```\nbaz", "<p>foo</p>\n<pre><code>bar\n</code></pre>\n<p>baz</p>\n" },
-    // Block quotes
-    .{ "> # Foo\n> bar\n> baz", "<blockquote>\n<h1>Foo</h1>\n<p>bar\nbaz</p>\n</blockquote>\n" },
-    .{ "># Foo\n>bar\n> baz", "<blockquote>\n<h1>Foo</h1>\n<p>bar\nbaz</p>\n</blockquote>\n" },
-    .{ "> bar\nbaz\n> foo", "<blockquote>\n<p>bar\nbaz\nfoo</p>\n</blockquote>\n" },
-    .{ "> foo\n---", "<blockquote>\n<p>foo</p>\n</blockquote>\n<hr />\n" },
-    .{ ">", "<blockquote>\n</blockquote>\n" },
-    .{ "> foo\n\n> bar", "<blockquote>\n<p>foo</p>\n</blockquote>\n<blockquote>\n<p>bar</p>\n</blockquote>\n" },
-    .{ "> foo\n>\n> bar", "<blockquote>\n<p>foo</p>\n<p>bar</p>\n</blockquote>\n" },
-    .{
-        "> > > foo\nbar",
-        "<blockquote>\n<blockquote>\n<blockquote>\n<p>foo\nbar</p>\n</blockquote>\n</blockquote>\n</blockquote>\n",
-    },
-    // Lists
-    .{ "- one\n- two", "<ul>\n<li>one</li>\n<li>two</li>\n</ul>\n" },
-    .{ "- one\n\n- two", "<ul>\n<li>\n<p>one</p>\n</li>\n<li>\n<p>two</p>\n</li>\n</ul>\n" },
-    .{ "- one\n\n  two", "<ul>\n<li>\n<p>one</p>\n<p>two</p>\n</li>\n</ul>\n" },
-    .{ "- one\n\n two", "<ul>\n<li>one</li>\n</ul>\n<p>two</p>\n" },
-    .{ "1.  A paragraph\n    with two lines.", "<ol>\n<li>A paragraph\nwith two lines.</li>\n</ol>\n" },
-    .{
-        "- foo\n  - bar\n    - baz",
-        "<ul>\n<li>foo\n<ul>\n<li>bar\n<ul>\n<li>baz</li>\n</ul>\n</li>\n</ul>\n</li>\n</ul>\n",
-    },
-    .{ "- foo\n- bar\n+ baz", "<ul>\n<li>foo</li>\n<li>bar</li>\n</ul>\n<ul>\n<li>baz</li>\n</ul>\n" },
-    .{ "1. foo\n2. bar\n3) baz", "<ol>\n<li>foo</li>\n<li>bar</li>\n</ol>\n<ol start=\"3\">\n<li>baz</li>\n</ol>\n" },
-    .{ "3. foo\n4. bar", "<ol start=\"3\">\n<li>foo</li>\n<li>bar</li>\n</ol>\n" },
-    .{ "Foo\n- bar\n- baz", "<p>Foo</p>\n<ul>\n<li>bar</li>\n<li>baz</li>\n</ul>\n" },
-    .{
-        "The number of windows in my house is\n14.  The number of doors is 6.",
-        "<p>The number of windows in my house is\n14.  The number of doors is 6.</p>\n",
-    },
-    .{ "- a\n- b\n\n- c", "<ul>\n<li>\n<p>a</p>\n</li>\n<li>\n<p>b</p>\n</li>\n<li>\n<p>c</p>\n</li>\n</ul>\n" },
-    .{
-        "- a\n  > b\n  ```\n  c\n  ```\n- d",
-        "<ul>\n<li>a\n<blockquote>\n<p>b</p>\n</blockquote>\n<pre><code>c\n</code></pre>\n</li>\n<li>d</li>\n</ul>\n",
-    },
-    .{ "-\n  foo\n-\n  ```\n  bar\n  ```", "<ul>\n<li>foo</li>\n<li>\n<pre><code>bar\n</code></pre>\n</li>\n</ul>\n" },
-    .{ "- foo\n-\n- bar", "<ul>\n<li>foo</li>\n<li></li>\n<li>bar</li>\n</ul>\n" },
-    .{ "- a\nlazy", "<ul>\n<li>a\nlazy</li>\n</ul>\n" },
-    .{ "* * *", "<hr />\n" },
-    .{ "- # Foo\n- Bar\n  ---\n  baz", "<ul>\n<li>\n<h1>Foo</h1>\n</li>\n<li>\n<h2>Bar</h2>\nbaz</li>\n</ul>\n" },
-    // Code spans
-    .{ "`foo`", "<p><code>foo</code></p>\n" },
-    .{ "`` foo ` bar ``", "<p><code>foo ` bar</code></p>\n" },
-    .{ "` `` `", "<p><code>``</code></p>\n" },
-    .{ "`  ``  `", "<p><code> `` </code></p>\n" },
-    .{ "` a`", "<p><code> a</code></p>\n" },
-    .{ "``\nfoo\nbar  \nbaz\n``", "<p><code>foo bar   baz</code></p>\n" },
-    .{ "`foo\\`bar`", "<p><code>foo\\</code>bar`</p>\n" },
-    .{ "*foo`*`", "<p>*foo<code>*</code></p>\n" },
-    .{ "```foo``", "<p>```foo``</p>\n" },
-    .{ "`foo", "<p>`foo</p>\n" },
-    // Emphasis and strong emphasis
-    .{ "*foo bar*", "<p><em>foo bar</em></p>\n" },
-    .{ "a * foo bar*", "<p>a * foo bar*</p>\n" },
-    .{ "foo*bar*", "<p>foo<em>bar</em></p>\n" },
-    .{ "5*6*78", "<p>5<em>6</em>78</p>\n" },
-    .{ "_foo bar_", "<p><em>foo bar</em></p>\n" },
-    .{ "foo_bar_", "<p>foo_bar_</p>\n" },
-    .{ "snake_case_name", "<p>snake_case_name</p>\n" },
-    .{ "**foo bar**", "<p><strong>foo bar</strong></p>\n" },
-    .{ "__foo bar__", "<p><strong>foo bar</strong></p>\n" },
-    .{ "foo**bar**", "<p>foo<strong>bar</strong></p>\n" },
-    .{ "*foo **bar** baz*", "<p><em>foo <strong>bar</strong> baz</em></p>\n" },
-    .{ "***strong emph***", "<p><em><strong>strong emph</strong></em></p>\n" },
-    .{ "***strong** in emph*", "<p><em><strong>strong</strong> in emph</em></p>\n" },
-    .{ "*foo**bar**baz*", "<p><em>foo<strong>bar</strong>baz</em></p>\n" },
-    .{ "*foo**bar*", "<p><em>foo**bar</em></p>\n" },
-    .{ "**foo*", "<p>*<em>foo</em></p>\n" },
-    .{ "*foo**", "<p><em>foo</em>*</p>\n" },
-    .{ "foo *\\**", "<p>foo <em>*</em></p>\n" },
-    .{ "*(*foo*)*", "<p><em>(<em>foo</em>)</em></p>\n" },
-    .{
-        "**Gomphocarpus (*Gomphocarpus physocarpus*, syn.\n*Asclepias physocarpa*)**",
-        "<p><strong>Gomphocarpus (<em>Gomphocarpus physocarpus</em>, syn.\n<em>Asclepias " ++
-            "physocarpa</em>)</strong></p>\n",
-    },
     // Strikethrough (GFM)
     .{ "~~Hi~~ Hello, world!", "<p><del>Hi</del> Hello, world!</p>\n" },
     .{ "~one~ ~~two~~", "<p><del>one</del> <del>two</del></p>\n" },
     .{ "This ~~has a\n\nnew paragraph~~.", "<p>This ~~has a</p>\n<p>new paragraph~~.</p>\n" },
     .{ "~~~not closed\ncode", "<pre><code class=\"language-not\">code\n</code></pre>\n" },
-    // Links
-    .{ "[link](/uri \"title\")", "<p><a href=\"/uri\" title=\"title\">link</a></p>\n" },
-    .{ "[link](/uri)", "<p><a href=\"/uri\">link</a></p>\n" },
-    .{ "[link]()", "<p><a href=\"\">link</a></p>\n" },
-    .{ "[link](<my uri>)", "<p><a href=\"my%20uri\">link</a></p>\n" },
-    .{ "[link](foo(and(bar)))", "<p><a href=\"foo(and(bar))\">link</a></p>\n" },
-    .{
-        "[link *foo **bar** `#`*](/uri)",
-        "<p><a href=\"/uri\">link <em>foo <strong>bar</strong> <code>#</code></em></a></p>\n",
-    },
-    .{ "[foo [bar](/uri)](/uri)", "<p>[foo <a href=\"/uri\">bar</a>](/uri)</p>\n" },
-    .{ "[link] (/uri)", "<p>[link] (/uri)</p>\n" },
-    .{ "*[foo*](/uri)", "<p>*<a href=\"/uri\">foo*</a></p>\n" },
-    .{ "[a](b) and [c](d)", "<p><a href=\"b\">a</a> and <a href=\"d\">c</a></p>\n" },
-    .{ "[unclosed", "<p>[unclosed</p>\n" },
-    // Autolinks
-    .{ "<http://foo.bar.baz>", "<p><a href=\"http://foo.bar.baz\">http://foo.bar.baz</a></p>\n" },
-    .{ "<foo@bar.example.com>", "<p><a href=\"mailto:foo@bar.example.com\">foo@bar.example.com</a></p>\n" },
-    .{ "<http://foo.bar/baz bim>", "<p>&lt;http://foo.bar/baz bim&gt;</p>\n" },
-    // Backslash escapes and entities
-    .{ "\\*not emphasized*\n\\[not a link](/foo)", "<p>*not emphasized*\n[not a link](/foo)</p>\n" },
-    .{ "\\\\*emphasis*", "<p>\\<em>emphasis</em></p>\n" },
-    .{ "\\a\\b", "<p>\\a\\b</p>\n" },
-    .{ "&amp; &copy; &#35; &#x22; &bogus;", "<p>&amp; \u{a9} # &quot; &amp;bogus;</p>\n" },
-    .{ "`&amp;`", "<p><code>&amp;amp;</code></p>\n" },
-    .{ "a < b > c & d", "<p>a &lt; b &gt; c &amp; d</p>\n" },
     // Tables (GFM)
     .{
         "| foo | bar |\n| --- | --- |\n| baz | bim |",
@@ -1911,6 +1763,9 @@ test "the parse matches every example of the CommonMark spec that needs only wha
             if (std.mem.eql(u8, section[0], example.section)) continue :next;
         }
         const html = try toHtml(arena, (try parse(arena, example.markdown, .{})).blocks);
+        const plain = try parse(arena, example.markdown, .{ .sources = false });
+        try testing.expectEqualStrings(html, try toHtml(arena, plain.blocks));
+        try testing.expectEqual(0, plain.nodes.len);
         const matches = std.mem.eql(u8, html, example.html);
         const why = missing(example.example);
         if (matches and why != null) {
