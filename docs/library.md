@@ -137,8 +137,8 @@ once:cancel()
 tick:cancel()
 ```
 
-- `jig.after(seconds, fn)` runs `fn(ctx)` once after `seconds` (a finite number >= 0).
-- `jig.every(seconds, fn)` runs `fn(ctx)` repeatedly every `seconds` (a finite number > 0). The next tick starts `seconds` after the previous tick ends, so missed ticks run once.
+- `jig.after(seconds, fn)` runs `fn(ctx)` once after `seconds` (a finite number from 0 to 1e9).
+- `jig.every(seconds, fn)` runs `fn(ctx)` repeatedly every `seconds` (a finite number greater than 0 and at most 1e9). The next tick starts `seconds` after the previous tick ends, so missed ticks run once.
 - Both return a handle with `timer:cancel()`. Calling `cancel()` on an ended or canceled timer does nothing.
 - Callbacks receive a base context without `ctx.agent` and run under the 10-second hook CPU budget. To schedule a one-shot timer bound to an agent's context, use `ctx.after(seconds, fn)` (see [Callback context](tools-and-hooks.md#callback-context)).
 - Errors in a callback report a notice. Repeating timers keep ticking after an error.

@@ -2178,6 +2178,8 @@ fn runCore(init: std.process.Init, options: CoreSetup) !void {
     };
     try core.start();
     defer core.stop();
+    if (options.host) |host| host.startTimers();
+    defer if (options.host) |host| host.stopTimers();
     if (options.servers) |servers| servers.start(core.notifier());
     // Before the core stops, so that no server sends to a core that is gone.
     defer if (options.servers) |servers| servers.stop();

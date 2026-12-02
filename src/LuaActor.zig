@@ -269,7 +269,10 @@ const Inbox = struct {
                 defer _ = io.swapCancelProtection(prev);
                 const timeout: Io.Timeout = .{ .deadline = .{ .raw = at, .clock = .awake } };
                 self.ready.waitTimeout(io, &self.mutex, timeout) catch |err| switch (err) {
-                    error.Timeout => return .timeout,
+                    error.Timeout => {
+                        if (self.closed) continue;
+                        return .timeout;
+                    },
                     error.Canceled => unreachable,
                 };
             } else {

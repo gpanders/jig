@@ -1182,14 +1182,11 @@ pub fn main(core: *Core, root: *Session) void {
                 defer core.gpa.free(name);
                 _ = self.runNamedAction(self.rootAgent(), name, "");
             },
-            .compact => |req| {
-                defer {
-                    core.gpa.free(req.agent);
-                    core.gpa.free(req.instructions);
-                }
+            .compact => |instructions| {
+                defer core.gpa.free(instructions);
                 const target = self.rootAgent();
                 if (target.isActive() or target.session == null or self.stopping or self.selection().isNone()) continue;
-                _ = self.startCompactWith(target, req.instructions);
+                _ = self.startCompactWith(target, instructions);
             },
             .dialog_open => |open| self.openDialog(open.dialog, open.handler),
             .dialog_close => |id| if (self.open_dialogs.index(id)) |index| {

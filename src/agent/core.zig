@@ -237,9 +237,9 @@ pub const Core = struct {
         catalog: CatalogState,
         /// `trigger` asks for an action by name. The loop owns the name.
         trigger: []const u8,
-        /// `compactAgent` asks to compact `agent`'s tree with optional `instructions`.
-        /// The loop owns both strings.
-        compact: struct { agent: []const u8, instructions: []const u8 },
+        /// `compactAgent` asks to compact the root with optional `instructions`.
+        /// The loop owns the string.
+        compact: []const u8,
         /// The loop owns the dialog.
         dialog_open: struct { dialog: dialogs.Dialog, handler: DialogHandler },
         dialog_close: u32,
@@ -868,10 +868,15 @@ pub const Core = struct {
             .level = selected.level,
         };
         const raw = session.metadataWith(model);
+        const agent_copy: ?*const agents.Definition = if (raw.agent) |def| blk: {
+            const copy = try arena.create(agents.Definition);
+            copy.* = try def.dupe(arena);
+            break :blk copy;
+        } else null;
         return .{
             .session = if (raw.session) |s| try arena.dupe(u8, s) else null,
             .cwd = if (raw.cwd) |cwd| try arena.dupe(u8, cwd) else null,
-            .agent = raw.agent,
+            .agent = agent_copy,
             .agent_id = if (raw.agent_id) |id| try arena.dupe(u8, id) else null,
             .parent = if (raw.parent) |p| try arena.dupe(u8, p) else null,
             .model = if (raw.model) |m| try arena.dupe(u8, m) else null,
@@ -1459,10 +1464,7 @@ pub const Core = struct {
             .job_output => |out| out.deinit(self.gpa),
             .wake => |given| given.deinit(self.gpa),
             .trigger => |text| self.gpa.free(text),
-            .compact => |req| {
-                self.gpa.free(req.agent);
-                self.gpa.free(req.instructions);
-            },
+            .compact => |instructions| self.gpa.free(instructions),
             .activity => |set| {
                 self.gpa.free(set.agent);
                 self.gpa.free(set.text);
@@ -1586,15 +1588,8 @@ pub const Core = struct {
                 if (std.mem.eql(u8, action.name, actions.compact.name)) break;
             } else return false;
         }
-        const owned_agent = self.gpa.dupe(u8, agent) catch return false;
-        const owned_instructions = self.gpa.dupe(u8, instructions) catch {
-            self.gpa.free(owned_agent);
-            return false;
-        };
-        self.events.putUncancelable(self.io, .{ .compact = .{
-            .agent = owned_agent,
-            .instructions = owned_instructions,
-        } }) catch unreachable;
+        const owned_instructions = self.gpa.dupe(u8, instructions) catch return false;
+        self.events.putUncancelable(self.io, .{ .compact = owned_instructions }) catch unreachable;
         return true;
     }
 

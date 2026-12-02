@@ -132,6 +132,7 @@ pub const Host = struct {
     timers: std.ArrayList(Timer) = .empty,
     next_timer_id: u32 = 1,
     running_timers: u32 = 0,
+    timers_started: bool = false,
     timers_stopping: bool = false,
     /// Hash of the last UI option function error, or 0 after all functions succeed.
     const Running = struct {
@@ -530,6 +531,24 @@ pub const Host = struct {
     /// Ends Lua tool and hook registration. Call before the core uses the registry.
     pub fn freezeRegistration(self: *Host) void {
         self.builder = null;
+    }
+
+    /// Sets an optional monotonic clock override in nanoseconds (used by tests).
+    pub fn setTimerClock(self: *Host, clock: ?*const std.atomic.Value(i64)) void {
+        self.timers_lock.lockUncancelable(self.io);
+        defer self.timers_lock.unlock(self.io);
+        self.timer_now_ns = clock;
+    }
+
+    /// Enables timer dispatch once the host is wired to its core.
+    pub fn startTimers(self: *Host) void {
+        {
+            self.timers_lock.lockUncancelable(self.io);
+            defer self.timers_lock.unlock(self.io);
+            if (self.timers_stopping) return;
+            self.timers_started = true;
+        }
+        self.lua_actor.wake();
     }
 
     /// Stops all pending and in-flight timers and waits until active timer
@@ -1718,7 +1737,7 @@ pub const Host = struct {
         }
     };
 
-    fn timerNow(self: *const Host) Io.Timestamp {
+    fn timerNowLocked(self: *const Host) Io.Timestamp {
         if (self.timer_now_ns) |clock| return .{ .nanoseconds = clock.load(.acquire) };
         return Io.Timestamp.now(self.io, .awake);
     }
@@ -1770,7 +1789,7 @@ pub const Host = struct {
         const self: *Host = @ptrCast(@alignCast(ctx));
         self.timers_lock.lockUncancelable(self.io);
         defer self.timers_lock.unlock(self.io);
-        if (self.timers_stopping) return null;
+        if (!self.timers_started or self.timers_stopping) return null;
         var earliest: ?Io.Timestamp = null;
         for (self.timers.items) |timer| {
             if (timer.state == .canceled) return Io.Timestamp.zero;
@@ -1781,7 +1800,7 @@ pub const Host = struct {
         }
         const due = earliest orelse return null;
         if (self.timer_now_ns != null) {
-            return if (due.nanoseconds <= self.timerNow().nanoseconds) Io.Timestamp.zero else null;
+            return if (due.nanoseconds <= self.timerNowLocked().nanoseconds) Io.Timestamp.zero else null;
         }
         return due;
     }
@@ -1789,7 +1808,6 @@ pub const Host = struct {
     fn tickTimers(ctx: *anyopaque) void {
         const self: *Host = @ptrCast(@alignCast(ctx));
         self.sweepCanceledTimers(self.vm.state);
-        const now = self.timerNow();
         const Due = struct { id: u32, function: i32, agent_id: ?[]const u8 };
         var batch: [32]Due = undefined;
         while (true) {
@@ -1797,7 +1815,8 @@ pub const Host = struct {
             {
                 self.timers_lock.lockUncancelable(self.io);
                 defer self.timers_lock.unlock(self.io);
-                if (self.timers_stopping) return;
+                if (!self.timers_started or self.timers_stopping) return;
+                const now = self.timerNowLocked();
                 for (self.timers.items) |*timer| {
                     if (count == batch.len) break;
                     if (timer.state != .armed) continue;
@@ -1849,7 +1868,7 @@ pub const Host = struct {
                 if (timer.state == .running and !self.timers_stopping) {
                     if (timer.interval_ns) |interval| {
                         timer.state = .armed;
-                        timer.due = self.timerNow().addDuration(.{ .nanoseconds = interval });
+                        timer.due = self.timerNowLocked().addDuration(.{ .nanoseconds = interval });
                         return;
                     }
                 }
@@ -2664,7 +2683,7 @@ fn ctxIndex(state_or_null: ?State) callconv(.c) c_int {
 
 /// Pushes the common hook context to the top of the stack.
 fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: c_int) void {
-    c.lua_createtable(state, 0, 9 + more);
+    c.lua_createtable(state, 0, 12 + more);
     _ = c.lua_getfield(state, c.LUA_REGISTRYINDEX, ctx_meta);
     _ = c.lua_setmetatable(state, -2);
     const now_ms: i64 = if (host.now_ms) |clock|
@@ -2689,70 +2708,43 @@ fn pushBase(state: State, host: *const Host, run: tools.Context.Metadata, more: 
     else
         "";
     setString(state, "title", title);
-    c.lua_pushlightuserdata(state, @constCast(host));
-    lua.pushString(state, agent_id);
-    c.lua_pushcclosure(state, ctxSet, 2);
-    c.lua_setfield(state, -2, "set");
-
-    c.lua_pushlightuserdata(state, @constCast(host));
-    if (run.agent != null) {
-        lua.pushString(state, run.agent_id orelse "");
-    } else {
-        c.lua_pushnil(state);
-    }
-    c.lua_pushcclosure(state, ctxHistory, 2);
-    c.lua_setfield(state, -2, "history");
-
-    c.lua_pushlightuserdata(state, @constCast(host));
-    if (run.agent != null) {
-        lua.pushString(state, agent_id);
-    } else {
-        c.lua_pushnil(state);
-    }
-    c.lua_pushcclosure(state, ctxUsage, 2);
-    c.lua_setfield(state, -2, "usage");
-
-    c.lua_pushlightuserdata(state, @constCast(host));
-    if (run.agent != null) {
-        lua.pushString(state, agent_id);
-    } else {
-        c.lua_pushnil(state);
-    }
-    c.lua_pushcclosure(state, ctxCompact, 2);
-    c.lua_setfield(state, -2, "compact");
-
-    c.lua_pushlightuserdata(state, @constCast(host));
-    lua.pushString(state, agent_id);
-    c.lua_pushcclosure(state, ctxInterrupt, 2);
-    c.lua_setfield(state, -2, "interrupt");
-
+    bindContextMethods(state, host, run, agent_id);
     pushJobs(state, host, run);
     c.lua_setfield(state, -2, "jobs");
-
     if (run.agent) |agent| {
         pushAgent(state, agent, run);
         c.lua_setfield(state, -2, "agent");
-
-        c.lua_pushlightuserdata(state, @constCast(host));
-        lua.pushString(state, agent_id);
-        c.lua_pushcclosure(state, ctxAfter, 2);
-        c.lua_setfield(state, -2, "after");
+        setAgentClosure(state, host, agent_id, ctxAfter, "after");
     }
-
     if (run.model) |model| {
         setString(state, "model", model);
         if (run.thinking) |level| setString(state, "thinking", level);
         return;
     }
-
     const now = current orelse host.current();
-    if (now.model.len > 0) {
-        setString(state, "model", now.model);
-    }
+    if (now.model.len > 0) setString(state, "model", now.model);
+    if (now.reasons) setString(state, "thinking", @tagName(now.level));
+}
 
-    if (now.reasons) {
-        setString(state, "thinking", @tagName(now.level));
-    }
+fn bindContextMethods(state: State, host: *const Host, run: tools.Context.Metadata, agent_id: []const u8) void {
+    setAgentClosure(state, host, agent_id, ctxSet, "set");
+    setAgentClosure(state, host, if (run.agent != null) (run.agent_id orelse "") else null, ctxHistory, "history");
+    setAgentClosure(state, host, if (run.agent != null) agent_id else null, ctxUsage, "usage");
+    setAgentClosure(state, host, if (run.agent != null) agent_id else null, ctxCompact, "compact");
+    setAgentClosure(state, host, agent_id, ctxInterrupt, "interrupt");
+}
+
+fn setAgentClosure(
+    state: State,
+    host: *const Host,
+    agent_id: ?[]const u8,
+    func: c.lua_CFunction,
+    name: [:0]const u8,
+) void {
+    c.lua_pushlightuserdata(state, @constCast(host));
+    if (agent_id) |id| lua.pushString(state, id) else c.lua_pushnil(state);
+    c.lua_pushcclosure(state, func, 2);
+    c.lua_setfield(state, -2, name);
 }
 
 /// `ctx.compact(options?)`: queues a compaction of this agent's tree.
@@ -2782,7 +2774,10 @@ fn parseCompactInstructions(state: State, arena: Allocator) []const u8 {
     c.lua_pushnil(state);
     while (c.lua_next(state, 1) != 0) {
         defer c.lua_settop(state, -2);
-        const key = lua.string(state, -2) orelse lua.raise(state, "ctx.compact: option key must be a string", .{});
+        if (c.lua_type(state, -2) != c.LUA_TSTRING) {
+            lua.raise(state, "ctx.compact: option key must be a string", .{});
+        }
+        const key = lua.string(state, -2).?;
         if (!std.mem.eql(u8, key, "instructions")) {
             lua.raise(state, "ctx.compact: unknown option {s}", .{key});
         }
@@ -4056,9 +4051,7 @@ fn ctxAfter(state_or_null: ?State) callconv(.c) c_int {
     return createTimer(state, false, owner);
 }
 
-fn createTimer(state: State, repeating: bool, owner_agent: ?[]const u8) c_int {
-    const host = Host.of(state);
-    const who = if (owner_agent != null) "ctx.after" else if (repeating) "jig.every" else "jig.after";
+fn parseTimerDelay(state: State, repeating: bool, who: []const u8) i96 {
     if (c.lua_type(state, 1) != c.LUA_TNUMBER) {
         lua.raise(state, "{s}: seconds must be a number", .{who});
     }
@@ -4072,18 +4065,25 @@ fn createTimer(state: State, repeating: bool, owner_agent: ?[]const u8) c_int {
     if (c.lua_type(state, 2) != c.LUA_TFUNCTION) {
         lua.raise(state, "{s}: callback must be a function", .{who});
     }
-
     const ns_f = seconds * @as(f64, @floatFromInt(std.time.ns_per_s));
-    const delay_ns: i96 = @intFromFloat(@round(ns_f));
+    return @intFromFloat(@round(ns_f));
+}
+
+fn createTimer(state: State, repeating: bool, owner_agent: ?[]const u8) c_int {
+    const host = Host.of(state);
+    const who = if (owner_agent != null) "ctx.after" else if (repeating) "jig.every" else "jig.after";
+    const delay_ns = parseTimerDelay(state, repeating, who);
     const interval_ns: ?i96 = if (repeating) @max(delay_ns, 1) else null;
 
     host.sweepCanceledTimers(state);
-    const owned_agent: ?[]u8 = if (owner_agent) |owner|
-        host.gpa.dupe(u8, owner) catch outOfMemory(state)
-    else
-        null;
+    // Register the Lua callback ref before heap-duping `owner_agent` so a Lua
+    // OOM longjmp in `luaL_ref` cannot leak the Zig allocation.
     c.lua_pushvalue(state, 2);
     const ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
+    const owned_agent: ?[]u8 = if (owner_agent) |owner| host.gpa.dupe(u8, owner) catch {
+        c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
+        outOfMemory(state);
+    } else null;
 
     const outcome: union(enum) { ok: u32, too_many, oom } = blk: {
         host.timers_lock.lockUncancelable(host.io);
@@ -4099,7 +4099,7 @@ fn createTimer(state: State, repeating: bool, owner_agent: ?[]const u8) c_int {
         host.timers.append(host.gpa, .{
             .id = assigned,
             .function = ref,
-            .due = host.timerNow().addDuration(.{ .nanoseconds = delay_ns }),
+            .due = host.timerNowLocked().addDuration(.{ .nanoseconds = delay_ns }),
             .interval_ns = interval_ns,
             .agent_id = owned_agent,
         }) catch break :blk .oom;
@@ -4124,7 +4124,6 @@ fn createTimer(state: State, repeating: bool, owner_agent: ?[]const u8) c_int {
             outOfMemory(state);
         },
     };
-
     c.lua_createtable(state, 0, 1);
     c.lua_pushinteger(state, @intCast(id));
     c.lua_setfield(state, -2, "id");
@@ -6005,6 +6004,7 @@ pub const TestHost = struct {
         self.arena_state = .init(testing.allocator);
         self.builder = try .init(self.arena_state.allocator());
         self.host = try Host.create(testing.allocator, testing.io, &self.builder, options);
+        self.host.startTimers();
         self.dir = try tools.TestDir.init();
     }
 
@@ -11442,7 +11442,7 @@ test "jig.every repeats until cancel and missed ticks run once" {
     defer t.deinit();
 
     var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
-    t.host.timer_now_ns = &timer_clock;
+    t.host.setTimerClock(&timer_clock);
 
     var waiter: TestNoticeWaiter = .{};
     t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
@@ -11482,7 +11482,7 @@ test "canceling jig.after before it fires prevents execution" {
     defer t.deinit();
 
     var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
-    t.host.timer_now_ns = &timer_clock;
+    t.host.setTimerClock(&timer_clock);
 
     try t.loadClean(
         \\ran = false
@@ -11500,7 +11500,7 @@ test "a timer error reports a notice and jig.every keeps ticking" {
     defer t.deinit();
 
     var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
-    t.host.timer_now_ns = &timer_clock;
+    t.host.setTimerClock(&timer_clock);
 
     var waiter: TestNoticeWaiter = .{};
     t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
@@ -11550,13 +11550,42 @@ test "timers reject bad arguments, enforce the active cap, and stop on host dest
     );
 }
 
+test "timers registered before startTimers do not fire until startTimers is called" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    var builder = try registry.Registry.Builder.init(arena_state.allocator());
+    const host = try Host.create(testing.allocator, testing.io, &builder, .{});
+    defer host.destroy();
+
+    var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+    host.setTimerClock(&timer_clock);
+
+    var waiter: TestNoticeWaiter = .{};
+    host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+
+    try host.loadSource(
+        \\fired = false
+        \\jig.after(0, function()
+        \\  fired = true
+        \\  jig.notify("started")
+        \\end)
+    , "@init.lua");
+    timer_clock.store(1_000_000_000 + 10 * std.time.ns_per_s, .release);
+    host.lua_actor.wake();
+    try host.loadSource("assert(fired == false)", "=check");
+
+    host.startTimers();
+    try waiter.waitInfos(1);
+    try host.loadSource("assert(fired == true)", "=check");
+}
+
 test "ctx.after is absent without an agent and delivers agent context when bound" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
 
     var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
-    t.host.timer_now_ns = &timer_clock;
+    t.host.setTimerClock(&timer_clock);
 
     var waiter: TestNoticeWaiter = .{};
     t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
@@ -11749,6 +11778,8 @@ test "ctx.compact validates options, returns false without an agent, and forward
         \\  assert(not pcall(ctx.compact, "bad"))
         \\  assert(not pcall(ctx.compact, { instructions = 123 }))
         \\  assert(not pcall(ctx.compact, { unknown = true }))
+        \\  local ok_num, err_num = pcall(ctx.compact, { "positional" })
+        \\  assert(not ok_num and err_num:find("option key must be a string", 1, true))
         \\  if res_default == nil then
         \\    res_default = ctx.compact()
         \\  elseif res_custom == nil then
@@ -11781,7 +11812,7 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
     defer t.deinit();
 
     var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
-    t.host.timer_now_ns = &timer_clock;
+    t.host.setTimerClock(&timer_clock);
 
     try t.loadClean(
         \\busy_compact = "unset"
@@ -11827,7 +11858,7 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
     });
     defer core.deinit();
     defer {
-        t.host.stopTimers();
+        core.on_agent_end = null;
         t.host.sink = null;
         t.host.abort = null;
         t.host.core = .{};
@@ -11835,7 +11866,10 @@ test "ctx.compact compacts an idle tree with instructions and returns false whil
     t.host.sink = core.notifier();
     t.host.abort = &core.root.abort;
     t.host.core = .from(core);
+    core.on_agent_end = t.host.agentEndCallback();
     try core.start();
+    defer core.stop();
+    defer t.host.stopTimers();
     const link = try core.connect(log.deliveries(), null);
     defer link.close();
 
@@ -11871,7 +11905,7 @@ test "examples/hooks/idle-compact.lua compacts after idle delay, cancels on prom
         try t.host.setModuleDirs(&.{"examples"});
 
         var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
-        t.host.timer_now_ns = &timer_clock;
+        t.host.setTimerClock(&timer_clock);
 
         try t.loadClean(
             \\local idle = require("hooks.idle-compact")
@@ -11909,7 +11943,7 @@ test "examples/hooks/idle-compact.lua compacts after idle delay, cancels on prom
         });
         defer core.deinit();
         defer {
-            t.host.stopTimers();
+            core.on_agent_end = null;
             t.host.sink = null;
             t.host.abort = null;
             t.host.core = .{};
@@ -11917,7 +11951,10 @@ test "examples/hooks/idle-compact.lua compacts after idle delay, cancels on prom
         t.host.sink = core.notifier();
         t.host.abort = &core.root.abort;
         t.host.core = .from(core);
+        core.on_agent_end = t.host.agentEndCallback();
         try core.start();
+        defer core.stop();
+        defer t.host.stopTimers();
         const link = try core.connect(log.deliveries(), null);
         defer link.close();
 
@@ -11969,7 +12006,7 @@ test "examples/hooks/idle-compact.lua compacts after idle delay, cancels on prom
         try t.host.setModuleDirs(&.{"examples"});
 
         var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
-        t.host.timer_now_ns = &timer_clock;
+        t.host.setTimerClock(&timer_clock);
 
         const FakeCore = struct {
             compacts: usize = 0,
