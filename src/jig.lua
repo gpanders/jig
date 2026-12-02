@@ -226,6 +226,25 @@ function jig.emit(namespace, name, event) end
 ---@param level? "info"|"warning"|"error" The default is "info".
 function jig.notify(text, level) end
 
+---@class jig.Timer Handle for a scheduled timer.
+---@field id integer
+---@field cancel fun(self: jig.Timer) Cancels the timer. Does nothing if the timer already ended or was canceled.
+
+---Schedules `fn(ctx)` to run once after `seconds` (a finite non-negative number).
+---The callback runs with a base context (no `ctx.agent`) and a 10-second CPU budget.
+---@param seconds number
+---@param fn fun(ctx: jig.Context)
+---@return jig.Timer
+function jig.after(seconds, fn) end
+
+---Schedules `fn(ctx)` to run repeatedly every `seconds` (a finite positive number).
+---Each next tick is scheduled `seconds` after the previous tick finishes, so missed
+---ticks run once. Errors report a notice and ticking continues until `cancel()`.
+---@param seconds number
+---@param fn fun(ctx: jig.Context)
+---@return jig.Timer
+function jig.every(seconds, fn) end
+
 ---@class jig.Levels Provider values for each thinking level. Omit unsupported levels. For "anthropic_messages", non-`off` values set adaptive thinking effort; `off` is not sent.
 ---@field off? string
 ---@field low? string

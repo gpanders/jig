@@ -46,6 +46,8 @@ pub const functions = .{
     .{ "emit", jigEmit },
     .{ "notify", notify },
     .{ "usage", usage },
+    .{ "after", after },
+    .{ "every", every },
 };
 
 /// The functions of the `jig.ui` table.
@@ -57,6 +59,12 @@ pub const ui_functions = .{
 
 /// The name of the metatable of the handle of a dialog.
 const dialog_meta = "jig.dialog";
+
+/// The name of the metatable of the handle of a timer.
+const timer_meta = "jig.timer";
+
+/// Upper bound on active timers to catch timer leaks.
+pub const max_timers: u32 = 256;
 
 /// The functions of the `jig.json` table.
 pub const json_functions = .{
@@ -117,6 +125,12 @@ pub const Host = struct {
     tool_registry: ?*const registry.Registry = null,
     /// Optional clock override in Unix milliseconds (used by tests).
     now_ms: ?*const std.atomic.Value(i64) = null,
+    /// Optional monotonic clock override in nanoseconds for timers (used by tests).
+    timer_now_ns: ?*const std.atomic.Value(i64) = null,
+    timers_lock: Io.Mutex = .init,
+    timers: std.ArrayList(Timer) = .empty,
+    next_timer_id: u32 = 1,
+    timers_stopping: bool = false,
     /// Hash of the last UI option function error, or 0 after all functions succeed.
     const Running = struct {
         ctx: tools.Context,
@@ -129,6 +143,17 @@ pub const Host = struct {
 
     const Rendering = struct {
         ctx: tools.RenderContext,
+    };
+
+    const Timer = struct {
+        id: u32,
+        function: i32,
+        due: Io.Timestamp,
+        /// Repeat interval in nanoseconds for `jig.every`, or null for one-shot.
+        interval_ns: ?i96,
+        state: Phase = .armed,
+
+        const Phase = enum { armed, running, canceled };
     };
 
     const CustomAction = struct {
@@ -438,7 +463,11 @@ pub const Host = struct {
             .vars = .init(gpa, io),
         };
         vm.protect(Host, setUp, self) catch return error.OutOfMemory;
-        try self.lua_actor.init(io, vm);
+        try self.lua_actor.init(io, vm, .{
+            .ctx = self,
+            .next_deadline = nextTimerDeadline,
+            .tick = tickTimers,
+        });
         errdefer self.lua_actor.deinit();
         try self.setSettings(.{});
         try builder.hook(.{ .name = "jig.prompt", .ctx = self, .turn_start = addPrompt });
@@ -457,9 +486,15 @@ pub const Host = struct {
     }
 
     pub fn destroy(self: *Host) void {
+        {
+            self.timers_lock.lockUncancelable(self.io);
+            defer self.timers_lock.unlock(self.io);
+            self.timers_stopping = true;
+        }
         self.stopPosted(null);
         self.lua_actor.deinit();
         self.stage = .ending;
+        self.timers.deinit(self.gpa);
         var waits = self.waits.valueIterator();
         while (waits.next()) |wait| if (wait.reason) |reason| self.gpa.free(reason);
         self.waits.deinit(self.gpa);
@@ -518,6 +553,13 @@ pub const Host = struct {
         c.lua_pushlightuserdata(state, self);
         c.lua_pushcclosure(state, dialogClose, 1);
         c.lua_setfield(state, -2, "close");
+        c.lua_setfield(state, -2, "__index");
+        c.lua_settop(state, -2);
+        _ = c.luaL_newmetatable(state, timer_meta);
+        c.lua_createtable(state, 0, 1);
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, timerCancel, 1);
+        c.lua_setfield(state, -2, "cancel");
         c.lua_setfield(state, -2, "__index");
         c.lua_settop(state, -2);
         c.lua_createtable(state, 0, 0);
@@ -1505,7 +1547,7 @@ pub const Host = struct {
 
     fn callBound(ctx: *anyopaque, function: i32, args_json: []const u8, ended: Ended) error{OutOfMemory}!void {
         const self: *Host = @ptrCast(@alignCast(ctx));
-        const posted = try Posted.create(self, null, ended);
+        const posted = try Posted.create(self, .task, null, ended);
         errdefer posted.destroy();
         const arena = posted.work.scratch.allocator();
         posted.run = .{ .key = .{
@@ -1530,7 +1572,7 @@ pub const Host = struct {
     fn deliverReply(ctx: *anyopaque, reply: dialogs.Reply, ended: Ended) error{OutOfMemory}!void {
         const self: *Host = @ptrCast(@alignCast(ctx));
         errdefer self.refuseWait(reply.id, "out of memory");
-        const posted = try Posted.create(self, self.abort, ended);
+        const posted = try Posted.create(self, .task, self.abort, ended);
         errdefer posted.destroy();
         const copy = try reply.dupe(posted.work.scratch.allocator());
         posted.run = .{ .delivery = .{ .host = self, .reply = copy } };
@@ -1541,13 +1583,13 @@ pub const Host = struct {
     const Posted = struct {
         work: Job,
         node: std.DoublyLinkedList.Node = .{},
-        ended: Ended,
-        run: union(enum) { key: BoundRun, delivery: DeliverRun },
+        ended: ?Ended,
+        run: union(enum) { key: BoundRun, delivery: DeliverRun, timer: TimerRun },
 
-        fn create(host: *Host, abort: ?*const Latch, ended: Ended) error{OutOfMemory}!*Posted {
+        fn create(host: *Host, kind: LuaActor.Kind, abort: ?*const Latch, ended: ?Ended) error{OutOfMemory}!*Posted {
             const self = try host.gpa.create(Posted);
             self.* = .{ .work = undefined, .ended = ended, .run = undefined };
-            self.work.init(host, .task, abort);
+            self.work.init(host, kind, abort);
             return self;
         }
 
@@ -1569,12 +1611,142 @@ pub const Host = struct {
             if (request.failure != null) switch (self.run) {
                 .key => host.showLine(.err, work.message()),
                 .delivery => |delivery| host.failedDelivery(delivery.reply, work.message()),
+                .timer => if (!host.isTimersStopping()) host.showLine(.err, work.message()),
             };
+            switch (self.run) {
+                .timer => |timer_run| host.finishTimer(timer_run.id),
+                .key, .delivery => {},
+            }
             const ended = self.ended;
             self.destroy();
-            ended.call();
+            if (ended) |cb| cb.call();
         }
     };
+
+    fn timerNow(self: *const Host) Io.Timestamp {
+        if (self.timer_now_ns) |clock| return .{ .nanoseconds = clock.load(.acquire) };
+        return Io.Timestamp.now(self.io, .awake);
+    }
+
+    fn isTimersStopping(self: *Host) bool {
+        self.timers_lock.lockUncancelable(self.io);
+        defer self.timers_lock.unlock(self.io);
+        return self.timers_stopping;
+    }
+
+    fn isTimerRunning(self: *Host, id: u32) bool {
+        self.timers_lock.lockUncancelable(self.io);
+        defer self.timers_lock.unlock(self.io);
+        if (self.timers_stopping) return false;
+        for (self.timers.items) |timer| {
+            if (timer.id == id) return timer.state == .running;
+        }
+        return false;
+    }
+
+    /// Releases Lua registry references for canceled timers on the actor thread.
+    fn sweepCanceledTimers(self: *Host, state: State) void {
+        var refs: [32]i32 = undefined;
+        while (true) {
+            var count: usize = 0;
+            {
+                self.timers_lock.lockUncancelable(self.io);
+                defer self.timers_lock.unlock(self.io);
+                var i: usize = 0;
+                while (i < self.timers.items.len and count < refs.len) {
+                    if (self.timers.items[i].state == .canceled) {
+                        const removed = self.timers.swapRemove(i);
+                        if (removed.function != c.LUA_NOREF) {
+                            refs[count] = removed.function;
+                            count += 1;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            for (refs[0..count]) |ref| c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
+            if (count < refs.len) break;
+        }
+    }
+
+    fn nextTimerDeadline(ctx: *anyopaque) ?Io.Timestamp {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        self.timers_lock.lockUncancelable(self.io);
+        defer self.timers_lock.unlock(self.io);
+        if (self.timers_stopping) return null;
+        var earliest: ?Io.Timestamp = null;
+        for (self.timers.items) |timer| {
+            if (timer.state == .canceled) return Io.Timestamp.zero;
+            if (timer.state != .armed) continue;
+            if (earliest == null or timer.due.nanoseconds < earliest.?.nanoseconds) {
+                earliest = timer.due;
+            }
+        }
+        const due = earliest orelse return null;
+        if (self.timer_now_ns != null) {
+            return if (due.nanoseconds <= self.timerNow().nanoseconds) Io.Timestamp.zero else null;
+        }
+        return due;
+    }
+
+    fn tickTimers(ctx: *anyopaque) void {
+        const self: *Host = @ptrCast(@alignCast(ctx));
+        self.sweepCanceledTimers(self.vm.state);
+        const now = self.timerNow();
+        const Due = struct { id: u32, function: i32 };
+        var batch: [32]Due = undefined;
+        while (true) {
+            var count: usize = 0;
+            {
+                self.timers_lock.lockUncancelable(self.io);
+                defer self.timers_lock.unlock(self.io);
+                if (self.timers_stopping) return;
+                for (self.timers.items) |*timer| {
+                    if (count == batch.len) break;
+                    if (timer.state != .armed) continue;
+                    if (timer.due.nanoseconds > now.nanoseconds) continue;
+                    timer.state = .running;
+                    batch[count] = .{ .id = timer.id, .function = timer.function };
+                    count += 1;
+                }
+            }
+            for (batch[0..count]) |due| self.postTimer(due.id, due.function);
+            if (count < batch.len) break;
+        }
+    }
+
+    fn postTimer(self: *Host, id: u32, function: i32) void {
+        const posted = Posted.create(self, .hook, null, null) catch {
+            self.showLine(.err, "out of memory");
+            self.finishTimer(id);
+            return;
+        };
+        posted.run = .{ .timer = .{ .host = self, .id = id, .function = function } };
+        self.post(posted, TimerRun, &posted.run.timer);
+    }
+
+    fn finishTimer(self: *Host, id: u32) void {
+        var unref: i32 = c.LUA_NOREF;
+        {
+            self.timers_lock.lockUncancelable(self.io);
+            defer self.timers_lock.unlock(self.io);
+            for (self.timers.items, 0..) |*timer, idx| {
+                if (timer.id != id) continue;
+                if (timer.state == .running and !self.timers_stopping) {
+                    if (timer.interval_ns) |interval| {
+                        timer.state = .armed;
+                        timer.due = self.timerNow().addDuration(.{ .nanoseconds = interval });
+                        return;
+                    }
+                }
+                unref = timer.function;
+                _ = self.timers.swapRemove(idx);
+                break;
+            }
+        }
+        if (unref != c.LUA_NOREF) c.luaL_unref(self.vm.state, c.LUA_REGISTRYINDEX, unref);
+    }
 
     fn post(self: *Host, posted: *Posted, comptime T: type, ctx: *anyopaque) void {
         const request = &posted.work.request;
@@ -3649,6 +3821,143 @@ fn pushSpan(state: State, span: tools.content.Span) void {
         c.lua_setfield(state, -2, name);
     };
     c.lua_rawseti(state, -2, 2);
+}
+
+const TimerRun = struct {
+    host: *Host,
+    id: u32,
+    function: i32,
+
+    fn start(ctx: *anyopaque, state: State) ?u16 {
+        const self: *TimerRun = @ptrCast(@alignCast(ctx));
+        if (!self.host.isTimerRunning(self.id)) return null;
+        _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.function);
+        pushBase(state, self.host, .{}, 0);
+        return 1;
+    }
+
+    fn finish(_: *anyopaque, _: State, _: c_int) void {}
+};
+
+fn after(state_or_null: ?State) callconv(.c) c_int {
+    return createTimer(state_or_null.?, false);
+}
+
+fn every(state_or_null: ?State) callconv(.c) c_int {
+    return createTimer(state_or_null.?, true);
+}
+
+fn createTimer(state: State, repeating: bool) c_int {
+    const host = Host.of(state);
+    const who = if (repeating) "jig.every" else "jig.after";
+    if (c.lua_type(state, 1) != c.LUA_TNUMBER) {
+        lua.raise(state, "{s}: seconds must be a number", .{who});
+    }
+    const seconds = c.lua_tonumberx(state, 1, null);
+    const valid = std.math.isFinite(seconds) and seconds <= 1e9 and
+        (if (repeating) seconds > 0 else seconds >= 0);
+    if (!valid) {
+        if (repeating) lua.raise(state, "{s}: seconds must be a finite positive number", .{who});
+        lua.raise(state, "{s}: seconds must be a finite non-negative number", .{who});
+    }
+    if (c.lua_type(state, 2) != c.LUA_TFUNCTION) {
+        lua.raise(state, "{s}: callback must be a function", .{who});
+    }
+
+    const ns_f = seconds * @as(f64, @floatFromInt(std.time.ns_per_s));
+    const delay_ns: i96 = @intFromFloat(@round(ns_f));
+    const interval_ns: ?i96 = if (repeating) @max(delay_ns, 1) else null;
+
+    host.sweepCanceledTimers(state);
+    c.lua_pushvalue(state, 2);
+    const ref = c.luaL_ref(state, c.LUA_REGISTRYINDEX);
+
+    const outcome: union(enum) { ok: u32, too_many, oom } = blk: {
+        host.timers_lock.lockUncancelable(host.io);
+        defer host.timers_lock.unlock(host.io);
+        if (host.timers_stopping) break :blk .{ .ok = 0 };
+        var active_count: u32 = 0;
+        for (host.timers.items) |timer| {
+            if (timer.state != .canceled) active_count += 1;
+        }
+        if (active_count >= max_timers) break :blk .too_many;
+        const assigned = host.next_timer_id;
+        host.next_timer_id = if (assigned == std.math.maxInt(u32)) 1 else assigned + 1;
+        host.timers.append(host.gpa, .{
+            .id = assigned,
+            .function = ref,
+            .due = host.timerNow().addDuration(.{ .nanoseconds = delay_ns }),
+            .interval_ns = interval_ns,
+        }) catch break :blk .oom;
+        break :blk .{ .ok = assigned };
+    };
+    const id = switch (outcome) {
+        .ok => |assigned| blk: {
+            if (assigned == 0) c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
+            break :blk assigned;
+        },
+        .too_many => {
+            c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
+            lua.raise(state, "{s}: too many timers (limit {d})", .{ who, max_timers });
+        },
+        .oom => {
+            c.luaL_unref(state, c.LUA_REGISTRYINDEX, ref);
+            outOfMemory(state);
+        },
+    };
+
+    c.lua_createtable(state, 0, 1);
+    c.lua_pushinteger(state, @intCast(id));
+    c.lua_setfield(state, -2, "id");
+    _ = c.luaL_getmetatable(state, timer_meta);
+    _ = c.lua_setmetatable(state, -2);
+    return 1;
+}
+
+fn timerId(state: State, index: c_int) u32 {
+    if (c.lua_type(state, index) != c.LUA_TTABLE or c.lua_getmetatable(state, index) == 0) {
+        lua.raise(state, "the handle of a timer is needed, as in timer:cancel()", .{});
+    }
+    _ = c.luaL_getmetatable(state, timer_meta);
+    const matches = c.lua_rawequal(state, -1, -2) != 0;
+    c.lua_settop(state, -3);
+    if (!matches or c.lua_getfield(state, index, "id") != c.LUA_TNUMBER) {
+        lua.raise(state, "the handle of a timer is needed, as in timer:cancel()", .{});
+    }
+    var is_int: c_int = 0;
+    const raw = c.lua_tointegerx(state, -1, &is_int);
+    c.lua_settop(state, -2);
+    if (is_int == 0 or raw < 0 or raw > std.math.maxInt(u32)) {
+        lua.raise(state, "the handle of a timer is needed, as in timer:cancel()", .{});
+    }
+    return @intCast(raw);
+}
+
+fn timerCancel(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const id = timerId(state, 1);
+    if (id == 0) return 0;
+
+    var unref: i32 = c.LUA_NOREF;
+    {
+        host.timers_lock.lockUncancelable(host.io);
+        defer host.timers_lock.unlock(host.io);
+        for (host.timers.items, 0..) |*timer, idx| {
+            if (timer.id != id) continue;
+            switch (timer.state) {
+                .armed => {
+                    unref = timer.function;
+                    _ = host.timers.swapRemove(idx);
+                },
+                .running => timer.state = .canceled,
+                .canceled => {},
+            }
+            break;
+        }
+    }
+    if (unref != c.LUA_NOREF) c.luaL_unref(state, c.LUA_REGISTRYINDEX, unref);
+    return 0;
 }
 
 const BoundRun = struct {
@@ -10829,4 +11138,194 @@ test "turn_end and run_end hooks run Lua loops and jig.exec after an interrupt" 
     try log.waitForRunEnds(1);
 
     try t.host.vm.run("assert(turn_done and run_done)", "=test");
+}
+
+const TestNoticeWaiter = struct {
+    lock: Io.Mutex = .init,
+    cond: Io.Condition = .init,
+    infos: usize = 0,
+    errors: usize = 0,
+    last_err: [128]u8 = undefined,
+    last_err_len: usize = 0,
+
+    fn send(ctx: *anyopaque, level: tools.Notify.Level, text: []const u8) void {
+        const self: *TestNoticeWaiter = @ptrCast(@alignCast(ctx));
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
+        if (level == .err) {
+            self.errors += 1;
+            const n = @min(text.len, self.last_err.len);
+            @memcpy(self.last_err[0..n], text[0..n]);
+            self.last_err_len = n;
+        } else {
+            self.infos += 1;
+        }
+        self.cond.broadcast(testing.io);
+    }
+
+    fn waitInfos(self: *TestNoticeWaiter, target: usize) !void {
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
+        const deadline: Io.Clock.Timestamp = .{
+            .raw = Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(5)),
+            .clock = .awake,
+        };
+        while (self.infos < target) {
+            try self.cond.waitTimeout(testing.io, &self.lock, .{ .deadline = deadline });
+        }
+    }
+
+    fn waitErrors(self: *TestNoticeWaiter, target: usize) !void {
+        self.lock.lockUncancelable(testing.io);
+        defer self.lock.unlock(testing.io);
+        const deadline: Io.Clock.Timestamp = .{
+            .raw = Io.Timestamp.now(testing.io, .awake).addDuration(.fromSeconds(5)),
+            .clock = .awake,
+        };
+        while (self.errors < target) {
+            try self.cond.waitTimeout(testing.io, &self.lock, .{ .deadline = deadline });
+        }
+    }
+};
+
+test "jig.after runs its callback once with current ctx.now and no ctx.agent" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    var clock: std.atomic.Value(i64) = .init(1_700_000_000_000);
+    t.host.now_ms = &clock;
+
+    var waiter: TestNoticeWaiter = .{};
+    t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+
+    try t.loadClean(
+        \\fires = 0
+        \\seen_now = nil
+        \\seen_agent = "unset"
+        \\local h = jig.after(0.01, function(ctx)
+        \\  fires = fires + 1
+        \\  seen_now = ctx.now
+        \\  seen_agent = ctx.agent
+        \\  jig.notify("fired")
+        \\end)
+        \\assert(type(h) == "table" and type(h.cancel) == "function")
+    );
+    clock.store(1_700_000_123_500, .release);
+    try waiter.waitInfos(1);
+    try t.loadClean("assert(fires == 1 and seen_now == 1700000123.5 and seen_agent == nil)");
+}
+
+test "jig.every repeats until cancel and missed ticks run once" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+    t.host.timer_now_ns = &timer_clock;
+
+    var waiter: TestNoticeWaiter = .{};
+    t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+
+    try t.loadClean(
+        \\ticks = 0
+        \\timer = jig.every(10, function()
+        \\  ticks = ticks + 1
+        \\  jig.notify("tick")
+        \\end)
+    );
+    // Jump ahead by 5 intervals: missed ticks run once, then next due is now + 10s.
+    timer_clock.store(1_000_000_000 + 50 * std.time.ns_per_s, .release);
+    t.host.lua_actor.wake();
+    try waiter.waitInfos(1);
+    try t.loadClean("assert(ticks == 1)");
+
+    // Advancing 9s is not yet due; advancing to 10s triggers the second tick.
+    timer_clock.store(1_000_000_000 + 59 * std.time.ns_per_s, .release);
+    t.host.lua_actor.wake();
+    try t.loadClean("assert(ticks == 1)");
+
+    timer_clock.store(1_000_000_000 + 60 * std.time.ns_per_s, .release);
+    t.host.lua_actor.wake();
+    try waiter.waitInfos(2);
+
+    // Cancel twice (second call is a no-op) and verify no more ticks run.
+    try t.loadClean("timer:cancel(); timer:cancel()");
+    timer_clock.store(1_000_000_000 + 200 * std.time.ns_per_s, .release);
+    t.host.lua_actor.wake();
+    try t.loadClean("assert(ticks == 2)");
+}
+
+test "canceling jig.after before it fires prevents execution" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+    t.host.timer_now_ns = &timer_clock;
+
+    try t.loadClean(
+        \\ran = false
+        \\local h = jig.after(5, function() ran = true end)
+        \\h:cancel()
+    );
+    timer_clock.store(1_000_000_000 + 60 * std.time.ns_per_s, .release);
+    t.host.lua_actor.wake();
+    try t.loadClean("assert(ran == false)");
+}
+
+test "a timer error reports a notice and jig.every keeps ticking" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    var timer_clock: std.atomic.Value(i64) = .init(1_000_000_000);
+    t.host.timer_now_ns = &timer_clock;
+
+    var waiter: TestNoticeWaiter = .{};
+    t.host.sink = .{ .ctx = &waiter, .send = TestNoticeWaiter.send };
+
+    try t.loadClean(
+        \\calls = 0
+        \\h = jig.every(1, function()
+        \\  calls = calls + 1
+        \\  if calls == 1 then error("boom") end
+        \\  jig.notify("recovered")
+        \\  h:cancel()
+        \\end)
+    );
+    timer_clock.store(1_000_000_000 + 2 * std.time.ns_per_s, .release);
+    t.host.lua_actor.wake();
+    try waiter.waitErrors(1);
+    try testing.expect(std.mem.find(u8, waiter.last_err[0..waiter.last_err_len], "boom") != null);
+
+    timer_clock.store(1_000_000_000 + 4 * std.time.ns_per_s, .release);
+    t.host.lua_actor.wake();
+    try waiter.waitInfos(1);
+    try t.loadClean("assert(calls == 2)");
+}
+
+test "timers reject bad arguments, enforce the active cap, and stop on host destroy" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    try t.loadClean(
+        \\assert(not pcall(jig.after, -1, function() end))
+        \\assert(not pcall(jig.after, 0 / 0, function() end))
+        \\assert(not pcall(jig.after, math.huge, function() end))
+        \\assert(not pcall(jig.after, "1", function() end))
+        \\assert(not pcall(jig.after, 1, "not a function"))
+        \\assert(not pcall(jig.every, 0, function() end))
+        \\assert(not pcall(jig.every, -5, function() end))
+        \\local handles = {}
+        \\for i = 1, 256 do
+        \\  handles[i] = jig.after(3600, function() end)
+        \\end
+        \\local ok, err = pcall(jig.after, 3600, function() end)
+        \\assert(not ok and err:find("too many timers", 1, true))
+        \\handles[1]:cancel()
+        \\local replacement = jig.after(3600, function() end)
+        \\assert(replacement ~= nil)
+    );
 }

@@ -20,9 +20,19 @@ const LuaActor = @This();
 io: Io,
 vm: *lua.Vm,
 inbox: Inbox,
+timers: ?Timers,
 task: Io.Future(void),
 running: ?*Request,
 active: u32,
+
+/// Timer callbacks driven by the actor loop between requests.
+pub const Timers = struct {
+    ctx: *anyopaque,
+    /// Earliest due `.awake` timestamp, or null when no timer is armed.
+    next_deadline: *const fn (ctx: *anyopaque) ?Io.Timestamp,
+    /// Fires due timers and sweeps externally canceled timer state on the actor thread.
+    tick: *const fn (ctx: *anyopaque) void,
+};
 
 /// Request category, used to pick the execution time budget.
 pub const Kind = enum {
@@ -93,16 +103,22 @@ pub const Wait = struct {
 };
 
 /// Starts the actor task. The actor exclusively owns `vm` until `deinit`.
-pub fn init(self: *LuaActor, io: Io, vm: *lua.Vm) Io.ConcurrentError!void {
+pub fn init(self: *LuaActor, io: Io, vm: *lua.Vm, timers: ?Timers) Io.ConcurrentError!void {
     self.* = .{
         .io = io,
         .vm = vm,
         .inbox = .{},
+        .timers = timers,
         .task = undefined,
         .running = null,
         .active = 0,
     };
     self.task = try io.concurrent(main, .{self});
+}
+
+/// Wakes the actor loop so it re-evaluates timers immediately.
+pub fn wake(self: *LuaActor) void {
+    self.inbox.wake(self.io);
 }
 
 /// Drains in-flight requests and stops the actor task. No new requests may be
@@ -170,11 +186,16 @@ fn runWait(self: *LuaActor, request: *Request, work: *Wait) void {
 }
 
 fn main(self: *LuaActor) void {
-    while (self.inbox.take(self.io, self.active)) |request| {
-        switch (request.phase) {
-            .queued => self.begin(request),
-            .waiting => self.proceed(request),
-            .running, .done => unreachable,
+    while (true) {
+        const deadline = if (self.timers) |timers| timers.next_deadline(timers.ctx) else null;
+        switch (self.inbox.take(self.io, self.active, deadline)) {
+            .request => |request| switch (request.phase) {
+                .queued => self.begin(request),
+                .waiting => self.proceed(request),
+                .running, .done => unreachable,
+            },
+            .timeout, .woken => if (self.timers) |timers| timers.tick(timers.ctx),
+            .closed => break,
         }
     }
     assert(self.active == 0);
@@ -186,7 +207,15 @@ const Inbox = struct {
     ready: Io.Condition = .init,
     first: ?*Request = null,
     last: ?*Request = null,
+    woken: bool = false,
     closed: bool = false,
+
+    const Take = union(enum) {
+        request: *Request,
+        timeout,
+        woken,
+        closed,
+    };
 
     /// After `close`, only resuming `.waiting` requests may be re-enqueued.
     fn put(self: *Inbox, io: Io, request: *Request) void {
@@ -205,8 +234,16 @@ const Inbox = struct {
         self.ready.signal(io);
     }
 
-    /// Returns the next request, or null once closed with no `active` requests remaining.
-    fn take(self: *Inbox, io: Io, active: u32) ?*Request {
+    fn wake(self: *Inbox, io: Io) void {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        self.woken = true;
+        self.ready.signal(io);
+    }
+
+    /// Returns the next request, a timer/wake notification, or `.closed` once
+    /// closed with no `active` requests remaining.
+    fn take(self: *Inbox, io: Io, active: u32, deadline: ?Io.Timestamp) Take {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         while (true) {
@@ -214,10 +251,30 @@ const Inbox = struct {
                 self.first = request.next;
                 if (self.first == null) self.last = null;
                 request.next = null;
-                return request;
+                return .{ .request = request };
             }
-            if (self.closed and active == 0) return null;
-            self.ready.waitUncancelable(io, &self.mutex);
+            if (self.closed) {
+                if (active == 0) return .closed;
+                self.woken = false;
+                self.ready.waitUncancelable(io, &self.mutex);
+                continue;
+            }
+            if (self.woken) {
+                self.woken = false;
+                return .woken;
+            }
+            if (deadline) |at| {
+                if (Io.Timestamp.now(io, .awake).nanoseconds >= at.nanoseconds) return .timeout;
+                const prev = io.swapCancelProtection(.blocked);
+                defer _ = io.swapCancelProtection(prev);
+                const timeout: Io.Timeout = .{ .deadline = .{ .raw = at, .clock = .awake } };
+                self.ready.waitTimeout(io, &self.mutex, timeout) catch |err| switch (err) {
+                    error.Timeout => return .timeout,
+                    error.Canceled => unreachable,
+                };
+            } else {
+                self.ready.waitUncancelable(io, &self.mutex);
+            }
         }
     }
 
@@ -513,7 +570,7 @@ const TestActor = struct {
         c.lua_pushlightuserdata(self.vm.state, self);
         c.lua_pushcclosure(self.vm.state, pauseFunction, 1);
         c.lua_setglobal(self.vm.state, "pause");
-        try self.actor.init(testing.io, self.vm);
+        try self.actor.init(testing.io, self.vm, null);
     }
 
     fn deinit(self: *TestActor) void {

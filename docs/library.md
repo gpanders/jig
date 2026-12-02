@@ -121,3 +121,25 @@ if reply then print(reply.text) end
 - Usage counts toward the session totals without changing the conversation's context window.
 - Invalid argument types or values raise. Runtime and provider failures (such as no active session, unknown or unavailable model, HTTP error, timeout, or abort) return `nil, err`.
 - Yields while waiting so other Lua hooks keep running.
+
+## Timers
+
+```lua
+local once = jig.after(5, function(ctx)
+  jig.notify("five seconds passed at " .. tostring(ctx.now))
+end)
+
+local tick = jig.every(1.5, function(ctx)
+  jig.notify("tick")
+end)
+
+once:cancel()
+tick:cancel()
+```
+
+- `jig.after(seconds, fn)` runs `fn(ctx)` once after `seconds` (a finite number >= 0).
+- `jig.every(seconds, fn)` runs `fn(ctx)` repeatedly every `seconds` (a finite number > 0). The next tick starts `seconds` after the previous tick ends, so missed ticks run once.
+- Both return a handle with `timer:cancel()`. Calling `cancel()` on an ended or canceled timer does nothing.
+- Callbacks receive a base context without `ctx.agent` and run under the 10-second hook CPU budget.
+- Errors in a callback report a notice. Repeating timers keep ticking after an error.
+- At most 256 timers can be active at once. Reloading configuration stops all timers.
