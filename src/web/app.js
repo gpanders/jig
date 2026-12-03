@@ -1255,47 +1255,104 @@ function openDialog(dialog) {
   const node = el("div", "dialog");
   node.dataset.id = dialog.id;
   const reply = (answer) => request("dialog_reply", { id: dialog.id, answer });
-  const cancel = el("button", "", "Cancel");
-  cancel.onclick = () => reply({ cancel: {} });
-  if ("confirm" in dialog.body) {
-    const yes = el("button", "", "Yes");
-    const no = el("button", "", "No");
-    yes.onclick = () => reply({ confirm: true });
-    no.onclick = () => reply({ confirm: false });
-    const buttons = el("div", "row");
-    buttons.append(yes, no, cancel);
-    node.append(renderBlock(dialog.body.confirm.text), buttons);
-  } else if ("select" in dialog.body) {
-    const select = dialog.body.select;
-    const filter = el("input");
-    filter.placeholder = "Filter";
-    const list = el("div", "items");
-    const show = () => {
-      const wanted = filter.value.toLowerCase();
-      list.replaceChildren(...select.items.flatMap((item, index) => {
-        if (!`${item.label} ${item.detail}`.toLowerCase().includes(wanted)) return [];
-        const button = el("button", index === select.selected ? "bold" : "", item.label);
-        if (item.detail) button.append(el("span", "muted", `  ${item.detail}`));
-        button.onclick = () => reply({ select: index });
+  const questions = dialog.questions.map((question) => ({
+    question,
+    chosen: new Set(question.selected ?? []),
+    texts: question.options.map((option) => option.input?.value ?? ""),
+  }));
+  const choices = (state) => [...state.chosen].sort((a, b) => a - b).map((index) => (
+    state.question.options[index].input ? { index, text: state.texts[index] } : { index }
+  ));
+  const isField = (question) => question.options.length === 1 && question.options[0].input;
+  const answered = (state) => {
+    if (isField(state.question)) return true;
+    if (state.chosen.size === 0) return state.question.multiple;
+    return [...state.chosen].every((index) => !state.question.options[index].input || state.texts[index]);
+  };
+  const submit = () => {
+    const missing = questions.find((state) => !answered(state));
+    if (missing) return missing.focus?.();
+    reply({ chosen: questions.map((state) => (isField(state.question) ? [{ index: 0, text: state.texts[0] }] : choices(state))) });
+  };
+  const instant = questions.length === 1 && !questions[0].question.multiple &&
+    !questions[0].question.options.some((option) => option.input);
+
+  for (const [position, state] of questions.entries()) {
+    const { question } = state;
+    const section = el("div", "question");
+    if (question.header) section.append(el("strong", "", question.header));
+    if (question.text?.text) section.append(renderBlock(question.text));
+    if (isField(question)) {
+      const field = el("input");
+      field.value = state.texts[0];
+      field.placeholder = question.options[0].input.placeholder || question.options[0].label;
+      field.oninput = () => { state.texts[0] = field.value; };
+      field.onkeydown = (event) => event.key === "Enter" && submit();
+      state.focus = () => field.focus();
+      section.append(field);
+    } else if (instant) {
+      const list = el("div", "items");
+      const show = (wanted = "") => list.replaceChildren(...question.options.flatMap((option, index) => {
+        if (!`${option.label} ${option.detail}`.toLowerCase().includes(wanted)) return [];
+        const button = el("button", state.chosen.has(index) ? "bold" : "", option.label);
+        if (option.detail) button.append(el("span", "muted", `  ${option.detail}`));
+        button.onclick = () => reply({ chosen: [[{ index }]] });
         return [button];
       }));
-    };
-    filter.oninput = show;
-    show();
-    if (select.title) node.append(el("strong", "", select.title));
-    node.append(filter, list, cancel);
-  } else if ("input" in dialog.body) {
-    const input = dialog.body.input;
-    const field = el("input");
-    field.value = input.value;
-    field.placeholder = input.placeholder;
-    const ok = el("button", "", "OK");
-    ok.onclick = () => reply({ input: field.value });
-    field.onkeydown = (event) => event.key === "Enter" && ok.onclick();
-    const buttons = el("div", "row");
-    buttons.append(ok, cancel);
-    node.append(el("strong", "", input.prompt), field, buttons);
+      if (!question.text?.text) {
+        const filter = el("input");
+        filter.placeholder = "Filter";
+        filter.oninput = () => show(filter.value.toLowerCase());
+        section.append(filter);
+      }
+      show();
+      section.append(list);
+    } else {
+      const list = el("div", "items");
+      const name = `dialog-${dialog.id}-${position}`;
+      for (const [index, option] of question.options.entries()) {
+        const row = el("label", "row");
+        const box = el("input");
+        box.type = question.multiple ? "checkbox" : "radio";
+        box.name = name;
+        box.checked = state.chosen.has(index);
+        const pick = (on) => {
+          if (!question.multiple) state.chosen.clear();
+          if (on) state.chosen.add(index); else state.chosen.delete(index);
+          box.checked = on;
+        };
+        box.onchange = () => pick(box.checked);
+        row.append(box, el("span", "", option.label));
+        if (option.detail) row.append(el("span", "muted", option.detail));
+        if (option.input) {
+          const field = el("input");
+          field.value = state.texts[index];
+          field.placeholder = option.input.placeholder;
+          field.oninput = () => {
+            state.texts[index] = field.value;
+            if (field.value) pick(true);
+          };
+          field.onkeydown = (event) => event.key === "Enter" && submit();
+          row.append(field);
+        }
+        list.append(row);
+      }
+      state.focus = () => list.querySelector("input")?.focus();
+      section.append(list);
+    }
+    node.append(section);
   }
+
+  const buttons = el("div", "row");
+  if (!instant) {
+    const ok = el("button", "", "Submit");
+    ok.onclick = submit;
+    buttons.append(ok);
+  }
+  const cancel = el("button", "", "Cancel");
+  cancel.onclick = () => reply({ cancel: {} });
+  buttons.append(cancel);
+  node.append(buttons);
   $("dialogs").append(node);
 }
 

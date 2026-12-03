@@ -3030,37 +3030,29 @@ pub const Tui = struct {
                 defer self.dialogs.pop();
                 self.dialogs.open.lockPointers();
                 defer self.dialogs.open.unlockPointers();
-                switch (answered.reply.answer) {
-                    .select => |index| {
-                        const items = self.dialogs.top().?.dialog.body.select.items;
-                        try self.setModel(items[index].label);
-                    },
-                    else => {},
+                if (answered.reply.answer.first()) |choice| {
+                    const options = self.dialogs.top().?.dialog.questions[0].options;
+                    try self.setModel(options[choice.index].label);
                 }
             },
             .thinking_picker => {
                 defer self.dialogs.pop();
                 self.dialogs.open.lockPointers();
                 defer self.dialogs.open.unlockPointers();
-                switch (answered.reply.answer) {
-                    .select => |index| {
-                        const items = self.dialogs.top().?.dialog.body.select.items;
-                        if (std.meta.stringToEnum(protocol.Level, items[index].label)) |level| {
-                            try self.setThinking(level);
-                        }
-                    },
-                    else => {},
+                if (answered.reply.answer.first()) |choice| {
+                    const options = self.dialogs.top().?.dialog.questions[0].options;
+                    if (std.meta.stringToEnum(protocol.Level, options[choice.index].label)) |level| {
+                        try self.setThinking(level);
+                    }
                 }
             },
             .command_palette => {
                 self.dialogs.pop();
-                const picked: ?PaletteEntry = switch (answered.reply.answer) {
-                    .select => |index| if (index < self.palette_entries.items.len)
-                        self.palette_entries.orderedRemove(index)
-                    else
-                        null,
-                    else => null,
-                };
+                const index = if (answered.reply.answer.first()) |choice| choice.index else std.math.maxInt(u32);
+                const picked: ?PaletteEntry = if (index < self.palette_entries.items.len)
+                    self.palette_entries.orderedRemove(index)
+                else
+                    null;
                 self.clearPaletteEntries();
                 const target = picked orelse return .handled;
                 defer target.deinit(self.gpa);
@@ -3074,10 +3066,10 @@ pub const Tui = struct {
                 }
             },
             .compact_input => {
-                const text_copy: ?[]u8 = switch (answered.reply.answer) {
-                    .input => |text| try self.gpa.dupe(u8, std.mem.trim(u8, text, " \t\r\n")),
-                    else => null,
-                };
+                const text_copy: ?[]u8 = if (answered.reply.answer.first()) |choice|
+                    try self.gpa.dupe(u8, std.mem.trim(u8, choice.text orelse "", " \t\r\n"))
+                else
+                    null;
                 self.dialogs.pop();
                 const instructions = text_copy orelse return .handled;
                 defer self.gpa.free(instructions);
@@ -3090,10 +3082,10 @@ pub const Tui = struct {
                 }
             },
             .rename_session => {
-                const text_copy: ?[]u8 = switch (answered.reply.answer) {
-                    .input => |text| try self.gpa.dupe(u8, std.mem.trim(u8, text, " \t\r\n")),
-                    else => null,
-                };
+                const text_copy: ?[]u8 = if (answered.reply.answer.first()) |choice|
+                    try self.gpa.dupe(u8, std.mem.trim(u8, choice.text orelse "", " \t\r\n"))
+                else
+                    null;
                 self.dialogs.pop();
                 const title = text_copy orelse return .handled;
                 if (!self.canRequest()) {
@@ -3114,42 +3106,40 @@ pub const Tui = struct {
             .agent_picker => {
                 self.dialogs.pop();
                 defer self.clearAgentChoices();
-                switch (answered.reply.answer) {
-                    .select => |index| if (index < self.agent_choices.len) {
+                if (answered.reply.answer.first()) |choice| {
+                    const index = choice.index;
+                    if (index < self.agent_choices.len) {
                         const id = self.agent_choices[index];
                         if (self.canRequest() and self.request(.{ .interrupt = id }, null)) {
                             self.agent_choices[index] = "";
                         } else {
                             try self.notify(busy);
                         }
-                    },
-                    else => {},
+                    }
                 }
             },
             .session_picker => {
                 self.dialogs.pop();
                 defer self.clearSessionChoices();
-                switch (answered.reply.answer) {
-                    .select => |index| if (index < self.session_choices.len) {
-                        const choice = self.session_choices[index];
-                        const current_id = if (self.session) |session| session.id else "";
-                        if (choice.id.len > 0 and std.mem.eql(u8, choice.id, current_id)) {
-                            return .handled;
-                        }
-                        if (choice.olderCore()) {
-                            try self.notify("cannot open session: it is held by an older jig");
-                            return .handled;
-                        }
-                        const id = try self.gpa.dupe(u8, choice.id);
-                        errdefer self.gpa.free(id);
-                        const cwd = try self.gpa.dupe(u8, choice.cwd);
-                        errdefer self.gpa.free(cwd);
-                        const socket: ?[]const u8 = if (choice.socket) |path| try self.gpa.dupe(u8, path) else null;
-                        if (self.switch_target) |old| old.deinit(self.gpa);
-                        self.switch_target = .{ .id = id, .cwd = cwd, .socket = socket };
-                        return .switch_session;
-                    },
-                    else => {},
+                const index = if (answered.reply.answer.first()) |picked| picked.index else std.math.maxInt(u32);
+                if (index < self.session_choices.len) {
+                    const choice = self.session_choices[index];
+                    const current_id = if (self.session) |session| session.id else "";
+                    if (choice.id.len > 0 and std.mem.eql(u8, choice.id, current_id)) {
+                        return .handled;
+                    }
+                    if (choice.olderCore()) {
+                        try self.notify("cannot open session: it is held by an older jig");
+                        return .handled;
+                    }
+                    const id = try self.gpa.dupe(u8, choice.id);
+                    errdefer self.gpa.free(id);
+                    const cwd = try self.gpa.dupe(u8, choice.cwd);
+                    errdefer self.gpa.free(cwd);
+                    const socket: ?[]const u8 = if (choice.socket) |path| try self.gpa.dupe(u8, path) else null;
+                    if (self.switch_target) |old| old.deinit(self.gpa);
+                    self.switch_target = .{ .id = id, .cwd = cwd, .socket = socket };
+                    return .switch_session;
                 }
             },
         }
@@ -3198,7 +3188,7 @@ pub const Tui = struct {
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
         var ids_buf: std.ArrayList([]const u8) = .empty;
-        var items: std.ArrayList(dialogs_ui.Item) = .empty;
+        var items: std.ArrayList(dialogs_ui.Option) = .empty;
         for (self.agents.items) |agent| {
             if (agent.parent.len == 0) continue;
             try ids_buf.append(arena, agent.id);
@@ -3211,7 +3201,7 @@ pub const Tui = struct {
         errdefer owned.deinit(self.gpa, ids);
         self.dialogs.close(.agent_picker, 0);
         try self.showDialog(
-            .{ .id = 0, .body = .{ .select = .{ .title = "Stop an agent", .items = items.items, .selected = 0 } } },
+            .{ .id = 0, .questions = &.{.{ .header = "Stop an agent", .options = items.items }} },
             .agent_picker,
         );
         self.clearAgentChoices();
@@ -3277,7 +3267,7 @@ pub const Tui = struct {
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
-        var items: std.ArrayList(dialogs_ui.Item) = .empty;
+        var items: std.ArrayList(dialogs_ui.Option) = .empty;
         const model_count = if (self.session) |session| session.models.len else 0;
         const level_count = self.activeModelLevels().len;
 
@@ -3324,25 +3314,27 @@ pub const Tui = struct {
         }
 
         try self.showDialog(
-            .{ .id = 0, .body = .{ .select = .{ .title = "Commands", .items = items.items, .selected = 0 } } },
+            .{ .id = 0, .questions = &.{.{ .header = "Commands", .options = items.items }} },
             .command_palette,
         );
     }
 
     fn openCompactInput(self: *Tui) !void {
-        try self.showDialog(.{ .id = 0, .body = .{ .input = .{
-            .prompt = "Compact instructions (optional)",
-            .placeholder = "Enter for default compaction",
-        } } }, .compact_input);
+        try self.showDialog(.{ .id = 0, .questions = &.{.{
+            .header = "Compact instructions (optional)",
+            .options = &.{.{ .label = "", .input = .{ .placeholder = "Enter for default compaction" } }},
+        }} }, .compact_input);
     }
 
     fn openRenameInput(self: *Tui) !void {
         if (self.session == null) return;
-        try self.showDialog(.{ .id = 0, .body = .{ .input = .{
-            .prompt = "Session title",
-            .value = self.rootTitle(),
-            .placeholder = "Leave empty to clear",
-        } } }, .rename_session);
+        try self.showDialog(.{ .id = 0, .questions = &.{.{
+            .header = "Session title",
+            .options = &.{.{
+                .label = "",
+                .input = .{ .value = self.rootTitle(), .placeholder = "Leave empty to clear" },
+            }},
+        }} }, .rename_session);
     }
 
     /// Opens a picker for the active model's supported thinking levels.
@@ -3353,14 +3345,14 @@ pub const Tui = struct {
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
-        const items = try arena.alloc(dialogs_ui.Item, levels.len);
+        const items = try arena.alloc(dialogs_ui.Option, levels.len);
         var selected: u32 = 0;
         for (levels, items, 0..) |level, *item, index| {
             item.* = .{ .label = @tagName(level) };
             if (session.level == level) selected = @intCast(index);
         }
         try self.showDialog(
-            .{ .id = 0, .body = .{ .select = .{ .title = "Thinking level", .items = items, .selected = selected } } },
+            .{ .id = 0, .questions = &.{.{ .header = "Thinking level", .options = items, .selected = &.{selected} }} },
             .thinking_picker,
         );
     }
@@ -3384,7 +3376,7 @@ pub const Tui = struct {
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
         const title = if (all) "Sessions (all · alt+a: cwd)" else "Sessions (cwd · alt+a: all)";
-        const items = try arena.alloc(dialogs_ui.Item, list.len);
+        const items = try arena.alloc(dialogs_ui.Option, list.len);
         for (list, items) |entry, *item| {
             const text = if (entry.title.len > 0)
                 entry.title
@@ -3397,7 +3389,7 @@ pub const Tui = struct {
         self.sessions_all = all;
         self.dialogs.close(.session_picker, 0);
         try self.showDialog(
-            .{ .id = 0, .body = .{ .select = .{ .title = title, .items = items, .selected = 0 } } },
+            .{ .id = 0, .questions = &.{.{ .header = title, .options = items }} },
             .session_picker,
         );
         self.clearSessionChoices();
@@ -3445,14 +3437,14 @@ pub const Tui = struct {
         var scratch_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer scratch_state.deinit();
         const arena = scratch_state.allocator();
-        const items = try arena.alloc(dialogs_ui.Item, session.models.len);
+        const items = try arena.alloc(dialogs_ui.Option, session.models.len);
         var selected: u32 = 0;
         for (session.models, items, 0..) |choice, *item, index| {
             item.* = .{ .label = choice.name };
             if (std.mem.eql(u8, choice.name, session.model)) selected = @intCast(index);
         }
         try self.showDialog(
-            .{ .id = 0, .body = .{ .select = .{ .title = "Model", .items = items, .selected = selected } } },
+            .{ .id = 0, .questions = &.{.{ .header = "Model", .options = items, .selected = &.{selected} }} },
             .model_picker,
         );
     }
@@ -4424,6 +4416,11 @@ fn dialogOpen(dialog: dialogs_ui.Dialog) !protocol.Message {
     return .{ .dialog_open = try dialog.dupe(testing.allocator) };
 }
 
+/// A question that the user answers with text.
+fn textQuestion(comptime value: []const u8) []const dialogs_ui.Question {
+    return &.{.{ .options = &.{.{ .label = "", .input = .{ .value = value } }} }};
+}
+
 fn lastMethod(harness: *Harness) protocol.Request.Method {
     return harness.sent.requests.items[harness.sent.requests.items.len - 1].method;
 }
@@ -4437,10 +4434,10 @@ test "an open dialog takes keys, replies to the core and closes itself" {
     const tui = harness.tui;
     try tui.editor.insert("draft");
 
-    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .select = .{
-        .title = "Pick",
-        .items = &.{ .{ .label = "one" }, .{ .label = "two" } },
-    } } }));
+    try harness.apply(try dialogOpen(.{ .id = 5, .questions = &.{.{
+        .header = "Pick",
+        .options = &.{ .{ .label = "one" }, .{ .label = "two" }, .{ .label = "three" }, .{ .label = "four" } },
+    }} }));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
 
     // A key that the dialog has no use for still reaches the bindings.
@@ -4461,12 +4458,12 @@ test "an open dialog takes keys, replies to the core and closes itself" {
     try harness.key(vaxis.Key.enter);
     const replied = lastMethod(&harness).dialog_reply;
     try testing.expectEqual(@as(u32, 5), replied.id);
-    try testing.expectEqual(@as(u32, 1), replied.answer.select);
+    try testing.expectEqual(@as(u32, 1), replied.answer.first().?.index);
     try harness.respond(.ok);
     try testing.expect(tui.dialogs.isEmpty());
     try testing.expectEqualStrings("draft", tui.editor.slice());
 
-    try harness.apply(try dialogOpen(.{ .id = 6, .body = .{ .input = .{ .prompt = "Name" } } }));
+    try harness.apply(try dialogOpen(.{ .id = 6, .questions = textQuestion("") }));
     try harness.key(vaxis.Key.escape);
     try testing.expectEqual(dialogs_ui.Answer.cancel, lastMethod(&harness).dialog_reply.answer);
     try harness.respond(.ok);
@@ -4483,9 +4480,9 @@ test "an open dialog takes a paste, clicks and prompt keys without changing the 
     try tui.editor.insert("draft");
     try appendTool(tui);
 
-    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .input = .{ .value = "x" } } }));
+    try harness.apply(try dialogOpen(.{ .id = 5, .questions = textQuestion("x") }));
     try feed(tui, &.{"\x1b[200~one\rtwo\x1b[201~"});
-    try testing.expectEqualStrings("xone", tui.dialogs.open.items[0].state.field.slice());
+    try testing.expectEqualStrings("xone", tui.dialogs.open.items[0].asked[0].texts[0].slice());
     try testing.expectEqualStrings("draft", tui.editor.slice());
 
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter, .mods = .{ .shift = true } } }));
@@ -4518,7 +4515,7 @@ test "open modal dialogs block global bindings except allowlisted TUI actions" {
     try appendTool(tui);
 
     try harness.withKey(false, "ctrl+g", "mine.go", "");
-    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .input = .{ .value = "x" } } }));
+    try harness.apply(try dialogOpen(.{ .id = 5, .questions = textQuestion("x") }));
 
     // Global Lua binding and restart are blocked while the dialog is open.
     try testing.expect(try tui.handle(ctrl('g')));
@@ -4546,9 +4543,9 @@ test "a paste goes only to the dialog that had the focus when it started" {
     try tui.editor.insert("draft");
 
     try feed(tui, &.{"\x1b[200~one"});
-    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .input = .{} } }));
+    try harness.apply(try dialogOpen(.{ .id = 5, .questions = textQuestion("") }));
     try feed(tui, &.{"\x1b[201~"});
-    try testing.expectEqualStrings("", tui.dialogs.open.items[0].state.field.slice());
+    try testing.expectEqualStrings("", tui.dialogs.open.items[0].asked[0].texts[0].slice());
     try testing.expectEqualStrings("draft", tui.editor.slice());
 
     tui.dirty = false;
@@ -4561,10 +4558,10 @@ test "a paste goes only to the dialog that had the focus when it started" {
 
     try harness.apply(try dialogOpen(.{
         .id = 6,
-        .body = .{ .select = .{ .items = &.{ .{ .label = "a" }, .{ .label = "b" } }, .selected = 1 } },
+        .questions = &.{.{ .options = &.{ .{ .label = "a" }, .{ .label = "b" } }, .selected = &.{1} }},
     }));
     try feed(tui, &.{"\x1b[200~\rb\x1b[201~"});
-    const list = tui.dialogs.open.items[0].state.list;
+    const list = tui.dialogs.open.items[0].asked[0];
     try testing.expectEqual(@as(u32, 1), list.selected);
     try testing.expectEqualStrings("", list.filter.slice());
     try harness.apply(.{ .dialog_close = 6 });
@@ -4586,7 +4583,7 @@ test "ctrl+l opens the model picker, which sets the model it picks" {
     const sent = harness.sent.requests.items.len;
     try testing.expect(try tui.handle(ctrl('l')));
     try testing.expectEqual(sent, harness.sent.requests.items.len);
-    try testing.expectEqual(@as(u32, 0), tui.dialogs.open.items[0].state.list.selected);
+    try testing.expectEqual(@as(u32, 0), tui.dialogs.open.items[0].asked[0].selected);
     try harness.key(vaxis.Key.down);
     try harness.key(vaxis.Key.enter);
     try testing.expectEqualStrings("fake/b", lastMethod(&harness).set_model.model);
@@ -4604,7 +4601,7 @@ test "ctrl+l opens the model picker, which sets the model it picks" {
 
     // A core dialog on top of the picker closes by its id.
     try testing.expect(try tui.handle(ctrl('l')));
-    try harness.apply(try dialogOpen(.{ .id = 9, .body = .{ .input = .{} } }));
+    try harness.apply(try dialogOpen(.{ .id = 9, .questions = textQuestion("") }));
     try harness.apply(.{ .dialog_close = 9 });
     try testing.expectEqual(dialog_view.Source.model_picker, tui.dialogs.focused().?.source);
     try harness.key(vaxis.Key.escape);
@@ -4628,7 +4625,7 @@ test "Stop agent lists the running child agents and interrupts the chosen one" {
     const tui = harness.tui;
 
     try testing.expect(try tui.handle(palette_key));
-    for (tui.dialogs.top().?.dialog.body.select.items) |item| {
+    for (tui.dialogs.top().?.dialog.questions[0].options) |item| {
         try testing.expect(!std.mem.eql(u8, item.label, "Stop agent"));
     }
     try harness.key(vaxis.Key.escape);
@@ -4659,7 +4656,7 @@ test "Stop agent lists the running child agents and interrupts the chosen one" {
     try typeFilter(tui, "stop agent");
     try harness.key(vaxis.Key.enter);
     try testing.expectEqual(dialog_view.Source.agent_picker, tui.dialogs.focused().?.source);
-    const items = tui.dialogs.top().?.dialog.body.select.items;
+    const items = tui.dialogs.top().?.dialog.questions[0].options;
     try testing.expectEqual(2, items.len);
     try testing.expectEqualStrings("look", items[0].label);
     try testing.expectEqualStrings("default a", items[0].detail);
@@ -4695,7 +4692,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try testing.expectEqual(dialog_view.Source.command_palette, tui.dialogs.focused().?.source);
     var saw_compact = false;
     var saw_bg = false;
-    for (tui.dialogs.top().?.dialog.body.select.items) |item| {
+    for (tui.dialogs.top().?.dialog.questions[0].options) |item| {
         if (std.mem.eql(u8, item.label, "Compact session")) saw_compact = true;
         if (std.mem.eql(u8, item.label, "Run in background")) saw_bg = true;
     }
@@ -4735,7 +4732,7 @@ test "command palette filters and runs TUI, compact, thinking and extension acti
     try typeFilter(tui, "thinking level");
     try harness.key(vaxis.Key.enter);
     try testing.expectEqual(dialog_view.Source.thinking_picker, tui.dialogs.focused().?.source);
-    try testing.expectEqual(@as(u32, 1), tui.dialogs.top().?.state.list.selected);
+    try testing.expectEqual(@as(u32, 1), tui.dialogs.top().?.asked[0].selected);
     try harness.key(vaxis.Key.down);
     try harness.key(vaxis.Key.enter);
     try testing.expectEqual(protocol.Level.high, lastMethod(&harness).set_thinking.level);
@@ -4821,10 +4818,10 @@ test "resume session picker shows live status, rejects older-core locks, and swi
     try testing.expectEqual(@as(usize, 1), fake.saw_all.items.len);
     try testing.expectEqual(false, fake.saw_all.items[0]);
     try testing.expectEqual(dialog_view.Source.session_picker, tui.dialogs.focused().?.source);
-    try testing.expect(std.mem.find(u8, tui.dialogs.top().?.dialog.body.select.title, "cwd") != null);
+    try testing.expect(std.mem.find(u8, tui.dialogs.top().?.dialog.questions[0].header, "cwd") != null);
 
     // First entry shows title over preview and live "running"; second falls back to preview.
-    const cwd_items = tui.dialogs.top().?.dialog.body.select.items;
+    const cwd_items = tui.dialogs.top().?.dialog.questions[0].options;
     try testing.expectEqualStrings("Fix login flow", cwd_items[0].label);
     try testing.expectEqualStrings("older task", cwd_items[1].label);
     try testing.expect(std.mem.find(u8, cwd_items[0].detail, "running") != null);
@@ -4842,7 +4839,7 @@ test "resume session picker shows live status, rejects older-core locks, and swi
     try harness.key(vaxis.Key.enter);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'a', .mods = .{ .alt = true } } }));
     try testing.expectEqual(true, fake.saw_all.items[fake.saw_all.items.len - 1]);
-    const items = tui.dialogs.top().?.dialog.body.select.items;
+    const items = tui.dialogs.top().?.dialog.questions[0].options;
     try testing.expect(std.mem.find(u8, items[0].detail, "other-app") != null);
     try testing.expect(std.mem.find(u8, items[0].detail, "waiting on a dialog") != null);
 
@@ -4862,7 +4859,7 @@ test "a core dialog stays open when the core is busy so the user can retry" {
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .input = .{ .value = "ok" } } }));
+    try harness.apply(try dialogOpen(.{ .id = 5, .questions = textQuestion("ok") }));
 
     tui.core = refusing;
     try harness.key(vaxis.Key.enter);
@@ -4873,7 +4870,7 @@ test "a core dialog stays open when the core is busy so the user can retry" {
     tui.core = harness.sent.sink();
     try harness.key(vaxis.Key.enter);
     try testing.expect(tui.dialogs.isEmpty());
-    try testing.expectEqualStrings("ok", lastMethod(&harness).dialog_reply.answer.input);
+    try testing.expectEqualStrings("ok", lastMethod(&harness).dialog_reply.answer.first().?.text.?);
     try harness.respond(.ok);
 }
 
@@ -5328,10 +5325,10 @@ test "set_view sets the thinking and tools display, also while a dialog is open"
     try testing.expectEqual(.expanded, tui.transcript.tools);
     try testing.expectEqual(.hidden, tui.transcript.thinking);
 
-    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .select = .{
-        .title = "Pick",
-        .items = &.{ .{ .label = "one" }, .{ .label = "two" } },
-    } } }));
+    try harness.apply(try dialogOpen(.{ .id = 5, .questions = &.{.{
+        .header = "Pick",
+        .options = &.{ .{ .label = "one" }, .{ .label = "two" } },
+    }} }));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f2 } }));
     try testing.expectEqual(.collapsed, tui.transcript.tools);
     try testing.expectEqual(.collapsed, tui.transcript.thinking);
@@ -5799,7 +5796,7 @@ test "an attach response shows the dialogs of the session" {
     try tui.attach(harness.sent.sink());
 
     const shown = try testing.allocator.alloc(protocol.Dialog, 1);
-    shown[0] = (try dialogOpen(.{ .id = 5, .body = .{ .select = .{ .items = &.{.{ .label = "one" }} } } })).dialog_open;
+    shown[0] = (try dialogOpen(.{ .id = 5, .questions = &.{.{ .options = &.{.{ .label = "one" }} }} })).dialog_open;
     try harness.respond(.{ .attach = .{
         .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") },
         .dialogs = shown,
@@ -5974,7 +5971,7 @@ test "a detach closes dialogs and the next attach clears the transcript" {
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
-    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .select = .{ .items = &.{.{ .label = "one" }} } } }));
+    try harness.apply(try dialogOpen(.{ .id = 5, .questions = &.{.{ .options = &.{.{ .label = "one" }} }} }));
     try harness.apply(.{ .text_delta = try dupe("old") });
 
     try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } } } });
@@ -6204,7 +6201,7 @@ test "tui:rename_session pre-fills current title and sends set_title" {
 
     try testing.expectEqual(.handled, try tui.runUiAction("rename_session", ""));
     try testing.expectEqual(dialog_view.Source.rename_session, tui.dialogs.focused().?.source);
-    try testing.expectEqualStrings("Old title", tui.dialogs.top().?.dialog.body.input.value);
+    try testing.expectEqualStrings("Old title", tui.dialogs.top().?.dialog.questions[0].options[0].input.?.value);
 
     // Esc cancels without sending set_title.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.escape } }));
@@ -7143,7 +7140,7 @@ test "opening a dialog, resync, or session switch cancels a pending key sequence
 
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
-    try harness.apply(try dialogOpen(.{ .id = 5, .body = .{ .input = .{ .value = "" } } }));
+    try harness.apply(try dialogOpen(.{ .id = 5, .questions = textQuestion("") }));
     try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
     try harness.apply(.{ .dialog_close = 5 });
 
@@ -7220,7 +7217,7 @@ test "modes shadow outside keys, enforce exclusive, support once and nested stac
     try harness.key(vaxis.Key.f1);
     try testing.expectEqualDeep(@as([]const []const u8, &.{ "mine.nav", "mine.sub" }), try harness.ran(arena));
     // Dialog takes keys first while keeping mode stack intact.
-    try harness.apply(try dialogOpen(.{ .id = 7, .body = .{ .input = .{ .value = "" } } }));
+    try harness.apply(try dialogOpen(.{ .id = 7, .questions = textQuestion("") }));
     try harness.key(vaxis.Key.escape);
     try testing.expectEqual(@as(u8, 2), tui.mode_depth);
     // Esc pops top mode ("sub"), leaving "nav".

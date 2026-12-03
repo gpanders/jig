@@ -47,31 +47,51 @@ For UI-specific options:
 
 ## Dialogs
 
-Built-in dialogs handle common user prompts:
+`jig.ui.dialog(questions, fn?)` asks the user one question or several. Each question has a list of options:
 
 ```lua
-jig.ui.select({ "small", "large" }, { title = "Size" }, function(_, value)
+jig.ui.dialog({ header = "Size", options = { "small", "large" } }, function(_, value)
   if value then jig.notify("picked " .. value) end
 end)
 
-jig.ui.confirm("Delete the build directory?", function(_, yes)
-  if yes then jig.notify("confirmed") end
+jig.ui.dialog({ text = "Delete the build directory?", options = { "Yes", "No" }, selected = 2 }, function(_, choice)
+  if choice == "Yes" then jig.notify("confirmed") end
 end)
 
-jig.ui.ask("Branch name", { value = "fix-" }, function(_, text)
+jig.ui.dialog({ header = "Branch name", options = { { label = "Branch", input = { value = "fix-" } } } }, function(_, text)
   if text then jig.notify("branch " .. text) end
 end)
 ```
 
-- `jig.ui.select(items, opts?, fn?)`: each item is a string or `{ label, detail?, value? }`. `value` defaults to `label`. `opts` accepts `{ title?, selected? }`, and `selected` starts at 1. `opts` may be omitted (`jig.ui.select(items, fn)`). Typing filters items. `fn(ctx, value)` receives the selected item's value, or `nil` on cancel.
-- `jig.ui.confirm(text, fn?)`: starts with `No` selected. `fn(ctx, yes)` receives `true` for yes, or `false` for no or cancel. If `fn` is omitted, selecting `No` returns `"the user said no"`.
-- `jig.ui.ask(prompt, opts?, fn?)`: `opts` accepts `{ value?, placeholder? }`. `opts` may be omitted (`jig.ui.ask(prompt, fn)`). `fn(ctx, text)` receives the entered text, or `nil` on cancel.
+A question is a table with these fields:
+
+- `options`: a list. Each option is a string or `{ label, detail?, value?, input? }`. `value` defaults to `label`.
+- `input`: `true` or `{ value?, placeholder? }`. The user types the answer to this option.
+- `header`: a short name for the question.
+- `text`: what the question asks, as a string or styled spans.
+- `multiple`: when `true`, the user can choose more than one option.
+- `selected`: the option, or the list of options, chosen at first. It counts from 1.
+
+`fn(ctx, answer)` receives the answer, or `nil` on cancel:
+
+- The answer to a question is the value of the chosen option, or the text that the user typed for an option with `input`.
+- When `multiple` is set, the answer is a list of those values.
+- Pass a list of questions to ask them together. The answer is then a list with the answer to each question.
+
+```lua
+jig.ui.dialog({
+  { header = "Color", options = { "red", "blue", { label = "Other", input = true } } },
+  { header = "Size", options = { "S", "M", "L" }, multiple = true },
+}, function(_, answers)
+  if answers then jig.notify(answers[1] .. ": " .. table.concat(answers[2], ", ")) end
+end)
+```
 
 Each UI shows a dialog in its own way. A dialog stays open while no UI is attached. A UI that attaches shows it.
 
-Each function returns a handle:
+`jig.ui.dialog` returns a handle:
 
 - `handle:close()` closes the dialog without an answer.
 - `handle:wait()` waits for the user and returns the value that `fn` receives. It returns `nil` if the dialog is cancelled or closed. A tool's `execute` function can wait. A stop of the run stops the wait and closes the dialog.
 
-A `tool_call` hook may return a dialog handle. The tool call waits for the response. The callback's return value becomes the hook's result. A cancelled dialog blocks the call. See [Hooks](tools-and-hooks.md#hooks).
+A `tool_call` hook may return a dialog handle. The tool call waits for the response. The callback's return value becomes the hook's result. Without a callback, any answer lets the call run. A cancelled dialog blocks the call. See [Hooks](tools-and-hooks.md#hooks).

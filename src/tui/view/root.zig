@@ -2599,12 +2599,13 @@ test "dialogs draw on a narrow screen" {
     const block: content.Block = try .init(testing.allocator, &.{.{ .text = "Really go on?" }});
     defer block.deinit(testing.allocator);
     const shown = [_]dialogs_ui.Dialog{
-        .{ .id = 1, .body = .{ .confirm = .{ .text = block } } },
-        .{ .id = 2, .body = .{ .select = .{
-            .title = "A long title",
-            .items = &.{.{ .label = "x", .detail = "y" }},
-        } } },
-        .{ .id = 3, .body = .{ .input = .{ .placeholder = "type" } } },
+        .{ .id = 1, .questions = &.{.{ .text = block, .options = &.{ .{ .label = "Yes" }, .{ .label = "No" } } }} },
+        .{ .id = 2, .questions = &.{.{ .header = "A long title", .options = &.{.{ .label = "x", .detail = "y" }} }} },
+        .{ .id = 3, .questions = &.{.{ .options = &.{.{ .label = "", .input = .{ .placeholder = "type" } }} }} },
+        .{ .id = 4, .questions = &.{
+            .{ .header = "One", .text = block, .options = &.{.{ .label = "x" }}, .multiple = true },
+            .{ .header = "Two", .options = &.{.{ .label = "Other", .input = .{} }} },
+        } },
     };
     for (shown) |dialog| try set.show(try dialog.dupe(testing.allocator), .core);
     try draw_state.redraw();

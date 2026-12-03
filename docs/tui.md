@@ -151,7 +151,15 @@ Omitted `markdown` and `ui` slots derive from `roles` (for example, `done` uses 
 
 ## Dialogs
 
-In the TUI, the arrow keys, `tab`, `shift+tab`, `ctrl+p`, and `ctrl+n` move in a list, and `enter` answers. In a confirm dialog, `y` and `n` answer too. Pressing `esc` or `ctrl+c` cancels a dialog.
+In the TUI, these keys work in a dialog:
+
+- The arrow keys, `tab`, `shift+tab`, `ctrl+p`, and `ctrl+n` move in a list. `enter` answers.
+- In a list without question text, typing filters the options.
+- In a question with text, a digit or the first letter of a label picks that option. For example, `y` picks `Yes`.
+- When the user can choose more than one option, `space` turns an option on or off.
+- When an option takes text, typing goes to that option while it is selected.
+- In a dialog with several questions, `left` and `right` move between them. `enter` goes to the next question without an answer, and on the last question it sends all answers.
+- `esc` or `ctrl+c` cancels a dialog.
 
 ## Images
 

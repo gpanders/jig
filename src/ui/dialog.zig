@@ -10,45 +10,35 @@ pub const Ended = @import("Ended.zig");
 const Allocator = std.mem.Allocator;
 const Block = content.Block;
 
-pub const Item = struct {
+/// One answer the user can choose.
+pub const Option = struct {
     label: []const u8,
     detail: []const u8 = "",
-};
-
-pub const Confirm = struct {
-    text: Block = .{},
-};
-
-pub const Select = struct {
-    title: []const u8 = "",
-    items: []const Item = &.{},
-    selected: u32 = 0,
+    /// Set when the user types the answer for this option.
+    input: ?Input = null,
 };
 
 pub const Input = struct {
-    prompt: []const u8 = "",
     value: []const u8 = "",
     placeholder: []const u8 = "",
 };
 
-pub const Body = union(enum) {
-    confirm: Confirm,
-    select: Select,
-    input: Input,
-
-    pub fn dupe(self: Body, gpa: Allocator) Allocator.Error!Body {
-        return owned.dupe(gpa, self);
-    }
-
-    pub fn deinit(self: Body, gpa: Allocator) void {
-        owned.deinit(gpa, self);
-    }
+pub const Question = struct {
+    /// A short name for the question, such as for a tab.
+    header: []const u8 = "",
+    text: Block = .{},
+    options: []const Option = &.{},
+    /// Whether the user can choose more than one option.
+    multiple: bool = false,
+    /// The options chosen at first.
+    selected: []const u32 = &.{},
 };
 
+/// Questions that the user sees together and answers at once.
 pub const Dialog = struct {
     /// Monotonic dialog ID, never reused.
     id: u32,
-    body: Body,
+    questions: []const Question,
 
     pub fn dupe(self: Dialog, gpa: Allocator) Allocator.Error!Dialog {
         return owned.dupe(gpa, self);
@@ -59,11 +49,25 @@ pub const Dialog = struct {
     }
 };
 
+/// A chosen option. `text` holds what the user typed for an option with
+/// `input`.
+pub const Choice = struct {
+    index: u32,
+    text: ?[]const u8 = null,
+};
+
 pub const Answer = union(enum) {
-    confirm: bool,
-    select: u32,
-    input: []const u8,
+    /// The choices for each question, in order.
+    chosen: []const []const Choice,
     cancel,
+
+    /// The first choice for the first question, or null when there is none.
+    pub fn first(self: Answer) ?Choice {
+        return switch (self) {
+            .chosen => |chosen| if (chosen.len > 0 and chosen[0].len > 0) chosen[0][0] else null,
+            .cancel => null,
+        };
+    }
 
     pub fn dupe(self: Answer, gpa: Allocator) Allocator.Error!Answer {
         return owned.dupe(gpa, self);
@@ -99,44 +103,43 @@ pub const Handler = struct {
 
 const testing = std.testing;
 
-test "Dialog and Reply copies own all strings and items" {
+test "Dialog and Reply copies own all strings and options" {
     const block: Block = try .init(testing.allocator, &.{.{ .text = "Continue?" }});
     defer block.deinit(testing.allocator);
 
-    const dialogs = [_]Dialog{
-        .{ .id = 1, .body = .{ .confirm = .{ .text = block } } },
-        .{ .id = 2, .body = .{ .select = .{
-            .title = "Model",
-            .items = &.{ .{ .label = "a", .detail = "fast" }, .{ .label = "b" } },
-            .selected = 1,
-        } } },
-        .{ .id = 3, .body = .{ .input = .{ .prompt = "Branch", .value = "fix-", .placeholder = "name" } } },
-    };
-    for (dialogs) |original| {
-        const copy = try original.dupe(testing.allocator);
-        defer copy.deinit(testing.allocator);
-        try testing.expectEqualDeep(original, copy);
-    }
+    const dialog: Dialog = .{ .id = 1, .questions = &.{
+        .{ .text = block, .options = &.{ .{ .label = "Yes" }, .{ .label = "No" } }, .selected = &.{1} },
+        .{
+            .header = "Model",
+            .options = &.{
+                .{ .label = "a", .detail = "fast" },
+                .{ .label = "Other", .input = .{ .value = "x", .placeholder = "name" } },
+            },
+            .multiple = true,
+        },
+    } };
+    const copy = try dialog.dupe(testing.allocator);
+    defer copy.deinit(testing.allocator);
+    try testing.expectEqualDeep(dialog, copy);
 
     const replies = [_]Reply{
-        .{ .id = 1, .answer = .{ .confirm = true } },
-        .{ .id = 2, .answer = .{ .select = 1 } },
-        .{ .id = 3, .answer = .{ .input = "fix-bug" } },
-        .{ .id = 4, .answer = .cancel },
+        .{ .id = 1, .answer = .{ .chosen = &.{
+            &.{.{ .index = 0 }},
+            &.{ .{ .index = 0 }, .{ .index = 1, .text = "fix-bug" } },
+        } } },
+        .{ .id = 2, .answer = .cancel },
     };
     for (replies) |original| {
-        const copy = try original.dupe(testing.allocator);
-        defer copy.deinit(testing.allocator);
-        try testing.expectEqualDeep(original, copy);
+        const reply = try original.dupe(testing.allocator);
+        defer reply.deinit(testing.allocator);
+        try testing.expectEqualDeep(original, reply);
     }
 
     const Check = struct {
-        fn run(gpa: Allocator, dialog: Dialog) Allocator.Error!void {
-            const copy = try dialog.dupe(gpa);
-            copy.deinit(gpa);
+        fn run(gpa: Allocator, original: Dialog) Allocator.Error!void {
+            const made = try original.dupe(gpa);
+            made.deinit(gpa);
         }
     };
-    for (dialogs) |original| {
-        try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{original});
-    }
+    try testing.checkAllAllocationFailures(testing.allocator, Check.run, .{dialog});
 }

@@ -136,7 +136,7 @@ pub const Core = struct {
     caller: ?actions.Caller,
     next_dialog: std.atomic.Value(u32) = .init(1),
     /// Pending `confirm` dialogs keyed by id.
-    confirms: Pending(u32, dialogs.Answer) = .{},
+    confirms: Pending(u32, ?u32) = .{},
     loop_task: ?std.Io.Future(void) = null,
     loop_running: std.atomic.Value(bool) = .init(false),
     on_agent_end: ?AgentEnded = null,
@@ -1655,48 +1655,48 @@ pub const Core = struct {
     /// Callable from any task outside the core's own tasks. Returns false on
     /// rejection, on cancel or if a latch in `ends` is set first.
     pub fn confirm(self: *Core, question: []const u8, ends: []const *const Latch) bool {
-        const block = ui_content.Block.init(self.gpa, &.{.{ .text = question }}) catch return false;
+        const options: []const dialogs.Option = &.{ .{ .label = "Yes" }, .{ .label = "No" } };
+        return self.ask(question, options, 1, ends) == 0;
+    }
+
+    /// Shows `question` with `options`, `selected` chosen at first, and
+    /// waits for a choice, as `confirm` does. Returns the index of the
+    /// chosen option, or null when none is.
+    pub fn ask(
+        self: *Core,
+        question: []const u8,
+        options: []const dialogs.Option,
+        selected: u32,
+        ends: []const *const Latch,
+    ) ?u32 {
+        const block = ui_content.Block.init(self.gpa, &.{.{ .text = question }}) catch return null;
         defer block.deinit(self.gpa);
-        return switch (self.ask(.{ .confirm = .{ .text = block } }, ends)) {
-            .confirm => |yes| yes,
-            else => false,
-        };
-    }
-
-    /// Shows `items` under `title` and waits for a choice, as `confirm`
-    /// does. Returns the index of the chosen item, or null when none is.
-    pub fn chooseItem(self: *Core, title: []const u8, items: []const dialogs.Item, ends: []const *const Latch) ?u32 {
-        return switch (self.ask(.{ .select = .{ .title = title, .items = items } }, ends)) {
-            .select => |index| if (index < items.len) index else null,
-            else => null,
-        };
-    }
-
-    fn ask(self: *Core, body: dialogs.Body, ends: []const *const Latch) dialogs.Answer {
         const id = self.next_dialog.fetchAdd(1, .monotonic);
-        var waiter: Pending(u32, dialogs.Answer).Waiter = .{};
-        self.confirms.put(self.gpa, self.io, id, &waiter) catch return .cancel;
+        var waiter: Pending(u32, ?u32).Waiter = .{};
+        self.confirms.put(self.gpa, self.io, id, &waiter) catch return null;
         defer _ = self.confirms.remove(self.io, id, &waiter);
-        const dialog: dialogs.Dialog = .{ .id = id, .body = body };
-        self.openDialogAs(id, dialog, .{ .ctx = self, .deliver = confirmReply }) catch return .cancel;
+        const dialog: dialogs.Dialog = .{ .id = id, .questions = &.{.{
+            .text = block,
+            .options = options,
+            .selected = &.{selected},
+        }} };
+        self.openDialogAs(id, dialog, .{ .ctx = self, .deliver = confirmReply }) catch return null;
         const result = self.confirms.wait(self.io, id, &waiter, ends);
         // An end overrides a concurrent answer.
         if (result.canceled or result.ended) {
             if (result.canceled) self.io.recancel();
             self.closeDialog(id);
-            return .cancel;
+            return null;
         }
-        return result.value orelse .cancel;
+        const index = (result.value orelse return null) orelse return null;
+        return if (index < options.len) index else null;
     }
 
     pub fn confirmReply(ctx: *anyopaque, reply: dialogs.Reply, ended: dialogs.Ended) error{OutOfMemory}!void {
         const self: *Core = @ptrCast(@alignCast(ctx));
         defer ended.call();
-        const answer: dialogs.Answer = switch (reply.answer) {
-            .confirm, .select => reply.answer,
-            .input, .cancel => .cancel,
-        };
-        _ = self.confirms.complete(self.io, reply.id, answer);
+        const index: ?u32 = if (reply.answer.first()) |choice| choice.index else null;
+        _ = self.confirms.complete(self.io, reply.id, index);
     }
 
     /// Tells the loop that the function of an action ended.
@@ -4204,11 +4204,11 @@ test "a client that only subscribes gets dialogs but cannot answer them" {
     try testing.expectEqual(1, watcher.count(.dialog_open));
     try testing.expectEqual(1, harness.log.count(.text_delta));
 
-    const answer: dialogs.Reply = .{ .id = open, .answer = .{ .select = 0 } };
-    try harness.sendFrom(watcher.deliveries(), .{ .dialog_reply = answer });
+    const answer: dialogs.Reply = .{ .id = open, .answer = pick(0) };
+    try harness.sendFrom(watcher.deliveries(), try replying(answer));
     try watcher.waitFor(.response, 3);
     try testing.expectEqual(.not_attached, watcher.events.last().?.response.outcome.err.code);
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = answer }));
+    try testing.expectEqual(.ok, try harness.roundTrip(try replying(answer)));
 }
 
 test "clients that subscribe to different agents each get their own transcript" {
@@ -6512,9 +6512,22 @@ const DialogReplies = struct {
     }
 };
 
-const picked_dialog: dialogs.Dialog = .{ .id = 0, .body = .{ .select = .{
-    .items = &.{ .{ .label = "a" }, .{ .label = "b" } },
-} } };
+const picked_dialog: dialogs.Dialog = .{ .id = 0, .questions = &.{.{
+    .options = &.{ .{ .label = "a" }, .{ .label = "b" } },
+}} };
+
+/// The answer that chooses option `index` of a dialog's one question.
+fn pick(comptime index: u32) dialogs.Answer {
+    return .{ .chosen = &.{&.{.{ .index = index }}} };
+}
+
+const yes = pick(0);
+const no = pick(1);
+
+/// A `dialog_reply` request that owns a copy of `reply`.
+fn replying(reply: dialogs.Reply) !Request.Method {
+    return .{ .dialog_reply = try reply.dupe(testing.allocator) };
+}
 
 test "a dialog reply reaches its handler once and closes the dialog in every UI" {
     var received: DialogReplies = .{};
@@ -6527,17 +6540,17 @@ test "a dialog reply reaches its handler once and closes the dialog in every UI"
     try harness.log.waitFor(.dialog_open, 1);
     const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open;
     try testing.expectEqual(id, shown.id);
-    try testing.expectEqualStrings("b", shown.body.select.items[1].label);
+    try testing.expectEqualStrings("b", shown.questions[0].options[1].label);
 
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = .{ .id = id, .answer = .{ .select = 1 } } }));
+    try testing.expectEqual(.ok, try harness.roundTrip(try replying(.{ .id = id, .answer = pick(1) })));
     const submitted = try received.waitFor(1);
-    try testing.expectEqual(dialogs.Answer{ .select = 1 }, submitted.answer);
+    try testing.expectEqualDeep(pick(1), submitted.answer);
     // A reply closes the dialog in every UI.
     try harness.log.waitFor(.dialog_close, 1);
     try testing.expectEqual(id, lastDialogClose(&harness.log));
     try testing.expectEqual(
         .unknown_action,
-        try harness.roundTrip(.{ .dialog_reply = .{ .id = id, .answer = .cancel } }),
+        try harness.roundTrip(try replying(.{ .id = id, .answer = .cancel })),
     );
 
     const second = try harness.core.openDialog(picked_dialog, received.handler());
@@ -6548,7 +6561,7 @@ test "a dialog reply reaches its handler once and closes the dialog in every UI"
     try testing.expectEqual(second, lastDialogClose(&harness.log));
     try testing.expectEqual(
         .unknown_action,
-        try harness.roundTrip(.{ .dialog_reply = .{ .id = second, .answer = .cancel } }),
+        try harness.roundTrip(try replying(.{ .id = second, .answer = .cancel })),
     );
     try testing.expectEqual(@as(usize, 1), received.replies.items.len);
 }
@@ -6573,7 +6586,7 @@ test "core reports blocked status for open dialogs and restores status on close"
 
     const id = try harness.core.openDialog(picked_dialog, received.handler());
     try expectStatus(&harness.log, .{ .blocked = .question });
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = .{ .id = id, .answer = .{ .select = 0 } } }));
+    try testing.expectEqual(.ok, try harness.roundTrip(try replying(.{ .id = id, .answer = pick(0) })));
     try expectStatus(&harness.log, .{});
 
     var answer: ?bool = null;
@@ -6584,7 +6597,7 @@ test "core reports blocked status for open dialogs and restores status on close"
     } else unreachable;
     try testing.expectEqual(
         .ok,
-        try harness.roundTrip(.{ .dialog_reply = .{ .id = shown, .answer = .{ .confirm = true } } }),
+        try harness.roundTrip(try replying(.{ .id = shown, .answer = yes })),
     );
     task.await(testing.io);
     try testing.expectEqual(true, answer.?);
@@ -6898,10 +6911,10 @@ test "a cd out of the writable directories asks, and an allow for the session as
 
     try harness.submit("go");
     const replies = [_]u32{ 1, 2, 0 };
-    for (replies, 1..) |choice, count| {
+    inline for (replies, 1..) |choice, count| {
         try harness.log.waitFor(.dialog_open, count);
-        const reply: dialogs.Reply = .{ .id = lastDialog(&harness.log), .answer = .{ .select = choice } };
-        try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = reply }));
+        const reply: dialogs.Reply = .{ .id = lastDialog(&harness.log), .answer = pick(choice) };
+        try testing.expectEqual(.ok, try harness.roundTrip(try replying(reply)));
     }
     try harness.log.waitForRunEnds(1);
     try testing.expectEqual(3, harness.log.count(.dialog_open));
@@ -7291,17 +7304,17 @@ test "a dialog stays open while no UI is attached and opens again in the next UI
     }
     try testing.expectEqual(0, received.replies.items.len);
 
-    const answer: dialogs.Reply = .{ .id = alone, .answer = .{ .select = 1 } };
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = answer }));
+    const answer: dialogs.Reply = .{ .id = alone, .answer = pick(1) };
+    try testing.expectEqual(.ok, try harness.roundTrip(try replying(answer)));
     const got = try received.waitFor(1);
     try testing.expectEqual(alone, got.id);
-    try testing.expectEqual(dialogs.Answer{ .select = 1 }, got.answer);
+    try testing.expectEqualDeep(pick(1), got.answer);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
-    const late: dialogs.Reply = .{ .id = open, .answer = .{ .select = 0 } };
-    try testing.expectEqual(.not_attached, try harness.roundTrip(.{ .dialog_reply = late }));
+    const late: dialogs.Reply = .{ .id = open, .answer = pick(0) };
+    try testing.expectEqual(.not_attached, try harness.roundTrip(try replying(late)));
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .attach = .{} }));
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = late }));
+    try testing.expectEqual(.ok, try harness.roundTrip(try replying(late)));
     try testing.expectEqual(open, (try received.waitFor(2)).id);
 }
 
@@ -7317,8 +7330,8 @@ test "confirm maps yes, no and cancel dialog answers" {
     defer harness.deinit();
 
     const cases = [_]struct { dialogs.Answer, bool }{
-        .{ .{ .confirm = true }, true },
-        .{ .{ .confirm = false }, false },
+        .{ yes, true },
+        .{ no, false },
         .{ .cancel, false },
     };
     for (cases, 1..) |case, round| {
@@ -7329,10 +7342,10 @@ test "confirm maps yes, no and cancel dialog answers" {
         );
         try harness.log.waitFor(.dialog_open, round);
         const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open;
-        try testing.expectEqualStrings("Run jj?", shown.body.confirm.text.text);
+        try testing.expectEqualStrings("Run jj?", shown.questions[0].text.text);
         try testing.expectEqual(
             .ok,
-            try harness.roundTrip(.{ .dialog_reply = .{ .id = shown.id, .answer = case[0] } }),
+            try harness.roundTrip(try replying(.{ .id = shown.id, .answer = case[0] })),
         );
         task.await(testing.io);
         try testing.expectEqual(case[1], answer.?);
@@ -7372,8 +7385,8 @@ test "confirm outlasts the root's stop, returns false when abandoned and waits f
     try harness.log.waitFor(.dialog_open, 1);
     harness.core.root.abort.set(testing.io);
     const first = lastDialog(&harness.log);
-    const allowed: dialogs.Reply = .{ .id = first, .answer = .{ .confirm = true } };
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = allowed }));
+    const allowed: dialogs.Reply = .{ .id = first, .answer = yes };
+    try testing.expectEqual(.ok, try harness.roundTrip(try replying(allowed)));
     task.await(testing.io);
     try testing.expectEqual(true, answer.?);
     try harness.log.waitFor(.dialog_close, 1);
@@ -7389,7 +7402,7 @@ test "confirm outlasts the root's stop, returns false when abandoned and waits f
     try harness.log.waitFor(.dialog_close, 2);
     try testing.expectEqual(
         .unknown_action,
-        try harness.roundTrip(.{ .dialog_reply = .{ .id = late, .answer = .{ .confirm = true } } }),
+        try harness.roundTrip(try replying(.{ .id = late, .answer = yes })),
     );
 
     try testing.expectEqual(.ok, try harness.roundTrip(.detach));
@@ -7401,8 +7414,8 @@ test "confirm outlasts the root's stop, returns false when abandoned and waits f
     try testing.expect(snapshot.len <= 1);
     if (snapshot.len == 0) try harness.log.waitFor(.dialog_open, 3);
     const shown = if (snapshot.len > 0) snapshot[0].id else lastDialog(&harness.log);
-    const yes: dialogs.Reply = .{ .id = shown, .answer = .{ .confirm = true } };
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = yes }));
+    const again: dialogs.Reply = .{ .id = shown, .answer = yes };
+    try testing.expectEqual(.ok, try harness.roundTrip(try replying(again)));
     waiting.await(testing.io);
     try testing.expectEqual(true, answer.?);
 }
@@ -7435,7 +7448,7 @@ test "confirm answers while the function of an action runs" {
     const shown = harness.log.events.items[harness.log.events.items.len - 1].dialog_open;
     try testing.expectEqual(
         .ok,
-        try harness.roundTrip(.{ .dialog_reply = .{ .id = shown.id, .answer = .{ .confirm = true } } }),
+        try harness.roundTrip(try replying(.{ .id = shown.id, .answer = yes })),
     );
     try answering.done.waitTimeout(testing.io, within);
     try testing.expect(answering.answer);

@@ -286,7 +286,7 @@ end)
 Runs before a tool executes. `event` contains `name` and `args` (check `type(event.args) == "table"` before indexing).
 
 - Return a string to block the call and send that string to the model as a failed result.
-- Return a dialog handle (from `jig.ui.confirm`, `jig.ui.select`, or `jig.ui.ask`) to pause the call until the user responds. The dialog callback's return value becomes the hook's result. Cancelling the dialog blocks the call.
+- Return a dialog handle (from `jig.ui.dialog`) to pause the call until the user responds. The dialog callback's return value becomes the hook's result. Without a callback, any answer lets the call run. Cancelling the dialog blocks the call.
 - Return `nil` to allow the call.
 
 ```lua
@@ -300,8 +300,9 @@ end)
 jig.on("tool_call", function(_, event)
   if event.name ~= "write" or type(event.args) ~= "table" then return end
   if type(event.args.path) ~= "string" then return end
-  return jig.ui.confirm("Write " .. event.args.path .. "?", function(_, yes)
-    if not yes then return "the user said no" end
+  local question = { text = "Write " .. event.args.path .. "?", options = { "Yes", "No" }, selected = 2 }
+  return jig.ui.dialog(question, function(_, choice)
+    if choice ~= "Yes" then return "the user said no" end
   end)
 end)
 ```

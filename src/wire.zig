@@ -451,16 +451,16 @@ test "every message is one line and reads back as the same message" {
         },
         .{ .status = .{ .run = .{ .started_ms = 1 }, .blocked = .permission } },
         .{ .status = .{ .blocked = .question } },
-        .{ .dialog_open = .{ .id = 4, .body = .{ .confirm = .{ .text = block } } } },
-        .{ .dialog_open = .{ .id = 5, .body = .{ .select = .{
-            .title = "Model",
-            .items = &.{ .{ .label = "a", .detail = "1" }, .{ .label = tricky } },
-            .selected = 1,
-        } } } },
-        .{ .dialog_open = .{
-            .id = 6,
-            .body = .{ .input = .{ .prompt = "Name", .value = "x", .placeholder = tricky } },
-        } },
+        .{ .dialog_open = .{ .id = 4, .questions = &.{.{ .text = block, .options = &.{.{ .label = "Yes" }} }} } },
+        .{ .dialog_open = .{ .id = 5, .questions = &.{
+            .{
+                .header = "Model",
+                .options = &.{ .{ .label = "a", .detail = "1" }, .{ .label = tricky } },
+                .multiple = true,
+                .selected = &.{ 0, 1 },
+            },
+            .{ .options = &.{.{ .label = "Name", .input = .{ .value = "x", .placeholder = tricky } }} },
+        } } },
         .{ .dialog_close = 4 },
         .{ .agent_start = .{ .id = "s/2", .parent = "s/1", .call = "s/1/b", .name = "reviewer", .title = tricky } },
         .{ .agent_start = .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "" } },
@@ -603,9 +603,11 @@ test "every request is one line and reads back as the same request" {
                 .args = .{ .text = "{\"instructions\":\"short\"}" },
             } },
         },
-        .{ .id = 8, .method = .{ .dialog_reply = .{ .id = 4, .answer = .{ .confirm = true } } } },
-        .{ .id = 10, .method = .{ .dialog_reply = .{ .id = 5, .answer = .{ .select = 1 } } } },
-        .{ .id = 12, .method = .{ .dialog_reply = .{ .id = 6, .answer = .{ .input = tricky } } } },
+        .{ .id = 8, .method = .{ .dialog_reply = .{ .id = 4, .answer = .{ .chosen = &.{&.{.{ .index = 0 }}} } } } },
+        .{ .id = 10, .method = .{ .dialog_reply = .{ .id = 5, .answer = .{ .chosen = &.{
+            &.{ .{ .index = 0 }, .{ .index = 1 } },
+            &.{.{ .index = 0, .text = tricky }},
+        } } } } },
         .{ .id = 13, .method = .{ .dialog_reply = .{ .id = 7, .answer = .cancel } } },
         .{
             .id = 11,

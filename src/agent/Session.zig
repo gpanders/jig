@@ -1311,12 +1311,12 @@ fn mayEnter(self: *Session, cwd: []const u8) !bool {
     if (limits.permits(arena, self.core.io, .write, cwd) catch false) return true;
     if (self.core.mayEnter(cwd)) return true;
     const title = try arena.print("Let the agent work in {s}, where it may not write?", .{cwd});
-    const items: []const dialogs.Item = &.{
+    const options: []const dialogs.Option = &.{
         .{ .label = "Yes" },
         .{ .label = "Yes, for this session" },
         .{ .label = "No" },
     };
-    const choice = self.core.chooseItem(title, items, &.{&self.abort}) orelse return false;
+    const choice = self.core.ask(title, options, 0, &.{&self.abort}) orelse return false;
     if (choice == 1) try self.core.allowEntering(cwd);
     return choice < 2;
 }

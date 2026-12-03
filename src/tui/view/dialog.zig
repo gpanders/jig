@@ -1,5 +1,5 @@
-//! Dialogs shown above the workspace: confirms, selects and inputs from the
-//! core, and pickers of the TUI itself.
+//! Dialogs shown above the workspace: questions from the core, and pickers
+//! of the TUI itself.
 
 const std = @import("std");
 const vaxis = @import("vaxis");
@@ -16,14 +16,13 @@ const styleOf = view_text.styleOf;
 
 const Allocator = std.mem.Allocator;
 const Dialog = dialogs.Dialog;
-const Item = dialogs.Item;
+const Option = dialogs.Option;
+const Question = dialogs.Question;
 
-/// The most items that a list shows at once.
+/// The most options that a list shows at once.
 const list_rows = 10;
 /// The widest that a dialog draws.
 const max_width = 80;
-
-const confirm_items = [_]Item{ .{ .label = "Yes" }, .{ .label = "No" } };
 
 /// Who answers a dialog.
 pub const Source = enum {
@@ -37,24 +36,72 @@ pub const Source = enum {
     agent_picker,
 };
 
-const List = struct {
-    /// An index into the items.
-    selected: u32,
+/// Whether `question` is a single text field.
+fn isField(question: *const Question) bool {
+    return question.options.len == 1 and question.options[0].input != null;
+}
+
+/// Whether typing filters the options of `question`: it is a list to pick
+/// from, without text that asks something and without options that take
+/// text.
+fn isFilterable(question: *const Question) bool {
+    if (question.text.text.len > 0) return false;
+    for (question.options) |option| if (option.input != null) return false;
+    return true;
+}
+
+/// The state of one question.
+const Asked = struct {
+    /// The option under the cursor.
+    selected: u32 = 0,
     filter: editors.Editor,
-    /// The first of the matching items that is shown.
+    /// The first of the matching options that is shown.
     top: u32 = 0,
-};
+    /// Whether the user chose each option.
+    chosen: []bool,
+    /// The text of each option. Only options with `input` use theirs.
+    texts: []editors.Editor,
+    /// Whether the user answered the question.
+    done: bool = false,
 
-const State = union(enum) {
-    list: List,
-    field: editors.Editor,
-
-    fn deinit(self: *State) void {
-        switch (self.*) {
-            .list => |*list| list.filter.deinit(),
-            .field => |*field| field.deinit(),
+    fn init(gpa: Allocator, question: *const Question) !Asked {
+        const count = question.options.len;
+        const chosen = try gpa.alloc(bool, count);
+        errdefer gpa.free(chosen);
+        @memset(chosen, false);
+        const texts = try gpa.alloc(editors.Editor, count);
+        for (texts) |*text| text.* = .init(gpa);
+        errdefer {
+            for (texts) |*text| text.deinit();
+            gpa.free(texts);
         }
+        for (question.options, texts) |option, *text| {
+            const input = option.input orelse continue;
+            const value = try gpa.print("{f}", .{std.unicode.fmtUtf8(input.value)});
+            defer gpa.free(value);
+            try text.insert(value);
+        }
+        var asked: Asked = .{ .filter = .init(gpa), .chosen = chosen, .texts = texts };
+        for (question.selected) |index| {
+            if (index >= count) continue;
+            if (question.multiple) chosen[index] = true;
+            asked.selected = index;
+        }
+        return asked;
+    }
+
+    fn deinit(self: *Asked, gpa: Allocator) void {
+        self.filter.deinit();
+        for (self.texts) |*text| text.deinit();
+        gpa.free(self.texts);
+        gpa.free(self.chosen);
         self.* = undefined;
+    }
+
+    /// Chooses only the option under the cursor.
+    fn chooseSelected(self: *Asked) void {
+        @memset(self.chosen, false);
+        self.chosen[self.selected] = true;
     }
 };
 
@@ -62,14 +109,16 @@ pub const Open = struct {
     /// Owned.
     dialog: Dialog,
     source: Source,
-    state: State,
+    asked: []Asked,
+    /// The question that shows.
+    current: u32 = 0,
 
-    fn items(self: *const Open) []const Item {
-        return switch (self.dialog.body) {
-            .confirm => &confirm_items,
-            .select => |select| select.items,
-            .input => &.{},
-        };
+    fn question(self: *const Open) *const Question {
+        return &self.dialog.questions[self.current];
+    }
+
+    fn state(self: *const Open) *Asked {
+        return &self.asked[self.current];
     }
 
     fn answered(self: *const Open, answer: dialogs.Answer) Outcome {
@@ -77,7 +126,8 @@ pub const Open = struct {
     }
 
     fn deinit(self: *Open, gpa: Allocator) void {
-        self.state.deinit();
+        for (self.asked) |*asked| asked.deinit(gpa);
+        gpa.free(self.asked);
         self.dialog.deinit(gpa);
         self.* = undefined;
     }
@@ -105,14 +155,17 @@ pub const Dialogs = struct {
     gpa: Allocator,
     /// The newest last.
     open: std.ArrayList(Open) = .empty,
+    /// Holds the reply of the last answer.
+    replies: std.heap.ArenaAllocator,
 
     pub fn init(gpa: Allocator) Dialogs {
-        return .{ .gpa = gpa };
+        return .{ .gpa = gpa, .replies = .init(gpa) };
     }
 
     pub fn deinit(self: *Dialogs) void {
         for (self.open.items) |*open| open.deinit(self.gpa);
         self.open.deinit(self.gpa);
+        self.replies.deinit();
         self.* = undefined;
     }
 
@@ -127,23 +180,17 @@ pub const Dialogs = struct {
         for (self.open.items) |open| if (open.source == source and open.dialog.id == dialog.id) {
             return dialog.deinit(self.gpa);
         };
-        var state: State = switch (dialog.body) {
-            .confirm => .{ .list = .{ .selected = 1, .filter = .init(self.gpa) } },
-            .select => |select| .{ .list = .{
-                .selected = @min(select.selected, @as(u32, @intCast(select.items.len)) -| 1),
-                .filter = .init(self.gpa),
-            } },
-            .input => |input| field: {
-                var editor: editors.Editor = .init(self.gpa);
-                errdefer editor.deinit();
-                const value = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(input.value)});
-                defer self.gpa.free(value);
-                try editor.insert(value);
-                break :field .{ .field = editor };
-            },
-        };
-        errdefer state.deinit();
-        try self.open.append(self.gpa, .{ .dialog = dialog, .source = source, .state = state });
+        const asked = try self.gpa.alloc(Asked, dialog.questions.len);
+        var made: usize = 0;
+        errdefer {
+            for (asked[0..made]) |*item| item.deinit(self.gpa);
+            self.gpa.free(asked);
+        }
+        for (dialog.questions, asked) |*question, *item| {
+            item.* = try .init(self.gpa, question);
+            made += 1;
+        }
+        try self.open.append(self.gpa, .{ .dialog = dialog, .source = source, .asked = asked });
     }
 
     /// Closes the dialog `id` from `source`, when it is open.
@@ -175,6 +222,7 @@ pub const Dialogs = struct {
 
     /// Gives `key` to the dialog on top.
     pub fn handleKey(self: *Dialogs, key: vaxis.Key) !Outcome {
+        _ = self.replies.reset(.retain_capacity);
         self.open.lockPointers();
         defer self.open.unlockPointers();
         const open = self.top() orelse return .none;
@@ -184,54 +232,113 @@ pub const Dialogs = struct {
         if (open.source == .session_picker and key.matches('a', .{ .alt = true })) {
             return .toggle_sessions_scope;
         }
-        switch (open.state) {
-            .list => |*list| {
-                const items = open.items();
-                const filterable = open.dialog.body == .select;
-                const filter = if (filterable) list.filter.slice() else "";
-                if (key.matches(vaxis.Key.enter, .{})) {
-                    if (!matches(items, filter, list.selected)) return .handled;
-                    return switch (open.dialog.body) {
-                        .confirm => open.answered(.{ .confirm = list.selected == 0 }),
-                        else => open.answered(.{ .select = list.selected }),
-                    };
-                }
-                if (key.matches(vaxis.Key.down, .{}) or
-                    key.matches('n', .{ .ctrl = true }) or
-                    key.matches(vaxis.Key.tab, .{}))
-                {
-                    list.selected = step(items, filter, list.selected, true);
-                    return .handled;
-                }
-                if (key.matches(vaxis.Key.up, .{}) or
-                    key.matches('p', .{ .ctrl = true }) or
-                    key.matches(vaxis.Key.tab, .{ .shift = true }))
-                {
-                    list.selected = step(items, filter, list.selected, false);
-                    return .handled;
-                }
-                if (!filterable) {
-                    if (open.dialog.body == .confirm) {
-                        if (key.matches('y', .{})) return open.answered(.{ .confirm = true });
-                        if (key.matches('n', .{})) return open.answered(.{ .confirm = false });
-                    }
-                    return .ignored;
-                }
-                const before_len = list.filter.text.items.len;
-                if (!try list.filter.handleKey(key, std.math.maxInt(u16))) return .ignored;
-                if (list.filter.text.items.len != before_len) {
-                    list.selected = firstMatch(items, list.filter.slice()) orelse list.selected;
-                    list.top = 0;
-                }
-                return .handled;
-            },
-            .field => |*field| {
-                if (key.matches(vaxis.Key.enter, .{})) return open.answered(.{ .input = field.slice() });
-                if (key.matches(vaxis.Key.up, .{}) or key.matches(vaxis.Key.down, .{})) return .ignored;
-                if (!try field.handleKey(key, std.math.maxInt(u16))) return .ignored;
-                return .handled;
-            },
+        const question = open.question();
+        const asked = open.state();
+        if (question.options.len == 0) {
+            if (key.matches(vaxis.Key.enter, .{})) return self.advance(open);
+            return .ignored;
         }
+        if (isField(question)) {
+            const text = &asked.texts[0];
+            if (key.matches(vaxis.Key.enter, .{})) {
+                asked.chosen[0] = true;
+                return self.advance(open);
+            }
+            if (key.matches(vaxis.Key.up, .{}) or key.matches(vaxis.Key.down, .{})) return .ignored;
+            if (!try text.handleKey(key, std.math.maxInt(u16))) return .ignored;
+            return .handled;
+        }
+
+        const options = question.options;
+        const filter = if (isFilterable(question)) asked.filter.slice() else "";
+        const typing = options[asked.selected].input != null;
+        if (key.matches(vaxis.Key.enter, .{})) {
+            if (!matches(options, filter, asked.selected)) return .handled;
+            if (!question.multiple) {
+                if (typing and asked.texts[asked.selected].slice().len == 0) return .handled;
+                asked.chooseSelected();
+            }
+            return self.advance(open);
+        }
+        if (key.matches(vaxis.Key.down, .{}) or
+            key.matches('n', .{ .ctrl = true }) or
+            key.matches(vaxis.Key.tab, .{}))
+        {
+            asked.selected = step(options, filter, asked.selected, true);
+            return .handled;
+        }
+        if (key.matches(vaxis.Key.up, .{}) or
+            key.matches('p', .{ .ctrl = true }) or
+            key.matches(vaxis.Key.tab, .{ .shift = true }))
+        {
+            asked.selected = step(options, filter, asked.selected, false);
+            return .handled;
+        }
+        if (open.asked.len > 1 and !typing) {
+            if (key.matches(vaxis.Key.right, .{})) {
+                open.current = @intCast((open.current + 1) % open.asked.len);
+                return .handled;
+            }
+            if (key.matches(vaxis.Key.left, .{})) {
+                open.current = @intCast((open.current + open.asked.len - 1) % open.asked.len);
+                return .handled;
+            }
+        }
+        if (typing) {
+            const text = &asked.texts[asked.selected];
+            if (!try text.handleKey(key, std.math.maxInt(u16))) return .ignored;
+            if (question.multiple) asked.chosen[asked.selected] = text.slice().len > 0;
+            return .handled;
+        }
+        if (question.multiple and key.matches(vaxis.Key.space, .{})) {
+            asked.chosen[asked.selected] = !asked.chosen[asked.selected];
+            return .handled;
+        }
+        if (isFilterable(question)) {
+            const before_len = asked.filter.text.items.len;
+            if (!try asked.filter.handleKey(key, std.math.maxInt(u16))) return .ignored;
+            if (asked.filter.text.items.len != before_len) {
+                asked.selected = firstMatch(options, asked.filter.slice()) orelse asked.selected;
+                asked.top = 0;
+            }
+            return .handled;
+        }
+        const index = shortcut(options, key) orelse return .ignored;
+        asked.selected = index;
+        if (options[index].input != null) return .handled;
+        if (question.multiple) {
+            asked.chosen[index] = !asked.chosen[index];
+            return .handled;
+        }
+        asked.chooseSelected();
+        return self.advance(open);
+    }
+
+    /// Marks the question that shows as answered. Shows the next question
+    /// that has no answer, or answers the dialog when none is left.
+    fn advance(self: *Dialogs, open: *Open) !Outcome {
+        open.state().done = true;
+        const count = open.asked.len;
+        for (1..count) |offset| {
+            const next: u32 = @intCast((open.current + offset) % count);
+            if (open.asked[next].done) continue;
+            open.current = next;
+            return .handled;
+        }
+        const arena = self.replies.allocator();
+        const all = try arena.alloc([]const dialogs.Choice, count);
+        for (open.asked, open.dialog.questions, all) |*asked, question, *out| {
+            var choices: std.ArrayList(dialogs.Choice) = .empty;
+            for (question.options, asked.chosen, asked.texts, 0..) |option, chosen, text, index| {
+                if (!chosen) continue;
+                try choices.append(arena, .{
+                    .index = @intCast(index),
+                    .text = if (option.input != null) try arena.dupe(u8, text.slice()) else null,
+                });
+            }
+            out.* = choices.items;
+        }
+        return open.answered(.{ .chosen = all });
     }
 
     /// The dialog that has the focus.
@@ -251,16 +358,18 @@ pub const Dialogs = struct {
         const open = self.top().?;
         const raw = text[0 .. std.mem.findScalar(u8, text, '\n') orelse text.len];
         if (raw.len == 0) return;
+        const question = open.question();
+        if (question.options.len == 0) return;
+        const asked = open.state();
         const line = try self.gpa.print("{f}", .{std.unicode.fmtUtf8(raw)});
         defer self.gpa.free(line);
-        switch (open.state) {
-            .list => |*list| {
-                if (open.dialog.body != .select) return;
-                try list.filter.insert(line);
-                list.selected = firstMatch(open.items(), list.filter.slice()) orelse list.selected;
-                list.top = 0;
-            },
-            .field => |*field| try field.insert(line),
+        if (question.options[asked.selected].input != null) {
+            try asked.texts[asked.selected].insert(line);
+            if (question.multiple) asked.chosen[asked.selected] = true;
+        } else if (isFilterable(question)) {
+            try asked.filter.insert(line);
+            asked.selected = firstMatch(question.options, asked.filter.slice()) orelse asked.selected;
+            asked.top = 0;
         }
     }
 
@@ -297,32 +406,52 @@ pub const Dialogs = struct {
     }
 };
 
-/// Whether item `index` matches `filter`: it holds it, whatever the case.
-fn matches(items: []const Item, filter: []const u8, index: u32) bool {
-    if (index >= items.len) return false;
+/// Whether option `index` matches `filter`: it holds it, whatever the case.
+fn matches(options: []const Option, filter: []const u8, index: u32) bool {
+    if (index >= options.len) return false;
     if (filter.len == 0) return true;
-    const item = items[index];
-    return std.ascii.findIgnoreCase(item.label, filter) != null or
-        std.ascii.findIgnoreCase(item.detail, filter) != null;
+    const option = options[index];
+    return std.ascii.findIgnoreCase(option.label, filter) != null or
+        std.ascii.findIgnoreCase(option.detail, filter) != null;
 }
 
-fn firstMatch(items: []const Item, filter: []const u8) ?u32 {
-    for (0..items.len) |index| {
-        if (matches(items, filter, @intCast(index))) return @intCast(index);
+fn firstMatch(options: []const Option, filter: []const u8) ?u32 {
+    for (0..options.len) |index| {
+        if (matches(options, filter, @intCast(index))) return @intCast(index);
     }
     return null;
 }
 
-/// The next matching item after or before `from`, wrapping around.
-fn step(items: []const Item, filter: []const u8, from: u32, forward: bool) u32 {
-    const count = items.len;
+/// The next matching option after or before `from`, wrapping around.
+fn step(options: []const Option, filter: []const u8, from: u32, forward: bool) u32 {
+    const count = options.len;
     if (count == 0) return from;
     var index = from;
     for (0..count) |_| {
         index = if (forward) @intCast((index + 1) % count) else @intCast((index + count - 1) % count);
-        if (matches(items, filter, index)) return index;
+        if (matches(options, filter, index)) return index;
     }
     return from;
+}
+
+/// The option that `key` picks: the digit of its place, or the first
+/// letter of its label when no other label starts with it.
+fn shortcut(options: []const Option, key: vaxis.Key) ?u32 {
+    if (key.mods.ctrl or key.mods.alt or key.mods.super) return null;
+    if (key.codepoint >= '1' and key.codepoint <= '9') {
+        const index = key.codepoint - '1';
+        return if (index < options.len) @intCast(index) else null;
+    }
+    if (key.codepoint > 0x7f) return null;
+    const letter = std.ascii.toLower(@intCast(key.codepoint));
+    if (!std.ascii.isAlphabetic(letter)) return null;
+    var found: ?u32 = null;
+    for (options, 0..) |option, index| {
+        if (option.label.len == 0 or std.ascii.toLower(option.label[0]) != letter) continue;
+        if (found != null) return null;
+        found = @intCast(index);
+    }
+    return found;
 }
 
 const Drawer = struct {
@@ -335,29 +464,61 @@ const Drawer = struct {
     fn dialog(self: *Drawer, width: u16, height: u16) Allocator.Error!vxfw.Surface {
         const inner = width -| 4;
         const room = height -| 2;
-        const arena = self.ctx.arena;
-        const body = if (inner == 0) vxfw.Surface.empty(self.owner) else switch (self.open.dialog.body) {
-            .confirm => |confirm| confirm: {
-                const question = try self.paragraph(confirm.text, inner, room -| 2);
-                const choices = try self.list(inner, room -| question.size.height);
-                var surface = try self.blank(inner, question.size.height + choices.size.height);
-                surface.children = try arena.dupe(vxfw.SubSurface, &.{
-                    .{ .origin = .{ .row = 0, .col = 0 }, .surface = question },
-                    .{ .origin = .{ .row = question.size.height, .col = 0 }, .surface = choices },
-                });
-                break :confirm surface;
-            },
-            .select => try self.list(inner, room),
-            .input => |input| try self.field(&self.open.state.field, input.placeholder, inner),
-        };
-        const title = switch (self.open.dialog.body) {
-            .confirm => "",
-            .select => |select| select.title,
-            .input => |input| input.prompt,
-        };
-        return self.box(title, body, width);
+        const open = self.open;
+        const question = open.question();
+        const title = if (open.asked.len == 1) question.header else "";
+        if (inner == 0) return self.box(title, vxfw.Surface.empty(self.owner), width);
+        var parts: std.ArrayList(vxfw.Surface) = .empty;
+        var used: u16 = 0;
+        if (open.asked.len > 1) {
+            const headers = try self.tabs(inner);
+            try parts.append(self.ctx.arena, headers);
+            used += headers.size.height + 1;
+        }
+        if (question.text.text.len > 0) {
+            const text = try self.paragraph(question.text, inner, room -| used -| 2);
+            try parts.append(self.ctx.arena, text);
+            used += text.size.height + 1;
+        }
+        if (isField(question)) {
+            const option = question.options[0];
+            const input = option.input.?;
+            try parts.append(self.ctx.arena, try self.field(&open.state().texts[0], input.placeholder, inner));
+        } else if (question.options.len > 0) {
+            try parts.append(self.ctx.arena, try self.list(inner, room -| used));
+        }
+        return self.box(title, try self.stack(parts.items, inner), width);
     }
 
+    /// `parts` from top to bottom, with a blank row between each.
+    fn stack(self: *Drawer, parts: []const vxfw.Surface, width: u16) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        const children = try arena.alloc(vxfw.SubSurface, parts.len);
+        var row: u16 = 0;
+        for (parts, children, 0..) |part, *child, index| {
+            if (index > 0) row += 1;
+            child.* = .{ .origin = .{ .row = row, .col = 0 }, .surface = part };
+            row += part.size.height;
+        }
+        var surface = try self.blank(width, @max(row, 1));
+        surface.children = children;
+        return surface;
+    }
+
+    /// A row with the header of each question, its mark when answered,
+    /// and the one that shows in bold.
+    fn tabs(self: *Drawer, width: u16) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        var segments: std.ArrayList(vaxis.Segment) = .empty;
+        for (self.open.dialog.questions, self.open.asked, 0..) |question, asked, index| {
+            if (index > 0) try segments.append(arena, .{ .text = "  " });
+            const name = if (question.header.len > 0) question.header else try arena.print("{d}", .{index + 1});
+            const style: vaxis.Style = if (index == self.open.current) self.theme.selected else .{};
+            const mark = if (asked.done) "✓ " else "";
+            try segments.append(arena, .{ .text = try arena.print("{s}{s}", .{ mark, name }), .style = style });
+        }
+        return self.line(segments.items, width);
+    }
     fn blank(self: *Drawer, width: u16, height: u16) Allocator.Error!vxfw.Surface {
         const surface = try vxfw.Surface.init(self.ctx.arena, self.owner, .{ .width = width, .height = height });
         @memset(surface.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
@@ -501,9 +662,10 @@ const Drawer = struct {
 
     fn list(self: *Drawer, width: u16, height: u16) Allocator.Error!vxfw.Surface {
         const arena = self.ctx.arena;
-        const items = self.open.items();
-        const state = &self.open.state.list;
-        const filterable = self.open.dialog.body == .select;
+        const question = self.open.question();
+        const options = question.options;
+        const state = self.open.state();
+        const filterable = isFilterable(question);
         const filter = if (filterable) state.filter.slice() else "";
         var rows: std.ArrayList(vxfw.SubSurface) = .empty;
         var row: u16 = 0;
@@ -515,8 +677,8 @@ const Drawer = struct {
             row = 2;
         }
         var shown: std.ArrayList(u32) = .empty;
-        for (0..items.len) |item| {
-            if (matches(items, filter, @intCast(item))) try shown.append(arena, @intCast(item));
+        for (0..options.len) |index| {
+            if (matches(options, filter, @intCast(index))) try shown.append(arena, @intCast(index));
         }
         const room: usize = @max(@min(@as(usize, list_rows), @as(usize, height -| row)), 1);
         const at = std.mem.findScalar(u32, shown.items, state.selected) orelse 0;
@@ -535,34 +697,69 @@ const Drawer = struct {
             });
             row += 1;
         }
-        for (shown.items[first..@min(shown.items.len, first + room)]) |item| {
-            const selected = item == state.selected;
-            const mark: vaxis.Style = if (selected) self.theme.selected else .{};
-            const label_match: vaxis.Style = themes.merge(mark, self.theme.match);
-            const entry = items[item];
-            var segments: std.ArrayList(vaxis.Segment) = .empty;
-            try segments.append(arena, .{ .text = if (selected) "› " else "  ", .style = self.theme.role(.accent) });
-            try appendHighlighted(arena, &segments, entry.label, filter, mark, label_match);
-            if (entry.detail.len > 0) {
-                try segments.append(arena, .{ .text = "  " });
-                try appendHighlighted(
-                    arena,
-                    &segments,
-                    entry.detail,
-                    filter,
-                    self.theme.role(.muted),
-                    themes.merge(self.theme.role(.muted), self.theme.match),
-                );
-            }
+        for (shown.items[first..@min(shown.items.len, first + room)]) |index| {
             try rows.append(arena, .{
                 .origin = .{ .row = row, .col = 0 },
-                .surface = try self.line(segments.items, width),
+                .surface = try self.optionRow(index, filter, width),
             });
             row += 1;
         }
         var surface = try self.blank(width, row);
         surface.children = rows.items;
         return surface;
+    }
+
+    fn optionRow(self: *Drawer, index: u32, filter: []const u8, width: u16) Allocator.Error!vxfw.Surface {
+        const arena = self.ctx.arena;
+        const question = self.open.question();
+        const state = self.open.state();
+        const option = question.options[index];
+        const selected = index == state.selected;
+        const mark: vaxis.Style = if (selected) self.theme.selected else .{};
+        const label_match: vaxis.Style = themes.merge(mark, self.theme.match);
+        var segments: std.ArrayList(vaxis.Segment) = .empty;
+        try segments.append(arena, .{ .text = if (selected) "› " else "  ", .style = self.theme.role(.accent) });
+        if (question.multiple) {
+            try segments.append(arena, .{ .text = if (state.chosen[index]) "[x] " else "[ ] ", .style = mark });
+        }
+        try appendHighlighted(arena, &segments, option.label, filter, mark, label_match);
+        var cursor_col: ?u16 = null;
+        if (option.input) |input| {
+            const text = &state.texts[index];
+            try segments.append(arena, .{ .text = ": ", .style = mark });
+            if (selected) cursor_col = self.segmentsWidth(segments.items);
+            const value = text.slice();
+            if (value.len == 0) {
+                if (input.placeholder.len > 0) {
+                    try segments.append(arena, .{ .text = input.placeholder, .style = self.theme.role(.muted) });
+                }
+            } else {
+                if (cursor_col) |col| cursor_col = col + self.cursorCol(value[0..text.cursor], width);
+                try segments.append(arena, .{ .text = value });
+            }
+        }
+        if (option.detail.len > 0) {
+            try segments.append(arena, .{ .text = "  " });
+            try appendHighlighted(
+                arena,
+                &segments,
+                option.detail,
+                filter,
+                self.theme.role(.muted),
+                themes.merge(self.theme.role(.muted), self.theme.match),
+            );
+        }
+        var surface = try self.line(segments.items, width);
+        if (self.cursor) |shape| if (cursor_col) |col| {
+            surface.cursor = .{ .row = 0, .col = @min(col, width -| 1), .shape = shape };
+        };
+        return surface;
+    }
+
+    fn segmentsWidth(self: *Drawer, segments: []const vaxis.Segment) u16 {
+        var total: usize = 0;
+        for (segments) |segment| total += self.ctx.stringWidth(segment.text);
+        return @intCast(@min(total, std.math.maxInt(u16)));
     }
 };
 
@@ -594,11 +791,30 @@ fn drawAll(set: *Dialogs, width: u16, height: u16) !void {
     _ = try set.draw(ctx, owner, &themes.default, .beam_blink, .{ .width = width, .height = height });
 }
 
-const fruit: Dialog = .{ .id = 7, .body = .{ .select = .{
-    .title = "Fruit",
-    .items = &.{ .{ .label = "apple" }, .{ .label = "banana", .detail = "yellow" }, .{ .label = "cherry" } },
-    .selected = 1,
-} } };
+const fruit: Dialog = .{ .id = 7, .questions = &.{.{
+    .header = "Fruit",
+    .options = &.{
+        .{ .label = "apple" },
+        .{ .label = "banana", .detail = "yellow" },
+        .{ .label = "cherry" },
+        .{ .label = "date" },
+    },
+    .selected = &.{1},
+}} };
+
+fn field(id: u32, input: dialogs.Input) Dialog {
+    return .{ .id = id, .questions = &.{.{ .header = "Name", .options = &.{.{ .label = "", .input = input }} }} };
+}
+
+fn picked(outcome: Outcome) u32 {
+    return outcome.answered.reply.answer.first().?.index;
+}
+
+fn enteredText(outcome: Outcome) []const u8 {
+    return outcome.answered.reply.answer.first().?.text.?;
+}
+
+const enter: vaxis.Key = .{ .codepoint = vaxis.Key.enter };
 
 test "a pasted line wider than the screen draws clipped and keeps its whole text" {
     const wide = try testing.allocator.alloc(u8, 70_000);
@@ -612,77 +828,137 @@ test "a pasted line wider than the screen draws clipped and keeps its whole text
         try set.show(try owned(fruit), .core);
         try set.paste(set.focused().?, wide);
         try drawAll(&set, 20, 8);
-        try testing.expectEqualStrings(wide, set.open.items[0].state.list.filter.slice());
+        try testing.expectEqualStrings(wide, set.open.items[0].asked[0].filter.slice());
 
-        try set.show(try owned(.{ .id = 8, .body = .{ .input = .{} } }), .core);
+        try set.show(try owned(field(8, .{})), .core);
         try set.paste(set.focused().?, wide);
         try drawAll(&set, 20, 8);
-        const entered = try press(&set, .{ .codepoint = vaxis.Key.enter });
-        try testing.expectEqualStrings(wide, entered.answered.reply.answer.input);
+        try testing.expectEqualStrings(wide, enteredText(try press(&set, enter)));
     }
 }
 
-test "a select moves its selection, filters on typing and answers on enter" {
+test "a long list moves its selection, filters on typing and answers on enter" {
     var set: Dialogs = .init(testing.allocator);
     defer set.deinit();
     try testing.expectEqual(Outcome.none, try press(&set, typed("a")));
     try set.show(try owned(fruit), .model_picker);
 
     try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = vaxis.Key.down }));
-    var outcome = try press(&set, .{ .codepoint = vaxis.Key.enter });
+    const outcome = try press(&set, enter);
     try testing.expectEqual(Source.model_picker, outcome.answered.source);
     try testing.expectEqual(@as(u32, 7), outcome.answered.reply.id);
-    try testing.expectEqual(@as(u32, 2), outcome.answered.reply.answer.select);
+    try testing.expectEqual(@as(u32, 2), picked(outcome));
 
     // Typing filters: "an" matches only banana, and the arrows stay on the matches.
     _ = try press(&set, typed("a"));
     _ = try press(&set, typed("n"));
     _ = try press(&set, .{ .codepoint = vaxis.Key.down });
-    outcome = try press(&set, .{ .codepoint = vaxis.Key.enter });
-    try testing.expectEqual(@as(u32, 1), outcome.answered.reply.answer.select);
+    try testing.expectEqual(@as(u32, 1), picked(try press(&set, enter)));
     _ = try press(&set, typed("x"));
-    try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = vaxis.Key.enter }));
+    try testing.expectEqual(Outcome.handled, try press(&set, enter));
     _ = try press(&set, .{ .codepoint = vaxis.Key.backspace });
-    outcome = try press(&set, .{ .codepoint = vaxis.Key.enter });
-    try testing.expectEqual(@as(u32, 1), outcome.answered.reply.answer.select);
+    try testing.expectEqual(@as(u32, 1), picked(try press(&set, enter)));
     try drawAll(&set, 40, 12);
     const escaped = try press(&set, .{ .codepoint = vaxis.Key.escape });
     try testing.expectEqual(dialogs.Answer.cancel, escaped.answered.reply.answer);
 }
 
-test "a confirm defaults to no and answers yes or no" {
+test "a short list picks an option by its digit or the first letter of its label" {
     var set: Dialogs = .init(testing.allocator);
     defer set.deinit();
     const block: content.Block = try .init(testing.allocator, &.{.{ .text = "Run it?" }});
     defer block.deinit(testing.allocator);
-    try set.show(try owned(.{ .id = 3, .body = .{ .confirm = .{ .text = block } } }), .core);
+    try set.show(try owned(.{ .id = 3, .questions = &.{.{
+        .text = block,
+        .options = &.{ .{ .label = "Yes" }, .{ .label = "No" } },
+        .selected = &.{1},
+    }} }), .core);
     try drawAll(&set, 30, 10);
 
-    try testing.expect(!(try press(&set, .{ .codepoint = vaxis.Key.enter })).answered.reply.answer.confirm);
+    try testing.expectEqual(@as(u32, 1), picked(try press(&set, enter)));
     _ = try press(&set, .{ .codepoint = vaxis.Key.up });
-    try testing.expect((try press(&set, .{ .codepoint = vaxis.Key.enter })).answered.reply.answer.confirm);
-    try testing.expect((try press(&set, typed("y"))).answered.reply.answer.confirm);
+    try testing.expectEqual(@as(u32, 0), picked(try press(&set, enter)));
+    try testing.expectEqual(@as(u32, 0), picked(try press(&set, typed("y"))));
+    try testing.expectEqual(@as(u32, 1), picked(try press(&set, typed("2"))));
     try testing.expectEqual(Outcome.ignored, try press(&set, typed("z")));
+    try testing.expectEqual(Outcome.ignored, try press(&set, typed("3")));
 }
 
-test "an input edits its value and answers its text, also when it is not UTF-8" {
+test "a text field edits its value and answers its text, also when it is not UTF-8" {
     var set: Dialogs = .init(testing.allocator);
     defer set.deinit();
-    try set.show(try owned(.{
-        .id = 4,
-        .body = .{ .input = .{ .prompt = "Name", .value = "a\xe2", .placeholder = "who" } },
-    }), .core);
-    const first = try press(&set, .{ .codepoint = vaxis.Key.enter });
-    try testing.expectEqualStrings("a\u{FFFD}", first.answered.reply.answer.input);
+    try set.show(try owned(field(4, .{ .value = "a\xe2", .placeholder = "who" })), .core);
+    try testing.expectEqualStrings("a\u{FFFD}", enteredText(try press(&set, enter)));
     try set.paste(set.focused().?, "b\xff\nc");
     _ = try press(&set, typed("!"));
     try testing.expectEqual(Outcome.ignored, try press(&set, .{ .codepoint = 'o', .mods = .{ .ctrl = true } }));
-    const edited = try press(&set, .{ .codepoint = vaxis.Key.enter });
-    try testing.expectEqualStrings("a\u{FFFD}b\u{FFFD}!", edited.answered.reply.answer.input);
+    try testing.expectEqualStrings("a\u{FFFD}b\u{FFFD}!", enteredText(try press(&set, enter)));
 
-    try set.open.items[0].state.field.insert("\xe2");
+    try set.open.items[0].asked[0].texts[0].insert("\xe2");
     _ = try press(&set, .{ .codepoint = vaxis.Key.left });
     try drawAll(&set, 20, 5);
+}
+
+test "a multiple choice toggles options and answers every chosen one" {
+    var set: Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    try set.show(try owned(.{ .id = 5, .questions = &.{.{
+        .options = &.{
+            .{ .label = "a" },
+            .{ .label = "b" },
+            .{ .label = "Other", .input = .{ .placeholder = "say" } },
+        },
+        .multiple = true,
+        .selected = &.{0},
+    }} }), .core);
+    try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = vaxis.Key.space }));
+    try testing.expectEqual(Outcome.handled, try press(&set, typed("2")));
+    _ = try press(&set, .{ .codepoint = vaxis.Key.down });
+    _ = try press(&set, typed("x"));
+    _ = try press(&set, typed("y"));
+    try drawAll(&set, 30, 10);
+    const outcome = try press(&set, enter);
+    try testing.expectEqualDeep(
+        @as([]const []const dialogs.Choice, &.{&.{ .{ .index = 1 }, .{ .index = 2, .text = "xy" } }}),
+        outcome.answered.reply.answer.chosen,
+    );
+}
+
+test "an option that takes text gets the keys and needs text before enter chooses it" {
+    var set: Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    try set.show(try owned(.{ .id = 6, .questions = &.{.{
+        .options = &.{ .{ .label = "Yes" }, .{ .label = "Other", .input = .{} } },
+    }} }), .core);
+    _ = try press(&set, .{ .codepoint = vaxis.Key.down });
+    try testing.expectEqual(Outcome.handled, try press(&set, enter));
+    _ = try press(&set, typed("y"));
+    _ = try press(&set, typed("o"));
+    try drawAll(&set, 30, 10);
+    const outcome = try press(&set, enter);
+    try testing.expectEqual(@as(u32, 1), picked(outcome));
+    try testing.expectEqualStrings("yo", enteredText(outcome));
+}
+
+test "the questions of a dialog show one at a time and answer together" {
+    var set: Dialogs = .init(testing.allocator);
+    defer set.deinit();
+    try set.show(try owned(.{ .id = 9, .questions = &.{
+        .{ .header = "Color", .options = &.{ .{ .label = "red" }, .{ .label = "blue" } } },
+        .{ .header = "Size", .options = &.{ .{ .label = "S" }, .{ .label = "M" } }, .multiple = true },
+    } }), .core);
+    try testing.expectEqual(Outcome.handled, try press(&set, enter));
+    try testing.expectEqual(@as(u32, 1), set.open.items[0].current);
+    _ = try press(&set, .{ .codepoint = vaxis.Key.space });
+    try drawAll(&set, 40, 12);
+    _ = try press(&set, .{ .codepoint = vaxis.Key.left });
+    _ = try press(&set, .{ .codepoint = vaxis.Key.down });
+    try testing.expectEqual(Outcome.handled, try press(&set, enter));
+    const outcome = try press(&set, enter);
+    try testing.expectEqualDeep(
+        @as([]const []const dialogs.Choice, &.{ &.{.{ .index = 1 }}, &.{.{ .index = 0 }} }),
+        outcome.answered.reply.answer.chosen,
+    );
 }
 
 test "drawing dialogs on a tiny screen does not underflow" {
@@ -710,11 +986,11 @@ test "a dialog that is already open from its source stays as it is" {
     var set: Dialogs = .init(testing.allocator);
     defer set.deinit();
     try set.show(try owned(fruit), .core);
-    try set.open.items[0].state.list.filter.insert("b");
+    try set.open.items[0].asked[0].filter.insert("b");
     try set.show(try owned(fruit), .core);
     try set.show(try owned(fruit), .model_picker);
     try testing.expectEqual(2, set.open.items.len);
-    try testing.expectEqualStrings("b", set.open.items[0].state.list.filter.slice());
+    try testing.expectEqualStrings("b", set.open.items[0].asked[0].filter.slice());
 }
 
 test "select filter supports readline editing, cursor placement, padding and bold match highlights" {
@@ -725,6 +1001,7 @@ test "select filter supports readline editing, cursor placement, padding and bol
         Outcome.toggle_sessions_scope,
         try press(&set, .{ .codepoint = 'a', .mods = .{ .alt = true } }),
     );
+    const filter = &set.open.items[0].asked[0].filter;
 
     // Type "foo yellow", delete word with ctrl+w, clear with ctrl+u.
     for ("foo yellow") |ch| {
@@ -732,18 +1009,18 @@ test "select filter supports readline editing, cursor placement, padding and bol
         try testing.expectEqual(Outcome.handled, try press(&set, typed(&buf)));
     }
     try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = 'w', .mods = .{ .ctrl = true } }));
-    try testing.expectEqualStrings("foo ", set.open.items[0].state.list.filter.slice());
+    try testing.expectEqualStrings("foo ", filter.slice());
     try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = 'u', .mods = .{ .ctrl = true } }));
-    try testing.expectEqualStrings("", set.open.items[0].state.list.filter.slice());
+    try testing.expectEqualStrings("", filter.slice());
 
     for ("ELL") |ch| {
         const buf = [_]u8{ch};
         try testing.expectEqual(Outcome.handled, try press(&set, typed(&buf)));
     }
     try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = 'a', .mods = .{ .ctrl = true } }));
-    try testing.expectEqual(@as(usize, 0), set.open.items[0].state.list.filter.cursor);
+    try testing.expectEqual(@as(usize, 0), filter.cursor);
     try testing.expectEqual(Outcome.handled, try press(&set, .{ .codepoint = 'e', .mods = .{ .ctrl = true } }));
-    try testing.expectEqual(@as(usize, 3), set.open.items[0].state.list.filter.cursor);
+    try testing.expectEqual(@as(usize, 3), filter.cursor);
 
     // Draw and verify cursor, 1-row padding below filter, and bold match highlight on detail.
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
@@ -757,7 +1034,7 @@ test "select filter supports readline editing, cursor placement, padding and bol
         .cell_size = .{},
     };
     const drawn = try set.draw(ctx, owner, &themes.default, .beam_blink, .{ .width = 40, .height = 12 });
-    const body = drawn[0].surface.children[0].surface;
+    const body = drawn[0].surface.children[0].surface.children[0].surface;
     const filter_row = body.children[0];
     const item_row = body.children[1];
     try testing.expectEqual(@as(i17, 0), filter_row.origin.row);
@@ -774,6 +1051,5 @@ test "select filter supports readline editing, cursor placement, padding and bol
     }
     try testing.expect(found_bold_e);
 
-    const answer = try press(&set, .{ .codepoint = vaxis.Key.enter });
-    try testing.expectEqual(@as(u32, 1), answer.answered.reply.answer.select);
+    try testing.expectEqual(@as(u32, 1), picked(try press(&set, enter)));
 }

@@ -521,37 +521,29 @@ function jig.usage() end
 -- Dialogs and UI option helpers.
 jig.ui = {}
 
----@class jig.Item An item of a list: a string, or a table.
+---@class jig.Option An option of a question: a string, or a table.
 ---@field label string
 ---@field detail? string Shown after the label, muted.
----@field value? any Submitted value for this item. Defaults to the label.
+---@field value? any The answer when the user chooses this option. Defaults to the label.
+---@field input? boolean|{ value?: string, placeholder?: string } Lets the user type the answer. The answer is the typed text.
+
+---@class jig.Question A question of a dialog.
+---@field header? string A short name for the question, such as for a tab.
+---@field text? jig.Segment What the question asks.
+---@field options (string|jig.Option)[]
+---@field multiple? boolean Lets the user choose more than one option.
+---@field selected? integer|integer[] The options chosen at first, counting from 1.
 
 ---@class jig.Dialog Handle for an open dialog.
 ---@field id integer
 ---@field close fun(self: jig.Dialog) Closes the dialog without an answer.
 ---@field wait fun(self: jig.Dialog): any Waits for the user and returns the value that the dialog's function receives, or nil if the dialog is cancelled or closed.
 
----Opens a filterable list dialog. `opts` and `fn` are optional (`select(items, fn)` is accepted). `fn` receives the selected item's value, or nil on cancel.
----@overload fun(items: (string|jig.Item)[], fn?: fun(ctx: jig.Context, value: any): string?): jig.Dialog
----@param items (string|jig.Item)[]
----@param opts? { title?: string, selected?: integer }
----@param fn? fun(ctx: jig.Context, value: any): string?
+---Opens a dialog with one question, or with a list of questions that the user answers together. `fn` receives the answer, or nil on cancel. The answer to a question is the value of the chosen option, or a list of values when `multiple` is set. For a list of questions, the answer is a list with the answer to each question.
+---@param questions jig.Question|jig.Question[]
+---@param fn? fun(ctx: jig.Context, answer: any): string?
 ---@return jig.Dialog
-function jig.ui.select(items, opts, fn) end
-
----Opens a yes/no confirmation dialog with No selected. `fn` receives true for yes, or false for no or cancel. If `fn` is omitted, selecting No returns `"the user said no"`.
----@param text jig.Segment
----@param fn? fun(ctx: jig.Context, yes: boolean): string?
----@return jig.Dialog
-function jig.ui.confirm(text, fn) end
-
----Opens a single-line text input dialog. `opts` and `fn` are optional (`ask(prompt, fn)` is accepted). `fn` receives the entered text, or nil on cancel.
----@overload fun(prompt: string, fn?: fun(ctx: jig.Context, text: string?): string?): jig.Dialog
----@param prompt string
----@param opts? { value?: string, placeholder?: string }
----@param fn? fun(ctx: jig.Context, text: string?): string?
----@return jig.Dialog
-function jig.ui.ask(prompt, opts, fn) end
+function jig.ui.dialog(questions, fn) end
 
 ---@class jig.Action Currently available action.
 ---@field name string Such as `"interrupt"`, or `"bash.background"` for a tool action.
