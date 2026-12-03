@@ -24,6 +24,9 @@ const local_time = @import("../local_time.zig");
 
 const testing = std.testing;
 const cellAt = @import("testing.zig").cellAt;
+const helpers = @import("../../testing.zig");
+const wire = @import("../../wire.zig");
+const ui_content = @import("../../ui/content.zig");
 
 /// One focusable row in the transcript: either an item or the coalesced group
 /// summary row above a group's first call.
@@ -576,6 +579,7 @@ const Item = struct {
         // A scroll view leaves the width open for scrolling sideways, and sets it as the least width.
         const width = ctx.max.width orelse ctx.min.width;
         if (width == 0 or self.hidden()) return vxfw.Surface.empty(self.widget());
+        if (self.item().* == .tool and self.item().tool.open and !self.one_line) self.transcript.highlight(self.index);
         const stamp = self.stampTime(width);
         const text_width = if (stamp != null) width - stamp_width else width;
         const surface = if (self.place.group) |group|
@@ -2086,7 +2090,6 @@ test "open event with a markdown body renders formatted inside a rounded box" {
     const arena = arena_state.allocator();
     vxfw.DrawContext.init(.wcwidth);
 
-    const ui_content = @import("../../ui/content.zig");
     var owned = transcripts.Transcript.init(testing.allocator);
     defer owned.deinit();
     const parts = try ui_content.markdownBody(arena, "**bold** answer");
@@ -2116,4 +2119,41 @@ test "open event with a markdown body renders formatted inside a rounded box" {
     try testing.expect(saw_top_border);
     try testing.expect(saw_bold_b);
     try testing.expect(!saw_asterisk);
+}
+
+test "a call highlights its body the first time it shows open" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    var languages = try syntax.Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    defer languages.deinit();
+    var owned = transcripts.Transcript.init(testing.allocator);
+    defer owned.deinit();
+    owned.languages = &languages;
+    const source = "local x = 1";
+    const body = [_]ui_content.Part{try ui_content.codePart(
+        arena,
+        .{ .language = "lua", .lines = try ui_content.codeLines(arena, source, null) },
+        source,
+    )};
+    owned.apply(.{ .tool_call = try wire.own(@FieldType(protocol.Message, "tool_call"), testing.allocator, .{
+        .id = "call",
+        .name = "lua",
+        .summary = .{ .text = "lua" },
+        .body = &body,
+    }) });
+    const call = &owned.items.items[0].tool;
+
+    var memo: Memo = .init(testing.allocator);
+    defer memo.deinit();
+    const item: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo };
+    _ = try item.widget().draw(context(arena, 40));
+    try testing.expectEqual(0, call.call_tokens.len);
+
+    call.open = true;
+    _ = try item.widget().draw(context(arena, 40));
+    try testing.expectEqualStrings(source, call.call_expanded.text);
+    try testing.expect(std.mem.findScalar(?syntax.Kind, call.call_tokens, .keyword) != null);
 }

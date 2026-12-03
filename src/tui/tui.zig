@@ -3653,6 +3653,15 @@ pub const Tui = struct {
 
     pub fn draw(self: *Tui, win: vaxis.Window) !void {
         self.dirty = false;
+        try self.render(win);
+        // Drawing an open call can highlight it, which can leave a notice.
+        // The notice joins the transcript after the items are unlocked.
+        const generation = self.transcript.generation;
+        self.transcript.drainSyntaxNotice();
+        if (self.transcript.generation != generation) self.dirty = true;
+    }
+
+    fn render(self: *Tui, win: vaxis.Window) !void {
         self.queued.lockPointers();
         defer self.queued.unlockPointers();
         self.transcript.items.lockPointers();

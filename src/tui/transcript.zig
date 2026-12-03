@@ -56,8 +56,12 @@ pub const ToolResult = struct {
     job_code: ?u32 = null,
     /// True when `expanded.text` should render as formatted Markdown.
     markdown: bool = false,
-    /// Counts the changes of `output`.
+    /// Counts the changes of `output` and of the highlighting.
     revision: u32 = 0,
+    /// The bodies of the call and of its result that wait to be highlighted.
+    /// A call highlights them when it first shows open.
+    call_source: ui_content.Body = &.{},
+    source: ui_content.Body = &.{},
 
     /// Bytes of streaming output kept after trimming; trims on a line boundary once `output` exceeds twice this.
     const max_kept = 50 * 1024;
@@ -182,8 +186,7 @@ pub const Transcript = struct {
             .stream_discard => |discard| self.discardStream(discard.text, discard.thinking),
             .tool_call => |call| {
                 self.release();
-                const rendered = body_view.render(self.gpa, self.languages, call.body) catch body_view.Rendered{};
-                self.drainSyntaxNotice();
+                const rendered = body_view.render(self.gpa, null, call.body) catch body_view.Rendered{};
                 self.items.insert(self.gpa, self.placeOf(call.parent), .{ .tool = .{
                     .id = call.id,
                     .parent = call.parent,
@@ -194,12 +197,12 @@ pub const Transcript = struct {
                     .call_markdown = rendered.markdown,
                     .open = self.tools == .expanded,
                     .scroll = std.math.maxInt(u32),
+                    .call_source = self.toHighlight(call.body),
                 } }) catch {
                     rendered.deinit(self.gpa);
                     event.deinit(self.gpa);
                     return;
                 };
-                ui_content.deinitBody(self.gpa, call.body);
             },
             .tool_start => |start| {
                 const tool = self.findToolResult(start.call_id) orelse return event.deinit(self.gpa);
@@ -234,15 +237,15 @@ pub const Transcript = struct {
                     tool.ended_ms = result.time;
                     tool.elapsed_ms = result.elapsed_ms;
                     tool.summary = result.summary;
-                    const rendered = body_view.render(self.gpa, self.languages, result.body) catch body_view.Rendered{};
+                    const rendered = body_view.render(self.gpa, null, result.body) catch body_view.Rendered{};
                     self.gpa.free(tool.pictures);
                     tool.pictures = self.pictures(result.body) catch &.{};
-                    ui_content.deinitBody(self.gpa, result.body);
+                    ui_content.deinitBody(self.gpa, tool.source);
+                    tool.source = self.toHighlight(result.body);
                     tool.expanded = rendered.block;
                     tool.tokens = rendered.tokens;
                     tool.markdown = rendered.markdown;
                 }
-                self.drainSyntaxNotice();
             },
             .event => |happened| {
                 const rendered = body_view.render(self.gpa, self.languages, happened.body) catch body_view.Rendered{};
@@ -337,7 +340,43 @@ pub const Transcript = struct {
         return false;
     }
 
-    fn drainSyntaxNotice(self: *Transcript) void {
+    /// Highlights the bodies of the call at `index` that wait for it. The
+    /// items keep their place, so a view can call it while it draws.
+    pub fn highlight(self: *Transcript, index: usize) void {
+        const tool = &self.items.items[index].tool;
+        if (tool.call_source.len > 0) {
+            const rendered = body_view.render(self.gpa, self.languages, tool.call_source) catch return;
+            tool.call_expanded.deinit(self.gpa);
+            if (tool.call_tokens.len > 0) self.gpa.free(tool.call_tokens);
+            ui_content.deinitBody(self.gpa, tool.call_source);
+            tool.call_source = &.{};
+            tool.call_expanded = rendered.block;
+            tool.call_tokens = rendered.tokens;
+            tool.call_markdown = rendered.markdown;
+            tool.revision +%= 1;
+        }
+        if (tool.source.len > 0) {
+            const rendered = body_view.render(self.gpa, self.languages, tool.source) catch return;
+            tool.expanded.deinit(self.gpa);
+            if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
+            ui_content.deinitBody(self.gpa, tool.source);
+            tool.source = &.{};
+            tool.expanded = rendered.block;
+            tool.tokens = rendered.tokens;
+            tool.markdown = rendered.markdown;
+            tool.revision +%= 1;
+        }
+    }
+
+    /// `body` when it can be highlighted later. Frees it otherwise.
+    fn toHighlight(self: *Transcript, body: ui_content.Body) ui_content.Body {
+        if (self.languages != null) return body;
+        ui_content.deinitBody(self.gpa, body);
+        return &.{};
+    }
+
+    /// Shows the notice that highlighting left, if any.
+    pub fn drainSyntaxNotice(self: *Transcript) void {
         const langs = self.languages orelse return;
         const msg = langs.takeNotice() orelse return;
         self.addAside(.{ .notice = .{ .kind = .info, .text = msg } });
@@ -717,6 +756,8 @@ pub const Transcript = struct {
         const rendered = body_view.render(self.gpa, self.languages, body) catch return;
         tool.expanded.deinit(self.gpa);
         if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
+        ui_content.deinitBody(self.gpa, tool.source);
+        tool.source = &.{};
         tool.expanded = rendered.block;
         tool.tokens = rendered.tokens;
         tool.markdown = rendered.markdown;
@@ -726,6 +767,8 @@ pub const Transcript = struct {
         const block = ui_content.Block.init(self.gpa, &.{.{ .text = text }}) catch return;
         tool.expanded.deinit(self.gpa);
         if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
+        ui_content.deinitBody(self.gpa, tool.source);
+        tool.source = &.{};
         tool.tokens = &.{};
         tool.expanded = block;
         tool.markdown = false;
@@ -840,6 +883,8 @@ pub const Transcript = struct {
                     tool.call.deinit(gpa);
                     tool.call_expanded.deinit(gpa);
                     if (tool.call_tokens.len > 0) gpa.free(tool.call_tokens);
+                    ui_content.deinitBody(gpa, tool.call_source);
+                    ui_content.deinitBody(gpa, tool.source);
                     tool.summary.deinit(gpa);
                     tool.expanded.deinit(gpa);
                     if (tool.tokens.len > 0) gpa.free(tool.tokens);
@@ -1389,7 +1434,7 @@ test "a result with no call and a repeated result free their strings" {
     try testing.expectEqualStrings("second", transcript.items.items[0].tool.expanded.text);
 }
 
-test "syntax notice during tool result and job updates does not invalidate tool pointer" {
+test "syntax notice during job updates does not invalidate tool pointer" {
     const gpa = testing.allocator;
     var langs = try syntax.Languages.init(gpa, testing.io, &.{});
     defer langs.deinit();
@@ -1398,14 +1443,7 @@ test "syntax notice during tool result and job updates does not invalidate tool 
     defer transcript.deinit();
     transcript.languages = &langs;
 
-    // Case 1: tool_result while items is at capacity so drainSyntaxNotice reallocates items.
-    transcript.apply(try makeCall(gpa, "call-1"));
-    transcript.items.shrinkAndFree(gpa, transcript.items.items.len);
-    langs.pending_notice = try gpa.dupe(u8, "syntax notice 1");
-    transcript.apply(try makeResult(gpa, "call-1", "sum-1", "body-1", false));
-    try testing.expectEqualStrings("body-1", transcript.items.items[0].tool.expanded.text);
-
-    // Case 2: startJob with result body while items is at capacity.
+    // startJob with result body while items is at capacity.
     transcript.apply(try makeCall(gpa, "call-2"));
     transcript.items.shrinkAndFree(gpa, transcript.items.items.len);
     langs.pending_notice = try gpa.dupe(u8, "syntax notice 2");
@@ -1413,14 +1451,14 @@ test "syntax notice during tool result and job updates does not invalidate tool 
         .bundle = .{ .entries = &.{.{ .mime = ui_content.mime_plain, .value = .{ .text = "job-start-body" } }} },
     }};
     transcript.startJob("call-2", .completed, 0, job_body_1);
-    try testing.expectEqualStrings("job-start-body", transcript.items.items[2].tool.expanded.text);
+    try testing.expectEqualStrings("job-start-body", transcript.findToolResult("call-2").?.expanded.text);
 
-    // Case 3: endJob with result body while items is at capacity.
+    // endJob with result body while items is at capacity.
     transcript.items.shrinkAndFree(gpa, transcript.items.items.len);
     langs.pending_notice = try gpa.dupe(u8, "syntax notice 3");
     const job_body_2: ui_content.Body = &.{.{
         .bundle = .{ .entries = &.{.{ .mime = ui_content.mime_plain, .value = .{ .text = "job-end-body" } }} },
     }};
     transcript.endJob("call-2", .completed, 0, job_body_2);
-    try testing.expectEqualStrings("job-end-body", transcript.items.items[2].tool.expanded.text);
+    try testing.expectEqualStrings("job-end-body", transcript.findToolResult("call-2").?.expanded.text);
 }
