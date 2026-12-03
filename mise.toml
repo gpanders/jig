@@ -9,7 +9,7 @@ build = "bs build"
 test = "bs build test"
 test-unit = "bs build test-unit"
 # bs has no ThreadSanitizer.
-test-tsan = "zig build test -Dtsan"
+test-tsan = { run = "zig build test -Dtsan", env = { TSAN_OPTIONS = "suppressions={{config_root}}/.tsan-suppressions" } }
 # bs builds a debug-mode binary, which measures the wrong thing.
 bench = "zig build bench"
 lint = "ziglint"

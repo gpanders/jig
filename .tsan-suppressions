@@ -1,0 +1,3 @@
+# Upstream libvaxis (25b4bd7) takes `self: Self` by value in Queue helper methods,
+# copying its mutex and condition variables under lock. Remove after bumping vaxis.
+race:queue.Queue
