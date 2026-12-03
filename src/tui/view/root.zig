@@ -26,21 +26,28 @@ const Look = tui_options.Look;
 /// build fills a buffer for 512 children on each call, for every surface of
 /// every frame.
 fn drawSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget, canvas: vaxis.Style) void {
+    const win_top: i32 = @max(0, -win.y_off, -win.parent_y_off);
+    const win_left: i32 = @max(0, -win.x_off, -win.parent_x_off);
+    if (win_top >= win.height or win_left >= win.width) return;
+
     if (surface.buffer.len > 0) {
         // Only the cells inside the window are written, as `writeCell` drops the others.
         const width = surface.size.width;
-        const top: usize = @intCast(@max(0, -win.y_off, -win.parent_y_off));
-        const left: usize = @intCast(@max(0, -win.x_off, -win.parent_x_off));
+        const top: usize = @intCast(win_top);
+        const left: usize = @intCast(win_left);
         const bottom = @min(surface.size.height, win.height);
         const right = @min(width, win.width);
+        const has_canvas = canvas.fg != .default or canvas.bg != .default;
         var row = top;
         while (row < bottom) : (row += 1) {
             const cells = surface.buffer[row * width ..][0..width];
             var col = left;
             while (col < right) : (col += 1) {
                 var cell = cells[col];
-                if (cell.style.fg == .default) cell.style.fg = canvas.fg;
-                if (cell.style.bg == .default) cell.style.bg = canvas.bg;
+                if (has_canvas) {
+                    if (cell.style.fg == .default) cell.style.fg = canvas.fg;
+                    if (cell.style.bg == .default) cell.style.bg = canvas.bg;
+                }
                 win.writeCell(@intCast(col), @intCast(row), cell);
             }
         }
@@ -51,14 +58,27 @@ fn drawSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget, c
             win.setCursorShape(cursor.shape);
         }
     }
-    std.sort.insertion(vxfw.SubSurface, surface.children, {}, vxfw.SubSurface.lessThan);
+    if (surface.children.len > 1) {
+        var needs_sort = false;
+        for (surface.children[1..], surface.children[0 .. surface.children.len - 1]) |cur, prev| {
+            if (vxfw.SubSurface.lessThan({}, cur, prev)) {
+                needs_sort = true;
+                break;
+            }
+        }
+        if (needs_sort) std.sort.insertion(vxfw.SubSurface, surface.children, {}, vxfw.SubSurface.lessThan);
+    }
     for (surface.children) |child| {
-        drawSurface(child.surface, win.child(.{
+        const child_win = win.child(.{
             .x_off = @intCast(child.origin.col),
             .y_off = @intCast(child.origin.row),
             .width = @intCast(child.surface.size.width),
             .height = @intCast(child.surface.size.height),
-        }), focused, canvas);
+        });
+        const child_top: i32 = @max(0, -child_win.y_off, -child_win.parent_y_off);
+        const child_left: i32 = @max(0, -child_win.x_off, -child_win.parent_x_off);
+        if (child_top >= child_win.height or child_left >= child_win.width) continue;
+        drawSurface(child.surface, child_win, focused, canvas);
     }
 }
 
@@ -1090,11 +1110,12 @@ pub const View = struct {
             },
         });
         self.memo.sweep();
-        win.clear();
         const normal = self.theme.role(.normal);
         const canvas: vaxis.Style = .{ .fg = normal.fg, .bg = normal.bg };
         if (canvas.fg != .default or canvas.bg != .default) {
             win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = canvas });
+        } else {
+            win.clear();
         }
         win.hideCursor();
         // When a dialog is open, its topmost input owns the terminal cursor.

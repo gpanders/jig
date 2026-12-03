@@ -58,7 +58,7 @@ pub fn memoized(
     const ctx: Context = .{ .theme = theme, .languages = languages, .base = base, .breaks = breaks };
     var children: std.ArrayList(vxfw.Widget) = .empty;
     for (blocks, 0..) |block, index| {
-        if (index > 0) try children.append(arena, try blank(arena));
+        if (index > 0) try children.append(arena, blank());
         if (index < scope.parse.known) {
             const kept = try arena.create(MemoBlock);
             kept.* = .{
@@ -220,7 +220,7 @@ fn shownCode(
 fn column(arena: Allocator, blocks: []const Block, ctx: Context, spaced: bool) Allocator.Error!vxfw.Widget {
     var children: std.ArrayList(vxfw.Widget) = .empty;
     for (blocks, 0..) |block, index| {
-        if (spaced and index > 0) try children.append(arena, try blank(arena));
+        if (spaced and index > 0) try children.append(arena, blank());
         try children.append(arena, try blockWidget(arena, block, ctx));
     }
     const out = try arena.create(view_text.Column);
@@ -228,8 +228,28 @@ fn column(arena: Allocator, blocks: []const Block, ctx: Context, spaced: bool) A
     return out.widget();
 }
 
-fn blank(arena: Allocator) Allocator.Error!vxfw.Widget {
-    return view_text.text(arena, &.{.{ .text = " " }}, .{}, false);
+const Spacer = struct {
+    var instance: u8 = 0;
+
+    fn widget() vxfw.Widget {
+        return .{ .userdata = &instance, .drawFn = draw };
+    }
+
+    fn draw(_: *anyopaque, ctx: vxfw.DrawContext) Allocator.Error!vxfw.Surface {
+        return .{
+            .size = .{
+                .width = ctx.max.width orelse ctx.min.width,
+                .height = @min(1, ctx.max.height orelse 1),
+            },
+            .widget = Spacer.widget(),
+            .buffer = &.{},
+            .children = &.{},
+        };
+    }
+};
+
+fn blank() vxfw.Widget {
+    return Spacer.widget();
 }
 
 fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxfw.Widget {
@@ -275,12 +295,12 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
             inner.depth += 1;
             var items: std.ArrayList(vxfw.Widget) = .empty;
             for (list.items, 0..) |item, index| {
-                if (!list.tight and index > 0) try items.append(arena, try blank(arena));
+                if (!list.tight and index > 0) try items.append(arena, blank());
                 const marker = if (list.ordered)
                     try arena.print("{d: >[1]}. ", .{ list.start + index, number_width })
                 else
                     bullets[ctx.depth % bullets.len];
-                const content = if (item.len == 0) try blank(arena) else try column(arena, item, inner, !list.tight);
+                const content = if (item.len == 0) blank() else try column(arena, item, inner, !list.tight);
                 const prefixed = try arena.create(view_text.Prefixed);
                 prefixed.* = .{ .prefix = marker, .repeat = false, .style = theme.decoration, .child = content };
                 try items.append(arena, prefixed.widget());
@@ -490,7 +510,7 @@ const Table = struct {
     fn byRow(self: *const Table, arena: Allocator, rows: []const []const Runs) Allocator.Error!vxfw.Widget {
         var children: std.ArrayList(vxfw.Widget) = .empty;
         for (rows[1..], 0..) |row, index| {
-            if (index > 0) try children.append(arena, try blank(arena));
+            if (index > 0) try children.append(arena, blank());
             for (row, rows[0]) |cell, head| {
                 const head_segments = head.segments.items;
                 const prefix = try arena.alloc(vaxis.Segment, head_segments.len + 1);
