@@ -1016,10 +1016,9 @@ function clearJobs() {
 }
 
 function renderJobs() {
-  const list = [...jobs.values()];
-  list.sort((a, b) => Number(Boolean(a.status)) - Number(Boolean(b.status)));
+  const list = [...jobs.values()].filter((job) => !job.status);
   const now = Date.now();
-  const hasRunning = list.some((job) => !job.status);
+  const hasRunning = list.length > 0;
   if (hasRunning && !jobsTimer) jobsTimer = setInterval(renderJobs, 1000);
   if (!hasRunning && jobsTimer) {
     clearInterval(jobsTimer);
@@ -1027,10 +1026,7 @@ function renderJobs() {
   }
   const nodes = list.map((job) => {
     const row = el("div", "job-row");
-    const running = !job.status;
-    const failed = !running && jobStatusFailed(job.status, job.code);
-    const glyph = running ? "●" : failed ? "✗" : job.status === "stopped" ? "■" : "✓";
-    row.append(el("span", `mark ${running ? "running" : failed ? "failed" : "done"}`, glyph));
+    row.append(el("span", "mark running", "●"));
     row.append(el("span", "muted", `#${shortJobSuffix(job.id)}`));
     if (session?.id && job.agent && job.agent !== session.id) {
       row.append(el("span", "muted", `agent ${shortJobSuffix(job.agent)} ·`));
@@ -1039,9 +1035,7 @@ function renderJobs() {
     const firstLine = (job.summary || "").split("\n")[0];
     if (firstLine && firstLine !== job.tool) row.append(el("span", "summary", firstLine));
     else row.append(el("span", "summary", ""));
-    const elapsed = formatElapsed((job.ended_ms ?? now) - job.started_ms);
-    const meta = running ? elapsed : `${jobStatusText(job.status, job.code)} · ${elapsed}`;
-    row.append(el("span", failed ? "elapsed error" : "elapsed", meta));
+    row.append(el("span", "elapsed", formatElapsed(now - job.started_ms)));
     if (tools.has(job.call)) {
       const openBtn = el("button", "", "Open");
       openBtn.onclick = () => {
@@ -1053,11 +1047,9 @@ function renderJobs() {
       };
       row.append(openBtn);
     }
-    if (running) {
-      const stopBtn = el("button", "", "Stop");
-      stopBtn.onclick = () => request("stop_job", { id: job.id });
-      row.append(stopBtn);
-    }
+    const stopBtn = el("button", "", "Stop");
+    stopBtn.onclick = () => request("stop_job", { id: job.id });
+    row.append(stopBtn);
     return row;
   });
   $("jobs").replaceChildren(...nodes);
