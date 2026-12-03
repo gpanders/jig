@@ -597,7 +597,7 @@ pub const Tui = struct {
     /// Requests without a response, in the order the core answers them.
     pending: std.ArrayList(Pending),
     pending_buffer: [protocol.inbox_capacity]Pending = undefined,
-    tty_buffer: [4096]u8 = undefined,
+    tty_buffer: [65536]u8 = undefined,
     tty: vaxis.Tty = undefined,
     vx: vaxis.Vaxis = undefined,
     /// The images that the terminal holds.
@@ -1243,12 +1243,13 @@ pub const Tui = struct {
         return @intCast(@max(@divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms), 1));
     }
 
-    fn isStreamingDelta(event: Event) bool {
+    fn isPacedEvent(self: *const Tui, event: Event) bool {
         return switch (event) {
             .core => |msg| switch (msg) {
                 .text_delta, .thinking_delta, .tool_output, .job_output => true,
                 else => false,
             },
+            .tick => |widget| self.view.isAnimation(widget),
             else => false,
         };
     }
@@ -1285,7 +1286,7 @@ pub const Tui = struct {
         }
         if (event != .mouse and event != .focus_in and event != .focus_out) {
             self.dirty = true;
-            if (!isStreamingDelta(event)) self.urgent_frame = true;
+            if (!self.isPacedEvent(event)) self.urgent_frame = true;
         }
         switch (event) {
             .focus_in => {
@@ -6141,6 +6142,13 @@ test "streaming deltas pace to 60fps while interactive and non-delta events draw
     try testing.expectEqual(@as(?u32, 12), tui.frameDeferMs(t0 + 4 * std.time.ns_per_ms));
     try harness.apply(.{ .notice = .{ .kind = .info, .text = try dupe("done") } });
     try testing.expectEqual(@as(?u32, null), tui.frameDeferMs(t0 + 4 * std.time.ns_per_ms));
+
+    // Spinner animation ticks also respect the 60fps pacing window.
+    tui.last_frame_ns = t0;
+    tui.urgent_frame = false;
+    const anim_tick = tui.view.animate(80).?;
+    try testing.expect(try tui.handle(.{ .tick = anim_tick.widget }));
+    try testing.expectEqual(@as(?u32, 12), tui.frameDeferMs(t0 + 4 * std.time.ns_per_ms));
 }
 
 test "a resync replay takes the place of the transcript and shows each prompt" {

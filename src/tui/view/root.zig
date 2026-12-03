@@ -1148,6 +1148,10 @@ pub const View = struct {
 
     /// Redraws every `interval_ms` while spinners show, or stops when null.
     /// Returns the tick to arm when the redraws start.
+    pub fn isAnimation(self: *const View, w: vxfw.Widget) bool {
+        return @intFromPtr(w.userdata) == @intFromPtr(&self.animation);
+    }
+
     pub fn animate(self: *View, interval_ms: ?u16) ?vxfw.Tick {
         self.animation.interval_ms = interval_ms;
         const ms = interval_ms orelse return null;
