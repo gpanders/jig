@@ -11516,6 +11516,7 @@ test "a timer error reports a notice and jig.every keeps ticking" {
     t.host.lua_actor.wake();
     try waiter.waitErrors(1);
     try testing.expect(std.mem.find(u8, waiter.last_err[0..waiter.last_err_len], "boom") != null);
+    try t.loadClean("assert(calls == 1)");
 
     timer_clock.store(1_000_000_000 + 4 * std.time.ns_per_s, .release);
     t.host.lua_actor.wake();
