@@ -31,14 +31,15 @@ const EmbeddedAsset = struct {
     content: []const u8,
     content_type: []const u8,
     etag: []const u8 = "",
+    gzip_etag: []const u8 = "",
     cache_control: []const u8 = "no-store",
 };
 
-fn comptimeEtag(comptime data: []const u8) []const u8 {
+fn comptimeEtag(comptime data: []const u8, comptime suffix: []const u8) []const u8 {
     comptime {
         @setEvalBranchQuota(data.len * 4 + 1024);
         const hash = std.hash.Wyhash.hash(0, data);
-        return std.fmt.comptimePrint("\"{x:0>16}\"", .{hash});
+        return std.fmt.comptimePrint("\"{x:0>16}{s}\"", .{ hash, suffix });
     }
 }
 
@@ -50,7 +51,8 @@ fn embeddedAsset(
     return .{
         .content = content,
         .content_type = content_type,
-        .etag = comptimeEtag(content),
+        .etag = comptimeEtag(content, ""),
+        .gzip_etag = comptimeEtag(content, "-gz"),
         .cache_control = cache_control,
     };
 }
@@ -651,7 +653,7 @@ pub const App = struct {
             return respondText(req, .not_found, "not found\n");
         }
         if (embedded_assets.getIndex(path)) |idx| {
-            return respondAsset(req, &embedded_assets.values()[idx]);
+            return respondAsset(arena, req, &embedded_assets.values()[idx]);
         }
         respondText(req, .not_found, "not found\n");
     }
@@ -980,19 +982,45 @@ fn etagMatches(req: *const http.Server.Request, etag: []const u8) bool {
     return false;
 }
 
-fn respondAsset(req: *http.Server.Request, asset: *const EmbeddedAsset) void {
-    if (etagMatches(req, asset.etag)) {
+fn gzipBytes(arena: Allocator, data: []const u8) ![]u8 {
+    var out = try Io.Writer.Allocating.initCapacity(arena, @max(data.len / 2, 64));
+    const buf = try arena.alloc(u8, std.compress.flate.max_window_len);
+    var comp = try std.compress.flate.Compress.init(&out.writer, buf, .gzip, .fastest);
+    try comp.writer.writeAll(data);
+    try comp.finish();
+    return out.written();
+}
+
+fn respondAsset(arena: Allocator, req: *http.Server.Request, asset: *const EmbeddedAsset) void {
+    const use_gzip = acceptsGzip(req) and asset.gzip_etag.len > 0;
+    const active_etag = if (use_gzip) asset.gzip_etag else asset.etag;
+    if (etagMatches(req, active_etag)) {
         const headers = [_]http.Header{
-            .{ .name = "etag", .value = asset.etag },
+            .{ .name = "etag", .value = active_etag },
             .{ .name = "cache-control", .value = asset.cache_control },
+            .{ .name = "vary", .value = "Accept-Encoding" },
         };
         req.respond("", .{ .status = .not_modified, .extra_headers = &headers }) catch {}; // ziglint-ignore: Z026
         return;
+    }
+    if (use_gzip) {
+        if (gzipBytes(arena, asset.content)) |compressed| {
+            const headers = [_]http.Header{
+                .{ .name = "content-type", .value = asset.content_type },
+                .{ .name = "content-encoding", .value = "gzip" },
+                .{ .name = "cache-control", .value = asset.cache_control },
+                .{ .name = "etag", .value = active_etag },
+                .{ .name = "vary", .value = "Accept-Encoding" },
+            };
+            req.respond(compressed, .{ .status = .ok, .extra_headers = &headers }) catch {}; // ziglint-ignore: Z026
+            return;
+        } else |_| {}
     }
     const headers = [_]http.Header{
         .{ .name = "content-type", .value = asset.content_type },
         .{ .name = "cache-control", .value = asset.cache_control },
         .{ .name = "etag", .value = asset.etag },
+        .{ .name = "vary", .value = "Accept-Encoding" },
     };
     req.respond(asset.content, .{ .status = .ok, .extra_headers = &headers }) catch {}; // ziglint-ignore: Z026
 }
@@ -1654,6 +1682,43 @@ test "web: static embedded assets send ETag, Cache-Control, and 304 on If-None-M
     try testing.expectEqual(@as(u16, 200), vendor.status);
     try testing.expect(findHeader(vendor.headers, "etag") != null);
     try testing.expectEqualStrings("public, max-age=86400", findHeader(vendor.headers, "cache-control") orelse "");
+
+    const gz = try rawHttpWithHeaders(
+        arena,
+        io,
+        port,
+        "GET",
+        "/app.js",
+        host,
+        "Accept-Encoding: gzip\r\n",
+        "",
+    );
+    try testing.expectEqual(@as(u16, 200), gz.status);
+    try testing.expectEqualStrings("gzip", findHeader(gz.headers, "content-encoding") orelse "");
+    try testing.expectEqualStrings("Accept-Encoding", findHeader(gz.headers, "vary") orelse "");
+    const gz_etag = findHeader(gz.headers, "etag") orelse return error.MissingEtag;
+    try testing.expect(!std.mem.eql(u8, app_etag, gz_etag));
+    const raw_app = embedded_assets.get("/app.js").?.content;
+    try testing.expect(gz.body.len < raw_app.len / 2);
+
+    var src: Io.Reader = .fixed(gz.body);
+    var flate_buf: [std.compress.flate.max_window_len]u8 = undefined;
+    var decomp: std.compress.flate.Decompress = .init(&src, .gzip, &flate_buf);
+    const inflated = try decomp.reader.allocRemaining(arena, .limited(raw_app.len + 1024));
+    try testing.expectEqualStrings(raw_app, inflated);
+
+    const gz_not_mod = try rawHttpWithHeaders(
+        arena,
+        io,
+        port,
+        "GET",
+        "/app.js",
+        host,
+        try arena.print("Accept-Encoding: gzip\r\nIf-None-Match: {s}\r\n", .{gz_etag}),
+        "",
+    );
+    try testing.expectEqual(@as(u16, 304), gz_not_mod.status);
+    try testing.expectEqual(@as(usize, 0), gz_not_mod.body.len);
 }
 
 test "web: SSE streams gzip with sync-flush when Accept-Encoding includes gzip" {
