@@ -874,6 +874,392 @@ pub fn parse(gpa: Allocator, text: []const u8) ParseError!Loaded {
 }
 
 fn parseLines(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: bool) ParseError!Loaded {
+    var reader: Io.Reader = .fixed(text);
+    const result = parseLinearReader(gpa, &reader, damage, load_meta) catch |err| switch (err) {
+        error.Branched => return parseBranched(gpa, text, damage, load_meta),
+        error.ReadFailed => unreachable,
+        error.Invalid, error.UnsupportedVersion, error.OutOfMemory => |parse_err| return parse_err,
+    };
+    return result.loaded;
+}
+
+const LinearResult = struct {
+    loaded: Loaded,
+    truncated: bool,
+};
+
+const NextLine = union(enum) {
+    line: []const u8,
+    eof_clean,
+    eof_truncated,
+};
+
+fn readCompleteLine(
+    reader: *Io.Reader,
+    scratch: *Io.Writer.Allocating,
+) (error{ReadFailed} || Allocator.Error)!NextLine {
+    if (reader.takeDelimiterInclusive('\n')) |with_nl| {
+        return .{ .line = with_nl[0 .. with_nl.len - 1] };
+    } else |err| switch (err) {
+        error.EndOfStream => return if (reader.bufferedLen() > 0) .eof_truncated else .eof_clean,
+        error.StreamTooLong => {
+            scratch.clearRetainingCapacity();
+            _ = reader.streamDelimiter(&scratch.writer, '\n') catch |stream_err| switch (stream_err) {
+                error.EndOfStream => return .eof_truncated,
+                error.WriteFailed => return error.OutOfMemory,
+                error.ReadFailed => return error.ReadFailed,
+            };
+            reader.toss(1);
+            return .{ .line = scratch.written() };
+        },
+        error.ReadFailed => return error.ReadFailed,
+    }
+}
+
+fn replaceOwned(gpa: Allocator, slot: *?[]u8, value: []const u8) Allocator.Error!void {
+    if (slot.*) |prev| {
+        if (std.mem.eql(u8, prev, value)) return;
+        const copy = try gpa.dupe(u8, value);
+        gpa.free(prev);
+        slot.* = copy;
+        return;
+    }
+    slot.* = try gpa.dupe(u8, value);
+}
+
+fn checkLinearOrder(node_count: u32, id: u32, parent: ?u32) (ParseError || error{Branched})!void {
+    if (id != node_count) return error.Invalid;
+    if (parent) |p| if (p >= id) return error.Invalid;
+    if (node_count == 0) {
+        if (parent != null) return error.Branched;
+    } else if (parent != node_count - 1) {
+        return error.Branched;
+    }
+}
+
+fn parseLinearReader(
+    gpa: Allocator,
+    reader: *Io.Reader,
+    damage: ?*Damage,
+    load_meta: bool,
+) (ParseError || error{ ReadFailed, Branched })!LinearResult {
+    var line_scratch: Io.Writer.Allocating = .init(gpa);
+    defer line_scratch.deinit();
+    var line_arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer line_arena_state.deinit();
+
+    var header_id: ?[]u8 = null;
+    errdefer if (header_id) |id| gpa.free(id);
+    var header_cwd: []u8 = &.{};
+    errdefer if (header_cwd.len > 0) gpa.free(header_cwd);
+    var meta: AgentMeta = .{};
+    errdefer deep.deinit(gpa, meta);
+
+    var history: History = .empty;
+    errdefer deinitHistory(gpa, &history);
+    var chosen_model: ?[]u8 = null;
+    errdefer if (chosen_model) |m| gpa.free(m);
+    var chosen_level: models.Level = .off;
+    var moved_cwd: ?[]u8 = null;
+    errdefer if (moved_cwd) |c| gpa.free(c);
+    var renamed_title: ?[]u8 = null;
+    errdefer if (renamed_title) |t| gpa.free(t);
+    var used: models.Used = .{};
+    errdefer models.freeUsed(gpa, &used);
+    var last_request_model: ?[]u8 = null;
+    errdefer if (last_request_model) |m| gpa.free(m);
+    var last_request_usage: provider.Usage = .{};
+    var resume_run = false;
+
+    var trailing_assistant: ?usize = null;
+    var trailing_answered: usize = 0;
+    var trailing_bad_line: ?usize = null;
+
+    var line_number: usize = 0;
+    var node_count: u32 = 0;
+    var valid_len: usize = 0;
+    var truncated = false;
+
+    while (true) {
+        const next = try readCompleteLine(reader, &line_scratch);
+        const line = switch (next) {
+            .line => |l| l,
+            .eof_clean => break,
+            .eof_truncated => {
+                truncated = true;
+                break;
+            },
+        };
+        valid_len += line.len + 1;
+        line_number += 1;
+        defer _ = line_arena_state.reset(.retain_capacity);
+        const arena = line_arena_state.allocator();
+
+        if (header_id == null) {
+            const head = parseLine(Header, arena, line) catch |err| {
+                if (damage) |found| found.line = line_number;
+                return err;
+            };
+            checkHeader(head) catch |err| {
+                if (damage) |found| found.line = line_number;
+                return err;
+            };
+            header_id = try gpa.dupe(u8, head.id);
+            if (load_meta and head.cwd.len > 0) header_cwd = try gpa.dupe(u8, head.cwd);
+            if (load_meta) {
+                meta = try deep.dupe(gpa, AgentMeta{
+                    .parent = head.parent,
+                    .agent = head.agent,
+                    .title = head.title,
+                    .depth = head.depth,
+                });
+            }
+            continue;
+        }
+
+        const kind = kindOf(arena, line) catch |err| {
+            if (damage) |found| found.line = line_number;
+            return err;
+        };
+        const tag = std.meta.stringToEnum(std.meta.Tag(Record), kind) orelse {
+            if (damage) |found| found.line = line_number;
+            return error.Invalid;
+        };
+
+        switch (tag) {
+            .user => {
+                const record = parseLine(User, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, record.id, record.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                try appendOwned(gpa, &history, record.id, .{ .user = record.text });
+                resume_run = false;
+                trailing_assistant = null;
+                trailing_answered = 0;
+                trailing_bad_line = null;
+            },
+            .assistant => {
+                const raw = parseLine(HistoryAssistant, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, raw.id, raw.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                const calls = try arena.alloc(provider.ToolCall, raw.calls.len);
+                for (calls, raw.calls) |*dst, src| dst.* = .{
+                    .id = src.id,
+                    .name = src.name,
+                    .args_json = src.args,
+                };
+                try appendOwned(gpa, &history, raw.id, .{ .assistant = .{
+                    .text = raw.text,
+                    .thinking = raw.thinking,
+                    .tool_calls = calls,
+                    .state = raw.state,
+                } });
+                resume_run = false;
+                trailing_assistant = history.len - 1;
+                trailing_answered = 0;
+                trailing_bad_line = null;
+            },
+            .tool_result => {
+                const raw = parseLine(HistoryToolResult, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, raw.id, raw.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                if (trailing_bad_line == null) {
+                    const calls: []const provider.ToolCall = if (trailing_assistant) |idx|
+                        history.items(.message)[idx].assistant.tool_calls
+                    else
+                        &.{};
+                    if (trailing_answered >= calls.len or
+                        !std.mem.eql(u8, calls[trailing_answered].id, raw.call_id))
+                    {
+                        trailing_bad_line = lineOf(raw.id);
+                    }
+                }
+                trailing_answered += 1;
+                try appendOwned(gpa, &history, raw.id, .{ .tool_result = .{
+                    .call_id = raw.call_id,
+                    .text = raw.text,
+                    .images = raw.images,
+                } });
+                resume_run = false;
+            },
+            .nested_call => {
+                const raw = parseLine(HistoryNestedCall, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, raw.id, raw.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+            },
+            .event => {
+                const record = parseLine(Event, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, record.id, record.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                try appendOwned(gpa, &history, record.id, .{ .event = .{
+                    .source = record.source,
+                    .text = record.text,
+                } });
+                resume_run = false;
+                trailing_assistant = null;
+                trailing_answered = 0;
+                trailing_bad_line = null;
+            },
+            .compaction => {
+                const record = parseLine(Compaction, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, record.id, record.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                try compact(gpa, &history, record);
+                resume_run = false;
+                trailing_assistant = null;
+                trailing_answered = 0;
+                trailing_bad_line = null;
+            },
+            .selection => {
+                const record = parseLine(Selection, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, record.id, record.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                try replaceOwned(gpa, &chosen_model, record.model);
+                chosen_level = record.level;
+            },
+            .usage => {
+                const record = parseLine(Usage, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, record.id, record.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                const tok = tokens(record);
+                try models.addUsed(gpa, &used, record.model, tok);
+                try replaceOwned(gpa, &last_request_model, record.model);
+                last_request_usage = tok;
+            },
+            .cwd => {
+                const record = parseLine(Cwd, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, record.id, record.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                try replaceOwned(gpa, &moved_cwd, record.cwd);
+            },
+            .title => {
+                const record = parseLine(Title, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, record.id, record.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                try replaceOwned(gpa, &renamed_title, record.title);
+            },
+            .restart => {
+                const record = parseLine(Restart, arena, line) catch |err| {
+                    if (damage) |found| found.line = line_number;
+                    return err;
+                };
+                checkLinearOrder(node_count, record.id, record.parent) catch |err| {
+                    if (err != error.Branched) if (damage) |found| {
+                        found.line = line_number;
+                    };
+                    return err;
+                };
+                resume_run = record.@"resume";
+            },
+        }
+        node_count += 1;
+    }
+
+    const id = header_id orelse {
+        if (damage) |found| found.line = line_number + 1;
+        return error.Invalid;
+    };
+    if (trailing_bad_line) |bad| {
+        if (damage) |found| found.line = bad;
+        return error.Invalid;
+    }
+
+    const complete = history.len;
+    const leaf: ?u32 = if (node_count == 0) null else node_count - 1;
+    const next_id: u32 = node_count;
+    try addMissingResults(gpa, &history, next_id);
+    const added = history.len - complete;
+
+    return .{
+        .loaded = .{
+            .last_request = if (last_request_model) |m| .{ .model = m, .usage = last_request_usage } else null,
+            .id = id,
+            .header_cwd = header_cwd,
+            .meta = meta,
+            .history = history.toOwnedSlice(),
+            .added = added,
+            .selection = if (chosen_model) |m| .{ .model = m, .level = chosen_level } else null,
+            .cwd = moved_cwd,
+            .title = renamed_title,
+            .used = used,
+            .leaf = leaf,
+            .resume_run = resume_run,
+            .valid_len = valid_len,
+        },
+        .truncated = truncated,
+    };
+}
+
+fn parseBranched(gpa: Allocator, text: []const u8, damage: ?*Damage, load_meta: bool) ParseError!Loaded {
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1227,15 +1613,23 @@ fn openPath(
 ) !Loaded {
     const file = try dir.openFile(io, path, .{ .mode = .read_write, .lock = .exclusive, .lock_nonblocking = true });
     errdefer file.close(io);
-    var buffer: [4096]u8 = undefined;
+    var buffer: [65536]u8 = undefined;
     var reader = file.reader(io, &buffer);
-    const text = try reader.interface.allocRemaining(gpa, .limited(1 << 30));
-    defer gpa.free(text);
-    const loaded = try parseLines(gpa, text, damage, load_meta);
+    const linear = parseLinearReader(gpa, &reader.interface, damage, load_meta) catch |err| switch (err) {
+        error.Branched => blk: {
+            try reader.seekTo(0);
+            const text = try reader.interface.allocRemaining(gpa, .limited(1 << 30));
+            defer gpa.free(text);
+            const loaded = try parseBranched(gpa, text, damage, load_meta);
+            break :blk LinearResult{ .loaded = loaded, .truncated = loaded.valid_len != text.len };
+        },
+        else => |other| return other,
+    };
+    const loaded = linear.loaded;
     errdefer loaded.deinit(gpa);
     // A line that was cut must not become the start of the next record.
     // A whole file stays as it is, so that reading it is not a use of it.
-    if (loaded.valid_len != text.len) {
+    if (linear.truncated) {
         try file.setLength(io, loaded.valid_len);
     }
     self.begin(io, file, loaded.valid_len, loaded.leaf);
@@ -2156,7 +2550,7 @@ test "a failed allocation while a session loads leaks nothing" {
     try testing.checkAllAllocationFailures(testing.allocator, parseAndFree, .{text});
 }
 
-test "opening a session holds at most 4 times the file" {
+test "opening a session holds at most the file size" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
 
@@ -2192,8 +2586,32 @@ test "opening a session holds at most 4 times the file" {
 
     try testing.expectEqual(150, loaded.history.len);
     try testing.expectEqual(counts.allocations, counting.counts().frees);
-    try testing.expect(counts.bytes <= written.len * 5);
-    try testing.expect(counts.peak <= written.len * 4);
+    try testing.expect(counts.bytes <= written.len * 2);
+    try testing.expect(counts.peak <= written.len);
+}
+
+test "opening a session handles records larger than the read buffer" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const big = try testing.allocator.alloc(u8, 80 * 1024);
+    defer testing.allocator.free(big);
+    @memset(big, 'z');
+
+    var journal: Journal = undefined;
+    try journal.create(testing.io, tmp.dir, test_id, "/work");
+    _ = try journal.user(big, 1);
+    _ = try journal.assistant("fake", .{ .text = "ok", .tool_calls = &.{} }, &.{}, 2);
+    journal.close();
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    defer reopened.close();
+
+    try testing.expectEqual(@as(usize, 2), loaded.history.len);
+    try testing.expectEqualStrings(big, loaded.history.items(.message)[0].user);
+    try testing.expectEqualStrings("ok", loaded.history.items(.message)[1].assistant.text);
 }
 
 test "a session id holds its time and ids sort by time" {
