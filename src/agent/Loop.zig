@@ -1123,6 +1123,7 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .prompted => |prompted| {
                 self.workers.ended();
+                self.advanceAgent(prompted.parent, .child_ended);
                 if (prompted.failure) |failure| {
                     defer core.gpa.free(failure);
                     self.failMessage(prompted.reply, .refused, failure);
@@ -3720,19 +3721,50 @@ fn promptEnded(self: *Loop, reply: Reply, id: []const u8, prompt: []const u8) vo
         core.gpa.free(prompt);
         return self.fail(reply, .refused);
     }
-    self.workers.start(core.io, workPromptEnded, .{ core, reply, number, prompt }) catch {
+    const dir = core.session_dir orelse {
+        core.gpa.free(prompt);
+        return self.failMessage(reply, .refused, "there is no such child agent");
+    };
+    var scratch: std.heap.ArenaAllocator = .init(core.gpa);
+    defer scratch.deinit();
+    const owner_opt = Journal.readAgentParent(scratch.allocator(), core.io, dir, core.id, number) catch |err| {
+        core.gpa.free(prompt);
+        return self.failMessage(
+            reply,
+            .refused,
+            if (err == error.WouldBlock) "the agent is still running" else "there is no such child agent",
+        );
+    };
+    const owner = owner_opt orelse core.id;
+    const parent = self.agentWith(owner) orelse {
+        core.gpa.free(prompt);
+        return self.failMessage(reply, .refused, "not run: the agent that started it does not run any more");
+    };
+    if (parent.parent != null and (parent.pending_reply != null or parent.machine.state == .ended or
+        parent.machine.stopping))
+    {
+        core.gpa.free(prompt);
+        return self.failMessage(reply, .refused, "not run: the agent that started it does not run any more");
+    }
+    // Hold parent alive until workPromptEnded finishes so its Session cannot be freed mid-call.
+    self.advanceAgentOnly(parent, .child_started);
+    self.workers.start(core.io, workPromptEnded, .{ core, reply, parent, number, prompt }) catch {
+        self.advanceAgent(parent, .child_ended);
         core.gpa.free(prompt);
         return self.fail(reply, .busy);
     };
 }
 
-fn workPromptEnded(core: *Core, reply: Reply, number: u32, prompt: []const u8) void {
+fn workPromptEnded(core: *Core, reply: Reply, parent: *Node, number: u32, prompt: []const u8) void {
     defer core.gpa.free(prompt);
     var arena_state: std.heap.ArenaAllocator = .init(core.gpa);
     defer arena_state.deinit();
-    const result = core.promptEnded(arena_state.allocator(), number, prompt);
+    const result = core.promptEnded(arena_state.allocator(), parent.id, number, prompt);
     const failure = if (result.is_error) core.gpa.dupe(u8, result.text) catch null else null;
-    core.events.putUncancelable(core.io, .{ .prompted = .{ .reply = reply, .failure = failure } }) catch unreachable;
+    core.events.putUncancelable(
+        core.io,
+        .{ .prompted = .{ .reply = reply, .parent = parent, .failure = failure } },
+    ) catch unreachable;
 }
 
 fn sendNotice(self: *Loop, kind: Notice.Kind, text: []const u8) void {

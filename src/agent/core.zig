@@ -257,7 +257,7 @@ pub const Core = struct {
         worked,
         /// A worker started an ended agent for a prompt. `failure` is null
         /// when it started, else the loop owns it.
-        prompted: struct { reply: Loop.Reply, failure: ?[]const u8 },
+        prompted: struct { reply: Loop.Reply, parent: *Loop.Node, failure: ?[]const u8 },
         /// A handler of a dialog handled its reply.
         delivered,
         /// Tests read the run state of an agent.
@@ -1232,12 +1232,15 @@ pub const Core = struct {
 
     /// The session of `agent`, whose place gets one more user. Null when
     /// no such session runs.
-    fn enterSessionOf(self: *Core, agent: []const u8) ?*Session {
+    const EnteredSession = struct { session: *Session, place: *Place };
+
+    fn enterSessionOf(self: *Core, agent: []const u8) ?EnteredSession {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
         const session = self.sessionWith(agent) orelse return null;
-        self.enter(session.place);
-        return session;
+        const place = session.place;
+        self.enter(place);
+        return .{ .session = session, .place = place };
     }
 
     pub fn sessionWith(self: *Core, agent: []const u8) ?*Session {
@@ -1980,9 +1983,9 @@ pub const Core = struct {
         if (tool_ctx.background) {
             if (self.checkJobSlot(arena, caller_id, null)) |err_res| return err_res;
         }
-        const caller = self.enterSessionOf(caller_id) orelse
+        const entered = self.enterSessionOf(caller_id) orelse
             return tools.plainResult(arena, "not run: the agent does not run any more", true);
-        const place = caller.place;
+        const place = entered.place;
         defer self.leave(place);
         var above = (parent.agent orelse if (place.agents) |set| set.root() else &agents.default).*;
         if (parent.model) |name| above.model = name;
@@ -2040,9 +2043,9 @@ pub const Core = struct {
         if (tool_ctx.background) {
             if (self.checkJobSlot(arena, caller_id, number)) |err_res| return err_res;
         }
-        const caller = self.enterSessionOf(caller_id) orelse
+        const entered = self.enterSessionOf(caller_id) orelse
             return tools.plainResult(arena, "not run: the agent does not run any more", true);
-        const place = caller.place;
+        const place = entered.place;
         defer self.leave(place);
         const dir = self.session_dir orelse
             return tools.plainResult(arena, "not run: follow-up requires a saved session", true);
@@ -2133,21 +2136,19 @@ pub const Core = struct {
     }
 
     /// Runs the ended child agent `number` again with `prompt`, as a
-    /// follow-up from the agent that started it. Its reply goes to that
-    /// agent when it ends.
-    pub fn promptEnded(self: *Core, arena: std.mem.Allocator, number: u32, prompt: []const u8) tools.Result {
-        const dir = self.session_dir orelse return tools.plainResult(arena, "there is no such child agent", true);
-        var file: Journal = undefined;
-        var loaded = file.openAgent(self.gpa, self.io, dir, self.id, number, null) catch |err| return switch (err) {
-            error.WouldBlock => tools.plainResult(arena, "the agent is still running", true),
-            else => tools.plainResult(arena, "there is no such child agent", true),
-        };
-        const owner = arena.dupe(u8, loaded.meta.parent orelse self.id) catch "";
-        loaded.deinit(self.gpa);
-        file.close();
-        const parent = self.enterSessionOf(owner) orelse
+    /// follow-up from `owner`, which the loop holds alive for the duration of
+    /// this call.
+    pub fn promptEnded(
+        self: *Core,
+        arena: std.mem.Allocator,
+        owner: []const u8,
+        number: u32,
+        prompt: []const u8,
+    ) tools.Result {
+        const entered = self.enterSessionOf(owner) orelse
             return tools.plainResult(arena, "not run: the agent that started it does not run any more", true);
-        defer self.leave(parent.place);
+        defer self.leave(entered.place);
+        const parent = entered.session;
         const context: tools.Context = .{
             .io = self.io,
             .environ = self.environ,
@@ -2155,7 +2156,7 @@ pub const Core = struct {
             .background = true,
             .jobs = self.jobs,
             .depth = parent.depth,
-            .metadata = parent.metadata(),
+            .metadata = parent.metadataIn(entered.place),
         };
         return self.startFollowUp(context, arena, parent.agentId(), number, prompt);
     }
@@ -8509,6 +8510,66 @@ test "a prompt to an ended child agent runs it with its history and its parent g
         "agent 1 ended with this reply:\n\nsecond",
         root_messages[root_messages.len - 1].event.text,
     );
+}
+
+test "prompting an ended grandchild while its parent subagent finishes does not use after free" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(testing.io, "sessions");
+    const sessions_dir = try tmp.dir.openDir(testing.io, "sessions", .{ .iterate = true });
+    defer sessions_dir.close(testing.io);
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.session_id = "20260102T030405-0123abce";
+    options.session_dir = sessions_dir;
+    options.jobs = &jobs;
+    var parent_finish: std.Io.Event = .unset;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("c1", "agent", "{\"description\":\"p\",\"prompt\":\"parent\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"root waiting"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("c2", "agent", "{\"description\":\"g\",\"prompt\":\"grand\"}")},
+            .finish = .tool_calls,
+            .prompt = "parent",
+        },
+        .{ .text = &.{"parent waiting"}, .prompt = "parent" },
+        .{ .text = &.{"grand first"}, .prompt = "grand" },
+        .{ .gate = &parent_finish, .text = &.{"parent finishing"}, .prompt = "parent" },
+        .{ .text = &.{"grand second"}, .prompt = "grand" },
+        .{ .text = &.{"parent after second"}, .prompt = "parent" },
+        .{ .text = &.{"root done"}, .prompt = "go" },
+    }, options);
+    defer {
+        parent_finish.set(testing.io);
+        harness.deinit();
+    }
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    // Wait until child 2 (grandchild) has ended and child 1 (parent) is blocked at parent_finish.
+    try harness.log.waitFor(.agent_end, 1);
+    try harness.script.waitForCount(6);
+
+    const grandchild_id = try arena.print("{s}/2", .{harness.core.id});
+    parent_finish.set(testing.io);
+    const outcome = try harness.roundTrip(.{ .submit = .{
+        .agent = try testing.allocator.dupe(u8, grandchild_id),
+        .text = try testing.allocator.dupe(u8, "follow up"),
+    } });
+    try testing.expect(outcome == .ok or outcome == .refused);
+    try harness.log.waitForRunEnds(2);
 }
 
 test "a core notice goes to every subscriber, attached or not, and to no UI without a subscription" {

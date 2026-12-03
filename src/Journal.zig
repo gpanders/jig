@@ -1656,6 +1656,32 @@ pub fn openAgent(
     return self.openPath(gpa, io, dir, path, damage, true);
 }
 
+/// Reads the parent agent id from a child agent's journal header without
+/// parsing the rest of the file. Returns `error.WouldBlock` while the child
+/// agent still holds its exclusive lock.
+pub fn readAgentParent(
+    arena: Allocator,
+    io: Io,
+    dir: Io.Dir,
+    session_id: []const u8,
+    agent_id: u32,
+) !?[]const u8 {
+    var name_buffer: [id_len + extension.len]u8 = undefined;
+    const session = (try fileName(&name_buffer, session_id))[0..id_len];
+    const max_agent_id = comptime std.fmt.count("{d}", .{std.math.maxInt(u32)});
+    var path_buffer: [id_len + "/agents/".len + max_agent_id + extension.len]u8 = undefined;
+    const path = std.mem.print(&path_buffer, "{s}/agents/{d}" ++ extension, .{ session, agent_id }) catch unreachable;
+    const file = try dir.openFile(io, path, .{ .lock = .shared, .lock_nonblocking = true });
+    defer file.close(io);
+    var buffer: [4096]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    const raw = reader.interface.takeDelimiterInclusive('\n') catch return error.InvalidHeader;
+    const line = if (raw.len > 0 and raw[raw.len - 1] == '\n') raw[0 .. raw.len - 1] else raw;
+    const header = try parseLine(Header, arena, line);
+    try checkHeader(header);
+    return if (header.parent) |p| try arena.dupe(u8, p) else null;
+}
+
 /// Returns the highest numeric child agent journal in `<session_id>/agents/`, or
 /// 0 when no child agent journals exist.
 pub fn maxAgentNumber(io: Io, dir: Io.Dir, session_id: []const u8) u32 {

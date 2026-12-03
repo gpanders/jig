@@ -369,15 +369,24 @@ pub fn parentId(self: *const Session) ?[]const u8 {
 
 /// The metadata of the session's hooks and calls, with the model it uses now.
 pub fn metadata(self: *Session) tools.Context.Metadata {
-    const now = self.core.chosen(self) orelse return self.metadataWith(null);
-    return self.metadataWith(.{ .entry = now.entry, .name = now.name, .level = now.selection.level });
+    return self.metadataIn(self.place);
+}
+
+/// Like `metadata`, using a caller-pinned `place` instead of reading `self.place`.
+pub fn metadataIn(self: *Session, place: *const Place) tools.Context.Metadata {
+    const now = self.core.chosen(self) orelse return self.metadataAt(place, null);
+    return self.metadataAt(place, .{ .entry = now.entry, .name = now.name, .level = now.selection.level });
 }
 
 /// The metadata of the session's hooks and calls with `model`.
 pub fn metadataWith(self: *const Session, model: ?Core.Writer) tools.Context.Metadata {
+    return self.metadataAt(self.place, model);
+}
+
+fn metadataAt(self: *const Session, place: *const Place, model: ?Core.Writer) tools.Context.Metadata {
     var run: tools.Context.Metadata = .{
         .session = if (self.core.recorded()) self.core.id else null,
-        .cwd = self.place.cwd,
+        .cwd = place.cwd,
         .agent = self.agentDefinition(),
         .agent_id = self.agentId(),
         .parent = self.parentId(),
