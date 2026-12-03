@@ -1545,9 +1545,10 @@ pub fn clear(self: *Journal) void {
 /// the journal after this.
 pub fn create(self: *Journal, io: Io, dir: Io.Dir, id: []const u8, cwd: []const u8) !void {
     var name_buffer: [id_len + extension.len]u8 = undefined;
+    const name = try fileName(&name_buffer, id);
     const file = try dir.createFile(
         io,
-        try fileName(&name_buffer, id),
+        name,
         .{
             .exclusive = true,
             .read = true,
@@ -1556,7 +1557,12 @@ pub fn create(self: *Journal, io: Io, dir: Io.Dir, id: []const u8, cwd: []const 
             .permissions = private_file,
         },
     );
-    errdefer file.close(io);
+    errdefer {
+        file.close(io);
+        // ziglint-ignore: Z026
+        dir.deleteFile(io, name) catch {};
+        self.storage = .closed;
+    }
     self.begin(io, file, 0, null);
     try self.write(Header{ .type = "session", .version = version, .id = id, .cwd = cwd, .time = self.now() });
 }
@@ -2002,6 +2008,33 @@ fn appendRecord(self: *Journal, value: anytype) Error!u32 {
 }
 
 fn materialize(self: *Journal) Error!void {
+    return self.materializeWith(writePendingHeader);
+}
+
+fn writePendingHeader(self: *Journal, pending: Pending, out: *Io.Writer) Error!void {
+    try writeLine(out, Header{
+        .type = "session",
+        .version = version,
+        .id = &pending.id,
+        .cwd = pending.cwd,
+        .time = pending.time,
+    });
+    if (pending.title) |t| {
+        try writeLine(out, Title{
+            .id = self.next_id,
+            .parent = self.leaf,
+            .time = self.now(),
+            .title = t,
+        });
+        self.leaf = self.next_id;
+        self.next_id += 1;
+    }
+}
+
+fn materializeWith(
+    self: *Journal,
+    comptime write_header: fn (*Journal, Pending, *Io.Writer) Error!void,
+) Error!void {
     const pending = switch (self.storage) {
         .pending => |p| p,
         else => return,
@@ -2019,28 +2052,16 @@ fn materialize(self: *Journal) Error!void {
             .permissions = private_file,
         },
     ) catch return error.WriteFailed;
-    errdefer file.close(self.io);
+    errdefer {
+        file.close(self.io);
+        // ziglint-ignore: Z026
+        pending.dir.deleteFile(self.io, name) catch {};
+    }
     self.lock.lockUncancelable(self.io);
     defer self.lock.unlock(self.io);
     var writer = file.writer(self.io, &self.buffer);
     writer.pos = 0;
-    try writeLine(&writer.interface, Header{
-        .type = "session",
-        .version = version,
-        .id = &pending.id,
-        .cwd = pending.cwd,
-        .time = pending.time,
-    });
-    if (pending.title) |t| {
-        try writeLine(&writer.interface, Title{
-            .id = self.next_id,
-            .parent = self.leaf,
-            .time = self.now(),
-            .title = t,
-        });
-        self.leaf = self.next_id;
-        self.next_id += 1;
-    }
+    try write_header(self, pending, &writer.interface);
     const pos = writer.pos;
     self.storage = .{ .open = .{ .file = file, .writer = undefined } };
     self.storage.open.writer = file.writer(self.io, &self.buffer);
@@ -2766,6 +2787,35 @@ test "deferred journal creates no file until a record is appended" {
     defer loaded.deinit(testing.allocator);
     defer reopened.close();
     try expectHistory(&.{.{ .user = "hello" }}, loaded.history.items(.message));
+}
+
+test "deferred journal recovers from a failed header write" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const failHeader = struct {
+        fn write(_: *Journal, _: Pending, out: *Io.Writer) Error!void {
+            out.writeAll("{\"type\":\"session\"") catch return error.WriteFailed;
+            out.flush() catch return error.WriteFailed;
+            return error.WriteFailed;
+        }
+    }.write;
+
+    var journal: Journal = undefined;
+    try journal.createDeferred(testing.allocator, testing.io, tmp.dir, test_id, "/work");
+    defer journal.close();
+
+    try testing.expectError(error.WriteFailed, journal.materializeWith(failHeader));
+    try testing.expectError(error.FileNotFound, tmp.dir.statFile(testing.io, test_id ++ extension, .{}));
+
+    _ = try journal.user("retry", 42);
+    journal.close();
+
+    var reopened: Journal = undefined;
+    const loaded = try reopened.open(testing.allocator, testing.io, tmp.dir, test_id, null);
+    defer loaded.deinit(testing.allocator);
+    defer reopened.close();
+    try expectHistory(&.{.{ .user = "retry" }}, loaded.history.items(.message));
 }
 
 test "title records keep the latest title, clear on empty, and defer until first message" {
