@@ -37,6 +37,13 @@ let tools = new Map();
 let open = null;
 let held = [];
 let replaying = false;
+// The transcript messages of a replay in progress, built when it ends.
+let replayed = null;
+// Older chunks of the replay that wait to be built, oldest first.
+let older = [];
+let olderEdge = null;
+// Where `add` puts top-level items, when not the transcript.
+let sink = null;
 let run = null;
 let replyTime = 0;
 let latest = 0;
@@ -385,7 +392,7 @@ function follow(action) {
 }
 
 function add(item, parent) {
-  follow(() => ((parent ? parent.children : $("transcript")).append(item.node)));
+  follow(() => ((parent ? parent.children : sink ?? $("transcript")).append(item.node)));
   if (!parent) items.push(item);
   return item;
 }
@@ -398,6 +405,9 @@ function clearTranscript() {
   }
   $("transcript").replaceChildren();
   $("transcript").classList.remove("replaying");
+  replayed = null;
+  older = [];
+  olderEdge = null;
   items = [];
   tools = new Map();
   open = null;
@@ -412,6 +422,93 @@ function clearTranscript() {
   lastTop = 0;
   updateJumpBottom();
   renderQueue();
+}
+
+// The messages that build the transcript. A replay keeps them and builds the
+// newest first, so a long session shows without building all of it.
+const TRANSCRIPT_METHODS = new Set([
+  "user_message", "reply_start", "thinking_delta", "text_delta", "stream_discard",
+  "tool_call", "tool_start", "tool_output", "tool_result", "notice", "event", "compaction",
+]);
+// How many messages the end of a replay builds before it measures the page.
+const REPLAY_TAIL = 200;
+// How far above the view older chunks build, in pixels.
+const OLDER_MARGIN_PX = 1500;
+
+// Splits the messages where the builder's state starts again: at a prompt,
+// or at a reply after assistant text and before any call, so that no text
+// item or group of calls spans two chunks. Each chunk records the latest
+// time before it, for the dividers between prompts.
+function chunkReplay(messages) {
+  const chunks = [];
+  let start = 0;
+  let latestBefore = 0;
+  let latestSeen = 0;
+  let afterText = false;
+  messages.forEach((message, index) => {
+    const { method, params } = message;
+    const prompt = method === "user_message";
+    if (index > start && (prompt || (method === "reply_start" && afterText))) {
+      chunks.push({ messages: messages.slice(start, index), latest: latestBefore });
+      start = index;
+      latestBefore = latestSeen;
+    }
+    if (method === "text_delta" || method === "compaction") afterText = true;
+    else if (method === "tool_call" || prompt) afterText = false;
+    const time = method === "tool_start" ? params.started_ms : params?.time;
+    if (time > 0) latestSeen = Math.max(latestSeen, time);
+  });
+  if (start < messages.length) chunks.push({ messages: messages.slice(start), latest: latestBefore });
+  return chunks;
+}
+
+function endReplay() {
+  const chunks = chunkReplay(replayed);
+  replayed = null;
+  let first = chunks.length;
+  for (let count = 0; first > 0 && count < REPLAY_TAIL; ) count += chunks[--first].messages.length;
+  older = chunks.slice(0, first);
+  if (older.length > 0) {
+    olderEdge = el("div", "older-edge");
+    $("transcript").append(olderEdge);
+  }
+  if (first < chunks.length) latest = chunks[first].latest;
+  for (const chunk of chunks.slice(first)) for (const message of chunk.messages) handle(message);
+}
+
+// Builds older chunks until the view has a margin of history above it.
+function buildOlderNear() {
+  const view = $("transcript");
+  const near = () => olderEdge.getBoundingClientRect().top > view.getBoundingClientRect().top - OLDER_MARGIN_PX;
+  while (older.length > 0 && near()) buildOlder();
+}
+
+function buildOlder() {
+  const view = $("transcript");
+  const chunk = older.pop();
+  const saved = { open, run, held, latest, replyTime, items, replaying };
+  const fragment = document.createDocumentFragment();
+  open = null;
+  run = null;
+  held = [];
+  latest = chunk.latest;
+  items = [];
+  sink = fragment;
+  replaying = true;
+  for (const message of chunk.messages) handle(message);
+  const built = items;
+  sink = null;
+  ({ open, run, held, latest, replyTime, items, replaying } = saved);
+  items = built.concat(items);
+
+  const height = view.scrollHeight;
+  olderEdge.after(fragment);
+  view.scrollTop += view.scrollHeight - height;
+  for (const job of jobs.values()) applyJobToTool(job);
+  if (older.length === 0) {
+    olderEdge.remove();
+    olderEdge = null;
+  }
 }
 
 function releaseHeld() {
@@ -1324,6 +1421,10 @@ async function listSessions() {
 }
 
 function handle(message) {
+  if (replayed && TRANSCRIPT_METHODS.has(message.method)) {
+    replayed.push(message);
+    return;
+  }
   const params = message.params;
   switch (message.method) {
     case "resync": clearTranscript(); clearJobs(); break;
@@ -1336,17 +1437,20 @@ function handle(message) {
       break;
     case "replay_start":
       replaying = true;
+      replayed = [];
       held = [];
       queued = [];
       renderQueue();
       $("transcript").classList.add("replaying");
       break;
     case "replay_end":
+      if (replayed) endReplay();
       replaying = false;
       releaseHeld();
       $("transcript").classList.remove("replaying");
       $("transcript").scrollTop = $("transcript").scrollHeight;
       pinned = true;
+      buildOlderNear();
       for (const job of jobs.values()) applyJobToTool(job);
       renderJobs();
       syncToolsTimer();
@@ -1965,6 +2069,7 @@ darkQuery.addEventListener("change", applyLook);
 sessionsTimer = setInterval(listSessions, 30000);
 setInterval(pollStatus, 2000);
 $("transcript").addEventListener("scroll", () => {
+  if (older.length > 0) buildOlderNear();
   const top = $("transcript").scrollTop;
   if (isAtBottom()) pinned = true;
   else if (top < lastTop) pinned = false;

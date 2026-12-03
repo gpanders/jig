@@ -157,6 +157,10 @@
   }
   /* Hidden while the history replays, so the page lays it out once. */
   #transcript.replaying { display: none; }
+  /* The page keeps the view still when older history builds above it. */
+  #transcript { overflow-anchor: none; }
+  /* Takes no space, including the gap after it. */
+  .older-edge { flex: none; height: 0; margin-bottom: -16px; }
   #jump-bottom {
     position: absolute; left: 50%; transform: translateX(-50%); bottom: 12px; z-index: 2;
     border-radius: 999px; background: var(--bg); color: var(--muted); font-size: 12px; padding: 3px 12px;

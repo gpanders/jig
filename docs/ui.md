@@ -43,7 +43,7 @@ Each hook gets the changes made by earlier hooks. Options are data. A function i
 For UI-specific options:
 
 - **Terminal UI (`"tui"`):** see [Terminal UI](tui.md).
-- **Web UI (`"web"`):** supports `thinking`, `tools`, `divider`, and `timestamps` with the same values and defaults as the TUI. An invalid value emits a notice and keeps that option's default. Its header buttons cycle `thinking` and `tools` and toggle `timestamps` until the UI attaches again.
+- **Web UI (`"web"`):** supports `thinking`, `tools`, `divider`, and `timestamps` with the same values and defaults as the TUI. An invalid value emits a notice and keeps that option's default. Its header buttons cycle `thinking` and `tools` and toggle `timestamps` until the UI attaches again. In a long session, the web UI first shows the newest messages and adds older ones as you scroll up. The browser's find command searches only the messages already shown.
 
 ## Dialogs
 
