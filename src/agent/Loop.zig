@@ -2411,18 +2411,15 @@ fn cannotReplay(self: *Loop, err: anyerror) void {
 fn replayFile(self: *Loop, agent: *const Node, before: ?u64, limit: ?u32) !?u64 {
     const span = trace.begin("session.replay");
     defer span.end();
-    var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
     const journal = if (agent.parent == null) self.core.root.journal else agent.journal;
-    const file = try Journal.read(arena, try (journal orelse return null).snapshot(arena));
-    return try self.replayRecords(arena, &file, before, limit);
+    const text = try (journal orelse return null).snapshot(self.core.gpa);
+    defer self.core.gpa.free(text);
+    return try self.replayText(text, before, limit);
 }
 
-fn replayRecords(
+fn replayText(
     self: *Loop,
-    arena: Allocator,
-    file: *const Journal.File,
+    text: []const u8,
     before: ?u64,
     limit: ?u32,
 ) !?u64 {
@@ -2435,7 +2432,7 @@ fn replayRecords(
             sink.loop.send(message);
         }
     };
-    return try replay_records.messages(self.core.gpa, arena, file, before, limit, Sink{ .loop = self });
+    return try replay_records.fromText(self.core.gpa, text, before, limit, Sink{ .loop = self });
 }
 
 /// Answers after the ui_attach hooks ran. The messages for the UI that
@@ -3641,12 +3638,7 @@ fn handleReplay(self: *Loop, reply: Reply, req: *const protocol.ReplayRequest) v
     const before = self.clients.focus(reply.to, req.agent);
     defer self.clients.unfocus(before);
     self.send(.{ .replay_start = .{ .prepend = req.before != null } });
-    const cursor: ?u64 = if (Journal.read(arena, text)) |file|
-        self.replayRecords(arena, &file, req.before, req.limit) catch |err| blk: {
-            self.cannotReplay(err);
-            break :blk null;
-        }
-    else |err| blk: {
+    const cursor: ?u64 = self.replayText(text, req.before, req.limit) catch |err| blk: {
         self.cannotReplay(err);
         break :blk null;
     };

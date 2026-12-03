@@ -479,6 +479,112 @@ pub const File = struct {
 
 const Node = struct { parent: ?u32, record: Record };
 
+/// Lightweight metadata for one complete record line in a journal file.
+pub const LineRef = struct {
+    tag: std.meta.Tag(Record),
+    id: u32,
+    parent: ?u32,
+    line: []const u8,
+};
+
+/// Active branch of a journal file without full record parsing.
+pub const Index = struct {
+    branch: []const LineRef,
+};
+
+/// Scans a journal file into its active branch of record line slices without
+/// parsing record payloads. Drops an incomplete trailing line.
+pub fn readIndex(arena: Allocator, text: []const u8) ParseError!Index {
+    var nodes: std.ArrayList(LineRef) = .empty;
+    var header: ?Header = null;
+    var linear = true;
+    var valid_len: usize = 0;
+    while (std.mem.findScalarPos(u8, text, valid_len, '\n')) |end| {
+        const line = text[valid_len..end];
+        valid_len = end + 1;
+        if (header == null) {
+            header = try parseLine(Header, arena, line);
+            try checkHeader(header.?);
+            continue;
+        }
+        const meta = try scanLineMeta(arena, line);
+        if (meta.id != nodes.items.len) return error.Invalid;
+        if (meta.parent) |parent| if (parent >= meta.id) return error.Invalid;
+        if (meta.id == 0) {
+            if (meta.parent != null) linear = false;
+        } else if (meta.parent != meta.id - 1) {
+            linear = false;
+        }
+        try nodes.append(arena, .{
+            .tag = meta.tag,
+            .id = meta.id,
+            .parent = meta.parent,
+            .line = line,
+        });
+    }
+    _ = header orelse return error.Invalid;
+    if (linear or nodes.items.len == 0) return .{ .branch = nodes.items };
+
+    var branch: std.ArrayList(LineRef) = .empty;
+    var next: ?u32 = @intCast(nodes.items.len - 1);
+    while (next) |index| : (next = nodes.items[index].parent) {
+        try branch.append(arena, nodes.items[index]);
+    }
+    std.mem.reverse(LineRef, branch.items);
+    return .{ .branch = branch.items };
+}
+
+/// Parses one complete journal record line whose record tag is already known.
+pub fn parseRecord(arena: Allocator, tag: std.meta.Tag(Record), line: []const u8) ParseError!Record {
+    return switch (tag) {
+        inline else => |known| @unionInit(
+            Record,
+            @tagName(known),
+            try parseLine(@FieldType(Record, @tagName(known)), arena, line),
+        ),
+    };
+}
+
+const LineMeta = struct {
+    tag: std.meta.Tag(Record),
+    id: u32,
+    parent: ?u32,
+};
+
+fn scanLineMeta(arena: Allocator, line: []const u8) ParseError!LineMeta {
+    if (scanPrefixMeta(line)) |meta| return meta;
+    const raw = try parseLine(struct { type: []const u8, id: u32, parent: ?u32 }, arena, line);
+    const tag = std.meta.stringToEnum(std.meta.Tag(Record), raw.type) orelse return error.Invalid;
+    return .{ .tag = tag, .id = raw.id, .parent = raw.parent };
+}
+
+fn scanPrefixMeta(line: []const u8) ?LineMeta {
+    const type_prefix = "{\"type\":\"";
+    if (!std.mem.startsWith(u8, line, type_prefix)) return null;
+    const kind_end = std.mem.findAnyPos(u8, line, type_prefix.len, "\"\\") orelse return null;
+    if (line[kind_end] != '"') return null;
+    const tag = std.meta.stringToEnum(std.meta.Tag(Record), line[type_prefix.len..kind_end]) orelse return null;
+
+    const id_prefix = ",\"id\":";
+    const after_kind = line[kind_end + 1 ..];
+    if (!std.mem.startsWith(u8, after_kind, id_prefix)) return null;
+    const id_rest = after_kind[id_prefix.len..];
+    const id_end = std.mem.findScalar(u8, id_rest, ',') orelse return null;
+    const id = std.fmt.parseInt(u32, id_rest[0..id_end], 10) catch return null;
+
+    const parent_prefix = ",\"parent\":";
+    const after_id = id_rest[id_end..];
+    if (!std.mem.startsWith(u8, after_id, parent_prefix)) return null;
+    const parent_rest = after_id[parent_prefix.len..];
+    const parent_end = std.mem.findAny(u8, parent_rest, ",}") orelse return null;
+    const parent_str = parent_rest[0..parent_end];
+    const parent: ?u32 = if (std.mem.eql(u8, parent_str, "null"))
+        null
+    else
+        std.fmt.parseInt(u32, parent_str, 10) catch return null;
+    return .{ .tag = tag, .id = id, .parent = parent };
+}
+
 /// Reads the text of a session file. `arena` owns the result. Drops a last
 /// line that has no line break, because it was cut.
 pub fn read(arena: Allocator, text: []const u8) ParseError!File {
