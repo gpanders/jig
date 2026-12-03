@@ -444,7 +444,7 @@ const TRANSCRIPT_METHODS = new Set([
   "user_message", "reply_start", "thinking_delta", "text_delta", "stream_discard",
   "tool_call", "tool_start", "tool_output", "tool_result", "notice", "event", "compaction",
 ]);
-// How many display records each server-side replay page requests.
+// Display records requested per replay page.
 const REPLAY_PAGE = 120;
 // How many messages the end of a replay builds before it measures the page.
 const REPLAY_TAIL = 200;
@@ -492,8 +492,6 @@ function endReplay() {
   for (const chunk of chunks.slice(first)) for (const message of chunk.messages) handle(message);
 }
 
-// Builds older chunks until the view has a margin of history above it, and
-// requests the next server-side page when local older chunks run out.
 function buildOlderNear() {
   if (!olderEdge) return;
   const view = $("transcript");
@@ -1652,7 +1650,7 @@ function renderView() {
   showSessions(sessionList);
 }
 
-function applyAttach(result, shouldSubscribe) {
+function applyAttach(result) {
   if (!result) return;
   options = readOptions(result.options);
   setThinking(options.thinking);
@@ -1667,7 +1665,6 @@ function applyAttach(result, shouldSubscribe) {
   models = session.models;
   selection = { model: session.model, level: session.level };
   renderHeader();
-  queued = [];
   clearJobs();
   for (const job of result.jobs ?? []) jobs.set(job.id, { ...job });
   renderJobs();
@@ -1676,38 +1673,10 @@ function applyAttach(result, shouldSubscribe) {
   renderQueue();
   renderView();
   listSessions();
-  if (shouldSubscribe) subscribe();
-}
-
-function attach() {
-  clearTranscript();
-  request("attach", {
-    version: 1,
-    name: "web",
-    options: defaults,
-    accept: [
-      "application/vnd.jig.code+json",
-      "text/x-diff",
-      "application/vnd.jig.segments+json",
-      "text/*",
-      "application/json",
-      "application/javascript",
-      "application/x-javascript",
-      "application/ecmascript",
-      "application/x-sh",
-      "application/x-shellscript",
-      "application/x-lua",
-      "application/x-python",
-      "application/x-ruby",
-      "application/typescript",
-      "application/yaml",
-      "application/x-yaml",
-      "application/toml",
-      "application/xml",
-      "application/sql",
-      "image/*",
-    ],
-  }, (result) => applyAttach(result, true));
+  if (viewing) {
+    request("unsubscribe", session.id);
+    subscribe();
+  }
 }
 
 function sessionInHash() {
@@ -1813,16 +1782,11 @@ function connect(id, opts) {
   restartPending = "";
   renderRestartPending();
   if (id !== session?.id) viewing = null;
-  connectingSession = id || "";
-  const bootstrap = Boolean(id);
+  connectingSession = id;
   let opened = false;
-  const params = new URLSearchParams({ token, session: id });
-  if (bootstrap) {
-    params.set("bootstrap", "1");
-    params.set("limit", String(REPLAY_PAGE));
-    clearTranscript();
-    pending.set(1, { method: "attach", done: (result) => applyAttach(result, false) });
-  }
+  const params = new URLSearchParams({ token, session: id, bootstrap: "1", limit: String(REPLAY_PAGE) });
+  clearTranscript();
+  pending.set(1, { method: "attach", done: applyAttach });
   const source = new EventSource(`/events?${params}`);
   events = source;
   source.addEventListener("hello", (event) => {
@@ -1832,17 +1796,13 @@ function connect(id, opts) {
     restartPending = "";
     renderRestartPending();
     for (const [reqId] of pending) {
-      if (bootstrap && !reconnected && reqId === 1) continue;
+      if (!reconnected && reqId === 1) continue;
       settle({ id: reqId, error: { code: "detached", message: "reconnected" } });
     }
     $("dialogs").replaceChildren();
-    if (bootstrap) {
-      if (reconnected) {
-        clearTranscript();
-        pending.set(1, { method: "attach", done: (result) => applyAttach(result, false) });
-      }
-    } else {
-      attach();
+    if (reconnected) {
+      clearTranscript();
+      pending.set(1, { method: "attach", done: applyAttach });
     }
   });
   source.addEventListener("reload", () => {

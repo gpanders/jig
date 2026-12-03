@@ -650,8 +650,8 @@ pub const App = struct {
             }
             return respondText(req, .not_found, "not found\n");
         }
-        if (embedded_assets.get(path)) |asset| {
-            return respondAsset(req, asset);
+        if (embedded_assets.getIndex(path)) |idx| {
+            return respondAsset(req, &embedded_assets.values()[idx]);
         }
         respondText(req, .not_found, "not found\n");
     }
@@ -748,7 +748,8 @@ pub const App = struct {
         const do_bootstrap = sid.len > 0 and std.mem.eql(u8, bootstrap_val, "1");
         const limit_param: ?u32 = blk: {
             const raw = (queryParam(arena, query_raw, "limit") catch null) orelse break :blk null;
-            break :blk std.fmt.parseInt(u32, raw, 10) catch null;
+            const parsed = std.fmt.parseInt(u32, raw, 10) catch break :blk null;
+            break :blk if (parsed > 0) parsed else null;
         };
 
         const client = self.connectEventsClient(arena, sid) catch |err| switch (err) {
@@ -758,16 +759,12 @@ pub const App = struct {
         };
         defer self.bridge.disconnect(client);
 
-        if (do_bootstrap) {
-            self.bootstrapClient(arena, client.tokenSlice(), sid, limit_param);
+        if (do_bootstrap and !self.bootstrapClient(arena, client.tokenSlice(), sid, limit_param)) {
+            return respondText(req, .service_unavailable, "core unavailable\n");
         }
 
         const use_gzip = acceptsGzip(req);
-        const plain_headers = [_]http.Header{
-            .{ .name = "content-type", .value = "text/event-stream" },
-            .{ .name = "cache-control", .value = "no-store" },
-        };
-        const gzip_headers = [_]http.Header{
+        const headers = [_]http.Header{
             .{ .name = "content-type", .value = "text/event-stream" },
             .{ .name = "cache-control", .value = "no-store" },
             .{ .name = "content-encoding", .value = "gzip" },
@@ -780,38 +777,37 @@ pub const App = struct {
                 .status = .ok,
                 .keep_alive = false,
                 .transfer_encoding = .none,
-                .extra_headers = if (use_gzip) &gzip_headers else &plain_headers,
+                .extra_headers = headers[0..if (use_gzip) 4 else 2],
             },
         }) catch return;
+        self.streamEvents(arena, client, &body, use_gzip);
+    }
 
-        var gz_state: ?*GzipStream = null;
+    fn streamEvents(
+        self: *App,
+        arena: Allocator,
+        client: *Bridge.Client,
+        body: *http.BodyWriter,
+        use_gzip: bool,
+    ) void {
+        const gz_state: ?*GzipStream = if (use_gzip)
+            initGzipStream(self.gpa, &body.writer) catch return
+        else
+            null;
         defer if (gz_state) |gz| self.gpa.destroy(gz);
-        if (use_gzip) {
-            const gz = self.gpa.create(GzipStream) catch return;
-            gz.comp = std.compress.flate.Compress.init(
-                &body.writer,
-                &gz.buf,
-                .gzip,
-                .fastest,
-            ) catch {
-                self.gpa.destroy(gz);
-                return;
-            };
-            gz_state = gz;
-        }
         const out: *Io.Writer = if (gz_state) |gz| &gz.comp.writer else &body.writer;
 
         const hello_line = arena.print("retry: 500\n\nevent: hello\ndata: {{\"client\":\"{s}\"}}\n\n", .{
             client.tokenSlice(),
         }) catch return;
         out.writeAll(hello_line) catch return;
-        flushSse(&body, gz_state) catch return;
+        flushSse(body, gz_state) catch return;
 
         while (true) {
             switch (client.popTimeout(heartbeat_ms)) {
                 .timeout => {
                     out.writeAll(": \n\n") catch return;
-                    flushSse(&body, gz_state) catch return;
+                    flushSse(body, gz_state) catch return;
                 },
                 .closed => {
                     if (gz_state) |gz| {
@@ -824,18 +820,15 @@ pub const App = struct {
                 .event => |first| {
                     var batch_bytes: usize = 0;
                     var batch_count: usize = 0;
-                    {
-                        defer first.deinit(self.gpa);
-                        batch_bytes += writeSseEvent(out, first) catch return;
+                    var next: ?Bridge.Event = first;
+                    while (next) |cur| {
+                        defer cur.deinit(self.gpa);
+                        batch_bytes += writeSseEvent(out, cur) catch return;
                         batch_count += 1;
+                        if (batch_count >= max_sse_batch_events or batch_bytes >= max_sse_batch_bytes) break;
+                        next = client.tryPop();
                     }
-                    while (batch_count < max_sse_batch_events and batch_bytes < max_sse_batch_bytes) {
-                        const next = client.tryPop() orelse break;
-                        defer next.deinit(self.gpa);
-                        batch_bytes += writeSseEvent(out, next) catch return;
-                        batch_count += 1;
-                    }
-                    flushSse(&body, gz_state) catch return;
+                    flushSse(body, gz_state) catch return;
                 },
             }
         }
@@ -847,29 +840,21 @@ pub const App = struct {
         client_token: []const u8,
         sid: []const u8,
         limit: ?u32,
-    ) void {
-        _ = self.bridge.send(client_token, web_bootstrap_attach);
-        var sub_out: Io.Writer.Allocating = .init(arena);
-        var sub_jw: std.json.Stringify = .{ .writer = &sub_out.writer };
-        sub_jw.write(.{ .id = @as(u32, 2), .method = "subscribe", .params = sid }) catch return;
-        _ = self.bridge.send(client_token, sub_out.written());
+    ) bool {
+        if (!self.bridge.send(client_token, web_bootstrap_attach)) return false;
+        const sub_json = std.json.Stringify.valueAlloc(
+            arena,
+            .{ .id = @as(u32, 2), .method = "subscribe", .params = sid },
+            .{},
+        ) catch return false;
+        if (!self.bridge.send(client_token, sub_json)) return false;
 
-        var rep_out: Io.Writer.Allocating = .init(arena);
-        var rep_jw: std.json.Stringify = .{ .writer = &rep_out.writer };
-        if (limit) |n| {
-            rep_jw.write(.{
-                .id = @as(u32, 3),
-                .method = "replay",
-                .params = .{ .agent = sid, .limit = n },
-            }) catch return;
-        } else {
-            rep_jw.write(.{
-                .id = @as(u32, 3),
-                .method = "replay",
-                .params = .{ .agent = sid },
-            }) catch return;
-        }
-        _ = self.bridge.send(client_token, rep_out.written());
+        const rep_json = std.json.Stringify.valueAlloc(
+            arena,
+            .{ .id = @as(u32, 3), .method = "replay", .params = .{ .agent = sid, .limit = limit } },
+            .{ .emit_null_optional_fields = false },
+        ) catch return false;
+        return self.bridge.send(client_token, rep_json);
     }
 
     fn connectEventsClient(
@@ -897,6 +882,13 @@ const GzipStream = struct {
     buf: [std.compress.flate.max_window_len]u8,
 };
 
+fn initGzipStream(gpa: Allocator, target: *Io.Writer) !*GzipStream {
+    const gz = try gpa.create(GzipStream);
+    errdefer gpa.destroy(gz);
+    gz.comp = try std.compress.flate.Compress.init(target, &gz.buf, .gzip, .fastest);
+    return gz;
+}
+
 fn flushSse(body: *http.BodyWriter, gz_state: ?*GzipStream) !void {
     if (gz_state) |gz| try gz.comp.writer.flush();
     try body.writer.flush();
@@ -904,52 +896,76 @@ fn flushSse(body: *http.BodyWriter, gz_state: ?*GzipStream) !void {
 }
 
 fn writeSseEvent(writer: *Io.Writer, ev: Bridge.Event) !usize {
+    const suffix = "\n\n";
     switch (ev) {
         .hello => |data| {
-            try writer.writeAll("event: hello\ndata: ");
+            const prefix = "event: hello\ndata: ";
+            try writer.writeAll(prefix);
             try writer.writeAll(data);
-            try writer.writeAll("\n\n");
-            return data.len + 22;
+            try writer.writeAll(suffix);
+            return prefix.len + data.len + suffix.len;
         },
         .message => |data| {
-            try writer.writeAll("data: ");
+            const prefix = "data: ";
+            try writer.writeAll(prefix);
             try writer.writeAll(data);
-            try writer.writeAll("\n\n");
-            return data.len + 8;
+            try writer.writeAll(suffix);
+            return prefix.len + data.len + suffix.len;
         },
         .reload => {
-            try writer.writeAll("event: reload\ndata: {}\n\n");
-            return 24;
+            const frame = "event: reload\ndata: {}\n\n";
+            try writer.writeAll(frame);
+            return frame.len;
         },
         .end => {
-            try writer.writeAll("event: end\ndata: {}\n\n");
-            return 21;
+            const frame = "event: end\ndata: {}\n\n";
+            try writer.writeAll(frame);
+            return frame.len;
         },
     }
+}
+
+fn acceptsGzipHeader(value: []const u8) bool {
+    var items = std.mem.splitScalar(u8, value, ',');
+    while (items.next()) |raw_item| {
+        const item = std.mem.trim(u8, raw_item, " \t");
+        var parts = std.mem.splitScalar(u8, item, ';');
+        const coding = std.mem.trim(u8, parts.first(), " \t");
+        if (!std.ascii.eqlIgnoreCase(coding, "gzip")) continue;
+        var allowed = true;
+        while (parts.next()) |raw_param| {
+            const param = std.mem.trim(u8, raw_param, " \t");
+            const eq = std.mem.findScalar(u8, param, '=') orelse continue;
+            const key = std.mem.trim(u8, param[0..eq], " \t");
+            if (!std.ascii.eqlIgnoreCase(key, "q")) continue;
+            const qval = std.mem.trim(u8, param[eq + 1 ..], " \t");
+            if (std.fmt.parseFloat(f32, qval)) |q| {
+                if (!(q > 0)) allowed = false;
+            } else |_| {
+                allowed = false;
+            }
+        }
+        if (allowed) return true;
+    }
+    return false;
 }
 
 fn acceptsGzip(req: *const http.Server.Request) bool {
     var it = req.iterateHeaders();
     while (it.next()) |hdr| {
         if (!std.ascii.eqlIgnoreCase(hdr.name, "accept-encoding")) continue;
-        var items = std.mem.splitScalar(u8, hdr.value, ',');
-        while (items.next()) |raw_item| {
-            const item = std.mem.trim(u8, raw_item, " \t");
-            var parts = std.mem.splitScalar(u8, item, ';');
-            const coding = std.mem.trim(u8, parts.first(), " \t");
-            if (!std.ascii.eqlIgnoreCase(coding, "gzip")) continue;
-            var disallowed = false;
-            while (parts.next()) |raw_param| {
-                const param = std.mem.trim(u8, raw_param, " \t");
-                if (param.len < 2 or (param[0] != 'q' and param[0] != 'Q')) continue;
-                const eq = std.mem.findScalar(u8, param, '=') orelse continue;
-                const qval = std.mem.trim(u8, param[eq + 1 ..], " \t");
-                if (std.fmt.parseFloat(f32, qval)) |q| {
-                    if (q <= 0) disallowed = true;
-                } else |_| {}
-            }
-            if (!disallowed) return true;
-        }
+        if (acceptsGzipHeader(hdr.value)) return true;
+    }
+    return false;
+}
+
+fn etagHeaderMatches(value: []const u8, etag: []const u8) bool {
+    var tags = std.mem.splitScalar(u8, value, ',');
+    while (tags.next()) |raw| {
+        var tag = std.mem.trim(u8, raw, " \t");
+        if (std.mem.eql(u8, tag, "*")) return true;
+        if (std.mem.startsWith(u8, tag, "W/")) tag = tag[2..];
+        if (std.mem.eql(u8, tag, etag)) return true;
     }
     return false;
 }
@@ -959,18 +975,12 @@ fn etagMatches(req: *const http.Server.Request, etag: []const u8) bool {
     var it = req.iterateHeaders();
     while (it.next()) |hdr| {
         if (!std.ascii.eqlIgnoreCase(hdr.name, "if-none-match")) continue;
-        var tags = std.mem.splitScalar(u8, hdr.value, ',');
-        while (tags.next()) |raw| {
-            var tag = std.mem.trim(u8, raw, " \t");
-            if (std.mem.eql(u8, tag, "*")) return true;
-            if (std.mem.startsWith(u8, tag, "W/")) tag = tag[2..];
-            if (std.mem.eql(u8, tag, etag)) return true;
-        }
+        if (etagHeaderMatches(hdr.value, etag)) return true;
     }
     return false;
 }
 
-fn respondAsset(req: *http.Server.Request, asset: EmbeddedAsset) void {
+fn respondAsset(req: *http.Server.Request, asset: *const EmbeddedAsset) void {
     if (etagMatches(req, asset.etag)) {
         const headers = [_]http.Header{
             .{ .name = "etag", .value = asset.etag },
@@ -1744,7 +1754,8 @@ test "web: SSE streams gzip with sync-flush when Accept-Encoding includes gzip" 
             try compressed.writer.writeAll(avail);
             sse_r.interface.tossBuffered();
             const partial = decompressPrefix(arena, compressed.written());
-            if (findSseEventData(partial, "hello")) |hello_json| {
+            var partial_r = Io.Reader.fixed(partial);
+            if (readSseEventData(arena, &partial_r, "hello") catch null) |hello_json| {
                 const parsed_hello = try std.json.parseFromSlice(std.json.Value, arena, hello_json, .{});
                 break :blk parsed_hello.value.object.get("client").?.string;
             }
@@ -1914,27 +1925,20 @@ fn decompressPrefix(arena: Allocator, raw: []const u8) []const u8 {
     return out.written();
 }
 
-fn findSseEventData(stream: []const u8, wanted_event: []const u8) ?[]const u8 {
-    var cur_event: []const u8 = "message";
-    var cur_data: ?[]const u8 = null;
-    var lines = std.mem.splitScalar(u8, stream, '\n');
-    while (lines.next()) |raw_line| {
-        const text = std.mem.trimEnd(u8, raw_line, "\r");
-        if (text.len == 0) {
-            if (cur_data) |data| {
-                if (std.mem.eql(u8, cur_event, wanted_event)) return data;
-            }
-            cur_event = "message";
-            cur_data = null;
-            continue;
-        }
-        if (std.mem.startsWith(u8, text, "event:")) {
-            cur_event = std.mem.trim(u8, text["event:".len..], " \t");
-        } else if (std.mem.startsWith(u8, text, "data:")) {
-            cur_data = std.mem.trim(u8, text["data:".len..], " \t");
-        }
-    }
-    return null;
+test "web: acceptsGzipHeader and etagHeaderMatches handle edge cases" {
+    try testing.expect(acceptsGzipHeader("gzip, deflate, br"));
+    try testing.expect(acceptsGzipHeader("GZIP; q=0.5"));
+    try testing.expect(acceptsGzipHeader("gzip; quality=0"));
+    try testing.expect(!acceptsGzipHeader("gzip;q=0"));
+    try testing.expect(!acceptsGzipHeader("gzip;q=nan"));
+    try testing.expect(!acceptsGzipHeader("gzip;q=abc"));
+    try testing.expect(!acceptsGzipHeader("deflate, br"));
+
+    try testing.expect(etagHeaderMatches("\"abc\"", "\"abc\""));
+    try testing.expect(etagHeaderMatches("W/\"abc\"", "\"abc\""));
+    try testing.expect(etagHeaderMatches("\"x\", \"abc\"", "\"abc\""));
+    try testing.expect(etagHeaderMatches("*", "\"abc\""));
+    try testing.expect(!etagHeaderMatches("\"def\"", "\"abc\""));
 }
 
 fn findHeader(headers: []const u8, name: []const u8) ?[]const u8 {

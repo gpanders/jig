@@ -99,6 +99,6 @@ A build with `-Dtrace` also emits signposts: a span for each frame, request, too
 
 To profile jig startup, record all processes with `--all-processes` instead of `--attach` and start jig while the recording runs. Set `JIG_PIDS` to the target process IDs shown by `profile.py samples` to exclude other jig processes.
 
-To profile the core at startup, run `scripts/instruments.sh [session-id]`. It launches the core under the recorder with a fifo that carries an attach, a subscribe and a stop request, then prints the spans and the busiest functions. Run it from the project the session belongs to, or pass `--cwd`.
+To profile the core at startup, run `scripts/instruments.sh [session-id]`. It launches the core under the recorder with a fifo carrying `attach`, `subscribe`, `replay`, and `stop` requests, then prints the spans and the busiest functions. Run it from the project the session belongs to, or pass `--cwd`.
 
 To compare two builds, run each on the same workload and compare total samples. CPU frequency scales with load, so a faster build can make spans of unchanged code take longer.

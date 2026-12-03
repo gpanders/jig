@@ -388,14 +388,14 @@ pub const Response = struct {
 
 /// Parameters for `replay`.
 pub const ReplayRequest = struct {
-    /// Agent id to replay. Empty names the root agent.
+    /// Agent id to replay (`<session id>/<n>`, or `<session id>` for the root).
     agent: []const u8 = "",
-    /// Exclusive upper-bound record index in the agent's journal path.
-    /// Null replays through the latest record plus any active run.
+    /// Cursor from an earlier `replay_end` to fetch the preceding page.
+    /// Null replays through the latest history and any active run.
     before: ?u64 = null,
-    /// Maximum number of display records to return, extended back to the
+    /// Target number of history records to replay, extended back to an
     /// enclosing turn boundary so tool results stay paired with their calls.
-    /// Null replays from the start of the session.
+    /// Null replays from the agent's first record.
     limit: ?u32 = null,
 };
 
@@ -407,8 +407,8 @@ pub const ReplayStart = struct {
 
 /// Payload of `replay_end`.
 pub const ReplayEnd = struct {
-    /// Pass as `before` to fetch the preceding page, or null when the replay
-    /// reached the beginning of the history.
+    /// Pass as `before` to fetch the preceding page, or null when no earlier
+    /// history remains.
     cursor: ?u64 = null,
 };
 
@@ -462,10 +462,10 @@ pub const Delivery = struct {
 
 pub const Message = union(enum) {
     response: Response,
-    /// Begins the replay of an agent's transcript: the earlier conversation
-    /// and (when `prepend` is false) any active run. Sent after the response
-    /// to `replay` and after a resync. When `prepend` is false, the replay
-    /// replaces any transcript items the client received earlier.
+    /// Begins replaying an agent's transcript: earlier conversation and, when
+    /// `prepend` is false, any active run. Sent after the response to `replay`
+    /// and after a resync. When `prepend` is false, the replay replaces any
+    /// earlier transcript items.
     replay_start: ReplayStart,
     replay_end: ReplayEnd,
     /// The core stopped sending the transcript of the agent with this id,
@@ -546,8 +546,8 @@ pub const Message = union(enum) {
     /// Token usage from a completed provider request (including failed or
     /// interrupted requests).
     usage: UsageReport,
-    /// The actions that the subscribed agent can run now, which take the
-    /// place of the ones before. Sent before a replay and when they change.
+    /// Actions the subscribed agent can run now, replacing earlier ones.
+    /// Sent on `subscribe`, on `resync`, and when they change.
     actions: []const Available,
     /// A semantic dialog opens and requests one reply from the user. Sent
     /// to each subscriber, and again for each open dialog when a client
@@ -585,8 +585,8 @@ pub const Message = union(enum) {
     /// Values that extensions published, by name, which take the place of
     /// the ones before. A null value removes one. Values not named stay.
     vars: Json,
-    /// The subscribed agent's status. Sent when it changes and before a
-    /// replay. A run starts before its `prompt_start`.
+    /// The subscribed agent's status. Sent on `subscribe`, on `resync`, and
+    /// when it changes. A run starts before its `prompt_start`.
     status: Status,
     /// The first prompt in the subscribed agent's queue started running.
     /// `time` is when the session recorded it, in Unix milliseconds.
@@ -632,7 +632,9 @@ pub const Request = struct {
         /// `options` holds the UI's default options, modified by
         /// `ui_attach` hooks. `actions` lists UI-handled actions and their
         /// default keys, bound as `name:action`. `accept` lists MIME types
-        /// the UI understands in tool bodies (`text/plain` is always included).
+        /// the UI understands in tool bodies, in preference order. Each part
+        /// keeps the first matching entry, or `text/plain` if none matches
+        /// (images also keep `text/plain` alt text).
         /// The request owns its strings and slices.
         attach: struct {
             version: u32 = version,
@@ -645,20 +647,20 @@ pub const Request = struct {
         /// When the sender is attached, the response is the last message
         /// the core sends to it.
         detach,
-        /// Subscribes the sender to live events for the agent with this id:
-        /// its status, actions, and future transcript messages. Does not replay
-        /// past history (use `replay` for that). A client with a subscription
-        /// is a subscriber and receives session-wide messages once. An agent's
-        /// id is `<session id>/<n>`, or the session id alone for the root.
+        /// Subscribes the sender to live events for a live agent: its status,
+        /// actions, and future transcript messages. Does not replay past history
+        /// (use `replay` for that). A client with a subscription is a subscriber
+        /// and receives session-wide messages once. An agent's id is
+        /// `<session id>/<n>`, or `<session id>` alone for the root.
         subscribe: []const u8,
         /// The core stops sending the transcript of the agent with this id.
         /// The sender's other subscriptions stay.
         unsubscribe: []const u8,
-        /// Replays past transcript messages of an agent (live or ended), framed
-        /// by `replay_start` and `replay_end`. When `before` and `limit` are
-        /// omitted, replays the full transcript plus any active run. Send
-        /// `subscribe` before `replay` so no live events are missed between the
-        /// snapshot and the subscription.
+        /// Replays a live or ended agent's past transcript messages, framed by
+        /// `replay_start` and `replay_end`. When `before` is null, replays the
+        /// latest history (all of it if `limit` is null) and any active run. Send
+        /// `subscribe` before `replay` so the client misses no live events
+        /// between the snapshot and the subscription.
         replay: ReplayRequest,
         /// The user submitted a prompt to the agent with this id. A
         /// child agent that ended runs again with its history, and its reply

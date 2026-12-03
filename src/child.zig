@@ -201,8 +201,9 @@ pub const Child = struct {
         return .fromNanoseconds(self.patience_ns.load(.acquire));
     }
 
-    fn setPatience(self: *Child, d: Io.Duration) void {
-        self.patience_ns.store(@intCast(d.nanoseconds), .release);
+    fn setPatience(self: *Child, duration: Io.Duration) void {
+        std.debug.assert(duration.nanoseconds >= 0);
+        self.patience_ns.store(@intCast(duration.nanoseconds), .release);
     }
 
     /// Ends the input of the core, waits until the core ended and frees the
@@ -471,8 +472,8 @@ fn promptFor(messages: *Messages, text: []const u8) !@FieldType(Request.Method, 
     return .{ .agent = agent, .text = try testing.allocator.dupe(u8, text) };
 }
 
-/// Waits for the attach response, then subscribes to the session's root
-/// agent with an id outside the sequence of the other requests.
+/// Waits for the attach response, subscribes to and replays the root agent
+/// with ids outside the normal request sequence, and waits for `replay_end`.
 fn subscribeRoot(core: protocol.Sink(Request, .blocking), messages: *Messages) !void {
     const id = try rootId(messages);
     const ends = messages.count(.replay_end);

@@ -137,19 +137,17 @@ pub const Transcript = struct {
 
     /// Removes every item.
     pub fn clear(self: *Transcript) void {
-        for (self.items.items) |item| item.deinit(self.gpa);
-        self.items.clearRetainingCapacity();
-        for (self.held.items) |item| item.deinit(self.gpa);
-        self.held.clearRetainingCapacity();
-        self.images.clear(self.gpa);
-        self.running = false;
-        self.generation +%= 1;
+        self.clearWith(.all);
     }
 
     pub fn clearKeepNotices(self: *Transcript) void {
+        self.clearWith(.keep_notices);
+    }
+
+    fn clearWith(self: *Transcript, mode: enum { all, keep_notices }) void {
         var kept: usize = 0;
         for (self.items.items) |item| {
-            if (item == .notice) {
+            if (mode == .keep_notices and item == .notice) {
                 self.items.items[kept] = item;
                 kept += 1;
             } else {
@@ -158,7 +156,7 @@ pub const Transcript = struct {
         }
         self.items.shrinkRetainingCapacity(kept);
         for (self.held.items) |item| {
-            if (item == .notice) {
+            if (mode == .keep_notices and item == .notice) {
                 self.items.append(self.gpa, item) catch item.deinit(self.gpa);
             } else {
                 item.deinit(self.gpa);

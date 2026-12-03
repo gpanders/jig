@@ -2729,8 +2729,8 @@ const Harness = struct {
         self.log.clearAgents();
     }
 
-    /// Subscribes `sink` to the live events and replays the transcript of the
-    /// root agent, with ids outside the sequence of the other requests.
+    /// Subscribes `sink` to the root agent's live events and replays its
+    /// transcript, using ids outside the normal request sequence.
     fn subscribeFrom(self: *Harness, sink: DeliverySink) !void {
         const conn = try self.link(sink);
         const sub: Request = .{
@@ -9414,7 +9414,7 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     try harness.log.waitFor(.job_output, 1);
     try harness.log.waitForRunEnds(1);
 
-    // A UI attaching mid-job sees the running job in Attached.jobs and its output tail on subscribe.
+    // A UI attaching mid-job sees the running job in Attached.jobs and its output tail on replay.
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
     try second.waitFor(.response, 1);
     const attached = second.events.items[0].response.outcome.result.attach;

@@ -1322,15 +1322,7 @@ pub const Tui = struct {
                         return false;
                     },
                     .replay_start => |rs| {
-                        if (!rs.prepend) {
-                            self.view.last = null;
-                            self.view.memo.reset();
-                            self.view.unselect();
-                            self.view.unseen_below = false;
-                            self.transcript.clearKeepNotices();
-                            for (self.queued.items) |prompt| self.gpa.free(prompt);
-                            self.queued.clearRetainingCapacity();
-                        }
+                        if (!rs.prepend) self.resetTranscript(.keep_notices);
                         self.cancelPendingKeys();
                         self.replaying = true;
                         self.transcript.running = self.core_status.run != null;
@@ -1665,17 +1657,24 @@ pub const Tui = struct {
         self.attached = true;
     }
 
-    /// Clears what the replay of a subscription shows again.
+    /// Clears transcript, usage, and queue state before a fresh attach or resync.
     fn clearTranscript(self: *Tui) void {
+        self.resetTranscript(.all);
+        if (self.usage) |old| {
+            old.deinit(self.gpa);
+            self.usage = null;
+        }
+    }
+
+    fn resetTranscript(self: *Tui, mode: enum { all, keep_notices }) void {
         // The memo and the last frame point into the items.
         self.view.last = null;
         self.view.memo.reset();
         self.view.unselect();
         self.view.unseen_below = false;
-        self.transcript.clear();
-        if (self.usage) |old| {
-            old.deinit(self.gpa);
-            self.usage = null;
+        switch (mode) {
+            .all => self.transcript.clear(),
+            .keep_notices => self.transcript.clearKeepNotices(),
         }
         for (self.queued.items) |prompt| self.gpa.free(prompt);
         self.queued.clearRetainingCapacity();
@@ -1715,7 +1714,7 @@ pub const Tui = struct {
         try self.showChrome();
     }
 
-    /// Subscribes to live events and replays the transcript of the session's root agent.
+    /// Subscribes to live events and replays the root agent's transcript.
     fn subscribe(self: *Tui) !void {
         const session = self.session orelse return;
         const sub: protocol.Request.Method = .{ .subscribe = try self.gpa.dupe(u8, session.id) };

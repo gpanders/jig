@@ -461,38 +461,18 @@ pub fn deinitBody(gpa: std.mem.Allocator, body: Body) void {
     deep.deinit(gpa, body);
 }
 
-fn matchesPattern(pattern: []const u8, mime: []const u8) bool {
-    if (std.mem.eql(u8, pattern, mime)) return true;
-    if (std.mem.endsWith(u8, pattern, "/*")) {
-        const prefix = pattern[0 .. pattern.len - 1];
-        return std.mem.startsWith(u8, mime, prefix);
-    }
-    return false;
-}
-
-/// Returns whether `accept` permits `mime`. `text/plain` is always accepted.
-/// Patterns ending in `/*` match any subtype with the same type prefix.
-pub fn accepts(accept: []const []const u8, mime: []const u8) bool {
-    if (std.mem.eql(u8, mime, mime_plain)) return true;
+fn bestEntry(entries: []const Bundle.Entry, accept: []const []const u8) ?*const Bundle.Entry {
     for (accept) |pattern| {
-        if (matchesPattern(pattern, mime)) return true;
-    }
-    return false;
-}
-
-fn bestEntry(entries: []const Bundle.Entry, accept: []const []const u8) ?Bundle.Entry {
-    for (accept) |pattern| {
-        for (entries) |entry| {
+        const wildcard = std.mem.endsWith(u8, pattern, "/*");
+        const prefix = if (wildcard) pattern[0 .. pattern.len - 1] else "";
+        for (entries) |*entry| {
             if (std.mem.eql(u8, entry.mime, mime_plain)) continue;
-            if (matchesPattern(pattern, entry.mime)) return entry;
+            const matched = if (wildcard)
+                std.mem.startsWith(u8, entry.mime, prefix)
+            else
+                std.mem.eql(u8, pattern, entry.mime);
+            if (matched) return entry;
         }
-    }
-    return null;
-}
-
-fn plainEntry(entries: []const Bundle.Entry) ?Bundle.Entry {
-    for (entries) |entry| {
-        if (std.mem.eql(u8, entry.mime, mime_plain)) return entry;
     }
     return null;
 }
@@ -511,14 +491,13 @@ pub fn filterBody(
         for (parts.items) |part| part.deinit(gpa);
         parts.deinit(gpa);
     }
-    for (body) |part| {
+    for (body) |*part| {
         const chosen = bestEntry(part.bundle.entries, accept);
-        const fallback = plainEntry(part.bundle.entries);
-        const keep_plain = if (chosen) |c|
-            std.mem.startsWith(u8, c.mime, "image/") and fallback != null
+        const plain_val: ?Bundle.Value = if (chosen == null or std.mem.startsWith(u8, chosen.?.mime, "image/"))
+            part.bundle.get(mime_plain)
         else
-            fallback != null;
-        const count: usize = @as(usize, @intFromBool(chosen != null)) + @as(usize, @intFromBool(keep_plain));
+            null;
+        const count: usize = @as(usize, @intFromBool(chosen != null)) + @as(usize, @intFromBool(plain_val != null));
         if (count == 0) continue;
 
         const owned_entries = try gpa.alloc(Bundle.Entry, count);
@@ -531,8 +510,9 @@ pub fn filterBody(
             owned_entries[built] = try c.dupe(gpa);
             built += 1;
         }
-        if (keep_plain) {
-            owned_entries[built] = try fallback.?.dupe(gpa);
+        if (plain_val) |v| {
+            const plain_entry: Bundle.Entry = .{ .mime = mime_plain, .value = v };
+            owned_entries[built] = try plain_entry.dupe(gpa);
             built += 1;
         }
         const title = if (part.title) |t| try gpa.dupe(u8, t) else null;

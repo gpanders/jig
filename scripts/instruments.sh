@@ -3,9 +3,9 @@
 #
 #   scripts/instruments.sh [session-id] [options]
 #
-# The core runs as jig serve --stdio and receives an attach, a subscribe and a stop
-# request on its standard input, so the trace covers startup, opening the
-# session and the replay, and ends when the core exits. Without a session id
+# The core runs as jig serve --stdio and receives attach, subscribe, replay,
+# and stop requests on standard input, so the trace covers startup, opening
+# the session, and replay, ending when the core exits. Without a session id,
 # the core starts without a session file.
 #
 # Spans need a build with -Dtrace. Samples need only symbols:
@@ -80,9 +80,10 @@ mkfifo "$fifo"
 printf '{"id":1,"method":"attach","params":{"version":1,"name":"instruments"}}\n' > "$requests"
 if [ -n "$session" ]; then
     printf '{"id":2,"method":"subscribe","params":"%s"}\n' "$session" >> "$requests"
+    printf '{"id":3,"method":"replay","params":{"agent":"%s"}}\n' "$session" >> "$requests"
 fi
 # The core ends on `stop`, so the recording ends with it and not at the limit.
-printf '{"id":3,"method":"stop"}\n' >> "$requests"
+printf '{"id":4,"method":"stop"}\n' >> "$requests"
 (cat "$requests" > "$fifo") &
 writer=$!
 

@@ -72,9 +72,9 @@ Clients interact with a core through `attach`, `subscribe`, and `replay`:
 
 - `attach` registers an interactive UI. Its response holds the session state. An attached UI can answer dialogs, run actions, and restart or stop the core.
 - `subscribe` streams an agent's live events (status, actions, and future transcript messages). A client can subscribe to several agents. Each message of a transcript names its agent. A client with any subscription also gets the session's events, such as notices, dialogs, and agent changes, once each.
-- `replay` sends an agent's past transcript framed by `replay_start` and `replay_end` (and works for ended child agents too). Passing `limit` replays only the latest window and returns a `cursor` in `replay_end`. Passing `before: cursor` fetches the preceding page with `prepend: true`.
+- `replay` sends a live or ended agent's past transcript framed by `replay_start` and `replay_end`, plus any active run state when `before` is omitted. Passing `limit` replays the latest window and sets `cursor` in `replay_end` when earlier history remains. Passing that cursor as `before` fetches the preceding page with `prepend: true` in `replay_start`.
 
-A UI can pipeline `attach`, `subscribe`, and `replay` together in that order. Send `subscribe` before `replay` so no live events are missed between the snapshot and the subscription. A non-prepend `replay_start` replaces any transcript items received before it. A client that only watches subscribes (and optionally replays) without attaching.
+A UI can pipeline `attach`, `subscribe`, and `replay` in that order. Send `subscribe` before `replay` so the client misses no live events between the snapshot and the subscription. A `replay_start` with `prepend: false` replaces any earlier transcript items. A watch-only client subscribes (and optionally replays) without attaching.
 
 Core lifetime depends on how the core started:
 

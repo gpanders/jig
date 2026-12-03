@@ -118,32 +118,32 @@ pub const Client = struct {
         closed,
     };
 
+    fn popLocked(self: *Client) ?Event {
+        std.debug.assert(self.queue_head <= self.queue.items.len);
+        if (self.queue_head < self.queue.items.len) {
+            const ev = self.queue.items[self.queue_head];
+            self.queue_head += 1;
+            self.queue_room.set(self.io);
+            if (self.queue_head == self.queue.items.len) {
+                self.queue.clearRetainingCapacity();
+                self.queue_head = 0;
+            }
+            return ev;
+        }
+        return null;
+    }
+
     pub fn tryPop(self: *Client) ?Event {
         self.queue_lock.lockUncancelable(self.io);
         defer self.queue_lock.unlock(self.io);
-        if (self.queue_head >= self.queue.items.len) return null;
-        const ev = self.queue.items[self.queue_head];
-        self.queue_head += 1;
-        self.queue_room.set(self.io);
-        if (self.queue_head == self.queue.items.len) {
-            self.queue.clearRetainingCapacity();
-            self.queue_head = 0;
-        }
-        return ev;
+        return self.popLocked();
     }
 
     pub fn popTimeout(self: *Client, timeout_ms: u64) PopResult {
         const deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, @intCast(timeout_ms));
         while (true) {
             self.queue_lock.lockUncancelable(self.io);
-            if (self.queue_head < self.queue.items.len) {
-                const ev = self.queue.items[self.queue_head];
-                self.queue_head += 1;
-                self.queue_room.set(self.io);
-                if (self.queue_head == self.queue.items.len) {
-                    self.queue.clearRetainingCapacity();
-                    self.queue_head = 0;
-                }
+            if (self.popLocked()) |ev| {
                 self.queue_lock.unlock(self.io);
                 return .{ .event = ev };
             }
