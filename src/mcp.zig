@@ -217,7 +217,7 @@ pub const Servers = struct {
     fn anyConnecting(self: *Servers) bool {
         self.lock.lockUncancelable(self.io);
         defer self.lock.unlock(self.io);
-        for (self.connections) |connection| {
+        for (self.connections) |*connection| {
             if (connection.state == .connecting) return true;
         }
         return false;
@@ -881,7 +881,7 @@ const Connection = struct {
         owner.lock.lockUncancelable(owner.io);
         defer owner.lock.unlock(owner.io);
         self.state = state;
-        for (owner.connections) |connection| {
+        for (owner.connections) |*connection| {
             if (connection.state == .connecting) return;
         }
         owner.settled.set(owner.io);
