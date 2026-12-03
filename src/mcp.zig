@@ -1175,13 +1175,12 @@ const Connection = struct {
         abort: ?*Latch,
         diagnostics: *Diagnostics,
     ) !std.json.Value {
-        if (self.stdio != null) try self.ensureStdioRunning(abort, diagnostics);
+        if (self.stdio) |*st| try self.ensureStdioRunning(st, abort, diagnostics);
         var challenge: ?oauth.Challenge = null;
         return self.rpcInner(arena, method, params, abort, diagnostics, true, arena, &challenge);
     }
 
-    fn ensureStdioRunning(self: *Connection, abort: ?*Latch, diagnostics: *Diagnostics) !void {
-        const st = &(self.stdio orelse return);
+    fn ensureStdioRunning(self: *Connection, st: *StdioClient, abort: ?*Latch, diagnostics: *Diagnostics) !void {
         const io = self.owner.io;
         {
             st.state_lock.lockUncancelable(io);
