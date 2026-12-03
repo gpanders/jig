@@ -6926,6 +6926,51 @@ test "a cd out of the writable directories asks, and an allow for the session as
     try testing.expect(std.mem.find(u8, resultText(last, "call-5"), "/other") != null);
 }
 
+test "cd through a symlink pointing outside the working directory asks the user" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "other");
+    const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
+    const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
+    try tmp.dir.symLink(io, other, "work/link", .{ .is_directory = true });
+
+    var problems: std.ArrayList([]const u8) = .empty;
+    const spec: sandbox.Spec = .{ .write = .{ .allow = &.{"."} } };
+    const work_limits: Sandbox = .{
+        .cwd = work,
+        .policy = try sandbox.build(arena, io, &.{spec}, .{ .cwd = work }, &problems),
+    };
+    const registry = try Registry.builtin(arena);
+
+    var options = testOptions(&.{});
+    options.cwd = work;
+    options.registry = &registry;
+    options.sandbox = &work_limits;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .calls = &.{toolCall("call-1", "cd", "{\"path\":\"link\"}")}, .finish = .tool_calls },
+        .{ .text = &.{"done"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.submit("go");
+    try harness.log.waitFor(.dialog_open, 1);
+    const reply: dialogs.Reply = .{ .id = lastDialog(&harness.log), .answer = pick(2) };
+    try testing.expectEqual(.ok, try harness.roundTrip(try replying(reply)));
+    try harness.log.waitForRunEnds(1);
+    try testing.expectEqual(1, harness.log.count(.dialog_open));
+    const last = harness.script.answered(1).?.messages;
+    try testing.expect(std.mem.endsWith(u8, resultText(last, "call-1"), "/other: the user did not allow it"));
+}
+
 test "a UI cd moves the root agent and changes the header of a session with no file yet" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();

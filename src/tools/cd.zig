@@ -35,9 +35,14 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
         if (ctx.detail) |slot| slot.* = "cd is not available here";
         return error.Unavailable;
     };
-    const path = try ctx.resolve(arena, args.path.value);
-    const dir = std.Io.Dir.cwd().openDir(ctx.io, path, .{}) catch |err| return tools.pathError(ctx, arena, path, err);
-    dir.close(ctx.io);
+    const resolved = try ctx.resolve(arena, args.path.value);
+    const dir = std.Io.Dir.cwd().openDir(ctx.io, resolved, .{}) catch |err| {
+        return tools.pathError(ctx, arena, resolved, err);
+    };
+    defer dir.close(ctx.io);
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_len = dir.realPath(ctx.io, &real_buf) catch |err| return tools.pathError(ctx, arena, resolved, err);
+    const path = try arena.dupe(u8, real_buf[0..real_len]);
     cd.change(cd.ctx, path) catch |err| {
         if (err != error.NotAllowed) return tools.pathError(ctx, arena, path, err);
         if (ctx.detail) |slot| slot.* = try arena.print("{s}: the user did not allow it", .{path});

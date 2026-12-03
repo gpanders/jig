@@ -1228,13 +1228,21 @@ fn callContext(
 
 fn changeDir(ctx: *anyopaque, cwd: []const u8) anyerror!void {
     const self: *Session = @ptrCast(@alignCast(ctx));
-    if (!try self.mayEnter(cwd)) return error.NotAllowed;
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real = realPathOf(self.core.io, cwd, &real_buf) catch cwd;
+    if (!try self.mayEnter(real)) return error.NotAllowed;
     const old = self.place.cwd;
-    try self.moveTo(cwd);
+    try self.moveTo(real);
     if (self.isRoot()) self.core.events.putUncancelable(self.core.io, .root_moved) catch unreachable;
     const core = self.core;
     const change: DirectoryChange = .{ .old = old, .new = self.place.cwd };
     core.registry.changeDirectory(self.metadata(), change, &self.abort, core.notifier());
+}
+
+fn realPathOf(io: std.Io, path: []const u8, buf: *[std.fs.max_path_bytes]u8) ![]const u8 {
+    const dir = try std.Io.Dir.cwd().openDir(io, path, .{});
+    defer dir.close(io);
+    return buf[0..try dir.realPath(io, buf)];
 }
 
 /// Puts the session in `cwd`, its last directory in the journal that it
@@ -1304,7 +1312,9 @@ pub fn moveTo(self: *Session, cwd: []const u8) !void {
 /// outside its working directory, asks the user.
 fn mayEnter(self: *Session, cwd: []const u8) !bool {
     const limits = self.place.sandbox orelse return true;
-    if (Core.within(cwd, self.place.cwd)) return true;
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const here = realPathOf(self.core.io, self.place.cwd, &cwd_buf) catch self.place.cwd;
+    if (Core.within(cwd, here)) return true;
     var scratch: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer scratch.deinit();
     const arena = scratch.allocator();
