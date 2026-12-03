@@ -644,8 +644,16 @@ fn waitForStop(io: std.Io, abort: ?*const Latch, timeout: std.Io.Timeout) Stop {
     return if (@constCast(given).wait(io, timeout)) .aborted else .timed_out;
 }
 
+const drain_ms = 50;
+
 fn graceful(io: std.Io) void {
     io.sleep(.fromSeconds(grace_seconds), .awake) catch |err| switch (err) {
+        error.Canceled => {},
+    };
+}
+
+fn drainGrace(io: std.Io) void {
+    io.sleep(.fromMilliseconds(drain_ms), .awake) catch |err| switch (err) {
         error.Canceled => {},
     };
 }
@@ -788,11 +796,14 @@ const CommandRun = struct {
         exited: std.process.Child.WaitError!std.process.Child.Term,
         stop: Stop,
         grace: void,
+        drain: void,
     };
 
     /// After a stop or a failed read, it stops reading, since the command's
-    /// child processes can keep the output open. A timeout sends SIGTERM to the
-    /// command's process group and SIGKILL after a grace period.
+    /// child processes can keep the output open. After the command exits,
+    /// pipes get a brief drain grace before remaining children are killed and
+    /// reading stops so the real exit result is kept. A timeout sends SIGTERM
+    /// to the command's process group and SIGKILL after a grace period.
     fn collect(
         self: *const CommandRun,
         io: std.Io,
@@ -803,7 +814,7 @@ const CommandRun = struct {
         collected: *Collected,
     ) void {
         const pid = child.id.?;
-        var done_buffer: [7]Done = undefined;
+        var done_buffer: [8]Done = undefined;
         var select: std.Io.Select(Done) = .init(io, &done_buffer);
         defer select.cancelDiscard();
         const timeout: std.Io.Timeout = .{ .duration = .{
@@ -866,7 +877,25 @@ const CommandRun = struct {
                         if (collected.exited == null) killGroup(pid);
                     };
                 },
-                .exited => |result| collected.exited = result,
+                .exited => |result| {
+                    collected.exited = result;
+                    if (reads < 2 and !collected.failed()) {
+                        select.concurrent(.drain, drainGrace, .{io}) catch {
+                            if (!killed) {
+                                killGroup(pid);
+                                killed = true;
+                            }
+                            break;
+                        };
+                    }
+                },
+                .drain => {
+                    if (!killed) {
+                        killGroup(pid);
+                        killed = true;
+                    }
+                    break;
+                },
                 .stop => |why| if (collected.stopped == null) {
                     collected.stopped = why;
                     if (collected.exited != null) continue;
@@ -1294,7 +1323,10 @@ test "exec passes stdin, cwd and env and ends its process group on timeout" {
         \\local gone =
         \\  "for i in 1 2 3 4 5 6 7 8 9 10; do kill -0 $(cat pid) 2>/dev/null || exit 0; sleep 0.05; done; exit 1"
         \\assert(jig.exec({ "/bin/sh", "-c", gone }).ok)
-        \\r = jig.exec({ "/bin/sh", "-c", "set -m; sleep 30 & echo $! > pid" }, { timeout = 0.1 })
+        \\r = jig.exec({ "/bin/sh", "-c", "echo hi; sleep 30 & echo $! > pid" }, { timeout = 0.2 })
+        \\assert(r.ok and not r.timed_out and r.code == 0 and r.stdout == "hi\n", tostring(r.timed_out))
+        \\assert(jig.exec({ "/bin/sh", "-c", gone }).ok)
+        \\r = jig.exec({ "/bin/sh", "-c", "set -m; sleep 30 & echo $! > pid; wait" }, { timeout = 0.1 })
         \\jig.exec({ "/bin/sh", "-c", "kill $(cat pid)" })
         \\assert(r.timed_out and not r.ok)
         \\r = jig.exec({ "/bin/sh", "-c", "trap '' TERM; printf a; sleep 30" }, { timeout = 0.1 })
