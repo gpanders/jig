@@ -55,6 +55,10 @@ stopping: bool = false,
 ending: bool = false,
 /// The worker tasks that the loop started (runs, jobs and UI attach).
 workers: Workers = .{},
+/// True while a UI `change_dir`'s `change_directory` hooks are running.
+changing_dir: bool = false,
+/// Separate latch for UI `change_dir` hooks so interrupting a run does not cut them.
+change_dir_abort: Latch = .{},
 /// The functions of actions that run.
 functions: u32 = 0,
 /// The replies that handlers of dialogs, other than those of the core, have
@@ -1106,7 +1110,17 @@ pub fn main(core: *Core, root: *Session) void {
             },
             .delivered => self.deliveries -= 1,
             .root_moved => self.sendSession(),
-            .worked => self.workers.ended(),
+            .worked => {
+                self.workers.ended();
+                self.changing_dir = false;
+                if (!self.stopping and !root_agent.manual_compact) {
+                    if (root_agent.queued.items.len > 0) {
+                        self.advanceAgent(&root_agent, .{ .prompted = @intCast(root_agent.queued.items.len) });
+                    } else {
+                        self.wakeHeld();
+                    }
+                }
+            },
             .prompted => |prompted| {
                 self.workers.ended();
                 if (prompted.failure) |failure| {
@@ -1810,7 +1824,9 @@ fn handleInterruptAgent(self: *Loop, agent_id: []const u8, cause: Core.Interrupt
         .prompt => |text| {
             if (self.stopping or self.selection().isNone()) return gpa.free(text);
             if (!self.enqueue(agent, text)) return gpa.free(text);
-            if (!agent.manual_compact) self.advanceAgent(agent, .{ .prompted = 1 });
+            if (!agent.manual_compact and !(agent.parent == null and self.changing_dir)) {
+                self.advanceAgent(agent, .{ .prompted = 1 });
+            }
             if (agent.queued.items.len > 0) _ = self.steer(agent);
         },
         .event => |event| {
@@ -2711,7 +2727,8 @@ fn wake(self: *Loop, pending: PendingEvent) void {
     if (self.stopping) return pending.deinit(gpa);
     const root = self.rootAgent();
     root.events.append(gpa, pending) catch return pending.deinit(gpa);
-    if (root.manual_compact or self.isRestarting() or self.restart_pending or self.selection().isNone()) return;
+    if (root.manual_compact or self.changing_dir or self.isRestarting() or self.restart_pending or
+        self.selection().isNone()) return;
     self.advanceAgent(root, .event_added);
 }
 
@@ -2721,7 +2738,8 @@ fn wake(self: *Loop, pending: PendingEvent) void {
 fn wakeHeld(self: *Loop) void {
     const root = self.rootAgent();
     if (root.events.items.len == 0 or root.isActive() or root.machine.waiting_for_user) return;
-    if (self.stopping or self.isRestarting() or self.restart_pending or self.selection().isNone()) return;
+    if (self.stopping or self.changing_dir or self.isRestarting() or self.restart_pending or
+        self.selection().isNone()) return;
     root.machine.events = @intCast(root.events.items.len - 1);
     self.advanceAgent(root, .event_added);
 }
@@ -3428,7 +3446,9 @@ fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: []const u8, interrupt
         return self.fail(reply, .refused);
     }
     self.answer(reply, .submit);
-    if (!agent.manual_compact) self.advanceAgent(agent, .{ .prompted = 1 });
+    if (!agent.manual_compact and !(agent.parent == null and self.changing_dir)) {
+        self.advanceAgent(agent, .{ .prompted = 1 });
+    }
     if (interrupt_now and agent.queued.items.len > 0) _ = self.steer(agent);
 }
 
@@ -3478,6 +3498,7 @@ fn stop(self: *Loop) void {
         agent.queued.clearRetainingCapacity();
     }
     self.cancelDialogs();
+    self.change_dir_abort.set(core.io);
     self.abortAll();
     if (core.caller) |caller| caller.stop(caller.ctx);
     {
@@ -3576,15 +3597,18 @@ fn changeDir(self: *Loop, reply: Reply, path: []const u8) void {
     self.answer(reply, .change_dir);
     if (!core.registry.hasChangeDirectory()) return;
     const change: DirectoryChange = .{ .old = old, .new = root.place.cwd };
-    self.workers.start(core.io, workChangeDirectory, .{ core, root, change }) catch {
+    self.change_dir_abort.reset();
+    self.changing_dir = true;
+    self.workers.start(core.io, workChangeDirectory, .{ core, root, change, &self.change_dir_abort }) catch {
+        self.changing_dir = false;
         self.sendNotice(.err, "cannot run the change_directory hooks");
     };
 }
 
 /// Runs the `change_directory` hooks for the root agent's move. Another `change_dir`
 /// cannot run until they end, so `change` stays valid.
-fn workChangeDirectory(core: *Core, root: *Session, change: DirectoryChange) void {
-    core.registry.changeDirectory(root.metadata(), change, &root.abort, core.notifier());
+fn workChangeDirectory(core: *Core, root: *Session, change: DirectoryChange, abort: *const Latch) void {
+    core.registry.changeDirectory(root.metadata(), change, abort, core.notifier());
     core.events.putUncancelable(core.io, .worked) catch unreachable;
 }
 

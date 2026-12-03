@@ -7135,6 +7135,77 @@ test "a cd runs the change_directory hooks with the old and new directory and th
     for (expected, moves.seen[0..moves.count]) |want, got| try testing.expectEqualStrings(want, got);
 }
 
+test "a UI cd finishes its change_directory hooks before the next run starts" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = testing.io;
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const base = buf[0..try tmp.dir.realPath(io, &buf)];
+    try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "other");
+    const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
+
+    const Order = struct {
+        const Self = @This();
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        cd_done: std.atomic.Value(bool) = .init(false),
+        cd_aborted: std.atomic.Value(bool) = .init(false),
+        saw_cd_done: std.atomic.Value(bool) = .init(false),
+
+        fn moved(
+            ctx: ?*anyopaque,
+            _: tools.Context.Metadata,
+            _: DirectoryChange,
+            abort: ?*const Latch,
+            _: *Diagnostics,
+        ) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            self.entered.set(testing.io);
+            try self.release.wait(testing.io);
+            if (abort) |latch| {
+                if (latch.isSet()) self.cd_aborted.store(true, .release);
+            }
+            self.cd_done.store(true, .release);
+        }
+
+        fn runStart(ctx: ?*anyopaque, _: tools.Context.Metadata, _: ?*const Latch, _: *Diagnostics) anyerror!void {
+            const self: *Self = @ptrCast(@alignCast(ctx.?));
+            self.saw_cd_done.store(self.cd_done.load(.acquire), .release);
+        }
+    };
+    var order: Order = .{};
+    defer order.release.set(io);
+
+    var registry = try Registry.builtin(arena);
+    registry.hooks = &.{.{
+        .name = "test",
+        .ctx = &order,
+        .change_directory = Order.moved,
+        .run_start = Order.runStart,
+    }};
+    var options = testOptions(&.{});
+    options.cwd = work;
+    options.registry = &registry;
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{.{ .text = &.{"done"} }}, options);
+    defer harness.deinit();
+
+    try testing.expectEqual(.ok, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, "../other") }));
+    try order.entered.wait(io);
+    try harness.submit("go");
+    // Interrupting while the prompt waits must not cut the change_directory hook.
+    _ = try harness.roundTrip(.{ .interrupt = try testing.allocator.dupe(u8, "") });
+    order.release.set(io);
+    try harness.log.waitForRunEnds(1);
+    try testing.expect(order.saw_cd_done.load(.acquire));
+    try testing.expect(!order.cd_aborted.load(.acquire));
+}
+
 test "the tools of an agent use the limits of its place" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
