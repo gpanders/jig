@@ -2411,10 +2411,31 @@ fn cannotReplay(self: *Loop, err: anyerror) void {
 fn replayFile(self: *Loop, agent: *const Node, before: ?u64, limit: ?u32) !?u64 {
     const span = trace.begin("session.replay");
     defer span.end();
-    const journal = if (agent.parent == null) self.core.root.journal else agent.journal;
-    const text = try (journal orelse return null).snapshot(self.core.gpa);
+    const journal = (if (agent.parent == null) self.core.root.journal else agent.journal) orelse return null;
+    if (journal.openFile()) |file| {
+        return try self.replayFromFile(file, before, limit);
+    }
+    const text = try journal.snapshot(self.core.gpa);
     defer self.core.gpa.free(text);
     return try self.replayText(text, before, limit);
+}
+
+fn replayFromFile(
+    self: *Loop,
+    file: std.Io.File,
+    before: ?u64,
+    limit: ?u32,
+) !?u64 {
+    const Sink = struct {
+        const Self = @This();
+
+        loop: *Loop,
+
+        pub fn send(sink: Self, message: protocol.Message) void {
+            sink.loop.send(message);
+        }
+    };
+    return try replay_records.fromFile(self.core.gpa, self.core.io, file, before, limit, Sink{ .loop = self });
 }
 
 fn replayText(
@@ -3629,30 +3650,27 @@ fn handleReplay(self: *Loop, reply: Reply, req: *const protocol.ReplayRequest) v
         self.replayTo(reply.to, agent, req.before, req.limit);
         return;
     }
-    const gpa = self.core.gpa;
-    var arena_state: std.heap.ArenaAllocator = .init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const text = self.endedAgentText(arena, req.agent) orelse return self.fail(reply, .unknown_agent);
+    const file = self.endedAgentFile(req.agent) orelse return self.fail(reply, .unknown_agent);
+    defer file.close(self.core.io);
     self.answer(reply, .replay);
     const before = self.clients.focus(reply.to, req.agent);
     defer self.clients.unfocus(before);
     self.send(.{ .replay_start = .{ .prepend = req.before != null } });
-    const cursor: ?u64 = self.replayText(text, req.before, req.limit) catch |err| blk: {
+    const cursor: ?u64 = self.replayFromFile(file, req.before, req.limit) catch |err| blk: {
         self.cannotReplay(err);
         break :blk null;
     };
     self.send(.{ .replay_end = .{ .cursor = cursor } });
 }
 
-/// The file of the agent `id` of this tree. Null when the tree has no
-/// such file.
-fn endedAgentText(self: *Loop, arena: Allocator, id: []const u8) ?[]const u8 {
+/// The open file of the ended child agent `id` of this tree. Null when none exists.
+fn endedAgentFile(self: *Loop, id: []const u8) ?std.Io.File {
     const core = self.core;
     const dir = core.session_dir orelse return null;
     const number = self.agentNumber(id) orelse return null;
-    const path = arena.print("{s}/agents/{d}.jsonl", .{ core.id, number }) catch return null;
-    return dir.readFileAlloc(self.core.io, path, arena, .limited(1 << 30)) catch null;
+    var path_buf: [Journal.id_len + 32]u8 = undefined;
+    const path = std.mem.print(&path_buf, "{s}/agents/{d}.jsonl", .{ core.id, number }) catch return null;
+    return dir.openFile(self.core.io, path, .{ .mode = .read_only }) catch null;
 }
 
 /// The number of the child agent `id` of this tree. Null when `id` names

@@ -487,6 +487,88 @@ pub const LineRef = struct {
     line: []const u8,
 };
 
+/// Lightweight file-offset metadata for one complete record line on disk.
+pub const FileLineRef = struct {
+    tag: std.meta.Tag(Record),
+    id: u32,
+    parent: ?u32,
+    offset: u64,
+    len: u32,
+};
+
+/// Active branch of a journal file stored as byte offsets without reading payloads.
+pub const FileIndex = struct {
+    branch: []const FileLineRef,
+};
+
+/// Scans an open journal file sequentially with a fixed read buffer into its
+/// active branch of record byte offsets. Drops an incomplete trailing line.
+pub fn readFileIndex(
+    gpa: Allocator,
+    arena: Allocator,
+    io: Io,
+    file: Io.File,
+) (ParseError || error{ReadFailed})!FileIndex {
+    var buffer: [65536]u8 = undefined;
+    var reader = file.reader(io, &buffer);
+    var line_scratch: Io.Writer.Allocating = .init(gpa);
+    defer line_scratch.deinit();
+    var fallback_arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer fallback_arena_state.deinit();
+
+    var nodes: std.ArrayList(FileLineRef) = .empty;
+    var has_header = false;
+    var linear = true;
+    var file_offset: u64 = 0;
+
+    while (true) {
+        const next = try readCompleteLine(&reader.interface, &line_scratch);
+        const line = switch (next) {
+            .line => |l| l,
+            .eof_clean, .eof_truncated => break,
+        };
+        const line_offset = file_offset;
+        file_offset += line.len + 1;
+
+        if (!has_header) {
+            defer _ = fallback_arena_state.reset(.retain_capacity);
+            const head = try parseLine(Header, fallback_arena_state.allocator(), line);
+            try checkHeader(head);
+            has_header = true;
+            continue;
+        }
+        const meta = scanPrefixMeta(line) orelse blk: {
+            defer _ = fallback_arena_state.reset(.retain_capacity);
+            break :blk try scanLineMeta(fallback_arena_state.allocator(), line);
+        };
+        if (meta.id != nodes.items.len) return error.Invalid;
+        if (meta.parent) |parent| if (parent >= meta.id) return error.Invalid;
+        if (meta.id == 0) {
+            if (meta.parent != null) linear = false;
+        } else if (meta.parent != meta.id - 1) {
+            linear = false;
+        }
+        const line_len = std.math.cast(u32, line.len) orelse return error.Invalid;
+        try nodes.append(arena, .{
+            .tag = meta.tag,
+            .id = meta.id,
+            .parent = meta.parent,
+            .offset = line_offset,
+            .len = line_len,
+        });
+    }
+    if (!has_header) return error.Invalid;
+    if (linear or nodes.items.len == 0) return .{ .branch = nodes.items };
+
+    var branch: std.ArrayList(FileLineRef) = .empty;
+    var next: ?u32 = @intCast(nodes.items.len - 1);
+    while (next) |index| : (next = nodes.items[index].parent) {
+        try branch.append(arena, nodes.items[index]);
+    }
+    std.mem.reverse(FileLineRef, branch.items);
+    return .{ .branch = branch.items };
+}
+
 /// Active branch of a journal file without full record parsing.
 pub const Index = struct {
     branch: []const LineRef,
@@ -1696,6 +1778,16 @@ pub fn snapshot(self: *Journal, gpa: Allocator) ![]u8 {
     var buffer: [4096]u8 = undefined;
     var reader = file.reader(self.io, &buffer);
     return reader.interface.allocRemaining(gpa, .limited(1 << 30));
+}
+
+/// The open backing file of this journal, or null for closed, in-memory, or pending journals.
+pub fn openFile(self: *Journal) ?Io.File {
+    self.lock.lockUncancelable(self.io);
+    defer self.lock.unlock(self.io);
+    return switch (self.storage) {
+        .open => |open_file| open_file.file,
+        else => null,
+    };
 }
 
 /// Whether a session file has been created on disk for this journal.
