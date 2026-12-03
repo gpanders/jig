@@ -505,6 +505,10 @@ pub const Tui = struct {
     wheel: ?Wheel = null,
     /// True when state changed since the last rendered frame.
     dirty: bool = true,
+    /// True when an interactive or non-streaming event should render without waiting for the 60fps window.
+    urgent_frame: bool = true,
+    /// Awake clock timestamp in nanoseconds when the last frame was rendered, or 0 before the first frame.
+    last_frame_ns: i96 = 0,
     /// True between the start and the end of a replay, which draws no frames.
     replaying: bool = false,
     /// Cursor for the next earlier replay page, or null when history start is loaded.
@@ -754,6 +758,7 @@ pub const Tui = struct {
     const replay_page_limit: u32 = 100;
     const replay_preload_items: u32 = 5;
     const replay_min_items: usize = 20;
+    const stream_frame_ns: i96 = 16 * std.time.ns_per_ms;
 
     pub fn deinit(self: *Tui) void {
         self.discardPrepend();
@@ -1014,6 +1019,13 @@ pub const Tui = struct {
             if (!self.needsFrame()) {
                 continue;
             }
+            const now_ns = std.Io.Clock.awake.now(self.io).nanoseconds;
+            if (self.frameDeferMs(now_ns)) |delay_ms| {
+                try self.timers.arm(vxfw.Tick.in(self.io, delay_ms, self.framePacerWidget()).tick);
+                continue;
+            }
+            self.last_frame_ns = now_ns;
+            self.urgent_frame = false;
 
             const frame = trace.begin("tui.frame");
             defer frame.end();
@@ -1223,6 +1235,38 @@ pub const Tui = struct {
         return self.dirty and !self.replaying;
     }
 
+    fn frameDeferMs(self: *const Tui, now_ns: i96) ?u32 {
+        if (self.urgent_frame or self.last_frame_ns == 0) return null;
+        const elapsed = now_ns - self.last_frame_ns;
+        if (elapsed < 0 or elapsed >= stream_frame_ns) return null;
+        const remaining = stream_frame_ns - elapsed;
+        return @intCast(@max(@divTrunc(remaining + std.time.ns_per_ms - 1, std.time.ns_per_ms), 1));
+    }
+
+    fn isStreamingDelta(event: Event) bool {
+        return switch (event) {
+            .core => |msg| switch (msg) {
+                .text_delta, .thinking_delta, .tool_output, .job_output => true,
+                else => false,
+            },
+            else => false,
+        };
+    }
+
+    fn framePacerWidget(self: *Tui) vxfw.Widget {
+        return .{ .userdata = self, .eventHandler = onFramePace, .drawFn = emptyFramePacerDraw };
+    }
+
+    fn onFramePace(ptr: *anyopaque, _: *vxfw.EventContext, _: vxfw.Event) anyerror!void {
+        const self: *Tui = @ptrCast(@alignCast(ptr));
+        self.urgent_frame = true;
+    }
+
+    fn emptyFramePacerDraw(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
+        const self: *Tui = @ptrCast(@alignCast(ptr));
+        return vxfw.Surface.empty(self.framePacerWidget());
+    }
+
     /// Applies one event. Returns false when the user quits or the core ended;
     /// `outcome` tells which. A resize needs the terminal from `open`.
     pub fn handle(self: *Tui, incoming: Event) !bool {
@@ -1231,13 +1275,17 @@ pub const Tui = struct {
         // paste_end. Collect it so the paste is one insert and never reaches the
         // key action table, where an Enter inside it would submit the prompt.
         if (try self.paste.handle(event, &self.editor, &self.dialogs)) {
-            if (!self.paste.active or self.showsPaste()) self.dirty = true;
+            if (!self.paste.active or self.showsPaste()) {
+                self.dirty = true;
+                self.urgent_frame = true;
+            }
             const rest = self.paste.rest orelse return true;
             self.paste.rest = null;
             event = .{ .key_press = keyOf(rest) };
         }
         if (event != .mouse and event != .focus_in and event != .focus_out) {
             self.dirty = true;
+            if (!isStreamingDelta(event)) self.urgent_frame = true;
         }
         switch (event) {
             .focus_in => {
@@ -1297,10 +1345,12 @@ pub const Tui = struct {
                     }
                     self.wheel = .{ .call = call, .at_ms = now };
                     self.dirty = true;
+                    self.urgent_frame = true;
                 },
                 else => {
                     try self.route(mouse);
                     try self.maybeLoadEarlier();
+                    if (self.dirty) self.urgent_frame = true;
                 },
             },
             .winsize => |size| try self.resize(size),
@@ -6058,6 +6108,39 @@ test "core ending during a prepend replay frees staged items cleanly" {
 
     try testing.expect(!try tui.handle(.{ .core_ended = try dupe("") }));
     try testing.expect(tui.needsFrame());
+}
+
+test "streaming deltas pace to 60fps while interactive and non-delta events draw immediately" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    // First frame draws immediately.
+    const t0: i64 = 1_000_000_000;
+    try harness.apply(.{ .text_delta = try dupe("hello") });
+    try testing.expectEqual(@as(?u32, null), tui.frameDeferMs(t0));
+    tui.last_frame_ns = t0;
+    tui.urgent_frame = false;
+
+    // Another streaming delta 5ms later defers by the remaining 11ms.
+    try harness.apply(.{ .text_delta = try dupe(" world") });
+    try testing.expectEqual(@as(?u32, 11), tui.frameDeferMs(t0 + 5 * std.time.ns_per_ms));
+
+    // Once 16ms have elapsed, the streaming frame draws immediately.
+    try testing.expectEqual(@as(?u32, null), tui.frameDeferMs(t0 + 16 * std.time.ns_per_ms));
+
+    // A non-streaming event (such as a keypress) forces an immediate frame even at +5ms.
+    try harness.key(vaxis.Key.down);
+    try testing.expectEqual(@as(?u32, null), tui.frameDeferMs(t0 + 5 * std.time.ns_per_ms));
+
+    // Tool result also forces an immediate frame.
+    tui.last_frame_ns = t0;
+    tui.urgent_frame = false;
+    try harness.apply(.{ .text_delta = try dupe("!") });
+    try testing.expectEqual(@as(?u32, 12), tui.frameDeferMs(t0 + 4 * std.time.ns_per_ms));
+    try harness.apply(.{ .notice = .{ .kind = .info, .text = try dupe("done") } });
+    try testing.expectEqual(@as(?u32, null), tui.frameDeferMs(t0 + 4 * std.time.ns_per_ms));
 }
 
 test "a resync replay takes the place of the transcript and shows each prompt" {
