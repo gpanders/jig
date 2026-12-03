@@ -41,12 +41,15 @@ pub fn build(b: *std.Build) void {
     const mbedtls_build = addMbedtls(b, target, optimize);
     const ts_build = addTreeSitter(b, target, optimize);
 
+    const web_ui = addWebUi(b);
+
     const build_options = b.addOptions();
     build_options.addOption(bool, "trace", trace);
     const build_options_mod = build_options.createModule();
     const lua_c_mod = lua_headers.createModule();
     for ([_]*std.Build.Module{ root_module, test_module }) |module| {
         wireModule(module, build_options_mod, lua_c_mod, lua_library, mbedtls_build, ts_build);
+        addWebUiImports(b, module, web_ui);
     }
 
     const exe = b.addExecutable(.{ .name = "jig", .root_module = root_module });
@@ -145,6 +148,7 @@ pub fn build(b: *std.Build) void {
     const bench_mbedtls = if (bench_optimize == optimize) mbedtls_build else addMbedtls(b, target, bench_optimize);
     const bench_ts = if (bench_optimize == optimize) ts_build else addTreeSitter(b, target, bench_optimize);
     wireModule(bench_module, build_options_mod, lua_c_mod, bench_lua, bench_mbedtls, bench_ts);
+    addWebUiImports(b, bench_module, web_ui);
     const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = bench_module });
     const run_bench = b.addRunArtifact(bench_exe);
     run_bench.setCwd(b.path("."));
@@ -153,6 +157,34 @@ pub fn build(b: *std.Build) void {
     }
     run_bench.addPassthruArgs();
     b.step("bench", "Run the benchmarks").dependOn(&run_bench.step);
+}
+
+/// The built web UI's files, which `web.zig` embeds as `web-ui/<name>`.
+const web_ui_files = [_][]const u8{
+    "index.html",
+    "app.js",
+    "vendor/highlight.min.js",
+    "vendor/zig.min.js",
+    "vendor/markdown-it.min.js",
+};
+
+/// Builds the web UI with Vite. Node.js must be on PATH.
+fn addWebUi(b: *std.Build) std.Build.LazyPath {
+    const run = b.addSystemCommand(&.{"node"});
+    run.addFileArg(b.path("src/web/build.mjs"));
+    const out = run.addOutputDirectoryArg2("web-ui", .{});
+    for ([_][]const u8{ "src/web/src", "src/web/public" }) |dir| addFileInputs(b, run, dir);
+    for ([_][]const u8{
+        "index.html",     "package.json",     "pnpm-lock.yaml",
+        "vite.config.js", "svelte.config.js", "tsconfig.json",
+    }) |file| run.addFileInput(b.path(b.pathJoin(&.{ "src/web", file })));
+    return out;
+}
+
+fn addWebUiImports(b: *std.Build, module: *std.Build.Module, web_ui: std.Build.LazyPath) void {
+    for (web_ui_files) |file| {
+        module.addAnonymousImport(b.fmt("web-ui/{s}", .{file}), .{ .root_source_file = web_ui.path(b, file) });
+    }
 }
 
 fn wireModule(

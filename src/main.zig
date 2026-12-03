@@ -3400,6 +3400,7 @@ test {
     _ = @import("session_list.zig");
     _ = @import("web.zig");
     _ = @import("web/Bridge.zig");
+    _ = @import("web/protocol_ts.zig");
     _ = @import("providers/http.zig");
     _ = @import("providers/fake.zig");
     _ = @import("testing.zig");

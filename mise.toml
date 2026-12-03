@@ -3,6 +3,10 @@ zig = "0.17"
 "github:baskingspot/bs" = "latest"
 "github:rockorager/ziglint" = "latest"
 zls = "0.17"
+node = "24"
+
+[env]
+COREPACK_ENABLE_DOWNLOAD_PROMPT = "0"
 
 [tasks]
 build = "bs build"
@@ -12,7 +16,23 @@ test-unit = "bs build test-unit"
 test-tsan = { run = "zig build test -Dtsan", env = { TSAN_OPTIONS = "suppressions={{config_root}}/.tsan-suppressions" } }
 # bs builds a debug-mode binary, which measures the wrong thing.
 bench = "zig build bench"
-lint = "ziglint"
+web-types = { run = "bs build test-unit -Dtest-filter='protocol types match'", env = { JIG_WRITE_PROTOCOL_TS = "1" } }
+
+[tasks.lint]
+depends = ["web-deps"]
+run = ["ziglint", "corepack pnpm --dir src/web run check"]
+
+[tasks.web-deps]
+dir = "src/web"
+run = "corepack pnpm install --frozen-lockfile"
+sources = ["pnpm-lock.yaml"]
+outputs = ["node_modules/.pnpm/lock.yaml"]
+
+# Serves the web UI with live reload. Start `jig web` first, or set JIG_WEB to its URL.
+[tasks.web-dev]
+depends = ["web-deps"]
+dir = "src/web"
+run = "corepack pnpm exec vite"
 
 [tasks.check]
 depends = ["test", "lint"]

@@ -60,19 +60,19 @@ fn embeddedAsset(
 const vendor_cache = "public, max-age=86400";
 
 const embedded_assets = std.StaticStringMap(EmbeddedAsset).initComptime(.{
-    .{ "/", embeddedAsset(@embedFile("web/index.html"), "text/html; charset=utf-8", "private, no-cache") },
-    .{ "/app.js", embeddedAsset(@embedFile("web/app.js"), "text/javascript; charset=utf-8", "private, no-cache") },
+    .{ "/", embeddedAsset(@embedFile("web-ui/index.html"), "text/html; charset=utf-8", "private, no-cache") },
+    .{ "/app.js", embeddedAsset(@embedFile("web-ui/app.js"), "text/javascript; charset=utf-8", "private, no-cache") },
     .{
         "/vendor/highlight.min.js",
-        embeddedAsset(@embedFile("web/vendor/highlight.min.js"), "text/javascript; charset=utf-8", vendor_cache),
+        embeddedAsset(@embedFile("web-ui/vendor/highlight.min.js"), "text/javascript; charset=utf-8", vendor_cache),
     },
     .{
         "/vendor/zig.min.js",
-        embeddedAsset(@embedFile("web/vendor/zig.min.js"), "text/javascript; charset=utf-8", vendor_cache),
+        embeddedAsset(@embedFile("web-ui/vendor/zig.min.js"), "text/javascript; charset=utf-8", vendor_cache),
     },
     .{
         "/vendor/markdown-it.min.js",
-        embeddedAsset(@embedFile("web/vendor/markdown-it.min.js"), "text/javascript; charset=utf-8", vendor_cache),
+        embeddedAsset(@embedFile("web-ui/vendor/markdown-it.min.js"), "text/javascript; charset=utf-8", vendor_cache),
     },
 });
 

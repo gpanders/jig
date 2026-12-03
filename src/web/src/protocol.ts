@@ -1,0 +1,176 @@
+// Generated from the Zig protocol types by src/web/protocol_ts.zig.
+// Run `mise run web-types` after changing them.
+
+export interface ReplayStart { prepend: boolean }
+
+export interface ReplayEnd { cursor: number | null }
+
+export interface Prompt { text: string; time: number }
+
+export interface Block { text: string; runs: Array<BlockRun> }
+
+export interface BlockRun { start: number; len: number; style?: Style }
+
+export interface Style { bold?: boolean; italic?: boolean; role?: Role; prefix?: boolean }
+
+export type Role = "normal" | "muted" | "accent" | "added" | "removed" | "warning" | "err" | "hint";
+
+export interface Part { title?: string | null; bundle?: Bundle }
+
+export type Bundle = Record<string, unknown>;
+
+export interface Available { name: string; label: string; description: string; source: AvailableSource }
+
+export type AvailableSource = "core" | "extension";
+
+export interface Notice { kind: NoticeKind; text: string }
+
+export type NoticeKind = "err" | "warning" | "info";
+
+export interface Compaction { tokens_before: number; tokens_after: number; elapsed_ms: number | null }
+
+export interface Selection { agent: string; model: string; level: Level | null }
+
+export type Level = "off" | "low" | "medium" | "high" | "max";
+
+export interface SessionChoice { name: string; levels: Array<Level>; cost: Cost | null }
+
+export interface Cost { input: number; output: number; cache_read: number; cache_write: number }
+
+export interface UsageReport { model: string; request: Usage; session: Record<string, Usage>; cost: Spent; costs: Record<string, number>; context_tokens: number; context_window: number }
+
+export interface Usage { input: number; output: number; cache_read: number; cache_write: number }
+
+export interface Spent { usd: number; unpriced: number }
+
+export interface Dialog { id: number; questions: Array<Question> }
+
+export interface Question { header: string; text: Block; options: Array<Option>; multiple: boolean; selected: Array<number> }
+
+export interface Option { label: string; detail: string; input: Input | null }
+
+export interface Input { value: string; placeholder: string }
+
+export interface Agent { id: string; parent: string; call: string; name: string; title: string }
+
+export interface Job { id: string; agent: string; call: string; tool: string; summary: string; started_ms: number; status: JobStatus | null; code: number | null; result: Array<Part>; ended_ms: number | null }
+
+export type JobStatus = "completed" | "failed" | "stopped" | "exited" | "signal";
+
+export interface Status { run: StatusRun | null; activity: Activity | null; blocked: StatusReason | null; retry: StatusRetry | null; failure: string | null }
+
+export interface StatusRun { started_ms: number }
+
+export interface Activity { text: string; progress: number | null }
+
+export type StatusReason = "permission" | "question" | "auth";
+
+export interface StatusRetry { attempt: number; max_attempts: number; next_attempt_ms: number | null; reason: string; compaction: boolean }
+
+export interface UiAction { name: string }
+
+export interface ReplayRequest { agent?: string; before?: number | null; limit?: number | null }
+
+export interface Reply { id: number; answer: Answer }
+
+export type Answer = { chosen: Array<Array<Choice>> } | { cancel: Record<string, never> };
+
+export interface Choice { index: number; text?: string | null }
+
+export interface SandboxRun { command: string; args?: Array<string>; cwd?: string; call?: number }
+
+export interface RestartRequest { force?: boolean }
+
+export interface Attached { session: Session; options: unknown; dialogs: Array<Dialog>; agents: Array<Agent>; jobs: Array<Job>; usage: UsageReport | null }
+
+export interface Session { id: string; model: string; level: Level | null; cwd: string; models: Array<SessionChoice>; vars: unknown }
+
+export interface Checked { verdict: CheckedVerdict; path: string; profile: string; reason: string; env: Array<string> }
+
+export type CheckedVerdict = "allow" | "deny";
+
+export interface RestartResult { pending: boolean; reason: string }
+
+export interface SessionInfo { id: string; cwd: string; title: string; preview: string; status: Status }
+
+export interface Notifications {
+  replay_start: ReplayStart;
+  replay_end: ReplayEnd;
+  subscription_end: string;
+  resync: null;
+  user_message: Prompt;
+  queued_prompt: string;
+  reply_start: { time: number };
+  text_delta: string;
+  thinking_delta: string;
+  stream_discard: { text: number; thinking: number };
+  tool_call: { id: string; parent: string | null; name: string; summary: Block; body: Array<Part> };
+  tool_start: { call_id: string; started_ms: number; actions: Array<Available> };
+  tool_output: { call_id: string; text: string };
+  tool_result: { call_id: string; is_error: boolean; summary: Block; body: Array<Part>; time: number; elapsed_ms: number | null };
+  notice: Notice;
+  compaction: Compaction;
+  event: { source: string; text: string; body: Array<Part> };
+  session: { id: string; cwd: string };
+  selection: Selection;
+  models: Array<SessionChoice>;
+  usage: UsageReport;
+  actions: Array<Available>;
+  dialog_open: Dialog;
+  dialog_close: number;
+  agent_start: Agent;
+  agent_update: Agent;
+  agent_end: string;
+  job_start: Job;
+  job_end: { id: string; status: JobStatus; code: number | null; result: Array<Part>; ended_ms: number };
+  job_remove: string;
+  job_output: { id: string; call: string; text: string };
+  vars: unknown;
+  status: Status;
+  prompt_start: Prompt;
+  prompts_returned: { count: number; text: string };
+  restart_pending: string;
+  restarting: null;
+}
+
+export interface Requests {
+  attach: { version?: number; name?: string; options?: unknown; actions?: Array<UiAction>; accept?: Array<string>; option_maps?: Array<string> };
+  detach: null;
+  subscribe: string;
+  unsubscribe: string;
+  replay: ReplayRequest;
+  submit: { agent: string; text: string; interrupt?: boolean };
+  interrupt: string;
+  set_model: { agent: string; model: string };
+  set_thinking: { agent: string; level: Level };
+  set_title: { agent: string; title: string };
+  run_action: { agent: string; name: string; args?: unknown };
+  stop_job: { id: string };
+  dialog_reply: Reply;
+  change_dir: string;
+  sandbox_run: SandboxRun;
+  restart: RestartRequest;
+  status: null;
+  stop: null;
+}
+
+export interface Results {
+  attach: Attached;
+  detach: null;
+  subscribe: null;
+  unsubscribe: null;
+  replay: null;
+  submit: null;
+  interrupt: null;
+  set_model: null;
+  set_thinking: null;
+  set_title: null;
+  run_action: null;
+  stop_job: null;
+  dialog_reply: null;
+  change_dir: null;
+  sandbox_run: Checked;
+  restart: RestartResult;
+  status: SessionInfo;
+  stop: null;
+}

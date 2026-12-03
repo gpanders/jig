@@ -37,6 +37,8 @@ mise run build
 mise run check
 ```
 
+The web UI in `src/web` is a Svelte and TypeScript app built with Vite. See [Changing the web UI](examples/web/README.md#changing-the-web-ui).
+
 ## Testing
 
 - Iterate with `mise run test-unit`. Optionally specify a test filter with `-Dtest-filter="<text>"`.

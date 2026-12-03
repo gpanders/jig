@@ -5,3 +5,4 @@ scratch/
 uucode_generate
 __pycache__/
 *.pyc
+src/web/node_modules/

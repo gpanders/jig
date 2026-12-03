@@ -23,7 +23,7 @@ jig web --attach unix:///path/to/sock --port 0
 - `--attach TARGET` attaches to a session ID (connecting to a live core or resuming it from disk) or a core socket (`unix://PATH`), and exits once that core stops.
 - `--jig PATH` sets the jig binary used when spawning cores. Defaults to the running `jig` executable.
 - `--token-file PATH` reads or generates the auth token in a private (`0600`) file so the URL stays stable across restarts. `JIG_WEB_TOKEN` also supplies a token.
-- `--assets-dir DIR` serves `index.html`, `app.js`, and `vendor/` from `DIR` instead of embedded assets for live frontend editing.
+- `--assets-dir DIR` serves `index.html`, `app.js`, and `vendor/` from `DIR` instead of the embedded files.
 
 To launch the web UI from a running Jig session's command palette, copy `examples/web/init.lua` into your configuration directory as `web.lua` and add `require("web")` to `init.lua`.
 
@@ -50,13 +50,21 @@ The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent
 - Reload from Settings or the command palette restarts the active core and reloads `jig web` in-place with the same port and token, then refreshes the page. Sending `SIGHUP` to `jig web` also reloads the proxy in-place and refreshes connected tabs.
 - Paste, drag-and-drop, or attach images from the composer. `/upload` saves each image to a private temporary directory and prepends its path to the prompt so the agent can inspect it with `read`.
 
+## Changing the web UI
+
+The web UI is a Svelte and TypeScript app in `src/web`. The build installs the packages with pnpm and runs Vite with Node.js. The `jig` binary embeds the result and does not need Node.js to run. mise installs Node.js. Node.js's corepack installs the pnpm version named in `src/web/package.json`.
+
+- `mise run web-dev` serves the UI at `http://localhost:5173` and reloads it on every change. It sends the other requests to `jig web` on port `7419`. Set `JIG_WEB` to use another address. Open the page with the token of `jig web`: `http://localhost:5173/?token=TOKEN`.
+- `mise run lint` type-checks the UI.
+- `src/web/src/protocol.ts` holds the protocol's TypeScript types. A test generates them from the Zig types. Run `mise run web-types` after a change to the protocol.
+
 ## Vendored libraries
 
-Markdown and syntax highlighting use local copies in `src/web/vendor/` embedded into the binary with no network requests at run time:
+Markdown and syntax highlighting use local copies in `src/web/public/vendor/` embedded into the binary with no network requests at run time:
 
-- `src/web/vendor/highlight.min.js` (`highlight.js` 11.11.1, BSD-3-Clause in `highlight.js.LICENSE`)
-- `src/web/vendor/zig.min.js` (`highlightjs-zig` 1.0.2, MIT in `zig.LICENSE`)
-- `src/web/vendor/markdown-it.min.js` (`markdown-it` 14.1.0, MIT in `markdown-it.LICENSE`)
+- `src/web/public/vendor/highlight.min.js` (`highlight.js` 11.11.1, BSD-3-Clause in `highlight.js.LICENSE`)
+- `src/web/public/vendor/zig.min.js` (`highlightjs-zig` 1.0.2, MIT in `zig.LICENSE`)
+- `src/web/public/vendor/markdown-it.min.js` (`markdown-it` 14.1.0, MIT in `markdown-it.LICENSE`)
 
 ## Test
 
