@@ -2729,15 +2729,24 @@ const Harness = struct {
         self.log.clearAgents();
     }
 
-    /// Subscribes `sink` to the transcript of the root agent, with an id
-    /// outside the sequence of the other requests.
+    /// Subscribes `sink` to the live events and replays the transcript of the
+    /// root agent, with ids outside the sequence of the other requests.
     fn subscribeFrom(self: *Harness, sink: DeliverySink) !void {
-        const message: Request = .{
-            .id = std.math.maxInt(protocol.RequestId),
+        const conn = try self.link(sink);
+        const sub: Request = .{
+            .id = std.math.maxInt(protocol.RequestId) - 1,
             .method = .{ .subscribe = try testing.allocator.dupe(u8, self.core.id) },
         };
-        if (!(try self.link(sink)).requests().send(message)) {
-            message.deinit(testing.allocator);
+        if (!conn.requests().send(sub)) {
+            sub.deinit(testing.allocator);
+            return error.Closed;
+        }
+        const rep: Request = .{
+            .id = std.math.maxInt(protocol.RequestId),
+            .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, self.core.id) } },
+        };
+        if (!conn.requests().send(rep)) {
+            rep.deinit(testing.allocator);
             return error.Closed;
         }
     }
@@ -3111,12 +3120,12 @@ test "a replay starts with the status and the actions and ends with the queue" {
     const start = for (events, 0..) |event, index| {
         if (event == .replay_start) break index;
     } else unreachable;
-    try testing.expect(events[start - 2].status.run != null);
-    try testing.expect(events[start - 1].actions.len > 0);
+    try testing.expect(events[start - 3].status.run != null);
+    try testing.expect(events[start - 2].actions.len > 0);
     try testing.expectEqual(1, second.count(.queued_prompt));
     try testing.expectEqualStrings("two", events[events.len - 2].queued_prompt);
     try harness.sendFrom(second.deliveries(), try harness.interruptRoot());
-    try second.waitFor(.response, 2);
+    try second.waitFor(.response, 4);
 }
 
 test "attach answers with the model and the working directory" {
@@ -3891,17 +3900,17 @@ test "an attach that asks for a replay gets the conversation of the session agai
     try second.waitFor(.replay_end, 1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,    .response,       .replay_start, .user_message,
-        .reply_start, .thinking_delta, .tool_call,    .tool_result,
-        .reply_start, .text_delta,     .replay_end,
+        .response,    .response,       .response,  .replay_start, .user_message,
+        .reply_start, .thinking_delta, .tool_call, .tool_result,  .reply_start,
+        .text_delta,  .replay_end,
     }, try second.tags(arena));
     const again = second.events.items;
-    try testing.expectEqualStrings("go", again[3].user_message.text);
-    try testing.expectEqualStrings("hm", again[5].thinking_delta);
+    try testing.expectEqualStrings("go", again[4].user_message.text);
+    try testing.expectEqualStrings("hm", again[6].thinking_delta);
     try testing.expectEqualStrings("render 1", live[called.?].tool_call.summary.text);
-    try testing.expectEqualDeep(live[called.?].tool_call, again[6].tool_call);
-    try testing.expectEqualDeep(live[shown.?].tool_result, again[7].tool_result);
-    try testing.expectEqualStrings("done", again[9].text_delta);
+    try testing.expectEqualDeep(live[called.?].tool_call, again[7].tool_call);
+    try testing.expectEqualDeep(live[shown.?].tool_result, again[8].tool_result);
+    try testing.expectEqualStrings("done", again[10].text_delta);
     const usage = again[0].response.outcome.result.attach.usage.?;
     const session_usage = usage.session.map.get("fake/model").?;
     try testing.expectEqual(provider.Usage{ .input = 30, .output = 2, .cache_read = 10 }, session_usage);
@@ -4197,7 +4206,7 @@ test "a client that only subscribes gets dialogs but cannot answer them" {
 
     const answer: dialogs.Reply = .{ .id = open, .answer = .{ .select = 0 } };
     try harness.sendFrom(watcher.deliveries(), .{ .dialog_reply = answer });
-    try watcher.waitFor(.response, 2);
+    try watcher.waitFor(.response, 3);
     try testing.expectEqual(.not_attached, watcher.events.last().?.response.outcome.err.code);
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .dialog_reply = answer }));
 }
@@ -4235,6 +4244,9 @@ test "clients that subscribe to different agents each get their own transcript" 
     try harness.run("go");
     try harness.log.waitFor(.agent_start, 1);
     try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, session_id ++ "/1") });
+    try harness.sendFrom(sub.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, session_id ++ "/1") },
+    });
     try sub.waitFor(.replay_end, 1);
     try testing.expect(sub.count(.status) > 0);
     try testing.expectEqual(1, sub.count(.user_message));
@@ -4253,12 +4265,16 @@ test "clients that subscribe to different agents each get their own transcript" 
     };
 
     // An agent that ended replays its journal and gets no live messages.
-    try harness.sendFrom(late.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, session_id ++ "/1") });
+    try harness.sendFrom(late.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, session_id ++ "/1") },
+    });
     try late.waitFor(.replay_end, 1);
     try testing.expectEqual(1, late.count(.user_message));
     try testing.expectEqual(1, late.count(.text_delta));
 
-    try harness.sendFrom(late.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, session_id ++ "/7") });
+    try harness.sendFrom(late.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, session_id ++ "/7") },
+    });
     const unknown = try testing.allocator.dupe(u8, "20990101T000000-00000000/1");
     try harness.sendFrom(late.deliveries(), .{ .subscribe = unknown });
     try late.waitFor(.response, 3);
@@ -4322,6 +4338,9 @@ test "a child agent's messages sent on the loop task reach its subscriber" {
     try harness.run("go");
     try harness.log.waitFor(.agent_start, 1);
     try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, session_id ++ "/1") });
+    try harness.sendFrom(sub.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, session_id ++ "/1") },
+    });
     try sub.waitFor(.replay_end, 1);
 
     harness.script.release();
@@ -4570,14 +4589,14 @@ test "an attach during a streaming reply replays the reply so far" {
     try second.waitForRunEnds(1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,   .response,    .replay_start, .user_message, .reply_start, .thinking_delta, .text_delta, .tool_call,
-        .replay_end, .tool_result, .reply_start,  .text_delta,
+        .response,   .response,  .response,   .replay_start, .user_message, .reply_start, .thinking_delta,
+        .text_delta, .tool_call, .replay_end, .tool_result,  .reply_start,  .text_delta,
     }, try withoutStatus(arena, try joinedTags(arena, &second)));
     const events = second.events.items;
-    try testing.expectEqualStrings("hm", events[6].thinking_delta);
-    try testing.expectEqualStrings("partial", events[7].text_delta);
-    try testing.expectEqualStrings("call-1", events[8].tool_call.id);
-    try testing.expectEqualStrings("done", events[12].text_delta);
+    try testing.expectEqualStrings("hm", events[7].thinking_delta);
+    try testing.expectEqualStrings("partial", events[8].text_delta);
+    try testing.expectEqualStrings("call-1", events[9].tool_call.id);
+    try testing.expectEqualStrings("done", events[13].text_delta);
 }
 
 /// Holds its call until the test sets `open`.
@@ -4638,8 +4657,8 @@ test "an attach during a call gets the call, its start and its output so far, th
     try second.waitForRunEnds(1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response,    .response,   .replay_start, .user_message, .reply_start, .tool_call, .tool_start,
-        .tool_output, .replay_end, .tool_result,  .reply_start,  .text_delta,
+        .response,    .response,   .response,    .replay_start, .user_message, .reply_start, .tool_call, .tool_start,
+        .tool_output, .replay_end, .tool_result, .reply_start,  .text_delta,
     }, try withoutStatus(arena, try joinedTags(arena, &second)));
     const events = second.events.items;
     var live_start: ?i64 = null;
@@ -4648,10 +4667,10 @@ test "an attach during a call gets the call, its start and its output so far, th
         .tool_start => |start| live_start = start.started_ms,
         else => {},
     };
-    try testing.expectEqualStrings("call-1", events[7].tool_start.call_id);
-    try testing.expectEqual(live_start.?, events[7].tool_start.started_ms);
-    try testing.expectEqualStrings("half\n", events[8].tool_output.text);
-    try testing.expectEqualStrings("call-1", events[10].tool_result.call_id);
+    try testing.expectEqualStrings("call-1", events[8].tool_start.call_id);
+    try testing.expectEqual(live_start.?, events[8].tool_start.started_ms);
+    try testing.expectEqualStrings("half\n", events[9].tool_output.text);
+    try testing.expectEqualStrings("call-1", events[11].tool_result.call_id);
 }
 
 test "a replay leaves out the running calls of child agents" {
@@ -4731,7 +4750,7 @@ test "an attach after a failed stream does not replay partial deltas" {
 
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .response, .replay_start, .user_message, .replay_end },
+        &.{ .response, .response, .response, .replay_start, .user_message, .replay_end },
         try joinedTags(arena, &second),
     );
 }
@@ -4863,7 +4882,7 @@ test "a call that the session file holds without how it was shown replays with i
     try harness.subscribeFrom(second.deliveries());
     try second.waitFor(.replay_end, 1);
 
-    const call = second.events.items[5].tool_call;
+    const call = second.events.items[6].tool_call;
     try testing.expectEqualStrings("nope", call.name);
     try testing.expectEqualStrings("{\"a\":1}", call.summary.text);
 }
@@ -5005,7 +5024,10 @@ test "hidden tool calls reach model and session but not UI live or on replay" {
     try second.waitFor(.replay_end, 1);
     try testing.expectEqualSlices(
         Tag,
-        &.{ .response, .response, .replay_start, .user_message, .reply_start, .reply_start, .text_delta, .replay_end },
+        &.{
+            .response,    .response,    .response,   .replay_start, .user_message,
+            .reply_start, .reply_start, .text_delta, .replay_end,
+        },
         try second.tags(arena),
     );
 }
@@ -8282,6 +8304,7 @@ test "a prompt to a running child agent waits in its queue and runs after its tu
     const id = try arena.print("{s}/1", .{harness.core.id});
     try harness.run("go");
     try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try harness.sendFrom(sub.deliveries(), .{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } });
     try sub.waitFor(.replay_end, 1);
 
     const prompt: Request.Method = .{ .submit = .{
@@ -8409,6 +8432,10 @@ test "a connection subscribed to two agents gets both transcripts, each tagged w
     const child = try arena.print("{s}/1", .{root});
     const replays = harness.log.count(.replay_end);
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .subscribe = try testing.allocator.dupe(u8, child) }));
+    try testing.expectEqual(
+        .ok,
+        try harness.roundTrip(.{ .replay = .{ .agent = try testing.allocator.dupe(u8, child) } }),
+    );
     try harness.log.waitFor(.replay_end, replays + 1);
     const deltas = harness.log.count(.text_delta);
     gate.set(testing.io);
@@ -8455,7 +8482,7 @@ test "a subscriber to a child agent gets the child agent's status and selection"
     try harness.run("go");
     const id = try arena.print("{s}/1", .{harness.core.id});
     try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
-    try sub.waitFor(.replay_end, 1);
+    try sub.waitFor(.actions, 1);
     const running = for (sub.events.items) |event| switch (event) {
         .status => |status| break status,
         else => {},
@@ -8500,7 +8527,7 @@ test "a subscriber to a child agent gets its actions, and its interrupt ends the
     try harness.run("go");
     const id = try arena.print("{s}/1", .{harness.core.id});
     try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
-    try sub.waitFor(.replay_end, 1);
+    try sub.waitFor(.actions, 1);
     const offered = for (sub.events.items) |event| switch (event) {
         .actions => |list| break list,
         else => {},
@@ -8549,7 +8576,7 @@ test "a child agent's retry discards its streamed text for its subscribers only"
     try harness.run("go");
     const id = try arena.print("{s}/1", .{harness.core.id});
     try harness.sendFrom(sub.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, id) });
-    try sub.waitFor(.replay_end, 1);
+    try sub.waitFor(.actions, 1);
     gate.set(testing.io);
     try harness.log.waitForRunEnds(harness.log.runEnds() + 1);
     try sub.waitFor(.stream_discard, 1);
@@ -9400,6 +9427,7 @@ test "background jobs emit lifecycle messages, attach snapshots, replay tails, a
     try testing.expect(attached.jobs[0].ended_ms == null);
 
     try harness.sendFrom(second.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, "s") });
+    try harness.sendFrom(second.deliveries(), .{ .replay = .{ .agent = try testing.allocator.dupe(u8, "s") } });
     try second.waitFor(.replay_end, 1);
     var saw_replay_output = false;
     for (second.events.items) |ev| {
@@ -11090,7 +11118,7 @@ test "subscribing after a detached interrupt delivers the notice once and return
     try second.waitFor(.replay_end, 1);
 
     try testing.expectEqualSlices(Tag, &.{
-        .response, .response, .prompts_returned, .notice, .replay_start, .replay_end,
+        .response, .response, .prompts_returned, .notice, .response, .replay_start, .replay_end,
     }, try second.tags(arena));
     const got = second.events.items;
     try testing.expectEqual(0, got[2].prompts_returned.count);
@@ -11333,6 +11361,7 @@ test "attach reports model catalog and reasoning level, and selection validates 
     }
     try harness.sendFrom(second.deliveries(), .{ .attach = .{} });
     try harness.sendFrom(second.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, "s/0") });
+    try harness.sendFrom(second.deliveries(), .{ .replay = .{ .agent = try testing.allocator.dupe(u8, "s/0") } });
     try second.waitFor(.replay_end, 1);
 }
 
@@ -13283,21 +13312,33 @@ test "attach accept lists filter tool bodies per connection on live messages and
     try testing.expect(
         link_a.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) } }),
     );
+    try testing.expect(link_a.requests().send(.{
+        .id = 2,
+        .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
     try log_a.waitFor(.replay_end, 1);
 
     try testing.expect(link_b.requests().send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try testing.expect(
         link_b.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) } }),
     );
+    try testing.expect(link_b.requests().send(.{
+        .id = 2,
+        .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
     try log_b.waitFor(.replay_end, 1);
 
     try testing.expect(
         link_c.requests().send(.{ .id = 0, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) } }),
     );
+    try testing.expect(link_c.requests().send(.{
+        .id = 1,
+        .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
     try log_c.waitFor(.replay_end, 1);
 
     try testing.expect(link_a.requests().send(.{
-        .id = 2,
+        .id = 3,
         .method = .{ .submit = .{
             .agent = try testing.allocator.dupe(u8, core.id),
             .text = try testing.allocator.dupe(u8, "go"),
@@ -13358,6 +13399,10 @@ test "attach accept lists filter tool bodies per connection on live messages and
     try testing.expect(
         link_ra.requests().send(.{ .id = 1, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) } }),
     );
+    try testing.expect(link_ra.requests().send(.{
+        .id = 2,
+        .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
     try replay_a.waitFor(.replay_end, 1);
     replay_a.collect();
     try testing.expect(checkEvents(replay_a.events.items, "c-txt").?.body[0].bundle.code() != null);
@@ -13375,6 +13420,10 @@ test "attach accept lists filter tool bodies per connection on live messages and
     try testing.expect(
         link_rc.requests().send(.{ .id = 0, .method = .{ .subscribe = try testing.allocator.dupe(u8, core.id) } }),
     );
+    try testing.expect(link_rc.requests().send(.{
+        .id = 1,
+        .method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, core.id) } },
+    }));
     try replay_c.waitFor(.replay_end, 1);
     replay_c.collect();
     try testing.expectEqual(null, checkEvents(replay_c.events.items, "c-txt").?.body[0].bundle.code());
@@ -13382,4 +13431,73 @@ test "attach accept lists filter tool bodies per connection on live messages and
     try testing.expectEqual(@as(usize, 1), replay_shot.body.len);
     try testing.expectEqualStrings("[image: png]", replay_shot.body[0].bundle.plain().?);
     try testing.expectEqual(null, replay_shot.body[0].bundle.get("image/png"));
+}
+
+test "replay paginates with before and limit and sets prepend and cursor" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const journal = try testing.allocator.create(Journal);
+    try journal.create(testing.io, tmp.dir, session_id, "/work");
+    var options = testOptions(&.{});
+    options.journal = journal;
+
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .text = &.{"r1"} },
+        .{ .text = &.{"r2"} },
+        .{ .text = &.{"r3"} },
+    }, options);
+    defer harness.deinit();
+
+    try harness.run("u1");
+    try harness.run("u2");
+    try harness.run("u3");
+
+    var viewer: EventLog = .{ .skip = helpers.isState };
+    defer viewer.deinit();
+    try harness.sendFrom(viewer.deliveries(), .{ .attach = .{} });
+    try harness.sendFrom(viewer.deliveries(), .{ .subscribe = try testing.allocator.dupe(u8, harness.core.id) });
+    try harness.sendFrom(viewer.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id), .limit = 2 },
+    });
+    try viewer.waitFor(.replay_end, 1);
+
+    var first_start: ?protocol.ReplayStart = null;
+    var first_end: ?protocol.ReplayEnd = null;
+    var page1_users: usize = 0;
+    for (viewer.events.items) |ev| switch (ev) {
+        .replay_start => |s| first_start = s,
+        .replay_end => |e| first_end = e,
+        .user_message => |u| {
+            try testing.expectEqualStrings("u3", u.text);
+            page1_users += 1;
+        },
+        else => {},
+    };
+    try testing.expectEqual(@as(usize, 1), page1_users);
+    try testing.expect(!first_start.?.prepend);
+    const cursor1 = first_end.?.cursor orelse return error.ExpectedCursor;
+
+    const before_page2 = viewer.events.items.len;
+    try harness.sendFrom(viewer.deliveries(), .{
+        .replay = .{ .agent = try testing.allocator.dupe(u8, harness.core.id), .before = cursor1, .limit = 4 },
+    });
+    try viewer.waitFor(.replay_end, 2);
+
+    var page2_start: ?protocol.ReplayStart = null;
+    var page2_end: ?protocol.ReplayEnd = null;
+    var saw_u1 = false;
+    var saw_u2 = false;
+    for (viewer.events.items[before_page2..]) |ev| switch (ev) {
+        .replay_start => |s| page2_start = s,
+        .replay_end => |e| page2_end = e,
+        .user_message => |u| {
+            if (std.mem.eql(u8, u.text, "u1")) saw_u1 = true;
+            if (std.mem.eql(u8, u.text, "u2")) saw_u2 = true;
+        },
+        else => {},
+    };
+    try testing.expect(page2_start.?.prepend);
+    try testing.expectEqual(@as(?u64, null), page2_end.?.cursor);
+    try testing.expect(saw_u1 and saw_u2);
 }

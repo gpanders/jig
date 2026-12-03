@@ -10216,8 +10216,6 @@ test "Lua tool and hook participate in an agent run" {
         &.{
             .response,
             .response,
-            .replay_start,
-            .replay_end,
             .response,
             .status,
             .prompt_start,
@@ -10232,9 +10230,9 @@ test "Lua tool and hook participate in an agent run" {
         },
         try log.tags(arena),
     );
-    try testing.expectEqualStrings("adding", log.events.items[10].notice.text);
-    try testing.expectEqual(protocol.Notice.Kind.info, log.events.items[10].notice.kind);
-    try testing.expect(!log.events.items[11].tool_result.is_error);
+    try testing.expectEqualStrings("adding", log.events.items[8].notice.text);
+    try testing.expectEqual(protocol.Notice.Kind.info, log.events.items[8].notice.kind);
+    try testing.expect(!log.events.items[9].tool_result.is_error);
 }
 
 test "sandbox command function receives command and call, yields on wait, and stops on abandon" {

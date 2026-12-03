@@ -294,8 +294,9 @@ const Clients = struct {
     }
 
     fn acceptOf(self: *const Clients, serial: u32) []const []const u8 {
-        const index = self.uiIndex(serial) orelse return &.{};
-        return self.uis.items[index].accept;
+        if (self.uiIndex(serial)) |index| return self.uis.items[index].accept;
+        if (self.pendingIndex(serial)) |index| return self.pending.items[index].accept;
+        return &.{};
     }
 
     fn pendingIndex(self: *const Clients, serial: u32) ?usize {
@@ -1292,7 +1293,9 @@ fn resyncSubscriber(self: *Loop, serial: u32) void {
     for (self.clients.subscriptions.items) |subscription| {
         if (subscription.peer.serial != serial) continue;
         if (fresh) subscription.peer.send(.resync, .exempt);
-        self.catchUp(subscription.peer, self.agentWith(subscription.agent).?, fresh);
+        const agent = self.agentWith(subscription.agent).?;
+        self.catchUp(subscription.peer, agent, fresh);
+        self.replayTo(subscription.peer, agent, null, null);
         fresh = false;
     }
 }
@@ -1867,6 +1870,10 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
             self.clients.unsubscribe(self.core.gpa, reply.to.serial, id);
             self.answer(reply, .unsubscribe);
         },
+        .replay => |req| {
+            defer self.core.gpa.free(req.agent);
+            self.handleReplay(reply, req);
+        },
         .status => self.answer(reply, .{ .status = self.sessionInfo() }),
         .stop => {
             self.answer(reply, .stop);
@@ -2304,12 +2311,16 @@ fn announce(self: *Loop, agent: []const u8, selected: Core.Selection) void {
 }
 
 /// Replays the history and the run state of `agent`.
-fn replay(self: *Loop, agent: *Node) void {
-    if (self.status(agent)) |now| self.send(.{ .status = now }) else |_| {}
-    self.sendActions(agent);
-    self.send(.replay_start);
-    defer self.send(.replay_end);
-    self.replayFile(agent) catch |err| self.cannotReplay(err);
+fn replay(self: *Loop, agent: *Node, before: ?u64, limit: ?u32) void {
+    const prepend = before != null;
+    self.send(.{ .replay_start = .{ .prepend = prepend } });
+    const cursor: ?u64 = self.replayFile(agent, before, limit) catch |err| blk: {
+        self.cannotReplay(err);
+        break :blk null;
+    };
+    defer self.send(.{ .replay_end = .{ .cursor = cursor } });
+    if (prepend) return;
+
     const gpa = self.core.gpa;
     defer {
         agent.queued.lockPointers();
@@ -2387,18 +2398,24 @@ fn cannotReplay(self: *Loop, err: anyerror) void {
     self.sendNotice(.err, std.mem.print(&text, "cannot show the earlier conversation: {t}", .{err}) catch unreachable);
 }
 
-fn replayFile(self: *Loop, agent: *const Node) !void {
+fn replayFile(self: *Loop, agent: *const Node, before: ?u64, limit: ?u32) !?u64 {
     const span = trace.begin("session.replay");
     defer span.end();
     var arena_state: std.heap.ArenaAllocator = .init(self.core.gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const journal = if (agent.parent == null) self.core.root.journal else agent.journal;
-    const file = try Journal.read(arena, try (journal orelse return).snapshot(arena));
-    try self.replayRecords(arena, file);
+    const file = try Journal.read(arena, try (journal orelse return null).snapshot(arena));
+    return try self.replayRecords(arena, file, before, limit);
 }
 
-fn replayRecords(self: *Loop, arena: Allocator, file: Journal.File) !void {
+fn replayRecords(
+    self: *Loop,
+    arena: Allocator,
+    file: Journal.File,
+    before: ?u64,
+    limit: ?u32,
+) !?u64 {
     const Sink = struct {
         const Self = @This();
 
@@ -2408,7 +2425,7 @@ fn replayRecords(self: *Loop, arena: Allocator, file: Journal.File) !void {
             sink.loop.send(message);
         }
     };
-    try replay_records.messages(self.core.gpa, arena, file, Sink{ .loop = self });
+    return try replay_records.messagesSlice(self.core.gpa, arena, file, before, limit, Sink{ .loop = self });
 }
 
 /// Answers after the ui_attach hooks ran. The messages for the UI that
@@ -2463,7 +2480,13 @@ fn attach(self: *Loop, reply: Reply, request: @FieldType(Request.Method, "attach
 fn greet(self: *Loop, ui: Peer) void {
     const gpa = self.core.gpa;
     for (self.clients.subscriptions.items) |subscription| {
-        if (subscription.peer.serial == ui.serial) self.replayTo(ui, self.agentWith(subscription.agent).?);
+        if (subscription.peer.serial != ui.serial) continue;
+        const agent = self.agentWith(subscription.agent).?;
+        const before = self.clients.focus(ui, agent.id);
+        defer self.clients.unfocus(before);
+        if (self.status(agent)) |now| self.send(.{ .status = now }) else |_| {}
+        self.sendActions(agent);
+        self.replay(agent, null, null);
     }
     if (self.core.usageReport()) |report| self.send(.{ .usage = report });
     if (self.describeJobs(self.clients.acceptOf(ui.serial))) |list| {
@@ -3544,17 +3567,17 @@ fn respond(self: *Loop, reply: Reply, outcome: protocol.Response.Outcome) void {
 }
 
 /// Replays the transcript of `agent` to `peer` only.
-fn replayTo(self: *Loop, peer: Peer, agent: *Node) void {
-    const before = self.clients.focus(peer, agent.id);
-    defer self.clients.unfocus(before);
-    self.replay(agent);
+fn replayTo(self: *Loop, peer: Peer, agent: *Node, before: ?u64, limit: ?u32) void {
+    const prev = self.clients.focus(peer, agent.id);
+    defer self.clients.unfocus(prev);
+    self.replay(agent, before, limit);
 }
 
 /// Subscribes the client to the agent `id`. An agent of this tree that
 /// ended gets a replay of its file and no subscription.
 fn subscribe(self: *Loop, reply: Reply, id: []const u8) void {
     const gpa = self.core.gpa;
-    const agent = self.agentWith(id) orelse return self.replayEnded(reply, id);
+    const agent = self.agentWith(id) orelse return self.fail(reply, .unknown_agent);
     const fresh = !self.clients.isSubscriber(reply.to.serial);
     const kept = gpa.dupe(u8, agent.id) catch return self.fail(reply, .busy);
     self.clients.subscribe(gpa, reply.to, kept) catch return self.fail(reply, .busy);
@@ -3562,7 +3585,7 @@ fn subscribe(self: *Loop, reply: Reply, id: []const u8) void {
     self.catchUp(reply.to, agent, fresh);
 }
 
-/// Sends the transcript of `agent` to `peer` only. When `fresh`, first
+/// Sends initial live state of `agent` to `peer` only. When `fresh`, first
 /// welcomes `peer`, then sends the tree's state unless `peer` is a UI,
 /// which has the state from its attach.
 fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
@@ -3570,36 +3593,51 @@ fn catchUp(self: *Loop, peer: Peer, agent: *Node, fresh: bool) void {
     if (fresh) self.welcome(peer);
     const before = self.clients.focus(peer, agent.id);
     defer self.clients.unfocus(before);
-    if (self.clients.uiIndex(peer.serial) != null) return self.replay(agent);
-    if (fresh) if (self.core.usageReport()) |report| self.send(.{ .usage = report });
-    if (self.core.selectionWith(agent.id)) |selected| self.announce(agent.id, selected);
-    if (fresh) {
-        self.tree.list.lockPointers();
-        defer self.tree.list.unlockPointers();
-        for (self.tree.all()) |each| {
-            self.send(.{ .agent_start = wire.own(protocol.Agent, gpa, each.describe()) catch continue });
+    if (!self.clients.isAttached(peer)) {
+        if (fresh) if (self.core.usageReport()) |report| self.send(.{ .usage = report });
+        if (self.core.selectionWith(agent.id)) |selected| self.announce(agent.id, selected);
+        if (fresh) {
+            self.tree.list.lockPointers();
+            defer self.tree.list.unlockPointers();
+            for (self.tree.all()) |each| {
+                self.send(.{ .agent_start = wire.own(protocol.Agent, gpa, each.describe()) catch continue });
+            }
         }
     }
-    self.replay(agent);
+    if (self.status(agent)) |now| self.send(.{ .status = now }) else |_| {}
+    self.sendActions(agent);
 }
 
-/// Replays the file of the agent `id` of this tree, which ended, then
-/// ends the subscription.
-fn replayEnded(self: *Loop, reply: Reply, id: []const u8) void {
+fn handleReplay(self: *Loop, reply: Reply, req: protocol.ReplayRequest) void {
+    if (self.agentWith(req.agent)) |agent| {
+        self.answer(reply, .replay);
+        self.replayTo(reply.to, agent, req.before, req.limit);
+        return;
+    }
+    self.replayEnded(reply, req);
+}
+
+/// Replays the file of the ended agent `req.agent` of this tree.
+fn replayEnded(self: *Loop, reply: Reply, req: protocol.ReplayRequest) void {
     const gpa = self.core.gpa;
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const text = self.endedAgentText(arena, id) orelse return self.fail(reply, .unknown_agent);
-    self.answer(reply, .subscribe);
-    const before = self.clients.focus(reply.to, id);
+    const text = self.endedAgentText(arena, req.agent) orelse return self.fail(reply, .unknown_agent);
+    self.answer(reply, .replay);
+    const before = self.clients.focus(reply.to, req.agent);
     defer self.clients.unfocus(before);
-    self.send(.replay_start);
-    if (Journal.read(arena, text)) |file| {
-        self.replayRecords(arena, file) catch |err| self.cannotReplay(err);
-    } else |err| self.cannotReplay(err);
-    self.send(.replay_end);
-    self.send(.{ .subscription_end = gpa.dupe(u8, id) catch return });
+    self.send(.{ .replay_start = .{ .prepend = req.before != null } });
+    const cursor: ?u64 = if (Journal.read(arena, text)) |file|
+        self.replayRecords(arena, file, req.before, req.limit) catch |err| blk: {
+            self.cannotReplay(err);
+            break :blk null;
+        }
+    else |err| blk: {
+        self.cannotReplay(err);
+        break :blk null;
+    };
+    self.send(.{ .replay_end = .{ .cursor = cursor } });
 }
 
 /// The file of the agent `id` of this tree. Null when the tree has no

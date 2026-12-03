@@ -543,7 +543,7 @@ test "a client that refuses a message is reported gone once" {
     const nowhere: ClientSink = .{ .ctx = undefined, .sendFn = refuse };
     const outbox: *Outbox = try .create(testing.allocator, testing.io, nowhere, 1 << 16, reports.report());
     outbox.put(null, .{ .response = .{ .id = 1, .outcome = .{ .result = .submit } } }, .limited);
-    outbox.put(null, .replay_end, .limited);
+    outbox.put(null, .{ .replay_end = .{} }, .limited);
     outbox.put(null, .{ .notice = .{ .kind = .info, .text = dupe("lost") } }, .limited);
     outbox.close();
     outbox.write();

@@ -146,6 +146,30 @@ pub const Transcript = struct {
         self.generation +%= 1;
     }
 
+    pub fn clearKeepNotices(self: *Transcript) void {
+        var kept: usize = 0;
+        for (self.items.items) |item| {
+            if (item == .notice) {
+                self.items.items[kept] = item;
+                kept += 1;
+            } else {
+                item.deinit(self.gpa);
+            }
+        }
+        self.items.shrinkRetainingCapacity(kept);
+        for (self.held.items) |item| {
+            if (item == .notice) {
+                self.items.append(self.gpa, item) catch item.deinit(self.gpa);
+            } else {
+                item.deinit(self.gpa);
+            }
+        }
+        self.held.clearRetainingCapacity();
+        self.images.clear(self.gpa);
+        self.running = false;
+        self.generation +%= 1;
+    }
+
     /// Shows the events and notices held back by text that grew.
     pub fn release(self: *Transcript) void {
         if (self.held.items.len == 0) return;

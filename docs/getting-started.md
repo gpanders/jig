@@ -68,12 +68,13 @@ Each core listens on a socket in a private runtime directory keyed by its sessio
 
 The `pid` file next to the socket holds the core's process id. Multiple UIs can connect to the same core through the socket. Commands in the sandbox cannot reach the socket.
 
-Clients interact with a core through `attach` and `subscribe`:
+Clients interact with a core through `attach`, `subscribe`, and `replay`:
 
 - `attach` registers an interactive UI. Its response holds the session state. An attached UI can answer dialogs, run actions, and restart or stop the core.
-- `subscribe` streams an agent's transcript after replaying its history. A client can subscribe to several agents. Each message of a transcript names its agent. A client with any subscription also gets the session's events, such as notices, dialogs, and agent changes, once each.
+- `subscribe` streams an agent's live events (status, actions, and future transcript messages). A client can subscribe to several agents. Each message of a transcript names its agent. A client with any subscription also gets the session's events, such as notices, dialogs, and agent changes, once each.
+- `replay` sends an agent's past transcript framed by `replay_start` and `replay_end` (and works for ended child agents too). Passing `limit` replays only the latest window and returns a `cursor` in `replay_end`. Passing `before: cursor` fetches the preceding page with `prepend: true`.
 
-A UI attaches, then subscribes. A client that only watches subscribes without attaching.
+A UI can pipeline `attach`, `subscribe`, and `replay` together in that order. Send `subscribe` before `replay` so no live events are missed between the snapshot and the subscription. A non-prepend `replay_start` replaces any transcript items received before it. A client that only watches subscribes (and optionally replays) without attaching.
 
 Core lifetime depends on how the core started:
 

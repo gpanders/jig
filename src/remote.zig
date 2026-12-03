@@ -608,10 +608,11 @@ test "the core's end writes each message as one line with its agent and frees it
     const sink = fixture.end.sink();
     const delta: Message = .{ .text_delta = try testing.allocator.dupe(u8, "a\nb") };
     try testing.expect(sink.send(.{ .agent = "s/1", .message = delta }));
-    try testing.expect(sink.send(.{ .message = .replay_end }));
+    try testing.expect(sink.send(.{ .message = .{ .replay_end = .{} } }));
 
     try testing.expectEqualStrings(
-        "{\"method\":\"text_delta\",\"agent\":\"s/1\",\"params\":\"a\\nb\"}\n{\"method\":\"replay_end\"}\n",
+        "{\"method\":\"text_delta\",\"agent\":\"s/1\",\"params\":\"a\\nb\"}\n" ++
+            "{\"method\":\"replay_end\",\"params\":{\"cursor\":null}}\n",
         fixture.out.written(),
     );
 }
@@ -731,7 +732,9 @@ test "the client's end stops when the client refuses a message" {
     var end: ClientEnd = .{ .gpa = testing.allocator, .io = testing.io, .out = &out.writer };
     defer end.deinit();
 
-    var in: Io.Reader = .fixed("{\"method\":\"text_delta\",\"params\":\"hi\"}\n{\"method\":\"replay_end\"}\n");
+    var in: Io.Reader = .fixed(
+        "{\"method\":\"text_delta\",\"params\":\"hi\"}\n{\"method\":\"replay_end\",\"params\":{\"cursor\":null}}\n",
+    );
     try end.pump(&in, .{ .ctx = undefined, .sendFn = refuseMessage });
 
     try testing.expect(in.bufferedLen() > 0);
@@ -921,6 +924,8 @@ test "a second client reaches the core through its socket and gets the transcrip
     };
     const subscribe: Request.Method = .{ .subscribe = try testing.allocator.dupe(u8, root) };
     try testing.expect(client.sink().send(.{ .id = 7, .method = subscribe }));
+    const replay: Request.Method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, root) } };
+    try testing.expect(client.sink().send(.{ .id = 8, .method = replay }));
     try watcher.waitFor(.replay_end, 1);
     try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = .{
         .agent = try testing.allocator.dupe(u8, root),

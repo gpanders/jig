@@ -468,9 +468,13 @@ fn promptFor(messages: *Messages, text: []const u8) !@FieldType(Request.Method, 
 fn subscribeRoot(core: protocol.Sink(Request, .blocking), messages: *Messages) !void {
     const id = try rootId(messages);
     const ends = messages.count(.replay_end);
-    const method: Request.Method = .{ .subscribe = try testing.allocator.dupe(u8, id) };
+    const sub: Request.Method = .{ .subscribe = try testing.allocator.dupe(u8, id) };
     try testing.expect(
-        core.send(.{ .id = std.math.maxInt(protocol.RequestId), .method = method }),
+        core.send(.{ .id = std.math.maxInt(protocol.RequestId) - 1, .method = sub }),
+    );
+    const rep: Request.Method = .{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } };
+    try testing.expect(
+        core.send(.{ .id = std.math.maxInt(protocol.RequestId), .method = rep }),
     );
     try messages.waitFor(.replay_end, ends + 1);
 }
@@ -780,7 +784,7 @@ test "the built jig serve --stdio is a core that answers a prompt and ends on st
     try testing.expectEqualStrings("pong", try tc.messages.text(tc.arena()));
 
     try testing.expect(tc.child.?.sink().send(.{ .id = 2, .method = .stop }));
-    try tc.messages.waitFor(.response, 4);
+    try tc.messages.waitFor(.response, 5);
     try testing.expectEqual(
         protocol.Response{ .id = 2, .outcome = .{ .result = .stop } },
         tc.messages.events.items[tc.messages.events.items.len - 1].response,
@@ -876,6 +880,7 @@ test "a second client finds a core by its session and gets its transcript throug
     try client.init((try shims.liveSocket(arena, testing.io, parent, id)).?, &watcher);
     defer client.deinit();
     try client.send(.{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try client.send(.{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } });
     try watcher.waitFor(.replay_end, 1);
 
     try testing.expect(core.send(.{ .id = 1, .method = .{ .submit = try promptFor(&tc.messages, "ping") } }));
@@ -904,6 +909,7 @@ test "a core spawned with a client runs for a UI on its socket after that client
     tc.child.?.hangUp();
 
     try client.send(.{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try client.send(.{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } });
     try watcher.waitFor(.replay_end, 1);
     try client.send(.{ .submit = .{
         .agent = try testing.allocator.dupe(u8, id),
@@ -960,6 +966,7 @@ test "Child.disconnect leaves a core running for another attached client" {
     disconnected = true;
 
     try client.send(.{ .subscribe = try testing.allocator.dupe(u8, id) });
+    try client.send(.{ .replay = .{ .agent = try testing.allocator.dupe(u8, id) } });
     try watcher.waitFor(.replay_end, 1);
     try client.send(.{ .submit = .{
         .agent = try testing.allocator.dupe(u8, id),
@@ -1219,6 +1226,8 @@ test "serve resumes automatically when journal ends with a restart record" {
     const root = try rootId(&messages);
     const sub_id = try testing.allocator.dupe(u8, root);
     try testing.expect(child.sink().send(.{ .id = 1, .method = .{ .subscribe = sub_id } }));
+    const rep_id = try testing.allocator.dupe(u8, root);
+    try testing.expect(child.sink().send(.{ .id = 2, .method = .{ .replay = .{ .agent = rep_id } } }));
     try messages.waitFor(.replay_end, 1);
 
     // Wait for the resumed turn's reply to be recorded in the journal (either before or after replay).
@@ -1362,7 +1371,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
             .{ .id = 1, .method = .{ .submit = try promptFor(&messages, "ping") } },
         ),
     );
-    try messages.waitFor(.response, 3);
+    try messages.waitFor(.response, 4);
     const refused = for (messages.events.items) |event| {
         if (event == .response and event.response.outcome == .err) break event.response.outcome.err.code;
     } else return error.TestUnexpectedResult;
@@ -1522,7 +1531,7 @@ test "the built jig restarts into a new core that goes on with the session and s
     const first = tc.messages.events.items[0].response.outcome.result.attach.session;
 
     try testing.expect(core.send(.{ .id = 2, .method = .{ .restart = .{} } }));
-    try tc.messages.waitFor(.response, 4);
+    try tc.messages.waitFor(.response, 5);
     tc.messages.collect();
     const before = tc.messages.events.items.len;
     try testing.expectEqualDeep(
@@ -1533,15 +1542,18 @@ test "the built jig restarts into a new core that goes on with the session and s
     try testing.expect(core.send(.{ .id = 3, .method = .{ .attach = .{} } }));
     const root = try testing.allocator.dupe(u8, first.id);
     try testing.expect(core.send(.{ .id = 4, .method = .{ .subscribe = root } }));
+    const rep = try testing.allocator.dupe(u8, first.id);
+    try testing.expect(core.send(.{ .id = 5, .method = .{ .replay = .{ .agent = rep } } }));
     try tc.messages.waitFor(.replay_end, 2);
     const after = tc.messages.events.items[before..];
     try testing.expectEqualStrings(first.id, after[0].response.outcome.result.attach.session.id);
     try testing.expectEqualStrings("fake/fake", after[0].response.outcome.result.attach.session.model);
     try testing.expectEqual(.response, std.meta.activeTag(after[1]));
-    try testing.expectEqual(.replay_start, std.meta.activeTag(after[2]));
-    try testing.expectEqualStrings("ping", after[3].user_message.text);
-    try testing.expectEqual(.reply_start, std.meta.activeTag(after[4]));
-    try testing.expectEqualStrings("pong", after[5].text_delta);
+    try testing.expectEqual(.response, std.meta.activeTag(after[2]));
+    try testing.expectEqual(.replay_start, std.meta.activeTag(after[3]));
+    try testing.expectEqualStrings("ping", after[4].user_message.text);
+    try testing.expectEqual(.reply_start, std.meta.activeTag(after[5]));
+    try testing.expectEqualStrings("pong", after[6].text_delta);
 
     try testing.expect(core.send(.{ .id = 4, .method = .{ .submit = try promptFor(&tc.messages, "ping") } }));
     try tc.messages.waitForRunEnds(2);

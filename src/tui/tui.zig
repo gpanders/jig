@@ -1321,9 +1321,16 @@ pub const Tui = struct {
                         self.outcome = .restart;
                         return false;
                     },
-                    .replay_start => {
-                        for (self.queued.items) |prompt| self.gpa.free(prompt);
-                        self.queued.clearRetainingCapacity();
+                    .replay_start => |rs| {
+                        if (!rs.prepend) {
+                            self.view.last = null;
+                            self.view.memo.reset();
+                            self.view.unselect();
+                            self.view.unseen_below = false;
+                            self.transcript.clearKeepNotices();
+                            for (self.queued.items) |prompt| self.gpa.free(prompt);
+                            self.queued.clearRetainingCapacity();
+                        }
                         self.cancelPendingKeys();
                         self.replaying = true;
                         self.transcript.running = self.core_status.run != null;
@@ -1596,6 +1603,7 @@ pub const Tui = struct {
                 .detach,
                 .subscribe,
                 .unsubscribe,
+                .replay,
                 .interrupt,
                 .set_model,
                 .set_thinking,
@@ -1707,12 +1715,17 @@ pub const Tui = struct {
         try self.showChrome();
     }
 
-    /// Asks for the transcript of the session's root agent.
+    /// Subscribes to live events and replays the transcript of the session's root agent.
     fn subscribe(self: *Tui) !void {
         const session = self.session orelse return;
-        const method: protocol.Request.Method = .{ .subscribe = try self.gpa.dupe(u8, session.id) };
-        if (!self.request(method, null)) {
-            (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
+        const sub: protocol.Request.Method = .{ .subscribe = try self.gpa.dupe(u8, session.id) };
+        if (!self.request(sub, null)) {
+            (protocol.Request{ .id = 0, .method = sub }).deinit(self.gpa);
+            return;
+        }
+        const rep: protocol.Request.Method = .{ .replay = .{ .agent = try self.gpa.dupe(u8, session.id) } };
+        if (!self.request(rep, null)) {
+            (protocol.Request{ .id = 0, .method = rep }).deinit(self.gpa);
         }
     }
 
@@ -4162,6 +4175,7 @@ const Harness = struct {
         try self.tui.attach(self.sent.sink());
         try self.respond(.{ .attach = .{ .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } } });
         try self.respond(.ok);
+        try self.respond(.ok);
     }
 
     fn startRun(self: *Harness) !void {
@@ -5571,9 +5585,10 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     );
     try testing.expectEqualStrings("next", tui.session.?.model);
     try testing.expectEqual(1, next.count(.subscribe));
-    try harness.apply(.replay_start);
+    try testing.expectEqual(1, next.count(.replay));
+    try harness.apply(.{ .replay_start = .{} });
     try harness.apply(.{ .user_message = .{ .text = try dupe("earlier"), .time = 0 } });
-    try harness.apply(.replay_end);
+    try harness.apply(.{ .replay_end = .{} });
     const items = tui.transcript.items.items;
     try testing.expectEqual(3, items.len);
     try testing.expectEqualStrings("earlier", items[0].user.text);
@@ -5587,7 +5602,7 @@ test "a core that ends during a replay draws again" {
     try harness.init();
     defer harness.deinit();
 
-    try harness.apply(.replay_start);
+    try harness.apply(.{ .replay_start = .{} });
     try testing.expect(!try harness.tui.handle(.{ .core_ended = try dupe("") }));
 
     try testing.expect(harness.tui.needsFrame());
@@ -5801,12 +5816,31 @@ test "a replay takes the place of the queue" {
     const tui = harness.tui;
     try harness.apply(.{ .queued_prompt = try dupe("old") });
 
-    try harness.apply(.replay_start);
+    try harness.apply(.{ .replay_start = .{} });
     try testing.expectEqual(0, tui.queued.items.len);
     try harness.apply(.{ .queued_prompt = try dupe("next") });
-    try harness.apply(.replay_end);
+    try harness.apply(.{ .replay_end = .{} });
     try testing.expectEqual(1, tui.queued.items.len);
     try testing.expectEqualStrings("next", tui.queued.items[0]);
+}
+
+test "replay_start replaces pre-replay transcript items without dropping notices" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try harness.apply(.{ .notice = .{ .kind = .warning, .text = try dupe("startup warning") } });
+    try harness.apply(.{ .text_delta = try dupe("live before replay") });
+
+    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .text_delta = try dupe("live before replay") });
+    try harness.apply(.{ .replay_end = .{} });
+
+    const items = tui.transcript.items.items;
+    try testing.expectEqual(@as(usize, 2), items.len);
+    try testing.expectEqualStrings("startup warning", items[0].notice.text);
+    try testing.expectEqualStrings("live before replay", items[1].assistant.text.items);
 }
 
 test "a resync replay takes the place of the transcript and shows each prompt" {
@@ -5817,7 +5851,7 @@ test "a resync replay takes the place of the transcript and shows each prompt" {
     try harness.apply(.{ .text_delta = try dupe("old") });
 
     try harness.apply(.resync);
-    try harness.apply(.replay_start);
+    try harness.apply(.{ .replay_start = .{} });
     try testing.expectEqual(0, tui.transcript.items.items.len);
     try harness.apply(.{ .user_message = .{ .text = try dupe("go"), .time = 10 } });
     try harness.apply(.{ .text_delta = try dupe("done") });
@@ -5825,7 +5859,7 @@ test "a resync replay takes the place of the transcript and shows each prompt" {
     try testing.expect(!tui.needsFrame());
     try harness.key(vaxis.Key.down);
     try testing.expect(!tui.needsFrame());
-    try harness.apply(.replay_end);
+    try harness.apply(.{ .replay_end = .{} });
     try testing.expect(tui.needsFrame());
 
     const items = tui.transcript.items.items;
@@ -5857,8 +5891,8 @@ test "a resync clears stale usage from the footer while later usage restores it"
     try testing.expect(tui.view.footer_rows[0][0].len > 0);
 
     try harness.apply(.resync);
-    try harness.apply(.replay_start);
-    try harness.apply(.replay_end);
+    try harness.apply(.{ .replay_start = .{} });
+    try harness.apply(.{ .replay_end = .{} });
     try testing.expectEqual(@as(usize, 0), tui.view.footer_rows[0][0].len);
 
     var restored: models.Used = .{};
@@ -5884,12 +5918,12 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try tui.editor.insert("draft");
 
     try harness.apply(.resync);
-    try harness.apply(.replay_start);
+    try harness.apply(.{ .replay_start = .{} });
     try harness.apply(.{ .user_message = .{ .text = try dupe("go"), .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("par") });
     try harness.apply(.{ .queued_prompt = try dupe("next") });
     try harness.startRun();
-    try harness.apply(.replay_end);
+    try harness.apply(.{ .replay_end = .{} });
 
     try testing.expectEqual(1, tui.queued.items.len);
     try testing.expectEqualStrings("next", tui.queued.items[0]);
@@ -5913,9 +5947,9 @@ test "responses match requests by id out of order and ignore unknown ids" {
     try harness.key(vaxis.Key.enter);
     const requests = harness.sent.requests.items;
 
-    try harness.apply(.{ .response = .{ .id = requests[3].id, .outcome = .{ .err = .{ .code = .refused } } } });
+    try harness.apply(.{ .response = .{ .id = requests[4].id, .outcome = .{ .err = .{ .code = .refused } } } });
     try harness.apply(.{ .response = .{ .id = 999, .outcome = .{ .result = .submit } } });
-    try harness.apply(.{ .response = .{ .id = requests[2].id, .outcome = .{ .result = .submit } } });
+    try harness.apply(.{ .response = .{ .id = requests[3].id, .outcome = .{ .result = .submit } } });
 
     try testing.expectEqualStrings("b", tui.editor.slice());
     try testing.expectEqual(0, tui.queued.items.len);
@@ -7116,9 +7150,9 @@ test "opening a dialog, resync, or session switch cancels a pending key sequence
 
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
-    try harness.apply(.replay_start);
+    try harness.apply(.{ .replay_start = .{} });
     try testing.expectEqual(@as(u8, 0), tui.pending_keys_len);
-    try harness.apply(.replay_end);
+    try harness.apply(.{ .replay_end = .{} });
 
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
