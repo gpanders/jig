@@ -467,8 +467,7 @@ const TlsConn = struct {
             &tc.tls_read_buf,
             &tc.tls_write_buf,
         ) catch |err| {
-            if (err == error.ReadFailed) if (tc.tls_stream.read_err) |e| return e;
-            if (err == error.WriteFailed) if (tc.tls_stream.write_err) |e| return e;
+            // tls_stream.init runs errdefer deinit() on failure, leaving tls_stream undefined.
             if (err == error.ReadFailed or err == error.WriteFailed) {
                 if (tc.connection.stream_reader.err) |e| return e;
                 if (tc.connection.stream_writer.err) |e| return e;
@@ -1570,4 +1569,50 @@ test "http.Client evicts pooled connections past max_idle_age" {
     try task.await(io);
     try testing.expectEqual(@as(u32, 2), accepted);
     try testing.expectEqual(@as(u32, 1), client.free_len);
+}
+
+test "http.Client cancels promptly during stalled TLS handshake" {
+    const io = testing.io;
+    const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    const StallServer = struct {
+        fn run(l: *Io.net.Server, io_arg: Io, accepted: *Io.Event, done: *Io.Event) void {
+            var conn = l.accept(io_arg) catch return;
+            defer conn.close(io_arg);
+            accepted.set(io_arg);
+            done.wait(io_arg) catch {}; // ziglint-ignore: Z026
+        }
+    };
+    var accepted: Io.Event = .unset;
+    var done: Io.Event = .unset;
+    var server_task = try io.concurrent(StallServer.run, .{ &listener, io, &accepted, &done });
+    defer {
+        done.set(io);
+        server_task.cancel(io);
+    }
+
+    var client: Client = .{ .allocator = testing.allocator, .io = io };
+    defer client.deinit();
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{port});
+    const uri = try Uri.parse(url);
+
+    const Runner = struct {
+        fn go(c: *Client, u: Uri) Client.RequestError!void {
+            var req = try c.request(.GET, u, .{});
+            req.deinit();
+        }
+    };
+    var req_task = try io.concurrent(Runner.go, .{ &client, uri });
+    try accepted.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+
+    const started = Io.Clock.awake.now(io);
+    const result = req_task.cancel(io);
+    const elapsed_ms = @divTrunc(started.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms);
+    try testing.expectError(error.Canceled, result);
+    try testing.expect(elapsed_ms < 1000);
 }
