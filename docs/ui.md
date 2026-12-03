@@ -94,4 +94,6 @@ Each UI shows a dialog in its own way. A dialog stays open while no UI is attach
 - `handle:close()` closes the dialog without an answer.
 - `handle:wait()` waits for the user and returns the value that `fn` receives. It returns `nil` if the dialog is cancelled or closed. A tool's `execute` function can wait. A stop of the run stops the wait and closes the dialog.
 
+[examples/tools/question.lua](../examples/tools/question.lua) is a tool that asks the user questions and waits for the answers.
+
 A `tool_call` hook may return a dialog handle. The tool call waits for the response. The callback's return value becomes the hook's result. Without a callback, any answer lets the call run. A cancelled dialog blocks the call. See [Hooks](tools-and-hooks.md#hooks).

@@ -11035,6 +11035,60 @@ test "turn_start event.events appends ephemeral events to one request without en
     , "=test");
 }
 
+test "examples/tools/question.lua asks the user and returns the answers" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeDialoger = .{};
+    defer fake.deinit();
+    t.host.core = fake.coreHooks();
+    try t.host.setModuleDirs(&.{"examples"});
+    try t.loadClean("require('tools.question')");
+
+    const Check = struct {
+        fn run(host: *TestHost, out: *tools.Result) void {
+            out.* = host.call("question",
+                \\{"questions": [
+                \\  {"question": "Which color?", "header": "Color",
+                \\   "options": [{"label": "red"}, {"label": "blue", "description": "calm"}]},
+                \\  {"question": "Which sizes?", "header": "Size", "multiple": true,
+                \\   "options": [{"label": "S"}, {"label": "M"}]}
+                \\]}
+            );
+        }
+    };
+    var answer: tools.Result = .{ .text = "unset", .is_error = false };
+    var waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
+    for (0..2000) |_| {
+        if (fake.openedCount() == 1) break;
+        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    const asked = fake.last();
+    try testing.expectEqual(2, asked.questions.len);
+    try testing.expectEqualStrings("Size", asked.questions[1].header);
+    try testing.expect(asked.questions[1].multiple);
+    try testing.expectEqualStrings("calm", asked.questions[0].options[1].detail);
+    try testing.expectEqualStrings("Other", asked.questions[0].options[2].label);
+    try testing.expect(asked.questions[0].options[2].input != null);
+
+    deliver(&t, .{ .id = 1, .answer = .{ .chosen = &.{
+        &.{.{ .index = 2, .text = "green" }},
+        &.{ .{ .index = 0 }, .{ .index = 1 } },
+    } } });
+    waiting.await(testing.io);
+    try testing.expect(!answer.is_error);
+    try testing.expectEqualStrings("Which color?: green\nWhich sizes?: S, M", answer.text);
+
+    waiting = try testing.io.concurrent(Check.run, .{ &t, &answer });
+    for (0..2000) |_| {
+        if (fake.openedCount() == 2) break;
+        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    deliver(&t, .{ .id = 2, .answer = .cancel });
+    waiting.await(testing.io);
+    try testing.expect(answer.is_error);
+}
+
 test "examples/hooks/progress.lua nudges once per quiet stretch, respects time, text reset, child agents, and toggle" {
     const hasProgress = struct {
         fn check(messages: []const provider.Message) bool {
