@@ -1165,6 +1165,23 @@ pub const View = struct {
         }
     }
 
+    /// Shifts transcript indices and scroll anchor when `count` earlier items are prepended.
+    pub fn prepended(self: *View, count: usize) void {
+        if (count == 0) return;
+        self.last = null;
+        self.memo.clear();
+        self.heights.items.clearRetainingCapacity();
+        if (!self.follow) {
+            self.bars.scroll_view.scroll.top +|= std.math.cast(u32, count) orelse std.math.maxInt(u32);
+        }
+        if (self.selection) |*selection| {
+            selection.anchor.item += count;
+            selection.head.item += count;
+        }
+        if (self.pressed) |*spot| spot.item += count;
+        if (self.focus) |*focused| focused.index += count;
+    }
+
     pub fn clearFocus(self: *View) void {
         self.focus = null;
     }

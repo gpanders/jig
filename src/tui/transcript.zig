@@ -894,7 +894,7 @@ pub const Transcript = struct {
         /// Something that happened outside the conversation. The model gets it as an event.
         event: Event,
 
-        fn deinit(self: Item, gpa: std.mem.Allocator) void {
+        pub fn deinit(self: Item, gpa: std.mem.Allocator) void {
             switch (self) {
                 .user => |prompt| gpa.free(prompt.text),
                 .assistant => |reply| gpa.free(reply.text.allocatedSlice()),

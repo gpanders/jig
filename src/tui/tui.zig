@@ -507,6 +507,16 @@ pub const Tui = struct {
     dirty: bool = true,
     /// True between the start and the end of a replay, which draws no frames.
     replaying: bool = false,
+    /// Cursor for the next earlier replay page, or null when history start is loaded.
+    replay_cursor: ?u64 = null,
+    /// Request id of an in-flight earlier replay page, or null when idle.
+    loading_replay_id: ?protocol.RequestId = null,
+    /// True while staging messages for a prepended replay page.
+    prepending: bool = false,
+    /// Existing transcript items saved while staging a prepended page.
+    prepend_tail: std.ArrayList(transcripts.Transcript.Item) = .empty,
+    /// Existing held asides saved while staging a prepended page.
+    prepend_held: std.ArrayList(transcripts.Transcript.Item) = .empty,
     /// Terminal columns, from the last resize.
     width: u16 = 0,
     session: ?protocol.Session = null,
@@ -741,7 +751,12 @@ pub const Tui = struct {
     };
 
     /// Frees the TUI, its state and the events nobody read.
+    const replay_page_limit: u32 = 100;
+    const replay_preload_items: u32 = 5;
+    const replay_min_items: usize = 20;
+
     pub fn deinit(self: *Tui) void {
+        self.discardPrepend();
         self.timers.deinit();
         self.uploads.deinit(self.gpa);
         while (self.loop.queue.tryPop() catch null) |event| switch (event) {
@@ -1276,13 +1291,17 @@ pub const Tui = struct {
                         if (going) _ = try self.wheelCall(mouse, index);
                     } else if (button == .wheel_up) {
                         self.view.scrollUp(3);
+                        try self.maybeLoadEarlier();
                     } else {
                         self.view.scrollDown(3);
                     }
                     self.wheel = .{ .call = call, .at_ms = now };
                     self.dirty = true;
                 },
-                else => try self.route(mouse),
+                else => {
+                    try self.route(mouse);
+                    try self.maybeLoadEarlier();
+                },
             },
             .winsize => |size| try self.resize(size),
             .paste_start, .paste_end => {},
@@ -1322,26 +1341,41 @@ pub const Tui = struct {
                         return false;
                     },
                     .replay_start => |rs| {
-                        if (!rs.prepend) self.resetTranscript(.keep_notices);
+                        if (rs.prepend) {
+                            self.beginPrepend();
+                        } else {
+                            self.resetTranscript(.keep_notices);
+                            self.replay_cursor = null;
+                            self.loading_replay_id = null;
+                            self.transcript.running = self.core_status.run != null;
+                        }
                         self.cancelPendingKeys();
                         self.replaying = true;
-                        self.transcript.running = self.core_status.run != null;
                     },
-                    .replay_end => {
+                    .replay_end => |re| {
                         self.replaying = false;
-                        self.syncTranscriptJobs();
-                        if (self.ended_notice) |text| {
-                            self.ended_notice = null;
-                            self.transcript.items.append(
-                                self.gpa,
-                                .{ .notice = .{ .kind = .err, .text = text } },
-                            ) catch |err| {
-                                self.gpa.free(text);
-                                return err;
-                            };
-                            try self.note(.info, "the conversation above is what the session file recorded");
+                        self.replay_cursor = re.cursor;
+                        self.loading_replay_id = null;
+                        if (self.prepending) {
+                            try self.finishPrepend();
+                        } else {
+                            self.syncTranscriptJobs();
+                            if (self.ended_notice) |text| {
+                                self.ended_notice = null;
+                                self.transcript.items.append(
+                                    self.gpa,
+                                    .{ .notice = .{ .kind = .err, .text = text } },
+                                ) catch |err| {
+                                    self.gpa.free(text);
+                                    return err;
+                                };
+                                try self.note(.info, "the conversation above is what the session file recorded");
+                            }
+                            self.view.toBottom();
                         }
-                        self.view.toBottom();
+                        if (self.replay_cursor != null and self.transcript.items.items.len < replay_min_items) {
+                            try self.loadEarlier();
+                        }
                     },
                     .queued_prompt => |prompt| self.queued.append(self.gpa, prompt) catch |err| {
                         self.gpa.free(prompt);
@@ -1449,11 +1483,13 @@ pub const Tui = struct {
                         self.view.last = null;
                         const id = call.id.ptr;
                         self.transcript.apply(update);
-                        const items = self.transcript.items.items;
-                        var at = items.len;
-                        while (at > 0) {
-                            at -= 1;
-                            if (items[at] == .tool and items[at].tool.id.ptr == id) break self.view.inserted(at);
+                        if (!self.prepending) {
+                            const items = self.transcript.items.items;
+                            var at = items.len;
+                            while (at > 0) {
+                                at -= 1;
+                                if (items[at] == .tool and items[at].tool.id.ptr == id) break self.view.inserted(at);
+                            }
                         }
                         if (!self.replaying) self.view.noteOutput();
                     },
@@ -1507,7 +1543,10 @@ pub const Tui = struct {
             },
             .core_ended => |output| {
                 self.cancelPendingKeys();
+                self.discardPrepend();
                 self.replaying = false;
+                self.replay_cursor = null;
+                self.loading_replay_id = null;
                 if (self.end_reason) |old| self.gpa.free(old);
                 self.end_reason = output;
                 self.outcome = if (self.core_answered) .core_ended else .core_failed;
@@ -1538,6 +1577,7 @@ pub const Tui = struct {
         };
         const sent = self.pending.orderedRemove(index);
         if (self.restart_id == sent.id) self.restart_id = null;
+        if (self.loading_replay_id == sent.id) self.loading_replay_id = null;
         switch (response.outcome) {
             .err => |err| {
                 defer self.gpa.free(err.message);
@@ -1667,6 +1707,9 @@ pub const Tui = struct {
     }
 
     fn resetTranscript(self: *Tui, mode: enum { all, keep_notices }) void {
+        self.discardPrepend();
+        self.replay_cursor = null;
+        self.loading_replay_id = null;
         // The memo and the last frame point into the items.
         self.view.last = null;
         self.view.memo.reset();
@@ -1714,18 +1757,88 @@ pub const Tui = struct {
         try self.showChrome();
     }
 
-    /// Subscribes to live events and replays the root agent's transcript.
+    /// Subscribes to live events and replays the latest page of the root agent's transcript.
     fn subscribe(self: *Tui) !void {
         const session = self.session orelse return;
+        self.replay_cursor = null;
+        self.loading_replay_id = null;
         const sub: protocol.Request.Method = .{ .subscribe = try self.gpa.dupe(u8, session.id) };
         if (!self.request(sub, null)) {
             (protocol.Request{ .id = 0, .method = sub }).deinit(self.gpa);
             return;
         }
-        const rep: protocol.Request.Method = .{ .replay = .{ .agent = try self.gpa.dupe(u8, session.id) } };
+        const rep: protocol.Request.Method = .{ .replay = .{
+            .agent = try self.gpa.dupe(u8, session.id),
+            .limit = replay_page_limit,
+        } };
         if (!self.request(rep, null)) {
             (protocol.Request{ .id = 0, .method = rep }).deinit(self.gpa);
         }
+    }
+
+    fn discardPrepend(self: *Tui) void {
+        for (self.prepend_tail.items) |*item| item.deinit(self.gpa);
+        self.prepend_tail.deinit(self.gpa);
+        self.prepend_tail = .empty;
+        for (self.prepend_held.items) |*item| item.deinit(self.gpa);
+        self.prepend_held.deinit(self.gpa);
+        self.prepend_held = .empty;
+        self.prepending = false;
+    }
+
+    fn beginPrepend(self: *Tui) void {
+        self.discardPrepend();
+        self.prepend_tail = self.transcript.items;
+        self.prepend_held = self.transcript.held;
+        self.transcript.items = .empty;
+        self.transcript.held = .empty;
+        self.transcript.running = false;
+        self.prepending = true;
+    }
+
+    fn finishPrepend(self: *Tui) !void {
+        self.prepending = false;
+        self.transcript.release();
+        const added = self.transcript.items.items.len;
+        self.transcript.items.ensureUnusedCapacity(self.gpa, self.prepend_tail.items.len) catch |err| {
+            self.discardPrepend();
+            return err;
+        };
+        self.transcript.items.appendSliceAssumeCapacity(self.prepend_tail.items);
+        self.prepend_tail.deinit(self.gpa);
+        self.prepend_tail = .empty;
+        self.transcript.held = self.prepend_held;
+        self.prepend_held = .empty;
+        self.transcript.running = self.core_status.run != null;
+        self.transcript.generation +%= 1;
+        self.view.prepended(added);
+        if (self.wheel) |*wheel| if (wheel.call) |*call| {
+            call.* += added;
+        };
+    }
+
+    fn maybeLoadEarlier(self: *Tui) !void {
+        if (self.replay_cursor == null or self.loading_replay_id != null or self.replaying or !self.attached) return;
+        if (!self.view.follow and self.view.bars.scroll_view.scroll.top <= replay_preload_items) {
+            try self.loadEarlier();
+        }
+    }
+
+    fn loadEarlier(self: *Tui) !void {
+        const cursor = self.replay_cursor orelse return;
+        if (self.loading_replay_id != null or self.replaying or !self.attached) return;
+        const session = self.session orelse return;
+        const id = self.next_id;
+        const rep: protocol.Request.Method = .{ .replay = .{
+            .agent = try self.gpa.dupe(u8, session.id),
+            .limit = replay_page_limit,
+            .before = cursor,
+        } };
+        if (!self.request(rep, null)) {
+            (protocol.Request{ .id = 0, .method = rep }).deinit(self.gpa);
+            return;
+        }
+        self.loading_replay_id = id;
     }
 
     fn resetConnection(self: *Tui) void {
@@ -3595,7 +3708,10 @@ pub const Tui = struct {
                 if (self.next_id != id) self.restart_id = id;
             },
             .@"suspend" => return .@"suspend",
-            .page_up => self.view.pageUp(),
+            .page_up => {
+                self.view.pageUp();
+                try self.maybeLoadEarlier();
+            },
             .page_down => self.view.pageDown(),
             .scroll_bottom => {
                 if (self.hasActiveMode("transcript")) self.popModeNamed("transcript");
@@ -3629,8 +3745,14 @@ pub const Tui = struct {
                 self.key_hints_visible = !self.key_hints_visible;
             },
             .focus_next => _ = try self.view.focusMove(&self.transcript, .next),
-            .focus_prev => _ = try self.view.focusMove(&self.transcript, .prev),
-            .focus_first => _ = try self.view.focusMove(&self.transcript, .first),
+            .focus_prev => {
+                _ = try self.view.focusMove(&self.transcript, .prev);
+                try self.maybeLoadEarlier();
+            },
+            .focus_first => {
+                _ = try self.view.focusMove(&self.transcript, .first);
+                try self.maybeLoadEarlier();
+            },
             .focus_last => _ = try self.view.focusMove(&self.transcript, .last),
             .toggle_focused => {
                 if (!self.view.toggleFocused(&self.transcript)) return .passed;
@@ -3715,6 +3837,7 @@ pub const Tui = struct {
         const generation = self.transcript.generation;
         self.transcript.drainSyntaxNotice();
         if (self.transcript.generation != generation) self.dirty = true;
+        try self.maybeLoadEarlier();
     }
 
     fn render(self: *Tui, win: vaxis.Window) !void {
@@ -5837,6 +5960,104 @@ test "replay_start replaces pre-replay transcript items without dropping notices
     try testing.expectEqual(@as(usize, 2), items.len);
     try testing.expectEqualStrings("startup warning", items[0].notice.text);
     try testing.expectEqualStrings("live before replay", items[1].assistant.text.items);
+}
+
+test "subscribe requests a paginated replay and scrolling near the top loads earlier pages without jumping" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    // Initial subscribe must request a bounded replay page.
+    const initial = blk: {
+        for (harness.sent.requests.items) |req| {
+            if (req.method == .replay) break :blk req.method.replay;
+        }
+        return error.TestUnexpectedResult;
+    };
+    try testing.expect(initial.limit != null);
+    try testing.expectEqual(@as(?u64, null), initial.before);
+
+    // Deliver an initial page of 25 items with an earlier cursor.
+    try harness.apply(.{ .replay_start = .{} });
+    for (0..25) |i| {
+        const msg = try testing.allocator.print("latest {d}", .{i});
+        try harness.apply(.{ .user_message = .{ .text = msg, .time = @intCast(100 + i) } });
+    }
+    try harness.apply(.{ .replay_end = .{ .cursor = 42 } });
+    try testing.expectEqual(@as(usize, 25), tui.transcript.items.items.len);
+    try testing.expect(tui.view.follow);
+
+    // Scroll near the top with a focused item; TUI requests the earlier page once.
+    tui.view.follow = false;
+    tui.view.bars.scroll_view.scroll.top = 2;
+    tui.view.focus = .{ .index = 4, .group = false };
+    const before_count = harness.sent.count(.replay);
+    try harness.key(vaxis.Key.page_up);
+    try testing.expectEqual(before_count + 1, harness.sent.count(.replay));
+    const page_req = harness.sent.requests.items[harness.sent.requests.items.len - 1].method.replay;
+    try testing.expectEqual(@as(?u64, 42), page_req.before);
+    try testing.expectEqual(initial.limit, page_req.limit);
+
+    // Repeating page_up while the page is in flight must not send a duplicate replay request.
+    try harness.key(vaxis.Key.page_up);
+    try testing.expectEqual(before_count + 1, harness.sent.count(.replay));
+
+    // Deliver the earlier page; viewport scroll.top and focus shift by the prepended count.
+    try harness.apply(.{ .replay_start = .{ .prepend = true } });
+    try harness.apply(.{ .user_message = .{ .text = try dupe("old 0"), .time = 1 } });
+    try harness.apply(.{ .user_message = .{ .text = try dupe("old 1"), .time = 2 } });
+    try harness.apply(.{ .text_delta = try dupe("old reply") });
+    try harness.apply(.{ .replay_end = .{ .cursor = null } });
+
+    const items = tui.transcript.items.items;
+    try testing.expectEqual(@as(usize, 28), items.len);
+    try testing.expectEqualStrings("old 0", items[0].user.text);
+    try testing.expectEqualStrings("old 1", items[1].user.text);
+    try testing.expectEqualStrings("old reply", items[2].assistant.text.items);
+    try testing.expectEqualStrings("latest 0", items[3].user.text);
+    try testing.expect(!tui.view.follow);
+    try testing.expectEqual(@as(u32, 5), tui.view.bars.scroll_view.scroll.top);
+    try testing.expectEqual(@as(usize, 7), tui.view.focus.?.index);
+
+    // With cursor exhausted (null), further upward scrolls send no more replay requests.
+    tui.view.bars.scroll_view.scroll.top = 0;
+    try harness.key(vaxis.Key.page_up);
+    try testing.expectEqual(before_count + 1, harness.sent.count(.replay));
+}
+
+test "prepend replay preserves queued prompts and live transcript items" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try harness.apply(.{ .queued_prompt = try dupe("waiting") });
+    try harness.apply(.{ .user_message = .{ .text = try dupe("current"), .time = 50 } });
+
+    try harness.apply(.{ .replay_start = .{ .prepend = true } });
+    try harness.apply(.{ .user_message = .{ .text = try dupe("earlier"), .time = 10 } });
+    try harness.apply(.{ .replay_end = .{ .cursor = 7 } });
+
+    try testing.expectEqual(@as(usize, 1), tui.queued.items.len);
+    try testing.expectEqualStrings("waiting", tui.queued.items[0]);
+    try testing.expectEqual(@as(usize, 2), tui.transcript.items.items.len);
+    try testing.expectEqualStrings("earlier", tui.transcript.items.items[0].user.text);
+    try testing.expectEqualStrings("current", tui.transcript.items.items[1].user.text);
+}
+
+test "core ending during a prepend replay frees staged items cleanly" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    try harness.apply(.{ .user_message = .{ .text = try dupe("existing"), .time = 20 } });
+    try harness.apply(.{ .replay_start = .{ .prepend = true } });
+    try harness.apply(.{ .user_message = .{ .text = try dupe("partial earlier"), .time = 10 } });
+
+    try testing.expect(!try tui.handle(.{ .core_ended = try dupe("") }));
+    try testing.expect(tui.needsFrame());
 }
 
 test "a resync replay takes the place of the transcript and shows each prompt" {
