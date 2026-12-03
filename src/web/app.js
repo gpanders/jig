@@ -7,10 +7,11 @@ const decoder = new TextDecoder();
 
 let client = "";
 let events = null;
-let nextId = 1;
+let nextId = 10;
 const pending = new Map();
 
 let session = null;
+let connectingSession = "";
 let sessionTitle = "";
 let agents = new Map();
 let viewing = null;
@@ -37,6 +38,9 @@ let tools = new Map();
 let open = null;
 let held = [];
 let replaying = false;
+let replayPrepend = false;
+let replayCursor = null;
+let loadingOlder = false;
 // The transcript messages of a replay in progress, built when it ends.
 let replayed = null;
 // Older chunks of the replay that wait to be built, oldest first.
@@ -333,6 +337,12 @@ function renderBundle(bundle) {
     node.textContent = bundle["text/plain"];
     return node;
   }
+  for (const [mime, value] of Object.entries(bundle)) {
+    if (mime.startsWith("image/") || typeof value !== "string" || !value) continue;
+    const node = el("span", "block");
+    node.textContent = value;
+    return node;
+  }
   return null;
 }
 
@@ -409,6 +419,9 @@ function clearTranscript() {
   replayed = null;
   older = [];
   olderEdge = null;
+  replayCursor = null;
+  replayPrepend = false;
+  loadingOlder = false;
   items = [];
   tools = new Map();
   open = null;
@@ -431,6 +444,8 @@ const TRANSCRIPT_METHODS = new Set([
   "user_message", "reply_start", "thinking_delta", "text_delta", "stream_discard",
   "tool_call", "tool_start", "tool_output", "tool_result", "notice", "event", "compaction",
 ]);
+// How many display records each server-side replay page requests.
+const REPLAY_PAGE = 120;
 // How many messages the end of a replay builds before it measures the page.
 const REPLAY_TAIL = 200;
 // How far above the view older chunks build, in pixels.
@@ -469,7 +484,7 @@ function endReplay() {
   let first = chunks.length;
   for (let count = 0; first > 0 && count < REPLAY_TAIL; ) count += chunks[--first].messages.length;
   older = chunks.slice(0, first);
-  if (older.length > 0) {
+  if (older.length > 0 || replayCursor !== null) {
     olderEdge = el("div", "older-edge");
     $("transcript").append(olderEdge);
   }
@@ -477,11 +492,20 @@ function endReplay() {
   for (const chunk of chunks.slice(first)) for (const message of chunk.messages) handle(message);
 }
 
-// Builds older chunks until the view has a margin of history above it.
+// Builds older chunks until the view has a margin of history above it, and
+// requests the next server-side page when local older chunks run out.
 function buildOlderNear() {
+  if (!olderEdge) return;
   const view = $("transcript");
-  const near = () => olderEdge.getBoundingClientRect().top > view.getBoundingClientRect().top - OLDER_MARGIN_PX;
+  const near = () => olderEdge && olderEdge.getBoundingClientRect().top > view.getBoundingClientRect().top - OLDER_MARGIN_PX;
   while (older.length > 0 && near()) buildOlder();
+  if (older.length === 0 && replayCursor !== null && !loadingOlder && near()) {
+    loadingOlder = true;
+    const before = replayCursor;
+    request("replay", { agent: viewed(), before, limit: REPLAY_PAGE }, (_, err) => {
+      if (err) loadingOlder = false;
+    });
+  }
 }
 
 function buildOlder() {
@@ -506,7 +530,7 @@ function buildOlder() {
   olderEdge.after(fragment);
   view.scrollTop += view.scrollHeight - height;
   for (const job of jobs.values()) applyJobToTool(job);
-  if (older.length === 0) {
+  if (older.length === 0 && replayCursor === null) {
     olderEdge.remove();
     olderEdge = null;
   }
@@ -1436,15 +1460,40 @@ function handle(message) {
         subscribe();
       }
       break;
-    case "replay_start":
+    case "replay_start": {
+      const prepend = Boolean(params?.prepend);
+      if (!prepend) {
+        const notices = items.filter((item) => item.kind === "notice")
+          .concat(held.filter((item) => item.kind === "notice"));
+        clearTranscript();
+        held = notices;
+        renderQueue();
+        $("transcript").classList.add("replaying");
+      }
+      replayPrepend = prepend;
       replaying = true;
       replayed = [];
-      held = [];
-      queued = [];
-      renderQueue();
-      $("transcript").classList.add("replaying");
       break;
-    case "replay_end":
+    }
+    case "replay_end": {
+      const nextCursor = params?.cursor ?? null;
+      if (replayPrepend) {
+        const pageChunks = replayed ? chunkReplay(replayed) : [];
+        replayed = null;
+        replaying = false;
+        replayPrepend = false;
+        loadingOlder = false;
+        replayCursor = nextCursor;
+        older = pageChunks.concat(older);
+        if (older.length === 0 && replayCursor === null && olderEdge) {
+          olderEdge.remove();
+          olderEdge = null;
+        } else {
+          buildOlderNear();
+        }
+        break;
+      }
+      replayCursor = nextCursor;
       if (replayed) endReplay();
       replaying = false;
       releaseHeld();
@@ -1457,6 +1506,7 @@ function handle(message) {
       syncToolsTimer();
       updateJumpBottom();
       break;
+    }
     case "reply_start": replyTime = params.time; seen(replyTime); break;
     case "user_message": user(params.text, params.time); break;
     case "queued_prompt": queued.push(params); renderQueue(); break;
@@ -1564,7 +1614,9 @@ function handle(message) {
 }
 
 function subscribe() {
-  request("subscribe", viewed());
+  const id = viewed();
+  if (!viewing || viewedAgent()) request("subscribe", id);
+  request("replay", { agent: id, limit: REPLAY_PAGE });
 }
 
 function rootId(id) {
@@ -1572,7 +1624,7 @@ function rootId(id) {
 }
 
 function viewed() {
-  return viewing ?? session?.id ?? "";
+  return viewing ?? session?.id ?? connectingSession ?? "";
 }
 
 function view(id) {
@@ -1598,6 +1650,33 @@ function renderView() {
   renderTitle();
   renderSend();
   showSessions(sessionList);
+}
+
+function applyAttach(result, shouldSubscribe) {
+  if (!result) return;
+  options = readOptions(result.options);
+  setThinking(options.thinking);
+  setTools(options.tools);
+  setTimestamps(options.timestamps);
+  session = result.session;
+  connectingSession = session.id;
+  agents = new Map((result.agents ?? []).map((agent) => [agent.id, agent]));
+  if (viewing && !agents.has(viewing)) viewing = null;
+  const root = (result.agents ?? []).find((a) => !a.parent);
+  sessionTitle = root?.title ?? "";
+  models = session.models;
+  selection = { model: session.model, level: session.level };
+  renderHeader();
+  queued = [];
+  clearJobs();
+  for (const job of result.jobs ?? []) jobs.set(job.id, { ...job });
+  renderJobs();
+  if (result.usage) handle({ method: "usage", params: result.usage });
+  for (const dialog of result.dialogs ?? []) handle({ method: "dialog_open", params: dialog });
+  renderQueue();
+  renderView();
+  listSessions();
+  if (shouldSubscribe) subscribe();
 }
 
 function attach() {
@@ -1628,31 +1707,7 @@ function attach() {
       "application/sql",
       "image/*",
     ],
-  }, (result) => {
-    if (!result) return;
-    options = readOptions(result.options);
-    setThinking(options.thinking);
-    setTools(options.tools);
-    setTimestamps(options.timestamps);
-    session = result.session;
-    agents = new Map((result.agents ?? []).map((agent) => [agent.id, agent]));
-    if (viewing && !agents.has(viewing)) viewing = null;
-    const root = (result.agents ?? []).find((a) => !a.parent);
-    sessionTitle = root?.title ?? "";
-    models = session.models;
-    selection = { model: session.model, level: session.level };
-    renderHeader();
-    queued = [];
-    clearJobs();
-    for (const job of result.jobs ?? []) jobs.set(job.id, { ...job });
-    renderJobs();
-    if (result.usage) handle({ method: "usage", params: result.usage });
-    for (const dialog of result.dialogs ?? []) handle({ method: "dialog_open", params: dialog });
-    renderQueue();
-    renderView();
-    listSessions();
-    subscribe();
-  });
+  }, (result) => applyAttach(result, true));
 }
 
 function sessionInHash() {
@@ -1752,22 +1807,43 @@ function reloadAll(forceOverride) {
   });
 }
 
-function connect(id) {
+function connect(id, opts) {
   if (events) events.close();
   pending.clear();
   restartPending = "";
   renderRestartPending();
   if (id !== session?.id) viewing = null;
+  connectingSession = id || "";
+  const bootstrap = Boolean(id);
+  let opened = false;
   const params = new URLSearchParams({ token, session: id });
+  if (bootstrap) {
+    params.set("bootstrap", "1");
+    params.set("limit", String(REPLAY_PAGE));
+    clearTranscript();
+    pending.set(1, { method: "attach", done: (result) => applyAttach(result, false) });
+  }
   const source = new EventSource(`/events?${params}`);
   events = source;
   source.addEventListener("hello", (event) => {
+    const reconnected = opened;
+    opened = true;
     client = JSON.parse(event.data).client;
     restartPending = "";
     renderRestartPending();
-    for (const [id] of pending) settle({ id, error: { code: "detached", message: "reconnected" } });
+    for (const [reqId] of pending) {
+      if (bootstrap && !reconnected && reqId === 1) continue;
+      settle({ id: reqId, error: { code: "detached", message: "reconnected" } });
+    }
     $("dialogs").replaceChildren();
-    attach();
+    if (bootstrap) {
+      if (reconnected) {
+        clearTranscript();
+        pending.set(1, { method: "attach", done: (result) => applyAttach(result, false) });
+      }
+    } else {
+      attach();
+    }
   });
   source.addEventListener("reload", () => {
     waitForReload();
@@ -1785,6 +1861,12 @@ function connect(id) {
   };
   source.onerror = () => {
     if (reloading) return;
+    if (!opened && opts?.fallbackToOpen && source.readyState === EventSource.CLOSED) {
+      source.close();
+      if (events === source) events = null;
+      openSession("");
+      return;
+    }
     if (source.readyState === EventSource.CLOSED) statusLine("Cannot connect to the session", "");
     else statusLine("Reconnecting", "");
   };
@@ -2109,7 +2191,7 @@ darkQuery.addEventListener("change", applyLook);
 sessionsTimer = setInterval(listSessions, 30000);
 setInterval(pollStatus, 2000);
 $("transcript").addEventListener("scroll", () => {
-  if (older.length > 0) buildOlderNear();
+  if (older.length > 0 || replayCursor !== null) buildOlderNear();
   const top = $("transcript").scrollTop;
   if (isAtBottom()) pinned = true;
   else if (top < lastTop) pinned = false;
@@ -2307,4 +2389,6 @@ setThinking(options.thinking);
 setTools(options.tools);
 setTimestamps(options.timestamps);
 renderSend();
-openSession(sessionInHash());
+const initialSession = sessionInHash();
+if (initialSession && initialSession !== "new") connect(initialSession, { fallbackToOpen: true });
+else openSession(initialSession);

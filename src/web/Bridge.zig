@@ -118,6 +118,20 @@ pub const Client = struct {
         closed,
     };
 
+    pub fn tryPop(self: *Client) ?Event {
+        self.queue_lock.lockUncancelable(self.io);
+        defer self.queue_lock.unlock(self.io);
+        if (self.queue_head >= self.queue.items.len) return null;
+        const ev = self.queue.items[self.queue_head];
+        self.queue_head += 1;
+        self.queue_room.set(self.io);
+        if (self.queue_head == self.queue.items.len) {
+            self.queue.clearRetainingCapacity();
+            self.queue_head = 0;
+        }
+        return ev;
+    }
+
     pub fn popTimeout(self: *Client, timeout_ms: u64) PopResult {
         const deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, @intCast(timeout_ms));
         while (true) {

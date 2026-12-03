@@ -15,38 +15,62 @@ const http = std.http;
 
 const heartbeat_ms: u64 = 15_000;
 const max_rpc_body_bytes: usize = 4 * 1024 * 1024;
+const max_sse_batch_events: usize = 256;
+const max_sse_batch_bytes: usize = 256 * 1024;
+
+const web_bootstrap_attach =
+    "{\"id\":1,\"method\":\"attach\",\"params\":{\"version\":1,\"name\":\"web\"," ++
+    "\"options\":{\"thinking\":\"hidden\",\"tools\":\"coalesced\",\"divider\":900,\"timestamps\":false}," ++
+    "\"accept\":[\"application/vnd.jig.code+json\",\"text/x-diff\",\"application/vnd.jig.segments+json\"," ++
+    "\"text/*\",\"application/json\",\"application/javascript\",\"application/x-javascript\"," ++
+    "\"application/ecmascript\",\"application/x-sh\",\"application/x-shellscript\",\"application/x-lua\"," ++
+    "\"application/x-python\",\"application/x-ruby\",\"application/typescript\",\"application/yaml\"," ++
+    "\"application/x-yaml\",\"application/toml\",\"application/xml\",\"application/sql\",\"image/*\"]}}";
 
 const EmbeddedAsset = struct {
     content: []const u8,
     content_type: []const u8,
+    etag: []const u8 = "",
+    cache_control: []const u8 = "no-store",
 };
 
+fn comptimeEtag(comptime data: []const u8) []const u8 {
+    comptime {
+        @setEvalBranchQuota(data.len * 4 + 1024);
+        const hash = std.hash.Wyhash.hash(0, data);
+        return std.fmt.comptimePrint("\"{x:0>16}\"", .{hash});
+    }
+}
+
+fn embeddedAsset(
+    comptime content: []const u8,
+    comptime content_type: []const u8,
+    comptime cache_control: []const u8,
+) EmbeddedAsset {
+    return .{
+        .content = content,
+        .content_type = content_type,
+        .etag = comptimeEtag(content),
+        .cache_control = cache_control,
+    };
+}
+
+const vendor_cache = "public, max-age=86400";
+
 const embedded_assets = std.StaticStringMap(EmbeddedAsset).initComptime(.{
-    .{ "/", EmbeddedAsset{ .content = @embedFile("web/index.html"), .content_type = "text/html; charset=utf-8" } },
-    .{
-        "/app.js",
-        EmbeddedAsset{ .content = @embedFile("web/app.js"), .content_type = "text/javascript; charset=utf-8" },
-    },
+    .{ "/", embeddedAsset(@embedFile("web/index.html"), "text/html; charset=utf-8", "private, no-cache") },
+    .{ "/app.js", embeddedAsset(@embedFile("web/app.js"), "text/javascript; charset=utf-8", "private, no-cache") },
     .{
         "/vendor/highlight.min.js",
-        EmbeddedAsset{
-            .content = @embedFile("web/vendor/highlight.min.js"),
-            .content_type = "text/javascript; charset=utf-8",
-        },
+        embeddedAsset(@embedFile("web/vendor/highlight.min.js"), "text/javascript; charset=utf-8", vendor_cache),
     },
     .{
         "/vendor/zig.min.js",
-        EmbeddedAsset{
-            .content = @embedFile("web/vendor/zig.min.js"),
-            .content_type = "text/javascript; charset=utf-8",
-        },
+        embeddedAsset(@embedFile("web/vendor/zig.min.js"), "text/javascript; charset=utf-8", vendor_cache),
     },
     .{
         "/vendor/markdown-it.min.js",
-        EmbeddedAsset{
-            .content = @embedFile("web/vendor/markdown-it.min.js"),
-            .content_type = "text/javascript; charset=utf-8",
-        },
+        embeddedAsset(@embedFile("web/vendor/markdown-it.min.js"), "text/javascript; charset=utf-8", vendor_cache),
     },
 });
 
@@ -627,7 +651,7 @@ pub const App = struct {
             return respondText(req, .not_found, "not found\n");
         }
         if (embedded_assets.get(path)) |asset| {
-            return respondBytes(req, .ok, asset.content, asset.content_type);
+            return respondAsset(req, asset);
         }
         respondText(req, .not_found, "not found\n");
     }
@@ -720,70 +744,247 @@ pub const App = struct {
 
     fn handleEvents(self: *App, arena: Allocator, req: *http.Server.Request, query_raw: []const u8) void {
         const sid = (queryParam(arena, query_raw, "session") catch null) orelse "";
-        const target = self.cores.resolveTarget(arena, sid) catch {
-            return respondText(req, .not_found, "unknown session\n");
-        } orelse return respondText(req, .not_found, "no active session\n");
+        const bootstrap_val = (queryParam(arena, query_raw, "bootstrap") catch null) orelse "";
+        const do_bootstrap = sid.len > 0 and std.mem.eql(u8, bootstrap_val, "1");
+        const limit_param: ?u32 = blk: {
+            const raw = (queryParam(arena, query_raw, "limit") catch null) orelse break :blk null;
+            break :blk std.fmt.parseInt(u32, raw, 10) catch null;
+        };
 
-        const client = self.bridge.connect(arena, target) catch {
-            return respondText(req, .service_unavailable, "core unavailable\n");
+        const client = self.connectEventsClient(arena, sid) catch |err| switch (err) {
+            error.NotFound => return respondText(req, .not_found, "unknown session\n"),
+            error.NoActiveSession => return respondText(req, .not_found, "no active session\n"),
+            error.Unavailable => return respondText(req, .service_unavailable, "core unavailable\n"),
         };
         defer self.bridge.disconnect(client);
 
-        var stream_buf: [4096]u8 = undefined;
+        if (do_bootstrap) {
+            self.bootstrapClient(arena, client.tokenSlice(), sid, limit_param);
+        }
+
+        const use_gzip = acceptsGzip(req);
+        const plain_headers = [_]http.Header{
+            .{ .name = "content-type", .value = "text/event-stream" },
+            .{ .name = "cache-control", .value = "no-store" },
+        };
+        const gzip_headers = [_]http.Header{
+            .{ .name = "content-type", .value = "text/event-stream" },
+            .{ .name = "cache-control", .value = "no-store" },
+            .{ .name = "content-encoding", .value = "gzip" },
+            .{ .name = "vary", .value = "accept-encoding" },
+        };
+
+        var stream_buf: [16 * 1024]u8 = undefined;
         var body = req.respondStreaming(&stream_buf, .{
             .respond_options = .{
                 .status = .ok,
                 .keep_alive = false,
                 .transfer_encoding = .none,
-                .extra_headers = &.{
-                    .{ .name = "content-type", .value = "text/event-stream" },
-                    .{ .name = "cache-control", .value = "no-store" },
-                },
+                .extra_headers = if (use_gzip) &gzip_headers else &plain_headers,
             },
         }) catch return;
 
-        writeSse(&body, "retry: 500\n\n") catch return;
-        const hello_line = arena.print("event: hello\ndata: {{\"client\":\"{s}\"}}\n\n", .{
+        var gz_state: ?*GzipStream = null;
+        defer if (gz_state) |gz| self.gpa.destroy(gz);
+        if (use_gzip) {
+            const gz = self.gpa.create(GzipStream) catch return;
+            gz.comp = std.compress.flate.Compress.init(
+                &body.writer,
+                &gz.buf,
+                .gzip,
+                .fastest,
+            ) catch {
+                self.gpa.destroy(gz);
+                return;
+            };
+            gz_state = gz;
+        }
+        const out: *Io.Writer = if (gz_state) |gz| &gz.comp.writer else &body.writer;
+
+        const hello_line = arena.print("retry: 500\n\nevent: hello\ndata: {{\"client\":\"{s}\"}}\n\n", .{
             client.tokenSlice(),
         }) catch return;
-        writeSse(&body, hello_line) catch return;
+        out.writeAll(hello_line) catch return;
+        flushSse(&body, gz_state) catch return;
 
         while (true) {
             switch (client.popTimeout(heartbeat_ms)) {
-                .timeout => writeSse(&body, ": \n\n") catch return,
-                .closed => return,
-                .event => |ev| {
-                    defer ev.deinit(self.gpa);
-                    writeSseEvent(&body, ev) catch return;
+                .timeout => {
+                    out.writeAll(": \n\n") catch return;
+                    flushSse(&body, gz_state) catch return;
+                },
+                .closed => {
+                    if (gz_state) |gz| {
+                        gz.comp.finish() catch return;
+                        body.writer.flush() catch return;
+                        body.flush() catch return;
+                    }
+                    return;
+                },
+                .event => |first| {
+                    var batch_bytes: usize = 0;
+                    var batch_count: usize = 0;
+                    {
+                        defer first.deinit(self.gpa);
+                        batch_bytes += writeSseEvent(out, first) catch return;
+                        batch_count += 1;
+                    }
+                    while (batch_count < max_sse_batch_events and batch_bytes < max_sse_batch_bytes) {
+                        const next = client.tryPop() orelse break;
+                        defer next.deinit(self.gpa);
+                        batch_bytes += writeSseEvent(out, next) catch return;
+                        batch_count += 1;
+                    }
+                    flushSse(&body, gz_state) catch return;
                 },
             }
         }
     }
+
+    fn bootstrapClient(
+        self: *App,
+        arena: Allocator,
+        client_token: []const u8,
+        sid: []const u8,
+        limit: ?u32,
+    ) void {
+        _ = self.bridge.send(client_token, web_bootstrap_attach);
+        var sub_out: Io.Writer.Allocating = .init(arena);
+        var sub_jw: std.json.Stringify = .{ .writer = &sub_out.writer };
+        sub_jw.write(.{ .id = @as(u32, 2), .method = "subscribe", .params = sid }) catch return;
+        _ = self.bridge.send(client_token, sub_out.written());
+
+        var rep_out: Io.Writer.Allocating = .init(arena);
+        var rep_jw: std.json.Stringify = .{ .writer = &rep_out.writer };
+        if (limit) |n| {
+            rep_jw.write(.{
+                .id = @as(u32, 3),
+                .method = "replay",
+                .params = .{ .agent = sid, .limit = n },
+            }) catch return;
+        } else {
+            rep_jw.write(.{
+                .id = @as(u32, 3),
+                .method = "replay",
+                .params = .{ .agent = sid },
+            }) catch return;
+        }
+        _ = self.bridge.send(client_token, rep_out.written());
+    }
+
+    fn connectEventsClient(
+        self: *App,
+        arena: Allocator,
+        sid: []const u8,
+    ) error{ NotFound, NoActiveSession, Unavailable }!*Bridge.Client {
+        const target = (self.cores.resolveTarget(arena, sid) catch return error.NotFound) orelse
+            return error.NoActiveSession;
+        if (self.bridge.connect(arena, target)) |client| return client else |_| {}
+        if (sid.len == 0) return error.Unavailable;
+
+        const opened = self.cores.openSession(arena, sid) catch |err| switch (err) {
+            error.NotFound => return error.NotFound,
+            error.Unavailable, error.OutOfMemory => return error.Unavailable,
+        } orelse return error.NoActiveSession;
+        const retry_target = (self.cores.resolveTarget(arena, opened) catch return error.NotFound) orelse
+            return error.NoActiveSession;
+        return self.bridge.connect(arena, retry_target) catch return error.Unavailable;
+    }
 };
 
-fn writeSse(body: *http.BodyWriter, bytes: []const u8) !void {
-    try body.writer.writeAll(bytes);
+const GzipStream = struct {
+    comp: std.compress.flate.Compress,
+    buf: [std.compress.flate.max_window_len]u8,
+};
+
+fn flushSse(body: *http.BodyWriter, gz_state: ?*GzipStream) !void {
+    if (gz_state) |gz| try gz.comp.writer.flush();
     try body.writer.flush();
     try body.flush();
 }
 
-fn writeSseEvent(body: *http.BodyWriter, ev: Bridge.Event) !void {
+fn writeSseEvent(writer: *Io.Writer, ev: Bridge.Event) !usize {
     switch (ev) {
         .hello => |data| {
-            try body.writer.writeAll("event: hello\ndata: ");
-            try body.writer.writeAll(data);
-            try body.writer.writeAll("\n\n");
+            try writer.writeAll("event: hello\ndata: ");
+            try writer.writeAll(data);
+            try writer.writeAll("\n\n");
+            return data.len + 22;
         },
         .message => |data| {
-            try body.writer.writeAll("data: ");
-            try body.writer.writeAll(data);
-            try body.writer.writeAll("\n\n");
+            try writer.writeAll("data: ");
+            try writer.writeAll(data);
+            try writer.writeAll("\n\n");
+            return data.len + 8;
         },
-        .reload => try body.writer.writeAll("event: reload\ndata: {}\n\n"),
-        .end => try body.writer.writeAll("event: end\ndata: {}\n\n"),
+        .reload => {
+            try writer.writeAll("event: reload\ndata: {}\n\n");
+            return 24;
+        },
+        .end => {
+            try writer.writeAll("event: end\ndata: {}\n\n");
+            return 21;
+        },
     }
-    try body.writer.flush();
-    try body.flush();
+}
+
+fn acceptsGzip(req: *const http.Server.Request) bool {
+    var it = req.iterateHeaders();
+    while (it.next()) |hdr| {
+        if (!std.ascii.eqlIgnoreCase(hdr.name, "accept-encoding")) continue;
+        var items = std.mem.splitScalar(u8, hdr.value, ',');
+        while (items.next()) |raw_item| {
+            const item = std.mem.trim(u8, raw_item, " \t");
+            var parts = std.mem.splitScalar(u8, item, ';');
+            const coding = std.mem.trim(u8, parts.first(), " \t");
+            if (!std.ascii.eqlIgnoreCase(coding, "gzip")) continue;
+            var disallowed = false;
+            while (parts.next()) |raw_param| {
+                const param = std.mem.trim(u8, raw_param, " \t");
+                if (param.len < 2 or (param[0] != 'q' and param[0] != 'Q')) continue;
+                const eq = std.mem.findScalar(u8, param, '=') orelse continue;
+                const qval = std.mem.trim(u8, param[eq + 1 ..], " \t");
+                if (std.fmt.parseFloat(f32, qval)) |q| {
+                    if (q <= 0) disallowed = true;
+                } else |_| {}
+            }
+            if (!disallowed) return true;
+        }
+    }
+    return false;
+}
+
+fn etagMatches(req: *const http.Server.Request, etag: []const u8) bool {
+    if (etag.len == 0) return false;
+    var it = req.iterateHeaders();
+    while (it.next()) |hdr| {
+        if (!std.ascii.eqlIgnoreCase(hdr.name, "if-none-match")) continue;
+        var tags = std.mem.splitScalar(u8, hdr.value, ',');
+        while (tags.next()) |raw| {
+            var tag = std.mem.trim(u8, raw, " \t");
+            if (std.mem.eql(u8, tag, "*")) return true;
+            if (std.mem.startsWith(u8, tag, "W/")) tag = tag[2..];
+            if (std.mem.eql(u8, tag, etag)) return true;
+        }
+    }
+    return false;
+}
+
+fn respondAsset(req: *http.Server.Request, asset: EmbeddedAsset) void {
+    if (etagMatches(req, asset.etag)) {
+        const headers = [_]http.Header{
+            .{ .name = "etag", .value = asset.etag },
+            .{ .name = "cache-control", .value = asset.cache_control },
+        };
+        req.respond("", .{ .status = .not_modified, .extra_headers = &headers }) catch {}; // ziglint-ignore: Z026
+        return;
+    }
+    const headers = [_]http.Header{
+        .{ .name = "content-type", .value = asset.content_type },
+        .{ .name = "cache-control", .value = asset.cache_control },
+        .{ .name = "etag", .value = asset.etag },
+    };
+    req.respond(asset.content, .{ .status = .ok, .extra_headers = &headers }) catch {}; // ziglint-ignore: Z026
 }
 
 fn respondBytes(req: *http.Server.Request, status: http.Status, body: []const u8, content_type: []const u8) void {
@@ -1386,6 +1587,367 @@ test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" 
     try testing.expectEqual(RunOutcome.reload, outcome);
 }
 
+test "web: static embedded assets send ETag, Cache-Control, and 304 on If-None-Match" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+
+    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env: std.process.Environ.Map = .init(arena);
+
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok123",
+        .jig_exe = "/nonexistent",
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = null,
+        .assets_dir = null,
+    });
+
+    var run_task = try io.concurrent(App.run, .{&app});
+    defer {
+        app.stop_requested.store(true, .release);
+        app.cores.changed.set(io);
+        _ = run_task.await(io);
+        _ = app.close();
+    }
+
+    const host = try arena.print("127.0.0.1:{d}", .{port});
+    const app_js = try rawHttpWithHeaders(arena, io, port, "GET", "/app.js", host, "", "");
+    try testing.expectEqual(@as(u16, 200), app_js.status);
+    const app_etag = findHeader(app_js.headers, "etag") orelse return error.MissingEtag;
+    try testing.expectEqualStrings("private, no-cache", findHeader(app_js.headers, "cache-control") orelse "");
+
+    const not_mod = try rawHttpWithHeaders(
+        arena,
+        io,
+        port,
+        "GET",
+        "/app.js",
+        host,
+        try arena.print("If-None-Match: {s}\r\n", .{app_etag}),
+        "",
+    );
+    try testing.expectEqual(@as(u16, 304), not_mod.status);
+    try testing.expectEqual(@as(usize, 0), not_mod.body.len);
+
+    const vendor = try rawHttpWithHeaders(arena, io, port, "GET", "/vendor/zig.min.js", host, "", "");
+    try testing.expectEqual(@as(u16, 200), vendor.status);
+    try testing.expect(findHeader(vendor.headers, "etag") != null);
+    try testing.expectEqualStrings("public, max-age=86400", findHeader(vendor.headers, "cache-control") orelse "");
+}
+
+test "web: SSE streams gzip with sync-flush when Accept-Encoding includes gzip" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
+    const unix_addr = try shims.unixAddress(sock_path);
+    var unix_server = try unix_addr.listen(io, .{});
+    defer unix_server.deinit(io);
+
+    var core_task = try io.concurrent(struct {
+        fn run(srv: *Io.net.Server, task_io: Io) void {
+            while (true) {
+                const conn = srv.accept(task_io) catch return;
+                defer conn.close(task_io);
+                var rbuf: [1024]u8 = undefined;
+                var wbuf: [1024]u8 = undefined;
+                var r = conn.reader(task_io, &rbuf);
+                var w = conn.writer(task_io, &wbuf);
+                var line_buf: [1024]u8 = undefined;
+                var aw = Io.Writer.fixed(&line_buf);
+                _ = r.interface.streamDelimiterLimit(&aw, '\n', .limited(line_buf.len)) catch continue;
+                w.interface.writeAll(aw.buffered()) catch continue;
+                w.interface.writeByte('\n') catch continue;
+                w.interface.writeAll("{\"n\":2}\n{\"n\":3}\n") catch continue;
+                w.interface.flush() catch continue;
+                _ = r.interface.takeByte() catch continue;
+                _ = r.interface.takeByte() catch continue;
+            }
+        }
+    }.run, .{ &unix_server, io });
+    defer core_task.cancel(io);
+
+    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env: std.process.Environ.Map = .init(arena);
+
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok123",
+        .jig_exe = "/nonexistent",
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = null,
+        .assets_dir = null,
+    });
+    app.cores.first = .{ .live = sock_path };
+    app.bridge.disconnect_grace_ms = 0;
+
+    var run_task = try io.concurrent(App.run, .{&app});
+    defer {
+        app.stop_requested.store(true, .release);
+        app.cores.changed.set(io);
+        _ = run_task.await(io);
+        _ = app.close();
+    }
+
+    const host = try arena.print("127.0.0.1:{d}", .{port});
+    const sse_addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
+    defer sse_stream.close(io);
+    var sse_wbuf: [512]u8 = undefined;
+    var sse_w = sse_stream.writer(io, &sse_wbuf);
+    try sse_w.interface.print(
+        "GET /events?token=tok123 HTTP/1.1\r\nHost: {s}\r\nAccept-Encoding: br, gzip, deflate\r\n\r\n",
+        .{host},
+    );
+    try sse_w.interface.flush();
+
+    var sse_rbuf: [4096]u8 = undefined;
+    var sse_r = sse_stream.reader(io, &sse_rbuf);
+    var hdr_buf: Io.Writer.Allocating = .init(arena);
+    while (true) {
+        var line: Io.Writer.Allocating = .init(arena);
+        _ = try sse_r.interface.streamDelimiterLimit(&line.writer, '\n', .limited(4096));
+        _ = try sse_r.interface.takeByte();
+        const trimmed = std.mem.trimEnd(u8, line.written(), "\r");
+        if (trimmed.len == 0) break;
+        try hdr_buf.writer.writeAll(trimmed);
+        try hdr_buf.writer.writeAll("\r\n");
+    }
+    try testing.expectEqualStrings("gzip", findHeader(hdr_buf.written(), "content-encoding") orelse "");
+
+    var compressed: Io.Writer.Allocating = .init(arena);
+
+    const cid = blk: {
+        while (true) {
+            if (sse_r.interface.bufferedLen() == 0) try sse_r.interface.fillMore();
+            const avail = sse_r.interface.buffered();
+            try compressed.writer.writeAll(avail);
+            sse_r.interface.tossBuffered();
+            const partial = decompressPrefix(arena, compressed.written());
+            if (findSseEventData(partial, "hello")) |hello_json| {
+                const parsed_hello = try std.json.parseFromSlice(std.json.Value, arena, hello_json, .{});
+                break :blk parsed_hello.value.object.get("client").?.string;
+            }
+        }
+    };
+
+    const rpc_res = try rawHttp(
+        arena,
+        io,
+        port,
+        "POST",
+        try arena.print("/rpc?token=tok123&client={s}", .{cid}),
+        host,
+        "{\"id\":1,\"method\":\"status\"}",
+    );
+    try testing.expectEqual(@as(u16, 204), rpc_res.status);
+
+    while (true) {
+        if (sse_r.interface.bufferedLen() == 0) try sse_r.interface.fillMore();
+        const avail = sse_r.interface.buffered();
+        try compressed.writer.writeAll(avail);
+        sse_r.interface.tossBuffered();
+        const partial = decompressPrefix(arena, compressed.written());
+        if (std.mem.find(u8, partial, "data: {\"n\":3}\n\n") != null) break;
+    }
+
+    const rel = try rawHttp(arena, io, port, "POST", "/reload?token=tok123", host, "");
+    try testing.expectEqual(@as(u16, 204), rel.status);
+    while (true) {
+        if (sse_r.interface.bufferedLen() == 0) {
+            sse_r.interface.fillMore() catch break;
+        }
+        const avail = sse_r.interface.buffered();
+        if (avail.len == 0) break;
+        try compressed.writer.writeAll(avail);
+        sse_r.interface.tossBuffered();
+    }
+
+    var full_in = Io.Reader.fixed(compressed.written());
+    const dec_buf = try arena.alloc(u8, std.compress.flate.max_window_len);
+    var dec: std.compress.flate.Decompress = .init(&full_in, .gzip, dec_buf);
+    var plain: Io.Writer.Allocating = .init(arena);
+    _ = try dec.reader.streamRemaining(&plain.writer);
+    try testing.expect(std.mem.find(u8, plain.written(), "data: {\"id\":1,\"method\":\"status\"}\n\n") != null);
+    try testing.expect(std.mem.find(u8, plain.written(), "data: {\"n\":2}\n\n") != null);
+    try testing.expect(std.mem.find(u8, plain.written(), "data: {\"n\":3}\n\n") != null);
+    try testing.expect(std.mem.find(u8, plain.written(), "event: reload\ndata: {}\n\n") != null);
+}
+
+test "web: /events with bootstrap=1 pipelines attach, subscribe, and replay over local socket" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const sid = "20260101T000000-abcdef01";
+    const sess_dir = try Io.Dir.path.join(arena, &.{ tmp.path(), sid });
+    try Io.Dir.cwd().createDirPath(io, sess_dir);
+    const sock_path = try Io.Dir.path.join(arena, &.{ sess_dir, "sock" });
+    const unix_addr = try shims.unixAddress(sock_path);
+    var unix_server = try unix_addr.listen(io, .{});
+    defer unix_server.deinit(io);
+
+    var core_task = try io.concurrent(struct {
+        fn run(srv: *Io.net.Server, task_io: Io) void {
+            while (true) {
+                const conn = srv.accept(task_io) catch return;
+                defer conn.close(task_io);
+                var rbuf: [4096]u8 = undefined;
+                var wbuf: [4096]u8 = undefined;
+                var r = conn.reader(task_io, &rbuf);
+                var w = conn.writer(task_io, &wbuf);
+                var n: usize = 0;
+                var ok = true;
+                while (n < 3) : (n += 1) {
+                    var line_buf: [4096]u8 = undefined;
+                    var aw = Io.Writer.fixed(&line_buf);
+                    _ = r.interface.streamDelimiterLimit(&aw, '\n', .limited(line_buf.len)) catch {
+                        ok = false;
+                        break;
+                    };
+                    _ = r.interface.takeByte() catch {
+                        ok = false;
+                        break;
+                    };
+                    w.interface.writeAll(aw.buffered()) catch {
+                        ok = false;
+                        break;
+                    };
+                    w.interface.writeByte('\n') catch {
+                        ok = false;
+                        break;
+                    };
+                    w.interface.flush() catch {
+                        ok = false;
+                        break;
+                    };
+                }
+                if (!ok) continue;
+                _ = r.interface.takeByte() catch continue;
+            }
+        }
+    }.run, .{ &unix_server, io });
+    defer core_task.cancel(io);
+
+    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env: std.process.Environ.Map = .init(arena);
+
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok123",
+        .jig_exe = "/nonexistent",
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = null,
+        .assets_dir = null,
+    });
+    app.bridge.disconnect_grace_ms = 0;
+
+    var run_task = try io.concurrent(App.run, .{&app});
+    defer {
+        app.stop_requested.store(true, .release);
+        app.cores.changed.set(io);
+        _ = run_task.await(io);
+        _ = app.close();
+    }
+
+    const host = try arena.print("127.0.0.1:{d}", .{port});
+    const sse_addr = try Io.net.IpAddress.parse("127.0.0.1", port);
+    const sse_stream = try sse_addr.connect(io, .{ .mode = .stream });
+    defer sse_stream.close(io);
+    var sse_wbuf: [512]u8 = undefined;
+    var sse_w = sse_stream.writer(io, &sse_wbuf);
+    try sse_w.interface.print(
+        "GET /events?token=tok123&session={s}&bootstrap=1&limit=120 HTTP/1.1\r\nHost: {s}\r\n\r\n",
+        .{ sid, host },
+    );
+    try sse_w.interface.flush();
+
+    var sse_rbuf: [4096]u8 = undefined;
+    var sse_r = sse_stream.reader(io, &sse_rbuf);
+    _ = try readSseEventData(arena, &sse_r.interface, "hello");
+    const m1 = try readSseEventData(arena, &sse_r.interface, "message");
+    const m2 = try readSseEventData(arena, &sse_r.interface, "message");
+    const m3 = try readSseEventData(arena, &sse_r.interface, "message");
+    try testing.expect(std.mem.find(u8, m1, "\"method\":\"attach\"") != null);
+    try testing.expect(std.mem.find(u8, m2, "\"method\":\"subscribe\"") != null);
+    try testing.expect(std.mem.find(u8, m3, "\"method\":\"replay\"") != null);
+    try testing.expect(std.mem.find(u8, m3, "\"limit\":120") != null);
+}
+
+fn decompressPrefix(arena: Allocator, raw: []const u8) []const u8 {
+    var in = Io.Reader.fixed(raw);
+    const dec_buf = arena.alloc(u8, std.compress.flate.max_window_len) catch return "";
+    var dec: std.compress.flate.Decompress = .init(&in, .gzip, dec_buf);
+    var out: Io.Writer.Allocating = .init(arena);
+    _ = dec.reader.streamRemaining(&out.writer) catch {}; // ziglint-ignore: Z026
+    if (dec.reader.bufferedLen() > 0) {
+        out.writer.writeAll(dec.reader.buffered()) catch {}; // ziglint-ignore: Z026
+    }
+    return out.written();
+}
+
+fn findSseEventData(stream: []const u8, wanted_event: []const u8) ?[]const u8 {
+    var cur_event: []const u8 = "message";
+    var cur_data: ?[]const u8 = null;
+    var lines = std.mem.splitScalar(u8, stream, '\n');
+    while (lines.next()) |raw_line| {
+        const text = std.mem.trimEnd(u8, raw_line, "\r");
+        if (text.len == 0) {
+            if (cur_data) |data| {
+                if (std.mem.eql(u8, cur_event, wanted_event)) return data;
+            }
+            cur_event = "message";
+            cur_data = null;
+            continue;
+        }
+        if (std.mem.startsWith(u8, text, "event:")) {
+            cur_event = std.mem.trim(u8, text["event:".len..], " \t");
+        } else if (std.mem.startsWith(u8, text, "data:")) {
+            cur_data = std.mem.trim(u8, text["data:".len..], " \t");
+        }
+    }
+    return null;
+}
+
+fn findHeader(headers: []const u8, name: []const u8) ?[]const u8 {
+    var it = std.mem.splitSequence(u8, headers, "\r\n");
+    while (it.next()) |line| {
+        const colon = std.mem.findScalar(u8, line, ':') orelse continue;
+        if (std.ascii.eqlIgnoreCase(line[0..colon], name)) {
+            return std.mem.trim(u8, line[colon + 1 ..], " \t");
+        }
+    }
+    return null;
+}
+
 fn readSseEventData(arena: Allocator, reader: *Io.Reader, wanted_event: []const u8) ![]const u8 {
     var cur_event: []const u8 = "message";
     var cur_data: ?[]const u8 = null;
@@ -1412,6 +1974,7 @@ fn readSseEventData(arena: Allocator, reader: *Io.Reader, wanted_event: []const 
 
 const RawHttpResponse = struct {
     status: u16,
+    headers: []const u8 = "",
     body: []const u8,
 };
 
@@ -1424,6 +1987,19 @@ fn rawHttp(
     host: []const u8,
     body: []const u8,
 ) !RawHttpResponse {
+    return rawHttpWithHeaders(arena, io, port, method, target, host, "", body);
+}
+
+fn rawHttpWithHeaders(
+    arena: Allocator,
+    io: Io,
+    port: u16,
+    method: []const u8,
+    target: []const u8,
+    host: []const u8,
+    extra_headers: []const u8,
+    body: []const u8,
+) !RawHttpResponse {
     const addr = try Io.net.IpAddress.parse("127.0.0.1", port);
     const stream = try addr.connect(io, .{ .mode = .stream });
     defer stream.close(io);
@@ -1431,8 +2007,8 @@ fn rawHttp(
     var wbuf: [4096]u8 = undefined;
     var writer = stream.writer(io, &wbuf);
     try writer.interface.print(
-        "{s} {s} HTTP/1.1\r\nHost: {s}\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n",
-        .{ method, target, host, body.len },
+        "{s} {s} HTTP/1.1\r\nHost: {s}\r\n{s}Content-Length: {d}\r\nConnection: close\r\n\r\n",
+        .{ method, target, host, extra_headers, body.len },
     );
     if (body.len > 0) try writer.interface.writeAll(body);
     try writer.interface.flush();
@@ -1451,5 +2027,5 @@ fn rawHttp(
     if (raw.len < sp1 + 4) return error.InvalidResponse;
     const status = try std.fmt.parseInt(u16, raw[sp1 + 1 .. sp1 + 4], 10);
     const sep = std.mem.find(u8, raw, "\r\n\r\n") orelse return .{ .status = status, .body = "" };
-    return .{ .status = status, .body = raw[sep + 4 ..] };
+    return .{ .status = status, .headers = raw[0..sep], .body = raw[sep + 4 ..] };
 }
