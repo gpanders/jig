@@ -43,7 +43,7 @@ pub const Child = struct {
 
     /// Grace period to wait for exit after closing stdin before killing (and
     /// for stdout/stderr EOF after exit).
-    patience: Io.Duration = .fromSeconds(3),
+    patience_ns: std.atomic.Value(i64) = .init(3 * std.time.ns_per_s),
     /// `listen` read the error output to its end.
     errors_read: Io.Event = .unset,
     /// `read` is done.
@@ -197,6 +197,14 @@ pub const Child = struct {
         return self.errors.summary(8);
     }
 
+    fn patience(self: *const Child) Io.Duration {
+        return .fromNanoseconds(self.patience_ns.load(.acquire));
+    }
+
+    fn setPatience(self: *Child, d: Io.Duration) void {
+        self.patience_ns.store(@intCast(d.nanoseconds), .release);
+    }
+
     /// Ends the input of the core, waits until the core ended and frees the
     /// child. Kills a core that does not end.
     pub fn stop(self: *Child) void {
@@ -205,7 +213,7 @@ pub const Child = struct {
         self.reap();
         // A process that the core started can keep the output open.
         // ziglint-ignore: Z026
-        self.done.waitTimeout(io, .{ .duration = .{ .raw = self.patience, .clock = .awake } }) catch {};
+        self.done.waitTimeout(io, .{ .duration = .{ .raw = self.patience(), .clock = .awake } }) catch {};
         self.reading.cancel(io);
         self.connection.close(io);
         if (self.stderr) |file| file.close(io);
@@ -255,7 +263,7 @@ pub const Child = struct {
             return;
         };
         // Without a timer, the wait could last forever.
-        const timed = if (select.concurrent(.late, Io.sleep, .{ io, self.patience, .awake })) |_| true else |_| false;
+        const timed = if (select.concurrent(.late, Io.sleep, .{ io, self.patience(), .awake })) |_| true else |_| false;
         var reaped = if (!timed) false else if (select.await()) |first| switch (first) {
             .exited => |result| result != error.Canceled,
             .late => false,
@@ -307,7 +315,7 @@ pub const Child = struct {
         _ = self.in.interface.discardRemaining() catch {};
         // A process that the core started can keep the error output open.
         // ziglint-ignore: Z026
-        self.errors_read.waitTimeout(io, .{ .duration = .{ .raw = self.patience, .clock = .awake } }) catch {};
+        self.errors_read.waitTimeout(io, .{ .duration = .{ .raw = self.patience(), .clock = .awake } }) catch {};
         _ = self.listening.cancel(io);
         self.report("");
     }
@@ -576,7 +584,7 @@ test "a core that does not end after its input closed is killed and reaped once 
         messages.sink(),
         ending.sink(),
     );
-    child.patience = .fromMilliseconds(100);
+    child.setPatience(.fromMilliseconds(100));
     const pid = child.process.id.?;
     const started = Io.Timestamp.now(testing.io, .awake);
 
@@ -663,7 +671,7 @@ test "exited core reports stderr even while child keeps stderr open" {
     );
     defer child.stop();
     defer killListed(tmp.dir, "pid") catch {};
-    child.patience = .fromMilliseconds(100);
+    child.setPatience(.fromMilliseconds(100));
 
     try testing.expectEqualStrings("boom", try ending.wait());
 }
@@ -686,7 +694,7 @@ test "stop gives up on held stdout without reporting an unexpected end" {
         ending.sink(),
     );
     defer killListed(tmp.dir, "pid") catch {};
-    child.patience = .fromMilliseconds(100);
+    child.setPatience(.fromMilliseconds(100));
     const started = Io.Timestamp.now(testing.io, .awake);
 
     child.stop();
