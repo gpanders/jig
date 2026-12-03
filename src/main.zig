@@ -2786,12 +2786,13 @@ fn runUi(
                 }
                 rapid = soon;
                 // The new core goes on with the session, directory and selection
-                // of the one that ended.
-                core_cwd = if (session.cwd.len > 0) .{ .path = try arena.dupe(u8, session.cwd) } else .inherit;
-                const resume_id = if (sessionSaved(arena, io, init.environ_map, session.cwd, session.id))
-                    session.id
-                else
-                    "";
+                // of the one that ended. A session that cd'd keeps its journal
+                // under the directory it started in; resuming there restores its
+                // latest cwd from the journal.
+                const filed_cwd = savedSessionCwd(arena, io, init.environ_map, session.cwd, session.id);
+                const respawn_cwd = filed_cwd orelse session.cwd;
+                core_cwd = if (respawn_cwd.len > 0) .{ .path = try arena.dupe(u8, respawn_cwd) } else .inherit;
+                const resume_id = if (filed_cwd != null) session.id else "";
                 core_args = try coreArgs(arena, exe, args, resume_id, .{
                     .model = try arena.dupe(u8, session.model),
                     .level = session.level,
@@ -2966,25 +2967,28 @@ fn sessionId(
 ) std.mem.Allocator.Error![]const u8 {
     if (!saved) return "";
     const active = session orelse return "";
-    if (!sessionSaved(arena, io, env, active.cwd, active.id)) return "";
+    if (savedSessionCwd(arena, io, env, active.cwd, active.id) == null) return "";
     return arena.dupe(u8, active.id);
 }
 
-fn sessionSaved(
+fn savedSessionCwd(
     arena: std.mem.Allocator,
     io: std.Io,
     env: *const std.process.Environ.Map,
     cwd: []const u8,
     id: []const u8,
-) bool {
-    if (cwd.len == 0 or id.len != Journal.id_len) return false;
-    const root = session_dirs.root(arena, env) catch return false;
-    const dir = session_dirs.openDirExisting(io, root, cwd) catch return false;
-    defer dir.close(io);
+) ?[]const u8 {
+    if (id.len != Journal.id_len) return null;
+    const root = session_dirs.root(arena, env) catch return null;
     var name_buf: [Journal.id_len + Journal.extension.len]u8 = undefined;
-    const name = std.mem.print(&name_buf, "{s}" ++ Journal.extension, .{id}) catch return false;
-    _ = dir.statFile(io, name, .{}) catch return false;
-    return true;
+    const name = std.mem.print(&name_buf, "{s}" ++ Journal.extension, .{id}) catch return null;
+    if (cwd.len > 0) {
+        if (session_dirs.openDirExisting(io, root, cwd)) |dir| {
+            defer dir.close(io);
+            if (dir.statFile(io, name, .{})) |_| return cwd else |_| {}
+        } else |_| {}
+    }
+    return session_dirs.findSessionCwd(arena, io, root, id) catch null;
 }
 
 fn sessionCwd(arena: std.mem.Allocator, session: ?protocol.Session) std.mem.Allocator.Error![]const u8 {
@@ -3322,7 +3326,9 @@ test "sessionId returns empty until the session file exists on disk" {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const base = buf[0..try tmp.dir.realPath(io, &buf)];
     try tmp.dir.createDirPath(io, "work");
+    try tmp.dir.createDirPath(io, "other");
     const work = try std.Io.Dir.path.join(arena, &.{ base, "work" });
+    const other = try std.Io.Dir.path.join(arena, &.{ base, "other" });
     const state = try std.Io.Dir.path.join(arena, &.{ base, "state" });
 
     var env: std.process.Environ.Map = .init(testing.allocator);
@@ -3345,6 +3351,10 @@ test "sessionId returns empty until the session file exists on disk" {
     _ = try journal.user("hello", 0);
     try testing.expectEqualStrings(id, try sessionId(arena, io, &env, session, true));
     try testing.expectEqualStrings("", try sessionId(arena, io, &env, session, false));
+
+    const moved: protocol.Session = .{ .id = id, .model = "", .cwd = other };
+    try testing.expectEqualStrings(id, try sessionId(arena, io, &env, moved, true));
+    try testing.expectEqualStrings(work, savedSessionCwd(arena, io, &env, other, id).?);
 }
 
 test {
