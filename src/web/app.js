@@ -37,6 +37,11 @@ let items = [];
 let tools = new Map();
 let open = null;
 let held = [];
+let streamRaf = 0;
+let streamAssistant = null;
+let streamThinking = null;
+const streamToolOutputs = new Set();
+let streamFollow = false;
 let replaying = false;
 let replayPrepend = false;
 let replayCursor = null;
@@ -181,11 +186,17 @@ function resolveLanguage(hint) {
   return hljs.getLanguage(name) ? name : null;
 }
 
+const highlightCache = new Map();
+const HIGHLIGHT_CACHE_MAX = 256;
+
 // Splits highlight.js HTML into one HTML string per line, closing and reopening
 // open <span> tags across line boundaries so multi-line tokens stay colored.
 function highlightLines(text, hint) {
   const language = resolveLanguage(hint);
   if (!language || !text) return null;
+  const cacheKey = `${language}\0${text}`;
+  const cached = highlightCache.get(cacheKey);
+  if (cached !== undefined) return cached;
   const html = hljs.highlight(text, { language, ignoreIllegals: true }).value;
   const lines = [];
   const stack = [];
@@ -212,6 +223,10 @@ function highlightLines(text, hint) {
   current += html.slice(last);
   for (let i = stack.length - 1; i >= 0; i--) current += "</span>";
   lines.push(current);
+  if (highlightCache.size >= HIGHLIGHT_CACHE_MAX) {
+    highlightCache.delete(highlightCache.keys().next().value);
+  }
+  highlightCache.set(cacheKey, lines);
   return lines;
 }
 
@@ -408,7 +423,49 @@ function add(item, parent) {
   return item;
 }
 
+function resetStreamFlush() {
+  if (streamRaf) {
+    cancelAnimationFrame(streamRaf);
+    streamRaf = 0;
+  }
+  streamAssistant = null;
+  streamThinking = null;
+  streamToolOutputs.clear();
+  streamFollow = false;
+}
+
+function scheduleStreamFlush() {
+  if (!streamRaf) streamRaf = requestAnimationFrame(flushStream);
+}
+
+function flushStream() {
+  if (streamRaf) {
+    cancelAnimationFrame(streamRaf);
+    streamRaf = 0;
+  }
+  const assistant = streamAssistant;
+  const thinking = streamThinking;
+  const shouldFollow = streamFollow;
+  streamAssistant = null;
+  streamThinking = null;
+  streamFollow = false;
+  if (!assistant && !thinking && streamToolOutputs.size === 0 && !shouldFollow) return;
+  if (assistant) renderAssistant(assistant.body, assistant.text, assistant);
+  if (thinking) thinking.body.textContent = thinking.text;
+  if (streamToolOutputs.size > 0) {
+    for (const tool of streamToolOutputs) tool.output.textContent = tool.outputText;
+    streamToolOutputs.clear();
+  }
+  if (shouldFollow && !replaying) {
+    const view = $("transcript");
+    if (pinned) view.scrollTop = view.scrollHeight;
+    else unseenBelow = true;
+    updateJumpBottom();
+  }
+}
+
 function clearTranscript() {
+  resetStreamFlush();
   for (const item of items) if (item.timer) clearTimeout(item.timer);
   if (toolsTimer) {
     clearInterval(toolsTimer);
@@ -546,6 +603,7 @@ function addAside(item) {
     held.push(item);
     return;
   }
+  flushStream();
   open = null;
   add(item);
 }
@@ -591,6 +649,7 @@ function stamp(parent, time, before = null) {
 }
 
 function user(text, time) {
+  flushStream();
   open = null;
   releaseHeld();
   run = null;
@@ -636,21 +695,82 @@ markdown.renderer.rules.link_open = (tokens, index, options, env, self) => {
   return self.renderToken(tokens, index, options);
 };
 
-function renderAssistant(container, text) {
-  container.innerHTML = markdown.render(text);
+const blockTemplate = document.createElement("template");
+
+function renderMarkdownBlocks(text) {
+  const env = {};
+  const tokens = markdown.parse(text, env);
+  const blocks = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    depth += tokens[i].nesting;
+    if (depth === 0) {
+      blocks.push(markdown.renderer.render(tokens.slice(start, i + 1), markdown.options, env));
+      start = i + 1;
+    }
+  }
+  if (start < tokens.length) {
+    blocks.push(markdown.renderer.render(tokens.slice(start), markdown.options, env));
+  }
+  return blocks;
+}
+
+function renderAssistant(container, text, item) {
+  if (!item || replaying) {
+    container.innerHTML = markdown.render(text);
+    if (item) item.blocks = null;
+    return;
+  }
+  const blocks = renderMarkdownBlocks(text);
+  const prev = item.blocks;
+  if (!prev) {
+    container.replaceChildren();
+    const next = [];
+    for (const html of blocks) {
+      blockTemplate.innerHTML = html;
+      const count = blockTemplate.content.childNodes.length;
+      container.append(blockTemplate.content);
+      next.push({ html, count });
+    }
+    item.blocks = next;
+    return;
+  }
+  let same = 0;
+  let keepNodes = 0;
+  while (same < prev.length && same < blocks.length && prev[same].html === blocks[same]) {
+    keepNodes += prev[same].count;
+    same++;
+  }
+  if (same === prev.length && same === blocks.length) return;
+  while (container.childNodes.length > keepNodes) container.lastChild.remove();
+  prev.length = same;
+  for (let i = same; i < blocks.length; i++) {
+    const html = blocks[i];
+    blockTemplate.innerHTML = html;
+    const count = blockTemplate.content.childNodes.length;
+    container.append(blockTemplate.content);
+    prev.push({ html, count });
+  }
 }
 
 function appendDelta(kind, text) {
   if (kind === "assistant" || options.thinking !== "hidden") run = null;
   if (!open || open.kind !== kind) {
+    flushStream();
     releaseHeld();
     open = add(textItem(kind));
   }
   open.text += text;
-  follow(() => {
+  if (replaying) {
     if (kind === "assistant") renderAssistant(open.body, open.text);
     else open.body.textContent = open.text;
-  });
+    return;
+  }
+  if (kind === "assistant") streamAssistant = open;
+  else streamThinking = open;
+  streamFollow = true;
+  scheduleStreamFlush();
 }
 
 function segmented(name, values, current, choose) {
@@ -689,19 +809,21 @@ function setThinking(thinking) {
 }
 
 function discard(kind, count) {
+  flushStream();
   for (let index = items.length - 1; index >= 0 && count > 0; index--) {
     const item = items[index];
     if (item.kind !== kind) continue;
     const bytes = encoder.encode(item.text);
     const keep = Math.max(0, bytes.length - count);
     item.text = decoder.decode(bytes.subarray(0, keep));
-    if (kind === "assistant") renderAssistant(item.body, item.text);
+    if (kind === "assistant") renderAssistant(item.body, item.text, item);
     else item.body.textContent = item.text;
     return;
   }
 }
 
 function toolCall(call) {
+  flushStream();
   open = null;
   releaseHeld();
   const node = el("details", "tool");
@@ -868,7 +990,13 @@ function toolOutput(output) {
   const tool = tools.get(output.call_id);
   if (!tool) return;
   tool.outputText += output.text;
-  follow(() => (tool.output.textContent = tool.outputText));
+  if (replaying) {
+    tool.output.textContent = tool.outputText;
+    return;
+  }
+  streamToolOutputs.add(tool);
+  streamFollow = true;
+  scheduleStreamFlush();
 }
 
 function toolResult(result) {
@@ -1003,7 +1131,13 @@ function jobOutput(output) {
   const tool = tools.get(output.call);
   if (!tool) return;
   tool.outputText += output.text;
-  follow(() => (tool.output.textContent = tool.outputText));
+  if (replaying) {
+    tool.output.textContent = tool.outputText;
+    return;
+  }
+  streamToolOutputs.add(tool);
+  streamFollow = true;
+  scheduleStreamFlush();
 }
 
 function clearJobs() {
@@ -1207,6 +1341,7 @@ function statusLine(text, className) {
 
 function renderStatus(status) {
   if (!status.run) {
+    flushStream();
     open = null;
     releaseHeld();
   }
