@@ -1749,6 +1749,41 @@ test "an abort before the response head ends the request without a retry" {
     try testing.expect(started.untilNow(testing.io, .awake).toSeconds() < 2);
 }
 
+test "an abort ends a request during a stalled TLS handshake" {
+    const io = testing.io;
+    const addr: std.Io.net.IpAddress = .{ .ip4 = std.Io.net.Ip4Address.loopback(0) };
+    var listener = try addr.listen(io, .{ .reuse_address = true });
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    var abort: Latch = .{};
+    var done: std.Io.Event = .unset;
+    const StallServer = struct {
+        fn run(l: *std.Io.net.Server, io_arg: std.Io, latch: *Latch, stop: *std.Io.Event) void {
+            var conn = l.accept(io_arg) catch return;
+            defer conn.close(io_arg);
+            latch.set(io_arg);
+            stop.wait(io_arg) catch {}; // ziglint-ignore: Z026
+        }
+    };
+    var server_task = try io.concurrent(StallServer.run, .{ &listener, io, &abort, &done });
+    defer {
+        done.set(io);
+        server_task.cancel(io);
+    }
+
+    var url_buf: [64]u8 = undefined;
+    const url = try std.mem.print(&url_buf, "https://127.0.0.1:{d}/", .{port});
+    var recorder: Recorder = .{ .gpa = testing.allocator };
+    defer recorder.deinit();
+    var diagnostics: Diagnostics = .{};
+
+    const started = std.Io.Clock.awake.now(io);
+    try testing.expectError(error.Aborted, streamPrompt(&recorder, url, &abort, &diagnostics));
+    const elapsed_ms = @divTrunc(started.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 1000);
+}
+
 test "a generation request reuses the connection without resending after a lost reply" {
     const events =
         \\data: {"choices":[{"delta":{"content":"hi"},"finish_reason":"stop"}]}

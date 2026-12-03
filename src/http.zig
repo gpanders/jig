@@ -173,7 +173,7 @@ pub const Client = struct {
 
         const trust: ?*const tls.TrustStore = if (protocol == .tls) try self.ensureTrustStore() else null;
         log.debug("connect host={s} port={d} tls={}", .{ host_name.bytes, port, protocol == .tls });
-        var stream = try host_name.connect(self.io, port, .{ .mode = .stream });
+        var stream = try connectHost(self.io, host_name, port);
         errdefer stream.close(self.io);
         configureTcpSocket(stream.socket.handle);
 
@@ -250,6 +250,152 @@ pub const Client = struct {
 
 fn setSockOptInt(fd: std.c.fd_t, level: i32, optname: u32, value: c_int) void {
     _ = std.c.setsockopt(fd, level, optname, &value, @sizeOf(c_int));
+}
+
+fn connectHost(io: Io, host_name: HostName, port: u16) HostName.ConnectError!Io.net.Stream {
+    if (Io.net.IpAddress.parse(host_name.bytes, port)) |ip| {
+        return ip.connect(io, .{ .mode = .stream });
+    } else |_| {}
+
+    var addrs: [LookupJob.max_addrs]Io.net.IpAddress = undefined;
+    const resolved = try resolveHost(io, host_name, port, &addrs);
+    var last_err: Io.net.IpAddress.ConnectError = error.NetworkUnreachable;
+    for (resolved) |*addr| {
+        return addr.connect(io, .{ .mode = .stream }) catch |err| switch (err) {
+            error.Canceled => return error.Canceled,
+            else => {
+                last_err = err;
+                continue;
+            },
+        };
+    }
+    return last_err;
+}
+
+/// Runs `getaddrinfo` on a detached thread and wakes the caller via a pipe so
+/// `io` cancellation returns at once without waiting for an OS DNS timeout.
+const LookupJob = struct {
+    const max_addrs = 16;
+
+    refs: std.atomic.Value(u32) = .init(2),
+    done: std.atomic.Value(bool) = .init(false),
+    write_fd: std.posix.fd_t,
+    host_z: [HostName.max_len + 1]u8,
+    port: u16,
+    addrs: [max_addrs]Io.net.IpAddress = undefined,
+    len: u8 = 0,
+    err: ?HostName.LookupError = null,
+
+    fn release(self: *LookupJob) void {
+        if (self.refs.fetchSub(1, .acq_rel) == 1) {
+            std.heap.c_allocator.destroy(self);
+        }
+    }
+
+    fn run(self: *LookupJob) void {
+        defer self.release();
+        defer _ = std.c.close(self.write_fd);
+        defer self.done.store(true, .release);
+
+        var port_buf: [8]u8 = undefined;
+        const port_z = std.mem.printSentinel(&port_buf, "{d}", .{self.port}, 0) catch unreachable;
+        const hints: std.posix.addrinfo = .{
+            .flags = .{ .NUMERICSERV = true, .ADDRCONFIG = true },
+            .family = std.posix.AF.UNSPEC,
+            .socktype = std.posix.SOCK.STREAM,
+            .protocol = std.posix.IPPROTO.TCP,
+            .canonname = null,
+            .addr = null,
+            .addrlen = 0,
+            .next = null,
+        };
+        var res: ?*std.posix.addrinfo = null;
+        const rc = std.posix.system.getaddrinfo(@ptrCast(&self.host_z), port_z.ptr, &hints, &res);
+        if (rc != @as(std.posix.system.EAI, @fromBackingInt(@intCast(0)))) {
+            self.err = switch (rc) {
+                .ADDRFAMILY, .FAMILY => error.AddressFamilyUnsupported,
+                .AGAIN, .FAIL => error.NameServerFailure,
+                .MEMORY => error.SystemResources,
+                .NODATA, .NONAME => error.UnknownHostName,
+                else => error.Unexpected,
+            };
+            return;
+        }
+        defer if (res) |some| std.posix.system.freeaddrinfo(some);
+
+        var it = res;
+        while (it) |info| : (it = info.next) {
+            if (self.len >= max_addrs) break;
+            const addr = info.addr orelse continue;
+            if (addr.family == std.posix.AF.INET) {
+                const in: *const std.posix.sockaddr.in = @ptrCast(@alignCast(addr));
+                const bytes: *const [4]u8 = @ptrCast(&in.addr);
+                self.addrs[self.len] = .{ .ip4 = .{
+                    .bytes = bytes.*,
+                    .port = std.mem.bigToNative(u16, in.port),
+                } };
+                self.len += 1;
+            } else if (addr.family == std.posix.AF.INET6) {
+                const in6: *const std.posix.sockaddr.in6 = @ptrCast(@alignCast(addr));
+                self.addrs[self.len] = .{ .ip6 = .{
+                    .bytes = in6.addr,
+                    .port = std.mem.bigToNative(u16, in6.port),
+                    .flow = in6.flowinfo,
+                    .interface = .{ .index = in6.scope_id },
+                } };
+                self.len += 1;
+            }
+        }
+        if (self.len == 0) self.err = error.NoAddressReturned;
+    }
+};
+
+fn resolveHost(
+    io: Io,
+    host_name: HostName,
+    port: u16,
+    out: *[LookupJob.max_addrs]Io.net.IpAddress,
+) HostName.LookupError![]Io.net.IpAddress {
+    const fds = Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch return error.SystemResources;
+    const read_file: Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    defer read_file.close(io);
+
+    const job = std.heap.c_allocator.create(LookupJob) catch {
+        _ = std.c.close(fds[1]);
+        return error.SystemResources;
+    };
+    job.* = .{ .write_fd = fds[1], .host_z = undefined, .port = port };
+    @memcpy(job.host_z[0..host_name.bytes.len], host_name.bytes);
+    job.host_z[host_name.bytes.len] = 0;
+
+    const thread = std.Thread.spawn(.{}, LookupJob.run, .{job}) catch {
+        _ = std.c.close(fds[1]);
+        std.heap.c_allocator.destroy(job);
+        return error.SystemResources;
+    };
+    thread.detach();
+    defer job.release();
+
+    return awaitLookup(io, read_file, job, out);
+}
+
+fn awaitLookup(
+    io: Io,
+    read_file: Io.File,
+    job: *const LookupJob,
+    out: *[LookupJob.max_addrs]Io.net.IpAddress,
+) HostName.LookupError![]Io.net.IpAddress {
+    var byte: [1]u8 = undefined;
+    _ = read_file.readStreaming(io, &.{&byte}) catch |err| switch (err) {
+        error.EndOfStream => {},
+        error.Canceled => return error.Canceled,
+        else => return error.NameServerFailure,
+    };
+    assert(job.done.load(.acquire));
+    if (job.err) |e| return e;
+    const count: usize = job.len;
+    @memcpy(out[0..count], job.addrs[0..count]);
+    return out[0..count];
 }
 
 /// Enables TCP keepalives and caps outbound retransmit stalls on `fd`.
@@ -1612,6 +1758,41 @@ test "http.Client cancels promptly during stalled TLS handshake" {
 
     const started = Io.Clock.awake.now(io);
     const result = req_task.cancel(io);
+    const elapsed_ms = @divTrunc(started.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms);
+    try testing.expectError(error.Canceled, result);
+    try testing.expect(elapsed_ms < 1000);
+}
+
+test "http.Client resolves localhost and cancels promptly during stalled DNS lookup" {
+    const io = testing.io;
+    var addrs: [LookupJob.max_addrs]Io.net.IpAddress = undefined;
+    const resolved = try resolveHost(io, try HostName.init("localhost"), 443, &addrs);
+    try testing.expect(resolved.len > 0);
+    for (resolved) |addr| try testing.expectEqual(@as(u16, 443), addr.getPort());
+
+    // Simulate a getaddrinfo thread that never finishes (write end held open).
+    const fds = try Io.Threaded.pipe2(.{ .CLOEXEC = true });
+    const read_file: Io.File = .{ .handle = fds[0], .flags = .{ .nonblocking = false } };
+    const write_file: Io.File = .{ .handle = fds[1], .flags = .{ .nonblocking = false } };
+    defer read_file.close(io);
+    defer write_file.close(io);
+
+    const job: LookupJob = .{ .write_fd = fds[1], .host_z = @splat(0), .port = 443 };
+    var out: [LookupJob.max_addrs]Io.net.IpAddress = undefined;
+    const Waiter = struct {
+        fn go(
+            io_arg: Io,
+            rf: Io.File,
+            j: *const LookupJob,
+            buf: *[LookupJob.max_addrs]Io.net.IpAddress,
+        ) HostName.LookupError![]Io.net.IpAddress {
+            return awaitLookup(io_arg, rf, j, buf);
+        }
+    };
+    var task = try io.concurrent(Waiter.go, .{ io, read_file, &job, &out });
+    try Io.sleep(io, .fromMilliseconds(20), .awake);
+    const started = Io.Clock.awake.now(io);
+    const result = task.cancel(io);
     const elapsed_ms = @divTrunc(started.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms);
     try testing.expectError(error.Canceled, result);
     try testing.expect(elapsed_ms < 1000);

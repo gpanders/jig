@@ -13247,6 +13247,36 @@ test "interrupt during retry wait cancels immediately" {
     try testing.expect(saw_interrupted);
 }
 
+test "interrupt while retried request is connecting cancels immediately" {
+    var options = testOptions(&.{});
+    options.retry = .{ .max_retries = 2, .base_delay_ms = 0, .jitter = false };
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{ .fail = error.Http, .retryable = true, .detail = "SocketUnconnected" },
+        .{ .wait_for_abort = true },
+    }, options);
+    defer harness.deinit();
+    harness.log.skip = null;
+
+    try harness.submit("go");
+    try harness.script.waitForCount(2);
+    const retry = (try expectRetry(&harness.log, 1)).?;
+    try testing.expectEqual(@as(?i64, null), retry.next_attempt_ms);
+    const started = std.Io.Clock.awake.now(testing.io);
+    try harness.interrupt();
+    try harness.log.waitForRunEnds(1);
+    const elapsed_ms = @divTrunc(started.untilNow(testing.io, .awake).nanoseconds, std.time.ns_per_ms);
+    try testing.expect(elapsed_ms < 1000);
+    _ = try expectRetry(&harness.log, null);
+    var saw_interrupted = false;
+    for (harness.log.events.items) |ev| {
+        if (ev == .notice and ev.notice.kind == .warning and std.mem.eql(u8, ev.notice.text, "interrupted")) {
+            saw_interrupted = true;
+        }
+    }
+    try testing.expect(saw_interrupted);
+}
+
 test "retry status clears when reply arrives without replacing tool activity" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();

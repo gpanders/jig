@@ -194,6 +194,7 @@ fn receive(
     while (true) {
         const got = reader.readSliceShort(&chunk) catch {
             const cause: anyerror = response.bodyErr() orelse req.connection.?.cause(error.ReadFailed);
+            if (cause == error.Canceled) return error.Canceled;
             return fail(arena, reason, "{t}", .{cause});
         };
         if (got == 0) break;
@@ -480,4 +481,75 @@ test "a fetch does not follow a redirect, which would take the credential to ano
     var reason: []const u8 = "";
     try testing.expectError(error.Failed, fetchFrom(arena_state.allocator(), &server, null, null, &reason));
     try testing.expectEqualStrings("HTTP 302", reason);
+}
+
+test "catalog fetch cancels promptly during stalled TLS handshake and stalled body" {
+    const io = testing.io;
+    const StallServer = struct {
+        fn run(l: *Io.net.Server, io_arg: Io, send_head: bool, accepted: *Io.Event, done: *Io.Event) void {
+            var conn = l.accept(io_arg) catch return;
+            defer conn.close(io_arg);
+            if (send_head) {
+                var rbuf: [512]u8 = undefined;
+                var sr = conn.reader(io_arg, &rbuf);
+                while (sr.interface.takeDelimiter('\n') catch null) |line| {
+                    if (line.len <= 1) break;
+                }
+                var wbuf: [256]u8 = undefined;
+                var sw = conn.writer(io_arg, &wbuf);
+                // ziglint-ignore: Z026
+                sw.interface.writeAll("HTTP/1.1 200 OK\r\ncontent-length: 100\r\n\r\n{\"data\":[") catch {};
+                // ziglint-ignore: Z026
+                sw.interface.flush() catch {};
+            }
+            accepted.set(io_arg);
+            done.wait(io_arg) catch {}; // ziglint-ignore: Z026
+        }
+    };
+
+    inline for (.{ false, true }) |send_head| {
+        const addr: Io.net.IpAddress = .{ .ip4 = Io.net.Ip4Address.loopback(0) };
+        var listener = try addr.listen(io, .{ .reuse_address = true });
+        defer listener.deinit(io);
+        const port = listener.socket.address.getPort();
+
+        var accepted: Io.Event = .unset;
+        var done: Io.Event = .unset;
+        var server_task = try io.concurrent(StallServer.run, .{ &listener, io, send_head, &accepted, &done });
+        defer {
+            done.set(io);
+            server_task.cancel(io);
+        }
+
+        var client: http_client.Client = .{ .allocator = testing.allocator, .io = io };
+        defer client.deinit();
+        var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena_state.deinit();
+        var url_buf: [64]u8 = undefined;
+        const scheme = if (send_head) "http" else "https";
+        const url = try std.mem.print(&url_buf, "{s}://127.0.0.1:{d}/models", .{ scheme, port });
+        var reason: []const u8 = "";
+
+        const Runner = struct {
+            fn go(c: *http_client.Client, a: Allocator, io_arg: Io, u: []const u8, r: *[]const u8) FetchError!Fetched {
+                return fetch(
+                    c,
+                    a,
+                    io_arg,
+                    .{ .url = u, .credential = null, .headers = &.{}, .credential_header = null, .parse = null },
+                    null,
+                    null,
+                    .fromSeconds(30),
+                    r,
+                );
+            }
+        };
+        var task = try io.concurrent(Runner.go, .{ &client, arena_state.allocator(), io, url, &reason });
+        try accepted.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
+        const started = Io.Clock.awake.now(io);
+        const result = task.cancel(io);
+        const elapsed_ms = @divTrunc(started.untilNow(io, .awake).nanoseconds, std.time.ns_per_ms);
+        try testing.expectError(error.Canceled, result);
+        try testing.expect(elapsed_ms < 1000);
+    }
 }
