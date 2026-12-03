@@ -2951,9 +2951,9 @@ fn stopActivity(self: *Loop, agent: *Node) void {
     if (agent.retry) |old| old.deinit(self.core.gpa);
     agent.retry = null;
     agent.run_started_ms = null;
+    self.publish();
     self.sendStatus(agent);
     self.showActivity(agent);
-    self.publish();
 }
 
 fn executeAgent(self: *Loop, agent: *Node, commands: []const Agent.Command) ?Agent.Event {
