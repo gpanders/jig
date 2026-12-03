@@ -802,8 +802,11 @@ const fruit: Dialog = .{ .id = 7, .questions = &.{.{
     .selected = &.{1},
 }} };
 
-fn field(id: u32, input: dialogs.Input) Dialog {
-    return .{ .id = id, .questions = &.{.{ .header = "Name", .options = &.{.{ .label = "", .input = input }} }} };
+fn ownedField(id: u32, input: dialogs.Input) !Dialog {
+    return owned(.{
+        .id = id,
+        .questions = &.{.{ .header = "Name", .options = &.{.{ .label = "", .input = input }} }},
+    });
 }
 
 fn picked(outcome: Outcome) u32 {
@@ -830,7 +833,7 @@ test "a pasted line wider than the screen draws clipped and keeps its whole text
         try drawAll(&set, 20, 8);
         try testing.expectEqualStrings(wide, set.open.items[0].asked[0].filter.slice());
 
-        try set.show(try owned(field(8, .{})), .core);
+        try set.show(try ownedField(8, .{}), .core);
         try set.paste(set.focused().?, wide);
         try drawAll(&set, 20, 8);
         try testing.expectEqualStrings(wide, enteredText(try press(&set, enter)));
@@ -887,7 +890,7 @@ test "a short list picks an option by its digit or the first letter of its label
 test "a text field edits its value and answers its text, also when it is not UTF-8" {
     var set: Dialogs = .init(testing.allocator);
     defer set.deinit();
-    try set.show(try owned(field(4, .{ .value = "a\xe2", .placeholder = "who" })), .core);
+    try set.show(try ownedField(4, .{ .value = "a\xe2", .placeholder = "who" }), .core);
     try testing.expectEqualStrings("a\u{FFFD}", enteredText(try press(&set, enter)));
     try set.paste(set.focused().?, "b\xff\nc");
     _ = try press(&set, typed("!"));
