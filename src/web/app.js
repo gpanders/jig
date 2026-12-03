@@ -42,6 +42,9 @@ let streamAssistant = null;
 let streamThinking = null;
 const streamToolOutputs = new Set();
 let streamFollow = false;
+const dirtyGroups = new Set();
+let scrollRaf = 0;
+let lastSendMode = "";
 let replaying = false;
 let replayPrepend = false;
 let replayCursor = null;
@@ -230,10 +233,9 @@ function highlightLines(text, hint) {
   return lines;
 }
 
-function appendHtml(parent, html) {
-  const span = document.createElement("span");
-  span.innerHTML = html;
-  parent.append(span);
+const HTML_ESCAPES = { "&": "&amp;", "<": "&lt;", ">": "&gt;", "\"": "&quot;", "'": "&#39;" };
+function escapeHtml(text) {
+  return String(text).replace(/[&<>"']/g, (ch) => HTML_ESCAPES[ch]);
 }
 
 function codeLine(node, change) {
@@ -266,15 +268,16 @@ function renderCode(code) {
     const newHtml = highlightLines(newText, code.language);
     let oldIdx = 0;
     let newIdx = 0;
-    lines.forEach((line) => {
+    const parts = [];
+    for (const line of lines) {
       const change = line.change === "added" || line.change === "removed" ? line.change : null;
-      const row = codeLine(node, change);
+      parts.push(change ? `<span class="line ${change}">` : '<span class="line">');
       if (hasNumbers) {
         const num = line.number != null ? String(line.number).padStart(width, " ") : " ".repeat(width);
-        row.append(el("span", "muted prefix", `${num} `));
+        parts.push(`<span class="muted prefix">${num} </span>`);
       }
       const sign = change === "added" ? "+ " : change === "removed" ? "- " : "  ";
-      row.append(el("span", `${change ? `${change} ` : ""}prefix`, sign));
+      parts.push(`<span class="${change ? `${change} ` : ""}prefix">${sign}</span>`);
       let html = null;
       if (change === "removed") {
         html = oldHtml ? oldHtml[oldIdx] : null;
@@ -287,25 +290,30 @@ function renderCode(code) {
         oldIdx += 1;
         newIdx += 1;
       }
-      if (html != null) appendHtml(row, html);
-      else if (change) row.append(el("span", change, line.text || ""));
-      else row.append(line.text || "");
-    });
+      if (html != null) parts.push(`<span>${html}</span>`);
+      else if (change) parts.push(`<span class="${change}">${escapeHtml(line.text || "")}</span>`);
+      else parts.push(escapeHtml(line.text || ""));
+      parts.push("</span>");
+    }
+    node.innerHTML = parts.join("");
     return node;
   }
 
   const allHtml = highlightLines(lines.map((l) => l.text || "").join("\n"), code.language);
-  lines.forEach((line, idx) => {
-    if (idx > 0) node.append("\n");
+  const parts = [];
+  for (let idx = 0; idx < lines.length; idx++) {
+    const line = lines[idx];
+    if (idx > 0) parts.push("\n");
     if (hasNumbers) {
       const num = line.number != null ? String(line.number).padStart(width, " ") : " ".repeat(width);
-      node.append(el("span", "muted prefix", `${num}  `));
+      parts.push(`<span class="muted prefix">${num}  </span>`);
     } else if (bashPrompt) {
-      node.append(el("span", "muted prefix", idx === 0 ? "$ " : "  "));
+      parts.push(`<span class="muted prefix">${idx === 0 ? "$ " : "  "}</span>`);
     }
-    if (allHtml && allHtml[idx] != null) appendHtml(node, allHtml[idx]);
-    else node.append(line.text || "");
-  });
+    if (allHtml && allHtml[idx] != null) parts.push(`<span>${allHtml[idx]}</span>`);
+    else parts.push(escapeHtml(line.text || ""));
+  }
+  node.innerHTML = parts.join("");
   return node;
 }
 
@@ -340,10 +348,7 @@ function renderBundle(bundle) {
     const html = highlightLines(value, mime);
     if (html) {
       const node = el("span", "block");
-      html.forEach((line, idx) => {
-        if (idx > 0) node.append("\n");
-        appendHtml(node, line);
-      });
+      node.innerHTML = html.map((line) => `<span>${line}</span>`).join("\n");
       return node;
     }
   }
@@ -365,16 +370,21 @@ function renderBundle(bundle) {
 function renderBlock(block, className = "block") {
   const node = el("span", className);
   if (!block || !block.text) return node;
-  const bytes = encoder.encode(block.text);
+  const ascii = !/[^\x00-\x7f]/.test(block.text);
+  const bytes = ascii ? null : encoder.encode(block.text);
   for (const run of block.runs) {
-    const text = decoder.decode(bytes.subarray(run.start, run.start + run.len));
-    const style = run.style || {};
-    const span = el("span", [
-      style.role && style.role !== "normal" ? style.role : "",
-      style.bold ? "bold" : "",
-      style.italic ? "italic" : "",
-      style.prefix ? "prefix" : "",
-    ].filter(Boolean).join(" "));
+    const text = ascii
+      ? block.text.slice(run.start, run.start + run.len)
+      : decoder.decode(bytes.subarray(run.start, run.start + run.len));
+    const style = run.style;
+    let cls = "";
+    if (style) {
+      if (style.role && style.role !== "normal") cls = style.role;
+      if (style.bold) cls = cls ? `${cls} bold` : "bold";
+      if (style.italic) cls = cls ? `${cls} italic` : "italic";
+      if (style.prefix) cls = cls ? `${cls} prefix` : "prefix";
+    }
+    const span = el("span", cls);
     span.textContent = text;
     node.append(span);
   }
@@ -393,12 +403,15 @@ function updateJumpBottom() {
   const scrollable = view.scrollHeight > view.clientHeight + 4;
   if (!scrollable || isAtBottom()) {
     unseenBelow = false;
-    button.hidden = true;
-    button.classList.remove("unseen");
+    if (!button.hidden) {
+      button.hidden = true;
+      button.classList.remove("unseen");
+    }
     return;
   }
-  button.hidden = false;
-  button.textContent = unseenBelow ? "↓ New output" : "↓ Jump to bottom";
+  const label = unseenBelow ? "↓ New output" : "↓ Jump to bottom";
+  if (button.hidden) button.hidden = false;
+  if (button.textContent !== label) button.textContent = label;
   button.classList.toggle("unseen", unseenBelow);
 }
 
@@ -458,14 +471,34 @@ function flushStream() {
   }
   if (shouldFollow && !replaying) {
     const view = $("transcript");
-    if (pinned) view.scrollTop = view.scrollHeight;
-    else unseenBelow = true;
-    updateJumpBottom();
+    if (pinned) {
+      view.scrollTop = view.scrollHeight;
+      unseenBelow = false;
+      const button = $("jump-bottom");
+      if (button && !button.hidden) {
+        button.hidden = true;
+        button.classList.remove("unseen");
+      }
+    } else {
+      unseenBelow = true;
+      updateJumpBottom();
+    }
   }
+}
+
+function flushDirtyGroups() {
+  if (dirtyGroups.size === 0) return;
+  for (const known of dirtyGroups) renderGroupNow(known);
+  dirtyGroups.clear();
 }
 
 function clearTranscript() {
   resetStreamFlush();
+  dirtyGroups.clear();
+  if (scrollRaf) {
+    cancelAnimationFrame(scrollRaf);
+    scrollRaf = 0;
+  }
   for (const item of items) if (item.timer) clearTimeout(item.timer);
   if (toolsTimer) {
     clearInterval(toolsTimer);
@@ -547,13 +580,14 @@ function endReplay() {
   }
   if (first < chunks.length) latest = chunks[first].latest;
   for (const chunk of chunks.slice(first)) for (const message of chunk.messages) handle(message);
+  flushDirtyGroups();
 }
 
 function buildOlderNear() {
   if (!olderEdge) return;
   const view = $("transcript");
   const near = () => olderEdge && olderEdge.getBoundingClientRect().top > view.getBoundingClientRect().top - OLDER_MARGIN_PX;
-  while (older.length > 0 && near()) buildOlder();
+  if (older.length > 0 && near()) buildOlderBatch();
   if (older.length === 0 && replayCursor !== null && !loadingOlder && near()) {
     loadingOlder = true;
     const before = replayCursor;
@@ -563,20 +597,32 @@ function buildOlderNear() {
   }
 }
 
-function buildOlder() {
+function buildOlderBatch() {
   const view = $("transcript");
-  const chunk = older.pop();
+  const batch = [];
+  let messageCount = 0;
+  while (older.length > 0 && (batch.length === 0 || messageCount < REPLAY_PAGE)) {
+    const chunk = older.pop();
+    batch.push(chunk);
+    messageCount += chunk.messages.length;
+  }
+  // Build oldest-to-newest inside one DocumentFragment so all chunks prepend in a single layout.
+  batch.reverse();
   const saved = { open, run, held, latest, replyTime, items, replaying };
   const fragment = document.createDocumentFragment();
-  open = null;
-  run = null;
-  held = [];
-  latest = chunk.latest;
-  items = [];
+  const built = [];
   sink = fragment;
   replaying = true;
-  for (const message of chunk.messages) handle(message);
-  const built = items;
+  for (const chunk of batch) {
+    open = null;
+    run = null;
+    held = [];
+    latest = chunk.latest;
+    items = [];
+    for (const message of chunk.messages) handle(message);
+    for (const item of items) built.push(item);
+  }
+  flushDirtyGroups();
   sink = null;
   ({ open, run, held, latest, replyTime, items, replaying } = saved);
   items = built.concat(items);
@@ -906,6 +952,14 @@ function group(first) {
 }
 
 function renderGroup(known) {
+  if (replaying) {
+    dirtyGroups.add(known);
+    return;
+  }
+  renderGroupNow(known);
+}
+
+function renderGroupNow(known) {
   if (known.timer) {
     clearTimeout(known.timer);
     known.timer = null;
@@ -1372,6 +1426,9 @@ function renderStatus(status) {
 function renderSend() {
   const button = $("send");
   const stop = running && !$("prompt").value.trim() && attachments.length === 0;
+  const mode = stop ? "stop" : running ? "queue" : "send";
+  if (mode === lastSendMode) return;
+  lastSendMode = mode;
   button.replaceChildren();
   button.insertAdjacentHTML("afterbegin", stop
     ? '<svg viewBox="0 0 12 12"><rect x="2" y="2" width="8" height="8" rx="1" fill="currentColor"/></svg>'
@@ -2335,13 +2392,17 @@ darkQuery.addEventListener("change", applyLook);
 sessionsTimer = setInterval(listSessions, 30000);
 setInterval(pollStatus, 2000);
 $("transcript").addEventListener("scroll", () => {
-  if (older.length > 0 || replayCursor !== null) buildOlderNear();
-  const top = $("transcript").scrollTop;
-  if (isAtBottom()) pinned = true;
-  else if (top < lastTop) pinned = false;
-  lastTop = top;
-  updateJumpBottom();
-});
+  if (scrollRaf) return;
+  scrollRaf = requestAnimationFrame(() => {
+    scrollRaf = 0;
+    if (older.length > 0 || replayCursor !== null) buildOlderNear();
+    const top = $("transcript").scrollTop;
+    if (isAtBottom()) pinned = true;
+    else if (top < lastTop) pinned = false;
+    lastTop = top;
+    updateJumpBottom();
+  });
+}, { passive: true });
 // The footer grows with the queue, dialogs and the prompt, which shortens the transcript.
 new ResizeObserver(() => {
   const view = $("transcript");
