@@ -284,6 +284,12 @@ pub const Vm = struct {
         self.raise(state.?, stop);
     }
 
+    /// Raises the stop error if the running code must stop now.
+    pub fn raiseIfStopped(self: *Vm, state: State) void {
+        const stop = self.stopNow() orelse return;
+        self.raise(state, stop);
+    }
+
     fn raise(self: *Vm, state: State, why: Stop) void {
         self.stopped = why;
         _ = c.lua_pushstring(state, switch (why) {

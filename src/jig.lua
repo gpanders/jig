@@ -529,6 +529,7 @@ jig.ui = {}
 ---@class jig.Dialog Handle for an open dialog.
 ---@field id integer
 ---@field close fun(self: jig.Dialog) Closes the dialog without an answer.
+---@field wait fun(self: jig.Dialog): any Waits for the user and returns the value that the dialog's function receives, or nil if the dialog is cancelled or closed.
 
 ---Opens a filterable list dialog. `opts` and `fn` are optional (`select(items, fn)` is accepted). `fn` receives the selected item's value, or nil on cancel.
 ---@overload fun(items: (string|jig.Item)[], fn?: fun(ctx: jig.Context, value: any): string?): jig.Dialog

@@ -663,10 +663,13 @@ pub const Host = struct {
             c.lua_setglobal(state, entry[0]);
         }
         _ = c.luaL_newmetatable(state, dialog_meta);
-        c.lua_createtable(state, 0, 1);
+        c.lua_createtable(state, 0, 2);
         c.lua_pushlightuserdata(state, self);
         c.lua_pushcclosure(state, dialogClose, 1);
         c.lua_setfield(state, -2, "close");
+        c.lua_pushlightuserdata(state, self);
+        c.lua_pushcclosure(state, dialogWait, 1);
+        c.lua_setfield(state, -2, "wait");
         c.lua_setfield(state, -2, "__index");
         c.lua_settop(state, -2);
         _ = c.luaL_newmetatable(state, timer_meta);
@@ -4394,6 +4397,58 @@ fn dialogClose(state_or_null: ?State) callconv(.c) c_int {
     return 0;
 }
 
+fn dialogWait(state_or_null: ?State) callconv(.c) c_int {
+    const state = state_or_null.?;
+    const host = Host.of(state);
+    const id = handleId(state, 1);
+    c.lua_settop(state, 1);
+    _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, host.open_dialogs);
+    if (c.lua_rawgeti(state, 2, id) != c.LUA_TTABLE) {
+        c.lua_pushnil(state);
+        return 1;
+    }
+    if (!host.lua_actor.canWait(state)) {
+        lua.raise(state, "dialog:wait: cannot wait here", .{});
+    }
+    const run = host.jobArena().create(DialogWait) catch outOfMemory(state);
+    run.* = .{
+        .host = host,
+        .id = id,
+        .request = host.lua_actor.running.?,
+        .wait = .{ .ctx = run, .run = DialogWait.run },
+    };
+    if (host.registerWait(state, id, "dialog:wait", &run.answered)) |reason| {
+        lua.raise(state, "dialog:wait: {s}", .{reason});
+    }
+    return host.lua_actor.wait(state, &run.wait, waitedDialog, @intCast(@intFromPtr(run)));
+}
+
+fn waitedDialog(state_or_null: ?State, _: c_int, _: c.lua_KContext) callconv(.c) c_int {
+    const state = state_or_null.?;
+    Host.of(state).vm.raiseIfStopped(state);
+    _ = c.lua_getfield(state, 3, "answer");
+    return 1;
+}
+
+const DialogWait = struct {
+    host: *Host,
+    id: u32,
+    request: *LuaActor.Request,
+    answered: Io.Event = .unset,
+    wait: LuaActor.Wait,
+
+    fn run(ctx: *anyopaque, _: Io) void {
+        const self: *DialogWait = @ptrCast(@alignCast(ctx));
+        const io = self.host.io;
+        var listener: Latch.Listener = .{ .event = &self.answered };
+        self.request.cancel.listen(io, &listener);
+        defer self.request.cancel.unlisten(io, &listener);
+        // Only an unanswered dialog leaves a reason that matters, and the
+        // VM reports the stop itself once the request resumes.
+        _ = self.host.awaitDialog(self.request.arena, self.id, &self.answered, self.request.abort);
+    }
+};
+
 fn pushSelectedValue(state: State, entry: c_int, index: u32) void {
     if (c.lua_getfield(state, entry, "items") != c.LUA_TTABLE) {
         c.lua_settop(state, -2);
@@ -4431,12 +4486,6 @@ const DeliverRun = struct {
         _ = c.lua_getfield(state, entry, "kind");
         self.kind = std.meta.stringToEnum(std.meta.Tag(dialogs.Body), lua.string(state, -1) orelse "") orelse .confirm;
         c.lua_settop(state, entry);
-        if (c.lua_getfield(state, entry, "fn") != c.LUA_TFUNCTION) {
-            c.lua_settop(state, entry);
-            return null;
-        }
-        self.has_fn = true;
-        pushBase(state, self.host, .{}, 0);
         switch (self.kind) {
             .confirm => {
                 const yes = self.reply.answer == .confirm and self.reply.answer.confirm;
@@ -4451,6 +4500,14 @@ const DeliverRun = struct {
                 else => c.lua_pushnil(state),
             },
         }
+        c.lua_setfield(state, entry, "answer");
+        if (c.lua_getfield(state, entry, "fn") != c.LUA_TFUNCTION) {
+            c.lua_settop(state, entry);
+            return null;
+        }
+        self.has_fn = true;
+        pushBase(state, self.host, .{}, 0);
+        _ = c.lua_getfield(state, entry, "answer");
         return 2;
     }
 
@@ -9571,6 +9628,60 @@ test "the dialogs answer through their function once" {
 
     try t.loadClean("local d = jig.ui.confirm('note'); d:close(); d:close()");
     try testing.expectEqualDeep(@as([]const u32, &.{8}), fake.closed.items);
+}
+
+test "a tool waits for the answers of its dialogs" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    var fake: FakeDialoger = .{};
+    defer fake.deinit();
+    t.host.core = fake.coreHooks();
+    try t.loadClean(
+        \\heard = nil
+        \\jig.tool {
+        \\  name = "pick",
+        \\  execute = function()
+        \\    local letter = jig.ui.select({ "a", { label = "b", value = "bee" } }, function(_, value)
+        \\      heard = value
+        \\    end):wait()
+        \\    local name = jig.ui.ask("Name"):wait()
+        \\    return tostring(letter) .. " " .. tostring(name)
+        \\  end,
+        \\}
+        \\jig.tool { name = "hold", execute = function() return tostring(jig.ui.confirm("Go?"):wait()) end }
+    );
+    const Check = struct {
+        fn run(host: *TestHost, name: []const u8, out: *tools.Result) void {
+            out.* = host.call(name, "{}");
+        }
+    };
+    var answer: tools.Result = .{ .text = "unset", .is_error = false };
+    var waiting = try testing.io.concurrent(Check.run, .{ &t, "pick", &answer });
+    for (0..2000) |_| {
+        if (fake.openedCount() == 1) break;
+        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    deliver(&t, .{ .id = 1, .answer = .{ .select = 1 } });
+    for (0..2000) |_| {
+        if (fake.openedCount() == 2) break;
+        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    deliver(&t, .{ .id = 2, .answer = .cancel });
+    waiting.await(testing.io);
+    try testing.expectEqualStrings("bee nil", answer.text);
+    try t.loadClean("assert(heard == 'bee')");
+
+    waiting = try testing.io.concurrent(Check.run, .{ &t, "hold", &answer });
+    for (0..2000) |_| {
+        if (fake.openedCount() == 3) break;
+        try Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    }
+    t.dir.abort.set(testing.io);
+    waiting.await(testing.io);
+    t.dir.abort.reset();
+    try testing.expect(answer.is_error);
+    try testing.expectEqualDeep(@as([]const u32, &.{3}), fake.closed.items);
 }
 
 test "without a core, a dialog is cancelled at once" {
