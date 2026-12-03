@@ -113,6 +113,13 @@ fn renderBundle(
     }
     if (bundle.plain()) |plain_text| {
         if (plain_text.len > 0) try out.append(arena, .{ .text = plain_text }, null);
+        return;
+    }
+    for (bundle.entries) |entry| {
+        if (entry.value != .text) continue;
+        if (std.mem.startsWith(u8, entry.mime, "image/")) continue;
+        if (entry.value.text.len > 0) try out.append(arena, .{ .text = entry.value.text }, null);
+        return;
     }
 }
 

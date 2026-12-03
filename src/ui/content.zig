@@ -461,22 +461,46 @@ pub fn deinitBody(gpa: std.mem.Allocator, body: Body) void {
     deep.deinit(gpa, body);
 }
 
+fn matchesPattern(pattern: []const u8, mime: []const u8) bool {
+    if (std.mem.eql(u8, pattern, mime)) return true;
+    if (std.mem.endsWith(u8, pattern, "/*")) {
+        const prefix = pattern[0 .. pattern.len - 1];
+        return std.mem.startsWith(u8, mime, prefix);
+    }
+    return false;
+}
+
 /// Returns whether `accept` permits `mime`. `text/plain` is always accepted.
 /// Patterns ending in `/*` match any subtype with the same type prefix.
 pub fn accepts(accept: []const []const u8, mime: []const u8) bool {
     if (std.mem.eql(u8, mime, mime_plain)) return true;
     for (accept) |pattern| {
-        if (std.mem.eql(u8, pattern, mime)) return true;
-        if (std.mem.endsWith(u8, pattern, "/*")) {
-            const prefix = pattern[0 .. pattern.len - 1];
-            if (std.mem.startsWith(u8, mime, prefix)) return true;
-        }
+        if (matchesPattern(pattern, mime)) return true;
     }
     return false;
 }
 
-/// Copies `body` into `gpa`, keeping only MIME entries allowed by `accept`
-/// (plus `text/plain`). Parts whose filtered bundle is empty are omitted.
+fn bestEntry(entries: []const Bundle.Entry, accept: []const []const u8) ?Bundle.Entry {
+    for (accept) |pattern| {
+        for (entries) |entry| {
+            if (std.mem.eql(u8, entry.mime, mime_plain)) continue;
+            if (matchesPattern(pattern, entry.mime)) return entry;
+        }
+    }
+    return null;
+}
+
+fn plainEntry(entries: []const Bundle.Entry) ?Bundle.Entry {
+    for (entries) |entry| {
+        if (std.mem.eql(u8, entry.mime, mime_plain)) return entry;
+    }
+    return null;
+}
+
+/// Copies `body` into `gpa`, selecting the single highest-priority MIME entry
+/// per part according to `accept` (or `text/plain` if nothing in `accept`
+/// matches). Image parts keep `text/plain` alongside the image as alt text.
+/// Parts with no matching entry are omitted.
 pub fn filterBody(
     gpa: std.mem.Allocator,
     body: Body,
@@ -488,26 +512,31 @@ pub fn filterBody(
         parts.deinit(gpa);
     }
     for (body) |part| {
-        var entries: std.ArrayList(Bundle.Entry) = .empty;
+        const chosen = bestEntry(part.bundle.entries, accept);
+        const fallback = plainEntry(part.bundle.entries);
+        const keep_plain = if (chosen) |c|
+            std.mem.startsWith(u8, c.mime, "image/") and fallback != null
+        else
+            fallback != null;
+        const count: usize = @as(usize, @intFromBool(chosen != null)) + @as(usize, @intFromBool(keep_plain));
+        if (count == 0) continue;
+
+        const owned_entries = try gpa.alloc(Bundle.Entry, count);
+        var built: usize = 0;
         errdefer {
-            for (entries.items) |entry| entry.deinit(gpa);
-            entries.deinit(gpa);
+            for (owned_entries[0..built]) |entry| entry.deinit(gpa);
+            gpa.free(owned_entries);
         }
-        for (part.bundle.entries) |entry| {
-            if (!accepts(accept, entry.mime)) continue;
-            try entries.append(gpa, try entry.dupe(gpa));
+        if (chosen) |c| {
+            owned_entries[built] = try c.dupe(gpa);
+            built += 1;
         }
-        if (entries.items.len == 0) {
-            entries.deinit(gpa);
-            continue;
+        if (keep_plain) {
+            owned_entries[built] = try fallback.?.dupe(gpa);
+            built += 1;
         }
         const title = if (part.title) |t| try gpa.dupe(u8, t) else null;
         errdefer if (title) |t| gpa.free(t);
-        const owned_entries = try entries.toOwnedSlice(gpa);
-        errdefer {
-            for (owned_entries) |entry| entry.deinit(gpa);
-            gpa.free(owned_entries);
-        }
         try parts.append(gpa, .{ .title = title, .bundle = .{ .entries = owned_entries } });
     }
     return parts.toOwnedSlice(gpa);
@@ -841,14 +870,36 @@ test "Part and Bundle round-trip text, segments, code, diff, image, and custom J
     try testing.expectEqualStrings("[image: png]", plain_only[2].bundle.plain().?);
     try testing.expectEqual(null, plain_only[2].bundle.get("image/png"));
 
-    // Filter with exact type + image/* wildcard keeps code and image/png, drops segments and custom JSON.
     const filtered = try filterBody(testing.allocator, &parts, &.{ mime_code, "image/*" });
     defer deinitBody(testing.allocator, filtered);
     try testing.expectEqual(@as(usize, 3), filtered.len);
+    try testing.expectEqual(@as(usize, 1), filtered[0].bundle.entries.len);
     try testing.expect(filtered[0].bundle.code() != null);
+    try testing.expectEqual(null, filtered[0].bundle.plain());
+    try testing.expectEqual(@as(usize, 1), filtered[1].bundle.entries.len);
+    try testing.expectEqualStrings("ok", filtered[1].bundle.plain().?);
     try testing.expect(filtered[1].bundle.segments() == null);
     try testing.expect(filtered[1].bundle.get("application/x-custom+json") == null);
+    try testing.expectEqual(@as(usize, 2), filtered[2].bundle.entries.len);
     try testing.expectEqualStrings("AAAA", filtered[2].bundle.get("image/png").?.text);
+    try testing.expectEqualStrings("[image: png]", filtered[2].bundle.plain().?);
+
+    const multi_text = [_]Part{.{
+        .bundle = .{ .entries = &.{
+            .{ .mime = mime_plain, .value = .{ .text = "plain" } },
+            .{ .mime = mime_markdown, .value = .{ .text = "# md" } },
+            .{ .mime = mime_diff, .value = .{ .text = "+diff" } },
+        } },
+    }};
+    const prefer_diff = try filterBody(testing.allocator, &multi_text, &.{ mime_diff, "text/*" });
+    defer deinitBody(testing.allocator, prefer_diff);
+    try testing.expectEqual(@as(usize, 1), prefer_diff[0].bundle.entries.len);
+    try testing.expectEqualStrings("+diff", prefer_diff[0].bundle.diff().?);
+
+    const wildcard_text = try filterBody(testing.allocator, &multi_text, &.{"text/*"});
+    defer deinitBody(testing.allocator, wildcard_text);
+    try testing.expectEqual(@as(usize, 1), wildcard_text[0].bundle.entries.len);
+    try testing.expectEqualStrings("# md", wildcard_text[0].bundle.markdown().?);
 }
 
 test "languageHint extracts lower-case extensions and extensionless basenames" {
