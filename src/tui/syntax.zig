@@ -67,8 +67,20 @@ const LoadedGrammar = struct {
 
 const Entry = union(enum) {
     loaded: LoadedGrammar,
+    loading,
     missing,
     failed,
+};
+
+const Completed = struct {
+    canonical: []u8,
+    entry: Entry,
+    notice: ?[]u8,
+};
+
+const LoadResult = struct {
+    entry: Entry,
+    notice: ?[]u8 = null,
 };
 
 const RawCapture = struct {
@@ -274,6 +286,12 @@ const plain_names: std.StaticStringMap(void) = .initComptime(.{
 pub const Languages = struct {
     const LangFn = *const fn () callconv(.c) ?*const ts.TSLanguage;
 
+    /// Callback invoked on a worker thread when an asynchronous grammar load finishes.
+    pub const OnReady = struct {
+        ctx: *anyopaque,
+        call: *const fn (*anyopaque) void,
+    };
+
     gpa: Allocator,
     io: Io,
     dirs: [][]u8,
@@ -281,6 +299,12 @@ pub const Languages = struct {
     cursor: ?*ts.TSQueryCursor = null,
     entries: std.StringHashMapUnmanaged(Entry) = .empty,
     pending_notice: ?[]u8 = null,
+    on_ready: ?OnReady = null,
+    group: Io.Group = .init,
+    ready_lock: Io.Mutex = .init,
+    completed: std.ArrayList(Completed) = .empty,
+    in_flight: usize = 0,
+    shutting_down: bool = false,
 
     /// Creates a highlighter searching `dirs` in order for `<dir>/<lang>/parser.{dylib,so}`
     /// and `<dir>/<lang>/highlights.scm`. Parser and grammars load lazily on first use.
@@ -298,13 +322,72 @@ pub const Languages = struct {
         return .{ .gpa = gpa, .io = io, .dirs = owned };
     }
 
+    /// Enables background loading and query compilation for uncached grammars.
+    /// `self` must remain at a stable address until `stopAsync` or `deinit`.
+    pub fn enableAsync(self: *Languages, on_ready: OnReady) void {
+        self.ready_lock.lockUncancelable(self.io);
+        defer self.ready_lock.unlock(self.io);
+        self.shutting_down = false;
+        self.on_ready = on_ready;
+    }
+
+    /// Stops delivering readiness callbacks and waits for in-flight grammar loads to finish.
+    pub fn stopAsync(self: *Languages) void {
+        {
+            self.ready_lock.lockUncancelable(self.io);
+            defer self.ready_lock.unlock(self.io);
+            self.shutting_down = true;
+            self.on_ready = null;
+        }
+        self.group.cancel(self.io);
+    }
+
+    /// Returns whether any grammar load is currently in progress.
+    pub fn hasLoading(self: *const Languages) bool {
+        return self.in_flight > 0;
+    }
+
+    /// Installs finished background grammar loads into the cache.
+    /// Returns true if at least one grammar became ready for highlighting.
+    pub fn drainReady(self: *Languages) bool {
+        var any_loaded = false;
+        while (true) {
+            const item = blk: {
+                self.ready_lock.lockUncancelable(self.io);
+                defer self.ready_lock.unlock(self.io);
+                break :blk self.completed.pop() orelse return any_loaded;
+            };
+            defer self.gpa.free(item.canonical);
+            if (item.notice) |msg| {
+                if (self.pending_notice) |old| self.gpa.free(old);
+                self.pending_notice = msg;
+            }
+            if (self.entries.getPtr(item.canonical)) |slot| {
+                assert(slot.* == .loading);
+                slot.* = item.entry;
+                self.in_flight -= 1;
+                if (item.entry == .loaded) any_loaded = true;
+            } else {
+                var owned = item.entry;
+                if (owned == .loaded) owned.loaded.deinit(self.gpa);
+            }
+        }
+    }
+
     /// Releases cached parser, query cursor, dynamic libraries, and all compiled queries.
     pub fn deinit(self: *Languages) void {
+        self.stopAsync();
+        for (self.completed.items) |*item| {
+            if (item.entry == .loaded) item.entry.loaded.deinit(self.gpa);
+            if (item.notice) |msg| self.gpa.free(msg);
+            self.gpa.free(item.canonical);
+        }
+        self.completed.deinit(self.gpa);
         var iter = self.entries.iterator();
         while (iter.next()) |kv| {
             switch (kv.value_ptr.*) {
                 .loaded => |*grammar| grammar.deinit(self.gpa),
-                .missing, .failed => {},
+                .loading, .missing, .failed => {},
             }
             self.gpa.free(kv.key_ptr.*);
         }
@@ -366,7 +449,7 @@ pub const Languages = struct {
         const entry = try self.getOrLoad(canonical);
         const grammar = switch (entry.*) {
             .loaded => |g| g,
-            .missing, .failed => return &.{},
+            .loading, .missing, .failed => return &.{},
         };
         return self.runQuery(arena, grammar.language, grammar.compiled, code);
     }
@@ -376,96 +459,131 @@ pub const Languages = struct {
 
     fn getOrLoad(self: *Languages, canonical: []const u8) Allocator.Error!*Entry {
         if (self.entries.getPtr(canonical)) |existing| return existing;
-        const loaded = try self.loadFromDirs(canonical);
-        if (loaded == .missing and self.entries.count() >= entries_max) return &uncached_missing;
+        if (self.on_ready != null) {
+            if (self.entries.count() >= entries_max) return &uncached_missing;
+            {
+                self.ready_lock.lockUncancelable(self.io);
+                defer self.ready_lock.unlock(self.io);
+                try self.completed.ensureUnusedCapacity(self.gpa, self.in_flight + 1);
+            }
+            const key = try self.gpa.dupe(u8, canonical);
+            errdefer self.gpa.free(key);
+            const worker_name = try self.gpa.dupe(u8, canonical);
+            errdefer self.gpa.free(worker_name);
+            try self.entries.put(self.gpa, key, .loading);
+            self.in_flight += 1;
+            self.group.async(self.io, loadWorker, .{ self, worker_name });
+            return self.entries.getPtr(key).?;
+        }
+        const loaded = try loadFromDirsDetached(self.gpa, self.io, self.dirs, canonical);
+        if (loaded.notice) |msg| {
+            if (self.pending_notice) |old| self.gpa.free(old);
+            self.pending_notice = msg;
+        }
+        if (loaded.entry == .missing and self.entries.count() >= entries_max) return &uncached_missing;
         const key = try self.gpa.dupe(u8, canonical);
         errdefer self.gpa.free(key);
-        try self.entries.put(self.gpa, key, loaded);
+        try self.entries.put(self.gpa, key, loaded.entry);
         return self.entries.getPtr(key).?;
     }
 
-    fn loadFromDirs(self: *Languages, canonical: []const u8) Allocator.Error!Entry {
-        for (self.dirs) |dir| {
-            const lib_path = try Io.Dir.path.join(self.gpa, &.{ dir, canonical, lib_filename });
-            defer self.gpa.free(lib_path);
-
-            Io.Dir.cwd().access(self.io, lib_path, .{}) catch continue;
-            return self.openGrammar(dir, canonical, lib_path);
-        }
-        return .missing;
+    fn loadWorker(self: *Languages, canonical: []u8) void {
+        const loaded = loadFromDirsDetached(self.gpa, self.io, self.dirs, canonical) catch LoadResult{
+            .entry = .failed,
+            .notice = null,
+        };
+        const cb = blk: {
+            self.ready_lock.lockUncancelable(self.io);
+            defer self.ready_lock.unlock(self.io);
+            self.completed.appendAssumeCapacity(.{
+                .canonical = canonical,
+                .entry = loaded.entry,
+                .notice = loaded.notice,
+            });
+            break :blk if (self.shutting_down) null else self.on_ready;
+        };
+        if (cb) |ready| ready.call(ready.ctx);
     }
 
-    fn openGrammar(
-        self: *Languages,
+    fn loadFromDirsDetached(
+        gpa: Allocator,
+        io: Io,
+        dirs: []const []const u8,
+        canonical: []const u8,
+    ) Allocator.Error!LoadResult {
+        for (dirs) |dir| {
+            const lib_path = try Io.Dir.path.join(gpa, &.{ dir, canonical, lib_filename });
+            defer gpa.free(lib_path);
+
+            Io.Dir.cwd().access(io, lib_path, .{}) catch continue;
+            return openGrammarDetached(gpa, io, dir, canonical, lib_path);
+        }
+        return .{ .entry = .missing };
+    }
+
+    fn openGrammarDetached(
+        gpa: Allocator,
+        io: Io,
         dir: []const u8,
         canonical: []const u8,
         lib_path: []const u8,
-    ) Allocator.Error!Entry {
+    ) Allocator.Error!LoadResult {
         var abs_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const resolved = Io.Dir.cwd().realPathFile(self.io, lib_path, &abs_buf) catch {
-            try self.setNotice(canonical, dir, "cannot resolve library path");
-            return .failed;
+        const resolved = Io.Dir.cwd().realPathFile(io, lib_path, &abs_buf) catch {
+            return failedLoad(gpa, canonical, dir, "cannot resolve library path");
         };
         var lib = std.DynLib.open(abs_buf[0..resolved]) catch {
-            try self.setNotice(canonical, dir, "cannot load shared library");
-            return .failed;
+            return failedLoad(gpa, canonical, dir, "cannot load shared library");
         };
         errdefer lib.close();
 
         var sym_buf: [96]u8 = undefined;
         const sym_name = formatSymbolName(canonical, &sym_buf) orelse {
             lib.close();
-            try self.setNotice(canonical, dir, "language name too long");
-            return .failed;
+            return failedLoad(gpa, canonical, dir, "language name too long");
         };
         const lang_fn = lib.lookup(LangFn, sym_name) orelse {
             lib.close();
-            try self.setNotice(canonical, dir, "missing tree_sitter symbol");
-            return .failed;
+            return failedLoad(gpa, canonical, dir, "missing tree_sitter symbol");
         };
         const lang = lang_fn() orelse {
             lib.close();
-            try self.setNotice(canonical, dir, "grammar returned null language");
-            return .failed;
+            return failedLoad(gpa, canonical, dir, "grammar returned null language");
         };
 
-        const query_path = try Io.Dir.path.join(self.gpa, &.{ dir, canonical, query_filename });
-        defer self.gpa.free(query_path);
+        const query_path = try Io.Dir.path.join(gpa, &.{ dir, canonical, query_filename });
+        defer gpa.free(query_path);
         const query_src = Io.Dir.cwd().readFileAlloc(
-            self.io,
+            io,
             query_path,
-            self.gpa,
+            gpa,
             .limited(max_query_bytes),
         ) catch {
             lib.close();
-            try self.setNotice(canonical, dir, "cannot read highlights.scm");
-            return .failed;
+            return failedLoad(gpa, canonical, dir, "cannot read highlights.scm");
         };
-        defer self.gpa.free(query_src);
+        defer gpa.free(query_src);
 
-        const compiled = compileQuery(self.gpa, lang, query_src) catch |err| switch (err) {
+        const compiled = compileQuery(gpa, lang, query_src) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
                 lib.close();
-                try self.setNotice(canonical, dir, "invalid highlights.scm query");
-                return .failed;
+                return failedLoad(gpa, canonical, dir, "invalid highlights.scm query");
             },
         };
-        return .{ .loaded = .{ .lib = lib, .language = lang, .compiled = compiled } };
+        return .{ .entry = .{ .loaded = .{ .lib = lib, .language = lang, .compiled = compiled } } };
     }
 
-    fn setNotice(
-        self: *Languages,
+    fn failedLoad(
+        gpa: Allocator,
         canonical: []const u8,
         dir: []const u8,
         reason: []const u8,
-    ) Allocator.Error!void {
-        const msg = try self.gpa.print(
-            "syntax: failed to load {s} grammar from {s}: {s}",
-            .{ canonical, dir, reason },
-        );
-        if (self.pending_notice) |old| self.gpa.free(old);
-        self.pending_notice = msg;
+    ) Allocator.Error!LoadResult {
+        return .{
+            .entry = .failed,
+            .notice = try gpa.print("syntax: failed to load {s} grammar from {s}: {s}", .{ canonical, dir, reason }),
+        };
     }
 
     fn ensureTools(self: *Languages) Error!struct { parser: *ts.TSParser, cursor: *ts.TSQueryCursor } {
@@ -521,7 +639,7 @@ pub const Languages = struct {
         const entry = try self.getOrLoad(canonical);
         const grammar = switch (entry.*) {
             .loaded => |g| g,
-            .missing, .failed => return &.{},
+            .loading, .missing, .failed => return &.{},
         };
         const compiled = try compileQuery(self.gpa, grammar.language, query_src);
         defer compiled.deinit(self.gpa);
@@ -1113,7 +1231,7 @@ test "syntax: bundled grammars highlight expected token kinds" {
             \\fi
             ,
             .want = &.{
-                .{ "# greet", .comment }, .{ "if", .keyword },   .{ "then", .keyword },     .{ "fi", .keyword },
+                .{ "# greet", .comment }, .{ "if", .keyword },       .{ "then", .keyword }, .{ "fi", .keyword },
                 .{ "echo", .function },   .{ "\"hello\"", .string }, .{ "2", .number },     .{ ">", .operator },
                 .{ "|", .operator },
             },
@@ -1155,10 +1273,10 @@ test "syntax: bundled grammars highlight expected token kinds" {
             \\end
             ,
             .want = &.{
-                .{ "-- greet user", .comment }, .{ "local", .keyword },   .{ "function", .keyword },
-                .{ "if", .keyword },            .{ "then", .keyword },    .{ "return", .keyword },
-                .{ "greet", .function },        .{ "print", .function },  .{ "\"jig\"", .string },
-                .{ "42", .number },             .{ "true", .number },     .{ "==", .operator },
+                .{ "-- greet user", .comment }, .{ "local", .keyword },  .{ "function", .keyword },
+                .{ "if", .keyword },            .{ "then", .keyword },   .{ "return", .keyword },
+                .{ "greet", .function },        .{ "print", .function }, .{ "\"jig\"", .string },
+                .{ "42", .number },             .{ "true", .number },    .{ "==", .operator },
                 .{ ",", .punctuation },
             },
         },
@@ -1502,4 +1620,56 @@ test "bundled rust, go, python, html, typescript, tsx, and c grammars highlight 
         }
         try testing.expect(found);
     }
+}
+
+test "syntax: async loading returns empty on first call and highlights after drainReady" {
+    var languages = try Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    defer languages.deinit();
+
+    const Signaler = struct {
+        const Self = @This();
+        io: Io,
+        event: Io.Event = .unset,
+
+        fn onReady(ctx: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.event.set(self.io);
+        }
+    };
+    var signaler: Signaler = .{ .io = testing.io };
+    languages.enableAsync(.{ .ctx = &signaler, .call = Signaler.onReady });
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // First call queues background load and returns empty without blocking.
+    const first = try languages.highlight(arena, "lua", "local x = 1");
+    try testing.expectEqual(@as(usize, 0), first.len);
+    try testing.expect(languages.hasLoading());
+
+    try signaler.event.wait(testing.io);
+    try testing.expect(languages.drainReady());
+    try testing.expect(!languages.hasLoading());
+    try testing.expectEqual(@as(?[]u8, null), languages.takeNotice());
+
+    // Subsequent call uses the compiled grammar immediately.
+    const second = try languages.highlight(arena, "lua", "local x = 1");
+    try testing.expect(second.len > 0);
+}
+
+test "syntax: deinit joins in-flight async grammar loads without leaking" {
+    var languages = try Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+    const Noop = struct {
+        fn onReady(_: *anyopaque) void {}
+    };
+    var dummy: u8 = 0;
+    languages.enableAsync(.{ .ctx = &dummy, .call = Noop.onReady });
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+
+    _ = try languages.highlight(arena_state.allocator(), "lua", "return 1");
+    _ = try languages.highlight(arena_state.allocator(), "json", "{\"a\":1}");
+    languages.deinit();
 }

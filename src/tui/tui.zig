@@ -44,6 +44,8 @@ pub const Event = union(enum) {
     core_ended: []const u8,
     /// The timer of this widget expired.
     tick: vxfw.Widget,
+    /// A background tree-sitter grammar finished loading.
+    syntax_ready,
     focus_in,
     focus_out,
 };
@@ -700,7 +702,17 @@ pub const Tui = struct {
         const next = try syntax.Languages.init(self.gpa, self.io, dirs.items);
         self.languages.deinit();
         self.languages = next;
+        if (self.opened) {
+            self.languages.enableAsync(.{ .ctx = &self.loop.queue, .call = postSyntaxReady });
+        }
         self.transcript.languages = &self.languages;
+    }
+
+    fn postSyntaxReady(ctx: *anyopaque) void {
+        const queue: *Queue = @ptrCast(@alignCast(ctx));
+        // A full queue already wakes the UI loop, which also drains ready grammars before draw.
+        // ziglint-ignore: Z026
+        _ = queue.tryPush(.syntax_ready) catch {};
     }
 
     pub const SessionProvider = struct {
@@ -761,6 +773,7 @@ pub const Tui = struct {
     const stream_frame_ns: i96 = 16 * std.time.ns_per_ms;
 
     pub fn deinit(self: *Tui) void {
+        self.languages.stopAsync();
         self.discardPrepend();
         self.timers.deinit();
         self.uploads.deinit(self.gpa);
@@ -843,6 +856,7 @@ pub const Tui = struct {
         };
 
         try self.timers.start(&self.loop.queue);
+        self.languages.enableAsync(.{ .ctx = &self.loop.queue, .call = postSyntaxReady });
     }
 
     /// Gives the terminal back and stops jig until the shell continues it,
@@ -894,6 +908,7 @@ pub const Tui = struct {
             // ziglint-ignore: Z026
             writer.writeAll(images.delete_all) catch {};
         }
+        self.languages.stopAsync();
         self.timers.stop();
         if (self.signal_resize) {
             self.loop.uninstallResizeHandler();
@@ -1015,6 +1030,12 @@ pub const Tui = struct {
                 }
             }
 
+            if (self.languages.drainReady()) {
+                self.view.clearMemo();
+                self.dirty = true;
+                self.urgent_frame = true;
+            }
+            self.transcript.drainSyntaxNotice();
             if (!self.replaying) try self.reportStatus();
             if (!self.needsFrame()) {
                 continue;
@@ -1612,6 +1633,10 @@ pub const Tui = struct {
                 self.ctx.phase = .at_target;
                 try widget.handleEvent(&self.ctx, .tick);
                 try self.runCommands();
+            },
+            .syntax_ready => {
+                if (self.languages.drainReady()) self.view.clearMemo();
+                self.transcript.drainSyntaxNotice();
             },
         }
         return true;

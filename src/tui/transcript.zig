@@ -368,12 +368,16 @@ pub const Transcript = struct {
     /// items keep their place, so a view can call it while it draws.
     pub fn highlight(self: *Transcript, index: usize) void {
         const tool = &self.items.items[index].tool;
+        const waiting = if (self.languages) |langs| langs.hasLoading() else false;
         if (tool.call_source.len > 0) {
             const rendered = body_view.render(self.gpa, self.languages, tool.call_source) catch return;
+            const still_loading = waiting or (if (self.languages) |langs| langs.hasLoading() else false);
             tool.call_expanded.deinit(self.gpa);
             if (tool.call_tokens.len > 0) self.gpa.free(tool.call_tokens);
-            ui_content.deinitBody(self.gpa, tool.call_source);
-            tool.call_source = &.{};
+            if (!still_loading) {
+                ui_content.deinitBody(self.gpa, tool.call_source);
+                tool.call_source = &.{};
+            }
             tool.call_expanded = rendered.block;
             tool.call_tokens = rendered.tokens;
             tool.call_markdown = rendered.markdown;
@@ -381,10 +385,13 @@ pub const Transcript = struct {
         }
         if (tool.source.len > 0) {
             const rendered = body_view.render(self.gpa, self.languages, tool.source) catch return;
+            const still_loading = waiting or (if (self.languages) |langs| langs.hasLoading() else false);
             tool.expanded.deinit(self.gpa);
             if (tool.tokens.len > 0) self.gpa.free(tool.tokens);
-            ui_content.deinitBody(self.gpa, tool.source);
-            tool.source = &.{};
+            if (!still_loading) {
+                ui_content.deinitBody(self.gpa, tool.source);
+                tool.source = &.{};
+            }
             tool.expanded = rendered.block;
             tool.tokens = rendered.tokens;
             tool.markdown = rendered.markdown;

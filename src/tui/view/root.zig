@@ -439,6 +439,12 @@ pub const View = struct {
         };
     }
 
+    /// Drops cached transcript layout and Markdown memo entries so the next draw re-renders.
+    pub fn clearMemo(self: *View) void {
+        self.layout_cache.transcript = null;
+        self.memo.clear();
+    }
+
     /// Draws what follows with `look`.
     pub fn setLook(self: *View, look: Look) void {
         self.look = look;
