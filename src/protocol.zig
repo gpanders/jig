@@ -227,6 +227,8 @@ pub const Agent = struct {
     name: []const u8,
     /// Its title, for the user.
     title: []const u8,
+    /// Its working directory.
+    cwd: []const u8,
 
     pub fn deinit(self: Agent, gpa: std.mem.Allocator) void {
         owned.deinit(gpa, self);
@@ -533,8 +535,8 @@ pub const Message = union(enum) {
     /// Something happened outside the conversation. The model gets it as an event, not as a prompt.
     /// `body` holds optional MIME-bundled parts for rich rendering in UIs.
     event: struct { source: []const u8, text: []const u8, body: Body = &.{} },
-    /// The root agent's working directory changed, after `change_dir` or the
-    /// root agent's `cd` tool call.
+    /// The root agent's working directory changed. Each agent's own
+    /// directory is in its `agent_update`.
     session: struct { id: []const u8, cwd: []const u8 },
     /// The model or the reasoning level changed. Requests that already
     /// run keep the selection they started with. Arrives before the
@@ -692,9 +694,9 @@ pub const Request = struct {
         stop_job: struct { id: []const u8 },
         /// The user answered or cancelled an open dialog.
         dialog_reply: dialogs.Reply,
-        /// Moves the root agent to this directory while it does not run. A
-        /// relative path starts at the root agent's working directory.
-        change_dir: []const u8,
+        /// Moves the agent with this id to `path` while nothing runs. A
+        /// relative path starts at the agent's working directory.
+        change_dir: struct { agent: []const u8, path: []const u8 },
         /// Shim authorization request for a sandboxed command. May block
         /// waiting for user confirmation.
         sandbox_run: SandboxRun,

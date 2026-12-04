@@ -201,7 +201,7 @@ function jig.tool(tool) end
 ---run after an interrupt or after 8 continuations in a row.
 ---`ui_attach` runs when a UI attaches and can change `event.options`.
 ---`change_directory` runs after an agent moves to another directory with the
----cd tool, or after a UI moves the root agent.
+---cd tool, or after a UI moves it.
 ---@overload fun(event: "turn_start", hook: fun(ctx: jig.Context, event: jig.event.TurnStart))
 ---@overload fun(event: "turn_end", hook: fun(ctx: jig.Context, event: jig.event.TurnEnd))
 ---@overload fun(event: "tool_call", hook: fun(ctx: jig.Context, event: jig.event.ToolCall): (string|jig.Dialog)?)

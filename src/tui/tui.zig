@@ -5169,6 +5169,7 @@ test "Stop agent lists the running child agents and interrupts the chosen one" {
         .parent = try dupe("s"),
         .name = try dupe("default"),
         .title = try dupe("look"),
+        .cwd = try dupe("/work"),
     } });
     try harness.apply(.{ .agent_start = .{
         .id = try dupe("a/b"),
@@ -5176,6 +5177,7 @@ test "Stop agent lists the running child agents and interrupts the chosen one" {
         .parent = try dupe("a"),
         .name = try dupe("reviewer"),
         .title = try dupe("check the diff"),
+        .cwd = try dupe("/work"),
     } });
     try harness.apply(.{ .agent_start = .{
         .id = try dupe("c"),
@@ -5183,6 +5185,7 @@ test "Stop agent lists the running child agents and interrupts the chosen one" {
         .parent = try dupe("s"),
         .name = try dupe("default"),
         .title = try dupe("gone"),
+        .cwd = try dupe("/work"),
     } });
     try harness.apply(.{ .agent_end = try dupe("c") });
 
@@ -6868,6 +6871,7 @@ test "tui.rename_session pre-fills current title and sends set_title" {
         .call = try testing.allocator.dupe(u8, ""),
         .name = try testing.allocator.dupe(u8, "default"),
         .title = try testing.allocator.dupe(u8, "Old title"),
+        .cwd = try dupe("/work"),
     } });
     try testing.expectEqualStrings("Old title", tui.rootTitle());
 
@@ -6935,6 +6939,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
         .call = try testing.allocator.dupe(u8, ""),
         .name = try testing.allocator.dupe(u8, "default"),
         .title = try testing.allocator.dupe(u8, "Fix\x1b]2;bad\x07 titles"),
+        .cwd = try dupe("/work"),
     } });
     try tui.writeWindowTitle(arena, &buf.writer, try tui.sessionStatus(arena));
     try testing.expectEqualStrings("\x1b]2;Fix]2;bad titles\x1b\\", buf.written());
@@ -6948,6 +6953,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
         .call = try testing.allocator.dupe(u8, ""),
         .name = try testing.allocator.dupe(u8, "default"),
         .title = try testing.allocator.dupe(u8, "Ignored"),
+        .cwd = try dupe("/work"),
     } });
     try tui.writeWindowTitle(arena, &buf.writer, try tui.sessionStatus(arena));
     try testing.expectEqualStrings("", buf.written());

@@ -55,8 +55,8 @@ stopping: bool = false,
 ending: bool = false,
 /// The worker tasks that the loop started (runs, jobs and UI attach).
 workers: Workers = .{},
-/// True while a UI `change_dir`'s `change_directory` hooks are running.
-changing_dir: bool = false,
+/// The agent whose `change_directory` hooks for a UI `change_dir` run.
+moving: ?*Node = null,
 /// Separate latch for UI `change_dir` hooks so interrupting a run does not cut them.
 change_dir_abort: Latch = .{},
 /// The functions of actions that run.
@@ -797,6 +797,8 @@ pub const Node = struct {
     name: []const u8 = "",
     /// Its title, for the user. Owned by `core.gpa`.
     title: []u8 = &.{},
+    /// Its working directory. Owned by `core.gpa`.
+    cwd: []u8 = &.{},
     /// Ends its run.
     abort: *Latch,
     /// The actions for its running call.
@@ -862,6 +864,7 @@ pub const Node = struct {
             .call = self.call,
             .name = self.name,
             .title = self.title,
+            .cwd = self.cwd,
         };
     }
 
@@ -1077,11 +1080,13 @@ pub fn main(core: *Core, root: *Session) void {
         .id = root.id,
         .name = "default",
         .title = core.gpa.dupe(u8, root.title) catch &.{},
+        .cwd = core.gpa.dupe(u8, root.place.cwd) catch &.{},
         .abort = &root.abort,
         .call_actions = &root.call_actions,
         .queued = .initBuffer(&buffer),
     };
     defer core.gpa.free(root_agent.title);
+    defer core.gpa.free(root_agent.cwd);
     root.out = root_agent.directSink();
     self.tree.init(core.gpa, &root_agent);
     defer self.tree.deinit();
@@ -1178,13 +1183,17 @@ pub fn main(core: *Core, root: *Session) void {
                 self.publish();
             },
             .delivered => self.deliveries -= 1,
-            .root_moved => self.sendSession(),
+            .moved => |id| {
+                defer core.gpa.free(id);
+                if (self.agentWith(id)) |agent| self.syncCwd(agent);
+            },
             .worked => {
                 self.workers.ended();
-                self.changing_dir = false;
-                if (!self.stopping and !root_agent.manual_compact) {
-                    if (root_agent.queued.items.len > 0) {
-                        self.advanceAgent(&root_agent, .{ .prompted = @intCast(root_agent.queued.items.len) });
+                const moved = self.moving.?;
+                self.moving = null;
+                if (!self.stopping and !moved.manual_compact) {
+                    if (moved.queued.items.len > 0) {
+                        self.advanceAgent(moved, .{ .prompted = @intCast(moved.queued.items.len) });
                     } else {
                         self.wakeHeld();
                     }
@@ -1920,7 +1929,7 @@ fn handleInterruptAgent(self: *Loop, agent_id: []const u8, cause: Core.Interrupt
         .prompt => |text| {
             if (self.stopping or self.selectionOf(agent).isNone()) return gpa.free(text);
             if (!self.enqueue(agent, text)) return gpa.free(text);
-            if (!agent.manual_compact and !(agent.parent == null and self.changing_dir)) {
+            if (!agent.manual_compact and self.moving != agent) {
                 self.advanceAgent(agent, .{ .prompted = 1 });
             }
             if (agent.queued.items.len > 0) _ = self.steer(agent);
@@ -2118,7 +2127,11 @@ fn handle(self: *Loop, incoming: connection.Incoming) void {
                 .stopped, .not_running => self.answer(reply, .stop_job),
             }
         },
-        .change_dir => |path| self.changeDir(reply, path),
+        .change_dir => |move| {
+            defer self.core.gpa.free(move.agent);
+            defer self.core.gpa.free(move.path);
+            self.changeDir(reply, move.agent, move.path);
+        },
         // Only the shims ask, on the socket of the core.
         .sandbox_run => {
             request.deinit(self.core.gpa);
@@ -2481,6 +2494,16 @@ fn setTitle(self: *Loop, reply: Reply, agent_id: []const u8, title: []const u8) 
     });
     self.syncTitle(node);
     self.answer(reply, .set_title);
+}
+
+/// Copies the working directory of `agent`'s session onto it and tells UIs.
+fn syncCwd(self: *Loop, agent: *Node) void {
+    const gpa = self.core.gpa;
+    const latest = (self.core.cwdOf(agent.id, gpa) catch return) orelse return;
+    gpa.free(agent.cwd);
+    agent.cwd = latest;
+    self.send(.{ .agent_update = wire.own(protocol.Agent, gpa, agent.describe()) catch return });
+    if (agent.parent == null) self.sendSession();
 }
 
 /// Copies the latest session title onto `agent`, broadcasts `agent_update`,
@@ -2948,7 +2971,7 @@ fn holdsEvents(self: *Loop, agent: *const Node) bool {
     if (agent.manual_compact or self.isRestarting() or self.selectionOf(agent).isNone()) return true;
     // A restart waits for every child to end, so only the root's events
     // wait for it.
-    return agent.parent == null and (self.changing_dir or self.restart_pending);
+    return self.moving == agent or (agent.parent == null and self.restart_pending);
 }
 
 /// Starts a run for each agent whose events wait, when it is free. Events
@@ -3023,6 +3046,11 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
     };
+    const child_cwd = core.gpa.dupe(u8, session.place.cwd) catch {
+        core.gpa.free(child_title);
+        core.gpa.destroy(child);
+        return answerSpawn(core, spawn, .out_of_memory);
+    };
     child.* = .{
         .loop = self,
         .session = session,
@@ -3031,6 +3059,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         .call = session.call_id,
         .name = session.agent.?.name,
         .title = child_title,
+        .cwd = child_cwd,
         .abort = &session.abort,
         .call_actions = &session.call_actions,
         .parent = parent,
@@ -3040,12 +3069,14 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
     session.out = child.directSink();
     const added = wire.own(protocol.Agent, core.gpa, child.describe()) catch {
         core.gpa.free(child.title);
+        core.gpa.free(child.cwd);
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
     };
     const end_id = core.gpa.dupe(u8, id) catch {
         added.deinit(core.gpa);
         core.gpa.free(child.title);
+        core.gpa.free(child.cwd);
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
     };
@@ -3054,6 +3085,7 @@ fn startChild(self: *Loop, spawn: *Core.Spawn) void {
         added.deinit(core.gpa);
         core.gpa.free(end_id);
         core.gpa.free(child.title);
+        core.gpa.free(child.cwd);
         core.gpa.destroy(child);
         return answerSpawn(core, spawn, .out_of_memory);
     };
@@ -3116,6 +3148,7 @@ fn endChild(self: *Loop, agent: *Node, reply_kind: Agent.Reply) void {
     actions.freeList(gpa, agent.published);
     agent.streaming.deinit(gpa);
     gpa.free(agent.title);
+    gpa.free(agent.cwd);
     agent.session.?.destroy();
     gpa.destroy(agent);
     waiter.complete(waited.status, waited.header, waited.reply);
@@ -3678,7 +3711,7 @@ fn submit(self: *Loop, reply: Reply, agent: *Node, prompt: []const u8, interrupt
         return self.fail(reply, .refused);
     }
     self.answer(reply, .submit);
-    if (!agent.manual_compact and !(agent.parent == null and self.changing_dir)) {
+    if (!agent.manual_compact and self.moving != agent) {
         self.advanceAgent(agent, .{ .prompted = 1 });
     }
     if (interrupt_now and agent.queued.items.len > 0) _ = self.steer(agent);
@@ -3804,13 +3837,13 @@ fn canChangeDir(self: *Loop) bool {
         self.clients.pending.items.len == 0 and !self.isRestarting();
 }
 
-fn changeDir(self: *Loop, reply: Reply, path: []const u8) void {
+fn changeDir(self: *Loop, reply: Reply, agent_id: []const u8, path: []const u8) void {
     const core = self.core;
     const gpa = core.gpa;
-    defer gpa.free(path);
+    const agent = self.agentWith(agent_id) orelse return self.fail(reply, .unknown_agent);
     if (!self.canChangeDir()) return self.fail(reply, .busy);
-    const root = &core.root;
-    const cwd = std.Io.Dir.path.resolveAlloc(gpa, &.{ root.place.cwd, path }) catch {
+    const session = agent.session orelse return self.fail(reply, .busy);
+    const cwd = std.Io.Dir.path.resolveAlloc(gpa, &.{ session.place.cwd, path }) catch {
         return self.fail(reply, .busy);
     };
     defer gpa.free(cwd);
@@ -3820,27 +3853,27 @@ fn changeDir(self: *Loop, reply: Reply, path: []const u8) void {
         return self.failMessage(reply, .invalid, message);
     };
     dir.close(core.io);
-    const old = root.place.cwd;
-    root.enter(cwd) catch |err| {
+    const old = session.place.cwd;
+    session.enter(cwd) catch |err| {
         const message = std.mem.print(&buffer, "{s}: {t}", .{ path, err }) catch "cannot change directory";
         return self.failMessage(reply, .invalid, message);
     };
-    self.sendSession();
+    self.syncCwd(agent);
     self.answer(reply, .change_dir);
     if (!core.registry.hasChangeDirectory()) return;
-    const change: DirectoryChange = .{ .old = old, .new = root.place.cwd };
+    const change: DirectoryChange = .{ .old = old, .new = session.place.cwd };
     self.change_dir_abort.reset();
-    self.changing_dir = true;
-    self.workers.start(core.io, workChangeDirectory, .{ core, root, change, &self.change_dir_abort }) catch {
-        self.changing_dir = false;
-        self.sendNotice(.err, "cannot run the change_directory hooks");
+    self.moving = agent;
+    self.workers.start(core.io, workChangeDirectory, .{ core, session, change, &self.change_dir_abort }) catch {
+        self.moving = null;
+        self.sendNoticeTo(agent, .err, "cannot run the change_directory hooks");
     };
 }
 
-/// Runs the `change_directory` hooks for the root agent's move. Another `change_dir`
+/// Runs the `change_directory` hooks for an agent's move. Another `change_dir`
 /// cannot run until they end, so `change` stays valid.
-fn workChangeDirectory(core: *Core, root: *Session, change: DirectoryChange, abort: *const Latch) void {
-    core.registry.changeDirectory(root.metadata(), change, abort, core.notifier());
+fn workChangeDirectory(core: *Core, session: *Session, change: DirectoryChange, abort: *const Latch) void {
+    core.registry.changeDirectory(session.metadata(), change, abort, session.notifier());
     core.events.putUncancelable(core.io, .worked) catch unreachable;
 }
 

@@ -341,7 +341,7 @@ Runs when a UI attaches with options. `event.name` holds the UI's name. Change `
 
 ### `change_directory`
 
-Runs after an agent moves to another directory. The `cd` tool moves an agent. A UI can move the root agent between runs. `event.old` and `event.new` hold the absolute paths of the two directories. `ctx.agent` names the agent that moved. `ctx.cwd` and `ctx.fs` already use the new directory. The hook does not run when Jig starts, when a session resumes, or when a child agent starts in its parent's directory.
+Runs after an agent moves to another directory. The `cd` tool moves an agent. A UI can move an agent while nothing runs. `event.old` and `event.new` hold the absolute paths of the two directories. `ctx.agent` names the agent that moved. `ctx.cwd` and `ctx.fs` already use the new directory. The hook does not run when Jig starts, when a session resumes, or when a child agent starts in its parent's directory.
 
 ```lua
 jig.on("change_directory", function(ctx, event)

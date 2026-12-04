@@ -51,7 +51,7 @@ export interface Option { label: string; detail: string; input: Input | null }
 
 export interface Input { value: string; placeholder: string }
 
-export interface Agent { id: string; parent: string; call: string; name: string; title: string }
+export interface Agent { id: string; parent: string; call: string; name: string; title: string; cwd: string }
 
 export interface Job { id: string; agent: string; call: string; tool: string; summary: string; started_ms: number; status: JobStatus | null; code: number | null; result: Array<Part>; ended_ms: number | null }
 
@@ -160,7 +160,7 @@ export interface Requests {
   run_action: { agent: string; name: string; args?: unknown };
   stop_job: { id: string };
   dialog_reply: Reply;
-  change_dir: string;
+  change_dir: { agent: string; path: string };
   sandbox_run: SandboxRun;
   restart: RestartRequest;
   status: null;

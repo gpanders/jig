@@ -1291,7 +1291,9 @@ fn changeDir(ctx: *anyopaque, cwd: []const u8) anyerror!void {
     if (!try self.mayEnter(real)) return error.NotAllowed;
     const old = self.place.cwd;
     try self.moveTo(real);
-    if (self.isRoot()) self.core.events.putUncancelable(self.core.io, .root_moved) catch unreachable;
+    if (self.core.gpa.dupe(u8, self.id)) |id| {
+        self.core.events.putUncancelable(self.core.io, .{ .moved = id }) catch unreachable;
+    } else |_| {}
     const core = self.core;
     const change: DirectoryChange = .{ .old = old, .new = self.place.cwd };
     core.registry.changeDirectory(self.metadata(), change, &self.abort, self.notifier());

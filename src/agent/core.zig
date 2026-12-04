@@ -273,8 +273,8 @@ pub const Core = struct {
         end,
         /// The function of an action ended.
         action_ended,
-        /// The root agent changed its working directory.
-        root_moved,
+        /// The agent with this id changed its working directory. The loop owns the id.
+        moved: []const u8,
         /// A worker with nothing to hand back ended.
         worked,
         /// A worker started an ended agent for a prompt. `failure` is null
@@ -972,6 +972,15 @@ pub const Core = struct {
     /// Returns a copy of the current title of `agent` (empty string when
     /// unset), or null if no agent has that id. An empty `agent` names the
     /// root.
+    /// The working directory of the agent `agent`, from any task. Null
+    /// when it does not run.
+    pub fn cwdOf(self: *Core, agent: []const u8, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+        self.status_lock.lockUncancelable(self.io);
+        defer self.status_lock.unlock(self.io);
+        const session = self.sessionWith(agent) orelse return null;
+        return try gpa.dupe(u8, session.place.cwd);
+    }
+
     pub fn titleOf(self: *Core, agent: []const u8, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
@@ -1569,7 +1578,8 @@ pub const Core = struct {
                 spawned.answered.set(self.io);
             },
             .dialog_close, .catalog, .models => {},
-            .action_ended, .delivered, .stale, .marked, .root_moved, .worked => {},
+            .action_ended, .delivered, .stale, .marked, .worked => {},
+            .moved => |id| self.gpa.free(id),
             .disconnected => |closed| closed.forgotten.set(self.io),
             .inspect => |seen| seen.done.set(self.io),
         };
@@ -6429,6 +6439,13 @@ fn expectActions(harness: *Harness, names: []const []const u8) !void {
 
 /// The id of the newest binding to `name`.
 /// A request to run the action `name` with the arguments `args_json`.
+fn changeDir(agent: []const u8, path: []const u8) !Request.Method {
+    return .{ .change_dir = .{
+        .agent = try testing.allocator.dupe(u8, agent),
+        .path = try testing.allocator.dupe(u8, path),
+    } };
+}
+
 fn runAction(name: []const u8, args_json: []const u8) !Request.Method {
     return .{ .run_action = .{
         .agent = try testing.allocator.dupe(u8, "s"),
@@ -7030,7 +7047,7 @@ test "a root and its child agent read the place of the root's directory" {
     try harness.run("in work");
     try testing.expect(std.mem.find(u8, harness.script.answered(0).?.system, work) != null);
 
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, "../other") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(try changeDir(first_id, "../other")));
     try testing.expectEqual(1, places.built);
     try harness.run("in other");
     // A reply that came before the root's next request would join it.
@@ -7338,8 +7355,9 @@ test "a UI cd moves the root agent and changes the header of a session with no f
     try harness.initOptions(&.{.{ .text = &.{"done"} }}, options);
     defer harness.deinit();
 
-    try testing.expectEqual(.invalid, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, "nope") }));
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, "../other") }));
+    try testing.expectEqual(.invalid, try harness.roundTrip(try changeDir(first_id, "nope")));
+    try testing.expectEqual(.unknown_agent, try harness.roundTrip(try changeDir("nobody", "../other")));
+    try testing.expectEqual(.ok, try harness.roundTrip(try changeDir(first_id, "../other")));
     try testing.expectEqualStrings(other, harness.core.root.place.cwd);
     harness.log.collect();
     for (harness.log.events.items) |event| {
@@ -7446,7 +7464,7 @@ test "a cd runs the change_directory hooks with the old and new directory and th
     kinds.spawner = harness.core.spawner();
 
     try harness.runAndWake("go");
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, work) }));
+    try testing.expectEqual(.ok, try harness.roundTrip(try changeDir("s", work)));
     try moves.wait(3);
 
     const expected = [_][]const u8{
@@ -7456,6 +7474,22 @@ test "a cd runs the change_directory hooks with the old and new directory and th
     };
     try testing.expectEqual(expected.len, moves.count);
     for (expected, moves.seen[0..moves.count]) |want, got| try testing.expectEqualStrings(want, got);
+
+    try harness.log.waitFor(.agent_update, 3);
+    const Update = struct { id: []const u8, cwd: []const u8 };
+    const updates = [_]Update{
+        .{ .id = "s/1", .cwd = other },
+        .{ .id = "s", .cwd = other },
+        .{ .id = "s", .cwd = work },
+    };
+    var seen: usize = 0;
+    for (harness.log.events.items) |event| {
+        if (event != .agent_update) continue;
+        try testing.expectEqualStrings(updates[seen].id, event.agent_update.id);
+        try testing.expectEqualStrings(updates[seen].cwd, event.agent_update.cwd);
+        seen += 1;
+    }
+    try testing.expectEqual(updates.len, seen);
 }
 
 test "a UI cd finishes its change_directory hooks before the next run starts" {
@@ -7518,7 +7552,7 @@ test "a UI cd finishes its change_directory hooks before the next run starts" {
     defer harness.deinit();
     defer order.release.set(io);
 
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, "../other") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(try changeDir("s", "../other")));
     try order.entered.wait(io);
     try harness.submit("go");
     // Interrupting while the prompt waits must not cut the change_directory hook.
@@ -7616,7 +7650,7 @@ test "the tools of an agent use the limits of its place" {
     defer harness.deinit();
 
     try harness.run("in work");
-    try testing.expectEqual(.ok, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, "../other") }));
+    try testing.expectEqual(.ok, try harness.roundTrip(try changeDir(first_id, "../other")));
     try harness.run("in other");
 
     _ = try tmp.dir.statFile(io, "work/from_work", .{});
@@ -10579,8 +10613,8 @@ test "a nested child agent's reply goes to the agent that started it, whatever i
         else => {},
     };
     try testing.expectEqualDeep(&[_]protocol.Agent{
-        .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "outer" },
-        .{ .id = "s/2", .parent = "s/1", .call = "s/1/p/q", .name = "default", .title = "inner" },
+        .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "outer", .cwd = "/work" },
+        .{ .id = "s/2", .parent = "s/1", .call = "s/1/p/q", .name = "default", .title = "inner", .cwd = "/work" },
     }, started.items);
     const middle = harness.script.answered(5).?.messages;
     try testing.expectEqualStrings("agent 2 ended with this reply:\n\ndeep", middle[middle.len - 1].event.text);
@@ -10955,9 +10989,9 @@ test "UIs learn when an agent joins and leaves the tree" {
     try harness.subscribeFrom(second.deliveries());
     const listed = second.events.items[0].response.outcome.result.attach.agents;
     try testing.expectEqualDeep(&[_]protocol.Agent{
-        .{ .id = "s", .parent = "", .call = "", .name = "default", .title = "" },
-        .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "look around" },
-        .{ .id = "s/2", .parent = "s/1", .call = "s/1/b", .name = "default", .title = "dig" },
+        .{ .id = "s", .parent = "", .call = "", .name = "default", .title = "", .cwd = "/work" },
+        .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "look around", .cwd = "/work" },
+        .{ .id = "s/2", .parent = "s/1", .call = "s/1/b", .name = "default", .title = "dig", .cwd = "/work" },
     }, listed);
     harness.script.release();
     try harness.log.waitForRunEnds(2);
@@ -10968,8 +11002,22 @@ test "UIs learn when an agent joins and leaves the tree" {
         else => {},
     };
     try testing.expectEqualDeep(&[_]protocol.Message{
-        .{ .agent_start = .{ .id = "s/1", .parent = "s", .call = "a", .name = "default", .title = "look around" } },
-        .{ .agent_start = .{ .id = "s/2", .parent = "s/1", .call = "s/1/b", .name = "default", .title = "dig" } },
+        .{ .agent_start = .{
+            .id = "s/1",
+            .parent = "s",
+            .call = "a",
+            .name = "default",
+            .title = "look around",
+            .cwd = "/work",
+        } },
+        .{ .agent_start = .{
+            .id = "s/2",
+            .parent = "s/1",
+            .call = "s/1/b",
+            .name = "default",
+            .title = "dig",
+            .cwd = "/work",
+        } },
         .{ .agent_end = "s/2" },
         .{ .agent_end = "s/1" },
     }, changes.items);
