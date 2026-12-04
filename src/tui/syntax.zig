@@ -4,6 +4,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const ts = @import("treesitter_c");
 const helpers = @import("../testing.zig");
+const tripwire = @import("../tripwire.zig");
 const markdown = @import("markdown.zig");
 const md_source = @import("source.zig");
 
@@ -457,6 +458,15 @@ pub const Languages = struct {
     const entries_max = 128;
     var uncached_missing: Entry = .missing;
 
+    const get_or_load_tw = tripwire.Module(enum {
+        dupe_key,
+        put_entry,
+    }, Allocator.Error);
+
+    const open_grammar_tw = tripwire.Module(enum {
+        failed_load,
+    }, Allocator.Error);
+
     fn getOrLoad(self: *Languages, canonical: []const u8) Allocator.Error!*Entry {
         if (self.entries.getPtr(canonical)) |existing| return existing;
         if (self.on_ready != null) {
@@ -475,14 +485,17 @@ pub const Languages = struct {
             self.group.async(self.io, loadWorker, .{ self, worker_name });
             return self.entries.getPtr(key).?;
         }
-        const loaded = try loadFromDirsDetached(self.gpa, self.io, self.dirs, canonical);
+        var loaded = try loadFromDirsDetached(self.gpa, self.io, self.dirs, canonical);
+        errdefer if (loaded.entry == .loaded) loaded.entry.loaded.deinit(self.gpa);
         if (loaded.notice) |msg| {
             if (self.pending_notice) |old| self.gpa.free(old);
             self.pending_notice = msg;
         }
         if (loaded.entry == .missing and self.entries.count() >= entries_max) return &uncached_missing;
+        try get_or_load_tw.check(.dupe_key);
         const key = try self.gpa.dupe(u8, canonical);
         errdefer self.gpa.free(key);
+        try get_or_load_tw.check(.put_entry);
         try self.entries.put(self.gpa, key, loaded.entry);
         return self.entries.getPtr(key).?;
     }
@@ -535,19 +548,17 @@ pub const Languages = struct {
         var lib = std.DynLib.open(abs_buf[0..resolved]) catch {
             return failedLoad(gpa, canonical, dir, "cannot load shared library");
         };
-        errdefer lib.close();
+        var close_lib = true;
+        defer if (close_lib) lib.close();
 
         var sym_buf: [96]u8 = undefined;
         const sym_name = formatSymbolName(canonical, &sym_buf) orelse {
-            lib.close();
             return failedLoad(gpa, canonical, dir, "language name too long");
         };
         const lang_fn = lib.lookup(LangFn, sym_name) orelse {
-            lib.close();
             return failedLoad(gpa, canonical, dir, "missing tree_sitter symbol");
         };
         const lang = lang_fn() orelse {
-            lib.close();
             return failedLoad(gpa, canonical, dir, "grammar returned null language");
         };
 
@@ -559,18 +570,15 @@ pub const Languages = struct {
             gpa,
             .limited(max_query_bytes),
         ) catch {
-            lib.close();
             return failedLoad(gpa, canonical, dir, "cannot read highlights.scm");
         };
         defer gpa.free(query_src);
 
         const compiled = compileQuery(gpa, lang, query_src) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
-            else => {
-                lib.close();
-                return failedLoad(gpa, canonical, dir, "invalid highlights.scm query");
-            },
+            else => return failedLoad(gpa, canonical, dir, "invalid highlights.scm query"),
         };
+        close_lib = false;
         return .{ .entry = .{ .loaded = .{ .lib = lib, .language = lang, .compiled = compiled } } };
     }
 
@@ -580,6 +588,7 @@ pub const Languages = struct {
         dir: []const u8,
         reason: []const u8,
     ) Allocator.Error!LoadResult {
+        try open_grammar_tw.check(.failed_load);
         return .{
             .entry = .failed,
             .notice = try gpa.print("syntax: failed to load {s} grammar from {s}: {s}", .{ canonical, dir, reason }),
@@ -1680,4 +1689,44 @@ test "syntax: deinit joins in-flight async grammar loads without leaking" {
     _ = try languages.highlight(arena_state.allocator(), "lua", "return 1");
     _ = try languages.highlight(arena_state.allocator(), "json", "{\"a\":1}");
     languages.deinit();
+}
+
+test "syntax: getOrLoad frees loaded grammar on cache insertion failure" {
+    if (helpers.grammars_dir.len == 0) return error.SkipZigTest;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    defer Languages.get_or_load_tw.reset();
+    for (std.meta.tags(Languages.get_or_load_tw.FailPoint)) |point| {
+        var languages = try Languages.init(testing.allocator, testing.io, &.{helpers.grammars_dir});
+        defer languages.deinit();
+
+        Languages.get_or_load_tw.errorAlways(point, error.OutOfMemory);
+        try testing.expectError(error.OutOfMemory, languages.highlight(arena, "lua", "local x = 1"));
+        try Languages.get_or_load_tw.end(.reset);
+    }
+}
+
+test "syntax: openGrammarDetached closes DynLib once when failedLoad fails" {
+    if (helpers.grammars_dir.len == 0) return error.SkipZigTest;
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "lua");
+    const src_lib = try Io.Dir.path.join(arena, &.{ helpers.grammars_dir, "lua", lib_filename });
+    const dst_lib = try Io.Dir.path.join(arena, &.{ tmp.path(), "lua", lib_filename });
+    try Io.Dir.cwd().symLink(io, src_lib, dst_lib, .{});
+
+    var languages = try Languages.init(testing.allocator, io, &.{tmp.path()});
+    defer languages.deinit();
+
+    defer Languages.open_grammar_tw.reset();
+    Languages.open_grammar_tw.errorAlways(.failed_load, error.OutOfMemory);
+    try testing.expectError(error.OutOfMemory, languages.highlight(arena, "lua", "local x = 1"));
+    try Languages.open_grammar_tw.end(.reset);
 }

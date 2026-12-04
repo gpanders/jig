@@ -7,6 +7,7 @@ const vxfw = vaxis.vxfw;
 const protocol = @import("../protocol.zig");
 const owned = @import("../owned.zig");
 const trace = @import("../trace.zig");
+const tripwire = @import("../tripwire.zig");
 const actions = @import("../ui/actions.zig");
 const content = @import("../ui/content.zig");
 const ui_spinner = @import("spinner.zig");
@@ -636,43 +637,57 @@ pub const Tui = struct {
     const push_title = "\x1b[22;2t";
     const pop_title = "\x1b[23;2t";
 
+    const init_tw = tripwire.Module(enum {
+        apply_bindings,
+    }, error{OutOfMemory});
+
+    const submit_tw = tripwire.Module(enum {
+        notify_busy,
+    }, error{OutOfMemory});
+
+    const run_action_tw = tripwire.Module(enum {
+        notify_busy,
+    }, error{OutOfMemory});
+
     /// Allocates the TUI with `gpa`. `deinit` frees it.
     pub fn init(gpa: std.mem.Allocator, io: std.Io) !*Tui {
-        var languages = try initLanguages(gpa, io);
-        errdefer languages.deinit();
-        const self = try gpa.create(Tui);
-        self.* = .{
-            .io = io,
-            .gpa = gpa,
-            .languages = languages,
-            .transcript = .init(gpa),
-            .editor = .init(gpa),
-            .view = .init(gpa, io),
-            .look_arena = .init(gpa),
-            .options_arena = .init(gpa),
-            .chrome_arena = .init(gpa),
-            .dialogs = .init(gpa),
-            .paste = .init(gpa),
-            .preview = .init(gpa),
-            .timers = .init(gpa, io),
-            .ctx = .{
+        const self = initSelf: {
+            var languages = try initLanguages(gpa, io);
+            errdefer languages.deinit();
+            const tui = try gpa.create(Tui);
+            tui.* = .{
                 .io = io,
-                .alloc = gpa,
-                .phase = .capturing,
-                .cmds = .empty,
-                .consume_event = false,
-                .redraw = false,
-                .quit = false,
-            },
-            .loop = .init(io, undefined, undefined),
-            .tty_loop = .init(io, undefined, undefined),
-            .pending = .initBuffer(&self.pending_buffer),
+                .gpa = gpa,
+                .languages = languages,
+                .transcript = .init(gpa),
+                .editor = .init(gpa),
+                .view = .init(gpa, io),
+                .look_arena = .init(gpa),
+                .options_arena = .init(gpa),
+                .chrome_arena = .init(gpa),
+                .dialogs = .init(gpa),
+                .paste = .init(gpa),
+                .preview = .init(gpa),
+                .timers = .init(gpa, io),
+                .ctx = .{
+                    .io = io,
+                    .alloc = gpa,
+                    .phase = .capturing,
+                    .cmds = .empty,
+                    .consume_event = false,
+                    .redraw = false,
+                    .quit = false,
+                },
+                .loop = .init(io, undefined, undefined),
+                .tty_loop = .init(io, undefined, undefined),
+                .pending = .initBuffer(&tui.pending_buffer),
+            };
+            break :initSelf tui;
         };
+        errdefer self.deinit();
         self.transcript.languages = &self.languages;
-        self.applyBindings(&tui_options.default_keys, false) catch |err| {
-            self.deinit();
-            return err;
-        };
+        try init_tw.check(.apply_bindings);
+        try self.applyBindings(&tui_options.default_keys, false);
         return self;
     }
 
@@ -2172,19 +2187,28 @@ pub const Tui = struct {
         if (!self.canRequest()) {
             return self.notify(busy);
         }
-        const prompt = try self.editor.expand();
-        errdefer self.gpa.free(prompt);
-        const agent = try self.gpa.dupe(u8, self.rootId());
-        errdefer self.gpa.free(agent);
-        const copy = try self.gpa.dupe(u8, prompt);
-        if (self.request(.{ .submit = .{ .agent = agent, .text = copy, .interrupt = mode == .interrupt } }, prompt)) {
-            self.editor.clear();
-            return;
+        const sent = send: {
+            const prompt = try self.editor.expand();
+            errdefer self.gpa.free(prompt);
+            const agent = try self.gpa.dupe(u8, self.rootId());
+            errdefer self.gpa.free(agent);
+            const copy = try self.gpa.dupe(u8, prompt);
+            if (self.request(
+                .{ .submit = .{ .agent = agent, .text = copy, .interrupt = mode == .interrupt } },
+                prompt,
+            )) {
+                self.editor.clear();
+                break :send true;
+            }
+            self.gpa.free(copy);
+            self.gpa.free(agent);
+            self.gpa.free(prompt);
+            break :send false;
+        };
+        if (!sent) {
+            try submit_tw.check(.notify_busy);
+            try self.notify(busy);
         }
-        self.gpa.free(copy);
-        self.gpa.free(agent);
-        self.gpa.free(prompt);
-        try self.notify(busy);
     }
 
     /// Expands the configured or default footer and editor border templates
@@ -3543,18 +3567,26 @@ pub const Tui = struct {
     }
 
     fn runCoreAction(self: *Tui, name: []const u8, args_json: []const u8) !void {
-        const agent = try self.gpa.dupe(u8, self.rootId());
-        errdefer self.gpa.free(agent);
-        const owned_name = try self.gpa.dupe(u8, name);
-        errdefer self.gpa.free(owned_name);
-        const owned_args = try self.gpa.dupe(u8, args_json);
-        if (!self.canRequest() or !self.request(
-            .{ .run_action = .{ .agent = agent, .name = owned_name, .args = .{ .text = owned_args } } },
-            null,
-        )) {
+        const sent = send: {
+            if (!self.canRequest()) break :send false;
+            const agent = try self.gpa.dupe(u8, self.rootId());
+            errdefer self.gpa.free(agent);
+            const owned_name = try self.gpa.dupe(u8, name);
+            errdefer self.gpa.free(owned_name);
+            const owned_args = try self.gpa.dupe(u8, args_json);
+            if (self.request(
+                .{ .run_action = .{ .agent = agent, .name = owned_name, .args = .{ .text = owned_args } } },
+                null,
+            )) {
+                break :send true;
+            }
             self.gpa.free(agent);
             self.gpa.free(owned_name);
             self.gpa.free(owned_args);
+            break :send false;
+        };
+        if (!sent) {
+            try run_action_tw.check(.notify_busy);
             try self.notify(busy);
         }
     }
@@ -8460,4 +8492,43 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     try harness.apply(.{ .job_remove = try testing.allocator.dupe(u8, "s1/1") });
     try harness.apply(.{ .job_remove = try testing.allocator.dupe(u8, "s1/2") });
     try testing.expectEqual(@as(usize, 0), tui.jobs.items.len);
+}
+
+test "Tui.init, submit, and runCoreAction clean up without double free on tripwire errors" {
+    const io = testing.io;
+    {
+        defer Tui.init_tw.reset();
+        Tui.init_tw.errorAlways(.apply_bindings, error.OutOfMemory);
+        try testing.expectError(error.OutOfMemory, Tui.init(testing.allocator, io));
+        try Tui.init_tw.end(.reset);
+    }
+
+    const tui = try Tui.init(testing.allocator, io);
+    defer tui.deinit();
+    const Refuse = struct {
+        fn send(_: *anyopaque, _: protocol.Request) bool {
+            return false;
+        }
+    };
+    tui.core = .{ .ctx = undefined, .sendFn = Refuse.send };
+    tui.session = .{
+        .id = try testing.allocator.dupe(u8, "s1"),
+        .cwd = try testing.allocator.dupe(u8, "/tmp"),
+        .model = try testing.allocator.dupe(u8, "m1"),
+        .level = .off,
+    };
+    try tui.editor.insert("hello");
+
+    {
+        defer Tui.submit_tw.reset();
+        Tui.submit_tw.errorAlways(.notify_busy, error.OutOfMemory);
+        try testing.expectError(error.OutOfMemory, tui.submit(.normal));
+        try Tui.submit_tw.end(.reset);
+    }
+    {
+        defer Tui.run_action_tw.reset();
+        Tui.run_action_tw.errorAlways(.notify_busy, error.OutOfMemory);
+        try testing.expectError(error.OutOfMemory, tui.runCoreAction("demo.action", "{}"));
+        try Tui.run_action_tw.end(.reset);
+    }
 }
