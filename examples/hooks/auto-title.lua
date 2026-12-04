@@ -5,10 +5,12 @@ local M = {
   enabled = true,
   model = nil,
   max_length = 60,
-  max_output = 32,
+  max_output = 256,
   timeout = 30,
   system = "Write a short session title (at most 6 words) summarizing the user's request. "
-    .. "Output only the title, with no quotes or trailing punctuation.",
+    .. "Output only the title, with no quotes or trailing punctuation. "
+    .. "Use sentence case: capitalize only the first word, proper nouns, and acronyms "
+    .. '(for example: "Fix login redirect loop", "Add dark mode to web UI").',
 }
 
 local function clean(raw)
