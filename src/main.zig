@@ -4583,7 +4583,7 @@ fn shownRows(arena: std.mem.Allocator, core: *Core, prompt: ?[]const u8) ![]cons
     defer screen.deinit();
     try ui.draw(screen.win);
     // The last rows hold the prompt and the footer.
-    const rows = try arena.alloc([]const u8, screen.win.height - 3 - ui.view.footer_rows.len);
+    const rows = try arena.alloc([]const u8, screen.win.height - 3 - ui.screen.footer_rows.len);
     for (rows, 0..) |*row, line| row.* = try screen.row(@intCast(line), arena);
     return rows;
 }

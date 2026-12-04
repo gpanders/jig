@@ -21,67 +21,6 @@ const themes = @import("theme.zig");
 const tui_options = @import("../options.zig");
 const Look = tui_options.Look;
 
-/// Draws `surface` and its children into `win`, as `vxfw.Surface.render`
-/// does. That one sorts the children with `std.mem.sort`, which in a safe
-/// build fills a buffer for 512 children on each call, for every surface of
-/// every frame.
-fn drawSurface(surface: vxfw.Surface, win: vaxis.Window, focused: vxfw.Widget, canvas: vaxis.Style) void {
-    const win_top: i32 = @max(0, -win.y_off, -win.parent_y_off);
-    const win_left: i32 = @max(0, -win.x_off, -win.parent_x_off);
-    if (win_top >= win.height or win_left >= win.width) return;
-
-    if (surface.buffer.len > 0) {
-        // Only the cells inside the window are written, as `writeCell` drops the others.
-        const width = surface.size.width;
-        const top: usize = @intCast(win_top);
-        const left: usize = @intCast(win_left);
-        const bottom = @min(surface.size.height, win.height);
-        const right = @min(width, win.width);
-        const has_canvas = canvas.fg != .default or canvas.bg != .default;
-        var row = top;
-        while (row < bottom) : (row += 1) {
-            const cells = surface.buffer[row * width ..][0..width];
-            var col = left;
-            while (col < right) : (col += 1) {
-                var cell = cells[col];
-                if (has_canvas) {
-                    if (cell.style.fg == .default) cell.style.fg = canvas.fg;
-                    if (cell.style.bg == .default) cell.style.bg = canvas.bg;
-                }
-                win.writeCell(@intCast(col), @intCast(row), cell);
-            }
-        }
-    }
-    if (surface.cursor) |cursor| {
-        if (surface.widget.eql(focused)) {
-            win.showCursor(cursor.col, cursor.row);
-            win.setCursorShape(cursor.shape);
-        }
-    }
-    if (surface.children.len > 1) {
-        var needs_sort = false;
-        for (surface.children[1..], surface.children[0 .. surface.children.len - 1]) |cur, prev| {
-            if (vxfw.SubSurface.lessThan({}, cur, prev)) {
-                needs_sort = true;
-                break;
-            }
-        }
-        if (needs_sort) std.sort.insertion(vxfw.SubSurface, surface.children, {}, vxfw.SubSurface.lessThan);
-    }
-    for (surface.children) |child| {
-        const child_win = win.child(.{
-            .x_off = @intCast(child.origin.col),
-            .y_off = @intCast(child.origin.row),
-            .width = @intCast(child.surface.size.width),
-            .height = @intCast(child.surface.size.height),
-        });
-        const child_top: i32 = @max(0, -child_win.y_off, -child_win.parent_y_off);
-        const child_left: i32 = @max(0, -child_win.x_off, -child_win.parent_x_off);
-        if (child_top >= child_win.height or child_left >= child_win.width) continue;
-        drawSurface(child.surface, child_win, focused, canvas);
-    }
-}
-
 /// The prompt text area: the wrapped editor rows that fit between the prompt
 /// borders, with the cursor placed on its row.
 const Prompt = struct {
@@ -288,36 +227,6 @@ fn pointOf(shown: []const Shown, spot: Spot) ?selections.Point {
     return .{ .row = last.row + last.height, .col = std.math.maxInt(u16) };
 }
 
-/// Redraws while spinners show. Each spinner picks its frame from the time
-/// of the frame, so one timer serves them all.
-const Animation = struct {
-    io: std.Io,
-    /// How often to redraw, or null to stop.
-    interval_ms: ?u16 = null,
-    /// A tick waits.
-    armed: bool = false,
-
-    fn widget(self: *Animation) vxfw.Widget {
-        return .{ .userdata = self, .eventHandler = handle, .drawFn = draw };
-    }
-
-    fn handle(ptr: *anyopaque, ctx: *vxfw.EventContext, event: vxfw.Event) anyerror!void {
-        const self: *Animation = @ptrCast(@alignCast(ptr));
-        if (event != .tick) return;
-        const ms = self.interval_ms orelse {
-            self.armed = false;
-            return;
-        };
-        try ctx.tick(ms, self.widget());
-        ctx.redraw = true;
-    }
-
-    fn draw(ptr: *anyopaque, _: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
-        const self: *Animation = @ptrCast(@alignCast(ptr));
-        return vxfw.Surface.empty(self.widget());
-    }
-};
-
 pub const View = struct {
     io: std.Io,
     arena: std.heap.ArenaAllocator,
@@ -347,7 +256,6 @@ pub const View = struct {
     look: Look = .default,
     heights: transcript_view.Heights,
     prompt: Prompt,
-    animation: Animation,
     /// A run goes on.
     working: bool = false,
     /// True while the view follows new output, i.e. while it sits at the bottom.
@@ -387,22 +295,12 @@ pub const View = struct {
     job_rows_collapsible: bool = false,
     /// Set by clicking `job_rows[0]` when `job_rows_collapsible` is true; consumed by the TUI.
     job_rows_toggled: bool = false,
-    /// Footer rows of segments (defaults to one empty row).
-    footer_rows: []const []const row_view.Segment = &.{},
-    /// The open dialogs, drawn above the rest.
-    dialogs: ?*dialog_view.Dialogs = null,
-    /// Pending key prefix title and entries for the non-modal next-key popup.
-    key_hints_prefix: []const u8 = "",
-    key_hints: []const KeyHint = &.{},
+    /// A dialog or the next-key popup covers the pane.
+    overlaid: bool = false,
+    /// The row above the jobs rows, where the next-key popup ends.
+    hints_bottom: u16 = 0,
     /// The segments of the top and the bottom border of the prompt.
     borders: [2][]const row_view.Segment = .{ &.{}, &.{} },
-
-    /// One next-key entry shown in the pending-sequence popup.
-    pub const KeyHint = struct {
-        key: []const u8,
-        label: []const u8,
-        more: bool = false,
-    };
 
     pub const PillRect = struct {
         row: u16,
@@ -439,7 +337,6 @@ pub const View = struct {
             .memo = .init(gpa),
             .heights = .init(gpa),
             .prompt = .{ .editor = undefined, .rows = 1 },
-            .animation = .{ .io = io },
         };
     }
 
@@ -691,16 +588,15 @@ pub const View = struct {
         const size = ctx.max.size();
         // The screen is cleared before each frame, so the root needs no buffer; vxfw sizes buffers with u16.
         var surface: vxfw.Surface = .{ .size = size, .widget = self.widget(), .buffer = &.{}, .children = &.{} };
-        if (size.height < 5 or size.width < 2) {
+        if (size.height < 4 or size.width < 2) {
             return surface;
         }
 
-        const footer_height: u16 = @intCast(@min(self.footer_rows.len, size.height - 4));
         const prompt_rows: u16 = @intCast(
-            @min(try self.prompt.editor.height(ctx.arena, size.width), size.height - 3 - footer_height),
+            @min(try self.prompt.editor.height(ctx.arena, size.width), size.height - 3),
         );
         self.prompt.rows = prompt_rows;
-        const bottom_row = size.height - 1 - footer_height;
+        const bottom_row = size.height - 1;
         const prompt_row = bottom_row - prompt_rows;
         const top_row = prompt_row - 1;
         // One empty row separates the editor top border from the jobs slot or content above it.
@@ -754,7 +650,7 @@ pub const View = struct {
         var children: std.ArrayList(vxfw.SubSurface) = .empty;
         try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = bars });
         if ((!at_bottom or self.unseen_below) and list_rows > 0 and self.builder.transcript.items.items.len > 0 and
-            (self.dialogs == null or self.dialogs.?.isEmpty()) and self.key_hints.len == 0)
+            !self.overlaid)
         {
             if (try self.drawFollowPill(ctx, size.width, list_rows)) |pill| {
                 try children.append(ctx.arena, pill);
@@ -814,102 +710,9 @@ pub const View = struct {
             .origin = .{ .row = bottom_row, .col = 0 },
             .surface = try row_view.row(ctx, self.widget(), &self.theme, size.width, self.borders[1], border),
         });
-        for (0..footer_height) |index| {
-            try children.append(ctx.arena, .{
-                .origin = .{ .row = @intCast(bottom_row + 1 + index), .col = 0 },
-                .surface = try row_view.row(
-                    ctx,
-                    self.widget(),
-                    &self.theme,
-                    size.width,
-                    self.footer_rows[index],
-                    .{ .now_ms = self.builder.now_ms, .style = self.theme.footer },
-                ),
-            });
-        }
-
-        if (self.key_hints.len > 0 and (self.dialogs == null or self.dialogs.?.isEmpty())) {
-            if (try self.drawKeyHints(ctx, size.width, above_jobs)) |popup| {
-                try children.append(ctx.arena, popup);
-            }
-        }
-        if (self.dialogs) |set| try children.appendSlice(
-            ctx.arena,
-            try set.draw(ctx, self.widget(), &self.theme, self.look.cursor, size),
-        );
+        self.hints_bottom = above_jobs;
         surface.children = children.items;
         return surface;
-    }
-
-    /// Draws a compact non-modal overlay above the editor listing the next
-    /// keys of a pending sequence or the bindings of the active mode.
-    fn drawKeyHints(
-        self: *View,
-        ctx: vxfw.DrawContext,
-        total_width: u16,
-        max_rows: u16,
-    ) std.mem.Allocator.Error!?vxfw.SubSurface {
-        if (total_width < 8 or max_rows < 3 or self.key_hints.len == 0) return null;
-        const max_col_rows: usize = max_rows - 2;
-        if (max_col_rows == 0) return null;
-        const max_cols: usize = 3;
-        var num_cols: usize = @min((self.key_hints.len + max_col_rows - 1) / max_col_rows, max_cols);
-        var key_ws: [max_cols]u16 = .{ 0, 0, 0 };
-        var col_ws: [max_cols]u16 = .{ 0, 0, 0 };
-        var rows: usize = 0;
-        var shown_count: usize = 0;
-        var total_inner: u16 = 0;
-        while (num_cols > 0) : (num_cols -= 1) {
-            rows = @min((self.key_hints.len + num_cols - 1) / num_cols, max_col_rows);
-            shown_count = @min(self.key_hints.len, rows * num_cols);
-            key_ws = .{ 0, 0, 0 };
-            col_ws = .{ 0, 0, 0 };
-            for (0..num_cols) |c| {
-                const start = c * rows;
-                const end = @min(start + rows, shown_count);
-                var kw: u16 = 0;
-                var lw: u16 = 0;
-                for (self.key_hints[start..end]) |entry| {
-                    kw = @max(kw, @as(u16, @intCast(ctx.stringWidth(entry.key))));
-                    lw = @max(lw, @as(u16, @intCast(ctx.stringWidth(entry.label))));
-                }
-                key_ws[c] = kw;
-                col_ws[c] = kw + 2 + lw;
-            }
-            total_inner = 0;
-            for (0..num_cols) |c| {
-                if (c > 0) total_inner += 3;
-                total_inner += col_ws[c];
-            }
-            if (num_cols == 1 or total_inner + 4 <= total_width) break;
-        }
-        const title_w: u16 = @intCast(ctx.stringWidth(self.key_hints_prefix));
-        const box_w = @min(total_width, @max(total_inner, title_w + 2) + 4);
-        const box_h: u16 = @intCast(rows + 2);
-        var box = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = box_w, .height = box_h });
-        const border_style = self.theme.editor_border;
-        @memset(box.buffer, .{ .char = .{ .grapheme = " ", .width = 1 } });
-        writePopupBorders(&box, ctx, self.key_hints_prefix, border_style, self.theme.role(.hint));
-        const inner_max = box_w - 2;
-        var col_x: u16 = 2;
-        for (0..num_cols) |c| {
-            const start = c * rows;
-            const end = @min(start + rows, shown_count);
-            const col_limit = @min(col_x + col_ws[c], inner_max);
-            for (self.key_hints[start..end], 0..) |entry, r_idx| {
-                const row: u16 = @intCast(r_idx + 1);
-                writeClipped(&box, ctx, col_x, row, col_limit, entry.key, self.theme.focus);
-                const label_col: u16 = @min(col_x + key_ws[c] + 2, col_limit);
-                const label_style: vaxis.Style = if (entry.more) self.theme.role(.muted) else .{};
-                writeClipped(&box, ctx, label_col, row, col_limit, entry.label, label_style);
-            }
-            col_x = @min(col_x + col_ws[c] + 3, inner_max);
-        }
-        return .{
-            .origin = .{ .row = @intCast(max_rows - box_h), .col = @intCast(total_width - box_w) },
-            .surface = box,
-            .z_index = 1,
-        };
     }
 
     fn inPill(self: *const View, row: i32, col: i32) bool {
@@ -982,7 +785,7 @@ pub const View = struct {
             self.theme.selected;
         var box = try vxfw.Surface.init(ctx.arena, self.pillWidget(), .{ .width = pill_w, .height = 1 });
         @memset(box.buffer, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
-        writeClipped(&box, ctx, 0, 0, pill_w, label, style);
+        view_text.writeClipped(&box, ctx, 0, 0, pill_w, label, style);
         const col = (text_width - pill_w) / 2;
         const row = list_rows - 1;
         self.pill = .{ .row = row, .col = col, .width = pill_w };
@@ -991,53 +794,6 @@ pub const View = struct {
             .surface = box,
             .z_index = 1,
         };
-    }
-
-    fn writePopupBorders(
-        box: *vxfw.Surface,
-        ctx: vxfw.DrawContext,
-        title: []const u8,
-        style: vaxis.Style,
-        title_style: vaxis.Style,
-    ) void {
-        const w = box.size.width;
-        view_text.drawBorder(box, .{ "┌", "┐", "└", "┘" }, style);
-        if (title.len > 0 and w > 4) {
-            box.writeCell(1, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
-            var col: u16 = 2;
-            var iter = ctx.graphemeIterator(title);
-            while (iter.next()) |grapheme| {
-                const bytes = grapheme.bytes(title);
-                const gw: u16 = @intCast(@max(ctx.stringWidth(bytes), 1));
-                if (col + gw + 1 >= w) break;
-                box.writeCell(col, 0, .{
-                    .char = .{ .grapheme = bytes, .width = @intCast(gw) },
-                    .style = title_style,
-                });
-                col += gw;
-            }
-            if (col < w - 1) box.writeCell(col, 0, .{ .char = .{ .grapheme = " ", .width = 1 }, .style = style });
-        }
-    }
-
-    fn writeClipped(
-        box: *vxfw.Surface,
-        ctx: vxfw.DrawContext,
-        start_col: u16,
-        row: u16,
-        limit_col: u16,
-        text: []const u8,
-        style: vaxis.Style,
-    ) void {
-        var col = start_col;
-        var iter = ctx.graphemeIterator(text);
-        while (iter.next()) |grapheme| {
-            const bytes = grapheme.bytes(text);
-            const gw: u8 = @intCast(ctx.stringWidth(bytes));
-            if (gw == 0 or col + gw > limit_col) break;
-            box.writeCell(col, row, .{ .char = .{ .grapheme = bytes, .width = gw }, .style = style });
-            col += gw;
-        }
     }
 
     /// Keeps the place that a drag of the scrollbar's thumb chose. The view
@@ -1063,9 +819,15 @@ pub const View = struct {
             last.origin.row + @as(i17, @intCast(last.surface.size.height)) <= viewport;
     }
 
-    /// Draws one frame of `transcript` and `editor` into the window. A click
-    /// on the frame can change the transcript.
-    pub fn render(self: *View, win: vaxis.Window, transcript: *transcripts.Transcript, editor: *editors.Editor) !void {
+    /// Readies a frame of `transcript` and `editor` in a pane `width` columns
+    /// wide. A `draw` and then a `finish` follow it.
+    pub fn prepare(
+        self: *View,
+        transcript: *transcripts.Transcript,
+        editor: *editors.Editor,
+        width: u16,
+        width_method: vaxis.gwidth.Method,
+    ) !void {
         self.last = null;
         self.builder.transcript = transcript;
         self.prompt.editor = editor;
@@ -1075,7 +837,7 @@ pub const View = struct {
         self.builder.memo = &self.memo;
         self.builder.look = &self.look;
         self.builder.theme = &self.theme;
-        const text_width = win.width -| (gutters.width + 1);
+        const text_width = width -| (gutters.width + 1);
         const cache = &self.layout_cache;
         const cache_hit = cache.transcript == transcript and
             cache.generation == transcript.generation and
@@ -1120,7 +882,6 @@ pub const View = struct {
         self.builder.focused = self.focus;
         self.builder.timestamps = self.timestamps;
         self.builder.dividers = cache.dividers;
-        self.prompt.cursor = self.look.cursor;
         self.builder.now_ms = @intCast(@divTrunc(std.Io.Clock.real.now(self.io).nanoseconds, std.time.ns_per_ms));
         const count: u32 = @intCast(self.builder.transcript.items.items.len);
         const view = &self.bars.scroll_view;
@@ -1132,31 +893,16 @@ pub const View = struct {
             view.scroll = .{ .top = count -| 1, .pending_lines = follow_rows };
         }
 
-        const screen = win.screen;
-        vxfw.DrawContext.init(screen.width_method);
-        self.prompt.editor.width_method = screen.width_method;
-        self.memo.width_method = screen.width_method;
-        const surface = try self.widget().draw(.{
-            .arena = arena,
-            .min = .{},
-            .max = .{ .width = win.width, .height = win.height },
-            .cell_size = .{
-                .width = if (screen.width == 0) 0 else screen.width_pix / screen.width,
-                .height = if (screen.height == 0) 0 else screen.height_pix / screen.height,
-            },
-        });
+        self.prompt.editor.width_method = width_method;
+        self.memo.width_method = width_method;
+    }
+
+    /// Keeps `drawn` as the last frame and highlights the selection on it in
+    /// `win`. A click on the frame can change the transcript.
+    pub fn finish(self: *View, drawn: ?vxfw.Surface, win: vaxis.Window) !void {
         self.memo.sweep();
-        const normal = self.theme.role(.normal);
-        const canvas: vaxis.Style = .{ .fg = normal.fg, .bg = normal.bg };
-        if (canvas.fg != .default or canvas.bg != .default) {
-            win.fill(.{ .char = .{ .grapheme = " ", .width = 1 }, .style = canvas });
-        } else {
-            win.clear();
-        }
-        win.hideCursor();
-        // When a dialog is open, its topmost input owns the terminal cursor.
-        const typing = if (self.dialogs) |set| set.isEmpty() else true;
-        drawSurface(surface, win, if (typing) self.prompt.widget() else self.widget(), canvas);
+        const surface = drawn orelse return;
+        const arena = self.arena.allocator();
         self.last = surface;
         if (self.selection) |selection| {
             const shown = try shownItems(arena, surface, self.builder.transcript);
@@ -1180,20 +926,6 @@ pub const View = struct {
             return;
         }
         try surface.hitTest(gpa, hits, point);
-    }
-
-    /// Redraws every `interval_ms` while spinners show, or stops when null.
-    /// Returns the tick to arm when the redraws start.
-    pub fn isAnimation(self: *const View, w: vxfw.Widget) bool {
-        return @intFromPtr(w.userdata) == @intFromPtr(&self.animation);
-    }
-
-    pub fn animate(self: *View, interval_ms: ?u16) ?vxfw.Tick {
-        self.animation.interval_ms = interval_ms;
-        const ms = interval_ms orelse return null;
-        if (self.animation.armed) return null;
-        self.animation.armed = true;
-        return vxfw.Tick.in(self.io, ms, self.animation.widget()).tick;
     }
 
     pub fn scrollUp(self: *View, rows: u16) void {
@@ -1501,6 +1233,7 @@ fn rowContext(ctx: vxfw.DrawContext, width: u16, height: u16) vxfw.DrawContext {
 }
 
 const Fixture = @import("testing.zig").Fixture;
+const Screen = @import("Screen.zig");
 const content = @import("../../ui/content.zig");
 const dialogs_ui = @import("../../ui/dialog.zig");
 
@@ -1508,6 +1241,7 @@ const fake_footer: row_view.Segment = &.{.{ .text = "fake · /tmp" }};
 
 const Draw = struct {
     view: View,
+    screen: Screen,
     fixture: Fixture,
     transcript: transcripts.Transcript,
     editor: editors.Editor,
@@ -1516,12 +1250,14 @@ const Draw = struct {
         self.transcript = transcripts.Transcript.init(testing.allocator);
         self.editor = editors.Editor.init(testing.allocator);
         self.view = .init(testing.allocator, testing.io);
-        self.view.footer_rows = &.{&.{fake_footer}};
+        self.screen = .init(testing.allocator, testing.io);
+        self.screen.footer_rows = &.{&.{fake_footer}};
         try self.fixture.init(rows, cols);
     }
 
     fn deinit(self: *Draw) void {
         self.view.deinit();
+        self.screen.deinit();
         self.transcript.deinit();
         self.editor.deinit();
         self.fixture.deinit();
@@ -1529,7 +1265,16 @@ const Draw = struct {
     }
 
     fn redraw(self: *Draw) !void {
-        try self.view.render(self.fixture.win, &self.transcript, &self.editor);
+        try self.screen.render(self.fixture.win, .{
+            .view = &self.view,
+            .transcript = &self.transcript,
+            .editor = &self.editor,
+        });
+    }
+
+    fn setLook(self: *Draw, look: Look) void {
+        self.view.setLook(look);
+        self.screen.setLook(look);
     }
 
     fn user(self: *Draw, text: []const u8) void {
@@ -1598,7 +1343,7 @@ test "the marks of a new look replace those drawn before" {
 
     var options: tui_options.Options = .{};
     options.marks.user = .{ .span = .{ .text = ">", .style = .{ .role = .accent } } };
-    draw_state.view.setLook(.of(options));
+    draw_state.setLook(.of(options));
     try draw_state.redraw();
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "> hi"));
     try testing.expectEqual(themes.default.role(.accent).fg, draw_state.fixture.style(0, 0).fg);
@@ -1745,7 +1490,7 @@ test "hitTest after setLook does not walk cleared memo surfaces" {
     try draw_state.redraw();
     try testing.expect(draw_state.view.last != null);
 
-    draw_state.view.setLook(draw_state.view.look);
+    draw_state.setLook(draw_state.view.look);
     try testing.expect(draw_state.view.last == null);
 
     var hits: std.ArrayList(vxfw.HitResult) = .empty;
@@ -1983,7 +1728,7 @@ test "an empty footer takes no rows" {
     try draw_state.init(10, 40);
     defer draw_state.deinit();
     draw_state.editor.insert("hi") catch unreachable;
-    draw_state.view.footer_rows = &.{};
+    draw_state.screen.footer_rows = &.{};
 
     try draw_state.redraw();
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(9, arena), "────"));
@@ -2000,24 +1745,24 @@ test "footer distributes one, two or three segments evenly across a row" {
     try draw_state.init(10, 20);
     defer draw_state.deinit();
 
-    draw_state.view.footer_rows = try footerRows(arena, &.{&.{"left"}});
+    draw_state.screen.footer_rows = try footerRows(arena, &.{&.{"left"}});
     try draw_state.redraw();
     try testing.expectEqualStrings("left                ", try draw_state.fixture.row(9, arena));
 
-    draw_state.view.footer_rows = try footerRows(arena, &.{&.{ "left", "right" }});
+    draw_state.screen.footer_rows = try footerRows(arena, &.{&.{ "left", "right" }});
     try draw_state.redraw();
     try testing.expectEqualStrings("left           right", try draw_state.fixture.row(9, arena));
 
     // An empty segment keeps its place.
-    draw_state.view.footer_rows = try footerRows(arena, &.{&.{ "", "right" }});
+    draw_state.screen.footer_rows = try footerRows(arena, &.{&.{ "", "right" }});
     try draw_state.redraw();
     try testing.expectEqualStrings("               right", try draw_state.fixture.row(9, arena));
-    draw_state.view.footer_rows = try footerRows(arena, &.{&.{ "ab", "cd", "ef" }});
+    draw_state.screen.footer_rows = try footerRows(arena, &.{&.{ "ab", "cd", "ef" }});
     try draw_state.redraw();
     try testing.expectEqualStrings("ab       cd       ef", try draw_state.fixture.row(9, arena));
 
     // Room that does not divide goes to the first gaps.
-    draw_state.view.footer_rows = try footerRows(arena, &.{&.{ "abc", "cd", "ef" }});
+    draw_state.screen.footer_rows = try footerRows(arena, &.{&.{ "abc", "cd", "ef" }});
     try draw_state.redraw();
     try testing.expectEqualStrings("abc       cd      ef", try draw_state.fixture.row(9, arena));
 }
@@ -2031,7 +1776,7 @@ test "each row of the footer is a row of the screen below the prompt" {
     try draw_state.init(10, 30);
     defer draw_state.deinit();
     draw_state.editor.insert("hi") catch unreachable;
-    draw_state.view.footer_rows = try footerRows(arena, &.{ &.{ "one", "two" }, &.{"second"}, &.{} });
+    draw_state.screen.footer_rows = try footerRows(arena, &.{ &.{ "one", "two" }, &.{"second"}, &.{} });
 
     try draw_state.redraw();
 
@@ -2051,7 +1796,7 @@ test "a window too short for every row of the footer keeps the prompt and shows 
     try draw_state.init(5, 20);
     defer draw_state.deinit();
     draw_state.editor.insert("hi") catch unreachable;
-    draw_state.view.footer_rows = try footerRows(arena, &.{ &.{"one"}, &.{"two"}, &.{"three"}, &.{"four"} });
+    draw_state.screen.footer_rows = try footerRows(arena, &.{ &.{"one"}, &.{"two"}, &.{"three"}, &.{"four"} });
 
     try draw_state.redraw();
 
@@ -2071,7 +1816,7 @@ test "footer span uses its role style and segments show only their first line" {
     const segments = try arena.alloc(row_view.Segment, 2);
     segments[0] = &.{.{ .text = "left\nbelow" }};
     segments[1] = &.{ .{ .text = "$1 " }, .{ .text = "95%", .style = .{ .role = .err, .bold = true } } };
-    draw_state.view.footer_rows = &.{segments};
+    draw_state.screen.footer_rows = &.{segments};
 
     try draw_state.redraw();
 
@@ -2089,12 +1834,12 @@ test "a footer too narrow for its segments leaves out the last ones and cuts the
     var draw_state: Draw = undefined;
     try draw_state.init(10, 30);
     defer draw_state.deinit();
-    draw_state.view.footer_rows = try footerRows(arena, &.{&.{ "fake · /tmp", "↑12k ↓1.2k", "4.3%/1M" }});
+    draw_state.screen.footer_rows = try footerRows(arena, &.{&.{ "fake · /tmp", "↑12k ↓1.2k", "4.3%/1M" }});
 
     try draw_state.redraw();
     try testing.expectEqualStrings("fake · /tmp         ↑12k ↓1.2k", try draw_state.fixture.row(9, arena));
 
-    draw_state.view.footer_rows = try footerRows(
+    draw_state.screen.footer_rows = try footerRows(
         arena,
         &.{&.{ "a model with a long name · /tmp/and/more", "4.3%/1M" }},
     );
@@ -2301,7 +2046,7 @@ test "the text regions of a drawn transcript come in the order of their rows" {
     defer draw_state.deinit();
     var look = draw_state.view.look;
     look.open_call_rows = 3;
-    draw_state.view.setLook(look);
+    draw_state.setLook(look);
     draw_state.assistant(
         \\| name | value |
         \\|---|---|
@@ -2339,7 +2084,7 @@ test "a selection in a scrolled tool call stays with its text while the call scr
     defer draw_state.deinit();
     var look = draw_state.view.look;
     look.open_call_rows = 3;
-    draw_state.view.setLook(look);
+    draw_state.setLook(look);
     draw_state.tool("bash", "seq 6", .ok, "", "1\n2\n3\n4\n5\n6", true);
     try draw_state.redraw();
 
@@ -2380,7 +2125,7 @@ test "a selection from the call of a box into its result copies both" {
     defer draw_state.deinit();
     var look = draw_state.view.look;
     look.open_call_rows = 4;
-    draw_state.view.setLook(look);
+    draw_state.setLook(look);
     draw_state.tool("bash", "seq 6", .ok, "", "1\n2\n3\n4\n5\n6", true);
     const tool = &draw_state.transcript.items.items[0].tool;
     tool.call_expanded = try .init(testing.allocator, &.{.{ .text = "cd src\nseq 6" }});
@@ -2677,7 +2422,7 @@ test "dialogs draw on a narrow screen" {
     defer draw_state.deinit();
     var set: dialog_view.Dialogs = .init(testing.allocator);
     defer set.deinit();
-    draw_state.view.dialogs = &set;
+    draw_state.screen.dialogs = &set;
     const block: content.Block = try .init(testing.allocator, &.{.{ .text = "Really go on?" }});
     defer block.deinit(testing.allocator);
     const shown = [_]dialogs_ui.Dialog{
@@ -2885,10 +2630,10 @@ test "custom theme applies canvas bg/fg and colors chrome, transcript, selection
             "\"selection\":{\"bg\":\"#434c5e\"}}}}",
         &problem,
     );
-    draw_state.view.setLook(.of(parsed));
+    draw_state.setLook(.of(parsed));
     draw_state.assistant("hello world");
     draw_state.transcript.apply(.{ .notice = .{ .kind = .err, .text = try testing.allocator.dupe(u8, "boom") } });
-    draw_state.view.footer_rows = try footerRows(arena, &.{&.{"foot"}});
+    draw_state.screen.footer_rows = try footerRows(arena, &.{&.{"foot"}});
     draw_state.view.selection = .{
         .anchor = .{ .item = 0, .row = 0, .col = 0 },
         .head = .{ .item = 0, .row = 0, .col = 4 },

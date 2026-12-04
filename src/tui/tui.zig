@@ -21,6 +21,7 @@ const images = @import("images.zig");
 const transcript_view = @import("view/transcript.zig");
 const syntax = @import("syntax.zig");
 const View = @import("view/root.zig").View;
+const Screen = @import("view/Screen.zig");
 const view_theme = @import("view/theme.zig");
 const row_view = @import("view/row.zig");
 const view_tool = @import("view/tool.zig");
@@ -485,6 +486,7 @@ pub const Tui = struct {
     /// Prompts that wait to run, in queue order.
     queued: std.ArrayList([]const u8) = .empty,
     view: View,
+    screen: Screen,
     paste: PasteBuffer,
     /// The editor with the open paste in it, for the frames until it ends.
     preview: editors.Editor,
@@ -664,6 +666,7 @@ pub const Tui = struct {
                 .transcript = .init(gpa),
                 .editor = .init(gpa),
                 .view = .init(gpa, io),
+                .screen = .init(gpa, io),
                 .look_arena = .init(gpa),
                 .options_arena = .init(gpa),
                 .chrome_arena = .init(gpa),
@@ -827,6 +830,7 @@ pub const Tui = struct {
         self.paste.deinit();
         self.preview.deinit();
         self.view.deinit();
+        self.screen.deinit();
         self.look_arena.deinit();
         self.options_arena.deinit();
         self.chrome_arena.deinit();
@@ -1366,7 +1370,7 @@ pub const Tui = struct {
                 .text_delta, .thinking_delta, .tool_output => true,
                 else => false,
             },
-            .tick => |widget| self.view.isAnimation(widget),
+            .tick => |widget| self.screen.isAnimation(widget),
             else => false,
         };
     }
@@ -1665,6 +1669,7 @@ pub const Tui = struct {
                         try self.subscribe();
                     },
                     .tool_call => |call| {
+                        self.screen.last = null;
                         self.view.last = null;
                         const id = call.id.ptr;
                         self.transcript.apply(update);
@@ -1679,6 +1684,7 @@ pub const Tui = struct {
                         if (!self.replaying) self.view.noteOutput();
                     },
                     .tool_progress => |prog| {
+                        self.screen.last = null;
                         self.view.last = null;
                         const updated_job = self.onToolProgress(prog);
                         self.transcript.apply(update);
@@ -1694,6 +1700,7 @@ pub const Tui = struct {
                     .event,
                     .compaction,
                     => {
+                        self.screen.last = null;
                         self.view.last = null;
                         self.transcript.apply(update);
                         if (!self.replaying and tag != .stream_discard and tag != .tool_start) {
@@ -1906,6 +1913,7 @@ pub const Tui = struct {
         self.replay_cursor = null;
         self.loading_replay_id = null;
         // The memo and the last frame point into the items.
+        self.screen.last = null;
         self.view.last = null;
         self.view.memo.reset();
         self.view.unselect();
@@ -2046,7 +2054,7 @@ pub const Tui = struct {
         self.view.retry_text = null;
         self.core_status.deinit(self.gpa);
         self.core_status = .{};
-        _ = self.view.animate(null);
+        _ = self.screen.animate(null);
     }
 
     /// Detaches the core, restores unrun prompts to the editor oldest-first
@@ -2211,14 +2219,14 @@ pub const Tui = struct {
     }
 
     fn resetChrome(self: *Tui) void {
-        self.view.footer_rows = &.{};
+        self.screen.footer_rows = &.{};
         self.view.borders = .{ &.{}, &.{} };
         self.view.job_rows = &.{};
         self.view.job_rows_collapsible = false;
         self.view.job_rows_toggled = false;
         self.view.retry_text = null;
-        self.view.key_hints = &.{};
-        self.view.key_hints_prefix = "";
+        self.screen.key_hints = &.{};
+        self.screen.key_hints_prefix = "";
         _ = self.chrome_arena.reset(.retain_capacity);
     }
 
@@ -2233,7 +2241,7 @@ pub const Tui = struct {
         const footer_rows = self.options.footer orelse tui_options.default_footer;
         const made = try arena.alloc(chrome.Row, footer_rows.len);
         for (footer_rows, made) |row, *segments| segments.* = try chrome.expandRow(arena, row, status);
-        self.view.footer_rows = made;
+        self.screen.footer_rows = made;
         const editor = self.options.editor orelse tui_options.default_editor;
         self.view.borders = .{
             try chrome.expandRow(arena, editor.top, status),
@@ -2247,16 +2255,16 @@ pub const Tui = struct {
         else
             null;
         if (self.key_hints_visible and self.dialogs.isEmpty()) {
-            self.view.key_hints_prefix = if (self.pending_keys_len > 0)
+            self.screen.key_hints_prefix = if (self.pending_keys_len > 0)
                 status.keys
             else if (self.mode_depth > 0)
                 status.mode
             else
                 "keys";
-            self.view.key_hints = try self.collectKeyHints(arena);
+            self.screen.key_hints = try self.collectKeyHints(arena);
         } else {
-            self.view.key_hints_prefix = "";
-            self.view.key_hints = &.{};
+            self.screen.key_hints_prefix = "";
+            self.screen.key_hints = &.{};
         }
         if (changes_at) |at| try self.armTimer(at - status.now_ms, onClockTick);
         try self.animate();
@@ -2326,8 +2334,8 @@ pub const Tui = struct {
 
     /// Collects the deduplicated next keys available after `self.pending_keys`
     /// in active mode and global scopes.
-    fn collectKeyHints(self: *const Tui, arena: std.mem.Allocator) std.mem.Allocator.Error![]const View.KeyHint {
-        var out: std.ArrayList(View.KeyHint) = .empty;
+    fn collectKeyHints(self: *const Tui, arena: std.mem.Allocator) std.mem.Allocator.Error![]const Screen.KeyHint {
+        var out: std.ArrayList(Screen.KeyHint) = .empty;
         var exclusive = false;
         var mode_idx = self.mode_depth;
         while (mode_idx > 0) {
@@ -2344,7 +2352,7 @@ pub const Tui = struct {
         self: *const Tui,
         arena: std.mem.Allocator,
         mode: ?[]const u8,
-        out: *std.ArrayList(View.KeyHint),
+        out: *std.ArrayList(Screen.KeyHint),
     ) std.mem.Allocator.Error!void {
         var index = self.bindings.items.len;
         while (index > 0) {
@@ -2503,7 +2511,7 @@ pub const Tui = struct {
 
     /// Redraws as often as the fastest spinner that shows needs, or stops.
     fn animate(self: *Tui) !void {
-        if (self.view.animate(self.spinInterval())) |tick| try self.timers.arm(tick);
+        if (self.screen.animate(self.spinInterval())) |tick| try self.timers.arm(tick);
         try self.armGroupReveal();
         try self.armJobsReveal();
     }
@@ -2532,7 +2540,7 @@ pub const Tui = struct {
     /// call that runs. Null when none shows.
     fn spinInterval(self: *const Tui) ?u16 {
         var fastest: ?u16 = null;
-        for ([_][]const chrome.Row{ self.view.footer_rows, &self.view.borders, self.view.job_rows }) |rows| {
+        for ([_][]const chrome.Row{ self.screen.footer_rows, &self.view.borders, self.view.job_rows }) |rows| {
             for (rows) |row| for (row) |segment| for (segment) |span| {
                 const ms = span.spinner_ms orelse continue;
                 fastest = @min(ms, fastest orelse ms);
@@ -2604,6 +2612,7 @@ pub const Tui = struct {
             errdefer next_look_arena.deinit();
             const cloned = try next_look.clone(next_look_arena.allocator());
             self.view.setLook(cloned);
+            self.screen.setLook(cloned);
             self.look_arena.deinit();
             self.look_arena = next_look_arena;
         }
@@ -2664,7 +2673,7 @@ pub const Tui = struct {
         }
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
         defer hits.deinit(self.gpa);
-        try self.view.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
+        try self.screen.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
         self.ctx.consume_event = false;
         self.ctx.redraw = false;
         self.next_shape = .default;
@@ -2711,7 +2720,7 @@ pub const Tui = struct {
         if (mouse.row < 0 or mouse.col < 0) return null;
         var hits: std.ArrayList(vxfw.HitResult) = .empty;
         defer hits.deinit(self.gpa);
-        try self.view.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
+        try self.screen.hitTest(self.gpa, .{ .row = @intCast(mouse.row), .col = @intCast(mouse.col) }, &hits);
         for (hits.items) |hit| {
             const index = view_tool.callOf(hit.widget) orelse continue;
             if (only != null and only != index) return null;
@@ -3274,6 +3283,7 @@ pub const Tui = struct {
             return;
         };
         self.popModeNamed("jobs");
+        self.screen.last = null;
         self.view.last = null;
         self.view.focusItem(idx);
         if (!self.hasActiveMode("transcript") and self.mode_depth < max_mode_depth) {
@@ -4439,12 +4449,12 @@ pub const Tui = struct {
         self.dialogs.open.lockPointers();
         defer self.dialogs.open.unlockPointers();
         self.view.queued = self.queued.items;
-        self.view.dialogs = &self.dialogs;
+        self.screen.dialogs = &self.dialogs;
         const editor = if (self.showsPaste()) preview: {
             try self.paste.show(&self.editor, &self.preview);
             break :preview &self.preview;
         } else &self.editor;
-        try self.view.render(win, &self.transcript, editor);
+        try self.screen.render(win, .{ .view = &self.view, .transcript = &self.transcript, .editor = editor });
     }
 };
 
@@ -5650,7 +5660,7 @@ test "an activity shows and hides at once" {
 
     try harness.apply(.{ .status = .{ .run = test_run, .activity = .{ .text = try dupe("Reading") } } });
     try testing.expectEqualStrings("Reading", harness.tui.programStatus().msg.?);
-    try testing.expect(harness.tui.view.animation.armed);
+    try testing.expect(harness.tui.screen.animation.armed);
     try harness.apply(.{ .status = .{ .run = test_run } });
     try testing.expectEqual(null, harness.tui.programStatus().msg);
 }
@@ -5696,12 +5706,12 @@ test "a footer that shows the time since the run started counts up each second" 
     try harness.apply(.{ .status = .{ .run = .{ .started_ms = now - 800 } } });
     try testing.expectEqualStrings(
         "0s",
-        try row_view.plain(arena_state.allocator(), harness.tui.view.footer_rows[0][0]),
+        try row_view.plain(arena_state.allocator(), harness.tui.screen.footer_rows[0][0]),
     );
     try harness.applyUntilTick();
     try testing.expectEqualStrings(
         "1s",
-        try row_view.plain(arena_state.allocator(), harness.tui.view.footer_rows[0][0]),
+        try row_view.plain(arena_state.allocator(), harness.tui.screen.footer_rows[0][0]),
     );
 }
 
@@ -5711,7 +5721,7 @@ test "spinners redraw at the fastest active interval and stop when none show" {
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.loop.queue);
     const gpa = testing.allocator;
-    const animation = &harness.tui.view.animation;
+    const animation = &harness.tui.screen.animation;
     const running_ms = harness.tui.view.look.running.interval_ms;
 
     try harness.startRun();
@@ -5797,7 +5807,7 @@ test "a running call in a closed group schedules a redraw at the 200 ms reveal d
             .actions = &.{},
         },
     });
-    try testing.expectEqual(@as(?u16, 1000), harness.tui.view.animation.interval_ms);
+    try testing.expectEqual(@as(?u16, 1000), harness.tui.screen.animation.interval_ms);
     harness.tui.ctx.redraw = false;
     try harness.applyUntilTick();
     try testing.expect(harness.tui.ctx.redraw);
@@ -5954,8 +5964,8 @@ fn expectChrome(
     footer: []const []const []const u8,
     top: []const []const u8,
 ) !void {
-    try testing.expectEqual(footer.len, tui.view.footer_rows.len);
-    for (footer, tui.view.footer_rows) |want, row| {
+    try testing.expectEqual(footer.len, tui.screen.footer_rows.len);
+    for (footer, tui.screen.footer_rows) |want, row| {
         try testing.expectEqual(want.len, row.len);
         for (want, row) |text, segment| try testing.expectEqualStrings(text, try row_view.plain(arena, segment));
     }
@@ -6705,7 +6715,7 @@ test "streaming deltas pace to 60fps while interactive and non-delta events draw
     // Spinner animation ticks also respect the 60fps pacing window.
     tui.last_frame_ns = t0;
     tui.urgent_frame = false;
-    const anim_tick = tui.view.animate(80).?;
+    const anim_tick = tui.screen.animate(80).?;
     try testing.expect(try tui.handle(.{ .tick = anim_tick.widget }));
     try testing.expectEqual(@as(?u32, 12), tui.frameDeferMs(t0 + 4 * std.time.ns_per_ms));
 }
@@ -6755,12 +6765,12 @@ test "a resync clears stale usage from the footer while later usage restores it"
         .context_tokens = 1000,
         .context_window = 100_000,
     } });
-    try testing.expect(tui.view.footer_rows[0][0].len > 0);
+    try testing.expect(tui.screen.footer_rows[0][0].len > 0);
 
     try harness.apply(.resync);
     try harness.apply(.{ .replay_start = .{} });
     try harness.apply(.{ .replay_end = .{} });
-    try testing.expectEqual(@as(usize, 0), tui.view.footer_rows[0][0].len);
+    try testing.expectEqual(@as(usize, 0), tui.screen.footer_rows[0][0].len);
 
     var restored: models.Used = .{};
     try restored.map.put(testing.allocator, try dupe("fake/model"), .{ .input = 500 });
@@ -6771,7 +6781,7 @@ test "a resync clears stale usage from the footer while later usage restores it"
         .context_tokens = 500,
         .context_window = 100_000,
     } });
-    try testing.expect(tui.view.footer_rows[0][0].len > 0);
+    try testing.expect(tui.screen.footer_rows[0][0].len > 0);
 }
 
 test "a replay brings back the prompts that wait and the run that goes on" {
@@ -7395,6 +7405,7 @@ test "opening or closing items clears the selection" {
     );
     try testing.expect(tui.view.selection != null);
     tui.view.setLook(tui.view.look);
+    tui.screen.setLook(tui.view.look);
     try testing.expect(tui.view.selection == null);
 }
 
@@ -7504,6 +7515,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     var look = tui.view.look;
     look.open_call_rows = 4;
     tui.view.setLook(look);
+    tui.screen.setLook(look);
     const lines = "0  \n1  \n2  \n3  \n4  \n5  \n6  \n7  \n8  \n9  \n10  \n11  \n12  \n13  \n14  \n15";
     try tui.transcript.items.append(
         testing.allocator,
@@ -7777,6 +7789,7 @@ test "clicking open call icon toggles between full output and row limit" {
     var look = tui.view.look;
     look.open_call_rows = 4;
     tui.view.setLook(look);
+    tui.screen.setLook(look);
     try tui.transcript.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
@@ -8434,35 +8447,35 @@ test "pending key sequence shows next-key popup after delay, closes on finish, a
 
     // Pressing prefix arms the popup timer without showing immediately.
     try testing.expect(try tui.handle(ctrl('s')));
-    try testing.expectEqual(@as(usize, 0), tui.view.key_hints.len);
+    try testing.expectEqual(@as(usize, 0), tui.screen.key_hints.len);
     try testing.expect(tui.key_hints_due_ms != null);
 
     // Delivering the tick once due opens the non-modal popup listing next keys and "more".
     tui.key_hints_due_ms = 0;
     try testing.expect(try tui.handle(.{ .tick = tui.timerWidget(Tui.onKeyHintsTick) }));
     try testing.expect(tui.key_hints_visible);
-    try testing.expectEqualStrings("ctrl+s", tui.view.key_hints_prefix);
-    try testing.expectEqual(@as(usize, 3), tui.view.key_hints.len);
-    try testing.expectEqualStrings("q", tui.view.key_hints[0].key);
-    try testing.expectEqualStrings("Quit", tui.view.key_hints[0].label);
-    try testing.expectEqualStrings("a", tui.view.key_hints[1].key);
-    try testing.expectEqualStrings("more", tui.view.key_hints[1].label);
-    try testing.expect(tui.view.key_hints[1].more);
-    try testing.expectEqualStrings("t", tui.view.key_hints[2].key);
-    try testing.expectEqualStrings("transcript mode", tui.view.key_hints[2].label);
+    try testing.expectEqualStrings("ctrl+s", tui.screen.key_hints_prefix);
+    try testing.expectEqual(@as(usize, 3), tui.screen.key_hints.len);
+    try testing.expectEqualStrings("q", tui.screen.key_hints[0].key);
+    try testing.expectEqualStrings("Quit", tui.screen.key_hints[0].label);
+    try testing.expectEqualStrings("a", tui.screen.key_hints[1].key);
+    try testing.expectEqualStrings("more", tui.screen.key_hints[1].label);
+    try testing.expect(tui.screen.key_hints[1].more);
+    try testing.expectEqualStrings("t", tui.screen.key_hints[2].key);
+    try testing.expectEqualStrings("transcript mode", tui.screen.key_hints[2].label);
     try tui.draw(screen.win);
 
     // Popup takes no keys: pressing `a` advances the sequence and updates the popup.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'a', .text = "a" } }));
-    try testing.expectEqualStrings("ctrl+s>a", tui.view.key_hints_prefix);
-    try testing.expectEqual(@as(usize, 1), tui.view.key_hints.len);
-    try testing.expectEqualStrings("b", tui.view.key_hints[0].key);
+    try testing.expectEqualStrings("ctrl+s>a", tui.screen.key_hints_prefix);
+    try testing.expectEqual(@as(usize, 1), tui.screen.key_hints.len);
+    try testing.expectEqualStrings("b", tui.screen.key_hints[0].key);
 
     // Completing the sequence closes the popup.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'b', .text = "b" } }));
     try testing.expect(tui.view.timestamps);
     try testing.expect(!tui.key_hints_visible);
-    try testing.expectEqual(@as(usize, 0), tui.view.key_hints.len);
+    try testing.expectEqual(@as(usize, 0), tui.screen.key_hints.len);
 
     // Setting key_hints = 0 disables the popup completely.
     try harness.setOptions(
@@ -8475,7 +8488,7 @@ test "pending key sequence shows next-key popup after delay, closes on finish, a
     );
     try testing.expect(try tui.handle(ctrl('s')));
     try testing.expectEqual(@as(?i64, null), tui.key_hints_due_ms);
-    try testing.expectEqual(@as(usize, 0), tui.view.key_hints.len);
+    try testing.expectEqual(@as(usize, 0), tui.screen.key_hints.len);
 }
 
 test "pressing ? shows active bindings in exclusive modes and pending prefixes, and tui.show_keys toggles globally" {
@@ -8489,15 +8502,15 @@ test "pressing ? shows active bindings in exclusive modes and pending prefixes, 
 
     // 1. Pressing ? while a prefix is pending opens its hints immediately without cancelling the prefix.
     try testing.expect(try tui.handle(ctrl('s')));
-    try testing.expectEqual(@as(usize, 0), tui.view.key_hints.len);
+    try testing.expectEqual(@as(usize, 0), tui.screen.key_hints.len);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '?', .text = "?" } }));
     try testing.expect(tui.key_hints_visible);
     try testing.expectEqual(@as(u8, 1), tui.pending_keys_len);
-    try testing.expectEqualStrings("ctrl+s", tui.view.key_hints_prefix);
-    try testing.expectEqual(@as(usize, 3), tui.view.key_hints.len);
-    try testing.expectEqualStrings("b", tui.view.key_hints[0].key);
-    try testing.expectEqualStrings("t", tui.view.key_hints[1].key);
-    try testing.expectEqualStrings("e", tui.view.key_hints[2].key);
+    try testing.expectEqualStrings("ctrl+s", tui.screen.key_hints_prefix);
+    try testing.expectEqual(@as(usize, 3), tui.screen.key_hints.len);
+    try testing.expectEqualStrings("b", tui.screen.key_hints[0].key);
+    try testing.expectEqualStrings("t", tui.screen.key_hints[1].key);
+    try testing.expectEqualStrings("e", tui.screen.key_hints[2].key);
 
     // Completing the sequence enters transcript mode and closes the popup.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 't', .text = "t" } }));
@@ -8507,8 +8520,8 @@ test "pressing ? shows active bindings in exclusive modes and pending prefixes, 
     // 2. Pressing ? in transcript mode (exclusive) opens the mode's bindings popup (multi-column on short screen).
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = '?', .text = "?" } }));
     try testing.expect(tui.key_hints_visible);
-    try testing.expectEqualStrings("transcript", tui.view.key_hints_prefix);
-    try testing.expect(tui.view.key_hints.len >= 10);
+    try testing.expectEqualStrings("transcript", tui.screen.key_hints_prefix);
+    try testing.expect(tui.screen.key_hints.len >= 10);
     try tui.draw(screen.win);
 
     // First esc closes the help popup without leaving transcript mode; second esc exits the mode.
@@ -8545,8 +8558,8 @@ test "pressing ? shows active bindings in exclusive modes and pending prefixes, 
 
     try harness.key(vaxis.Key.f1);
     try testing.expect(tui.key_hints_visible);
-    try testing.expectEqualStrings("keys", tui.view.key_hints_prefix);
-    try testing.expectEqual(@as(usize, 2), tui.view.key_hints.len);
+    try testing.expectEqualStrings("keys", tui.screen.key_hints_prefix);
+    try testing.expectEqual(@as(usize, 2), tui.screen.key_hints.len);
     try harness.key(vaxis.Key.f1);
     try testing.expect(!tui.key_hints_visible);
 }
@@ -8816,8 +8829,8 @@ test "showChrome output survives freeing jobs, available actions, vars, and conn
 
     const saved_job_rows = tui.view.job_rows;
     try testing.expectEqual(@as(usize, 1), saved_job_rows.len);
-    try testing.expectEqual(@as(usize, 1), tui.view.key_hints.len);
-    try testing.expectEqual(@as(usize, 1), tui.view.footer_rows.len);
+    try testing.expectEqual(@as(usize, 1), tui.screen.key_hints.len);
+    try testing.expectEqual(@as(usize, 1), tui.screen.footer_rows.len);
 
     // Free all source containers without re-running showChrome; every slice in
     // chrome_arena must remain intact and unpoisoned.
@@ -8829,8 +8842,8 @@ test "showChrome output survives freeing jobs, available actions, vars, and conn
 
     const job_text = try row_view.plain(arena, saved_job_rows[0][0]);
     try testing.expect(std.mem.find(u8, job_text, "bash") != null);
-    try testing.expectEqualStrings("Ping extension", tui.view.key_hints[0].label);
-    const footer_text = try row_view.plain(arena, tui.view.footer_rows[0][0]);
+    try testing.expectEqualStrings("Ping extension", tui.screen.key_hints[0].label);
+    const footer_text = try row_view.plain(arena, tui.screen.footer_rows[0][0]);
     try testing.expectEqualStrings("READY ok", footer_text);
     try tui.draw(screen.win);
 }

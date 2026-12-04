@@ -634,3 +634,25 @@ test "layoutStyled colors syntax tokens with theme.syntax while keeping prefixes
     try testing.expectEqual(themes.default.syntaxStyle(.keyword), cellAt(surface, 3, 0).?.style);
     try testing.expectEqual(themes.default.syntaxStyle(.string), cellAt(surface, 9, 0).?.style);
 }
+
+/// Writes `bytes` into `box` from `start_col` on `row`, stopping at the first
+/// grapheme that would pass `limit_col`.
+pub fn writeClipped(
+    box: *vxfw.Surface,
+    ctx: vxfw.DrawContext,
+    start_col: u16,
+    row: u16,
+    limit_col: u16,
+    bytes: []const u8,
+    style: vaxis.Style,
+) void {
+    var col = start_col;
+    var iter = ctx.graphemeIterator(bytes);
+    while (iter.next()) |grapheme| {
+        const shown = grapheme.bytes(bytes);
+        const gw: u8 = @intCast(ctx.stringWidth(shown));
+        if (gw == 0 or col + gw > limit_col) break;
+        box.writeCell(col, row, .{ .char = .{ .grapheme = shown, .width = gw }, .style = style });
+        col += gw;
+    }
+}
