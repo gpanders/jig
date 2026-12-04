@@ -8076,9 +8076,10 @@ test "a dialog stays open while no UI is attached and opens again in the next UI
         else => {},
     } else return error.TestUnexpectedResult;
     try testing.expectEqual(open, attached.dialogs[0].id);
-    // The core can take the request before it opens the second dialog.
+    // The core can take the request before it opens the second dialog;
+    // `attachAgain` replays `open` as the second `.dialog_open`, so `alone` is the third.
     if (attached.dialogs.len == 1) {
-        try harness.log.waitFor(.dialog_open, 2);
+        try harness.log.waitFor(.dialog_open, 3);
         try testing.expectEqual(alone, lastDialog(&harness.log));
     } else {
         try testing.expectEqual(alone, attached.dialogs[1].id);
