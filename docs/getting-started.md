@@ -2,7 +2,7 @@
 
 ## Install
 
-Build and install Jig from the repository root. Building Jig requires Zig 0.17.1 or later.
+Build and install Jig from the repository root. Building Jig requires Zig 0.17.1 or later. The bundled web UI also needs Node.js. Add `-Dweb-ui=false` to build without it.
 
 ```sh
 zig build -Doptimize=ReleaseSafe --prefix "$PREFIX"

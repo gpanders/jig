@@ -24,7 +24,7 @@ jig --session <id>
 
 ## Building
 
-Compiling jig requires Zig 0.17.1 or later.
+Compiling jig requires Zig 0.17.1 or later. The bundled web UI also needs Node.js. Build with `-Dweb-ui=false` to leave the web UI out.
 
 Build in debug mode:
 

@@ -41,7 +41,8 @@ pub fn build(b: *std.Build) void {
     const mbedtls_build = addMbedtls(b, target, optimize);
     const ts_build = addTreeSitter(b, target, optimize);
 
-    const web_ui = addWebUi(b);
+    const bundle_web_ui = b.option(bool, "web-ui", "Embed the bundled web UI, which needs Node.js") orelse true;
+    const web_ui = if (bundle_web_ui) addWebUi(b) else noWebUi(b);
 
     const build_options = b.addOptions();
     build_options.addOption(bool, "trace", trace);
@@ -49,7 +50,7 @@ pub fn build(b: *std.Build) void {
     const lua_c_mod = lua_headers.createModule();
     for ([_]*std.Build.Module{ root_module, test_module }) |module| {
         wireModule(module, build_options_mod, lua_c_mod, lua_library, mbedtls_build, ts_build);
-        addWebUiImports(b, module, web_ui);
+        addWebUiImports(module, web_ui);
     }
 
     const exe = b.addExecutable(.{ .name = "jig", .root_module = root_module });
@@ -148,7 +149,7 @@ pub fn build(b: *std.Build) void {
     const bench_mbedtls = if (bench_optimize == optimize) mbedtls_build else addMbedtls(b, target, bench_optimize);
     const bench_ts = if (bench_optimize == optimize) ts_build else addTreeSitter(b, target, bench_optimize);
     wireModule(bench_module, build_options_mod, lua_c_mod, bench_lua, bench_mbedtls, bench_ts);
-    addWebUiImports(b, bench_module, web_ui);
+    addWebUiImports(bench_module, web_ui);
     const bench_exe = b.addExecutable(.{ .name = "bench", .root_module = bench_module });
     const run_bench = b.addRunArtifact(bench_exe);
     run_bench.setCwd(b.path("."));
@@ -159,7 +160,7 @@ pub fn build(b: *std.Build) void {
     b.step("bench", "Run the benchmarks").dependOn(&run_bench.step);
 }
 
-/// Builds the web UI with Vite. Node.js must be on PATH.
+/// Builds the web UI with Vite and returns its manifest. Node.js must be on PATH.
 fn addWebUi(b: *std.Build) std.Build.LazyPath {
     const run = b.addSystemCommand(&.{"node"});
     run.addFileArg(b.path("src/web/build.mjs"));
@@ -169,11 +170,16 @@ fn addWebUi(b: *std.Build) std.Build.LazyPath {
         "index.html",     "package.json",     "pnpm-lock.yaml",
         "vite.config.js", "svelte.config.js", "tsconfig.json",
     }) |file| run.addFileInput(b.path(b.pathJoin(&.{ "src/web", file })));
-    return out;
+    return out.path(b, "files.zig");
 }
 
-fn addWebUiImports(b: *std.Build, module: *std.Build.Module, web_ui: std.Build.LazyPath) void {
-    module.addAnonymousImport("web_ui", .{ .root_source_file = web_ui.path(b, "files.zig") });
+/// A manifest with no files, for builds without the bundled web UI.
+fn noWebUi(b: *std.Build) std.Build.LazyPath {
+    return b.addWriteFiles().add("files.zig", "pub const files = .{};\n");
+}
+
+fn addWebUiImports(module: *std.Build.Module, manifest: std.Build.LazyPath) void {
+    module.addAnonymousImport("web_ui", .{ .root_source_file = manifest });
 }
 
 fn wireModule(

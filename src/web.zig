@@ -670,6 +670,9 @@ pub const App = struct {
         if (embedded_assets.getIndex(asset_path)) |idx| {
             return respondAsset(arena, req, &embedded_assets.values()[idx]);
         }
+        if (web_ui.files.len == 0) {
+            return respondText(req, .not_found, "This jig has no bundled web UI. Serve one with --assets-dir DIR.\n");
+        }
         respondText(req, .not_found, "not found\n");
     }
 
@@ -1287,6 +1290,7 @@ test "web: loadToken creates private file and reuses existing value" {
 }
 
 test "web: embedded assets include every file of the UI build" {
+    if (web_ui.files.len == 0) return error.SkipZigTest;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1359,8 +1363,12 @@ test "web: built jig web serves default mode, auth checks, uploads, SSE, and in-
     try testing.expectEqual(@as(u16, 403), bad_tok.status);
 
     const index_res = try rawHttp(arena, io, port, "GET", "/", host, "");
-    try testing.expectEqual(@as(u16, 200), index_res.status);
-    try testing.expect(std.mem.find(u8, index_res.body, "<script") != null);
+    if (web_ui.files.len > 0) {
+        try testing.expectEqual(@as(u16, 200), index_res.status);
+        try testing.expect(std.mem.find(u8, index_res.body, "<script") != null);
+    } else {
+        try testing.expectEqual(@as(u16, 404), index_res.status);
+    }
 
     const open_url = try arena.print("/open?token={s}", .{token});
     const open_empty = try rawHttp(arena, io, port, "POST", open_url, host, "{}");
@@ -1645,6 +1653,7 @@ test "web: in-process App serves HTTP, SSE, RPC, and reload cleanly under TSan" 
 }
 
 test "web: static embedded assets send ETag, Cache-Control, and 304 on If-None-Match" {
+    if (web_ui.files.len == 0) return error.SkipZigTest;
     const io = testing.io;
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
