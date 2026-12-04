@@ -68,7 +68,7 @@ The client must attach before the core sends it messages. To skip a round trip, 
 
 `GET /sessions?token=TOKEN&cwd=DIR` lists the saved sessions of directory `DIR`. Add `all=1` to list the sessions of all directories. Each entry has these fields:
 
-- `id`, `cwd`, `title` and `preview`
+- `id`, `cwd`, `project`, `title` and `preview` (`project` is the main checkout of the session's jj repository or git worktree, or `cwd` outside a repository)
 - `mtime_ms`: the time of the last change, in milliseconds since the epoch
 - `locked`: whether a core holds the session
 - `live`: `working`, `idle`, `blocked`, `error`, or `null` without a live core
