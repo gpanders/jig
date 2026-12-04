@@ -2901,41 +2901,50 @@ fn hasRunningJobs(self: *const Loop, agent: *const Node) bool {
     return jobs.runningFor(agent.id) > 0;
 }
 
-/// Gives `pending` to the model of `agent`. Takes ownership of it.
+/// Shows `pending` to the subscribers of `agent` and gives it to its
+/// model. Takes ownership of it.
 fn wakeAgent(self: *Loop, agent: *Node, pending: PendingEvent) void {
-    if (agent.parent == null) return self.wake(pending);
-    if (self.stopping) return pending.deinit(self.core.gpa);
-    agent.events.append(self.core.gpa, pending) catch {
-        pending.deinit(self.core.gpa);
-        return self.sendNotice(.err, "out of memory; an event for a child agent was lost");
-    };
-    self.advanceAgent(agent, .event_added);
-}
-
-fn wake(self: *Loop, pending: PendingEvent) void {
     const gpa = self.core.gpa;
     if (pending.event.dupe(gpa)) |shown| {
         const body = tools.content.dupeBody(gpa, pending.body) catch &.{};
-        self.send(.{ .event = .{ .source = shown.source, .text = shown.text, .body = body } });
+        self.sendTo(agent, .{ .event = .{ .source = shown.source, .text = shown.text, .body = body } });
     } else |_| {}
     if (self.stopping) return pending.deinit(gpa);
-    const root = self.rootAgent();
-    root.events.append(gpa, pending) catch return pending.deinit(gpa);
-    if (root.manual_compact or self.changing_dir or self.isRestarting() or self.restart_pending or
-        self.selection().isNone()) return;
-    self.advanceAgent(root, .event_added);
+    agent.events.append(gpa, pending) catch {
+        pending.deinit(gpa);
+        return self.sendNotice(.err, "out of memory; an event was lost");
+    };
+    if (self.holdsEvents(agent)) return;
+    self.advanceAgent(agent, .event_added);
 }
 
-/// Starts a run for the events that wait, when the core is free. Events
+/// Whether the events of `agent` wait instead of starting a run.
+fn holdsEvents(self: *Loop, agent: *const Node) bool {
+    if (agent.manual_compact or self.isRestarting() or self.selection().isNone()) return true;
+    // A restart waits for every child to end, so only the root's events
+    // wait for it.
+    return agent.parent == null and (self.changing_dir or self.restart_pending);
+}
+
+/// Starts a run for each agent whose events wait, when it is free. Events
 /// wait while the answer to a restart is on its way, so the restart finds
 /// the core idle.
 fn wakeHeld(self: *Loop) void {
-    const root = self.rootAgent();
-    if (root.events.items.len == 0 or root.isActive() or root.machine.waiting_for_user) return;
-    if (self.stopping or self.changing_dir or self.isRestarting() or self.restart_pending or
-        self.selection().isNone()) return;
-    root.machine.events = @intCast(root.events.items.len - 1);
-    self.advanceAgent(root, .event_added);
+    {
+        self.tree.list.lockPointers();
+        defer self.tree.list.unlockPointers();
+        for (self.tree.all()) |agent| self.wakeHeldOnly(agent);
+    }
+    self.applyTreeChanges();
+}
+
+/// Starts a run of `agent` for the events that wait for it, when it is
+/// free, without removing any agent from `agents`.
+fn wakeHeldOnly(self: *Loop, agent: *Node) void {
+    if (agent.events.items.len == 0 or agent.isActive() or agent.machine.waiting_for_user) return;
+    if (self.stopping or self.holdsEvents(agent)) return;
+    agent.machine.events = @intCast(agent.events.items.len - 1);
+    self.advanceAgentOnly(agent, .event_added);
 }
 
 /// Adds the events that wait for `agent`, then `hook_prompts` and `queued`, to its history.
@@ -3572,7 +3581,8 @@ fn compacted(self: *Loop, agent: *Node, event: Run.Event) void {
     if (agent.queued.items.len > 0) {
         self.advanceAgent(agent, .{ .prompted = @intCast(agent.queued.items.len) });
     } else {
-        self.wakeHeld();
+        self.wakeHeldOnly(agent);
+        self.applyTreeChanges();
     }
 }
 

@@ -9543,6 +9543,87 @@ test "a child agent waits for its background job and gets its end event" {
     }
 }
 
+test "an event for a child agent waits while it compacts and starts a run after" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var dir = try tools.TestDir.init();
+    defer dir.deinit();
+    try testing.expect(!dir.call("bash", .{ .command = "mkfifo gate", .timeout = 10, .cwd = dir.root }).is_error);
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var kinds: tools.agent.Agents = .{};
+    const registry = try agentRegistry(arena, &kinds);
+    var options = testOptions(&.{});
+    options.registry = &registry;
+    options.cwd = dir.root;
+    options.environ = testing.environ;
+    options.jobs = &jobs;
+    options.models = (&small_window)[0..1];
+    options.compaction = .{ .reserve = 200, .keep_recent = 1 };
+    const bg_call = try std.json.Stringify.valueAlloc(
+        arena,
+        .{ .command = "read < gate", .cwd = dir.root, .background = true },
+        .{},
+    );
+    var compacting: std.Io.Event = .unset;
+    defer compacting.set(testing.io);
+    var harness: Harness = undefined;
+    try harness.initOptions(&.{
+        .{
+            .calls = &.{toolCall("a", "agent", "{\"description\":\"worker\",\"prompt\":\"run job\"}")},
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        .{ .text = &.{"waiting"}, .prompt = "go" },
+        .{ .text = &.{"thanks"}, .prompt = "go" },
+        .{
+            .calls = &.{toolCall("b", "bash", bg_call)},
+            .finish = .tool_calls,
+            .prompt = "run job",
+        },
+        .{ .text = &.{"job started"}, .prompt = "run job" },
+        .{ .text = &.{"summary"}, .gate = &compacting },
+        .{ .text = &.{"seen"} },
+        .{ .text = &.{"job finished"} },
+    }, options);
+    defer harness.deinit();
+    kinds.spawner = harness.core.spawner();
+
+    try harness.submit("go");
+    try harness.script.waitForCount(4);
+    try harness.log.waitForRunEnds(1);
+    // The child takes the action once its run ends.
+    for (0..5_000) |_| {
+        const compact: Request.Method = .{ .run_action = .{
+            .agent = try testing.allocator.dupe(u8, "s/1"),
+            .name = try testing.allocator.dupe(u8, "compact"),
+        } };
+        if (try harness.roundTrip(compact) == .ok) break;
+        try std.Io.sleep(testing.io, .fromMilliseconds(1), .awake);
+    } else return error.Timeout;
+    try harness.script.waitForCount(5);
+    harness.core.events.putUncancelable(testing.io, .{ .wake = .{
+        .agent = try testing.allocator.dupe(u8, "s/1"),
+        .event = .{ .source = try testing.allocator.dupe(u8, "test"), .text = try testing.allocator.dupe(u8, "ping") },
+    } }) catch unreachable;
+    // The loop takes the wake before this request.
+    _ = try harness.roundTrip(try runAction("none", ""));
+    try testing.expectEqual(5, harness.script.count());
+    compacting.set(testing.io);
+
+    try harness.script.waitForCount(6);
+    const woken = harness.script.answered(6).?.messages;
+    try testing.expect(woken[0] == .summary);
+    try testing.expectEqualDeep(Message{ .event = .{ .source = "test", .text = "ping" } }, woken[woken.len - 1]);
+
+    const gate = try dir.tmp.dir.openFile(testing.io, "gate", .{ .mode = .write_only });
+    try gate.writeStreamingAll(testing.io, "\n");
+    gate.close(testing.io);
+    try harness.script.waitForCount(8);
+    try harness.log.waitForRunEnds(2);
+}
+
 test "a stopped child agent's background job event is dropped" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
