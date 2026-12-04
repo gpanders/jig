@@ -4375,10 +4375,13 @@ pub const Tui = struct {
         var items: std.ArrayList(dialogs_ui.Option) = .empty;
         for (self.agents.items) |agent| {
             try ids_buf.append(arena, agent.id);
-            try items.append(arena, .{
-                .label = agent.title,
-                .detail = try arena.print("{s} {s}", .{ agent.name, agent.id }),
-            });
+            var detail: std.Io.Writer.Allocating = .init(arena);
+            try detail.writer.print("{s} {s}", .{ agent.name, agent.id });
+            const live: session_list.LiveState = .fromStatus(agent.status);
+            if (live != .idle) try detail.writer.print(" · {s}", .{live.label()});
+            if (agent.status.activity) |activity| try detail.writer.print(" · {s}", .{activity.text});
+            if (agent.status.failure) |failure| try detail.writer.print(" · failed: {s}", .{failure});
+            try items.append(arena, .{ .label = agent.title, .detail = detail.written() });
         }
         const ids = try owned.dupe(self.gpa, ids_buf.items);
         errdefer owned.deinit(self.gpa, ids);
@@ -6251,6 +6254,10 @@ test "Open agent lists the agents and opens a pane on the chosen one" {
         .name = try dupe("reviewer"),
         .title = try dupe("check the diff"),
         .cwd = try dupe("/work"),
+        .status = .{
+            .run = .{ .started_ms = 1 },
+            .activity = .{ .text = try dupe("Reading src") },
+        },
     } });
     try harness.apply(.{ .agent_start = .{
         .id = try dupe("c"),
@@ -6273,7 +6280,7 @@ test "Open agent lists the agents and opens a pane on the chosen one" {
     try testing.expectEqualStrings("look", items[1].label);
     try testing.expectEqualStrings("default a", items[1].detail);
     try testing.expectEqualStrings("check the diff", items[2].label);
-    try testing.expectEqualStrings("reviewer a/b", items[2].detail);
+    try testing.expectEqualStrings("reviewer a/b · running · Reading src", items[2].detail);
     try typeFilter(tui, "diff");
     try harness.key(vaxis.Key.enter);
     try testing.expect(tui.dialogs.isEmpty());

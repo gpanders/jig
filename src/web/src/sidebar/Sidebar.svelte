@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { liveOf } from "../live.ts";
   import type { Agent, LiveState, SessionEntry } from "../protocol.ts";
   import {
     act,
@@ -494,6 +495,7 @@
             {/if}
             {#if current && nested && sidebar.agentsOpen}
               {#each agentRows as row (row.agent.id)}
+                {@const live = liveOf(row.agent.status)}
                 <button
                   type="button"
                   class="session agent"
@@ -506,8 +508,13 @@
                     picked();
                   }}
                 >
-                  <span class="live" title="Running"></span>
-                  <span class="text"><span class="name">{row.agent.title || row.agent.name}</span></span>
+                  <span class="live {live.state}" title={titles[live.state]}></span>
+                  <span class="text">
+                    <span class="name">{row.agent.title || row.agent.name}</span>
+                    {#if live.activity}
+                      <span class="activity" class:error={live.state === "error"}>{live.activity}</span>
+                    {/if}
+                  </span>
                 </button>
               {/each}
             {/if}
