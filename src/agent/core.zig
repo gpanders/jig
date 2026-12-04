@@ -3663,9 +3663,9 @@ test "a live UI receives a resync when a single oversized message overflows its 
     try journal.create(testing.io, tmp.dir, session_id, "/work");
     var options = testOptions(&.{});
     options.journal = journal;
-    options.outbox_bytes = 256;
+    options.outbox_bytes = 2048;
     var gate: std.Io.Event = .unset;
-    const huge: [512]u8 = @splat('z');
+    const huge: [4096]u8 = @splat('z');
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .gate = &gate, .text = &.{&huge} }}, options);
     defer harness.deinit();
@@ -7342,7 +7342,6 @@ test "a UI cd finishes its change_directory hooks before the next run starts" {
         }
     };
     var order: Order = .{};
-    defer order.release.set(io);
 
     var registry = try Registry.builtin(arena);
     registry.hooks = &.{.{
@@ -7357,6 +7356,7 @@ test "a UI cd finishes its change_directory hooks before the next run starts" {
     var harness: Harness = undefined;
     try harness.initOptions(&.{.{ .text = &.{"done"} }}, options);
     defer harness.deinit();
+    defer order.release.set(io);
 
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .change_dir = try testing.allocator.dupe(u8, "../other") }));
     try order.entered.wait(io);
@@ -9567,7 +9567,6 @@ test "an event for a child agent waits while it compacts and starts a run after"
         .{},
     );
     var compacting: std.Io.Event = .unset;
-    defer compacting.set(testing.io);
     var harness: Harness = undefined;
     try harness.initOptions(&.{
         .{
@@ -9588,6 +9587,7 @@ test "an event for a child agent waits while it compacts and starts a run after"
         .{ .text = &.{"job finished"} },
     }, options);
     defer harness.deinit();
+    defer compacting.set(testing.io);
     kinds.spawner = harness.core.spawner();
 
     try harness.submit("go");
