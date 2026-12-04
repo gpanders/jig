@@ -39,7 +39,7 @@ pub const Event = union(enum) {
     paste_start,
     paste_end,
     /// A message from the core. The TUI frees it.
-    core: protocol.Message,
+    core: protocol.Delivery,
     /// The core is gone. The text is the last that it wrote about its
     /// problems. The TUI frees it.
     core_ended: []const u8,
@@ -1049,27 +1049,21 @@ pub const Tui = struct {
         try self.vx.setTitle(writer, copy);
     }
 
-    /// Where the core sends its messages. Blocks while the queue of unread
-    /// events is full. Refuses messages after `run` returns.
-    pub fn sink(self: *Tui) protocol.Sink(protocol.Message, .blocking) {
-        return .{ .ctx = &self.loop.queue, .sendFn = sendCoreMessage };
-    }
-
-    /// Where an in-process core sends its connection's messages.
+    /// Where the core sends its messages, each with the agent it is for.
+    /// Blocks while the queue of unread events is full. Refuses messages
+    /// after `run` returns.
     pub fn deliveries(self: *Tui) protocol.Sink(protocol.Delivery, .blocking) {
-        return .{ .ctx = &self.loop.queue, .sendFn = sendCoreDelivery };
+        return .{ .ctx = self, .sendFn = sendCoreDelivery };
     }
 
     fn sendCoreDelivery(ctx: *anyopaque, delivery: protocol.Delivery) bool {
-        return sendCoreMessage(ctx, delivery.message);
-    }
-
-    fn sendCoreMessage(ctx: *anyopaque, message: protocol.Message) bool {
-        const queue: *Queue = @ptrCast(@alignCast(ctx));
-        queue.push(.{ .core = message }) catch |err| {
+        const self: *Tui = @ptrCast(@alignCast(ctx));
+        const agent = if (delivery.agent) |name| self.gpa.dupe(u8, name) catch return false else null;
+        self.loop.queue.push(.{ .core = .{ .agent = agent, .message = delivery.message } }) catch |err| {
+            if (agent) |name| self.gpa.free(name);
             // A provider task that is canceled during the push must still stop.
             if (err == error.Canceled) {
-                queue.io.recancel();
+                self.loop.queue.io.recancel();
             }
             return false;
         };
@@ -1368,7 +1362,7 @@ pub const Tui = struct {
 
     fn isPacedEvent(self: *const Tui, event: Event) bool {
         return switch (event) {
-            .core => |msg| switch (msg) {
+            .core => |delivery| switch (delivery.message) {
                 .text_delta, .thinking_delta, .tool_output => true,
                 else => false,
             },
@@ -1479,7 +1473,9 @@ pub const Tui = struct {
             },
             .winsize => |size| try self.resize(size),
             .paste_start, .paste_end => {},
-            .core => |update| {
+            .core => |delivery| {
+                defer if (delivery.agent) |agent| self.gpa.free(agent);
+                const update = delivery.message;
                 const tag = std.meta.activeTag(update);
                 switch (update) {
                     .response => |response| if (try self.receive(response)) {
@@ -2107,9 +2103,9 @@ pub const Tui = struct {
             return;
         }
         while (self.loop.queue.pop()) |event| switch (event) {
-            .core => |message| {
-                defer message.deinit(self.gpa);
-                switch (message) {
+            .core => |delivery| {
+                defer delivery.deinit(self.gpa);
+                switch (delivery.message) {
                     .response => |response| if (response.id == id) return,
                     // An interrupt just before the detach returned these, and the core forgot them.
                     // ziglint-ignore: Z026
@@ -4919,7 +4915,7 @@ const Harness = struct {
     }
 
     fn apply(self: *Harness, message: protocol.Message) !void {
-        try testing.expect(try self.tui.handle(.{ .core = message }));
+        try testing.expect(try self.tui.handle(.{ .core = .{ .message = message } }));
     }
 
     fn setKeys(self: *Harness, list: []const tui_options.KeyBinding) !void {
@@ -5626,7 +5622,7 @@ test "blocked core send fails on queue close and deinit frees events" {
     try harness.init();
     defer harness.deinit();
     const queue = &harness.tui.loop.queue;
-    var flood = try testing.io.concurrent(sendUntilRefused, .{harness.tui.sink()});
+    var flood = try testing.io.concurrent(sendUntilRefused, .{harness.tui.deliveries()});
     defer flood.await(testing.io);
     // What `run` does when it returns.
     defer queue.close(error.Closed);
@@ -5637,10 +5633,10 @@ test "blocked core send fails on queue close and deinit frees events" {
     }
 }
 
-fn sendUntilRefused(sink: protocol.Sink(protocol.Message, .blocking)) void {
+fn sendUntilRefused(sink: protocol.Sink(protocol.Delivery, .blocking)) void {
     while (true) {
         const text = dupe("x") catch return;
-        if (!sink.send(.{ .text_delta = text })) {
+        if (!sink.send(.{ .message = .{ .text_delta = text } })) {
             return testing.allocator.free(text);
         }
     }
@@ -6240,7 +6236,9 @@ test "an attach that finds another UI attached ends the TUI" {
     const id = sent.requests.items[0].id;
     try testing.expectError(
         error.AlreadyAttached,
-        tui.handle(.{ .core = .{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = .already_attached } } } } }),
+        tui.handle(.{ .core = .{ .message = .{
+            .response = .{ .id = id, .outcome = .{ .err = .{ .code = .already_attached } } },
+        } } }),
     );
 }
 
@@ -6266,7 +6264,9 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
     try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[0].notice.text);
     try testing.expectEqualStrings("the agent is busy; try again", tui.transcript.items.items[1].notice.text);
 
-    try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } } } });
+    try tui.loop.queue.push(.{ .core = .{ .message = .{
+        .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
+    } } });
     tui.detach();
     try testing.expectEqual(1, harness.sent.count(.detach));
 }
@@ -6303,12 +6303,12 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try testing.expect(
         try tui.handle(
             .{
-                .core = .{
+                .core = .{ .message = .{
                     .response = .{
                         .id = next.requests.items[0].id,
                         .outcome = .{ .result = .{ .attach = .{ .session = session } } },
                     },
-                },
+                } },
             },
         ),
     );
@@ -6395,7 +6395,7 @@ test "ctrl+shift+r requests restart and exits TUI once answered" {
         .id = sent.id,
         .outcome = .{ .result = .{ .restart = .{} } },
     };
-    try testing.expect(!try tui.handle(.{ .core = .{ .response = restart_ok } }));
+    try testing.expect(!try tui.handle(.{ .core = .{ .message = .{ .response = restart_ok } } }));
     try testing.expectEqual(.restart, tui.outcome);
 
     // Latched restart keeps TUI running, shows status, sends force on second press, and exits on .restarting.
@@ -6405,13 +6405,13 @@ test "ctrl+shift+r requests restart and exits TUI once answered" {
     try testing.expect(try latched.tui.handle(restart_key));
     const first = latched.sent.requests.items[latched.sent.requests.items.len - 1];
     try testing.expect(!first.method.restart.force);
-    try testing.expect(try latched.tui.handle(.{ .core = .{ .response = .{
+    try testing.expect(try latched.tui.handle(.{ .core = .{ .message = .{ .response = .{
         .id = first.id,
         .outcome = .{ .result = .{ .restart = .{
             .pending = true,
             .reason = try testing.allocator.dupe(u8, "end of turn"),
         } } },
-    } } }));
+    } } } }));
     try testing.expect(latched.tui.outcome != .restart);
     try testing.expect(latched.tui.canRequest());
     try testing.expectEqualStrings("end of turn", latched.tui.restart_pending.?);
@@ -6419,7 +6419,7 @@ test "ctrl+shift+r requests restart and exits TUI once answered" {
     try testing.expect(try latched.tui.handle(restart_key));
     const second = latched.sent.requests.items[latched.sent.requests.items.len - 1];
     try testing.expect(second.method.restart.force);
-    try testing.expect(!try latched.tui.handle(.{ .core = .restarting }));
+    try testing.expect(!try latched.tui.handle(.{ .core = .{ .message = .restarting } }));
     try testing.expectEqual(.restart, latched.tui.outcome);
 
     // If the core dies while a restart is in flight, restart_id clears so the next core accepts requests.
@@ -6845,7 +6845,9 @@ test "a detach closes dialogs and the next attach clears the transcript" {
     try harness.apply(try dialogOpen(.{ .id = 5, .questions = &.{.{ .options = &.{.{ .label = "one" }} }} }));
     try harness.apply(.{ .text_delta = try dupe("old") });
 
-    try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } } } });
+    try tui.loop.queue.push(.{ .core = .{ .message = .{
+        .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
+    } } });
     tui.detach();
     try testing.expect(tui.dialogs.isEmpty());
     try tui.attach(harness.sent.sink());
@@ -6860,15 +6862,17 @@ test "detach frees the core messages that arrive before its response" {
     defer harness.deinit();
     const tui = harness.tui;
 
-    try tui.loop.queue.push(.{ .core = .{ .text_delta = try dupe("late") } });
-    try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } } } });
-    try tui.loop.queue.push(.{ .core = .{ .text_delta = try dupe("after") } });
+    try tui.loop.queue.push(.{ .core = .{ .message = .{ .text_delta = try dupe("late") } } });
+    try tui.loop.queue.push(.{ .core = .{ .message = .{
+        .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
+    } } });
+    try tui.loop.queue.push(.{ .core = .{ .message = .{ .text_delta = try dupe("after") } } });
     tui.detach();
 
     try testing.expectEqual(1, harness.sent.count(.detach));
     try testing.expectEqual(@as(usize, 0), tui.transcript.items.items.len);
     const left = try tui.loop.queue.pop();
-    try testing.expectEqualStrings("after", left.core.text_delta);
+    try testing.expectEqualStrings("after", left.core.message.text_delta);
     left.core.deinit(testing.allocator);
 }
 
@@ -6879,8 +6883,12 @@ test "prompts that come back while a detach waits go to the editor" {
     const tui = harness.tui;
     try tui.editor.insert("draft");
 
-    try tui.loop.queue.push(.{ .core = .{ .prompts_returned = .{ .count = 1, .text = try dupe("two") } } });
-    try tui.loop.queue.push(.{ .core = .{ .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } } } });
+    try tui.loop.queue.push(.{ .core = .{ .message = .{
+        .prompts_returned = .{ .count = 1, .text = try dupe("two") },
+    } } });
+    try tui.loop.queue.push(.{ .core = .{ .message = .{
+        .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
+    } } });
     tui.detach();
 
     try testing.expectEqualStrings("two\n\ndraft", tui.editor.slice());
@@ -7671,15 +7679,15 @@ test "core run_action message executes a TUI action with args" {
     defer harness.deinit();
 
     try testing.expect(!harness.tui.view.timestamps);
-    try testing.expect(try harness.tui.handle(.{ .core = .{ .run_action = .{
+    try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .run_action = .{
         .name = try testing.allocator.dupe(u8, "toggle_timestamps"),
-    } } }));
+    } } } }));
     try testing.expect(harness.tui.view.timestamps);
 
-    try testing.expect(try harness.tui.handle(.{ .core = .{ .run_action = .{
+    try testing.expect(try harness.tui.handle(.{ .core = .{ .message = .{ .run_action = .{
         .name = try testing.allocator.dupe(u8, "set_view"),
         .args = .{ .text = try testing.allocator.dupe(u8, "{\"thinking\":\"expanded\"}") },
-    } } }));
+    } } } }));
     try testing.expectEqual(transcripts.ThinkingDisplay.expanded, harness.tui.transcript.thinking);
 }
 
@@ -7738,10 +7746,10 @@ test "tui.open_editor edits the prompt buffer and opens explicit file paths" {
     const args_json = try std.json.Stringify.valueAlloc(testing.allocator, .{ .path = "~/config.lua" }, .{});
     defer testing.allocator.free(args_json);
 
-    try testing.expect(try tui.handle(.{ .core = .{ .run_action = .{
+    try testing.expect(try tui.handle(.{ .core = .{ .message = .{ .run_action = .{
         .name = try testing.allocator.dupe(u8, "open_editor"),
         .args = .{ .text = try testing.allocator.dupe(u8, args_json) },
-    } } }));
+    } } } }));
     try testing.expectEqualStrings("hello\nworld", tui.editor.slice());
     const file_text = try std.Io.Dir.cwd().readFileAlloc(testing.io, target_path, testing.allocator, .limited(64));
     defer testing.allocator.free(file_text);

@@ -335,10 +335,10 @@ pub const ClientEnd = struct {
         return false;
     }
 
-    /// Gives each message from `in` to `client` until `in` ends or `client` refuses
-    /// a message. Stops with `Untrusted` at a line that is not a message,
+    /// Gives each message from `in`, with the agent it is for, to `client` until
+    /// `in` ends or `client` refuses a message. Stops with `Untrusted` at a line that is not a message,
     /// because the lines after it cannot be trusted either.
-    pub fn pump(self: *ClientEnd, in: *Io.Reader, client: protocol.Sink(Message, .blocking)) ReadError!void {
+    pub fn pump(self: *ClientEnd, in: *Io.Reader, client: protocol.Sink(protocol.Delivery, .blocking)) ReadError!void {
         defer {
             self.lock.lockUncancelable(self.io);
             defer self.lock.unlock(self.io);
@@ -353,7 +353,7 @@ pub const ClientEnd = struct {
             if (text.len == 0) {
                 continue;
             }
-            const message = wire.readMessage(
+            const delivery = wire.readDelivery(
                 self.gpa,
                 text,
                 .{ .ctx = self, .of = methodOf },
@@ -366,6 +366,8 @@ pub const ClientEnd = struct {
                     return error.Untrusted;
                 },
             };
+            defer if (delivery.agent) |agent| self.gpa.free(agent);
+            const message = delivery.message;
             const restarting_now = message == .restarting or (message == .response and
                 message.response.outcome == .result and
                 message.response.outcome.result == .restart and
@@ -375,7 +377,7 @@ pub const ClientEnd = struct {
                 defer self.lock.unlock(self.io);
                 self.waiting.clearRetainingCapacity();
             }
-            if (!client.send(message)) {
+            if (!client.send(delivery)) {
                 message.deinit(self.gpa);
                 return;
             }
@@ -656,7 +658,7 @@ test "the client's end forwards messages and stops on unreadable line" {
         \\{"method":"text_delta","params":"later"}
         \\
     );
-    try testing.expectError(error.Untrusted, end.pump(&in, messages.sink()));
+    try testing.expectError(error.Untrusted, end.pump(&in, messages.deliveries()));
 
     messages.collect();
     const got = messages.events.items;
@@ -683,7 +685,7 @@ test "a restart result ends the wait for the requests that the old core did not 
         \\{"id":1,"result":null}
         \\
     );
-    try testing.expectError(error.Untrusted, end.pump(&in, messages.sink()));
+    try testing.expectError(error.Untrusted, end.pump(&in, messages.deliveries()));
 
     messages.collect();
     const got = messages.events.items;
@@ -705,7 +707,7 @@ test "after the client's end stops reading, it refuses requests before it writes
     defer messages.deinit();
 
     var in: Io.Reader = .fixed("not a message\n");
-    try testing.expectError(error.Untrusted, end.pump(&in, messages.sink()));
+    try testing.expectError(error.Untrusted, end.pump(&in, messages.deliveries()));
 
     try testing.expect(!end.sink().send(.{ .id = 1, .method = .{ .interrupt = "" } }));
     try testing.expectEqualStrings("", out.written());
@@ -722,7 +724,7 @@ test "a request that cannot be written waits for no response" {
     try testing.expectEqual(0, end.waiting.count());
 }
 
-fn refuseMessage(_: *anyopaque, _: Message) bool {
+fn refuseMessage(_: *anyopaque, _: protocol.Delivery) bool {
     return false;
 }
 
@@ -819,7 +821,7 @@ pub const TestLink = struct {
     }
 
     /// Starts the task that reads `client_in` and passes its messages to `client`.
-    pub fn pump(self: *TestLink, client: protocol.Sink(Message, .blocking)) !void {
+    pub fn pump(self: *TestLink, client: protocol.Sink(protocol.Delivery, .blocking)) !void {
         self.pumping = try testing.io.concurrent(ClientEnd.pump, .{
             &self.client_end,
             &self.client_in.interface,
@@ -894,7 +896,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     var link: TestLink = undefined;
     try link.init(&.{.{ .text = &.{"pong"} }});
     defer link.deinit();
-    try link.pump(messages.sink());
+    try link.pump(messages.deliveries());
     const core = link.client_end.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
     try messages.waitFor(.response, 1);
@@ -915,7 +917,7 @@ test "a second client reaches the core through its socket and gets the transcrip
     var writer = stream.writer(io, &out_buffer);
     var client: ClientEnd = .{ .gpa = testing.allocator, .io = io, .out = &writer.interface };
     defer client.deinit();
-    var pumping = try io.concurrent(ClientEnd.pump, .{ &client, &reader.interface, watcher.sink() });
+    var pumping = try io.concurrent(ClientEnd.pump, .{ &client, &reader.interface, watcher.deliveries() });
     var stopped = false;
     defer if (!stopped) {
         socket.stop();
@@ -946,7 +948,7 @@ test "after a restart that the core refuses, the core's end reads on" {
     var link: TestLink = undefined;
     try link.init(&.{});
     defer link.deinit();
-    try link.pump(messages.sink());
+    try link.pump(messages.deliveries());
 
     const core = link.client_end.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
@@ -1026,7 +1028,7 @@ test "accepted stop closes core remote while refused stop keeps it open" {
     var link: TestLink = undefined;
     try link.init(&.{});
     defer link.deinit();
-    try link.pump(messages.sink());
+    try link.pump(messages.deliveries());
 
     const core = link.client_end.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .stop }));
@@ -1050,7 +1052,7 @@ test "a core behind pipes answers an attach, runs a prompt and stops when its in
     var link: TestLink = undefined;
     try link.init(&.{.{ .text = &.{ "po", "ng" } }});
     defer link.deinit();
-    try link.pump(messages.sink());
+    try link.pump(messages.deliveries());
 
     const core = link.client_end.sink();
     try testing.expect(core.send(.{ .id = 0, .method = .{ .attach = .{} } }));
@@ -1086,7 +1088,7 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
     var link: TestLink = undefined;
     try link.init(&.{.{ .text = &.{ "po", "ng" } }});
     defer link.deinit();
-    try link.pump(tui.sink());
+    try link.pump(tui.deliveries());
 
     try tui.attach(link.client_end.sink());
     try tui.awaitAttach();
@@ -1099,9 +1101,9 @@ test "a TUI behind pipes shows the prompt and the reply of the core" {
         var ended = false;
         while (!ended) {
             const event = try tui.loop.queue.pop();
-            if (event == .core and event.core == .status) {
-                ended = running and event.core.status.run == null;
-                running = event.core.status.run != null;
+            if (event == .core and event.core.message == .status) {
+                ended = running and event.core.message.status.run == null;
+                running = event.core.message.status.run != null;
             }
             try testing.expect(try tui.handle(event));
         }

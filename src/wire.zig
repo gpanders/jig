@@ -153,25 +153,36 @@ pub const Methods = struct {
     of: *const fn (ctx: ?*anyopaque, id: protocol.RequestId) ?std.meta.Tag(Request.Method),
 };
 
-/// Reads one response or notification from a line without its line break.
-/// `methods` holds the method of a response's request; a response to no
-/// request is invalid. A response whose error or result does not fit its
-/// method fails the request with `unreadable`. The caller owns the message.
+/// Reads one response or notification from a line without its line break,
+/// as `readDelivery` does, and drops the agent that it is for.
 pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError!Message {
+    const delivery = try readDelivery(gpa, line, methods);
+    if (delivery.agent) |agent| gpa.free(agent);
+    return delivery.message;
+}
+
+/// Reads one response or notification from a line without its line break,
+/// with the agent that it is for. `methods` holds the method of a response's
+/// request; a response to no request is invalid. A response whose error or
+/// result does not fit its method fails the request with `unreadable`. The
+/// caller owns the delivery.
+pub fn readDelivery(gpa: Allocator, line: []const u8, methods: Methods) ReadError!protocol.Delivery {
     const span = trace.begin("wire.read");
     defer span.end();
     var arena_state: std.heap.ArenaAllocator = .init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    if (try readMethodFirst(gpa, arena, line)) |message| return message;
+    if (try readMethodFirst(gpa, arena, line)) |delivery| return delivery;
     const value = try parse(std.json.Value, arena, line);
     if (value != .object) return error.Invalid;
     const envelope = try fromValue(Envelope, arena, value);
     const method = envelope.method orelse {
         const id = envelope.id orelse return error.Invalid;
         const of = methods.of(methods.ctx, id) orelse return error.Invalid;
-        const unreadable: Message = .{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = .unreadable } } } };
+        const unreadable: protocol.Delivery = .{
+            .message = .{ .response = .{ .id = id, .outcome = .{ .err = .{ .code = .unreadable } } } },
+        };
         const result_value = value.object.get("result");
         if (value.object.get("error")) |error_value| {
             if (result_value != null) return unreadable;
@@ -187,12 +198,12 @@ pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError
                 protocol.Response.Error.Code,
                 failure.code,
             ) orelse return unreadable;
-            return .{
+            return .{ .message = .{
                 .response = .{
                     .id = id,
                     .outcome = .{ .err = .{ .code = code, .message = try gpa.dupe(u8, failure.message) } },
                 },
-            };
+            } };
         }
         const given = result_value orelse return unreadable;
         const result: Result = switch (of) {
@@ -209,7 +220,7 @@ pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError
                 break :result @unionInit(Result, @tagName(tag), try own(Value, gpa, read));
             },
         };
-        return .{ .response = .{ .id = id, .outcome = .{ .result = result } } };
+        return .{ .message = .{ .response = .{ .id = id, .outcome = .{ .result = result } } } };
     };
     const tag = std.meta.stringToEnum(std.meta.Tag(Message), method) orelse return error.Invalid;
     switch (tag) {
@@ -217,11 +228,14 @@ pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError
         .response => return error.Invalid,
         inline else => |known| {
             const Payload = @FieldType(Message, @tagName(known));
+            const agent = if (envelope.agent) |name| try gpa.dupe(u8, name) else null;
+            errdefer if (agent) |name| gpa.free(name);
             if (Payload == void) {
-                return @unionInit(Message, @tagName(known), {});
+                return .{ .agent = agent, .message = @unionInit(Message, @tagName(known), {}) };
             }
             const payload = try fromValue(Payload, arena, envelope.params);
-            return @unionInit(Message, @tagName(known), try own(Payload, gpa, payload));
+            const message = @unionInit(Message, @tagName(known), try own(Payload, gpa, payload));
+            return .{ .agent = agent, .message = message };
         },
     }
 }
@@ -229,7 +243,7 @@ pub fn readMessage(gpa: Allocator, line: []const u8, methods: Methods) ReadError
 /// A message with a payload whose line starts with its method, as the core
 /// writes it, read straight into its type. Null for a line in another form,
 /// which needs the general reader.
-fn readMethodFirst(gpa: Allocator, arena: Allocator, line: []const u8) ReadError!?Message {
+fn readMethodFirst(gpa: Allocator, arena: Allocator, line: []const u8) ReadError!?protocol.Delivery {
     const start = "{\"method\":\"";
     if (!std.mem.startsWith(u8, line, start)) return null;
     const end = std.mem.findAnyPos(u8, line, start.len, "\"\\") orelse return null;
@@ -240,11 +254,14 @@ fn readMethodFirst(gpa: Allocator, arena: Allocator, line: []const u8) ReadError
         inline else => |known| {
             const Payload = @FieldType(Message, @tagName(known));
             if (Payload == void) return null;
-            const Line = struct { params: Payload };
+            const Line = struct { agent: ?[]const u8 = null, params: Payload };
             const read = std.json.parseFromSliceLeaky(Line, arena, line, parse_options) catch |err| {
                 return if (err == error.OutOfMemory) error.OutOfMemory else null;
             };
-            return @unionInit(Message, @tagName(known), try own(Payload, gpa, read.params));
+            const agent = if (read.agent) |name| try gpa.dupe(u8, name) else null;
+            errdefer if (agent) |name| gpa.free(name);
+            const message = @unionInit(Message, @tagName(known), try own(Payload, gpa, read.params));
+            return .{ .agent = agent, .message = message };
         },
     }
 }
@@ -267,6 +284,7 @@ pub fn rejection(gpa: Allocator, line: []const u8) error{OutOfMemory}!?protocol.
 const Envelope = struct {
     id: ?protocol.RequestId = null,
     method: ?[]const u8 = null,
+    agent: ?[]const u8 = null,
     params: std.json.Value = .null,
 };
 
@@ -677,6 +695,33 @@ test "the lines have the documented form" {
         "{\"method\":\"replay_end\",\"params\":{\"cursor\":42}}\n",
         try encodeMessage(arena, .{ .replay_end = .{ .cursor = 42 } }),
     );
+}
+
+test "a message reads back with the agent it is for" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try writeDelivery(&out.writer, .{ .agent = "s/2", .message = .{ .text_delta = "hi" } });
+    const written = try readDelivery(testing.allocator, try oneLine(out.written()), test_methods);
+    defer written.deinit(testing.allocator);
+    try testing.expectEqualStrings("s/2", written.agent.?);
+    try testing.expectEqualStrings("hi", written.message.text_delta);
+
+    const reordered = try readDelivery(
+        testing.allocator,
+        "{\"params\":\"x\",\"agent\":\"s/3\",\"method\":\"queued_prompt\"}",
+        test_methods,
+    );
+    defer reordered.deinit(testing.allocator);
+    try testing.expectEqualStrings("s/3", reordered.agent.?);
+    try testing.expectEqualStrings("x", reordered.message.queued_prompt);
+
+    const plain = try readDelivery(testing.allocator, "{\"method\":\"resync\"}", test_methods);
+    defer plain.deinit(testing.allocator);
+    try testing.expectEqual(null, plain.agent);
+    try testing.expectEqual(.resync, std.meta.activeTag(plain.message));
 }
 
 test "a field that the reader does not know is ignored" {

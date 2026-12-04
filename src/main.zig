@@ -2317,16 +2317,17 @@ const SessionSlot = struct {
         }
     }
 
-    fn messageSink(self: *SessionSlot) protocol.Sink(protocol.Message, .blocking) {
-        return .{ .ctx = self, .sendFn = forwardMessage };
+    fn deliverySink(self: *SessionSlot) protocol.Sink(protocol.Delivery, .blocking) {
+        return .{ .ctx = self, .sendFn = forwardDelivery };
     }
 
     fn endSink(self: *SessionSlot) protocol.Sink([]const u8, .blocking) {
         return .{ .ctx = self, .sendFn = forwardEnd };
     }
 
-    fn forwardMessage(ctx: *anyopaque, message: protocol.Message) bool {
+    fn forwardDelivery(ctx: *anyopaque, delivery: protocol.Delivery) bool {
         const self: *SessionSlot = @ptrCast(@alignCast(ctx));
+        const message = delivery.message;
         self.lock.lockUncancelable(self.io);
         const active = self.active;
         const claim_parent = if (message == .response and
@@ -2347,7 +2348,7 @@ const SessionSlot = struct {
             message.deinit(self.gpa);
             return true;
         }
-        return self.ui.sink().send(message);
+        return self.ui.deliveries().send(delivery);
     }
 
     fn forwardEnd(ctx: *anyopaque, output: []const u8) bool {
@@ -2455,7 +2456,7 @@ const SessionPool = struct {
             self.io,
             file,
             own_log,
-            slot.messageSink(),
+            slot.deliverySink(),
             slot.endSink(),
         );
         if (saved_slot.pid != 0) slot.child.claim(saved_slot.pid);
@@ -2514,7 +2515,7 @@ const SessionPool = struct {
                     self.io,
                     a.connection,
                     own_log,
-                    slot.messageSink(),
+                    slot.deliverySink(),
                     slot.endSink(),
                 );
             },
@@ -2526,7 +2527,7 @@ const SessionPool = struct {
                     s.cwd,
                     s.environ,
                     own_log,
-                    slot.messageSink(),
+                    slot.deliverySink(),
                     slot.endSink(),
                 );
             },
@@ -4567,10 +4568,10 @@ fn shownRows(arena: std.mem.Allocator, core: *Core, prompt: ?[]const u8) ![]cons
         while (!ended) {
             const event = try ui.loop.queue.pop();
             if (prompt == null) {
-                ended = event == .core and event.core == .replay_end;
-            } else if (event == .core and event.core == .status) {
-                ended = running and event.core.status.run == null;
-                running = event.core.status.run != null;
+                ended = event == .core and event.core.message == .replay_end;
+            } else if (event == .core and event.core.message == .status) {
+                ended = running and event.core.message.status.run == null;
+                running = event.core.message.status.run != null;
             }
             _ = try ui.handle(event);
         }

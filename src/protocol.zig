@@ -456,7 +456,6 @@ pub const Prompt = struct {
     time: i64,
 };
 
-/// A message that the core sends without a request.
 /// A message and the agent whose subscription it belongs to. The sink that
 /// takes it owns `message` and copies `agent` to keep it.
 pub const Delivery = struct {
@@ -464,8 +463,15 @@ pub const Delivery = struct {
     /// the whole session.
     agent: ?[]const u8 = null,
     message: Message,
+
+    /// Frees a delivery that owns its agent and its message.
+    pub fn deinit(self: Delivery, gpa: std.mem.Allocator) void {
+        if (self.agent) |agent| gpa.free(agent);
+        self.message.deinit(gpa);
+    }
 };
 
+/// A message that the core sends without a request.
 pub const Message = union(enum) {
     response: Response,
     /// Begins replaying an agent's transcript: earlier conversation and, when

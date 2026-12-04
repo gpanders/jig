@@ -35,7 +35,7 @@ pub const Child = struct {
     in_buffer: [4096]u8,
     out_buffer: [4096]u8,
     end: remote.ClientEnd,
-    client: protocol.Sink(Message, .blocking),
+    client: protocol.Sink(protocol.Delivery, .blocking),
     ended: protocol.Sink([]const u8, .blocking),
     errors: Tail,
     listening: Io.Future(void),
@@ -60,7 +60,7 @@ pub const Child = struct {
         cwd: std.process.Child.Cwd,
         environ: ?*const std.process.Environ.Map,
         log: ?[]const u8,
-        client: protocol.Sink(Message, .blocking),
+        client: protocol.Sink(protocol.Delivery, .blocking),
         ended: protocol.Sink([]const u8, .blocking),
     ) !*Child {
         const self = try gpa.create(Child);
@@ -100,7 +100,7 @@ pub const Child = struct {
         io: Io,
         connection: Io.File,
         log: ?[]const u8,
-        client: protocol.Sink(Message, .blocking),
+        client: protocol.Sink(protocol.Delivery, .blocking),
         ended: protocol.Sink([]const u8, .blocking),
     ) !*Child {
         const self = gpa.create(Child) catch |err| {
@@ -150,7 +150,7 @@ pub const Child = struct {
         connection: Io.File,
         stderr: ?Io.File,
         log: ?[]const u8,
-        client: protocol.Sink(Message, .blocking),
+        client: protocol.Sink(protocol.Delivery, .blocking),
         ended: protocol.Sink([]const u8, .blocking),
     ) !void {
         self.* = .{
@@ -582,7 +582,7 @@ test "a core that does not end after its input closed is killed and reaped once 
         .inherit,
         null,
         null,
-        messages.sink(),
+        messages.deliveries(),
         ending.sink(),
     );
     child.setPatience(.fromMilliseconds(100));
@@ -633,7 +633,7 @@ test "a core whose stop cannot start a timer is killed and reaped at once" {
         .inherit,
         null,
         null,
-        messages.sink(),
+        messages.deliveries(),
         ending.sink(),
     );
     const pid = child.process.id.?;
@@ -667,7 +667,7 @@ test "exited core reports stderr even while child keeps stderr open" {
         .{ .dir = tmp.dir },
         null,
         null,
-        messages.sink(),
+        messages.deliveries(),
         ending.sink(),
     );
     defer child.stop();
@@ -691,7 +691,7 @@ test "stop gives up on held stdout without reporting an unexpected end" {
         .{ .dir = tmp.dir },
         null,
         null,
-        messages.sink(),
+        messages.deliveries(),
         ending.sink(),
     );
     defer killListed(tmp.dir, "pid") catch {};
@@ -749,7 +749,7 @@ const TestCore = struct {
             .{ .dir = self.tmp.dir },
             &self.environ,
             null,
-            self.messages.sink(),
+            self.messages.deliveries(),
             self.ending.sink(),
         );
     }
@@ -833,7 +833,7 @@ const SocketClient = struct {
         self.end = .{ .gpa = testing.allocator, .io = io, .out = &self.writer.interface };
         self.pumping = try io.concurrent(
             remote.ClientEnd.pump,
-            .{ &self.end, &self.reader.interface, messages.sink() },
+            .{ &self.end, &self.reader.interface, messages.deliveries() },
         );
     }
 
@@ -955,7 +955,7 @@ test "Child.disconnect leaves a core running for another attached client" {
         .{ .dir = tmp.dir },
         &environ,
         null,
-        messages.sink(),
+        messages.deliveries(),
         ending.sink(),
     );
     var disconnected = false;
@@ -1018,7 +1018,7 @@ test "the built jig serve runs without a client until a stop" {
         .{ .dir = tmp.dir },
         &environ,
         null,
-        messages.sink(),
+        messages.deliveries(),
         ending.sink(),
     );
     defer child.stop();
@@ -1056,7 +1056,7 @@ test "a core runs in a new process group" {
         .inherit,
         null,
         null,
-        messages.sink(),
+        messages.deliveries(),
         ending.sink(),
     );
     defer child.stop();
@@ -1130,7 +1130,7 @@ test "the built jig ends when the client hangs up" {
         .{ .dir = tmp.dir },
         &environ,
         null,
-        messages.sink(),
+        messages.deliveries(),
         ending.sink(),
     );
     defer child.stop();
@@ -1174,7 +1174,7 @@ test "resuming a saved session with title and usage exits with no allocator leak
         .{ .dir = tmp.dir },
         &environ,
         null,
-        messages.sink(),
+        messages.deliveries(),
         ending.sink(),
     );
     defer child.stop();
@@ -1227,7 +1227,7 @@ test "serve resumes automatically when journal ends with a restart record" {
         .{ .dir = tmp.dir },
         &environ,
         null,
-        messages.sink(),
+        messages.deliveries(),
         ending.sink(),
     );
     defer child.stop();
@@ -1284,7 +1284,7 @@ test "adopted core answers requests and stop reaps its PID" {
     defer if (!claimed) killNow(&process, testing.io);
     const pid = process.id.?;
     ours_owned = false;
-    const child = try Child.adopt(testing.allocator, testing.io, ours, null, messages.sink(), ending.sink());
+    const child = try Child.adopt(testing.allocator, testing.io, ours, null, messages.deliveries(), ending.sink());
     var stopped = false;
     defer if (!stopped) child.stop();
     child.claim(0);
@@ -1324,7 +1324,7 @@ test "a core that writes its problems to a log file reports them when it ends" {
         .{ .dir = tmp.dir },
         &environ,
         log,
-        messages.sink(),
+        messages.deliveries(),
         ending.sink(),
     );
     defer child.stop();
@@ -1357,7 +1357,7 @@ test "built jig starts without key, reports notice and refuses prompts" {
         .{ .dir = tmp.dir },
         &environ,
         null,
-        messages.sink(),
+        messages.deliveries(),
         ending.sink(),
     );
     defer child.stop();
@@ -1452,7 +1452,7 @@ test "a child whose reader cannot start is stopped before start fails" {
             .inherit,
             null,
             null,
-            messages.sink(),
+            messages.deliveries(),
             ending.sink(),
         ),
     );
@@ -1493,7 +1493,7 @@ test "a new core goes on with the session file of an earlier core" {
             .{ .dir = tmp.dir },
             &environ,
             null,
-            messages.sink(),
+            messages.deliveries(),
             ending.sink(),
         );
         defer child.stop();
@@ -1622,7 +1622,7 @@ test "a core that restarts before the first prompt keeps the model that it start
             .{ .dir = tmp.dir },
             &environ,
             null,
-            messages.sink(),
+            messages.deliveries(),
             ending.sink(),
         );
         defer child.stop();
@@ -1798,7 +1798,7 @@ test "built jig runs the ui_attach hooks on the options of a UI" {
             .{ .dir = tmp.dir },
             &environ,
             null,
-            messages.sink(),
+            messages.deliveries(),
             ending.sink(),
         );
         defer child.stop();
@@ -1854,7 +1854,7 @@ test "the built jig pins the signed launcher without shims and replaces it on re
         .{ .dir = dir },
         &environ,
         null,
-        messages.sink(),
+        messages.deliveries(),
         ending.sink(),
     );
     defer child.stop();
@@ -1978,7 +1978,7 @@ test "built jig applies per-command shim rules, denies with reason and falls bac
         .{ .dir = tmp.dir },
         &environ,
         null,
-        messages.sink(),
+        messages.deliveries(),
         ending.sink(),
     );
     defer child.stop();
