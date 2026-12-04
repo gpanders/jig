@@ -558,16 +558,16 @@ const Item = struct {
             };
             count.calls += 1;
         }
-        const row_style = if (active)
-            self.theme.tool_running
+        const row_style, const name_style = if (active)
+            .{ self.theme.tool_running, self.theme.tool_running_name }
         else if (failed > 0)
-            self.theme.tool_failed
+            .{ self.theme.tool_failed, self.theme.tool_failed_name }
         else
-            self.theme.tool_done;
+            .{ self.theme.tool_done, self.theme.tool_done_name };
         var segments: std.ArrayList(vaxis.Segment) = .empty;
         for (counts.items, 0..) |count, index| {
             if (index > 0) try segments.append(arena, .{ .text = ", ", .style = row_style });
-            try segments.append(arena, .{ .text = count.name, .style = row_style });
+            try segments.append(arena, .{ .text = count.name, .style = name_style });
             if (count.calls > 1) try segments.append(arena, .{
                 .text = try arena.print(" \u{d7}{d}", .{count.calls}),
                 .style = row_style,
@@ -1184,8 +1184,9 @@ test "a closed group is one row that counts each tool in call order and the fail
         "  \u{2717} read \u{d7}3, edit \u{d7}2, bash \u{b7} 2 failed \u{25b8}",
         try rowOf(arena, row, 0),
     );
-    // Failed group uses tool_failed style.
-    try testing.expectEqual(default_theme.tool_failed, cellAt(row, 4, 0).?.style);
+    // Failed group uses tool_failed_name for tool names and tool_failed for counts.
+    try testing.expectEqual(default_theme.tool_failed_name, cellAt(row, 4, 0).?.style);
+    try testing.expectEqual(default_theme.tool_failed, cellAt(row, 9, 0).?.style);
     const failed = "  \u{2717} read \u{d7}3, edit \u{d7}2, bash \u{b7} ".len - 5;
     try testing.expectEqual(default_theme.role(.err).fg, cellAt(row, @intCast(failed), 0).?.style.fg);
     try testing.expectEqual(default_theme.decoration.fg, cellAt(row, 38, 0).?.style.fg);

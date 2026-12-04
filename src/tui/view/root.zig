@@ -1638,9 +1638,12 @@ test "the calls of an open group take one row each, dimming completed calls and 
     try testing.expectEqual(themes.default.done.fg, draw_state.fixture.style(4, 2).fg);
     try testing.expect(draw_state.fixture.style(4, 2).dim);
     try testing.expectEqual(themes.default.failed.fg, draw_state.fixture.style(4, 3).fg);
-    try testing.expectEqual(themes.default.tool_running, draw_state.fixture.style(6, 1));
-    try testing.expectEqual(themes.default.tool_done, draw_state.fixture.style(6, 2));
-    try testing.expectEqual(themes.default.tool_failed, draw_state.fixture.style(6, 3));
+    try testing.expectEqual(themes.default.tool_running_name, draw_state.fixture.style(6, 1));
+    try testing.expectEqual(themes.default.tool_running, draw_state.fixture.style(12, 1));
+    try testing.expectEqual(themes.default.tool_done_name, draw_state.fixture.style(6, 2));
+    try testing.expectEqual(themes.default.tool_done, draw_state.fixture.style(12, 2));
+    try testing.expectEqual(themes.default.tool_failed_name, draw_state.fixture.style(6, 3));
+    try testing.expectEqual(themes.default.tool_failed, draw_state.fixture.style(12, 3));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "    \u{2713} read  b.txt"));
     try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, try draw_state.fixture.row(2, arena), " "), "2 lines"));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(4, arena), "      \u{2502} boom"));

@@ -37,10 +37,13 @@ pub const Theme = struct {
     running: vaxis.Style,
     done: vaxis.Style,
     failed: vaxis.Style,
-    /// The row text of a tool call or group that runs, ended well, or failed.
+    /// The row text and tool name of a tool call or group that runs, ended well, or failed.
     tool_running: vaxis.Style,
+    tool_running_name: vaxis.Style,
     tool_done: vaxis.Style,
+    tool_done_name: vaxis.Style,
     tool_failed: vaxis.Style,
+    tool_failed_name: vaxis.Style,
     /// The mark of an event from outside the conversation.
     event: vaxis.Style,
     notice_error: vaxis.Style,
@@ -147,8 +150,11 @@ pub const default: Theme = .{
     .done = .{ .fg = color(2), .dim = true },
     .failed = .{ .fg = color(1) },
     .tool_running = .{},
+    .tool_running_name = .{ .bold = true },
     .tool_done = .{ .dim = true },
+    .tool_done_name = .{ .dim = true },
     .tool_failed = .{},
+    .tool_failed_name = .{ .bold = true },
     .event = .{ .fg = color(5) },
     .notice_error = .{ .fg = color(1) },
     .notice_warning = .{ .fg = color(3) },

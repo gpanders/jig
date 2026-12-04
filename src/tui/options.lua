@@ -86,8 +86,11 @@
 ---@field done jig.ui.TuiStyle?
 ---@field failed jig.ui.TuiStyle?
 ---@field tool_running jig.ui.TuiStyle?
+---@field tool_running_name jig.ui.TuiStyle?
 ---@field tool_done jig.ui.TuiStyle?
+---@field tool_done_name jig.ui.TuiStyle?
 ---@field tool_failed jig.ui.TuiStyle?
+---@field tool_failed_name jig.ui.TuiStyle?
 ---@field event jig.ui.TuiStyle?
 ---@field notice_error jig.ui.TuiStyle?
 ---@field notice_warning jig.ui.TuiStyle?

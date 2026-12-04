@@ -3002,17 +3002,17 @@ pub const Tui = struct {
                 });
             }
         }
-        const row_style = if (selected)
-            theme.selected
+        const row_style, const name_style = if (selected)
+            .{ theme.selected, theme.selected }
         else if (job.status == null)
-            theme.tool_running
+            .{ theme.tool_running, theme.tool_running_name }
         else if (jobStatusIsError(job.status.?, job.code))
-            theme.tool_failed
+            .{ theme.tool_failed, theme.tool_failed_name }
         else
-            theme.tool_done;
+            .{ theme.tool_done, theme.tool_done_name };
         try left.append(arena, .{
             .text = job.tool,
-            .resolved = row_style,
+            .resolved = name_style,
         });
         const first_line = std.mem.sliceTo(job.summary, '\n');
         if (first_line.len > 0 and !std.mem.eql(u8, first_line, job.tool)) {

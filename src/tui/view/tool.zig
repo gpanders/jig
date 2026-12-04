@@ -692,15 +692,15 @@ const Header = struct {
         const arena = ctx.arena;
         const tool = self.tool;
         const theme = self.theme;
-        const row_style = if (tool.state == .running or tool.job_running)
-            theme.tool_running
+        const row_style, const name_style = if (tool.state == .running or tool.job_running)
+            .{ theme.tool_running, theme.tool_running_name }
         else if (tool.state == .failed)
-            theme.tool_failed
+            .{ theme.tool_failed, theme.tool_failed_name }
         else
-            theme.tool_done;
+            .{ theme.tool_done, theme.tool_done_name };
         var segments: std.ArrayList(vaxis.Segment) = .empty;
         try segments.appendSlice(arena, &.{
-            .{ .text = tool.name, .style = row_style },
+            .{ .text = tool.name, .style = name_style },
             .{ .text = "  ", .style = row_style },
         });
         var used: usize = 0;
@@ -976,41 +976,54 @@ test "a collapsed call is one row: the mark of its state, the name, the call and
     const running = try TestTool.init(arena, .running, "sleep 9", &.{}, "", false);
     const running_surface = try running.draw(arena, 30);
     try testing.expectEqualStrings("  bash  sleep 9", try rowText(arena, running_surface, 0));
-    try testing.expectEqual(default_theme.tool_running, cellAt(running_surface, 2, 0).?.style);
+    try testing.expectEqual(default_theme.tool_running_name, cellAt(running_surface, 2, 0).?.style);
     try testing.expectEqual(default_theme.tool_running, cellAt(running_surface, 8, 0).?.style);
 
     const failed = try TestTool.init(arena, .failed, "false", &.{}, "boom", false);
     const failed_surface = try failed.draw(arena, 30);
-    try testing.expectEqual(default_theme.tool_failed, cellAt(failed_surface, 2, 0).?.style);
+    try testing.expectEqual(default_theme.tool_failed_name, cellAt(failed_surface, 2, 0).?.style);
     try testing.expectEqual(default_theme.tool_failed, cellAt(failed_surface, 8, 0).?.style);
 
     var bg = try TestTool.init(arena, .ok, "sleep 9", &.{}, "", false);
     bg.tool.job_running = true;
     const bg_surface = try bg.draw(arena, 30);
-    try testing.expectEqual(default_theme.tool_running, cellAt(bg_surface, 2, 0).?.style);
+    try testing.expectEqual(default_theme.tool_running_name, cellAt(bg_surface, 2, 0).?.style);
+    try testing.expectEqual(default_theme.tool_running, cellAt(bg_surface, 8, 0).?.style);
 
-    // Custom theme controls each tool state independently.
+    // Custom theme controls tool name and call summary independently per state.
     var custom_theme = themes.default;
+    const run_name_fg: vaxis.Color = .{ .rgb = .{ 0xec, 0xef, 0xf4 } };
     const run_fg: vaxis.Color = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } };
+    const done_name_fg: vaxis.Color = .{ .rgb = .{ 0x61, 0x6e, 0x88 } };
     const done_fg: vaxis.Color = .{ .rgb = .{ 0x4c, 0x56, 0x6a } };
+    const fail_name_fg: vaxis.Color = .{ .rgb = .{ 0xd0, 0x87, 0x70 } };
     const fail_fg: vaxis.Color = .{ .rgb = .{ 0xbf, 0x61, 0x6a } };
-    custom_theme.tool_running = .{ .fg = run_fg, .bold = true };
+    custom_theme.tool_running_name = .{ .fg = run_name_fg, .bold = true };
+    custom_theme.tool_running = .{ .fg = run_fg };
+    custom_theme.tool_done_name = .{ .fg = done_name_fg };
     custom_theme.tool_done = .{ .fg = done_fg };
+    custom_theme.tool_failed_name = .{ .fg = fail_name_fg, .bold = true };
     custom_theme.tool_failed = .{ .fg = fail_fg };
     const done_custom = try (try widget(arena, &done.tool, &custom_theme, 0, .{})).draw(
         context(arena).withConstraints(.{ .width = 30, .height = 0 }, .{ .width = 30, .height = null }),
     );
-    try testing.expectEqual(done_fg, cellAt(done_custom, 0, 0).?.style.fg);
+    try testing.expectEqual(done_name_fg, cellAt(done_custom, 0, 0).?.style.fg);
+    try testing.expect(!cellAt(done_custom, 0, 0).?.style.bold);
     try testing.expectEqual(done_fg, cellAt(done_custom, 6, 0).?.style.fg);
     const run_custom = try (try widget(arena, &running.tool, &custom_theme, 0, .{})).draw(
         context(arena).withConstraints(.{ .width = 30, .height = 0 }, .{ .width = 30, .height = null }),
     );
-    try testing.expectEqual(run_fg, cellAt(run_custom, 0, 0).?.style.fg);
+    try testing.expectEqual(run_name_fg, cellAt(run_custom, 0, 0).?.style.fg);
     try testing.expect(cellAt(run_custom, 0, 0).?.style.bold);
+    try testing.expectEqual(run_fg, cellAt(run_custom, 6, 0).?.style.fg);
+    try testing.expect(!cellAt(run_custom, 6, 0).?.style.bold);
     const fail_custom = try (try widget(arena, &failed.tool, &custom_theme, 0, .{})).draw(
         context(arena).withConstraints(.{ .width = 30, .height = 0 }, .{ .width = 30, .height = null }),
     );
-    try testing.expectEqual(fail_fg, cellAt(fail_custom, 0, 0).?.style.fg);
+    try testing.expectEqual(fail_name_fg, cellAt(fail_custom, 0, 0).?.style.fg);
+    try testing.expect(cellAt(fail_custom, 0, 0).?.style.bold);
+    try testing.expectEqual(fail_fg, cellAt(fail_custom, 6, 0).?.style.fg);
+    try testing.expect(!cellAt(fail_custom, 6, 0).?.style.bold);
 }
 
 test "a running call shows how long it has run, in place of the summary" {
