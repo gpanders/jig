@@ -3,6 +3,7 @@ import type { Agent, LiveState, LiveStatus, SessionEntry } from "../protocol.ts"
 
 const token = new URLSearchParams(location.search).get("token") ?? "";
 const COLLAPSED_KEY = "jig.web.collapsedProjects";
+const PINNED_KEY = "jig.web.pinnedProjects";
 const ARCHIVED_KEY = "jig.web.archivedSessions";
 const SORT_KEY = "jig.web.sidebarSort";
 
@@ -63,6 +64,7 @@ export const sidebar = $state({
   sortBy: initialSort.by,
   sortReverse: initialSort.reverse,
   collapsed: loadSet(COLLAPSED_KEY),
+  pinned: loadSet(PINNED_KEY),
   archived: loadSet(ARCHIVED_KEY),
   showArchived: false,
   expanded: new SvelteSet<string>(),
@@ -131,6 +133,13 @@ export function expandProject(project: string) {
   if (!project || !sidebar.collapsed.has(project)) return;
   sidebar.collapsed.delete(project);
   saveSet(COLLAPSED_KEY, sidebar.collapsed);
+}
+
+export function togglePinProject(project: string) {
+  if (!project) return;
+  if (sidebar.pinned.has(project)) sidebar.pinned.delete(project);
+  else sidebar.pinned.add(project);
+  saveSet(PINNED_KEY, sidebar.pinned);
 }
 
 export async function listSessions() {

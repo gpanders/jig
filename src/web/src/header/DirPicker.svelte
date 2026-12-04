@@ -33,6 +33,7 @@
       }
     }
     const labels = projectLabels(projects);
+    projects.sort((a, b) => Number(sidebar.pinned.has(b)) - Number(sidebar.pinned.has(a)));
     const items: Choice[] = projects.map((path) => ({
       label: labels.get(path) ?? path,
       path,

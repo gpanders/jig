@@ -16,6 +16,7 @@
     sidebar,
     sortChoices,
     sortLabels,
+    togglePinProject,
     toggleProject,
     toggleSortReverse,
     unarchiveSession,
@@ -54,6 +55,9 @@
   }
 
   function compareGroups(a: ProjectGroup, b: ProjectGroup): number {
+    const aPinned = sidebar.pinned.has(a.project);
+    const bPinned = sidebar.pinned.has(b.project);
+    if (aPinned !== bPinned) return aPinned ? -1 : 1;
     const dir = sidebar.sortReverse ? -1 : 1;
     if (sidebar.sortBy === "name") {
       const byLabel = a.label.localeCompare(b.label, undefined, { sensitivity: "base" });
@@ -305,6 +309,20 @@
             {/if}
           </button>
           {#if group.project}
+            {@const pinned = sidebar.pinned.has(group.project)}
+            <button
+              type="button"
+              class="icon-button project-pin"
+              class:pinned
+              title={pinned ? `Unpin ${group.label}` : `Pin ${group.label}`}
+              aria-label={pinned ? `Unpin ${group.label}` : `Pin ${group.label}`}
+              aria-pressed={pinned}
+              onclick={() => togglePinProject(group.project)}
+            >
+              <svg viewBox="0 0 24 24" fill={pinned ? "currentColor" : "none"} stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 17v5M9 4h6l-1 6 3 3v1H7v-1l3-3Z" />
+              </svg>
+            </button>
             <button
               type="button"
               class="icon-button project-add"
@@ -518,11 +536,13 @@
   }
   .project-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .project-count { color: var(--faint); font-size: var(--tiny); font-weight: 400; flex-shrink: 0; }
-  .project-add { opacity: 0; flex-shrink: 0; padding: 3px; }
-  .project-add svg { width: 14px; height: 14px; }
+  .project-pin, .project-add { opacity: 0; flex-shrink: 0; padding: 3px; }
+  .project-pin svg, .project-add svg { width: 14px; height: 14px; }
+  .project-pin.pinned { opacity: .65; }
+  .project-row:hover .project-pin, .project-row:focus-within .project-pin,
   .project-row:hover .project-add, .project-row:focus-within .project-add { opacity: 1; }
   @media (hover: none) {
-    .project-add { opacity: 1; }
+    .project-pin, .project-add { opacity: 1; }
   }
   .session-row { position: relative; display: flex; align-items: center; border-radius: 6px; }
   .session-row:hover { background: var(--hover); }
