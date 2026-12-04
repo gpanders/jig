@@ -980,6 +980,15 @@ const Connection = struct {
             error.Canceled => return,
             else => return self.fail(if (oauth_diag.len > 0) oauth_diag.message() else @errorName(err)),
         };
+        // The old session may belong to the old credentials.
+        self.clearSession();
+        var diagnostics: Diagnostics = .{};
+        var ignored: ?oauth.Challenge = null;
+        const scratch = probe_arena.allocator();
+        _ = self.initializeSession(scratch, null, &diagnostics, scratch, &ignored) catch |err| switch (err) {
+            error.Canceled => return,
+            else => return self.fail(if (diagnostics.len > 0) diagnostics.message() else @errorName(err)),
+        };
         self.enter(.ready);
         self.notify(.info, "MCP server {s} reconnected", .{self.name});
     }
@@ -1684,6 +1693,13 @@ const Connection = struct {
         defer self.session_lock.unlock(self.owner.io);
         const session = self.session orelse return null;
         return try arena.dupe(u8, session);
+    }
+
+    fn clearSession(self: *Connection) void {
+        self.session_lock.lockUncancelable(self.owner.io);
+        defer self.session_lock.unlock(self.owner.io);
+        if (self.session) |existing| self.owner.gpa.free(existing);
+        self.session = null;
     }
 
     /// Forgets the session if it is still `sent`.
@@ -2809,12 +2825,14 @@ test "MCP OAuth in-session login, silent 401 refresh, and disconnect re-auth not
     try testing.expect(std.mem.find(u8, failed_call.text, "MCP server work disconnected") != null);
     _ = try notices.waitForSubstring("MCP server work: token refresh failed", notice_count);
 
+    const relogin_len = fake.requests().len;
     const relogin = try notices.waitForSubstring("MCP server work requires login: ", notice_count);
     const url2 = relogin[std.mem.find(u8, relogin, "http://").?..];
     const redir2 = try extractQueryParam(arena, url2, "redirect_uri");
     const state2 = try extractQueryParam(arena, url2, "state");
     try hitCallbackUrl(try arena.print("{s}?code=ok&state={s}&iss={s}", .{ redir2, state2, fake.baseUrl() }));
     _ = try notices.waitForSubstring("MCP server work reconnected", notice_count);
+    try testing.expect(std.mem.find(u8, fake.requests()[relogin_len..], "initialize - -\n") != null);
 
     const after_relogin = listed[0].execute(listed[0], ctx, arena, "{\"q\":\"birds\"}");
     try testing.expect(!after_relogin.is_error);
