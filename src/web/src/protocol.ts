@@ -99,6 +99,12 @@ export type LiveState = "working" | "idle" | "blocked" | "error";
 
 export interface LiveStatus { state: LiveState; activity: string | null }
 
+export interface Code { language: string; lines: Array<CodeLine> }
+
+export interface CodeLine { number?: number | null; text?: string; change?: CodeLineChange | null }
+
+export type CodeLineChange = "added" | "removed";
+
 export interface Notifications {
   replay_start: ReplayStart;
   replay_end: ReplayEnd;

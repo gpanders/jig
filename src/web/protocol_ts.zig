@@ -44,7 +44,8 @@ const renamed = .{
     .{ Cores.Live.State, "LiveState" },
 };
 
-const proxied = fields(&.{ Cores.SessionJson, Cores.Live }, &.{});
+/// What `jig web` itself serves, and what the wire carries inside a `Bundle`.
+const proxied = fields(&.{ Cores.SessionJson, Cores.Live, content.Code }, &.{});
 
 pub fn write(w: *Writer) Writer.Error!void {
     try w.writeAll(header);
