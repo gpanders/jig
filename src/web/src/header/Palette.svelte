@@ -2,7 +2,7 @@
   import { tick } from "svelte";
   import { openSession, reloadAll, showSidebar, view } from "../connection.ts";
   import { request } from "../rpc.ts";
-  import { sessionWhen, sidebar } from "../sidebar/store.svelte.ts";
+  import { projectLabels, sessionProject, sessionWhen, sidebar } from "../sidebar/store.svelte.ts";
   import { app, levels, viewed } from "../state.svelte.ts";
   import { transcript } from "../transcript/model.svelte.ts";
 
@@ -25,12 +25,16 @@
 
   const shown = $derived.by(() => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-    return source().filter((command) => words.every((word) => command.label.toLowerCase().includes(word)));
+    return source().filter((command) => {
+      const haystack = `${command.label} ${command.hint ?? ""}`.toLowerCase();
+      return words.every((word) => haystack.includes(word));
+    });
   });
 
   $effect(() => {
     if (!app.paletteOpen) return dialog.close();
     app.settingsOpen = false;
+    app.dirPickerOpen = false;
     dialog.showModal();
     showList(commands, "Type a command");
   });
@@ -50,15 +54,21 @@
       add(action.label, () => request("run_action", { agent: viewed(), name: action.name }), action.description);
     }
     add("New session", () => openSession("new"));
+    add("New session in directory…", () => (app.dirPickerOpen = true));
     if (app.session) add("Rename session", () => (app.renaming = true));
     if (app.viewing) add("Show the main agent", () => view(null));
     const others = sidebar.list.filter((entry) => entry.id !== app.session?.id);
     if (others.length > 0) {
-      pick("Open session", "Open a session", () => others.map((entry) => ({
-        label: entry.title || entry.preview || "Untitled",
-        hint: sessionWhen(entry.mtime_ms),
-        run: () => openSession(entry.id),
-      })));
+      const labels = projectLabels(others.map(sessionProject));
+      pick("Open session", "Open a session", () => others.map((entry) => {
+        const project = labels.get(sessionProject(entry)) ?? "";
+        const when = sessionWhen(entry.mtime_ms);
+        return {
+          label: entry.title || entry.preview || "Untitled",
+          hint: project ? `${project} · ${when}` : when,
+          run: () => openSession(entry.id),
+        };
+      }));
     }
     if (app.models.length > 1) {
       pick("Switch model", "Choose a model", () => app.models.map((choice) => ({

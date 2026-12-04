@@ -3,7 +3,7 @@ import { clearDialogs, closeDialog, onReply, openDialog } from "./dialog/store.s
 import type { Attached, Requests, Status } from "./protocol.ts";
 import { ATTACH_ID, clearPending, expectAttach, failPending, onRequestError, request, setClient, settle } from "./rpc.ts";
 import type { Notification, Response } from "./rpc.ts";
-import { listSessions, narrow, rootId, sidebar } from "./sidebar/store.svelte.ts";
+import { expandProject, listSessions, narrow, rootId, sessionProject, sidebar } from "./sidebar/store.svelte.ts";
 import { app, defaults, isViewed, readOptions, token, viewed, viewedAgent } from "./state.svelte.ts";
 import * as transcript from "./transcript/model.svelte.ts";
 
@@ -165,7 +165,10 @@ function applyAttach(result: Attached | undefined) {
   app.usage = result.usage;
   for (const dialog of result.dialogs) openDialog(dialog);
   refreshView();
-  listSessions();
+  listSessions().then(() => {
+    const cur = sidebar.list.find((entry) => entry.id === result.session.id);
+    if (cur) expandProject(sessionProject(cur));
+  });
   if (app.viewing) {
     request("unsubscribe", result.session.id);
     subscribe();
@@ -180,11 +183,15 @@ export function sessionInHash() {
   }
 }
 
-/** Opens the session `id`, a new one for "new", or the latest one for "". */
-export async function openSession(id: string) {
+/** Opens the session `id`, a new one for "new" (in `cwd` or the active session's directory), or the latest one for "". */
+export async function openSession(id: string, cwd?: string) {
+  const targetCwd = id === "new" ? (cwd ?? app.session?.cwd ?? "") : "";
+  const body: Record<string, string> = {};
+  if (id) body.session = id;
+  if (targetCwd) body.cwd = targetCwd;
   const response = await fetch(`/open?token=${encodeURIComponent(token)}`, {
     method: "POST",
-    body: JSON.stringify(id ? { session: id } : {}),
+    body: JSON.stringify(body),
   }).catch(() => null);
   if (!response?.ok) {
     const reason = response ? (await response.text()).trim() : "the proxy is not reachable";
@@ -195,7 +202,6 @@ export async function openSession(id: string) {
   }
   const opened: string | null = (await response.json()).session;
   if (!opened) {
-    sidebar.all = true;
     showSidebar(true);
     setLine("Select a session");
     return;

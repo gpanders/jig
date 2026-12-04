@@ -4,6 +4,7 @@
   import Sidebar from "./sidebar/Sidebar.svelte";
   import { openSession, showSidebar, start, view } from "./connection.ts";
   import Footer from "./footer/Footer.svelte";
+  import DirPicker from "./header/DirPicker.svelte";
   import Header from "./header/Header.svelte";
   import Palette from "./header/Palette.svelte";
   import Settings from "./header/Settings.svelte";
@@ -18,6 +19,7 @@
 
   connectSidebar({
     open: openSession,
+    openDirPicker: () => (app.dirPickerOpen = true),
     view,
     show: showSidebar,
     resize(width, done) {
@@ -59,6 +61,7 @@
   <Header />
   <Settings />
   <Palette />
+  <DirPicker />
   <Transcript />
   <Footer />
 </div>

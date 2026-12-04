@@ -1,13 +1,27 @@
-import type { Agent, LiveStatus, SessionEntry } from "../protocol.ts";
+import { SvelteSet } from "svelte/reactivity";
+import type { Agent, LiveState, LiveStatus, SessionEntry } from "../protocol.ts";
 
 const token = new URLSearchParams(location.search).get("token") ?? "";
+const COLLAPSED_KEY = "jig.web.collapsedProjects";
 
 export const narrow = matchMedia("(max-width: 760px)");
 
+function loadCollapsed(): SvelteSet<string> {
+  try {
+    const saved = JSON.parse(localStorage.getItem(COLLAPSED_KEY) ?? "[]");
+    if (Array.isArray(saved)) return new SvelteSet(saved.filter((item): item is string => typeof item === "string"));
+  } catch {}
+  return new SvelteSet<string>();
+}
+
+function saveCollapsed() {
+  try {
+    localStorage.setItem(COLLAPSED_KEY, JSON.stringify([...sidebar.collapsed]));
+  } catch {}
+}
+
 export const sidebar = $state({
   open: false,
-  /** Lists the sessions of every directory, not only the current one. */
-  all: false,
   list: [] as SessionEntry[],
   live: {} as Record<string, LiveStatus>,
   cwd: "",
@@ -15,10 +29,14 @@ export const sidebar = $state({
   viewing: null as string | null,
   agents: [] as Agent[],
   agentsOpen: true,
+  filter: "",
+  collapsed: loadCollapsed(),
+  expanded: new SvelteSet<string>(),
 });
 
 export interface SidebarActions {
-  open(id: string): void;
+  open(id: string, cwd?: string): void;
+  openDirPicker(): void;
   view(id: string | null): void;
   show(on: boolean): void;
   resize(width: number, done: boolean): void;
@@ -36,12 +54,32 @@ export function act(): SidebarActions {
   return actions;
 }
 
+export function toggleProject(project: string) {
+  if (sidebar.collapsed.has(project)) sidebar.collapsed.delete(project);
+  else sidebar.collapsed.add(project);
+  saveCollapsed();
+}
+
+export function expandProject(project: string) {
+  if (!project || !sidebar.collapsed.has(project)) return;
+  sidebar.collapsed.delete(project);
+  saveCollapsed();
+}
+
 export async function listSessions() {
   if (!sidebar.open) return;
-  const params = new URLSearchParams({ token, all: sidebar.all ? "1" : "0", cwd: sidebar.cwd });
+  const params = new URLSearchParams({ token, all: "1" });
   const response = await fetch(`/sessions?${params}`).catch(() => null);
   if (!response?.ok) return;
   sidebar.list = await response.json();
+}
+
+export async function listDirs(path: string): Promise<string[]> {
+  const params = new URLSearchParams({ token, path });
+  const response = await fetch(`/dirs?${params}`).catch(() => null);
+  if (!response?.ok) return [];
+  const data = await response.json().catch(() => null);
+  return Array.isArray(data) ? data.filter((item): item is string => typeof item === "string") : [];
 }
 
 let polling = false;
@@ -77,16 +115,87 @@ export function sessionWhen(ms: number) {
   return date.toLocaleDateString(undefined, options);
 }
 
-export function sessionGroup(ms: number) {
-  const day = new Date(ms).toDateString();
-  const today = new Date();
-  if (day === today.toDateString()) return "Today";
-  today.setDate(today.getDate() - 1);
-  if (day === today.toDateString()) return "Yesterday";
-  return "Earlier";
-}
-
 /** The session ID of an agent's ID, for the main agent of a session. */
 export function rootId(id: string) {
   return id.endsWith("/0") ? id.slice(0, -2) : id;
+}
+
+export function sessionProject(entry: SessionEntry): string {
+  return entry.project || entry.cwd || "";
+}
+
+/** Maps each distinct project path to the shortest unique trailing path label. */
+export function projectLabels(projects: Iterable<string>): Map<string, string> {
+  const unique = [...new Set(projects)];
+  const parts = new Map<string, string[]>();
+  const depth = new Map<string, number>();
+  for (const path of unique) {
+    const segs = path.split("/").filter(Boolean);
+    parts.set(path, segs);
+    depth.set(path, 1);
+  }
+  const labelOf = (path: string) => {
+    const segs = parts.get(path) ?? [];
+    if (segs.length === 0) return path || "Other";
+    const take = Math.min(depth.get(path) ?? 1, segs.length);
+    return segs.slice(segs.length - take).join("/");
+  };
+
+  for (let pass = 0; pass < 16; pass++) {
+    const buckets = new Map<string, string[]>();
+    for (const path of unique) {
+      const key = labelOf(path);
+      buckets.set(key, [...(buckets.get(key) ?? []), path]);
+    }
+    let changed = false;
+    for (const group of buckets.values()) {
+      if (group.length <= 1) continue;
+      for (const path of group) {
+        const cur = depth.get(path) ?? 1;
+        const max = (parts.get(path) ?? []).length;
+        if (cur < max) {
+          depth.set(path, cur + 1);
+          changed = true;
+        }
+      }
+    }
+    if (!changed) break;
+  }
+
+  const labels = new Map<string, string>();
+  for (const path of unique) labels.set(path, labelOf(path));
+  return labels;
+}
+
+/** Short label for a session's workspace or subdirectory when it differs from its project root. */
+export function workspaceLabel(cwd: string, project: string): string {
+  if (!cwd || !project || cwd === project) return "";
+  const prefix = project.endsWith("/") ? project : `${project}/`;
+  if (cwd.startsWith(prefix)) return cwd.slice(prefix.length);
+  const slash = cwd.lastIndexOf("/");
+  return slash >= 0 && slash < cwd.length - 1 ? cwd.slice(slash + 1) : cwd;
+}
+
+const LIVE_PRIORITY: Record<LiveState, number> = {
+  blocked: 4,
+  working: 3,
+  error: 2,
+  idle: 1,
+};
+
+export function entryLive(entry: SessionEntry, liveMap = sidebar.live): LiveStatus | null {
+  return liveMap[entry.id] ?? (entry.live ? { state: entry.live, activity: entry.activity } : null);
+}
+
+export function groupLiveState(entries: SessionEntry[], liveMap = sidebar.live): LiveState | null {
+  let best: LiveState | null = null;
+  let bestScore = 0;
+  for (const entry of entries) {
+    const st = entryLive(entry, liveMap)?.state ?? null;
+    if (st && LIVE_PRIORITY[st] > bestScore) {
+      best = st;
+      bestScore = LIVE_PRIORITY[st];
+    }
+  }
+  return best;
 }

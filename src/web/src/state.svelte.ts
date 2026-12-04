@@ -91,6 +91,7 @@ export const app = $state({
   look: loadLook(),
   settingsOpen: false,
   paletteOpen: false,
+  dirPickerOpen: false,
   renaming: false,
 });
 

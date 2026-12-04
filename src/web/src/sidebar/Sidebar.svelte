@@ -1,13 +1,34 @@
 <script lang="ts">
-  import type { Agent, LiveStatus, SessionEntry } from "../protocol.ts";
-  import { act, listSessions, narrow, rootId, sessionGroup, sessionWhen, sidebar } from "./store.svelte.ts";
+  import type { Agent, LiveState, SessionEntry } from "../protocol.ts";
+  import {
+    act,
+    entryLive,
+    groupLiveState,
+    narrow,
+    projectLabels,
+    rootId,
+    sessionProject,
+    sessionWhen,
+    sidebar,
+    toggleProject,
+    workspaceLabel,
+  } from "./store.svelte.ts";
 
-  const titles: Record<string, string> = {
+  const MAX_PER_PROJECT = 5;
+
+  const titles: Record<LiveState, string> = {
     working: "Working",
     idle: "Idle",
     blocked: "Waiting for you",
     error: "The last run failed",
   };
+
+  interface ProjectGroup {
+    project: string;
+    label: string;
+    entries: SessionEntry[];
+    liveState: LiveState | null;
+  }
 
   const nested = $derived(sidebar.agents.some((agent) => agent.parent));
 
@@ -30,8 +51,45 @@
     return rows;
   });
 
-  function live(entry: SessionEntry): LiveStatus | null {
-    return sidebar.live[entry.id] ?? (entry.live ? { state: entry.live, activity: entry.activity } : null);
+  const filterWords = $derived(sidebar.filter.trim().toLowerCase().split(/\s+/).filter(Boolean));
+
+  const groups = $derived.by((): ProjectGroup[] => {
+    const byProject = new Map<string, SessionEntry[]>();
+    for (const entry of sidebar.list) {
+      const project = sessionProject(entry);
+      byProject.set(project, [...(byProject.get(project) ?? []), entry]);
+    }
+    const labels = projectLabels(byProject.keys());
+    const result: ProjectGroup[] = [];
+    for (const [project, entries] of byProject) {
+      const label = labels.get(project) ?? (project || "Other");
+      const matched = filterWords.length === 0
+        ? entries
+        : entries.filter((entry) => {
+            const haystack = `${label} ${project} ${entry.cwd} ${entry.title} ${entry.preview}`.toLowerCase();
+            return filterWords.every((word) => haystack.includes(word));
+          });
+      if (matched.length === 0) continue;
+      result.push({
+        project,
+        label,
+        entries: matched,
+        liveState: groupLiveState(matched, sidebar.live),
+      });
+    }
+    return result;
+  });
+
+  function visibleEntries(group: ProjectGroup): { shown: SessionEntry[]; hidden: number } {
+    if (filterWords.length > 0 || sidebar.expanded.has(group.project) || group.entries.length <= MAX_PER_PROJECT) {
+      return { shown: group.entries, hidden: 0 };
+    }
+    const shown = group.entries.slice(0, MAX_PER_PROJECT);
+    if (!shown.some((entry) => entry.id === sidebar.current)) {
+      const active = group.entries.find((entry) => entry.id === sidebar.current);
+      if (active) shown.push(active);
+    }
+    return { shown, hidden: group.entries.length - shown.length };
   }
 
   function picked() {
@@ -45,6 +103,11 @@
     }
     if (entry.id === sidebar.current) act().view(null);
     else act().open(entry.id);
+    picked();
+  }
+
+  function newIn(cwd?: string) {
+    act().open("new", cwd);
     picked();
   }
 
@@ -87,14 +150,25 @@
     <span>jig</span><span class="grow"></span>
     <button
       class="icon-button"
-      title="New session"
+      title={sidebar.cwd ? `New session in ${sidebar.cwd}` : "New session"}
       aria-label="New session"
+      onclick={() => (sidebar.cwd ? newIn(sidebar.cwd) : act().openDirPicker())}
+    >
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5v14M5 12h14" /></svg>
+    </button>
+    <button
+      class="icon-button"
+      title="New session in directory…"
+      aria-label="New session in directory"
       onclick={() => {
-        act().open("new");
+        act().openDirPicker();
         picked();
       }}
     >
-      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M12 5v14M5 12h14" /></svg>
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
+        <path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z" />
+        <path d="M12 10v6M9 13h6" />
+      </svg>
     </button>
     <button class="icon-button" title="Hide sessions" aria-label="Hide sessions" onclick={() => act().show(false)}>
       <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
@@ -102,62 +176,121 @@
       >
     </button>
   </div>
-  <div class="cwd">{sidebar.cwd}</div>
-  <label class="all"><input type="checkbox" bind:checked={sidebar.all} onchange={listSessions} /> All directories</label>
+  <div class="filter">
+    <input
+      type="search"
+      bind:value={sidebar.filter}
+      placeholder="Filter projects or sessions"
+      aria-label="Filter projects or sessions"
+      autocomplete="off"
+      spellcheck="false"
+    />
+  </div>
   <nav>
-    {#each sidebar.list as entry, index (entry.id)}
-      {@const group = sessionGroup(entry.mtime_ms)}
-      {@const current = entry.id === sidebar.current}
-      {@const status = live(entry)}
-      {#if index === 0 || group !== sessionGroup(sidebar.list[index - 1].mtime_ms)}
-        <div class="session-group">{group}</div>
-      {/if}
-      <button
-        type="button"
-        class="session"
-        class:current={current && !sidebar.viewing}
-        title={entry.older_core ? `${entry.id} (held by an older jig)` : entry.id}
-        onclick={() => choose(entry)}
-      >
-        <span class="live {status?.state ?? 'none'}" title={status ? titles[status.state] : undefined}></span>
-        <span class="text">
-          <span class="name" class:untitled={!entry.title && !entry.preview}>{entry.title || entry.preview || "Untitled"}</span>
-          {#if status?.activity}
-            <span class="activity" class:error={status.state === "error"}>{status.activity}</span>
-          {/if}
-          {#if sidebar.all && entry.cwd}<span class="where">{entry.cwd}</span>{/if}
-        </span>
-        {#if current && nested}
-          <span
-            class="twisty"
-            class:open={sidebar.agentsOpen}
-            role="button"
-            tabindex="0"
-            title={sidebar.agentsOpen ? "Hide child agents" : "Show child agents"}
-            onclick={toggleAgents}
-            onkeydown={(event) => (event.key === "Enter" || event.key === " ") && toggleAgents(event)}>›</span
-          >
-        {/if}
-        <span class="when">{sessionWhen(entry.mtime_ms)}</span>
-      </button>
-      {#if current && nested && sidebar.agentsOpen}
-        {#each agentRows as row (row.agent.id)}
+    {#each groups as group (group.project)}
+      {@const collapsed = filterWords.length === 0 && sidebar.collapsed.has(group.project)}
+      {@const page = visibleEntries(group)}
+      <div class="project">
+        <div class="project-row">
           <button
             type="button"
-            class="session agent"
-            class:current={row.agent.id === sidebar.viewing}
-            style:padding-left="{8 + 16 * row.depth}px"
-            title={row.agent.id}
-            onclick={() => {
-              act().view(row.agent.id);
-              picked();
-            }}
+            class="project-header"
+            aria-expanded={!collapsed}
+            title={group.project || "Other"}
+            onclick={() => toggleProject(group.project)}
           >
-            <span class="live" title="Running"></span>
-            <span class="text"><span class="name">{row.agent.title || row.agent.name}</span></span>
+            <span class="twisty" class:open={!collapsed}>›</span>
+            {#if collapsed && group.liveState}
+              <span class="live {group.liveState}" title={titles[group.liveState]}></span>
+            {/if}
+            <span class="project-name">{group.label}</span>
+            {#if collapsed}
+              <span class="project-count">{group.entries.length}</span>
+            {/if}
           </button>
-        {/each}
-      {/if}
+          {#if group.project}
+            <button
+              type="button"
+              class="icon-button project-add"
+              title="New session in {group.label}"
+              aria-label="New session in {group.label}"
+              onclick={() => newIn(group.project)}
+            >
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+                ><path d="M12 5v14M5 12h14" /></svg
+              >
+            </button>
+          {/if}
+        </div>
+        {#if !collapsed}
+          {#each page.shown as entry (entry.id)}
+            {@const current = entry.id === sidebar.current}
+            {@const status = entryLive(entry, sidebar.live)}
+            {@const ws = workspaceLabel(entry.cwd, group.project)}
+            <button
+              type="button"
+              class="session"
+              class:current={current && !sidebar.viewing}
+              title={entry.older_core ? `${entry.id} (held by an older jig)` : entry.cwd || entry.id}
+              onclick={() => choose(entry)}
+            >
+              <span class="live {status?.state ?? 'none'}" title={status ? titles[status.state] : undefined}></span>
+              <span class="text">
+                <span class="name" class:untitled={!entry.title && !entry.preview}
+                  >{entry.title || entry.preview || "Untitled"}</span
+                >
+                {#if status?.activity}
+                  <span class="activity" class:error={status.state === "error"}>{status.activity}</span>
+                {/if}
+                {#if ws}
+                  <span class="where" title={entry.cwd}>{ws}</span>
+                {/if}
+              </span>
+              {#if current && nested}
+                <span
+                  class="twisty"
+                  class:open={sidebar.agentsOpen}
+                  role="button"
+                  tabindex="0"
+                  title={sidebar.agentsOpen ? "Hide child agents" : "Show child agents"}
+                  onclick={toggleAgents}
+                  onkeydown={(event) => (event.key === "Enter" || event.key === " ") && toggleAgents(event)}>›</span
+                >
+              {/if}
+              <span class="when">{sessionWhen(entry.mtime_ms)}</span>
+            </button>
+            {#if current && nested && sidebar.agentsOpen}
+              {#each agentRows as row (row.agent.id)}
+                <button
+                  type="button"
+                  class="session agent"
+                  class:current={row.agent.id === sidebar.viewing}
+                  style:padding-left="{8 + 16 * row.depth}px"
+                  title={row.agent.id}
+                  onclick={() => {
+                    act().view(row.agent.id);
+                    picked();
+                  }}
+                >
+                  <span class="live" title="Running"></span>
+                  <span class="text"><span class="name">{row.agent.title || row.agent.name}</span></span>
+                </button>
+              {/each}
+            {/if}
+          {/each}
+          {#if page.hidden > 0}
+            <button
+              type="button"
+              class="more"
+              onclick={() => sidebar.expanded.add(group.project)}
+            >
+              Show {page.hidden} more
+            </button>
+          {/if}
+        {/if}
+      </div>
+    {:else}
+      <div class="empty">{filterWords.length > 0 ? "No matching sessions" : "No sessions yet"}</div>
     {/each}
   </nav>
   <div
@@ -183,12 +316,28 @@
   .edge { position: absolute; z-index: 1; top: 0; bottom: 0; right: -3px; width: 6px; cursor: col-resize; touch-action: none; }
   .edge:hover, .edge.dragging { background: var(--accent); opacity: .4; }
   :global(body.resizing) { cursor: col-resize; user-select: none; }
-  .brand { display: flex; align-items: center; padding: 10px 10px 4px 16px; font-weight: 600; }
+  .brand { display: flex; align-items: center; gap: 2px; padding: 10px 10px 6px 16px; font-weight: 600; }
   .grow { flex: 1; }
-  .cwd { padding: 0 16px 8px; color: var(--muted); font: var(--tiny)/1.4 var(--mono); overflow-wrap: anywhere; }
-  .all { display: flex; align-items: center; gap: 6px; padding: 0 16px 6px; color: var(--muted); font-size: var(--smaller); }
+  .filter { padding: 0 10px 8px; }
+  .filter input {
+    width: 100%; font-size: var(--smaller); padding: 4px 8px;
+    background: var(--bg); border: 1px solid var(--line); border-radius: 6px;
+  }
   nav { flex: 1; overflow-y: auto; padding: 0 8px 12px; }
-  .session-group { color: var(--muted); font-size: var(--tiny); padding: 12px 8px 4px; }
+  .project + .project { margin-top: 6px; }
+  .project-row { display: flex; align-items: center; gap: 2px; }
+  .project-header {
+    display: flex; align-items: center; gap: 5px; flex: 1; min-width: 0; text-align: left;
+    border: 0; border-radius: 6px; padding: 4px 6px; color: var(--muted); font-size: var(--smaller); font-weight: 600;
+  }
+  .project-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .project-count { color: var(--faint); font-size: var(--tiny); font-weight: 400; flex-shrink: 0; }
+  .project-add { opacity: 0; flex-shrink: 0; padding: 3px; }
+  .project-add svg { width: 14px; height: 14px; }
+  .project-row:hover .project-add, .project-row:focus-within .project-add { opacity: 1; }
+  @media (hover: none) {
+    .project-add { opacity: 1; }
+  }
   .session {
     display: flex; align-items: center; gap: 7px; width: 100%; text-align: left;
     border: 0; border-radius: 6px; padding: 5px 8px;
@@ -204,11 +353,16 @@
   .name.untitled { color: var(--muted); }
   .activity { color: var(--muted); font-size: var(--tiny); }
   .activity.error { color: var(--error); }
-  .where { color: var(--faint); font-size: var(--tiny); }
+  .where { color: var(--faint); font: var(--tiny)/1.3 var(--mono); }
   .when { color: var(--muted); font-size: var(--tiny); flex-shrink: 0; }
   .twisty { width: 14px; flex-shrink: 0; color: var(--muted); text-align: center; transition: transform .1s; }
   .twisty.open { transform: rotate(90deg); }
   .session.agent { color: var(--muted); }
   .session.agent.current { color: var(--fg); }
   .session.agent .live:not(.working, .blocked, .error) { background: var(--faint); }
+  .more {
+    display: block; width: 100%; text-align: left; border: 0; border-radius: 6px;
+    padding: 4px 8px 4px 22px; color: var(--muted); font-size: var(--tiny);
+  }
+  .empty { padding: 12px 8px; color: var(--muted); font-size: var(--smaller); }
 </style>
