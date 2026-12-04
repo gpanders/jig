@@ -28,11 +28,16 @@ const web_bootstrap_attach =
     "\"application/x-yaml\",\"application/toml\",\"application/xml\",\"application/sql\",\"image/*\"]}}";
 
 const EmbeddedAsset = struct {
+    gzip: []const u8,
+    content_type: []const u8,
+    etag: []const u8,
+    gzip_etag: []const u8,
+    cache_control: []const u8,
+};
+
+const DiskAsset = struct {
     content: []const u8,
     content_type: []const u8,
-    etag: []const u8 = "",
-    gzip_etag: []const u8 = "",
-    cache_control: []const u8 = "no-store",
 };
 
 fn comptimeEtag(comptime data: []const u8, comptime suffix: []const u8) []const u8 {
@@ -44,15 +49,15 @@ fn comptimeEtag(comptime data: []const u8, comptime suffix: []const u8) []const 
 }
 
 fn embeddedAsset(
-    comptime content: []const u8,
+    comptime gzip: []const u8,
     comptime content_type: []const u8,
     comptime cache_control: []const u8,
 ) EmbeddedAsset {
     return .{
-        .content = content,
+        .gzip = gzip,
         .content_type = content_type,
-        .etag = comptimeEtag(content, ""),
-        .gzip_etag = comptimeEtag(content, "-gz"),
+        .etag = comptimeEtag(gzip, ""),
+        .gzip_etag = comptimeEtag(gzip, "-gz"),
         .cache_control = cache_control,
     };
 }
@@ -60,19 +65,26 @@ fn embeddedAsset(
 const vendor_cache = "public, max-age=86400";
 
 const embedded_assets = std.StaticStringMap(EmbeddedAsset).initComptime(.{
-    .{ "/", embeddedAsset(@embedFile("web-ui/index.html"), "text/html; charset=utf-8", "private, no-cache") },
-    .{ "/app.js", embeddedAsset(@embedFile("web-ui/app.js"), "text/javascript; charset=utf-8", "private, no-cache") },
+    .{ "/", embeddedAsset(@embedFile("web-ui/index.html.gz"), "text/html; charset=utf-8", "private, no-cache") },
+    .{
+        "/app.js",
+        embeddedAsset(@embedFile("web-ui/app.js.gz"), "text/javascript; charset=utf-8", "private, no-cache"),
+    },
     .{
         "/vendor/highlight.min.js",
-        embeddedAsset(@embedFile("web-ui/vendor/highlight.min.js"), "text/javascript; charset=utf-8", vendor_cache),
+        embeddedAsset(@embedFile("web-ui/vendor/highlight.min.js.gz"), "text/javascript; charset=utf-8", vendor_cache),
     },
     .{
         "/vendor/zig.min.js",
-        embeddedAsset(@embedFile("web-ui/vendor/zig.min.js"), "text/javascript; charset=utf-8", vendor_cache),
+        embeddedAsset(@embedFile("web-ui/vendor/zig.min.js.gz"), "text/javascript; charset=utf-8", vendor_cache),
     },
     .{
         "/vendor/markdown-it.min.js",
-        embeddedAsset(@embedFile("web-ui/vendor/markdown-it.min.js"), "text/javascript; charset=utf-8", vendor_cache),
+        embeddedAsset(
+            @embedFile("web-ui/vendor/markdown-it.min.js.gz"),
+            "text/javascript; charset=utf-8",
+            vendor_cache,
+        ),
     },
 });
 
@@ -982,17 +994,15 @@ fn etagMatches(req: *const http.Server.Request, etag: []const u8) bool {
     return false;
 }
 
-fn gzipBytes(arena: Allocator, data: []const u8) ![]u8 {
-    var out = try Io.Writer.Allocating.initCapacity(arena, @max(data.len / 2, 64));
-    const buf = try arena.alloc(u8, std.compress.flate.max_window_len);
-    var comp = try std.compress.flate.Compress.init(&out.writer, buf, .gzip, .fastest);
-    try comp.writer.writeAll(data);
-    try comp.finish();
-    return out.written();
+fn gunzip(arena: Allocator, compressed: []const u8) ![]u8 {
+    var src: Io.Reader = .fixed(compressed);
+    const window = try arena.alloc(u8, std.compress.flate.max_window_len);
+    var decompress: std.compress.flate.Decompress = .init(&src, .gzip, window);
+    return decompress.reader.allocRemaining(arena, .unlimited);
 }
 
 fn respondAsset(arena: Allocator, req: *http.Server.Request, asset: *const EmbeddedAsset) void {
-    const use_gzip = acceptsGzip(req) and asset.gzip_etag.len > 0;
+    const use_gzip = acceptsGzip(req);
     const active_etag = if (use_gzip) asset.gzip_etag else asset.etag;
     if (etagMatches(req, active_etag)) {
         const headers = [_]http.Header{
@@ -1003,26 +1013,18 @@ fn respondAsset(arena: Allocator, req: *http.Server.Request, asset: *const Embed
         req.respond("", .{ .status = .not_modified, .extra_headers = &headers }) catch {}; // ziglint-ignore: Z026
         return;
     }
-    if (use_gzip) {
-        if (gzipBytes(arena, asset.content)) |compressed| {
-            const headers = [_]http.Header{
-                .{ .name = "content-type", .value = asset.content_type },
-                .{ .name = "content-encoding", .value = "gzip" },
-                .{ .name = "cache-control", .value = asset.cache_control },
-                .{ .name = "etag", .value = active_etag },
-                .{ .name = "vary", .value = "Accept-Encoding" },
-            };
-            req.respond(compressed, .{ .status = .ok, .extra_headers = &headers }) catch {}; // ziglint-ignore: Z026
-            return;
-        } else |_| {}
-    }
+    const body = if (use_gzip) asset.gzip else gunzip(arena, asset.gzip) catch {
+        return respondText(req, .internal_server_error, "failed to decompress asset\n");
+    };
     const headers = [_]http.Header{
         .{ .name = "content-type", .value = asset.content_type },
         .{ .name = "cache-control", .value = asset.cache_control },
-        .{ .name = "etag", .value = asset.etag },
+        .{ .name = "etag", .value = active_etag },
         .{ .name = "vary", .value = "Accept-Encoding" },
+        .{ .name = "content-encoding", .value = "gzip" },
     };
-    req.respond(asset.content, .{ .status = .ok, .extra_headers = &headers }) catch {}; // ziglint-ignore: Z026
+    const header_count: usize = if (use_gzip) headers.len else headers.len - 1;
+    req.respond(body, .{ .status = .ok, .extra_headers = headers[0..header_count] }) catch {}; // ziglint-ignore: Z026
 }
 
 fn respondBytes(req: *http.Server.Request, status: http.Status, body: []const u8, content_type: []const u8) void {
@@ -1071,7 +1073,7 @@ fn compactJson(arena: Allocator, raw: []const u8) ![]const u8 {
     return out.written();
 }
 
-fn serveDiskAsset(arena: Allocator, io: Io, assets_dir: []const u8, path: []const u8) ?EmbeddedAsset {
+fn serveDiskAsset(arena: Allocator, io: Io, assets_dir: []const u8, path: []const u8) ?DiskAsset {
     if (std.mem.eql(u8, path, "/")) {
         const full = Io.Dir.path.join(arena, &.{ assets_dir, "index.html" }) catch return null;
         const data = Io.Dir.cwd().readFileAlloc(io, full, arena, .limited(4 * 1024 * 1024)) catch return null;
@@ -1284,8 +1286,14 @@ test "web: loadToken creates private file and reuses existing value" {
 }
 
 test "web: embedded assets include index, app.js, and vendored libraries" {
-    try testing.expect(std.mem.find(u8, embedded_assets.get("/").?.content, "<script") != null);
-    try testing.expect(std.mem.find(u8, embedded_assets.get("/app.js").?.content, "EventSource") != null);
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const index = try gunzip(arena, embedded_assets.get("/").?.gzip);
+    try testing.expect(std.mem.find(u8, index, "<script") != null);
+    const app_js = try gunzip(arena, embedded_assets.get("/app.js").?.gzip);
+    try testing.expect(std.mem.find(u8, app_js, "EventSource") != null);
     try testing.expect(embedded_assets.get("/vendor/highlight.min.js") != null);
     try testing.expect(embedded_assets.get("/vendor/zig.min.js") != null);
     try testing.expect(embedded_assets.get("/vendor/markdown-it.min.js") != null);
@@ -1698,14 +1706,9 @@ test "web: static embedded assets send ETag, Cache-Control, and 304 on If-None-M
     try testing.expectEqualStrings("Accept-Encoding", findHeader(gz.headers, "vary") orelse "");
     const gz_etag = findHeader(gz.headers, "etag") orelse return error.MissingEtag;
     try testing.expect(!std.mem.eql(u8, app_etag, gz_etag));
-    const raw_app = embedded_assets.get("/app.js").?.content;
-    try testing.expect(gz.body.len < raw_app.len / 2);
-
-    var src: Io.Reader = .fixed(gz.body);
-    var flate_buf: [std.compress.flate.max_window_len]u8 = undefined;
-    var decomp: std.compress.flate.Decompress = .init(&src, .gzip, &flate_buf);
-    const inflated = try decomp.reader.allocRemaining(arena, .limited(raw_app.len + 1024));
-    try testing.expectEqualStrings(raw_app, inflated);
+    try testing.expect(findHeader(app_js.headers, "content-encoding") == null);
+    try testing.expect(gz.body.len < app_js.body.len / 2);
+    try testing.expectEqualStrings(app_js.body, try gunzip(arena, gz.body));
 
     const gz_not_mod = try rawHttpWithHeaders(
         arena,

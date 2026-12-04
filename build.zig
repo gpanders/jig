@@ -159,7 +159,7 @@ pub fn build(b: *std.Build) void {
     b.step("bench", "Run the benchmarks").dependOn(&run_bench.step);
 }
 
-/// The built web UI's files, which `web.zig` embeds as `web-ui/<name>`.
+/// The built web UI's files, which `web.zig` embeds gzipped as `web-ui/<name>.gz`.
 const web_ui_files = [_][]const u8{
     "index.html",
     "app.js",
@@ -183,7 +183,8 @@ fn addWebUi(b: *std.Build) std.Build.LazyPath {
 
 fn addWebUiImports(b: *std.Build, module: *std.Build.Module, web_ui: std.Build.LazyPath) void {
     for (web_ui_files) |file| {
-        module.addAnonymousImport(b.fmt("web-ui/{s}", .{file}), .{ .root_source_file = web_ui.path(b, file) });
+        const gzip = b.fmt("{s}.gz", .{file});
+        module.addAnonymousImport(b.fmt("web-ui/{s}", .{gzip}), .{ .root_source_file = web_ui.path(b, gzip) });
     }
 }
 

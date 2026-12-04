@@ -1,8 +1,10 @@
-// Builds the web UI into the directory named by the first argument. Installs
-// the packages first when pnpm-lock.yaml is newer than the installed ones.
+// Builds the web UI into the directory named by the first argument and writes
+// a gzipped copy of each file next to it. Installs the packages first when
+// pnpm-lock.yaml is newer than the installed ones.
 import { spawnSync } from "node:child_process";
-import { statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { gzipSync } from "node:zlib";
 import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -32,3 +34,12 @@ await build({
   logLevel: "warn",
   build: { outDir: out, emptyOutDir: true },
 });
+
+for (const name of readdirSync(out, { recursive: true })) {
+  const path = join(out, name);
+  if (!statSync(path).isFile()) continue;
+  const gzip = gzipSync(readFileSync(path), { level: 9 });
+  // An unknown OS in the header keeps the output the same on every platform.
+  gzip[9] = 255;
+  writeFileSync(`${path}.gz`, gzip);
+}
