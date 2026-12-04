@@ -74,6 +74,14 @@ test("a pane on a child agent starts with and follows that agent's selection", (
   assert.deepEqual(child.feed.selection, { model: "n", level: "high" });
 });
 
+test("a dialog names the agent that asks when the session has child agents", () => {
+  const { connection, attach } = setup();
+  attach();
+  assert.equal(connection.asker("s/1"), "child");
+  connection.handle({ method: "agent_end", params: "s/1" });
+  assert.equal(connection.asker("s/0"), "");
+});
+
 test("the root's messages reach a pane on it under either of its ids", () => {
   const { connection, open, attach } = setup();
   const main = open("s");

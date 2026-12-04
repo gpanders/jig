@@ -53,6 +53,13 @@ export class Connection {
     return info.parent ? info.title || info.name : info.title;
   }
 
+  /** The title or name of the agent that asks in a dialog, when the session has more than one agent. */
+  asker(agent: string) {
+    if (this.agents.size < 2) return "";
+    const info = this.agents.get(rootId(agent));
+    return info ? info.title || info.name : "";
+  }
+
   #selectionOf(agent: string) {
     const info = this.agents.get(agent);
     return info ? { model: info.model, level: info.level } : { ...this.#selection };

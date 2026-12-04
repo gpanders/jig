@@ -8,6 +8,6 @@
 {#each workspace.connections.values() as connection (connection)}
   {@const session = named ? connection.title(connection.root) || connection.root : ""}
   {#each connection.dialogs as dialog (dialog.id)}
-    <Dialog {dialog} {connection} {session} />
+    <Dialog {dialog} {connection} from={[session, connection.asker(dialog.agent)].filter(Boolean).join(" · ")} />
   {/each}
 {/each}

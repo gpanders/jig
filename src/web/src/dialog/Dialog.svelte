@@ -3,7 +3,7 @@
   import type { Connection } from "../connection.svelte.ts";
   import type { Answer, Choice, Dialog, Option, Question } from "../protocol.ts";
 
-  let { dialog, connection, session = "" }: { dialog: Dialog; connection: Connection; session?: string } = $props();
+  let { dialog, connection, from = "" }: { dialog: Dialog; connection: Connection; from?: string } = $props();
 
   const reply = (id: number, answer: Answer) => connection.request("dialog_reply", { id, answer });
 
@@ -77,7 +77,7 @@
 </script>
 
 <div class="dialog">
-  {#if session}<div class="from">{session}</div>{/if}
+  {#if from}<div class="from">{from}</div>{/if}
   {#each dialog.questions as question, at (at)}
     {@const answer = answers[at]}
     <div class="question" bind:this={sections[at]}>
