@@ -117,6 +117,7 @@ export interface SidebarActions {
   open(id: string, cwd?: string): void;
   openDirPicker(): void;
   view(id: string | null): void;
+  split(id: string | null): void;
   show(on: boolean): void;
   resize(width: number, done: boolean): void;
   fail(text: string): void;

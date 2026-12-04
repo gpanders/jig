@@ -1,22 +1,31 @@
 <script lang="ts">
   import { providePane } from "./context.ts";
   import Footer from "./footer/Footer.svelte";
-  import { layout } from "./layout.svelte.ts";
+  import PaneHeader from "./PaneHeader.svelte";
   import type { Pane } from "./pane.svelte.ts";
+  import { workspace } from "./stream.ts";
   import Transcript from "./transcript/Transcript.svelte";
 
-  let { pane }: { pane: Pane } = $props();
+  let { pane, header }: { pane: Pane; header: boolean } = $props();
 
-  // The each block that shows panes is keyed, so a component keeps its pane.
+  // The each blocks that show panes are keyed, so a component keeps its pane.
   // svelte-ignore state_referenced_locally
   providePane(pane);
 </script>
 
-<div class="pane" role="group" bind:this={pane.element} onfocusin={() => (layout.focused = pane)} onpointerdown={() => (layout.focused = pane)}>
+<div
+  class="pane"
+  role="group"
+  aria-label="Agent pane"
+  bind:this={pane.element}
+  onfocusin={() => workspace.focus(pane.id)}
+  onpointerdown={() => workspace.focus(pane.id)}
+>
+  {#if header}<PaneHeader />{/if}
   <Transcript />
   <Footer />
 </div>
 
 <style>
-  .pane { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; }
+  .pane { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--bg); }
 </style>

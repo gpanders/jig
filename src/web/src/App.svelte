@@ -4,27 +4,23 @@
   import Header from "./header/Header.svelte";
   import Palette from "./header/Palette.svelte";
   import Settings from "./header/Settings.svelte";
-  import { layout } from "./layout.svelte.ts";
-  import { Pane } from "./pane.svelte.ts";
-  import PaneView from "./PaneView.svelte";
   import Sidebar from "./sidebar/Sidebar.svelte";
   import { connectSidebar, narrow, rootId, sidebar } from "./sidebar/store.svelte.ts";
+  import Split from "./Split.svelte";
   import { app, startsOpen } from "./state.svelte.ts";
-  import { connection, openSession, sessionInHash, showSidebar, start, view } from "./stream.ts";
+  import { connection, openSession, showInHash, showSidebar, split, start, view, workspace } from "./stream.ts";
+  import TabBar from "./TabBar.svelte";
 
   const dark = matchMedia("(prefers-color-scheme: dark)");
   let systemDark = $state(dark.matches);
 
   sidebar.open = startsOpen();
 
-  const first = new Pane(connection, sessionInHash() === "new" ? "" : sessionInHash());
-  layout.panes = [first];
-  layout.focused = first;
-
   connectSidebar({
     open: openSession,
     openDirPicker: () => (app.dirPickerOpen = true),
     view,
+    split,
     show: showSidebar,
     resize(width, done) {
       if (done) app.look.sidebarWidth = width;
@@ -45,9 +41,17 @@
   $effect(() => {
     sidebar.cwd = connection.session?.cwd ?? "";
     sidebar.current = connection.session?.id ?? "";
-    const agent = layout.focused?.agent ?? "";
+    const agent = workspace.focused?.agent ?? "";
     sidebar.viewing = agent && rootId(agent) !== connection.root ? agent : null;
     sidebar.agents = [...connection.agents.values()];
+  });
+
+  $effect(() => {
+    workspace.save();
+  });
+
+  $effect(() => {
+    if (connection.session) showInHash(workspace.focused?.agent ?? "");
   });
 
   onMount(() => {
@@ -70,9 +74,19 @@
   <Settings />
   <Palette />
   <DirPicker />
-  {#each layout.panes as pane (pane.id)}<PaneView {pane} />{/each}
+  <TabBar />
+  <div class="tabs">
+    {#each workspace.layout.tabs as tab, index (tab)}
+      <div class="tab" class:zooming={tab.zoomed} inert={index !== workspace.layout.current}>
+        <Split node={tab.root} {tab} />
+      </div>
+    {/each}
+  </div>
 </div>
 
 <style>
   .main { flex: 1; min-width: 0; display: flex; flex-direction: column; position: relative; }
+  .tabs { flex: 1; min-height: 0; position: relative; }
+  .tab { position: absolute; inset: 0; display: flex; }
+  .tab[inert] { visibility: hidden; }
 </style>

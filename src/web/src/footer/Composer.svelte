@@ -1,8 +1,8 @@
 <script lang="ts">
   import { usePane } from "../context.ts";
-  import { layout } from "../layout.svelte.ts";
   import type { Level } from "../protocol.ts";
   import { levels } from "../state.svelte.ts";
+  import { workspace } from "../stream.ts";
   import Picker from "./Picker.svelte";
   import { imageFiles, upload } from "./upload.ts";
 
@@ -64,7 +64,7 @@
 
   // A paste outside any text field goes to the focused pane.
   function pasteAnywhere(event: ClipboardEvent) {
-    if (layout.focused !== pane) return;
+    if (workspace.focused !== pane) return;
     const target = event.target as HTMLElement | null;
     if (target === prompt || target?.tagName === "INPUT" || target?.tagName === "TEXTAREA") return;
     paste(event);
@@ -92,7 +92,7 @@
 <svelte:document
   onpaste={pasteAnywhere}
   ondragover={(event) => hasFiles(event) && event.preventDefault()}
-  ondrop={(event) => layout.focused === pane && !composer?.contains(event.target as Node) && drop(event)}
+  ondrop={(event) => workspace.focused === pane && !composer?.contains(event.target as Node) && drop(event)}
 />
 
 {#if pane.attachments.length > 0}

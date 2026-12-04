@@ -194,13 +194,15 @@
     if (narrow.matches) act().show(false);
   }
 
-  function choose(entry: SessionEntry) {
+  // Alt-click opens the pick in a split.
+  function choose(entry: SessionEntry, event: MouseEvent) {
     if (entry.older_core) {
       act().fail("cannot open session: it is held by an older jig");
       return;
     }
-    if (entry.id === sidebar.current) act().view(null);
-    else act().open(entry.id);
+    if (entry.id !== sidebar.current) act().open(entry.id);
+    else if (event.altKey) act().split(null);
+    else act().view(null);
     picked();
   }
 
@@ -395,7 +397,7 @@
                   type="button"
                   class="session"
                   title={entry.older_core ? `${entry.id} (held by an older jig)` : entry.cwd || entry.id}
-                  onclick={() => choose(entry)}
+                  onclick={(event) => choose(entry, event)}
                 >
                   <span class="live {status?.state ?? 'none'}" title={status ? titles[status.state] : undefined}></span>
                   <span class="text">
@@ -495,8 +497,9 @@
                   class:current={row.agent.id === sidebar.viewing}
                   style:padding-left="{8 + 16 * row.depth}px"
                   title={row.agent.id}
-                  onclick={() => {
-                    act().view(row.agent.id);
+                  onclick={(event) => {
+                    if (event.altKey) act().split(row.agent.id);
+                    else act().view(row.agent.id);
                     picked();
                   }}
                 >

@@ -1,9 +1,9 @@
 <script lang="ts">
   import { tick } from "svelte";
-  import { layout } from "../layout.svelte.ts";
   import {
     archiveSession,
     projectLabels,
+    rootId,
     sessionProject,
     sessionWhen,
     setSortBy,
@@ -15,7 +15,7 @@
     unarchiveSession,
   } from "../sidebar/store.svelte.ts";
   import { app, levels } from "../state.svelte.ts";
-  import { connection, openSession, reloadAll, showSidebar, view } from "../stream.ts";
+  import { connection, openSession, reloadAll, showSidebar, view, workspace } from "../stream.ts";
 
   interface Command {
     label: string;
@@ -61,7 +61,7 @@
     const add = (label: string, run: () => void, hint = "") => result.push({ label, run, hint });
     const pick = (label: string, placeholder: string, list: () => Command[]) =>
       result.push({ label: `${label}…`, placeholder, list });
-    const pane = layout.focused;
+    const pane = workspace.focused;
     if (!pane) return result;
     const { feed, agent } = pane;
     const request = connection.request;
@@ -78,6 +78,20 @@
       else add("Archive session", () => archiveSession(sid));
     }
     if (agent !== connection.root) add("Show the main agent", () => view(null));
+    const pickAgent = (label: string, run: (agent: string) => void) => pick(label, "Choose an agent", () => agents(run));
+    pickAgent("Split right", (agent) => workspace.split("row", agent));
+    pickAgent("Split down", (agent) => workspace.split("column", agent));
+    pickAgent("New tab", (agent) => workspace.newTab(agent));
+    if (workspace.panesOf().length > 1) {
+      add("Focus next pane", () => workspace.focusNext(1));
+      add(workspace.tab.zoomed ? "Unzoom pane" : "Zoom pane", () => workspace.zoom());
+    }
+    if (workspace.panes.size > 1) add("Close pane", () => workspace.close());
+    if (workspace.layout.tabs.length > 1) {
+      add("Next tab", () => workspace.nextTab(1));
+      add("Previous tab", () => workspace.nextTab(-1));
+      add("Close tab", () => workspace.closeTab());
+    }
     const others = sidebar.list.filter((entry) => entry.id !== connection.session?.id);
     if (others.length > 0) {
       const labels = projectLabels(others.map(sessionProject));
@@ -122,6 +136,17 @@
     add("Settings", () => (app.settingsOpen = true));
     add("Reload", () => reloadAll());
     return result;
+  }
+
+  // The agents of the session, the main agent first.
+  function agents(run: (agent: string) => void): Command[] {
+    const known = [...connection.agents.values()];
+    if (known.length === 0) return [{ label: "main", run: () => run(connection.root) }];
+    return known.map((agent) => ({
+      label: agent.title || agent.name,
+      hint: agent.parent ? agent.id : "main",
+      run: () => run(rootId(agent.id)),
+    }));
   }
 
   async function showList(next: () => Command[], text: string) {

@@ -4,8 +4,7 @@
   import Jobs from "./Jobs.svelte";
   import Queue from "./Queue.svelte";
   import { usePane } from "../context.ts";
-  import { layout } from "../layout.svelte.ts";
-  import { reloadAll } from "../stream.ts";
+  import { reloadAll, workspace } from "../stream.ts";
   import { formatElapsed, ticker } from "../time.svelte.ts";
 
   const pane = usePane();
@@ -47,7 +46,7 @@
 </script>
 
 <footer>
-  {#if layout.focused === pane}<div class="dialogs"><Dialogs /></div>{/if}
+  {#if workspace.focused === pane}<div class="dialogs"><Dialogs /></div>{/if}
   <Jobs />
   {#if connection.restartPending}
     <div class="restart">

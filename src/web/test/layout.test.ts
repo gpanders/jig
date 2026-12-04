@@ -1,0 +1,150 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { close, closeTab, focus, focusNext, newTab, nextTab, panesOf, single, split, zoom } from "../src/layout.ts";
+import type { Layout } from "../src/layout.ts";
+
+function shape(layout: Layout) {
+  return layout.tabs.map((tab) => tab.root);
+}
+
+test("a split puts the new pane beside the pane and focuses it", () => {
+  const layout = single(1);
+  split(layout, 1, "row", 2);
+  assert.deepEqual(shape(layout), [{ split: "row", children: [{ pane: 1 }, { pane: 2 }] }]);
+  assert.equal(layout.tabs[0].focused, 2);
+});
+
+test("a split in the same direction adds an equal sibling", () => {
+  const layout = single(1);
+  split(layout, 1, "row", 2);
+  split(layout, 1, "row", 3);
+  assert.deepEqual(shape(layout), [{ split: "row", children: [{ pane: 1 }, { pane: 3 }, { pane: 2 }] }]);
+});
+
+test("a split in the other direction nests", () => {
+  const layout = single(1);
+  split(layout, 1, "row", 2);
+  split(layout, 2, "column", 3);
+  assert.deepEqual(shape(layout), [{
+    split: "row",
+    children: [{ pane: 1 }, { split: "column", children: [{ pane: 2 }, { pane: 3 }] }],
+  }]);
+});
+
+test("closing a pane gives its space to its siblings and focuses a neighbor", () => {
+  const layout = single(1);
+  split(layout, 1, "row", 2);
+  split(layout, 2, "column", 3);
+  assert.deepEqual(close(layout, 3), [3]);
+  assert.deepEqual(shape(layout), [{ split: "row", children: [{ pane: 1 }, { pane: 2 }] }]);
+  assert.equal(layout.tabs[0].focused, 2);
+  close(layout, 1);
+  assert.deepEqual(shape(layout), [{ pane: 2 }]);
+});
+
+test("closing a nested split's last sibling merges it into its parent", () => {
+  const layout = single(1);
+  split(layout, 1, "row", 2);
+  split(layout, 2, "column", 3);
+  split(layout, 3, "row", 4);
+  close(layout, 2);
+  assert.deepEqual(shape(layout), [{ split: "row", children: [{ pane: 1 }, { pane: 3 }, { pane: 4 }] }]);
+});
+
+test("the last pane of the last tab does not close", () => {
+  const layout = single(1);
+  assert.deepEqual(close(layout, 1), []);
+  assert.deepEqual(shape(layout), [{ pane: 1 }]);
+});
+
+test("closing a tab's last pane closes the tab", () => {
+  const layout = single(1);
+  newTab(layout, 2);
+  assert.equal(layout.current, 1);
+  assert.deepEqual(close(layout, 2), [2]);
+  assert.equal(layout.tabs.length, 1);
+  assert.equal(layout.current, 0);
+});
+
+test("zoom toggles and a split ends it", () => {
+  const layout = single(1);
+  split(layout, 1, "row", 2);
+  zoom(layout);
+  assert.equal(layout.tabs[0].zoomed, true);
+  zoom(layout);
+  assert.equal(layout.tabs[0].zoomed, false);
+  zoom(layout);
+  split(layout, 2, "column", 3);
+  assert.equal(layout.tabs[0].zoomed, false);
+});
+
+test("focus moves through the current tab's panes in order", () => {
+  const layout = single(1);
+  split(layout, 1, "row", 2);
+  split(layout, 2, "column", 3);
+  focus(layout, 1);
+  focusNext(layout, 1);
+  assert.equal(layout.tabs[0].focused, 2);
+  focusNext(layout, 1);
+  focusNext(layout, 1);
+  assert.equal(layout.tabs[0].focused, 1);
+  focusNext(layout, -1);
+  assert.equal(layout.tabs[0].focused, 3);
+});
+
+test("each tab keeps its own splits and focus", () => {
+  const layout = single(1);
+  split(layout, 1, "row", 2);
+  newTab(layout, 3);
+  split(layout, 3, "column", 4);
+  focus(layout, 1);
+  assert.equal(layout.current, 0);
+  assert.equal(layout.tabs[0].focused, 1);
+  assert.equal(layout.tabs[1].focused, 4);
+  nextTab(layout, 1);
+  assert.equal(layout.current, 1);
+  nextTab(layout, 1);
+  assert.equal(layout.current, 0);
+  assert.deepEqual(panesOf(layout.tabs[1].root), [3, 4]);
+});
+
+test("a new tab goes after the current one", () => {
+  const layout = single(1);
+  newTab(layout, 2);
+  nextTab(layout, -1);
+  newTab(layout, 3);
+  assert.deepEqual(layout.tabs.map((tab) => tab.focused), [1, 3, 2]);
+  assert.equal(layout.current, 1);
+});
+
+test("closing a tab returns its panes", () => {
+  const layout = single(1);
+  newTab(layout, 2);
+  split(layout, 2, "row", 3);
+  assert.deepEqual(closeTab(layout, 1), [2, 3]);
+  assert.equal(layout.tabs.length, 1);
+  assert.deepEqual(closeTab(layout, 0), []);
+});
+
+test("closing the current tab shows the tab before it", () => {
+  const layout = single(1);
+  newTab(layout, 2);
+  newTab(layout, 3);
+  layout.current = 1;
+  closeTab(layout, 1);
+  assert.equal(layout.current, 0);
+  assert.deepEqual(panesOf(layout.tabs[layout.current].root), [1]);
+});
+
+test("closing a pane keeps the nodes that remain", () => {
+  const layout = single(1);
+  split(layout, 1, "row", 3);
+  split(layout, 1, "column", 2);
+  split(layout, 1, "column", 5);
+  const root = layout.tabs[0].root;
+  const column = "split" in root ? root.children[0] : root;
+  close(layout, 1);
+  assert.equal(layout.tabs[0].root, root);
+  assert.equal("split" in root && root.children[0], column);
+  assert.deepEqual(panesOf(root), [5, 2, 3]);
+});

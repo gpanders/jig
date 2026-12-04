@@ -2,11 +2,12 @@
   import Block from "../Block.svelte";
   import { usePane } from "../context.ts";
   import type { Job } from "../protocol.ts";
+  import { rootId } from "../sidebar/store.svelte.ts";
   import { formatElapsed, ticker } from "../time.svelte.ts";
 
   const pane = usePane();
   const connection = $derived(pane.connection);
-  const running = $derived([...connection.jobs.values()].filter((job) => !job.status));
+  const running = $derived([...connection.jobs.values()].filter((job) => !job.status && rootId(job.agent) === pane.agent));
   let expanded = $state(false);
   $effect(() => {
     if (running.length <= 1) expanded = false;
@@ -28,9 +29,6 @@
   <div class="job">
     <span class="mark running">●</span>
     <span class="muted">#{short(job.id)}</span>
-    {#if connection.session?.id && job.agent && job.agent !== connection.session.id}
-      <span class="muted">agent {short(job.agent)} ·</span>
-    {/if}
     <span class="bold">{job.tool}</span>
     <span class="summary">
       {#if job.display.text}

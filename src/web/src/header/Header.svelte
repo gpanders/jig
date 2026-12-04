@@ -1,10 +1,9 @@
 <script lang="ts">
-  import { layout } from "../layout.svelte.ts";
   import { sidebar } from "../sidebar/store.svelte.ts";
   import { app } from "../state.svelte.ts";
-  import { connection, showSidebar, view } from "../stream.ts";
+  import { connection, showSidebar, view, workspace } from "../stream.ts";
 
-  const agent = $derived(layout.focused?.agent ?? connection.root);
+  const agent = $derived(workspace.focused?.agent ?? connection.root);
   const title = $derived(connection.title(agent));
   let input = $state<HTMLInputElement>();
 

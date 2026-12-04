@@ -1,6 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from "svelte";
   import { usePane } from "../context.ts";
+  import { workspace } from "../stream.ts";
   import Item from "./Item.svelte";
 
   const pane = usePane();
@@ -102,7 +103,7 @@
 </script>
 
 <div class="wrap">
-  <main id="transcript" class:replaying={transcript.replaying} bind:this={view} onscroll={scrolled}>
+  <main id={workspace.focused === pane ? "transcript" : undefined} class:replaying={transcript.replaying} bind:this={view} onscroll={scrolled}>
     {#if transcript.older >= 0}<div class="edge" bind:this={edge}></div>{/if}
     <div class="list" bind:this={list}>
       {#each transcript.items as item (item)}<Item {item} />{/each}

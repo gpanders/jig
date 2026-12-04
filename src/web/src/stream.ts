@@ -1,11 +1,11 @@
 import { Connection } from "./connection.svelte.ts";
-import { layout } from "./layout.svelte.ts";
 import type { Attached, Requests } from "./protocol.ts";
 import { ATTACH_ID, clearPending, expectAttach, failPending, onRequestError, request, setClient, settle } from "./rpc.ts";
 import type { Notification, Response } from "./rpc.ts";
 import { listSessions, narrow, sessionOf, sidebar } from "./sidebar/store.svelte.ts";
 import { app, defaults, token } from "./state.svelte.ts";
 import { REPLAY_PAGE } from "./transcript/model.svelte.ts";
+import { Workspace } from "./workspace.svelte.ts";
 
 const ATTACH: Requests["attach"] = {
   version: 1,
@@ -20,10 +20,13 @@ const ATTACH: Requests["attach"] = {
   ],
 };
 
+/** The page's tabs and panes. */
+export const workspace = new Workspace();
+
 /** The core of the session that the page shows. */
 export const connection = new Connection(request, {
-  panes: () => layout.panes,
-  focused: () => layout.focused ?? undefined,
+  panes: () => workspace.panes.values(),
+  focused: () => workspace.focused ?? undefined,
 });
 
 let events: EventSource | null = null;
@@ -37,16 +40,24 @@ export function setLine(text: string, kind = "") {
 
 /** Shows the agent `id` in the focused pane, or the root agent for null or an agent of another session. */
 export function view(id: string | null) {
-  const pane = layout.focused;
-  if (!pane) return;
-  pane.show(id && sessionOf(id) === connection.root ? id : connection.root);
+  workspace.focused?.show(ownAgent(id));
+}
+
+/** Opens the agent `id` in a split beside the focused pane, as `view` picks it. */
+export function split(id: string | null) {
+  workspace.split("row", ownAgent(id));
+}
+
+function ownAgent(id: string | null) {
+  return id && sessionOf(id) === connection.root ? id : connection.root;
 }
 
 function applyAttach(result: Attached | undefined) {
   if (result) connection.attached(result);
 }
 
-export function sessionInHash() {
+/** The agent that the URL's fragment names, or "new". */
+export function agentInHash() {
   try {
     return decodeURIComponent(location.hash.slice(1));
   } catch {
@@ -174,12 +185,24 @@ export function connect(id: string, fallbackToOpen = false) {
   };
 }
 
+/** Names the focused pane's agent in the URL's fragment. */
+export function showInHash(agent: string) {
+  if (agent && agent !== agentInHash()) {
+    history.replaceState(null, "", `${location.pathname}${location.search}#${encodeURIComponent(agent)}`);
+  }
+}
+
 export function start() {
   addEventListener("hashchange", () => {
-    const id = sessionInHash();
-    if (id && id !== connection.session?.id && id !== connection.connecting) openSession(id);
+    const id = agentInHash();
+    if (!id) return;
+    const session = sessionOf(id);
+    if (session !== connection.session?.id) {
+      if (session !== connection.connecting) openSession(session);
+    } else view(id);
   });
-  const initial = sessionInHash();
-  if (initial && initial !== "new") connect(initial, true);
+  const initial = agentInHash();
+  workspace.start(connection, initial === "new" ? "" : initial);
+  if (initial && initial !== "new") connect(sessionOf(initial), true);
   else openSession(initial);
 }

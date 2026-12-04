@@ -14,7 +14,19 @@ To launch the web UI from a running Jig session's command palette, copy `example
 
 ## Use
 
-The sidebar groups sessions by project (resolving jj workspaces and git worktrees to their main checkout) and lets you pin projects to the top, collapse, expand or fold (`Show more` / `Show less`), search projects and transcript contents (showing matching excerpts), or sort projects and sessions (by creation time by default for stable order, or by last update time or project name, with a reverse toggle). Hover a session to pin it to the top of its project, archive it from the sidebar (toggle archived sessions back into view at the bottom of the list), or permanently delete an inactive session. Click a session to open it in the tab. A dot shows the state of each session with a live core: blue while an agent works, orange while it waits for you, red after a run fails and green when it is idle. A collapsed project keeps a dot for its highest-priority live session. The current activity shows under the name, and sessions in a workspace or subdirectory show their relative path. If the session has a live core, the tab attaches to that core. If not, `jig web` starts `jig serve --stdio --session ID` in the session's directory. Drag the sidebar's right edge to resize it, or double-click the edge to reset its width. The `+` button starts a new session in the current directory, each project header has its own `+` button, and the folder-plus button (or `New session in directory…` in the command palette) opens a directory picker with path completion. The open session's child agents show under it as a tree, which its arrow folds. Click an agent to see its transcript. Prompts, actions, Stop, the model, the thinking level and the title then go to that agent. The URL's fragment holds the session's ID, so a reload or a copied link opens the same session.
+The sidebar groups sessions by project (resolving jj workspaces and git worktrees to their main checkout) and lets you pin projects to the top, collapse, expand or fold (`Show more` / `Show less`), search projects and transcript contents (showing matching excerpts), or sort projects and sessions (by creation time by default for stable order, or by last update time or project name, with a reverse toggle). Hover a session to pin it to the top of its project, archive it from the sidebar (toggle archived sessions back into view at the bottom of the list), or permanently delete an inactive session. Click a session to open it in the page. A dot shows the state of each session with a live core: blue while an agent works, orange while it waits for you, red after a run fails and green when it is idle. A collapsed project keeps a dot for its highest-priority live session. The current activity shows under the name, and sessions in a workspace or subdirectory show their relative path. If the session has a live core, the page attaches to that core. If not, `jig web` starts `jig serve --stdio --session ID` in the session's directory. Drag the sidebar's right edge to resize it, or double-click the edge to reset its width. The `+` button starts a new session in the current directory, each project header has its own `+` button, and the folder-plus button (or `New session in directory…` in the command palette) opens a directory picker with path completion. The open session's child agents show under it as a tree, which its arrow folds. Click an agent to show its transcript in the focused pane. Alt-click an agent or the open session to show it in a new pane beside the focused pane. The URL's fragment holds the ID of the focused pane's agent, so a copied link opens the same session and agent.
+
+### Panes and tabs
+
+The page shows one pane at first. A pane shows one agent: its transcript, its queue, its background jobs and its own prompt box. Prompts, actions, Stop, the model and the thinking level in a pane go to that pane's agent. Any pane can show any agent of the session, and several panes can show the same agent. A click in a pane focuses it. The header's title and the sidebar follow the focused pane.
+
+- While a tab has more than one pane, each pane has a header with the agent's name, title, state and run time, and buttons to split it right or down, zoom it and close it.
+- A split gives each pane an equal share. Splits in the other direction nest.
+- Zoom shows the focused pane over the whole tab, until you zoom again or split.
+- Closing a tab's last pane closes the tab. The last pane of the last tab does not close.
+- Each tab has its own panes and focused pane. A tab bar shows while there is more than one tab: each tab's number, its focused pane's agent and a dot while an agent in it works.
+- The command palette opens an agent in a split right, a split down or a new tab, and moves the focus, closes, zooms and switches panes and tabs.
+- The layout stays after a reload of the browser tab.
 
 The command palette lists the core's actions and the page's commands, such as a new session, a model or a thinking level. Open it with Ctrl+K, Ctrl+Shift+P (Cmd on macOS) or the `>_` icon. Type to filter the list. Press Enter to run the selected command.
 
@@ -25,7 +37,7 @@ The settings menu (the gear icon) sets the theme, the reply font, light or dark,
 - A prompt sent during a run waits in a queue and shows dimmed above the prompt box. `Send now` interrupts the run and sends it. The pencil button puts it back in the prompt box.
 - Paste, drag-and-drop, or attach images from the composer. Each image goes to `/upload`. Its path goes before the prompt so that the agent can read it.
 - Each browser tab is a separate UI client, so several tabs can be open at once on the same or different sessions.
-- When the core restarts, each tab reconnects and attaches to the new core.
+- When the core restarts, each browser tab reconnects and attaches to the new core.
 - Reload from Settings or the command palette restarts the active core and reloads `jig web`, then refreshes the page.
 
 The fake model has scripts for UI work: `ping`, `tools`, `sleep`, `slow`, `agent` and `$ COMMAND`. The `tools` script writes `fake.txt` in the working directory. The `agent` script starts a child agent that runs `slow`.
@@ -38,6 +50,7 @@ The web UI is a Svelte and TypeScript app in `src/web`. The build installs the p
 - `mise run lint` type-checks the UI.
 - `src/web/src/connection.svelte.ts` holds the state of a session's core: the attach result, models, agent index, jobs, usage and dialogs. It keeps one subscription and one feed for each agent that a pane shows, and sends each message to the feed of the agent that the message names.
 - `src/web/src/pane.svelte.ts` holds a pane: the agent that it shows, its scroll, its prompt and its images. Components get their pane from `usePane()` in `src/web/src/context.ts`.
+- `src/web/src/layout.ts` holds the tabs and the split tree of each tab, by pane number. `src/web/src/workspace.svelte.ts` holds the panes and the layout, and keeps the layout in `sessionStorage`.
 - `src/web/src/transcript/model.svelte.ts` turns an agent's transcript messages into reactive items. Svelte components show them. A replay shows the latest messages first. Older items build when you scroll up.
 - `src/web/src/protocol.ts` holds the protocol's TypeScript types. A test generates them from the Zig types. Run `mise run web-types` after a change to the protocol.
 

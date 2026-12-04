@@ -57,6 +57,8 @@ function lineFrom(stream, pattern) {
 const helpers = `
   window.paneAt = (index) => document.querySelectorAll(".pane")[index];
   window.paneText = (index) => paneAt(index)?.querySelector(".list")?.innerText ?? "";
+  window.paneAll = (index) => paneAt(index)?.innerText ?? "";
+  window.altClick = (element) => element.dispatchEvent(new MouseEvent("click", { bubbles: true, altKey: true }));
   window.send = (index, text) => {
     const box = paneAt(index).querySelector("textarea");
     box.value = text;
@@ -100,7 +102,11 @@ async function until(expression, timeout = 15000) {
 }
 
 async function load() {
-  await devtools.send("Page.navigate", { url: "about:blank" }, session);
+  const status = new URL(page);
+  status.pathname = "/status";
+  await devtools.send("Page.navigate", { url: status.href }, session);
+  await until(`location.pathname === "/status"`);
+  await evaluate(`sessionStorage.clear()`);
   await devtools.send("Page.navigate", { url: `${page}#new` }, session);
   await until(`typeof paneAt === "function" && paneAt(0)?.querySelector("textarea") && document.body.innerText.includes("Ready")`);
 }
@@ -163,4 +169,36 @@ test("a child agent picked in the sidebar shows in the focused pane", { skip }, 
   await evaluate(`document.querySelector(".session.agent").click()`);
   await until(`paneText(0).includes("slow")`);
   assert.ok(!(await evaluate(`paneText(0).includes("starting a child agent")`)));
+});
+
+test("each pane's prompt box submits to its own agent", { skip }, async () => {
+  await load();
+  await evaluate(`send(0, "agent")`);
+  await until(`document.querySelector(".session.agent")`);
+  await evaluate(`altClick(document.querySelector(".session.agent"))`);
+  await until(`document.querySelectorAll(".pane").length === 2 && paneText(1).includes("slow")`);
+  await evaluate(`send(1, "to the child")`);
+  await evaluate(`send(0, "to the root")`);
+  await until(`paneAll(1).includes("to the child") && paneAll(0).includes("to the root")`);
+  assert.ok(!(await evaluate(`paneAll(0).includes("to the child")`)));
+  assert.ok(!(await evaluate(`paneAll(1).includes("to the root")`)));
+});
+
+test("the layout survives a reload", { skip }, async () => {
+  await load();
+  await until(`document.querySelector(".session-row.current .session")`);
+  await evaluate(`altClick(document.querySelector(".session-row.current .session"))`);
+  await until(`document.querySelectorAll(".pane").length === 2`);
+  await evaluate(`press(1, "Split down")`);
+  await until(`document.querySelectorAll(".pane").length === 3`);
+  await evaluate(`press(2, "Close pane")`);
+  await until(`document.querySelectorAll(".pane").length === 2`);
+  await evaluate(`send(1, "ping")`);
+  await until(`paneText(1).includes("pong")`);
+  const hash = await evaluate(`location.hash`);
+  await devtools.send("Page.reload", {}, session);
+  await until(`document.querySelectorAll(".pane").length === 2 && paneText(0).includes("pong")`);
+  assert.equal(await evaluate(`location.hash`), hash);
+  await evaluate(`press(1, "Close pane")`);
+  await until(`document.querySelectorAll(".pane").length === 1`);
 });
