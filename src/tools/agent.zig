@@ -64,6 +64,17 @@ pub const Agents = struct {
         return self.find(default.name) orelse &default;
     }
 
+    /// A copy of the agent definitions in `arena`.
+    pub fn dupe(self: Agents, arena: Allocator) Allocator.Error!Agents {
+        const defs = try arena.alloc(Definition, self.definitions.len);
+        for (self.definitions, defs) |def, *dst| dst.* = try def.dupe(arena);
+        return .{
+            .definitions = defs,
+            .root_agent = if (self.root_agent) |root_def| try root_def.dupe(arena) else null,
+            .spawner = self.spawner,
+        };
+    }
+
     /// The `agent` tool, which starts the agents of `self`.
     pub fn tool(self: *Agents) tools.Tool {
         return .{
@@ -73,7 +84,6 @@ pub const Agents = struct {
             .prompt = guidelines,
             .concurrent = true,
             .background = .always,
-            .handles_background = true,
             .ctx = self,
             .execute = execute,
             .render_call = render,
@@ -95,8 +105,9 @@ const guidelines: []const []const u8 = &.{
         "them at the same time.",
     "Say in the prompt all that the child agent needs: the goal, the files and what to return.",
     "Do other work while child agents run, or end your reply to wait. Each reply comes as an event that names the " ++
-        "child agent by the job number that its agent call returned. Pass `to` with that number to send a follow-up " ++
-        "prompt after it ends. Do not do the work of a child agent that still runs.",
+        "child agent by number (e.g. agent 1). Pass `to` with that agent number to send a follow-up prompt after it " ++
+        "ends. Use the job number returned by the agent call with the `job` tool. Do not do the work of a child " ++
+        "agent that still runs.",
     "The section Agents lists the agents you can start.",
 };
 
@@ -108,7 +119,7 @@ pub const Args = struct {
     prompt: schema.String(.{ .description = "The task, or a follow-up message when `to` is set.", .min_length = 1 }),
     agent: ?schema.String(.{ .description = "The name of the agent to start. Omit it for the default agent." }) = null,
     to: ?schema.Integer(.{
-        .description = "Job number of an ended child agent that you started, to send it a follow-up prompt.",
+        .description = "Number of an ended child agent that you started, to send it a follow-up prompt.",
         .min = 1,
         .max = std.math.maxInt(u32),
     }) = null,

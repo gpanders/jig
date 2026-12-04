@@ -575,13 +575,15 @@ pub const Core = struct {
             j.deinit();
             gpa.destroy(j);
         };
-        if (options.session_dir) |dir| {
-            active_jobs.advancePast(Journal.maxAgentNumber(io, dir, sid));
-        }
+        const next_agent: u32 = if (options.session_dir) |dir|
+            Journal.maxAgentNumber(io, dir, sid) + 1
+        else
+            1;
         self.* = .{
             .gpa = gpa,
             .io = io,
             .environ = options.environ,
+            .next_agent = .init(next_agent),
             .jobs = active_jobs,
             .owned_jobs = owned_jobs,
             .providers = providers,
@@ -2150,9 +2152,6 @@ pub const Core = struct {
         const out_of_memory = "the child agent ran out of memory";
         const parent = tool_ctx.metadata;
         const caller_id = parent.agent_id orelse self.id;
-        if (tool_ctx.background) {
-            if (self.checkJobSlot(arena, caller_id, null)) |err_res| return err_res;
-        }
         const entered = self.enterSessionOf(caller_id) orelse
             return tools.plainResult(arena, "not run: the agent does not run any more", true);
         const place = entered.place;
@@ -2169,7 +2168,6 @@ pub const Core = struct {
             ) catch "not run: the model of the agent is not available";
             return tools.plainResult(arena, text, true);
         };
-        const number: ?u32 = if (self.jobs) |jobs| jobs.allocateId() else null;
         const session = Session.create(self, .{
             .caller = caller_id,
             .call_id = tool_ctx.call_id,
@@ -2180,7 +2178,6 @@ pub const Core = struct {
             .selection = selection,
             .place = place,
             .task = task,
-            .number = number,
         }) catch return tools.plainResult(arena, out_of_memory, true);
         return self.launchAgent(tool_ctx, arena, caller_id, session, title, false);
     }
@@ -2210,9 +2207,6 @@ pub const Core = struct {
         prompt: []const u8,
     ) tools.Result {
         const out_of_memory = "the child agent ran out of memory";
-        if (tool_ctx.background) {
-            if (self.checkJobSlot(arena, caller_id, number)) |err_res| return err_res;
-        }
         const entered = self.enterSessionOf(caller_id) orelse
             return tools.plainResult(arena, "not run: the agent does not run any more", true);
         const place = entered.place;
@@ -2331,28 +2325,6 @@ pub const Core = struct {
         return self.startFollowUp(context, arena, parent.agentId(), number, prompt);
     }
 
-    fn checkJobSlot(self: *Core, arena: std.mem.Allocator, caller_id: []const u8, reuse_id: ?u32) ?tools.Result {
-        const jobs = self.jobs orelse return tools.plainResult(arena, "background jobs are not available here", true);
-        jobs.canStart(caller_id, reuse_id) catch |err| return switch (err) {
-            error.JobsDisabled => tools.plainResult(arena, "background jobs are disabled (jig.limits.jobs is 0)", true),
-            error.JobStillRunning => tools.plainResult(
-                arena,
-                arena.print("not run: agent {d} is still running", .{reuse_id.?}) catch "agent is still running",
-                true,
-            ),
-            error.JobsFull => tools.plainResult(
-                arena,
-                arena.print(
-                    "too many background jobs: jig.limits.jobs allows {d} per agent, and all are still running",
-                    .{jobs.max_per_agent orelse 0},
-                ) catch "too many background jobs",
-                true,
-            ),
-            else => tools.plainResult(arena, "cannot start background job", true),
-        };
-        return null;
-    }
-
     fn launchAgent(
         self: *Core,
         tool_ctx: tools.Context,
@@ -2411,22 +2383,58 @@ pub const Core = struct {
             return tools.plainResult(arena, text, is_err);
         }
 
-        const jobs = self.jobs.?;
-        _ = jobs.startTask(caller_id, .{
-            .tool = tools.agent.tool_name,
-            .label = if (title.len > 0) title else tool_ctx.call_summary,
-            .call_id = tool_ctx.call_id,
-            .started = std.Io.Clock.awake.now(self.io),
-            .reuse_id = number,
-            .state = waiter,
-            .run = AgentWaiter.runJob,
-            .deinit = AgentWaiter.deinitJob,
-        }) catch {
+        if (tool_ctx.job) |job_handle| {
+            job_handle.handoff(.{
+                .label = if (title.len > 0) title else null,
+                .state = waiter,
+                .run = AgentWaiter.runJob,
+                .deinit = AgentWaiter.deinitJob,
+            }) catch {
+                if (self.gpa.dupe(u8, agent_id)) |copy| {
+                    self.events.putUncancelable(self.io, .{ .stop_agent = copy }) catch unreachable;
+                } else |_| {}
+                waiter.release();
+                return tools.plainResult(arena, "cannot start background job for child agent", true);
+            };
+            return tools.plainResult(arena, "", false);
+        }
+
+        const jobs = self.jobs orelse {
             if (self.gpa.dupe(u8, agent_id)) |copy| {
                 self.events.putUncancelable(self.io, .{ .stop_agent = copy }) catch unreachable;
             } else |_| {}
             waiter.release();
-            return tools.plainResult(arena, "cannot start background job for child agent", true);
+            return tools.plainResult(arena, "background jobs are not available here", true);
+        };
+        const job_id = jobs.startTask(caller_id, .{
+            .tool = tools.agent.tool_name,
+            .label = if (title.len > 0) title else tool_ctx.call_summary,
+            .call_id = tool_ctx.call_id,
+            .started = std.Io.Clock.awake.now(self.io),
+            .state = waiter,
+            .run = AgentWaiter.runJob,
+            .deinit = AgentWaiter.deinitJob,
+        }) catch |err| {
+            if (self.gpa.dupe(u8, agent_id)) |copy| {
+                self.events.putUncancelable(self.io, .{ .stop_agent = copy }) catch unreachable;
+            } else |_| {}
+            waiter.release();
+            return switch (err) {
+                error.JobsDisabled => tools.plainResult(
+                    arena,
+                    "background jobs are disabled (jig.limits.jobs is 0)",
+                    true,
+                ),
+                error.JobsFull => tools.plainResult(
+                    arena,
+                    arena.print(
+                        "too many background jobs: jig.limits.jobs allows {d} per agent, and all are still running",
+                        .{jobs.max_per_agent orelse 0},
+                    ) catch "too many background jobs",
+                    true,
+                ),
+                else => tools.plainResult(arena, "cannot start background job for child agent", true),
+            };
         };
         const msg = if (is_follow_up)
             arena.print(
@@ -2441,7 +2449,7 @@ pub const Core = struct {
         var result = tools.plainResult(arena, msg, false);
         result.details_json = std.json.Stringify.valueAlloc(
             arena,
-            .{ .agent = agent_id, .job = number },
+            .{ .agent = agent_id, .job = job_id },
             .{},
         ) catch "";
         return result;
@@ -5474,8 +5482,8 @@ test "the calls of a child agent that a call shown as nothing starts show nothin
             .status,
             .prompt_start,
             .reply_start,
-            .agent_start,
             .job_start,
+            .agent_start,
             .reply_start,
             .text_delta,
             .status,
@@ -9622,7 +9630,7 @@ test "an agent call returns at once and the child agent's reply wakes its parent
 
     const started = harness.script.answered(1).?.messages;
     try testing.expectEqualStrings(
-        "[started agent 1 in the background; its reply comes as an event when it ends]",
+        "[started job 1 (agent) in the background; check or stop it with the job tool]",
         started[started.len - 1].tool_result.text,
     );
     const woken = harness.script.answered(3).?.messages;
@@ -9664,9 +9672,11 @@ test "a new child agent skips ids whose files exist" {
 
     const started = harness.script.answered(1).?.messages;
     try testing.expectEqualStrings(
-        "[started agent 2 in the background; its reply comes as an event when it ends]",
+        "[started job 1 (agent) in the background; check or stop it with the job tool]",
         started[started.len - 1].tool_result.text,
     );
+    const woken = harness.script.answered(3).?.messages;
+    try testing.expect(std.mem.find(u8, woken[woken.len - 1].event.text, "agent 2 ended") != null);
     const text = try tmp.dir.readFileAlloc(testing.io, session_id ++ "/agents/2.jsonl", arena, .limited(1 << 16));
     try testing.expect(std.mem.find(u8, text, "look") != null);
 }
@@ -10166,9 +10176,9 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
         },
         // 9: child agent 1 finishes follow-up turn
         .{ .text = &.{"still in sub"}, .gate = &allow_followup_end, .prompt = "move to sub" },
-        // 10: root woken by follow-up reply, reads job 1 output
+        // 10: root woken by follow-up reply, reads job 3 output
         .{
-            .calls = &.{toolCall("j2", "job", "{\"action\":\"output\",\"id\":1}")},
+            .calls = &.{toolCall("j2", "job", "{\"action\":\"output\",\"id\":3}")},
             .finish = .tool_calls,
             .prompt = "start",
         },
@@ -10199,7 +10209,7 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
     const step7_msgs = harness.script.answered(7).?.messages;
     try testing.expect(std.mem.find(u8, step7_msgs[step7_msgs.len - 2].tool_result.text, "there is no job 1") != null);
     try testing.expect(
-        std.mem.find(u8, step7_msgs[step7_msgs.len - 1].tool_result.text, "sent follow-up to agent 1") != null,
+        std.mem.find(u8, step7_msgs[step7_msgs.len - 1].tool_result.text, "started job 3 (agent)") != null,
     );
 
     // Follow-up request to child agent 1 includes its earlier reply and runs pwd in the restored cwd (…/work/sub).
@@ -10212,7 +10222,7 @@ test "child agent follow-up reloads journal history, restores cwd, and survives 
     const pwd_msgs = harness.script.answered(9).?.messages;
     try testing.expect(std.mem.find(u8, pwd_msgs[pwd_msgs.len - 1].tool_result.text, "/work/sub") != null);
 
-    // Root received the follow-up wake event for agent 1 and read job 1 output.
+    // Root received the follow-up wake event for agent 1 and read job 3 output.
     const step10_msgs = harness.script.answered(10).?.messages;
     try testing.expectEqualStrings(
         "agent 1 ended with this reply:\n\nstill in sub",
@@ -10249,20 +10259,29 @@ test "follow-up refuses running or unknown child agents and job stop ends a runn
         },
         // 1: child agent 1 holds while running
         .{ .text = &.{"holding"}, .hold = true, .prompt = "hold on" },
-        // 2: root tries follow-up to running agent 1, unknown agent 99, then stops job 1
+        // 2: root tries follow-up to running agent 1 and unknown agent 99
         .{
             .calls = &.{
                 toolCall("f_run", "agent", "{\"to\":1,\"prompt\":\"too soon\"}"),
                 toolCall("f_bad", "agent", "{\"to\":99,\"prompt\":\"missing\"}"),
-                toolCall("s1", "job", "{\"action\":\"stop\",\"id\":1}"),
             },
             .finish = .tool_calls,
             .gate = &allow_step2,
             .prompt = "go",
         },
-        // 3: root finishes run 1
+        // 3: wait for both follow-up jobs to fail while agent 1 is still running, then stop job 1
+        .{
+            .calls = &.{
+                toolCall("w2", "job", "{\"action\":\"wait\",\"id\":2,\"timeout\":5}"),
+                toolCall("w3", "job", "{\"action\":\"wait\",\"id\":3,\"timeout\":5}"),
+                toolCall("s1", "job", "{\"action\":\"stop\",\"id\":1}"),
+            },
+            .finish = .tool_calls,
+            .prompt = "go",
+        },
+        // 4: root finishes run 1
         .{ .text = &.{"stopped"}, .prompt = "go" },
-        // 4: root woken when stopped child agent 1 ends
+        // 5: root woken when stopped child agent 1 ends
         .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
@@ -10271,19 +10290,30 @@ test "follow-up refuses running or unknown child agents and job stop ends a runn
     try harness.submit("go");
     try harness.script.waitForCount(3);
     allow_step2.set(testing.io);
-    try harness.script.waitForCount(4);
+    try harness.script.waitForCount(5);
     try harness.log.waitForRunEnds(1);
     harness.script.release();
-    try harness.script.waitForCount(5);
-    try harness.log.waitForRunEnds(2);
+    try harness.waitIdle();
 
-    const step3 = harness.script.answered(3).?.messages;
-    try testing.expect(std.mem.find(u8, step3[step3.len - 3].tool_result.text, "agent 1 is still running") != null);
-    try testing.expect(std.mem.find(u8, step3[step3.len - 2].tool_result.text, "there is no child agent 99") != null);
-    try testing.expect(std.mem.find(u8, step3[step3.len - 1].tool_result.text, "stopped job 1") != null);
+    const step4 = harness.script.answered(4).?.messages;
+    var w2_result: ?[]const u8 = null;
+    var w3_result: ?[]const u8 = null;
+    var stop_result: ?[]const u8 = null;
+    for (step4) |msg| switch (msg) {
+        .tool_result => |res| {
+            if (std.mem.eql(u8, res.call_id, "w2")) w2_result = res.text;
+            if (std.mem.eql(u8, res.call_id, "w3")) w3_result = res.text;
+            if (std.mem.eql(u8, res.call_id, "s1")) stop_result = res.text;
+        },
+        else => {},
+    };
+    const combined = try arena.print("{s}\n{s}", .{ w2_result orelse "", w3_result orelse "" });
+    try testing.expect(std.mem.find(u8, combined, "agent 1 is still running") != null);
+    try testing.expect(std.mem.find(u8, combined, "there is no child agent 99") != null);
+    try testing.expect(std.mem.find(u8, stop_result orelse "", "stopped job 1") != null);
 }
 
-test "job and agent ids share one counter that advances past existing agent journals on resume" {
+test "job and agent ids use separate counters and agent ids advance past existing journals on resume" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -10323,7 +10353,7 @@ test "job and agent ids share one counter that advances past existing agent jour
             .prompt = "go",
         },
         .{ .text = &.{"ok"}, .prompt = "go" },
-        .{ .text = &.{"from 7"}, .hold = true, .prompt = "hi" },
+        .{ .text = &.{"from 6"}, .hold = true, .prompt = "hi" },
         .{ .text = &.{"done"}, .prompt = "go" },
     }, options);
     defer harness.deinit();
@@ -10346,9 +10376,14 @@ test "job and agent ids share one counter that advances past existing agent jour
         },
         else => {},
     };
-    // Bash gets job 6 (past existing agents/5.jsonl) and child agent gets job/agent 7.
-    try testing.expect(std.mem.find(u8, bash_result orelse "", "job 6") != null);
-    try testing.expect(std.mem.find(u8, agent_result orelse "", "agent 7") != null);
+    // Job ids start at 1 (bash=job 1, agent=job 2) while child agent ids advance past agents/5.jsonl to agent 6.
+    try testing.expect(std.mem.find(u8, bash_result orelse "", "job 1") != null);
+    try testing.expect(std.mem.find(u8, agent_result orelse "", "job 2") != null);
+    const woken = harness.script.answered(3).?.messages;
+    try testing.expectEqualStrings(
+        "agent 6 ended with this reply:\n\nfrom 6",
+        woken[woken.len - 1].event.text,
+    );
 }
 
 test "background jobs emit lifecycle messages, attach snapshots, replay tails, and reap notices" {
@@ -10627,7 +10662,7 @@ test "background jobs use the tool call summary for generic tools and bash, and 
             try testing.expectEqualStrings("echo hi  in sub", job.summary);
             saw_bash = true;
         } else if (std.mem.eql(u8, job.call, "c3")) {
-            try testing.expectEqualStrings("Audit protocol framing", job.summary);
+            try testing.expectEqualStrings("default: Audit protocol framing", job.summary);
             agent_job_id = job.id;
             saw_agent = true;
         }
@@ -10726,16 +10761,26 @@ test "a child agent past jig.limits.agents does not run" {
             .calls = &.{toolCall("a", "agent", "{\"description\":\"one\",\"prompt\":\"look\"}")},
             .finish = .tool_calls,
         },
+        .{
+            .calls = &.{toolCall("w", "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}")},
+            .finish = .tool_calls,
+        },
         .{ .text = &.{"done"} },
     }, options);
     defer harness.deinit();
     kinds.spawner = harness.core.spawner();
 
     try harness.run("go");
-    try testing.expectEqual(2, harness.script.count());
-    try testing.expectEqualStrings(
-        "not run: jig.limits.agents allows 0 child agents at once",
-        harness.request(1).messages[2].tool_result.text,
+    const messages = harness.request(2).messages;
+    var wait_result: ?[]const u8 = null;
+    for (messages) |msg| switch (msg) {
+        .tool_result => |res| if (std.mem.eql(u8, res.call_id, "w")) {
+            wait_result = res.text;
+        },
+        else => {},
+    };
+    try testing.expect(
+        std.mem.find(u8, wait_result orelse "", "not run: jig.limits.agents allows 0 child agents at once") != null,
     );
 }
 
@@ -14591,7 +14636,6 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
             .selection = harness.core.root.selection,
             .place = harness.core.root.place,
             .task = "help",
-            .number = 1,
         }));
         try Session.create_tw.end(.reset);
     }

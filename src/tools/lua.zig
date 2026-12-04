@@ -936,6 +936,8 @@ fn executeNestedCall(
     child_ctx.call_id = child_id;
     child_ctx.hidden = hidden;
     child_ctx.actions = null;
+    child_ctx.background = false;
+    child_ctx.job = null;
     child_ctx.tools = .{
         .registry = available.registry,
         .ctx = available.ctx,

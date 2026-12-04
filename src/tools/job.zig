@@ -303,7 +303,21 @@ pub const Jobs = struct {
     pub const Error = Allocator.Error || Io.ConcurrentError || error{
         JobsFull,
         JobsDisabled,
-        JobStillRunning,
+    };
+
+    /// Replacement task specification for `Handle.handoff`.
+    pub const Handoff = struct {
+        label: ?[]const u8 = null,
+        sandbox_call: u64 = 0,
+        spill_fn: ?*const fn (
+            state: *anyopaque,
+            arena: Allocator,
+            io: Io,
+            total: u64,
+        ) Allocator.Error!?bash.Spilled = null,
+        state: *anyopaque,
+        run: *const fn (handle: Handle, state: *anyopaque) Outcome,
+        deinit: *const fn (gpa: Allocator, io: Io, state: *anyopaque) void,
     };
 
     /// Handle passed to a running background task.
@@ -328,6 +342,22 @@ pub const Jobs = struct {
 
         pub fn append(self: Handle, bytes: []const u8) void {
             self.job.append(bytes);
+        }
+
+        /// Hands this background job over to `next`. Once the current task
+        /// returns, `Jobs` frees its old state and runs `next.run` on the same
+        /// job slot and worker task. Takes ownership of `next.state` on success.
+        pub fn handoff(self: Handle, next: Handoff) Allocator.Error!void {
+            const job = self.job;
+            const jobs = job.jobs;
+            const owned_label = if (next.label) |label| try jobs.gpa.dupe(u8, label) else null;
+            errdefer if (owned_label) |label| jobs.gpa.free(label);
+
+            jobs.mutex.lockUncancelable(jobs.io);
+            defer jobs.mutex.unlock(jobs.io);
+            std.debug.assert(job.handoff == null);
+            job.handoff = next;
+            job.handoff_label = owned_label;
         }
     };
 
@@ -356,8 +386,6 @@ pub const Jobs = struct {
         seen: []const u8 = "",
         total: u64 = 0,
         sandbox_call: u64 = 0,
-        /// Optional fixed job id (for example, re-activating an ended child agent job).
-        reuse_id: ?u32 = null,
         /// Optional reader for spill file metadata during and after execution.
         spill_fn: ?*const fn (
             state: *anyopaque,
@@ -446,48 +474,6 @@ pub const Jobs = struct {
         self.* = undefined;
     }
 
-    /// Ensures future allocated job ids are strictly greater than `min_id`.
-    pub fn advancePast(self: *Jobs, min_id: u32) void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        if (self.next_id <= min_id) self.next_id = min_id + 1;
-    }
-
-    /// Reserves and returns the next unused job id so a caller can assign a
-    /// matching resource id (such as a child agent number) before calling `startTask`.
-    pub fn allocateId(self: *Jobs) u32 {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        const id = self.next_id;
-        self.next_id += 1;
-        return id;
-    }
-
-    /// Checks whether `agent_id` currently has capacity to start a job (or
-    /// re-activate `reuse_id`), returning `JobsDisabled`, `JobStillRunning`,
-    /// or `JobsFull` before expensive startup work begins.
-    pub fn canStart(self: *Jobs, agent_id: []const u8, reuse_id: ?u32) Error!void {
-        self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        const limit = self.max_per_agent;
-        if (limit != null and limit.? == 0) return error.JobsDisabled;
-        if (reuse_id) |target| {
-            if (self.entries.get(target)) |existing| {
-                if (existing.status == null or existing.waiters > 0) return error.JobStillRunning;
-                return;
-            }
-        }
-        const cap = limit orelse return;
-        var count: u32 = 0;
-        var has_reapable = false;
-        for (self.entries.values()) |entry| {
-            if (!std.mem.eql(u8, entry.agent_id, agent_id)) continue;
-            count += 1;
-            if (entry.status != null and entry.waiters == 0) has_reapable = true;
-        }
-        if (count >= cap and !has_reapable) return error.JobsFull;
-    }
-
     /// Starts `tool` with `args_json` as a background job for the caller in
     /// `ctx`, returning the assigned job id.
     pub fn startCall(
@@ -556,7 +542,7 @@ pub const Jobs = struct {
         job.total = initial_total;
         job.read_to = initial_total - content.partialEnd(task.seen);
 
-        const reserved = try self.reserveSlot(agent_id, job, task.reuse_id);
+        const reserved = try self.reserveSlot(agent_id, job);
         if (reserved.listener) |listener| {
             if (reserved.reaped) |old| {
                 if (old.id != job.id) {
@@ -591,21 +577,14 @@ pub const Jobs = struct {
     /// entry for that agent if the cap is reached, and starts its task.
     /// Leaves `job.ready` unset so `startTask` notifies observers before the
     /// worker task can emit output or finish.
-    fn reserveSlot(self: *Jobs, agent_id: []const u8, job: *Job, reuse_id: ?u32) Error!Reserved {
+    fn reserveSlot(self: *Jobs, agent_id: []const u8, job: *Job) Error!Reserved {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const limit = self.max_per_agent;
         if (limit != null and limit.? == 0) return error.JobsDisabled;
 
         var reaped: ?*Job = null;
-        if (reuse_id) |target| {
-            if (self.entries.get(target)) |existing| {
-                if (existing.status == null or existing.waiters > 0) return error.JobStillRunning;
-                reaped = self.entries.fetchOrderedRemove(target).?.value;
-            }
-        }
-
-        if (reaped == null) if (limit) |cap| {
+        if (limit) |cap| {
             var count: u32 = 0;
             var oldest_ended: ?u32 = null;
             for (self.entries.keys(), self.entries.values()) |id, entry| {
@@ -619,16 +598,16 @@ pub const Jobs = struct {
                 const victim = oldest_ended orelse return error.JobsFull;
                 reaped = self.entries.fetchOrderedRemove(victim).?.value;
             }
-        };
+        }
         errdefer if (reaped) |old| {
             self.entries.putAssumeCapacity(old.id, old);
         };
 
         try self.entries.ensureUnusedCapacity(self.gpa, 1);
-        job.id = reuse_id orelse self.next_id;
+        job.id = self.next_id;
         job.task = try self.io.concurrent(Job.runTask, .{job});
         job.has_task = true;
-        if (self.next_id <= job.id) self.next_id = job.id + 1;
+        self.next_id += 1;
         self.entries.putAssumeCapacity(job.id, job);
         const listener: ?Ended = if (self.ended) |ended| blk: {
             if (ended.on_start != null or (reaped != null and ended.on_remove != null)) {
@@ -925,6 +904,8 @@ const CallState = struct {
     fn run(handle: Jobs.Handle, raw: *anyopaque) Jobs.Outcome {
         const self: *CallState = @ptrCast(@alignCast(raw));
         self.ctx.abort = handle.abort();
+        self.ctx.background = true;
+        self.ctx.job = handle;
         self.ctx.output = .{ .ctx = handle.job, .send = Job.sendOutput };
         if (self.ctx.tools != null and self.allowed.len > 0) {
             self.ctx.tools.?.ctx = self;
@@ -966,6 +947,8 @@ const Job = struct {
     state: *anyopaque = undefined,
     run_fn: ?*const fn (handle: Jobs.Handle, state: *anyopaque) Jobs.Outcome = null,
     deinit_fn: ?*const fn (gpa: Allocator, io: Io, state: *anyopaque) void = null,
+    handoff: ?Jobs.Handoff = null,
+    handoff_label: ?[]const u8 = null,
     task: Io.Future(void) = undefined,
     has_task: bool = false,
     /// Set once `reserveSlot` commits so worker tasks never touch uninitialized state.
@@ -1005,6 +988,8 @@ const Job = struct {
     }
 
     fn deinit(self: *Job, gpa: Allocator, io: Io) void {
+        if (self.handoff) |pending| pending.deinit(gpa, io, pending.state);
+        if (self.handoff_label) |label| gpa.free(label);
         if (self.deinit_fn) |drop| drop(gpa, io, self.state);
         gpa.free(self.agent_id);
         gpa.free(self.call_id);
@@ -1123,9 +1108,40 @@ const Job = struct {
 
     fn runTask(self: *Job) void {
         const io = self.jobs.io;
+        const gpa = self.jobs.gpa;
         self.ready.waitUncancelable(io);
-        const outcome = self.run_fn.?(.{ .job = self }, self.state);
-        self.finish(outcome);
+        while (true) {
+            const run_fn = self.run_fn.?;
+            const state = self.state;
+            const outcome = run_fn(.{ .job = self }, state);
+
+            const prev_deinit, const prev_state = swap: {
+                self.jobs.mutex.lockUncancelable(io);
+                defer self.jobs.mutex.unlock(io);
+                const next = self.handoff orelse break :swap .{ null, undefined };
+                self.handoff = null;
+                const old_deinit = self.deinit_fn;
+                const old_state = self.state;
+                if (self.handoff_label) |new_label| {
+                    gpa.free(self.label);
+                    self.label = new_label;
+                    self.handoff_label = null;
+                }
+                self.sandbox_call = next.sandbox_call;
+                self.spill_fn = next.spill_fn;
+                self.state = next.state;
+                self.run_fn = next.run;
+                self.deinit_fn = next.deinit;
+                break :swap .{ old_deinit, old_state };
+            };
+
+            if (prev_deinit) |drop| {
+                drop(gpa, io, prev_state);
+                continue;
+            }
+            self.finish(outcome);
+            return;
+        }
     }
 
     fn finish(self: *Job, outcome: Jobs.Outcome) void {
@@ -1205,13 +1221,22 @@ fn snapshotCall(io: Io, target: *CallState, ctx: tools.Context, args_json: []con
     target.args_json = try arena.dupe(u8, args_json);
     var copy = ctx;
     copy.detail = null;
+    copy.notify = null;
     copy.activity = null;
     copy.actions = null;
     copy.cd = null;
     copy.seen = null;
     copy.nested = null;
     copy.output = null;
+    copy.background = true;
+    copy.job = null;
     copy.call_id = try arena.dupe(u8, ctx.call_id);
+    copy.call_summary = try arena.dupe(u8, ctx.call_summary);
+    if (ctx.agents) |given| {
+        const cloned = try arena.create(tools.agent.Agents);
+        cloned.* = try given.dupe(arena);
+        copy.agents = cloned;
+    }
     if (ctx.sandbox) |sb| {
         const cloned = try arena.create(sandbox.Sandbox);
         cloned.* = try sb.dupe(arena);
@@ -1734,6 +1759,87 @@ test "per-agent job cap reaps oldest ended job and refuses when all are running"
     try testing.expect(!reg.call(ctx, arena, "job", "{\"action\":\"status\",\"id\":3}").is_error);
 
     slow_gate.gate.set(testing.io);
+}
+
+test "Jobs.Handle.handoff transfers a running call to a replacement task without a second job" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const Replacement = struct {
+        const Self = @This();
+        fn run(handle: Jobs.Handle, _: *anyopaque) Jobs.Outcome {
+            handle.append("from handoff\n");
+            return .{ .status = .{ .exited = 7 }, .command_event = true };
+        }
+        fn deinit(gpa: Allocator, _: Io, raw: *anyopaque) void {
+            const self: *Self = @ptrCast(@alignCast(raw));
+            gpa.destroy(self);
+        }
+    };
+
+    const HandingOff = struct {
+        const Self = @This();
+        gate: Latch = .{},
+        fn exec(tool: *const tools.Tool, ctx: tools.Context, a: Allocator, _: []const u8) tools.Result {
+            const self: *Self = @ptrCast(@alignCast(tool.ctx.?));
+            _ = self.gate.wait(ctx.io, .none);
+            const handle = ctx.job orelse return tools.plainResult(a, "no job", true);
+            const state = handle.gpa().create(Replacement) catch return tools.plainResult(a, "oom", true);
+            state.* = .{};
+            handle.handoff(.{
+                .label = ctx.call_summary,
+                .state = state,
+                .run = Replacement.run,
+                .deinit = Replacement.deinit,
+            }) catch {
+                handle.gpa().destroy(state);
+                return tools.plainResult(a, "oom", true);
+            };
+            return tools.plainResult(a, "", false);
+        }
+    };
+
+    var handoff_state: HandingOff = .{};
+    const Registry = @import("../registry.zig").Registry;
+    var builder: Registry.Builder = try .init(arena);
+    try builder.register(.{
+        .name = "handoff_tool",
+        .description = "Hands off to a replacement task.",
+        .parameters_json = "{\"type\":\"object\"}",
+        .ctx = &handoff_state,
+        .execute = HandingOff.exec,
+    });
+    const reg = builder.registry();
+
+    var jobs: Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    var abort: Latch = .{};
+    const ephemeral_summary = try testing.allocator.dupe(u8, "handed label");
+    const ctx: tools.Context = .{
+        .io = testing.io,
+        .gpa = testing.allocator,
+        .environ = .empty,
+        .abort = &abort,
+        .jobs = &jobs,
+        .call_summary = ephemeral_summary,
+        .metadata = .{ .agent_id = "s" },
+    };
+
+    const started = reg.call(ctx, arena, "handoff_tool", "{\"background\":true}");
+    // Free the caller's call_summary before the worker runs to verify snapshotCall dupes it.
+    testing.allocator.free(ephemeral_summary);
+    handoff_state.gate.set(testing.io);
+    try testing.expect(!started.is_error);
+    try testing.expect(std.mem.find(u8, started.text, "job 1") != null);
+
+    const waited = (try jobs.wait(arena, "s", 1, 5000, &abort)).?;
+    try testing.expectEqual(Jobs.Status{ .exited = 7 }, waited.report.status.?);
+    try testing.expectEqualStrings("from handoff\n", waited.report.text);
+    const list = try jobs.list(arena, "s");
+    try testing.expectEqual(@as(usize, 1), list.len);
+    try testing.expectEqualStrings("handed label", list[0].label);
 }
 
 test "tailPreview keeps the end of kept output on UTF-8 and line boundaries" {

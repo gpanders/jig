@@ -285,14 +285,7 @@ pub const Registry = struct {
                 run_args = stripped.args_json;
             }
         }
-        if (run_bg) {
-            if (tool.handles_background) {
-                var bg_ctx = ctx;
-                bg_ctx.background = true;
-                return tool.execute(tool, bg_ctx, arena, run_args);
-            }
-            return startGenericJob(ctx, arena, tool, run_args);
-        }
+        if (run_bg) return startGenericJob(ctx, arena, tool, run_args);
         return tool.execute(tool, ctx, arena, run_args);
     }
 

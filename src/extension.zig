@@ -2407,8 +2407,10 @@ const ToolRun = struct {
             return null;
         };
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.lua_tool.execute);
-        pushBase(state, self.host, self.running.ctx.metadata, 2);
+        pushBase(state, self.host, self.running.ctx.metadata, 3);
         setTools(state, self.host, self.tool, .execute);
+        c.lua_pushboolean(state, @intFromBool(self.running.ctx.background));
+        c.lua_setfield(state, -2, "background");
         c.lua_pushlightuserdata(state, self.host);
         c.lua_pushcclosure(state, setActivity, 1);
         c.lua_setfield(state, -2, "activity");
@@ -3658,6 +3660,8 @@ fn executeTool(state_or_null: ?State) callconv(.c) c_int {
     if (!replaced) {
         nested.ctx.hidden = true;
         nested.ctx.call_summary = "";
+        nested.ctx.background = false;
+        nested.ctx.job = null;
     }
     return host.lua_actor.wait(state, &nested.wait, executedTool, @intCast(@intFromPtr(nested)));
 }
@@ -9044,6 +9048,183 @@ test "Lua tools declare background mode, run in background as coroutines, and re
     const other_parsed = try std.json.parseFromSliceLeaky(std.json.Value, t.dir.arena(), other_res.text, .{});
     try testing.expectEqual(@as(i64, 0), other_parsed.object.get("count").?.integer);
     try testing.expect(other_parsed.object.get("one") == null or other_parsed.object.get("one").? == .null);
+}
+
+test "Lua tool sees ctx.background and does not leak background to sub-tool calls" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.loadClean(
+        \\jig.tool {
+        \\  name = "probe_bg",
+        \\  execute = function(ctx, _args)
+        \\    return ctx.background and "bg" or "fg"
+        \\  end,
+        \\}
+        \\jig.tool {
+        \\  name = "outer_bg",
+        \\  execute = function(ctx, _args)
+        \\    local inner = ctx.tools.probe_bg.execute({})
+        \\    return (ctx.background and "bg" or "fg") .. ":" .. inner
+        \\  end,
+        \\}
+    );
+    const made = t.builder.registry();
+    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    t.host.jobs = &jobs;
+    defer t.host.jobs = null;
+
+    var ctx = t.dir.context();
+    ctx.jobs = &jobs;
+    ctx.tools = .{ .registry = &made };
+    ctx.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
+
+    const fg = made.call(ctx, t.dir.arena(), "probe_bg", "{}");
+    try testing.expect(!fg.is_error);
+    try testing.expectEqualStrings("fg", fg.text);
+
+    const started = made.call(ctx, t.dir.arena(), "outer_bg", "{\"background\":true}");
+    try testing.expect(!started.is_error);
+    const waited = made.call(ctx, t.dir.arena(), "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}");
+    try testing.expect(!waited.is_error);
+    try testing.expectStringStartsWith(waited.text, "bg:fg\n");
+}
+
+test "Lua wrapper replacing bash runs background=true via handoff without timeout and preserves exit code" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    const note_path = try t.dir.write("note.txt", "ok\n");
+    try t.loadClean(
+        \\local bash = jig.tools.bash
+        \\local parameters = bash.parameters
+        \\parameters.properties.description = { type = "string" }
+        \\jig.tool {
+        \\  name = "bash",
+        \\  description = bash.description,
+        \\  prompt = bash.prompt,
+        \\  parameters = parameters,
+        \\  actions = bash.actions,
+        \\  execute = function(ctx, args)
+        \\    if args.check_read then
+        \\      local text, err = ctx.tools.read.execute({ path = args.check_read })
+        \\      assert(not err and text:find("ok"), "helper read must run in foreground")
+        \\      args.check_read = nil
+        \\    end
+        \\    args.description = nil
+        \\    return ctx.tools.bash.execute(args)
+        \\  end,
+        \\}
+    );
+    const made = t.builder.registry();
+    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    t.host.jobs = &jobs;
+    defer t.host.jobs = null;
+
+    var ctx = t.dir.context();
+    ctx.jobs = &jobs;
+    ctx.tools = .{ .registry = &made };
+    ctx.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
+
+    const args_json = try std.json.Stringify.valueAlloc(t.dir.arena(), .{
+        .command = "sleep 1.2; echo done; exit 7",
+        .timeout = 1,
+        .cwd = t.dir.root,
+        .description = "slow command",
+        .check_read = note_path,
+        .background = true,
+    }, .{});
+    const started = made.call(ctx, t.dir.arena(), "bash", args_json);
+    try testing.expect(!started.is_error);
+    try testing.expect(std.mem.startsWith(u8, started.text, "[started job 1 (bash) in the background;"));
+
+    const waited = made.call(ctx, t.dir.arena(), "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}");
+    try testing.expect(!waited.is_error);
+    try testing.expect(std.mem.find(u8, waited.text, "timed out") == null);
+    try testing.expect(std.mem.find(u8, waited.text, "done") != null);
+    try testing.expect(std.mem.find(u8, waited.text, "exit code 7") != null);
+}
+
+test "Lua wrapper replacing agent runs transparently through job handoff" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+
+    const Stub = struct {
+        fn spawn(
+            _: *anyopaque,
+            tool_ctx: tools.Context,
+            arena: Allocator,
+            title: []const u8,
+            _: *const agents.Definition,
+            _: []const u8,
+        ) tools.Result {
+            const handle = tool_ctx.job orelse return tools.plainResult(arena, "missing job", true);
+            const TaskState = struct {
+                fn run(_: tools.Jobs.Handle, _: *anyopaque) tools.Jobs.Outcome {
+                    return .{
+                        .status = .completed,
+                        .text = "agent reply",
+                        .event_header = "agent 1 ended with this reply:",
+                    };
+                }
+                fn deinit(gpa: Allocator, _: Io, raw: *anyopaque) void {
+                    gpa.destroy(@as(*u8, @ptrCast(@alignCast(raw))));
+                }
+            };
+            const box = handle.gpa().create(u8) catch return tools.plainResult(arena, "oom", true);
+            box.* = 0;
+            handle.handoff(.{
+                .label = title,
+                .state = box,
+                .run = TaskState.run,
+                .deinit = TaskState.deinit,
+            }) catch {
+                handle.gpa().destroy(box);
+                return tools.plainResult(arena, "oom", true);
+            };
+            return tools.plainResult(arena, "", false);
+        }
+    };
+    var kinds: tools.agent.Agents = .{ .spawner = .{ .ctx = @ptrFromInt(8), .run = Stub.spawn } };
+    try t.builder.register(kinds.tool());
+
+    try t.loadClean(
+        \\local orig = jig.tools.agent
+        \\jig.tool {
+        \\  name = "agent",
+        \\  description = orig.description,
+        \\  prompt = orig.prompt,
+        \\  parameters = orig.parameters,
+        \\  background = orig.background,
+        \\  execute = function(ctx, args)
+        \\    assert(ctx.background == true, "wrapped agent must see ctx.background")
+        \\    return ctx.tools.agent.execute(args)
+        \\  end,
+        \\}
+    );
+    const made = t.builder.registry();
+    var jobs: tools.Jobs = .init(testing.allocator, testing.io);
+    defer jobs.deinit();
+    t.host.jobs = &jobs;
+    defer t.host.jobs = null;
+
+    var ctx = t.dir.context();
+    ctx.jobs = &jobs;
+    ctx.tools = .{ .registry = &made };
+    ctx.metadata = .{ .agent = &agents.default, .agent_id = "agent-a" };
+
+    const started = made.call(ctx, t.dir.arena(), "agent", "{\"description\":\"check\",\"prompt\":\"go\"}");
+    try testing.expect(!started.is_error);
+    try testing.expect(std.mem.startsWith(u8, started.text, "[started job 1 (agent) in the background;"));
+
+    const waited = made.call(ctx, t.dir.arena(), "job", "{\"action\":\"wait\",\"id\":1,\"timeout\":5}");
+    try testing.expect(!waited.is_error);
+    try testing.expectStringStartsWith(waited.text, "agent reply\n");
+    const list = try jobs.list(t.dir.arena(), "agent-a");
+    try testing.expectEqual(@as(usize, 1), list.len);
 }
 
 const FixedUsage = struct {

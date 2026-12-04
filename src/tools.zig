@@ -56,9 +56,13 @@ pub const Context = struct {
     sandbox: ?*const sandbox.Sandbox = null,
     /// Interactive action queue for a running call. Null when actions are unavailable.
     actions: ?*Actions = null,
-    /// Set when the caller requested background execution (`background = true`
-    /// or a `.always` tool) and the tool opted into `handles_background`.
+    /// Set when this call runs in the background (`background = true` or a
+    /// `.always` tool).
     background: bool = false,
+    /// Active background job handle for this call, allowing a tool to hand off
+    /// the job to a specialized task via `handoff`. Null in the foreground or
+    /// in sub-tool calls.
+    job: ?Jobs.Handle = null,
     /// Where commands go on in the background. Null when they cannot.
     jobs: ?*Jobs = null,
     /// Changes the working directory of the agent that made the call. Null
@@ -370,10 +374,6 @@ pub const Tool = struct {
     concurrent: bool = false,
     /// Whether calls of this tool may run as background jobs.
     background: Background = .allowed,
-    /// When true, `Registry.execute` calls `execute` directly with `ctx.background = true`
-    /// instead of automatically wrapping the call in `Jobs.startCall`, letting the tool
-    /// validate synchronously or hand off its own background task via `ctx.jobs.startTask`.
-    handles_background: bool = false,
     /// Where this tool is offered to the model.
     visibility: Visibility = .both,
     /// Optional summary of the tool's namespace (the prefix before `__`).
@@ -452,10 +452,6 @@ fn Builtin(comptime module: type) type {
                 module.definition.background
             else
                 .allowed,
-            .handles_background = if (@hasField(@TypeOf(module.definition), "handles_background"))
-                module.definition.handles_background
-            else
-                false,
             .visibility = if (@hasField(@TypeOf(module.definition), "visibility"))
                 module.definition.visibility
             else

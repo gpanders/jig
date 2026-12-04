@@ -95,6 +95,7 @@ Callbacks invoked by Jig receive a context table `ctx` as their first argument (
 | `ctx.agent` | Tool `execute`, `ctx.after` callbacks, and hooks other than `ui_attach` | The agent of the request, call or run: its `id` (the session ID for the root, `<session ID>/<number>` for a child agent), the `parent` that started it (`nil` for the root), `name`, `description`, and the `tools`, `model`, and `thinking` that its definition sets or takes from its parent agent. When `tools` is `nil`, the agent may use the session tools except those in the `without` list. `nil` outside an agent's run. Changes to the table have no effect. |
 | `ctx.after(seconds, fn)` | Callbacks with `ctx.agent` | Schedules `fn(ctx)` once after `seconds` (a finite number >= 0) with a context for the same agent. Returns a `jig.Timer` handle with `cancel()`. Absent (`nil`) when `ctx.agent` is `nil`. Canceled automatically when the agent ends. |
 | `ctx.tools` | Tool `execute`, `rendercall`, `renderresult` | Table of tools callable in the current scope. |
+| `ctx.background` | Tool `execute` | `true` when this tool call is running as a background job, `false` in the foreground. |
 | `ctx.activity(text)` | Tool `execute` | Displays `text` in place of `"Working"` until the run ends (also in terminal status). Raises an error if called after `execute` returns. |
 
 ## Render calls and results

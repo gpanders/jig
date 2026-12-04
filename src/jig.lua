@@ -93,6 +93,7 @@ jig = {}
 ---@field tools table<string, jig.ToolMethods> Tools callable in this scope, by name. Unavailable tools are nil. The tool's own name refers to the tool it replaced.
 
 ---@class jig.ToolContext: jig.RenderContext
+---@field background boolean Whether this tool call is running as a background job.
 ---@field activity fun(text: string) Sets the run's activity to `text` in place of `"Working"` until the run ends. Raises an error if called after `execute` returns.
 
 ---@class jig.Part One part of a MIME-bundled tool body.

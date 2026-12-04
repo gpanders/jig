@@ -27,7 +27,6 @@ pub const definition = .{
     },
     .Args = Args,
     .execute = execute,
-    .handles_background = true,
     .actions = &[_]tools.Action{
         .{ .name = "stop", .label = "Stop" },
         .{ .name = "background", .label = "Run in background" },
@@ -519,6 +518,7 @@ pub fn execute(ctx: tools.Context, arena: std.mem.Allocator, args: Args) !Output
     const command = args.command.value;
     const cwd = try ctx.resolve(arena, if (args.cwd) |given| given.value else ".");
     if (ctx.background) {
+        if (ctx.job) |job_handle| return handoffJob(ctx, arena, job_handle, command, cwd);
         const jobs = ctx.jobs orelse return invalid(ctx, "background jobs are not available here");
         return startJob(ctx, arena, jobs, command, cwd);
     }
@@ -659,6 +659,34 @@ const DetachedProcess = struct {
     lines: u64 = 0,
     total: u64 = 0,
 
+    fn create(
+        gpa: std.mem.Allocator,
+        spawned: Spawned,
+        seen: []const u8,
+        total: u64,
+        file: ?OutputFile,
+    ) std.mem.Allocator.Error!*DetachedProcess {
+        const state = try gpa.create(DetachedProcess);
+        errdefer gpa.destroy(state);
+        state.* = .{
+            .pid = spawned.pid,
+            .output = spawned.output,
+            .call = spawned.call,
+            .lines = std.mem.countScalar(u8, seen, '\n'),
+            .total = @max(total, seen.len),
+        };
+        if (file) |given| {
+            state.file = given;
+            state.file.?.name = try gpa.dupe(u8, given.name);
+        }
+        errdefer if (state.file) |given| gpa.free(given.name);
+        if (state.file != null and state.file.?.file == null) {
+            try state.prefix.appendSlice(gpa, seen);
+        }
+        errdefer state.prefix.deinit(gpa);
+        return state;
+    }
+
     fn start(
         jobs: *Jobs,
         agent_id: []const u8,
@@ -670,24 +698,8 @@ const DetachedProcess = struct {
         started: std.Io.Timestamp,
         file: ?OutputFile,
     ) Jobs.Error!u32 {
-        const state = try jobs.gpa.create(DetachedProcess);
-        errdefer jobs.gpa.destroy(state);
-        state.* = .{
-            .pid = spawned.pid,
-            .output = spawned.output,
-            .call = spawned.call,
-            .lines = std.mem.countScalar(u8, seen, '\n'),
-            .total = @max(total, seen.len),
-        };
-        if (file) |given| {
-            state.file = given;
-            state.file.?.name = try jobs.gpa.dupe(u8, given.name);
-        }
-        errdefer if (state.file) |given| jobs.gpa.free(given.name);
-        if (state.file != null and state.file.?.file == null) {
-            try state.prefix.appendSlice(jobs.gpa, seen);
-        }
-        errdefer state.prefix.deinit(jobs.gpa);
+        const state = try create(jobs.gpa, spawned, seen, total, file);
+        errdefer deinit(jobs.gpa, jobs.io, state);
         return jobs.startTask(agent_id, .{
             .tool = "bash",
             .label = command,
@@ -819,6 +831,45 @@ const DetachedProcess = struct {
         gpa.destroy(self);
     }
 };
+
+fn handoffJob(
+    ctx: tools.Context,
+    arena: std.mem.Allocator,
+    handle: Jobs.Handle,
+    command: []const u8,
+    cwd: []const u8,
+) !Output {
+    const file: ?OutputFile = if (ctx.spill) |spill|
+        try .init(arena, spill, ctx.call_id)
+    else
+        null;
+    const spawned = try spawn(ctx, arena, command, cwd);
+    const state = DetachedProcess.create(handle.gpa(), spawned, "", 0, file) catch |err| {
+        killGroup(spawned.pid);
+        var child = spawned.child();
+        child.kill(ctx.io);
+        spawned.output.close(ctx.io);
+        spawned.call.end(ctx.io);
+        return err;
+    };
+    handle.handoff(.{
+        .label = if (ctx.call_summary.len > 0) ctx.call_summary else command,
+        .sandbox_call = spawned.call.id,
+        .spill_fn = DetachedProcess.readSpill,
+        .state = state,
+        .run = DetachedProcess.run,
+        .deinit = DetachedProcess.deinit,
+    }) catch |err| {
+        killGroup(spawned.pid);
+        var child = spawned.child();
+        child.kill(ctx.io);
+        spawned.output.close(ctx.io);
+        spawned.call.end(ctx.io);
+        DetachedProcess.deinit(handle.gpa(), ctx.io, state);
+        return err;
+    };
+    return .{ .text = "" };
+}
 
 fn startJob(
     ctx: tools.Context,
@@ -2111,6 +2162,10 @@ test "a bash call runs until its command or job ends" {
     _ = dir.call("bash", .{ .command = "true", .cwd = dir.root });
     try testing.expectEqual(0, calls.running(testing.io));
     _ = dir.call("bash", .{ .command = "sleep 30", .cwd = dir.root, .background = true });
+    for (0..200) |_| {
+        if (calls.running(testing.io) == 1) break;
+        sleepMs(10);
+    }
     try testing.expectEqual(1, calls.running(testing.io));
     _ = dir.call("job", .{ .action = "stop", .id = 1 });
     for (0..1000) |_| {

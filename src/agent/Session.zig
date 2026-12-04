@@ -132,8 +132,6 @@ pub const Options = struct {
     place: *Place,
     /// The first prompt.
     task: []const u8,
-    /// Optional fixed number matching the job id.
-    number: ?u32 = null,
 };
 
 pub const ReopenOptions = struct {
@@ -197,7 +195,7 @@ pub fn create(core: *Core, options: Options) error{OutOfMemory}!*Session {
         self.deinit();
         gpa.destroy(self);
     }
-    try self.assignId(options.number);
+    try self.assignId();
     try self.addPrompt(try gpa.dupe(u8, options.task), self.clock());
     core.status_lock.lockUncancelable(core.io);
     defer core.status_lock.unlock(core.io);
@@ -317,18 +315,18 @@ pub fn useFile(self: *Session, file: ?*Journal) void {
     self.unrecorded = false;
 }
 
-/// Gives the child agent its number (from `preferred` when set, else next free)
-/// and records its session in a new file under that number.
-fn assignId(self: *Session, preferred: ?u32) error{OutOfMemory}!void {
-    self.number = self.record(preferred);
+/// Gives the child agent the next free number and records its session in a new
+/// file under that number.
+fn assignId(self: *Session) error{OutOfMemory}!void {
+    self.number = self.record();
     self.id = try self.memory.allocator().print("{s}/{d}", .{ self.core.id, self.number });
 }
 
-/// Takes `preferred` (or the next id) and records the session in a file under
-/// it when the session is recorded. Returns the id.
-fn record(self: *Session, preferred: ?u32) u32 {
+/// Takes the next agent id and records the session in a file under it when
+/// the session is recorded. Returns the id.
+fn record(self: *Session) u32 {
     const core = self.core;
-    var id = preferred orelse core.next_agent.fetchAdd(1, .monotonic);
+    var id = core.next_agent.fetchAdd(1, .monotonic);
     const dir = core.session_dir orelse return id;
     const failed = "cannot write the session file of a child agent; its run is not recorded";
     const file = core.gpa.create(Journal) catch {
@@ -344,7 +342,7 @@ fn record(self: *Session, preferred: ?u32) u32 {
     for (0..max_taken_ids) |_| {
         file.createAgent(core.io, dir, core.id, id, self.place.cwd, meta) catch |err| switch (err) {
             error.PathAlreadyExists => {
-                id = if (core.jobs) |jobs| jobs.allocateId() else core.next_agent.fetchAdd(1, .monotonic);
+                id = core.next_agent.fetchAdd(1, .monotonic);
                 continue;
             },
             else => break,
