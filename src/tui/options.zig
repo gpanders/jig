@@ -367,14 +367,20 @@ pub const Theme = struct {
             .queued = optStyle(ui.queued, accent),
             .decoration = optStyle(ui.decoration, muted),
             .running = optStyle(ui.running, accent),
-            .done = optStyle(ui.done, themes.merge(roles.get(.added), .{ .dim = true })),
+            .done = optStyle(ui.done, if (self.roles.added != null) roles.get(.added) else base.done),
             .failed = optStyle(ui.failed, roles.get(.err)),
             .tool_running = tool_running,
-            .tool_running_name = optStyle(ui.tool_running_name, themes.merge(tool_running, .{ .bold = true })),
+            .tool_running_name = optStyle(
+                ui.tool_running_name,
+                if (ui.tool_running) |s| s.toVaxis() else base.tool_running_name,
+            ),
             .tool_done = tool_done,
             .tool_done_name = optStyle(ui.tool_done_name, tool_done),
             .tool_failed = tool_failed,
-            .tool_failed_name = optStyle(ui.tool_failed_name, themes.merge(tool_failed, .{ .bold = true })),
+            .tool_failed_name = optStyle(
+                ui.tool_failed_name,
+                if (ui.tool_failed) |s| s.toVaxis() else base.tool_failed_name,
+            ),
             .event = optStyle(ui.event, if (custom_accent) accent else base.event),
             .notice_error = optStyle(ui.notice_error, roles.get(.err)),
             .notice_warning = optStyle(ui.notice_warning, roles.get(.warning)),
@@ -1172,7 +1178,7 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
     try testing.expectEqual(nord8, derived.focus.fg);
     try testing.expect(derived.focus.bold);
     try testing.expectEqual(nord14, derived.done.fg);
-    try testing.expect(derived.done.dim);
+    try testing.expect(!derived.done.dim);
     try testing.expectEqual(nord11, derived.failed.fg);
     try testing.expectEqual(nord3, derived.tool_done.fg);
     try testing.expectEqual(nord3, derived.tool_done_name.fg);
@@ -1197,11 +1203,16 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
             ",\"theme\":{\"roles\":{\"accent\":\"#88c0d0\"}," ++
             "\"syntax\":{\"keyword\":{\"fg\":\"#81a1c1\",\"bold\":true},\"comment\":8}," ++
             "\"markdown\":{\"code\":\"#8fbcbb\",\"link\":{\"fg\":\"#81a1c1\",\"underline\":false}}," ++
-            "\"ui\":{\"editor_border\":\"#5e81ac\",\"selection\":{\"bg\":\"#434c5e\"}," ++
+            "\"ui\":{\"editor_border\":\"#5e81ac\",\"tool_running\":\"#e5e9f0\",\"tool_failed\":\"#d8dee9\"," ++
+            "\"selection\":{\"bg\":\"#434c5e\"}," ++
             "\"selected\":{\"fg\":\"#eceff4\",\"bg\":\"#434c5e\"},\"match\":{\"fg\":\"#88c0d0\",\"bold\":true}}}}",
         &problem,
     );
     const full_look = Look.of(full);
+    try testing.expectEqual(vaxis.Color{ .rgb = .{ 0xe5, 0xe9, 0xf0 } }, full_look.theme.tool_running_name.fg);
+    try testing.expect(!full_look.theme.tool_running_name.bold);
+    try testing.expectEqual(nord4, full_look.theme.tool_failed_name.fg);
+    try testing.expect(!full_look.theme.tool_failed_name.bold);
     try testing.expectEqualStrings(">", full_look.focus.glyph);
     try testing.expectEqual(nord8, full_look.focus.style.fg);
     try testing.expectEqual(vaxis.Color{ .rgb = .{ 0x81, 0xa1, 0xc1 } }, full_look.theme.syntaxStyle(.keyword).fg);

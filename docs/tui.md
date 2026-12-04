@@ -148,7 +148,7 @@ A theme table has four optional groups:
 
 Each slot accepts either a color shorthand (setting `fg`) or a style table `{ fg?, bg?, bold?, italic?, dim?, underline?, strikethrough?, reverse? }`. Colors accept a `0` to `255` palette index, a `#rrggbb` hex string, or `"default"`.
 
-Omitted `markdown` and `ui` slots derive from `roles` (for example, `done` uses dim `added`, `failed` and `notice_error` use `error`, `decoration`, `scrollbar`, `tool_done`, and `tool_done_name` use `muted`, `tool_running_name` and `tool_failed_name` bold `tool_running` and `tool_failed`, and `heading`, `link`, `focus`, and `footer` use `accent`). A minimal theme only needs `roles` and `syntax`.
+Omitted `markdown` and `ui` slots derive from `roles` (for example, `done` uses `added`, `failed` and `notice_error` use `error`, `decoration`, `scrollbar`, `tool_done`, and `tool_done_name` use `muted`, `tool_running_name` and `tool_failed_name` inherit `tool_running` and `tool_failed` when set, and `heading`, `link`, `focus`, and `footer` use `accent`). A minimal theme only needs `roles` and `syntax`.
 
 ## Dialogs
 
