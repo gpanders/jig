@@ -2344,7 +2344,7 @@ pub const Core = struct {
                 arena,
                 arena.print(
                     "too many background jobs: jig.limits.jobs allows {d} per agent, and all are still running",
-                    .{jobs.max_per_agent},
+                    .{jobs.max_per_agent orelse 0},
                 ) catch "too many background jobs",
                 true,
             ),
@@ -2391,7 +2391,7 @@ pub const Core = struct {
                 ),
                 .full => tools.plainResult(arena, arena.print(
                     "not run: jig.limits.agents allows {d} child agent{s} at once",
-                    .{ self.limits.agents, if (self.limits.agents == 1) "" else "s" },
+                    .{ self.limits.agents orelse 0, if ((self.limits.agents orelse 0) == 1) "" else "s" },
                 ) catch "not run: too many child agents run at once", true),
             };
         }

@@ -854,7 +854,7 @@ fn startJob(
                 ctx,
                 try arena.print(
                     "too many background jobs: jig.limits.jobs allows {d} per agent, and all are still running",
-                    .{jobs.max_per_agent},
+                    .{jobs.max_per_agent orelse 0},
                 ),
             ),
             else => err,

@@ -1042,7 +1042,12 @@ pub const Host = struct {
                         &.{}
                     else
                         readServers(state, self.arena, index),
-                    compaction.Settings, agents.Limits, tools.lua.Limits => field.* = switch (kind) {
+                    agents.Limits => field.* = switch (kind) {
+                        c.LUA_TNIL => .{ .agents = null, .depth = null, .jobs = null },
+                        c.LUA_TTABLE => readLimits(state, self.arena, index, who),
+                        else => lua.raise(state, who ++ " must be a table", .{}),
+                    },
+                    compaction.Settings, tools.lua.Limits => field.* = switch (kind) {
                         c.LUA_TNIL => .{},
                         c.LUA_TTABLE => readAt(state, @TypeOf(field.*), self.arena, index, who),
                         else => lua.raise(state, who ++ " must be a table", .{}),
@@ -1051,6 +1056,16 @@ pub const Host = struct {
                 }
             }
         };
+    }
+
+    fn readLimits(state: State, arena: Allocator, index: c_int, who: []const u8) agents.Limits {
+        const Raw = struct {
+            agents: ?u32 = null,
+            depth: ?u32 = null,
+            jobs: ?u32 = null,
+        };
+        const raw = readAt(state, Raw, arena, index, who);
+        return .{ .agents = raw.agents, .depth = raw.depth, .jobs = raw.jobs };
     }
 
     /// Parses the sandbox table at stack `index` (base rules plus per-command rules).
@@ -8430,6 +8445,28 @@ test "jig.limits reads its default and a new limit" {
     );
     const read = try t.host.readSettings(t.dir.arena(), .{});
     try testing.expectEqual(agents.Limits{ .agents = 2, .depth = 3, .jobs = 4 }, read.limits);
+    try testing.expectEqual(0, t.host.notices.items.len);
+}
+
+test "jig.limits treats nil fields and table replacement omissions as unlimited" {
+    var t: TestHost = undefined;
+    try t.init(.{});
+    defer t.deinit();
+    try t.host.setSettings(.{});
+    try t.loadClean(
+        \\jig.limits.jobs = nil
+        \\jig.limits.depth = 0
+    );
+    const partial = try t.host.readSettings(t.dir.arena(), .{});
+    try testing.expectEqual(agents.Limits{ .agents = 8, .depth = 0, .jobs = null }, partial.limits);
+
+    try t.loadClean("jig.limits = { agents = 4 }");
+    const replaced = try t.host.readSettings(t.dir.arena(), .{});
+    try testing.expectEqual(agents.Limits{ .agents = 4, .depth = null, .jobs = null }, replaced.limits);
+
+    try t.loadClean("jig.limits = nil");
+    const cleared = try t.host.readSettings(t.dir.arena(), .{});
+    try testing.expectEqual(agents.Limits{ .agents = null, .depth = null, .jobs = null }, cleared.limits);
     try testing.expectEqual(0, t.host.notices.items.len);
 }
 

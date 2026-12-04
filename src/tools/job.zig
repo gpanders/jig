@@ -233,8 +233,8 @@ const max_event_result = 2048;
 pub const Jobs = struct {
     gpa: Allocator,
     io: Io,
-    /// Maximum jobs (running and ended) held per agent.
-    max_per_agent: u32 = 16,
+    /// Maximum jobs (running and ended) held per agent. Null means unlimited; 0 disables jobs.
+    max_per_agent: ?u32 = 16,
     /// Held briefly by job tasks and by callers that read or manage them.
     mutex: Io.Mutex = .init,
     /// Insertion-ordered map from job id to job, so the oldest ended entry for
@@ -469,13 +469,15 @@ pub const Jobs = struct {
     pub fn canStart(self: *Jobs, agent_id: []const u8, reuse_id: ?u32) Error!void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.max_per_agent == 0) return error.JobsDisabled;
+        const limit = self.max_per_agent;
+        if (limit != null and limit.? == 0) return error.JobsDisabled;
         if (reuse_id) |target| {
             if (self.entries.get(target)) |existing| {
                 if (existing.status == null or existing.waiters > 0) return error.JobStillRunning;
                 return;
             }
         }
+        const cap = limit orelse return;
         var count: u32 = 0;
         var has_reapable = false;
         for (self.entries.values()) |entry| {
@@ -483,7 +485,7 @@ pub const Jobs = struct {
             count += 1;
             if (entry.status != null and entry.waiters == 0) has_reapable = true;
         }
-        if (count >= self.max_per_agent and !has_reapable) return error.JobsFull;
+        if (count >= cap and !has_reapable) return error.JobsFull;
     }
 
     /// Starts `tool` with `args_json` as a background job for the caller in
@@ -592,7 +594,8 @@ pub const Jobs = struct {
     fn reserveSlot(self: *Jobs, agent_id: []const u8, job: *Job, reuse_id: ?u32) Error!Reserved {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (self.max_per_agent == 0) return error.JobsDisabled;
+        const limit = self.max_per_agent;
+        if (limit != null and limit.? == 0) return error.JobsDisabled;
 
         var reaped: ?*Job = null;
         if (reuse_id) |target| {
@@ -602,7 +605,7 @@ pub const Jobs = struct {
             }
         }
 
-        if (reaped == null) {
+        if (reaped == null) if (limit) |cap| {
             var count: u32 = 0;
             var oldest_ended: ?u32 = null;
             for (self.entries.keys(), self.entries.values()) |id, entry| {
@@ -612,11 +615,11 @@ pub const Jobs = struct {
                     oldest_ended = id;
                 }
             }
-            if (count >= self.max_per_agent) {
+            if (count >= cap) {
                 const victim = oldest_ended orelse return error.JobsFull;
                 reaped = self.entries.fetchOrderedRemove(victim).?.value;
             }
-        }
+        };
         errdefer if (reaped) |old| {
             self.entries.putAssumeCapacity(old.id, old);
         };
@@ -1722,6 +1725,13 @@ test "per-agent job cap reaps oldest ended job and refuses when all are running"
     const stopped = reg.call(ctx, arena, "job", "{\"action\":\"wait\",\"id\":3,\"timeout\":5}");
     try testing.expect(!stopped.is_error);
     try testing.expect(std.mem.find(u8, stopped.text, "was stopped") != null);
+
+    // With max_per_agent = null (unlimited), additional jobs start without reaping earlier entries.
+    jobs.max_per_agent = null;
+    const unlimited = reg.call(ctx, arena, "fast", "{\"background\":true}");
+    try testing.expect(!unlimited.is_error);
+    try testing.expect(std.mem.find(u8, unlimited.text, "job 5") != null);
+    try testing.expect(!reg.call(ctx, arena, "job", "{\"action\":\"status\",\"id\":3}").is_error);
 
     slow_gate.gate.set(testing.io);
 }

@@ -643,7 +643,9 @@ fn agentDefinition(self: *const Session) *const agents.Definition {
 }
 
 fn mayUse(self: *const Session, name: []const u8) bool {
-    if (std.mem.eql(u8, name, tools.agent.tool_name) and self.depth >= self.core.limits.depth) return false;
+    if (std.mem.eql(u8, name, tools.agent.tool_name)) {
+        if (self.core.limits.depth) |limit| if (self.depth >= limit) return false;
+    }
     return self.agentDefinition().mayUse(name);
 }
 

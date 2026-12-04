@@ -312,7 +312,7 @@ pub const Registry = struct {
             error.JobsFull => return tools.fail(
                 arena,
                 "too many background jobs: jig.limits.jobs allows {d} per agent, and all are still running",
-                .{jobs.max_per_agent},
+                .{jobs.max_per_agent orelse 0},
             ),
             else => return tools.fail(arena, "cannot start background job: {s}", .{@errorName(err)}),
         };
