@@ -241,46 +241,48 @@ pub fn deinit(self: *Bridge) void {
 }
 
 pub fn connect(self: *Bridge, arena: Allocator, target: Cores.Target) !*Client {
+    if (self.stopping.load(.acquire)) return error.Stopping;
     const sock_path = try target.socketPath(arena, self.io, self.runtime_parent);
     const addr = try shims.unixAddress(sock_path);
     const stream = try addr.connect(self.io);
-    const fd = stream.socket.handle;
-    errdefer {
-        const f: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
-        f.close(self.io);
-    }
 
-    const live_copy: ?[]u8 = switch (target) {
-        .live => |p| try self.gpa.dupe(u8, p),
-        .spawned => null,
+    const client = initClient: {
+        const fd = stream.socket.handle;
+        errdefer {
+            const f: Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
+            f.close(self.io);
+        }
+
+        const live_copy: ?[]u8 = switch (target) {
+            .live => |p| try self.gpa.dupe(u8, p),
+            .spawned => null,
+        };
+        errdefer if (live_copy) |p| self.gpa.free(p);
+
+        const c = try self.gpa.create(Client);
+        var raw_token: [8]u8 = undefined;
+        self.io.random(&raw_token);
+        c.* = .{
+            .gpa = self.gpa,
+            .io = self.io,
+            .bridge = self,
+            .token = std.fmt.bytesToHex(raw_token, .lower),
+            .fd = fd,
+            .target = if (live_copy) |p| .{ .live = p } else target,
+            .live_path = live_copy,
+            .runtime_parent = self.runtime_parent,
+        };
+        break :initClient c;
     };
-    errdefer if (live_copy) |p| self.gpa.free(p);
-
-    const client = try self.gpa.create(Client);
-    errdefer self.gpa.destroy(client);
-
-    var raw_token: [8]u8 = undefined;
-    self.io.random(&raw_token);
-    client.* = .{
-        .gpa = self.gpa,
-        .io = self.io,
-        .bridge = self,
-        .token = std.fmt.bytesToHex(raw_token, .lower),
-        .fd = fd,
-        .target = if (live_copy) |p| .{ .live = p } else target,
-        .live_path = live_copy,
-        .runtime_parent = self.runtime_parent,
-    };
+    errdefer client.release();
 
     self.lock.lockUncancelable(self.io);
     if (self.stopping.load(.acquire)) {
         self.lock.unlock(self.io);
-        client.release();
         return error.Stopping;
     }
     self.clients.put(self.gpa, client.tokenSlice(), client) catch |err| {
         self.lock.unlock(self.io);
-        client.release();
         return err;
     };
     self.lock.unlock(self.io);
@@ -289,7 +291,6 @@ pub fn connect(self: *Bridge, arena: Allocator, target: Cores.Target) !*Client {
         self.lock.lockUncancelable(self.io);
         _ = self.clients.swapRemove(client.tokenSlice());
         self.lock.unlock(self.io);
-        client.release();
         return err;
     };
     return client;
@@ -387,6 +388,7 @@ fn releaseSnapshot(self: *Bridge, snapshot: []*Client) void {
 }
 
 const testing = std.testing;
+const helpers = @import("../testing.zig");
 
 test "a browser that reads slowly gets every message from the core" {
     const io = testing.io;
@@ -428,4 +430,56 @@ test "a browser that reads slowly gets every message from the core" {
         },
         .timeout, .closed => return error.TestUnexpectedResult,
     };
+}
+
+test "connect fails cleanly when the bridge is stopping" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
+    const addr = try shims.unixAddress(sock_path);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+
+    var bridge: Bridge = undefined;
+    bridge.init(testing.allocator, io, tmp.path());
+    defer bridge.deinit();
+    bridge.closeAll();
+
+    try testing.expectError(error.Stopping, bridge.connect(arena, .{ .live = sock_path }));
+}
+
+test "connect fails cleanly on allocation failure or unavailable concurrency" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), "sock" });
+    const addr = try shims.unixAddress(sock_path);
+    var server = try addr.listen(io, .{});
+    defer server.deinit(io);
+
+    for (0..3) |fail_index| {
+        var failing = testing.FailingAllocator.init(testing.allocator, .{ .fail_index = fail_index });
+        var bridge: Bridge = undefined;
+        bridge.init(failing.allocator(), io, tmp.path());
+        defer bridge.deinit();
+
+        try testing.expectError(error.OutOfMemory, bridge.connect(arena, .{ .live = sock_path }));
+    }
+
+    var no_threads: Io.Threaded = .init(testing.allocator, .{ .concurrent_limit = .nothing });
+    defer no_threads.deinit();
+    var bridge: Bridge = undefined;
+    bridge.init(testing.allocator, no_threads.io(), tmp.path());
+    defer bridge.deinit();
+
+    try testing.expectError(error.ConcurrencyUnavailable, bridge.connect(arena, .{ .live = sock_path }));
 }

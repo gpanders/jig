@@ -917,7 +917,9 @@ pub const App = struct {
     ) error{ NotFound, NoActiveSession, Unavailable }!*Bridge.Client {
         const target = (self.cores.resolveTarget(arena, sid) catch return error.NotFound) orelse
             return error.NoActiveSession;
-        if (self.bridge.connect(arena, target)) |client| return client else |_| {}
+        if (self.bridge.connect(arena, target)) |client| return client else |err| {
+            if (err == error.Stopping) return error.Unavailable;
+        }
         if (sid.len == 0) return error.Unavailable;
 
         const opened = self.cores.openSession(arena, sid, null) catch |err| switch (err) {
@@ -2315,6 +2317,43 @@ test "web: /dirs lists matching subdirectories and /open validates cwd" {
         try arena.print("{{\"session\":\"new\",\"cwd\":\"{s}/note.txt\"}}", .{tmp.path()}),
     );
     try testing.expectEqual(@as(u16, 400), open_file.status);
+}
+
+test "web: connectEventsClient returns Unavailable while stopping without opening a session" {
+    const io = testing.io;
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var tmp = try helpers.TempDir.init();
+    defer tmp.cleanup();
+    const sid = "20261204T000000-00000001";
+    try tmp.dir.createDirPath(io, sid);
+    const sock_path = try Io.Dir.path.join(arena, &.{ tmp.path(), sid, "sock" });
+    const unix_addr = try shims.unixAddress(sock_path);
+    var unix_server = try unix_addr.listen(io, .{});
+    defer unix_server.deinit(io);
+
+    const addr: Io.net.IpAddress = Io.net.IpAddress.parse("127.0.0.1", 0) catch unreachable;
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    const port = listener.socket.address.getPort();
+    var env: std.process.Environ.Map = .init(arena);
+
+    var app: App = undefined;
+    try app.init(testing.allocator, arena, io, &env, .{
+        .listener = listener,
+        .port = port,
+        .token = "tok123",
+        .jig_exe = "/nonexistent",
+        .core_args = &.{},
+        .runtime_parent = tmp.path(),
+        .sessions_root = null,
+        .assets_dir = null,
+    });
+    defer _ = app.close();
+    app.bridge.closeAll();
+
+    try testing.expectError(error.Unavailable, app.connectEventsClient(arena, sid));
 }
 
 fn findHeader(headers: []const u8, name: []const u8) ?[]const u8 {
