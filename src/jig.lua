@@ -24,7 +24,7 @@ jig = {}
 ---@field model? string Active model as `provider/name` (selected model outside a run, or nil if none is usable).
 ---@field thinking? "off"|"low"|"medium"|"high"|"max" Active thinking level for `model`, or nil if the model does not support thinking.
 ---@field agent? jig.AgentView The agent of the request, call or run, or nil outside an agent's run. Changes to the table have no effect.
----@field set (fun(key: "title", value: string?)) | (fun(key: "model", value: string)) | (fun(key: "thinking", value: "off"|"low"|"medium"|"high"|"max")) Updates `"title"`, `"model"`, or `"thinking"` for the agent of this context, or the root agent outside a run. Does not change fields already read from `ctx`.
+---@field set (fun(key: "title", value: string?)) | (fun(key: "activity", value: string?)) | (fun(key: "model", value: string)) | (fun(key: "thinking", value: "off"|"low"|"medium"|"high"|"max")) Updates `"title"`, `"activity"`, `"model"`, or `"thinking"` for the agent of this context, or the root agent outside a run. Does not change fields already read from `ctx`.
 ---@field history fun(options?: jig.HistoryOptions): jig.HistoryEntry[]?, integer? Reads one branch of the agent's conversation history as plain tables and returns `(entries, count)`, or nil outside an agent.
 ---@field usage fun(): jig.Usage? Returns token, cost, and context usage for this agent's tree, or nil outside an agent.
 ---@field compact fun(options?: jig.CompactOptions): boolean Queues a compaction of this agent's tree. Returns false if compaction cannot run (busy, no usable model, or outside an agent).
@@ -94,7 +94,6 @@ jig = {}
 
 ---@class jig.ToolContext: jig.RenderContext
 ---@field background boolean Whether this tool call is running as a background job.
----@field activity fun(text: string) Sets the run's activity to `text` in place of `"Working"` until the run ends. Raises an error if called after `execute` returns.
 
 ---@class jig.Part One part of a MIME-bundled tool body.
 ---@field title? string Optional heading shown above this part.

@@ -314,6 +314,7 @@ pub const Host = struct {
         ) SelectionError!void = null,
         title: ?*const fn (ctx: *anyopaque, arena: Allocator, agent: []const u8) []const u8 = null,
         set_title: ?*const fn (ctx: *anyopaque, agent: []const u8, text: []const u8) TitleError!void = null,
+        set_activity: ?*const fn (ctx: *anyopaque, agent: []const u8, text: []const u8) void = null,
         chat: ?*const fn (ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome = null,
         read_history: ?*const fn (
             ctx: *anyopaque,
@@ -382,6 +383,7 @@ pub const Host = struct {
                 .set_selection = setSelection,
                 .title = getTitle,
                 .set_title = setTitle,
+                .set_activity = setCoreActivity,
                 .chat = runChat,
                 .read_history = readHistory,
                 .list_actions = listActions,
@@ -428,6 +430,10 @@ pub const Host = struct {
 
         fn setTitle(ctx: *anyopaque, agent: []const u8, text: []const u8) TitleError!void {
             return coreOf(ctx).setTitle(agent, text);
+        }
+
+        fn setCoreActivity(ctx: *anyopaque, agent: []const u8, text: []const u8) void {
+            coreOf(ctx).setActivity(agent, text);
         }
 
         fn runChat(ctx: *anyopaque, arena: Allocator, req: provider.ChatRequest) provider.ChatOutcome {
@@ -2438,13 +2444,10 @@ const ToolRun = struct {
             return null;
         };
         _ = c.lua_rawgeti(state, c.LUA_REGISTRYINDEX, self.lua_tool.execute.?);
-        pushBase(state, self.host, self.running.ctx.metadata, 3);
+        pushBase(state, self.host, self.running.ctx.metadata, 2);
         setTools(state, self.host, self.exec_of, .execute);
         c.lua_pushboolean(state, @intFromBool(self.running.ctx.background));
         c.lua_setfield(state, -2, "background");
-        c.lua_pushlightuserdata(state, self.host);
-        c.lua_pushcclosure(state, setActivity, 1);
-        c.lua_setfield(state, -2, "activity");
         lua.pushJson(state, args);
         return 2;
     }
@@ -3002,6 +3005,21 @@ fn ctxSet(state_or_null: ?State) callconv(.c) c_int {
         };
         return 0;
     }
+    if (std.mem.eql(u8, key, "activity")) {
+        const text: []const u8 = switch (c.lua_type(state, 2)) {
+            c.LUA_TNIL, c.LUA_TNONE => "",
+            c.LUA_TSTRING => lua.string(state, 2).?,
+            else => lua.raise(state, "ctx.set: activity must be a string or nil", .{}),
+        };
+        if (host.core.set_activity) |set_activity| {
+            set_activity(host.core.ctx, agent, text);
+        } else if (host.job()) |work| {
+            if (work.running) |running| {
+                if (running.ctx.activity) |activity| activity.set(activity.ctx, text);
+            }
+        }
+        return 0;
+    }
     var model: ?[]const u8 = null;
     var level: ?models.Level = null;
     if (std.mem.eql(u8, key, "model")) {
@@ -3011,7 +3029,7 @@ fn ctxSet(state_or_null: ?State) callconv(.c) c_int {
         level = std.meta.stringToEnum(models.Level, lua.string(state, 2) orelse "") orelse
             lua.raise(state, "ctx.set: thinking must be one of off, low, medium, high, max", .{});
     } else {
-        lua.raise(state, "ctx.set: unknown key {s}; expected title, model, or thinking", .{key});
+        lua.raise(state, "ctx.set: unknown key {s}; expected title, activity, model, or thinking", .{key});
     }
     const set_selection = host.core.set_selection orelse lua.raise(state, "ctx.set: no session runs", .{});
     set_selection(host.core.ctx, agent, model, level) catch |err| {
@@ -3607,19 +3625,6 @@ fn pushAgent(state: State, agent: *const agents.Definition, run: tools.Context.M
 fn pushNow(state: State, ms: i64) void {
     c.lua_pushnumber(state, @as(f64, @floatFromInt(ms)) / std.time.ms_per_s);
     c.lua_setfield(state, -2, "now");
-}
-
-/// `ctx.activity(text)`: sets the text of the activity of the run, when the
-/// run has one.
-fn setActivity(state_or_null: ?State) callconv(.c) c_int {
-    const state = state_or_null.?;
-    const host = Host.of(state);
-    var len: usize = 0;
-    const text = c.luaL_checklstring(state, 1, &len);
-    const work = host.job() orelse lua.raise(state, "ctx.activity works only while the tool runs", .{});
-    const running = work.running orelse lua.raise(state, "ctx.activity works only while the tool runs", .{});
-    if (running.ctx.activity) |activity| activity.set(activity.ctx, text[0..len]);
-    return 0;
 }
 
 /// The most calls of `ctx.tools` that run inside each other.
@@ -7034,32 +7039,67 @@ test "ctx.tools runs allowed tools through hooks without UI output" {
     );
 }
 
-test "ctx.activity updates run activity text and is a no-op outside runs" {
+test "ctx.set activity updates agent activity in tools and hooks and clears with nil" {
     var t: TestHost = undefined;
     try t.init(.{});
     defer t.deinit();
     const Recorder = struct {
+        agent: []const u8 = "",
         text: []const u8 = "",
 
         const Self = @This();
 
-        fn set(ctx: *anyopaque, text: []const u8) void {
+        fn deinit(self: *Self) void {
+            testing.allocator.free(self.agent);
+            testing.allocator.free(self.text);
+            self.* = undefined;
+        }
+
+        fn setCore(ctx: *anyopaque, agent: []const u8, text: []const u8) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
+            testing.allocator.free(self.agent);
+            testing.allocator.free(self.text);
+            self.agent = testing.allocator.dupe(u8, agent) catch "";
+            self.text = testing.allocator.dupe(u8, text) catch "";
+        }
+
+        fn setTool(ctx: *anyopaque, text: []const u8) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            testing.allocator.free(self.text);
             self.text = testing.allocator.dupe(u8, text) catch "";
         }
     };
     try t.loadClean(
-        \\jig.tool { name = "busy", execute = function(ctx) ctx.activity("Reading tests") return "ok" end }
+        \\jig.tool {
+        \\  name = "busy",
+        \\  execute = function(ctx, args)
+        \\    assert(ctx.activity == nil)
+        \\    ctx.set("activity", args.text)
+        \\    return "ok"
+        \\  end,
+        \\}
+        \\jig.on("run_start", function(ctx)
+        \\  ctx.set("activity", "Starting run")
+        \\end)
     );
     const made = t.builder.registry();
-    var recorder: Recorder = .{};
-    defer testing.allocator.free(recorder.text);
+    var tool_rec: Recorder = .{};
+    defer tool_rec.deinit();
     var ctx = t.dir.context();
-    ctx.activity = .{ .ctx = &recorder, .set = Recorder.set };
+    ctx.activity = .{ .ctx = &tool_rec, .set = Recorder.setTool };
+    try testing.expectEqualStrings("ok", made.call(ctx, t.dir.arena(), "busy", "{\"text\":\"Reading tests\"}").text);
+    try testing.expectEqualStrings("Reading tests", tool_rec.text);
     try testing.expectEqualStrings("ok", made.call(ctx, t.dir.arena(), "busy", "{}").text);
-    try testing.expectEqualStrings("Reading tests", recorder.text);
+    try testing.expectEqualStrings("", tool_rec.text);
 
-    try testing.expectEqualStrings("ok", t.call("busy", "{}").text);
+    // With core hooks attached, ctx.set("activity", ...) works in hooks too and passes agent id.
+    var core_rec: Recorder = .{};
+    defer core_rec.deinit();
+    t.host.core.ctx = &core_rec;
+    t.host.core.set_activity = Recorder.setCore;
+    made.runStart(.{ .agent_id = "s1/2" }, null, null);
+    try testing.expectEqualStrings("s1/2", core_rec.agent);
+    try testing.expectEqualStrings("Starting run", core_rec.text);
 }
 
 test "jig.tools returns a fresh schema copy on each access" {
