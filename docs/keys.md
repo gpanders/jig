@@ -84,7 +84,7 @@ table.insert(event.options.keys, {
 - `tui.toggle_focused` (`transcript/enter`, `transcript/space`): expand or collapse the focused tool call, thinking block, or coalesced group.
 - `tui.copy_focused` (`transcript/y`): quote the focused item into the prompt. Accepts `{ as = "source" | "rendered" }` like `tui.copy_to_prompt`.
 - `tui.scroll_focused_down` (`transcript/ctrl+d`), `tui.scroll_focused_up` (`transcript/ctrl+u`): scroll the body of a focused open tool call. Accepts `{ lines = N }` (default `1`; default bindings use `5`).
-- `tui.job_next` (`jobs/j`, `jobs/down`), `tui.job_prev` (`jobs/k`, `jobs/up`): move selection across running and ended background jobs in `jobs` mode.
+- `tui.job_next` (`jobs/j`, `jobs/down`), `tui.job_prev` (`jobs/k`, `jobs/up`): move selection across the running and ended background jobs of the focused pane's agent in `jobs` mode.
 - `tui.job_open` (`jobs/enter`): open the selected job's tool call row in `transcript` mode.
 - `tui.job_stop` (`jobs/x`): stop the selected running background job.
 - `tui.copy_to_prompt` (`ctrl+y`): available while transcript text is selected. Quotes the selected text at the cursor on its own lines, followed by a blank line. Selected Markdown copies as source by default (`{ as = "source" }`). Use `{ as = "rendered" }` to copy text as displayed:

@@ -23,6 +23,8 @@ status: protocol.Status = .{},
 /// The activity that shows. A short activity never shows, and one that
 /// shows stays long enough to read.
 activity: ui_status.ActivityDisplay = .{},
+/// True when the summary row of the agent's running jobs shows each job.
+jobs_expanded: bool = false,
 /// The first line of the error that ended the agent's last run.
 failure: ?[]u8 = null,
 /// The actions of the core that the agent can run now, as the core sent

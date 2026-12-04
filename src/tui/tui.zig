@@ -581,8 +581,6 @@ pub const Tui = struct {
     jobs: std.ArrayList(protocol.Job) = .empty,
     /// Selected index in the ordered jobs list while `jobs` mode is active.
     jobs_selected: usize = 0,
-    /// True when the automatic multi-job summary strip is expanded to show all running jobs.
-    jobs_expanded: bool = false,
     /// Milliseconds a running job must last before appearing in the automatic strip.
     jobs_delay_ms: i64 = 200,
     /// The ids of the agents that the open agent picker shows. Owned.
@@ -2138,7 +2136,7 @@ pub const Tui = struct {
         pane.activity.timing = .{ .delay_ms = self.pane.activity.timing.delay_ms };
         pane.hints_timing = .{ .delay_ms = self.pane.hints_timing.delay_ms };
         try self.panes.append(self.gpa, pane);
-        self.focusPane(pane);
+        try self.focusPane(pane);
         try self.subscribe(pane);
     }
 
@@ -2153,7 +2151,7 @@ pub const Tui = struct {
         }
         _ = self.panes.orderedRemove(index);
         if (self.pane == pane) {
-            self.focusPane(self.panes.items[index -| 1]);
+            try self.focusPane(self.panes.items[index -| 1]);
             self.wheel = null;
         }
         self.screen.last = null;
@@ -2161,8 +2159,10 @@ pub const Tui = struct {
     }
 
     /// Gives the focus to `pane`.
-    pub fn focusPane(self: *Tui, pane: *Pane) void {
+    pub fn focusPane(self: *Tui, pane: *Pane) !void {
         self.pane = pane;
+        self.dirty = true;
+        try self.showChrome();
     }
 
     /// The pane on the agent with id `agent`, if one is open.
@@ -2266,24 +2266,28 @@ pub const Tui = struct {
         self.resetChrome();
         const arena = self.chrome_arena.allocator();
         var changes_at: ?i64 = null;
-        var status = try self.sessionStatus(arena);
+        var status = try self.paneStatus(arena, self.pane);
         status.changes_at = &changes_at;
         const footer_rows = self.options.footer orelse tui_options.default_footer;
         const made = try arena.alloc(chrome.Row, footer_rows.len);
         for (footer_rows, made) |row, *segments| segments.* = try chrome.expandRow(arena, row, status);
         self.screen.footer_rows = made;
         const editor = self.options.editor orelse tui_options.default_editor;
-        self.pane.view.borders = .{
-            try chrome.expandRow(arena, editor.top, status),
-            try chrome.expandRow(arena, editor.bottom, status),
-        };
-        self.pane.view.job_rows = try self.buildJobRows(arena, status.now_ms, &changes_at);
-        self.pane.view.retry_text = if (self.restart_pending) |reason|
-            try formatRestartPending(arena, reason)
-        else if (self.pane.status.retry) |retry|
-            try formatRetry(arena, retry, status.now_ms, &changes_at)
-        else
-            null;
+        for (self.panes.items) |pane| {
+            var shown = if (pane == self.pane) status else try self.paneStatus(arena, pane);
+            shown.changes_at = &changes_at;
+            pane.view.borders = .{
+                try chrome.expandRow(arena, editor.top, shown),
+                try chrome.expandRow(arena, editor.bottom, shown),
+            };
+            pane.view.job_rows = try self.buildJobRows(arena, pane, status.now_ms, &changes_at);
+            pane.view.retry_text = if (self.restart_pending) |reason|
+                try formatRestartPending(arena, reason)
+            else if (pane.status.retry) |retry|
+                try formatRetry(arena, retry, status.now_ms, &changes_at)
+            else
+                null;
+        }
         if (self.key_hints_visible and self.dialogs.isEmpty()) {
             self.screen.key_hints_prefix = if (self.pending_keys_len > 0)
                 status.keys
@@ -2498,7 +2502,7 @@ pub const Tui = struct {
     }
 
     /// The session as the core told it, for the footer and the borders.
-    fn sessionStatus(self: *const Tui, arena: std.mem.Allocator) !ui_status.Status {
+    fn paneStatus(self: *const Tui, arena: std.mem.Allocator, pane: *const Pane) !ui_status.Status {
         const pending_text = try self.formatPendingKeys(arena);
         const mode_text = try self.formatModes(arena);
         const session = self.session orelse return .{
@@ -2515,7 +2519,7 @@ pub const Tui = struct {
             .home = self.home,
             .vars = self.vars,
             .now_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
-            .run_started_ms = if (self.pane.status.run) |started| started.started_ms else null,
+            .run_started_ms = if (pane.status.run) |started| started.started_ms else null,
             .keys = pending_text,
             .mode = mode_text,
         };
@@ -2528,13 +2532,13 @@ pub const Tui = struct {
             }
         }
         var hints: std.ArrayList(ui_status.Hint) = .empty;
-        for (self.pane.hints) |action| {
+        for (pane.hints) |action| {
             if (action.source != .core) continue;
             const key = self.keyForAction(action.name);
             try hints.append(arena, .{ .name = action.name, .label = action.label, .key = key });
         }
         status.actions = hints.items;
-        status.activity = self.pane.activity.current();
+        status.activity = pane.activity.current();
         status.jobs = self.runningJobsCount();
         return status;
     }
@@ -2715,9 +2719,13 @@ pub const Tui = struct {
             }
         }
         try self.runCommands();
-        if (self.pane.view.job_rows_toggled) {
-            self.pane.view.job_rows_toggled = false;
-            self.jobs_expanded = !self.jobs_expanded;
+        var toggled = false;
+        for (self.panes.items) |pane| if (pane.view.job_rows_toggled) {
+            pane.view.job_rows_toggled = false;
+            pane.jobs_expanded = !pane.jobs_expanded;
+            toggled = true;
+        };
+        if (toggled) {
             try self.showChrome();
             try self.animate();
         }
@@ -2875,7 +2883,7 @@ pub const Tui = struct {
         for (self.jobs.items) |job| job.deinit(self.gpa);
         self.jobs.clearRetainingCapacity();
         self.jobs_selected = 0;
-        self.jobs_expanded = false;
+        for (self.panes.items) |pane| pane.jobs_expanded = false;
         self.pane.view.job_rows = &.{};
         self.pane.view.job_rows_collapsible = false;
         self.pane.view.job_rows_toggled = false;
@@ -2986,20 +2994,24 @@ pub const Tui = struct {
         }
     }
 
+    /// The indices of the jobs that `agent` started, running jobs first.
     fn orderedJobIndices(
         self: *const Tui,
         arena: std.mem.Allocator,
+        agent: []const u8,
         in_jobs_mode: bool,
         now_ms: i64,
     ) std.mem.Allocator.Error![]usize {
         var list: std.ArrayList(usize) = .empty;
         for (self.jobs.items, 0..) |job, idx| {
+            if (!std.mem.eql(u8, job.agent, agent)) continue;
             if (job.status != null) continue;
             if (!in_jobs_mode and now_ms < job.started_ms + self.jobs_delay_ms) continue;
             try list.append(arena, idx);
         }
         if (in_jobs_mode) {
             for (self.jobs.items, 0..) |job, idx| {
+                if (!std.mem.eql(u8, job.agent, agent)) continue;
                 if (job.status != null) try list.append(arena, idx);
             }
         }
@@ -3009,18 +3021,19 @@ pub const Tui = struct {
     fn buildJobRows(
         self: *Tui,
         arena: std.mem.Allocator,
+        pane: *Pane,
         now_ms: i64,
         changes_at: *?i64,
     ) std.mem.Allocator.Error![]const chrome.Row {
-        self.pane.view.job_rows_collapsible = false;
-        const in_jobs_mode = self.hasActiveMode("jobs");
+        pane.view.job_rows_collapsible = false;
+        const in_jobs_mode = pane == self.pane and self.hasActiveMode("jobs");
         if (!in_jobs_mode and self.options.jobs.max_rows == 0) {
-            self.jobs_expanded = false;
+            pane.jobs_expanded = false;
             return &.{};
         }
-        const ordered = try self.orderedJobIndices(arena, in_jobs_mode, now_ms);
+        const ordered = try self.orderedJobIndices(arena, self.agentOf(pane), in_jobs_mode, now_ms);
         if (ordered.len == 0) {
-            if (!in_jobs_mode) self.jobs_expanded = false;
+            if (!in_jobs_mode) pane.jobs_expanded = false;
             return &.{};
         }
 
@@ -3036,8 +3049,9 @@ pub const Tui = struct {
             const rows = try arena.alloc(chrome.Row, window_len);
             for (ordered[window_start .. window_start + window_len], 0..) |job_idx, row_i| {
                 const selected = window_start + row_i == self.jobs_selected;
-                rows[row_i] = try self.formatJobRow(
+                rows[row_i] = try formatJobRow(
                     arena,
+                    &pane.view.theme,
                     &self.jobs.items[job_idx],
                     now_ms,
                     true,
@@ -3050,11 +3064,12 @@ pub const Tui = struct {
         }
 
         if (ordered.len <= self.options.jobs.max_rows) {
-            self.jobs_expanded = false;
+            pane.jobs_expanded = false;
             const rows = try arena.alloc(chrome.Row, ordered.len);
             for (ordered, 0..) |job_idx, row_i| {
-                rows[row_i] = try self.formatJobRow(
+                rows[row_i] = try formatJobRow(
                     arena,
+                    &pane.view.theme,
                     &self.jobs.items[job_idx],
                     now_ms,
                     false,
@@ -3067,16 +3082,17 @@ pub const Tui = struct {
         }
 
         std.debug.assert(ordered.len >= 2);
-        self.pane.view.job_rows_collapsible = true;
-        const summary = try self.formatJobsSummaryRow(arena, ordered.len, self.jobs_expanded);
-        if (!self.jobs_expanded) {
+        pane.view.job_rows_collapsible = true;
+        const summary = try formatJobsSummaryRow(arena, &pane.view.theme, ordered.len, pane.jobs_expanded);
+        if (!pane.jobs_expanded) {
             return try arena.dupe(chrome.Row, &.{summary});
         }
         const rows = try arena.alloc(chrome.Row, 1 + ordered.len);
         rows[0] = summary;
         for (ordered, 0..) |job_idx, row_i| {
-            rows[row_i + 1] = try self.formatJobRow(
+            rows[row_i + 1] = try formatJobRow(
                 arena,
+                &pane.view.theme,
                 &self.jobs.items[job_idx],
                 now_ms,
                 false,
@@ -3089,13 +3105,12 @@ pub const Tui = struct {
     }
 
     fn formatJobsSummaryRow(
-        self: *const Tui,
         arena: std.mem.Allocator,
+        theme: *const view_theme.Theme,
         count: usize,
         expanded: bool,
     ) std.mem.Allocator.Error!chrome.Row {
         std.debug.assert(count >= 2);
-        const theme = &self.pane.view.theme;
         const left = try arena.dupe(row_view.Span, &.{
             .{
                 .text = ui_spinner.default.frames,
@@ -3115,8 +3130,8 @@ pub const Tui = struct {
     }
 
     fn formatJobRow(
-        self: *const Tui,
         arena: std.mem.Allocator,
+        theme: *const view_theme.Theme,
         job: *const protocol.Job,
         now_ms: i64,
         in_jobs_mode: bool,
@@ -3124,7 +3139,6 @@ pub const Tui = struct {
         indent: bool,
         changes_at: *?i64,
     ) std.mem.Allocator.Error!chrome.Row {
-        const theme = &self.pane.view.theme;
         var left: std.ArrayList(row_view.Span) = .empty;
         if (in_jobs_mode) {
             try left.append(arena, .{
@@ -3149,14 +3163,6 @@ pub const Tui = struct {
             .text = try arena.print(" #{s} ", .{short_id}),
             .style = .{ .role = .muted },
         });
-        if (self.session) |session| {
-            if (job.agent.len > 0 and !std.mem.eql(u8, job.agent, session.id)) {
-                try left.append(arena, .{
-                    .text = try arena.print("agent {s} \u{b7} ", .{shortJobSuffix(job.agent)}),
-                    .style = .{ .role = .muted },
-                });
-            }
-        }
         const row_style, const name_style = if (selected)
             .{ theme.selected, theme.selected }
         else if (job.status == null)
@@ -3284,7 +3290,8 @@ pub const Tui = struct {
     fn selectedJob(self: *const Tui) ?*const protocol.Job {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
-        const ordered = self.orderedJobIndices(arena_state.allocator(), true, 0) catch return null;
+        const arena = arena_state.allocator();
+        const ordered = self.orderedJobIndices(arena, self.agentOf(self.pane), true, 0) catch return null;
         if (ordered.len == 0) return null;
         const idx = ordered[@min(self.jobs_selected, ordered.len - 1)];
         return &self.jobs.items[idx];
@@ -3646,7 +3653,7 @@ pub const Tui = struct {
                     const index = choice.index;
                     if (index < self.agent_choices.len) {
                         const id = self.agent_choices[index];
-                        if (self.paneOf(id)) |pane| self.focusPane(pane) else try self.openPane(id);
+                        if (self.paneOf(id)) |pane| try self.focusPane(pane) else try self.openPane(id);
                     }
                 }
             },
@@ -5122,7 +5129,7 @@ test "the end of a child's subscription keeps every pane's transcript" {
     const child = tui.pane;
     try harness.applyFor("s", .{ .user_message = .{ .text = try dupe("to the root"), .time = 0 } });
     try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("to the child"), .time = 0 } });
-    tui.focusPane(root);
+    try tui.focusPane(root);
     const sent = harness.sent.requests.items.len;
 
     try harness.apply(.{ .subscription_end = try dupe("s/1") });
@@ -5179,9 +5186,9 @@ test "a draft stays in its pane when the focus moves" {
     try tui.openPane("s/1");
     const child = tui.pane;
     try child.editor.insert("draft");
-    tui.focusPane(root);
+    try tui.focusPane(root);
     try testing.expectEqualStrings("", tui.pane.editor.slice());
-    tui.focusPane(child);
+    try tui.focusPane(child);
     try testing.expectEqualStrings("draft", tui.pane.editor.slice());
 }
 
@@ -5814,6 +5821,24 @@ test "an activity shows and hides at once" {
     try testing.expectEqual(null, harness.tui.programStatus().msg);
 }
 
+test "each pane's border shows its own agent's activity" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    const root = tui.pane;
+    try tui.openPane("s/1");
+    const child = tui.pane;
+
+    try harness.applyFor("s/1", .{ .status = .{ .run = test_run, .activity = .{ .text = try dupe("Reading") } } });
+    try testing.expect(std.mem.find(u8, try row_view.plain(arena, child.view.borders[0][0]), "Reading") != null);
+    try testing.expectEqual(0, root.view.borders[0][0].len);
+}
+
 test "action hints change once the new hints last their delay" {
     var harness: Harness = undefined;
     try harness.init();
@@ -5837,7 +5862,7 @@ test "action hints change once the new hints last their delay" {
 fn expectHints(harness: *Harness, names: []const []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const status = try harness.tui.sessionStatus(arena_state.allocator());
+    const status = try harness.tui.paneStatus(arena_state.allocator(), harness.tui.pane);
     try testing.expectEqual(names.len, status.actions.len);
     for (names, status.actions) |name, hint| try testing.expectEqualStrings(name, hint.name);
 }
@@ -7287,12 +7312,12 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
     buf.clearRetainingCapacity();
 
     // Default "$title" falls back to cwd basename when title is unset.
-    try tui.writeWindowTitle(arena, &buf.writer, try tui.sessionStatus(arena));
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.paneStatus(arena, tui.pane));
     try testing.expectEqualStrings("\x1b]2;tmp\x1b\\", buf.written());
     buf.clearRetainingCapacity();
 
     // Unchanged title writes nothing.
-    try tui.writeWindowTitle(arena, &buf.writer, try tui.sessionStatus(arena));
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.paneStatus(arena, tui.pane));
     try testing.expectEqualStrings("", buf.written());
 
     // Setting root title updates OSC 2 and strips control characters.
@@ -7304,7 +7329,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
         .title = try testing.allocator.dupe(u8, "Fix\x1b]2;bad\x07 titles"),
         .cwd = try dupe("/work"),
     } });
-    try tui.writeWindowTitle(arena, &buf.writer, try tui.sessionStatus(arena));
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.paneStatus(arena, tui.pane));
     try testing.expectEqualStrings("\x1b]2;Fix]2;bad titles\x1b\\", buf.written());
     buf.clearRetainingCapacity();
 
@@ -7318,7 +7343,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
         .title = try testing.allocator.dupe(u8, "Ignored"),
         .cwd = try dupe("/work"),
     } });
-    try tui.writeWindowTitle(arena, &buf.writer, try tui.sessionStatus(arena));
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.paneStatus(arena, tui.pane));
     try testing.expectEqualStrings("", buf.written());
 
     // Pop restores the saved title and clears cached title so resume writes again.
@@ -7327,7 +7352,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
     buf.clearRetainingCapacity();
     tui.options.window_title = "$title";
     try tui.writePushTitle(&buf.writer);
-    try tui.writeWindowTitle(arena, &buf.writer, try tui.sessionStatus(arena));
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.paneStatus(arena, tui.pane));
     try testing.expectEqualStrings("\x1b[22;2t\x1b]2;Ignored\x1b\\", buf.written());
 }
 
@@ -8722,14 +8747,50 @@ fn makeJob(
     summary: []const u8,
     started_ms: i64,
 ) !protocol.Job {
+    return makeAgentJob(gpa, "s1", id, call, tool, summary, started_ms);
+}
+
+fn makeAgentJob(
+    gpa: std.mem.Allocator,
+    agent: []const u8,
+    id: []const u8,
+    call: []const u8,
+    tool: []const u8,
+    summary: []const u8,
+    started_ms: i64,
+) !protocol.Job {
     return .{
         .id = try gpa.dupe(u8, id),
-        .agent = try gpa.dupe(u8, "s1"),
+        .agent = try gpa.dupe(u8, agent),
         .call = try gpa.dupe(u8, call),
         .tool = try gpa.dupe(u8, tool),
         .summary = try gpa.dupe(u8, summary),
         .started_ms = started_ms,
     };
+}
+
+test "each pane's jobs strip lists the jobs that its agent started" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    const root = tui.pane;
+    try tui.openPane("s/1");
+    const child = tui.pane;
+
+    const old_ms = std.Io.Clock.real.now(testing.io).toMilliseconds() - 500;
+    const gpa = testing.allocator;
+    try harness.apply(.{ .job_start = try makeAgentJob(gpa, "s", "s/7", "c1", "bash", "root work", old_ms) });
+    try harness.apply(.{ .job_start = try makeAgentJob(gpa, "s/1", "s/8", "c2", "bash", "child work", old_ms) });
+    try testing.expectEqual(1, root.view.job_rows.len);
+    try testing.expect(std.mem.find(u8, try row_view.plain(arena, root.view.job_rows[0][0]), "root work") != null);
+    try testing.expectEqual(1, child.view.job_rows.len);
+    try testing.expect(std.mem.find(u8, try row_view.plain(arena, child.view.job_rows[0][0]), "child work") != null);
 }
 
 test "background jobs strip debounces reveal, collapses with click-to-expand, and honors max_rows" {
@@ -8741,6 +8802,7 @@ test "background jobs strip debounces reveal, collapses with click-to-expand, an
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
     var screen: Fixture = undefined;
     try screen.init(24, 80);
     defer screen.deinit();
@@ -8855,6 +8917,7 @@ test "tool_progress updates foreground tool row and background job strip and cle
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
 
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -8924,6 +8987,7 @@ test "core_ended clears job_rows so redrawing before reattach does not read free
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
     var screen: Fixture = undefined;
     try screen.init(80, 24);
     defer screen.deinit();
@@ -8947,6 +9011,7 @@ test "showChrome output survives freeing jobs, available actions, vars, and conn
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
     var screen: Fixture = undefined;
     try screen.init(80, 24);
     defer screen.deinit();
@@ -9007,6 +9072,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s1"), .cwd = try dupe("/tmp") } });
 
     // Entering jobs mode with no jobs notifies and stays out of mode.
     try testing.expect(try tui.handle(ctrl('s')));
