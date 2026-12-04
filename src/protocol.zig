@@ -372,8 +372,7 @@ pub const Response = struct {
             unknown_action,
             /// To `subscribe`, `replay`, `submit`, `run_action`, `set_model`,
             /// `set_thinking` and `set_title`: no agent of the session has
-            /// this id. To `submit` and `run_action`: the agent is not the
-            /// root agent.
+            /// this id.
             unknown_agent,
             /// To `stop_job`: no job of this session has this id.
             unknown_job,
