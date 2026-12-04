@@ -125,6 +125,8 @@ Each pane shows one agent's transcript and prompt box. See `tui.open_agent` in [
 
 While more than one pane is open, a bar row sits above each pane. The left side shows the agent's title, or its name or ID when it has no title. The right side shows the agent's name, its state (`waiting`, `running`, `ended`, `failed` or `idle`) and the time since its run started. The bar uses the `footer` theme slot. The bar of the pane with the focus is drawn in reverse.
 
+Panes can also go in tabs. Each tab has its own panes, focus and zoom. While more than one tab is open, a tab bar fills the top row. Each tab shows its number and the title of its focused pane's agent. A `•` mark shows while an agent in the tab runs. The current tab is drawn in reverse. The footer and the dialogs are the same in every tab.
+
 ## Themes
 
 The TUI uses a 16-color terminal-palette theme by default. Override individual slots or assign a Lua module in a `ui_attach` hook:

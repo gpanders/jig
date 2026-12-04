@@ -133,6 +133,22 @@ pub fn Tree(comptime Leaf: type) type {
             return null;
         }
 
+        /// The number of leaves.
+        pub fn count(self: *const Self) u16 {
+            return countIn(self.root);
+        }
+
+        fn countIn(node: *const Node) u16 {
+            return switch (node.*) {
+                .leaf => 1,
+                .split => |parts| total: {
+                    var total: u16 = 0;
+                    for (parts.children.items) |child| total += countIn(child);
+                    break :total total;
+                },
+            };
+        }
+
         /// Whether `leaf` is in the tree.
         pub fn contains(self: *const Self, leaf: Leaf) bool {
             return self.find(leaf) != null;
@@ -166,13 +182,13 @@ pub fn Tree(comptime Leaf: type) type {
                 .leaf => |leaf| return out.append(gpa, .{ .leaf = leaf, .rect = area }),
                 .split => |parts| parts,
             };
-            const count: u16 = @intCast(parts.children.items.len);
-            const gaps: u16 = if (parts.axis == .vertical) gap * (count - 1) else 0;
+            const shares: u16 = @intCast(parts.children.items.len);
+            const gaps: u16 = if (parts.axis == .vertical) gap * (shares - 1) else 0;
             const total = (if (parts.axis == .vertical) area.width else area.height) -| gaps;
             var offset: u16 = 0;
             for (parts.children.items, 0..) |child, index| {
                 const at: u16 = @intCast(index);
-                const size = total / count + @intFromBool(at < total % count);
+                const size = total / shares + @intFromBool(at < total % shares);
                 const rect: Rect = switch (parts.axis) {
                     .vertical => .{ .x = area.x + offset, .y = area.y, .width = size, .height = area.height },
                     .horizontal => .{ .x = area.x, .y = area.y + offset, .width = area.width, .height = size },
@@ -272,6 +288,7 @@ test "a split of the same axis adds a sibling and a split of the other axis nest
     const order = try tree.leaves(testing.allocator);
     defer testing.allocator.free(order);
     try testing.expectEqualSlices(u8, &.{ 1, 3, 4, 2 }, order);
+    try testing.expectEqual(4, tree.count());
     const placed = try tree.place(testing.allocator, .{ .x = 0, .y = 0, .width = 21, .height = 30 });
     defer testing.allocator.free(placed);
     try testing.expectEqual(Rect{ .x = 0, .y = 0, .width = 21, .height = 10 }, placed[0].rect);

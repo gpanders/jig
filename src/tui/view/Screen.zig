@@ -1,5 +1,5 @@
-//! The whole terminal: a pane, and the footer below it. The next-key popup
-//! and the dialogs draw above both.
+//! The whole terminal: the tab bar, the panes and the footer below them.
+//! The next-key popup and the dialogs draw above all of them.
 
 const Screen = @This();
 
@@ -33,6 +33,8 @@ key_hints: []const KeyHint = &.{},
 last: ?vxfw.Surface = null,
 /// The panes of the frame being drawn.
 panes: []const Pane = &.{},
+/// The tabs in the top row. None shows for fewer than two.
+tabs: []const Tab = &.{},
 
 /// One next-key entry shown in the pending-sequence popup.
 pub const KeyHint = struct {
@@ -53,6 +55,36 @@ pub const Pane = struct {
     /// Whether the pane has the focus, the cursor and the highlighted bar.
     focused: bool = true,
 };
+
+/// A tab in the tab bar.
+pub const Tab = struct {
+    label: []const u8,
+    /// Whether an agent in the tab runs.
+    running: bool = false,
+    /// Whether the tab shows.
+    current: bool = false,
+
+    const mark = " \u{2022}";
+
+    fn text(self: Tab, arena: std.mem.Allocator, number: usize) std.mem.Allocator.Error![]const u8 {
+        return arena.print(" {d} {s}{s} ", .{ number, self.label, if (self.running) mark else "" });
+    }
+
+    fn width(self: Tab, number: usize) usize {
+        const marked: usize = if (self.running) 2 else 0;
+        return std.fmt.count(" {d} ", .{number}) + vaxis.gwidth.gwidth(self.label, .unicode) + marked + 1;
+    }
+};
+
+/// The index of the tab at column `col` of the tab bar.
+pub fn tabAt(tabs: []const Tab, col: u16) ?usize {
+    var end: usize = 0;
+    for (tabs, 1..) |tab, number| {
+        end += tab.width(number);
+        if (col < end) return number - 1;
+    }
+    return null;
+}
 
 const frame_retain_bytes = 1 << 20;
 
@@ -178,6 +210,19 @@ fn overlaid(self: *const Screen) bool {
     return dialog_open or self.key_hints.len > 0;
 }
 
+fn drawTabBar(self: *Screen, ctx: vxfw.DrawContext, width: u16) std.mem.Allocator.Error!vxfw.Surface {
+    const arena = ctx.arena;
+    const text = try arena.alloc(vaxis.Segment, self.tabs.len);
+    for (self.tabs, text, 1..) |tab, *segment, number| {
+        var style = self.theme.footer;
+        style.reverse = tab.current;
+        segment.* = .{ .text = try tab.text(arena, number), .style = style };
+    }
+    const rich = try arena.create(vxfw.RichText);
+    rich.* = .{ .text = text, .softwrap = false, .overflow = .clip, .width_basis = .parent };
+    return rich.widget().draw(ctx.withConstraints(.{ .width = width, .height = 1 }, .{ .width = width, .height = 1 }));
+}
+
 fn typeErasedDrawFn(ptr: *anyopaque, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
     const self: *Screen = @ptrCast(@alignCast(ptr));
     return self.drawScreen(ctx);
@@ -195,6 +240,10 @@ fn drawScreen(self: *Screen, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw
     const footer_height = size.height - pane_rows;
 
     var children: std.ArrayList(vxfw.SubSurface) = .empty;
+    if (self.tabs.len > 1) {
+        const bar = try self.drawTabBar(ctx, size.width);
+        try children.append(ctx.arena, .{ .origin = .{ .row = 0, .col = 0 }, .surface = bar });
+    }
     var hints_bottom: u16 = 0;
     var now_ms: i64 = 0;
     for (self.panes) |pane| {

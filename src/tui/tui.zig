@@ -165,6 +165,8 @@ const UiAction = enum {
     close_other_panes,
     focus_pane,
     zoom_pane,
+    close_tab,
+    focus_tab,
     pick_model,
     pick_thinking,
     cycle_tools,
@@ -203,7 +205,19 @@ const TuiActionSpec = struct {
     description: []const u8 = "",
     when: When = .always,
 
-    const When = enum { always, has_models, multi_models, has_levels, multi_levels, has_agents, multi_panes };
+    const When = enum {
+        always,
+        has_models,
+        multi_models,
+        has_levels,
+        multi_levels,
+        has_agents,
+        /// More than one pane in all the tabs.
+        multi_panes,
+        /// More than one pane in the current tab.
+        split_tab,
+        multi_tabs,
+    };
 
     fn name(self: TuiActionSpec) []const u8 {
         return @tagName(self.action);
@@ -253,16 +267,18 @@ const tui_actions = [_]TuiActionSpec{
     .{
         .action = .close_other_panes,
         .label = "Close other panes",
-        .description = "Close every pane but the one with the focus",
-        .when = .multi_panes,
+        .description = "Close every pane in the tab but the one with the focus",
+        .when = .split_tab,
     },
     .{
         .action = .zoom_pane,
         .label = "Zoom pane",
         .description = "Show the pane with the focus alone, or show every pane again",
-        .when = .multi_panes,
+        .when = .split_tab,
     },
-    .{ .action = .focus_pane, .hint = "Focus pane", .when = .multi_panes },
+    .{ .action = .focus_pane, .hint = "Focus pane", .when = .split_tab },
+    .{ .action = .close_tab, .label = "Close tab", .description = "Close the tab and its panes", .when = .multi_tabs },
+    .{ .action = .focus_tab, .hint = "Focus tab", .when = .multi_tabs },
     .{
         .action = .pick_model,
         .label = "Change model",
@@ -513,14 +529,15 @@ pub const Tui = struct {
     feeds: std.ArrayList(*Feed) = .empty,
     /// The panes, in the order they opened.
     panes: std.ArrayList(*Pane) = .empty,
-    /// The pane with the focus.
+    /// The pane with the focus, in the current tab.
     pane: *Pane,
-    /// Where each pane shows.
-    layout: layout.Tree(*Pane) = undefined,
-    /// Whether the focused pane shows alone.
-    zoomed: bool = false,
-    /// The axis of the split that the open agent picker makes.
-    picker_axis: layout.Axis = .vertical,
+    tabs: std.ArrayList(Tab) = .empty,
+    /// The index of the tab that shows.
+    tab: u16 = 0,
+    /// The tabs of the sessions that showed before, oldest first.
+    saved: std.ArrayList(Saved) = .empty,
+    /// Where the open agent picker puts the pane it opens.
+    picker_split: Split = .vertical,
     screen: Screen,
     paste: PasteBuffer,
     /// The editor with the open paste in it, for the frames until it ends.
@@ -666,6 +683,12 @@ pub const Tui = struct {
         notify_busy,
     }, error{OutOfMemory});
 
+    const open_pane_tw = tripwire.Module(enum {
+        fits,
+        focus,
+        notify_refused,
+    }, error{OutOfMemory});
+
     /// Allocates the TUI with `gpa`. `deinit` frees it.
     pub fn init(gpa: std.mem.Allocator, io: std.Io) !*Tui {
         const self = initSelf: {
@@ -719,7 +742,9 @@ pub const Tui = struct {
             return err;
         };
         self.pane = pane;
-        self.layout = try .init(self.gpa, pane);
+        var tree: layout.Tree(*Pane) = try .init(self.gpa, pane);
+        errdefer tree.deinit(self.gpa);
+        try self.tabs.append(self.gpa, .{ .layout = tree, .pane = pane });
     }
 
     fn initLanguages(gpa: std.mem.Allocator, io: std.Io) std.mem.Allocator.Error!syntax.Languages {
@@ -860,11 +885,14 @@ pub const Tui = struct {
         self.preview.deinit();
         self.clearJobs();
         self.jobs.deinit(self.gpa);
-        if (self.panes.items.len > 0) self.layout.deinit(self.gpa);
+        for (self.tabs.items) |*tab| tab.layout.deinit(self.gpa);
+        self.tabs.deinit(self.gpa);
         for (self.panes.items) |pane| pane.destroy(self.gpa);
         self.panes.deinit(self.gpa);
         for (self.feeds.items) |feed| feed.destroy(self.gpa);
         self.feeds.deinit(self.gpa);
+        for (self.saved.items) |*saved| saved.deinit(self.gpa);
+        self.saved.deinit(self.gpa);
         self.screen.deinit();
         self.look_arena.deinit();
         self.options_arena.deinit();
@@ -1509,6 +1537,7 @@ pub const Tui = struct {
                     self.urgent_frame = true;
                 },
                 else => {
+                    if (mouse.type == .press and mouse.button == .left and try self.clickTabBar(mouse)) return true;
                     if (mouse.type == .press) {
                         if (try self.paneAt(mouse)) |pane| if (pane != self.pane) try self.focusPane(pane);
                     }
@@ -1870,10 +1899,10 @@ pub const Tui = struct {
                 .attach => |attached| {
                     defer self.gpa.free(attached.options.text);
                     self.core_answered = true;
-                    if (self.session) |old| {
-                        old.deinit(self.gpa);
-                    }
+                    const previous = self.session;
                     self.session = attached.session;
+                    defer if (previous) |old| old.deinit(self.gpa);
+                    if (previous) |old| try self.showSession(old.id);
                     try self.useOptions(attached.options.text);
                     self.clearVars();
                     try self.useVars(attached.session.vars.text);
@@ -2119,10 +2148,14 @@ pub const Tui = struct {
         self.dialogs.clear();
         self.clearPaletteEntries();
         self.clearSessionChoices();
-        self.pane.view.working = false;
-        self.pane.view.retry_text = null;
-        self.pane.feed.status.deinit(self.gpa);
-        self.pane.feed.status = .{};
+        for (self.panes.items) |pane| {
+            pane.view.working = false;
+            pane.view.retry_text = null;
+        }
+        for (self.feeds.items) |feed| {
+            feed.status.deinit(self.gpa);
+            feed.status = .{};
+        }
         _ = self.screen.animate(null);
     }
 
@@ -2233,68 +2266,130 @@ pub const Tui = struct {
         return self.restart_id == null and self.pending.items.len < protocol.inbox_capacity - 1;
     }
 
-    /// Opens a new pane on the agent with id `agent` next to the focused
-    /// pane along `axis` and gives it the focus. The pane shares the feed of
-    /// any other pane on that agent. Refuses a split that leaves a pane too
-    /// small, with a notice.
-    pub fn openPane(self: *Tui, agent: []const u8, axis: layout.Axis) !void {
+    /// Opens a new pane on the agent with id `agent` and gives it the focus.
+    /// `split` puts it next to the focused pane or in a new tab after the
+    /// current one. The pane shares the feed of any other pane on that agent.
+    /// Refuses a pane that leaves a pane too small, with a notice.
+    pub fn openPane(self: *Tui, agent: []const u8, split: Split) !void {
+        try self.panes.ensureUnusedCapacity(self.gpa, 1);
+        try self.tabs.ensureUnusedCapacity(self.gpa, 1);
         const shared = self.feedOf(agent);
         const feed = shared orelse try self.addFeed(agent);
-        errdefer if (shared == null) self.dropFeed(feed);
+        const placed = self.placePane(feed, split) catch |err| {
+            if (shared == null) self.dropFeed(feed);
+            return err;
+        };
+        const pane = placed orelse {
+            if (shared == null) self.dropFeed(feed);
+            try open_pane_tw.check(.notify_refused);
+            return self.notify("the screen has no room for another pane there");
+        };
+        self.panes.appendAssumeCapacity(pane);
+        self.screen.last = null;
+        if (split == .tab) self.tab += 1 else self.currentTab().zoomed = false;
+        try open_pane_tw.check(.focus);
+        try self.focusPane(pane);
+        if (shared == null) try self.subscribe(feed);
+    }
+
+    /// Puts a new pane on `feed` in the layout as `split` says. Returns null,
+    /// with the layout unchanged, when it leaves a pane too small.
+    fn placePane(self: *Tui, feed: *Feed, split: Split) !?*Pane {
         const pane = try Pane.create(self.gpa, self.io, feed);
         errdefer pane.destroy(self.gpa);
         pane.view.setLook(self.pane.view.look);
-        if (shared != null) pane.view.follow = self.firstPaneOn(feed).?.view.follow;
-        try self.layout.split(self.gpa, self.pane, pane, axis);
-        if (!try self.fits()) {
-            self.layout.remove(self.gpa, pane);
-            pane.destroy(self.gpa);
-            if (shared == null) self.dropFeed(feed);
-            return self.notify("the screen has no room for another pane there");
+        if (self.firstPaneOn(feed)) |other| pane.view.follow = other.view.follow;
+        switch (split) {
+            .tab => self.tabs.insertAssumeCapacity(self.tab + 1, .{
+                .layout = try .init(self.gpa, pane),
+                .pane = pane,
+            }),
+            .vertical => try self.currentTab().layout.split(self.gpa, self.pane, pane, .vertical),
+            .horizontal => try self.currentTab().layout.split(self.gpa, self.pane, pane, .horizontal),
         }
-        self.panes.append(self.gpa, pane) catch |err| {
-            self.layout.remove(self.gpa, pane);
-            return err;
-        };
-        self.zoomed = false;
-        try self.focusPane(pane);
-        if (shared == null) try self.subscribe(feed);
+        errdefer self.unplacePane(pane, split);
+        try open_pane_tw.check(.fits);
+        if (try self.fits()) return pane;
+        self.unplacePane(pane, split);
+        pane.destroy(self.gpa);
+        return null;
+    }
+
+    fn unplacePane(self: *Tui, pane: *Pane, split: Split) void {
+        switch (split) {
+            .tab => {
+                var removed = self.tabs.orderedRemove(self.tab + 1);
+                removed.layout.deinit(self.gpa);
+            },
+            .vertical, .horizontal => self.currentTab().layout.remove(self.gpa, pane),
+        }
     }
 
     const min_pane_width = 20;
     /// A bar, four transcript rows and a prompt box of one line.
     const min_pane_height = 1 + 4 + 3;
 
-    /// Whether every pane of the layout has room, on a screen of known size.
+    /// Whether every pane of every tab has room, on a screen of known size.
     fn fits(self: *const Tui) !bool {
         if (self.width == 0 or self.height == 0) return true;
-        const placed = try self.layout.place(self.gpa, self.screen.area(self.width, self.height));
-        defer self.gpa.free(placed);
-        for (placed) |entry| {
-            if (entry.rect.width < min_pane_width or entry.rect.height < min_pane_height) return false;
+        const area = self.paneArea(self.width, self.height);
+        for (self.tabs.items) |tab| {
+            const placed = try tab.layout.place(self.gpa, area);
+            defer self.gpa.free(placed);
+            for (placed) |entry| {
+                if (entry.rect.width < min_pane_width or entry.rect.height < min_pane_height) return false;
+            }
         }
         return true;
     }
 
-    /// Where each pane shows on the screen, in layout order. With a zoom,
-    /// only the focused pane shows.
+    /// The part of a window of `width` by `height` cells that the panes of
+    /// a tab share.
+    fn paneArea(self: *const Tui, width: u16, height: u16) layout.Rect {
+        var area = self.screen.area(width, height);
+        if (self.tabs.items.len > 1) {
+            area.y += 1;
+            area.height -|= 1;
+        }
+        return area;
+    }
+
+    fn currentTab(self: *const Tui) *Tab {
+        return &self.tabs.items[self.tab];
+    }
+
+    /// Where each pane of the current tab shows on the screen, in layout
+    /// order. With a zoom, only the focused pane shows.
     pub fn placement(self: *const Tui, gpa: std.mem.Allocator) ![]layout.Tree(*Pane).Placed {
         return self.placementIn(gpa, self.width, self.height);
     }
 
     fn placementIn(self: *const Tui, gpa: std.mem.Allocator, width: u16, height: u16) ![]layout.Tree(*Pane).Placed {
-        const area = self.screen.area(width, height);
-        if (self.zoomed) {
+        const area = self.paneArea(width, height);
+        const tab = self.currentTab();
+        if (tab.zoomed) {
             const one = try gpa.alloc(layout.Tree(*Pane).Placed, 1);
             one[0] = .{ .leaf = self.pane, .rect = area };
             return one;
         }
-        return self.layout.place(gpa, area);
+        return tab.layout.place(gpa, area);
+    }
+
+    /// Shows the tab under a click on the tab bar. Returns whether the click
+    /// was on the tab bar.
+    fn clickTabBar(self: *Tui, mouse: vaxis.Mouse) !bool {
+        if (self.tabs.items.len < 2 or mouse.row != 0 or mouse.col < 0 or !self.dialogs.isEmpty()) return false;
+        var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+        defer arena_state.deinit();
+        const tabs = try self.tabBar(arena_state.allocator());
+        const index = Screen.tabAt(tabs, @intCast(mouse.col)) orelse return true;
+        if (index != self.tab) try self.showTab(@intCast(index));
+        return true;
     }
 
     /// The pane under the pointer while several panes show.
     fn paneAt(self: *const Tui, mouse: vaxis.Mouse) !?*Pane {
-        if (self.panes.items.len < 2 or mouse.row < 0 or mouse.col < 0) return null;
+        if (self.currentTab().layout.count() < 2 or mouse.row < 0 or mouse.col < 0) return null;
         const placed = try self.placement(self.gpa);
         defer self.gpa.free(placed);
         for (placed) |entry| {
@@ -2306,7 +2401,8 @@ pub const Tui = struct {
     /// Moves the focus to the pane in `direction` from the focused one, or
     /// to the next one in layout order.
     fn focusToward(self: *Tui, to: FocusTarget) !void {
-        const placed = try self.layout.place(self.gpa, self.screen.area(self.width, self.height));
+        const tab = self.currentTab();
+        const placed = try tab.layout.place(self.gpa, self.paneArea(self.width, self.height));
         defer self.gpa.free(placed);
         const from = for (placed, 0..) |entry, index| {
             if (entry.leaf == self.pane) break index;
@@ -2320,11 +2416,96 @@ pub const Tui = struct {
                 break :target layout.neighbor(rects, from, @field(layout.Direction, @tagName(tag))) orelse return;
             },
         };
-        self.zoomed = false;
+        tab.zoomed = false;
         try self.focusPane(placed[target].leaf);
     }
 
     const FocusTarget = enum { left, right, up, down, next };
+
+    /// Panes that show together, with their split layout.
+    const Tab = struct {
+        layout: layout.Tree(*Pane),
+        /// The pane with the focus while the tab shows.
+        pane: *Pane,
+        /// Whether the focused pane shows alone.
+        zoomed: bool = false,
+    };
+
+    /// Where `tui.open_agent` puts the pane it opens.
+    pub const Split = enum { vertical, horizontal, tab };
+
+    /// The tabs of a session that does not show.
+    const Saved = struct {
+        session: []const u8,
+        feeds: std.ArrayList(*Feed),
+        panes: std.ArrayList(*Pane),
+        tabs: std.ArrayList(Tab),
+        tab: u16,
+
+        fn deinit(self: *Saved, gpa: std.mem.Allocator) void {
+            for (self.tabs.items) |*tab| tab.layout.deinit(gpa);
+            self.tabs.deinit(gpa);
+            for (self.panes.items) |pane| pane.destroy(gpa);
+            self.panes.deinit(gpa);
+            for (self.feeds.items) |feed| feed.destroy(gpa);
+            self.feeds.deinit(gpa);
+            gpa.free(self.session);
+            self.* = undefined;
+        }
+    };
+
+    const saved_max = 8;
+
+    /// Keeps the tabs of the session `previous` and shows the tabs that the
+    /// current session had when it last showed, or one pane on its root.
+    fn showSession(self: *Tui, previous: []const u8) !void {
+        const id = self.rootId();
+        if (std.mem.eql(u8, previous, id)) return;
+        try self.saved.ensureUnusedCapacity(self.gpa, 1);
+        const kept = try self.gpa.dupe(u8, previous);
+        const shown: Saved = shown: {
+            errdefer self.gpa.free(kept);
+            break :shown for (self.saved.items, 0..) |saved, index| {
+                if (std.mem.eql(u8, saved.session, id)) break self.saved.orderedRemove(index);
+            } else try self.rootLayout();
+        };
+        self.gpa.free(shown.session);
+        if (self.saved.items.len == saved_max) {
+            var oldest = self.saved.orderedRemove(0);
+            oldest.deinit(self.gpa);
+        }
+        self.saved.appendAssumeCapacity(.{
+            .session = kept,
+            .feeds = self.feeds,
+            .panes = self.panes,
+            .tabs = self.tabs,
+            .tab = self.tab,
+        });
+        self.feeds = shown.feeds;
+        self.panes = shown.panes;
+        self.tabs = shown.tabs;
+        try self.showTab(shown.tab);
+    }
+
+    /// One tab with one pane on the root agent.
+    fn rootLayout(self: *Tui) !Saved {
+        var shown: Saved = .{ .session = "", .feeds = .empty, .panes = .empty, .tabs = .empty, .tab = 0 };
+        errdefer shown.deinit(self.gpa);
+        shown.session = try self.gpa.dupe(u8, "");
+        try shown.feeds.ensureTotalCapacity(self.gpa, 1);
+        try shown.panes.ensureTotalCapacity(self.gpa, 1);
+        try shown.tabs.ensureTotalCapacity(self.gpa, 1);
+        const feed = try Feed.create(self.gpa, &self.languages);
+        shown.feeds.appendAssumeCapacity(feed);
+        feed.transcript.images.base = self.image_base;
+        self.image_base +%= images.Images.span;
+        feed.activity.timing = self.pane.feed.activity.timing;
+        feed.hints_timing = self.pane.feed.hints_timing;
+        const pane = try Pane.create(self.gpa, self.io, feed);
+        shown.panes.appendAssumeCapacity(pane);
+        shown.tabs.appendAssumeCapacity(.{ .layout = try .init(self.gpa, pane), .pane = pane });
+        return shown;
+    }
 
     fn addFeed(self: *Tui, agent: []const u8) !*Feed {
         const feed = try Feed.create(self.gpa, &self.languages);
@@ -2347,22 +2528,40 @@ pub const Tui = struct {
         feed.destroy(self.gpa);
     }
 
-    /// Closes `pane`. The focus moves to the pane before it in layout order.
-    /// The last pane stays open. Closing the last pane on an agent stops the subscription
-    /// to it.
+    /// Closes `pane` of the current tab. The focus moves to the pane before
+    /// it in layout order. Closing the last pane of a tab closes the tab. The
+    /// last pane of the last tab stays open.
     pub fn closePane(self: *Tui, pane: *Pane) !void {
         if (self.panes.items.len == 1) return;
-        const order = try self.layout.leaves(self.gpa);
+        const tab = self.currentTab();
+        if (tab.layout.count() == 1) return self.closeTab();
+        const order = try tab.layout.leaves(self.gpa);
         defer self.gpa.free(order);
         const at = std.mem.findScalar(*Pane, order, pane).?;
+        tab.layout.remove(self.gpa, pane);
+        if (tab.layout.count() == 1) tab.zoomed = false;
+        if (self.pane == pane) try self.focusPane(order[if (at > 0) at - 1 else 1]);
+        try self.releasePane(pane);
+    }
+
+    /// Closes the current tab and shows the tab before it, or the next one
+    /// when it is first. The last tab stays open.
+    fn closeTab(self: *Tui) !void {
+        if (self.tabs.items.len == 1) return;
+        const panes = try self.currentTab().layout.leaves(self.gpa);
+        defer self.gpa.free(panes);
+        var closed = self.tabs.orderedRemove(self.tab);
+        closed.layout.deinit(self.gpa);
+        try self.showTab(self.tab -| 1);
+        for (panes) |pane| try self.releasePane(pane);
+    }
+
+    /// Frees `pane`, which no tab holds. Freeing the last pane on an agent
+    /// stops the subscription to it.
+    fn releasePane(self: *Tui, pane: *Pane) !void {
         const index = std.mem.findScalar(*Pane, self.panes.items, pane).?;
         _ = self.panes.orderedRemove(index);
-        self.layout.remove(self.gpa, pane);
-        if (self.panes.items.len == 1) self.zoomed = false;
-        if (self.pane == pane) {
-            try self.focusPane(order[if (at > 0) at - 1 else 1]);
-            self.wheel = null;
-        }
+        self.wheel = null;
         self.screen.last = null;
         const feed = pane.feed;
         pane.destroy(self.gpa);
@@ -2373,9 +2572,18 @@ pub const Tui = struct {
         self.dropFeed(feed);
     }
 
-    /// Gives the focus to `pane`.
+    /// Shows the tab at `index` with the focus on its focused pane.
+    fn showTab(self: *Tui, index: u16) !void {
+        self.tab = index;
+        self.wheel = null;
+        self.screen.last = null;
+        try self.focusPane(self.currentTab().pane);
+    }
+
+    /// Gives the focus to `pane` of the current tab.
     pub fn focusPane(self: *Tui, pane: *Pane) !void {
         self.pane = pane;
+        self.currentTab().pane = pane;
         self.dirty = true;
         try self.showChrome();
     }
@@ -2562,6 +2770,38 @@ pub const Tui = struct {
 
     /// The bar of a pane on `feed`: the agent's title, then its name, state
     /// and run time.
+    fn agentInfo(self: *const Tui, feed: *const Feed) ?protocol.Agent {
+        const id = self.agentOf(feed);
+        for (self.agents.items) |agent| {
+            if (std.mem.eql(u8, agent.id, id)) return agent;
+        }
+        return null;
+    }
+
+    /// The agent's title, or its name or id when it has none.
+    fn agentLabel(self: *const Tui, feed: *const Feed) []const u8 {
+        const agent = self.agentInfo(feed) orelse return self.agentOf(feed);
+        return if (agent.title.len > 0) agent.title else agent.name;
+    }
+
+    /// The tabs in order, for the tab bar.
+    pub fn tabBar(self: *const Tui, arena: std.mem.Allocator) ![]const Screen.Tab {
+        const out = try arena.alloc(Screen.Tab, self.tabs.items.len);
+        for (self.tabs.items, out, 0..) |tab, *entry, index| {
+            const panes = try tab.layout.leaves(arena);
+            const running = for (panes) |pane| {
+                if (pane.feed.status.run != null) break true;
+            } else false;
+            const label = self.agentLabel(tab.pane.feed);
+            entry.* = .{
+                .label = label[0 .. std.mem.findScalar(u8, label, '\n') orelse label.len],
+                .running = running,
+                .current = index == self.tab,
+            };
+        }
+        return out;
+    }
+
     fn paneBar(
         self: *const Tui,
         arena: std.mem.Allocator,
@@ -2569,11 +2809,8 @@ pub const Tui = struct {
         now_ms: i64,
         changes_at: *?i64,
     ) ![]const row_view.Segment {
-        const id = self.agentOf(feed);
-        const agent: ?protocol.Agent = for (self.agents.items) |agent| {
-            if (std.mem.eql(u8, agent.id, id)) break agent;
-        } else null;
-        const title = if (agent) |found| (if (found.title.len > 0) found.title else found.name) else id;
+        const agent = self.agentInfo(feed);
+        const title = self.agentLabel(feed);
         const state = if (feed.status.blocked != null)
             "waiting"
         else if (feed.status.run != null)
@@ -2717,7 +2954,7 @@ pub const Tui = struct {
         args: []const u8,
     ) std.mem.Allocator.Error!?[]const u8 {
         if (ownAction(action_name)) |name| {
-            const Args = struct { name: ?[]const u8 = null, to: ?FocusTarget = null, split: ?layout.Axis = null };
+            const Args = struct { name: ?[]const u8 = null, to: ?std.json.Value = null, split: ?Split = null };
             const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
             const json = if (args.len == 0) "{}" else args;
             const parsed = std.json.parseFromSliceLeaky(Args, arena, json, options) catch Args{};
@@ -2727,10 +2964,16 @@ pub const Tui = struct {
             }
             switch (action) {
                 .enter_mode => if (parsed.name) |mode_name| return try arena.print("{s} mode", .{mode_name}),
-                .focus_pane => if (parsed.to) |to| return try arena.print("Focus {t}", .{to}),
-                .open_agent => if (parsed.split) |axis| return switch (axis) {
+                .focus_pane => if (parsed.to) |to| if (to == .string) return try arena.print("Focus {s}", .{to.string}),
+                .focus_tab => if (parsed.to) |to| switch (to) {
+                    .string => |text| return if (std.mem.eql(u8, text, "previous")) "Previous tab" else "Next tab",
+                    .integer => |number| return try arena.print("Tab {d}", .{number}),
+                    else => {},
+                },
+                .open_agent => if (parsed.split) |split| return switch (split) {
                     .vertical => "Split right",
                     .horizontal => "Split below",
+                    .tab => "New tab",
                 },
                 else => {},
             }
@@ -2933,9 +3176,9 @@ pub const Tui = struct {
         return changed;
     }
 
-    /// Whether `pane` is on the screen.
+    /// Whether `pane` is in the tab that shows.
     fn shows(self: *const Tui, pane: *Pane) bool {
-        return self.layout.contains(pane);
+        return self.currentTab().layout.contains(pane);
     }
 
     /// Shows a new selection in the transcript. Takes ownership of the
@@ -3991,7 +4234,7 @@ pub const Tui = struct {
                     const index = choice.index;
                     if (index < self.agent_choices.len) {
                         const id = self.agent_choices[index];
-                        try self.openPane(id, self.picker_axis);
+                        try self.openPane(id, self.picker_split);
                     }
                 }
             },
@@ -4071,14 +4314,14 @@ pub const Tui = struct {
     /// Opens a pane on the agent that `args` names, or a picker of the
     /// agents. Returns false when there is no agent to pick.
     fn openAgent(self: *Tui, args: []const u8) !bool {
-        const Args = struct { id: ?[]const u8 = null, split: layout.Axis = .vertical };
+        const Args = struct { id: ?[]const u8 = null, split: Split = .vertical };
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const json = if (args.len == 0) "{}" else args;
         const parsed = std.json.parseFromSliceLeaky(Args, arena_state.allocator(), json, .{
             .ignore_unknown_fields = true,
         }) catch {
-            try self.note(self.pane.feed, .err, "open_agent takes { id?, split = \"vertical\" or \"horizontal\" }");
+            try self.notify("open_agent takes { id?, split = \"vertical\", \"horizontal\" or \"tab\" }");
             return true;
         };
         if (parsed.id) |id| {
@@ -4086,7 +4329,7 @@ pub const Tui = struct {
             return true;
         }
         if (!self.hasChildren()) return false;
-        self.picker_axis = parsed.split;
+        self.picker_split = parsed.split;
         try self.openAgentPicker();
         return true;
     }
@@ -4185,6 +4428,8 @@ pub const Tui = struct {
             .multi_levels => level_count >= 2,
             .has_agents => self.hasChildren(),
             .multi_panes => self.panes.items.len > 1,
+            .split_tab => self.currentTab().layout.count() > 1,
+            .multi_tabs => self.tabs.items.len > 1,
         };
     }
 
@@ -4692,11 +4937,29 @@ pub const Tui = struct {
             .open_agent => if (!try self.openAgent(args)) return .passed,
             .close_pane => if (self.panes.items.len > 1) try self.closePane(self.pane) else return .passed,
             .close_other_panes => {
-                if (self.panes.items.len == 1) return .passed;
-                while (self.panes.items.len > 1) {
-                    const other = if (self.panes.items[0] == self.pane) self.panes.items[1] else self.panes.items[0];
-                    try self.closePane(other);
+                const tree = &self.currentTab().layout;
+                if (tree.count() == 1) return .passed;
+                while (tree.count() > 1) {
+                    const order = try tree.leaves(self.gpa);
+                    defer self.gpa.free(order);
+                    try self.closePane(if (order[0] == self.pane) order[1] else order[0]);
                 }
+            },
+            .close_tab => if (self.tabs.items.len > 1) try self.closeTab() else return .passed,
+            .focus_tab => {
+                const Args = struct { to: std.json.Value = .{ .string = "next" } };
+                var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
+                defer arena_state.deinit();
+                const json = if (args.len == 0) "{}" else args;
+                const options: std.json.ParseOptions = .{ .ignore_unknown_fields = true };
+                const parsed = std.json.parseFromSliceLeaky(Args, arena_state.allocator(), json, options) catch null;
+                const index = if (parsed) |value| tabIndex(value.to, self.tab, self.tabs.items.len) else null;
+                const to = index orelse {
+                    try self.notify("focus_tab takes { to = \"next\", \"previous\" or a tab number }");
+                    return .handled;
+                };
+                if (self.tabs.items.len == 1 or to >= self.tabs.items.len) return .passed;
+                try self.showTab(to);
             },
             .focus_pane => {
                 const Args = struct { to: FocusTarget = .next };
@@ -4708,12 +4971,13 @@ pub const Tui = struct {
                     try self.notify("focus_pane takes { to = \"left\", \"right\", \"up\", \"down\" or \"next\" }");
                     return .handled;
                 };
-                if (self.panes.items.len == 1) return .passed;
+                if (self.currentTab().layout.count() == 1) return .passed;
                 try self.focusToward(parsed.to);
             },
             .zoom_pane => {
-                if (self.panes.items.len == 1) return .passed;
-                self.zoomed = !self.zoomed;
+                const tab = self.currentTab();
+                if (tab.layout.count() == 1) return .passed;
+                tab.zoomed = !tab.zoomed;
                 self.dirty = true;
             },
             .restart => {
@@ -4889,9 +5153,27 @@ pub const Tui = struct {
                 .focused = pane == self.pane,
             };
         }
+        self.screen.tabs = if (self.tabs.items.len > 1) try self.tabBar(arena) else &.{};
+        defer self.screen.tabs = &.{};
         try self.screen.render(win, panes);
     }
 };
+
+/// The index of the tab that a `focus_tab` target names: "next",
+/// "previous" or a tab number from 1. Null for anything else.
+fn tabIndex(to: std.json.Value, at: u16, count: usize) ?u16 {
+    const len: u16 = @intCast(count);
+    return switch (to) {
+        .string => |name| if (std.mem.eql(u8, name, "next"))
+            (at + 1) % len
+        else if (std.mem.eql(u8, name, "previous"))
+            (at + len - 1) % len
+        else
+            null,
+        .integer => |number| if (number >= 1 and number <= std.math.maxInt(u16)) @intCast(number - 1) else null,
+        else => null,
+    };
+}
 
 /// Reports whether two timers target the same widget and event handler.
 /// A widget can arm one timer per handler.
@@ -5526,6 +5808,26 @@ test "enter submits, modified enter inserts newline and page/ctrl+o reach view" 
     try harness.key(vaxis.Key.enter);
     try harness.expectSubmitted(&.{"a\n\nb"});
     try testing.expect(!lastMethod(&harness).submit.interrupt);
+}
+
+test "subscriptions beyond the core's inbox wait for a free slot" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const tabs = protocol.inbox_capacity;
+    const subscribed = harness.sent.count(.subscribe);
+    const replayed = harness.sent.count(.replay);
+    var ids: [tabs][8]u8 = undefined;
+    for (&ids, 0..) |*buffer, index| {
+        try tui.openPane(try std.mem.print(buffer, "s/{d}", .{index + 10}), .tab);
+        try testing.expect(tui.pending.items.len < protocol.inbox_capacity);
+    }
+
+    while (harness.answered < harness.sent.requests.items.len) try harness.respond(.ok);
+    try testing.expectEqual(subscribed + tabs, harness.sent.count(.subscribe));
+    try testing.expectEqual(replayed + tabs, harness.sent.count(.replay));
+    try testing.expectEqual(0, tui.pending.items.len);
 }
 
 test "the end of a child's subscription keeps every pane's transcript" {
@@ -6213,6 +6515,197 @@ test "a split that leaves a pane too small is refused with a notice" {
     try testing.expectEqual(root, tui.pane);
     const items = root.feed.transcript.items.items;
     try testing.expectEqualStrings("the screen has no room for another pane there", items[items.len - 1].notice.text);
+}
+
+test "opening a pane leaves every pane open or freed once after an error" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+
+    for ([_]Tui.Split{ .vertical, .tab }) |split| {
+        defer Tui.open_pane_tw.reset();
+        Tui.open_pane_tw.errorAlways(.fits, error.OutOfMemory);
+        try testing.expectError(error.OutOfMemory, tui.openPane("s/1", split));
+        try Tui.open_pane_tw.end(.reset);
+        try testing.expectEqual(1, tui.panes.items.len);
+        try testing.expectEqual(1, tui.feeds.items.len);
+        try testing.expectEqual(1, tui.tabs.items.len);
+        try testing.expectEqual(1, tui.currentTab().layout.count());
+    }
+    {
+        defer Tui.open_pane_tw.reset();
+        Tui.open_pane_tw.errorAlways(.focus, error.OutOfMemory);
+        try testing.expectError(error.OutOfMemory, tui.openPane("s/1", .vertical));
+        try Tui.open_pane_tw.end(.reset);
+        try testing.expectEqual(2, tui.panes.items.len);
+        try testing.expectEqual(2, tui.currentTab().layout.count());
+    }
+    {
+        tui.width = 30;
+        defer Tui.open_pane_tw.reset();
+        Tui.open_pane_tw.errorAlways(.notify_refused, error.OutOfMemory);
+        try testing.expectError(error.OutOfMemory, tui.openPane("s/2", .vertical));
+        try Tui.open_pane_tw.end(.reset);
+        try testing.expectEqual(2, tui.panes.items.len);
+        try testing.expectEqual(2, tui.feeds.items.len);
+    }
+}
+
+/// Presses `ctrl+s` then `key`.
+fn prefixed(harness: *Harness, key: u21) !void {
+    try testing.expect(try harness.tui.handle(ctrl('s')));
+    try harness.key(key);
+}
+
+test "ctrl+s c opens an agent in a new tab after the current one" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+
+    try splitWith(&harness, 'c', "one");
+    try testing.expectEqual(2, tui.tabs.items.len);
+    try testing.expectEqual(1, tui.tab);
+    try testing.expectEqualStrings("s/1", tui.agentOf(tui.pane.feed));
+    try testing.expectEqual(layout.Rect{ .x = 0, .y = 1, .width = 80, .height = 23 }, try rectOf(tui, tui.pane));
+
+    try prefixed(&harness, 'p');
+    try splitWith(&harness, 'c', "two");
+    try testing.expectEqual(3, tui.tabs.items.len);
+    try testing.expectEqual(1, tui.tab);
+    try testing.expectEqualStrings("s/2", tui.agentOf(tui.pane.feed));
+    try testing.expectEqual(root, tui.tabs.items[0].pane);
+}
+
+test "switching tabs keeps each tab's splits and focus" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+    try splitWith(&harness, 'v', "one");
+    try prefixed(&harness, 'h');
+    try splitWith(&harness, 'c', "two");
+    const two = tui.pane;
+
+    try prefixed(&harness, 'n');
+    try testing.expectEqual(0, tui.tab);
+    try testing.expectEqual(root, tui.pane);
+    const placed = try tui.placement(testing.allocator);
+    defer testing.allocator.free(placed);
+    try testing.expectEqual(2, placed.len);
+
+    try prefixed(&harness, 'p');
+    try testing.expectEqual(two, tui.pane);
+    try prefixed(&harness, '1');
+    try testing.expectEqual(root, tui.pane);
+    try prefixed(&harness, '2');
+    try testing.expectEqual(two, tui.pane);
+    try prefixed(&harness, '9');
+    try testing.expectEqual(two, tui.pane);
+}
+
+test "the same agent in two tabs shares one feed" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try splitWith(&harness, 'v', "one");
+    const first = tui.pane;
+    const sent = harness.sent.requests.items.len;
+    try splitWith(&harness, 'c', "one");
+    try testing.expectEqual(sent, harness.sent.requests.items.len);
+    try testing.expectEqual(first.feed, tui.pane.feed);
+    try testing.expect(first != tui.pane);
+}
+
+test "closing a tab's last pane closes the tab and the last pane of the last tab stays" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+    try splitWith(&harness, 'c', "one");
+
+    try prefixed(&harness, 'q');
+    try testing.expectEqual(1, tui.tabs.items.len);
+    try testing.expectEqual(0, tui.tab);
+    try testing.expectEqual(root, tui.pane);
+    try testing.expectEqualStrings("s/1", lastMethod(&harness).unsubscribe);
+    try testing.expectEqual(layout.Rect{ .x = 0, .y = 0, .width = 80, .height = 24 }, try rectOf(tui, root));
+
+    try prefixed(&harness, 'q');
+    try prefixed(&harness, 'x');
+    try testing.expectEqual(1, tui.panes.items.len);
+    try testing.expectEqual(root, tui.pane);
+}
+
+test "ctrl+s x closes the tab and stops only the agents that no other pane shows" {
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try splitWith(&harness, 'v', "one");
+    try splitWith(&harness, 'c', "one");
+    try splitWith(&harness, 's', "two");
+    const sent = harness.sent.requests.items.len;
+
+    try prefixed(&harness, 'x');
+    try testing.expectEqual(1, tui.tabs.items.len);
+    try testing.expectEqual(2, tui.panes.items.len);
+    try testing.expectEqual(sent + 1, harness.sent.requests.items.len);
+    try testing.expectEqualStrings("s/2", lastMethod(&harness).unsubscribe);
+    try testing.expectEqualStrings("s/1", tui.agentOf(tui.pane.feed));
+}
+
+test "the tab bar shows each tab's number and label and marks a tab while an agent in it runs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    try testing.expectEqual(1, (try tui.tabBar(arena)).len);
+    try splitWith(&harness, 'v', "one");
+    try splitWith(&harness, 'c', "two");
+
+    try harness.applyFor("s/1", .{ .status = .{ .run = test_run } });
+    const tabs = try tui.tabBar(arena);
+    try testing.expectEqual(2, tabs.len);
+    try testing.expectEqualStrings("one", tabs[0].label);
+    try testing.expect(tabs[0].running);
+    try testing.expect(!tabs[0].current);
+    try testing.expectEqualStrings("two", tabs[1].label);
+    try testing.expect(!tabs[1].running);
+    try testing.expect(tabs[1].current);
+
+    try harness.applyFor("s/1", .{ .status = .{} });
+    try testing.expect(!(try tui.tabBar(arena))[0].running);
+}
+
+test "a click on the tab bar switches tabs" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try splitHarness(&harness);
+    defer harness.deinit();
+    const tui = harness.tui;
+    const root = tui.pane;
+    try splitWith(&harness, 'c', "one");
+    var screen: Fixture = undefined;
+    try screen.init(24, 80);
+    defer screen.deinit();
+    try tui.draw(screen.win);
+    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), " 1 s  2 one "));
+    try testing.expect(screen.style(6, 0).reverse);
+
+    try click(tui, 0, 1);
+    try testing.expectEqual(0, tui.tab);
+    try testing.expectEqual(root, tui.pane);
 }
 
 test "command palette filters and runs TUI, compact, thinking and extension actions" {
@@ -7779,6 +8272,77 @@ test "a detach closes dialogs and the next attach clears the transcript" {
 
     try testing.expectEqual(2, harness.sent.count(.attach));
     try testing.expectEqual(0, tui.pane.feed.transcript.items.items.len);
+}
+
+/// Detaches `harness` and attaches it again to the session `id`.
+fn reattach(harness: *Harness, id: []const u8) !void {
+    const tui = harness.tui;
+    try tui.loop.queue.push(.{ .core = .{ .message = .{
+        .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
+    } } });
+    tui.detach();
+    harness.answered = harness.sent.requests.items.len;
+    try tui.attach(harness.sent.sink());
+    try harness.respond(.{ .attach = .{ .session = .{
+        .id = try dupe(id),
+        .model = try dupe("fake"),
+        .cwd = try dupe("/tmp"),
+    } } });
+}
+
+/// The agents that `harness` subscribed to after its `from`th request.
+fn subscribedSince(arena: std.mem.Allocator, harness: *const Harness, from: usize) ![]const []const u8 {
+    var agents: std.ArrayList([]const u8) = .empty;
+    for (harness.sent.requests.items[from..]) |request| switch (request.method) {
+        .subscribe => |agent| try agents.append(arena, agent),
+        else => {},
+    };
+    return agents.items;
+}
+
+test "each session keeps its panes while another session shows" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try tui.openPane("s/1", .vertical);
+    try tui.pane.editor.insert("draft");
+
+    var from = harness.sent.requests.items.len;
+    try reattach(&harness, "t");
+    try testing.expectEqual(1, tui.panes.items.len);
+    try testing.expectEqual(1, tui.feeds.items.len);
+    try testing.expectEqualStrings("", tui.pane.editor.slice());
+    try testing.expectEqualDeep(&[_][]const u8{"t"}, try subscribedSince(arena, &harness, from));
+
+    from = harness.sent.requests.items.len;
+    try reattach(&harness, "s");
+    try testing.expectEqual(2, tui.panes.items.len);
+    try testing.expectEqualStrings("s/1", tui.agentOf(tui.pane.feed));
+    try testing.expectEqualStrings("draft", tui.pane.editor.slice());
+    try testing.expectEqualDeep(&[_][]const u8{ "s", "s/1" }, try subscribedSince(arena, &harness, from));
+}
+
+test "a detach stops the spinner of every pane" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    const root = tui.pane;
+    try tui.openPane("s/1", .vertical);
+    try harness.applyFor("s/1", .{ .status = .{ .run = test_run } });
+    try tui.focusPane(root);
+    const child = tui.panes.items[1];
+    try testing.expect(child.view.working);
+
+    try reattach(&harness, "s");
+    try testing.expect(!child.view.working);
+    try testing.expectEqual(null, child.feed.status.run);
 }
 
 test "detach frees the core messages that arrive before its response" {

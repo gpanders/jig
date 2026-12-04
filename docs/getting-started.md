@@ -53,7 +53,7 @@ jig --model workers-ai/deepseek-v4.1-flash
 
 Each Jig core runs one session. Jig stores sessions under `$XDG_STATE_HOME/jig/sessions` (default: `~/.local/state/jig/sessions`). Only one core writes to a session file at a time. When the TUI closes a saved session, Jig prints the `jig attach <id>` command to resume it.
 
-Inside the TUI, open the command palette (`ctrl+shift+p`) to start a new session or switch to another session without leaving Jig. Switching happens in the TUI by opening or attaching to another core process, so an active run never stops when you switch away. The TUI keeps connections to opened cores alive until you quit.
+Inside the TUI, open the command palette (`ctrl+shift+p`) to start a new session or switch to another session without leaving Jig. Switching happens in the TUI by opening or attaching to another core process, so an active run never stops when you switch away. When you switch back to one of the last eight sessions, the TUI shows its tabs and panes again. The TUI keeps connections to opened cores alive until you quit.
 
 The session picker lists saved sessions and live cores with their state (`running`, `idle`, or `waiting on a dialog`). A saved session locked by an older core without a socket is marked `held by an older core`. The picker defaults to the current working directory. Press `alt+a` inside the picker to toggle between the current directory and all directories.
 
@@ -111,6 +111,9 @@ If the core stops unexpectedly during a saved session, the terminal UI starts a 
 | `ctrl+s>h`, `ctrl+s>j`, `ctrl+s>k`, `ctrl+s>l`, `ctrl+s>w` | Move the focus to the pane on the left, below, above, on the right, or next. |
 | `ctrl+s>q`, `ctrl+s>o` | Close the pane with the focus, or every other pane. |
 | `ctrl+s>z` | Show the pane with the focus on the full screen, or show every pane again. |
+| `ctrl+s>c` | Open an agent in a new tab. |
+| `ctrl+s>n`, `ctrl+s>p`, `ctrl+s>1` to `ctrl+s>9` | Show the next tab, the previous tab, or the tab with that number. |
+| `ctrl+s>x` | Close the current tab. |
 | `pageup`, `pagedown` | Scroll the transcript. |
 | `ctrl+y` | Quote the selected transcript text in the prompt. |
 
