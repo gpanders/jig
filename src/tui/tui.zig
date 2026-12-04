@@ -2841,22 +2841,23 @@ pub const Tui = struct {
         selected: bool,
         changes_at: *?i64,
     ) std.mem.Allocator.Error!chrome.Row {
+        const theme = &self.view.theme;
         var left: std.ArrayList(row_view.Span) = .empty;
         if (in_jobs_mode) {
             try left.append(arena, .{
                 .text = if (selected) "\u{25b8} " else "  ",
-                .style = .{ .role = .accent, .bold = selected },
+                .resolved = if (selected) theme.focus else null,
             });
         }
         if (job.status == null) {
             try left.append(arena, .{
                 .text = ui_spinner.default.frames,
-                .style = .{ .role = .accent },
+                .resolved = theme.running,
                 .spinner_ms = ui_spinner.default.interval_ms,
             });
         } else {
-            const glyph, const role = jobStatusGlyph(job.status.?, job.code);
-            try left.append(arena, .{ .text = glyph, .style = .{ .role = role } });
+            const glyph, const mark_style = jobStatusGlyph(job.status.?, job.code, theme);
+            try left.append(arena, .{ .text = glyph, .resolved = mark_style });
         }
         const short_id = shortJobSuffix(job.id);
         try left.append(arena, .{
@@ -2871,16 +2872,24 @@ pub const Tui = struct {
                 });
             }
         }
+        const row_style = if (selected)
+            theme.selected
+        else if (job.status == null)
+            theme.tool_running
+        else if (jobStatusIsError(job.status.?, job.code))
+            theme.tool_failed
+        else
+            theme.tool_done;
         try left.append(arena, .{
             .text = job.tool,
-            .style = .{ .bold = selected or job.status == null },
+            .resolved = row_style,
         });
         const first_line = std.mem.sliceTo(job.summary, '\n');
         if (first_line.len > 0 and !std.mem.eql(u8, first_line, job.tool)) {
             const shown = first_line[0..content.cut(first_line, 80)];
             try left.append(arena, .{
                 .text = try arena.print("  {s}", .{shown}),
-                .style = .{ .role = if (job.status == null or selected) .normal else .muted },
+                .resolved = row_style,
             });
         }
 
@@ -2912,12 +2921,16 @@ pub const Tui = struct {
         return status == .failed or status == .signal or (status == .exited and (code orelse 0) != 0);
     }
 
-    fn jobStatusGlyph(status: protocol.Job.Status, code: ?u32) struct { []const u8, content.Role } {
+    fn jobStatusGlyph(
+        status: protocol.Job.Status,
+        code: ?u32,
+        theme: *const view_theme.Theme,
+    ) struct { []const u8, vaxis.Style } {
         return switch (status) {
-            .completed => .{ "\u{2713}", .muted },
-            .stopped => .{ "\u{25a0}", .muted },
-            .failed, .signal => .{ "\u{2717}", .err },
-            .exited => if ((code orelse 0) == 0) .{ "\u{2713}", .muted } else .{ "\u{2717}", .err },
+            .completed => .{ "\u{2713}", theme.done },
+            .stopped => .{ "\u{25a0}", theme.role(.muted) },
+            .failed, .signal => .{ "\u{2717}", theme.failed },
+            .exited => if ((code orelse 0) == 0) .{ "\u{2713}", theme.done } else .{ "\u{2717}", theme.failed },
         };
     }
 

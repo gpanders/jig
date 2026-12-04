@@ -595,7 +595,7 @@ const Drawer = struct {
         if (title.len > 0 and width > 6) {
             const label = try arena.print(" {s} ", .{title});
             const room: u16 = @intCast(@min(self.ctx.stringWidth(label), width - 4));
-            const title_seg = try arena.dupe(vaxis.Segment, &.{.{ .text = label, .style = .{ .bold = true } }});
+            const title_seg = try arena.dupe(vaxis.Segment, &.{.{ .text = label, .style = self.theme.strong }});
             const drawn = try self.line(title_seg, room);
             try children.append(arena, .{ .origin = .{ .row = 0, .col = 2 }, .surface = drawn });
         }
@@ -1053,6 +1053,15 @@ test "select filter supports readline editing, cursor placement, padding and bol
         if (std.mem.eql(u8, cell.char.grapheme, "e") and cell.style.bold) found_bold_e = true;
     }
     try testing.expect(found_bold_e);
+
+    // Dialog title follows theme.strong.
+    var custom = themes.default;
+    const title_fg: vaxis.Color = .{ .rgb = .{ 0x88, 0xc0, 0xd0 } };
+    custom.strong = .{ .fg = title_fg };
+    const styled = try set.draw(ctx, owner, &custom, .beam_blink, .{ .width = 40, .height = 12 });
+    const title_surface = styled[0].surface.children[1].surface.children[0].surface;
+    try testing.expectEqual(title_fg, title_surface.readCell(1, 0).style.fg);
+    try testing.expect(!title_surface.readCell(1, 0).style.bold);
 
     try testing.expectEqual(@as(u32, 1), picked(try press(&set, enter)));
 }

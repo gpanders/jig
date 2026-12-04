@@ -257,10 +257,10 @@ fn blockWidget(arena: Allocator, block: Block, ctx: Context) Allocator.Error!vxf
     switch (block) {
         .paragraph => |content| return inlineText(arena, content, ctx.base, ctx),
         .heading => |heading| {
-            const style = if (heading.level <= 2) merge(
-                ctx.base,
-                theme.heading,
-            ) else merge(ctx.base, .{ .bold = true });
+            const style = if (heading.level <= 2)
+                merge(ctx.base, theme.heading)
+            else
+                merge(ctx.base, theme.strong);
             return inlineText(arena, heading.content, style, ctx);
         },
         .code => |code| {
@@ -434,7 +434,8 @@ const Table = struct {
 
         const rows = try arena.alloc([]Runs, table.rows.len + 1);
         rows[0] = try arena.alloc(Runs, columns);
-        for (rows[0], table.head) |*cell, head| cell.* = try self.cellRuns(arena, head, merge(base, .{ .bold = true }));
+        const head_style = merge(base, self.ctx.theme.strong);
+        for (rows[0], table.head) |*cell, head| cell.* = try self.cellRuns(arena, head, head_style);
         for (rows[1..], table.rows) |*row, cells| {
             row.* = try arena.alloc(Runs, columns);
             for (row.*, cells) |*cell, content| cell.* = try self.cellRuns(arena, content, base);
@@ -721,6 +722,19 @@ test "markup shows as styles, not as its characters" {
     const link = cellAt(surface, 26, 2).?;
     try testing.expectEqualStrings("https://example.com", link.link.uri);
     try testing.expectEqual(vaxis.Style.Underline.single, link.style.ul_style);
+
+    // Subheadings and table headers use theme.strong rather than hardcoded bold.
+    var custom = themes.default;
+    const strong_fg: vaxis.Color = .{ .rgb = .{ 0xec, 0xef, 0xf4 } };
+    custom.strong = .{ .fg = strong_fg, .italic = true };
+    const sub = try (try widget(arena, "### Sub\n\n| Col |\n| --- |\n| val |", &custom, null, .{}, .join, false)).draw(
+        .{ .arena = arena, .min = .{}, .max = .{ .width = 40, .height = null }, .cell_size = .{} },
+    );
+    try testing.expectEqual(strong_fg, cellAt(sub, 0, 0).?.style.fg);
+    try testing.expect(cellAt(sub, 0, 0).?.style.italic);
+    try testing.expect(!cellAt(sub, 0, 0).?.style.bold);
+    try testing.expectEqual(strong_fg, cellAt(sub, 0, 2).?.style.fg);
+    try testing.expect(cellAt(sub, 0, 2).?.style.italic);
 }
 
 test "paragraph wraps at width while soft breaks join lines" {

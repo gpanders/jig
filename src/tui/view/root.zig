@@ -947,7 +947,7 @@ pub const View = struct {
         const text_width = total_width -| 1;
         if (text_width < pill_w or list_rows == 0) return null;
         const style: vaxis.Style = if (self.unseen_below)
-            themes.merge(self.theme.selected, .{ .bold = true })
+            themes.merge(self.theme.selected, self.theme.match)
         else
             self.theme.selected;
         var box = try vxfw.Surface.init(ctx.arena, self.pillWidget(), .{ .width = pill_w, .height = 1 });

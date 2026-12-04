@@ -21,6 +21,8 @@ const gap = 2;
 pub const Span = struct {
     text: []const u8,
     style: content.Style = .{},
+    /// Resolved theme style, overriding `style` when set.
+    resolved: ?vaxis.Style = null,
     /// Shows the lines of the text in turn, each for this many milliseconds.
     spinner_ms: ?u16 = null,
 };
@@ -133,7 +135,9 @@ fn pieceOf(
     var text: std.ArrayList(vaxis.Segment) = try .initCapacity(ctx.arena, 2 * segment.len);
     var width: usize = 0;
     for (segment) |span| {
-        const over: vaxis.Style = if (span.style.role == .normal) .{
+        const over: vaxis.Style = if (span.resolved) |direct|
+            direct
+        else if (span.style.role == .normal) .{
             .bold = span.style.bold,
             .italic = span.style.italic,
         } else styleOf(theme, span.style);
