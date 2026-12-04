@@ -5900,6 +5900,13 @@ test "restart while a child agent runs latches until the child finishes and logs
 
     try harness.run("go");
     try testing.expectEqual(.ok, try harness.roundTrip(.{ .restart = .{} }));
+    try harness.log.waitFor(.restart_pending, 1);
+    var reason: ?[]const u8 = null;
+    for (harness.log.events.items) |event| switch (event) {
+        .restart_pending => |r| reason = r,
+        else => {},
+    };
+    try testing.expectEqualStrings("1 background job", reason orelse "");
     try testing.expect(!restart.asked);
     harness.script.release();
 

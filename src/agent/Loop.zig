@@ -2350,30 +2350,15 @@ fn flushPendingForRestart(self: *Loop) void {
 
 fn formatRestartReason(self: *const Loop, buf: *[128]u8) []const u8 {
     if (self.restart_forced) return "forcing restart";
-    const subagents = self.childCount();
     const total_jobs = if (self.core.jobs) |jobs| jobs.running() else 0;
-    const bg_jobs = total_jobs -| subagents;
+    const running = @max(total_jobs, self.childCount());
     const root_busy = self.rootAgentConst().isActive() or self.rootAgentConst().manual_compact;
-    if (root_busy and bg_jobs == 0 and subagents == 0) return "end of turn";
-    if (bg_jobs > 0 and subagents > 0) {
-        return std.mem.print(buf, "{d} background {s} and {d} {s}", .{
-            bg_jobs,
-            if (bg_jobs == 1) "job" else "jobs",
-            subagents,
-            if (subagents == 1) "subagent" else "subagents",
-        }) catch "background work";
-    }
-    if (bg_jobs > 0) {
+    if (root_busy and running == 0) return "end of turn";
+    if (running > 0) {
         return std.mem.print(buf, "{d} background {s}", .{
-            bg_jobs,
-            if (bg_jobs == 1) "job" else "jobs",
+            running,
+            if (running == 1) "job" else "jobs",
         }) catch "background jobs";
-    }
-    if (subagents > 0) {
-        return std.mem.print(buf, "{d} {s}", .{
-            subagents,
-            if (subagents == 1) "subagent" else "subagents",
-        }) catch "subagents";
     }
     return "current operation";
 }
