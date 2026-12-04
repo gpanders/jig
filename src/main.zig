@@ -552,15 +552,12 @@ const SessionEnv = struct {
             built.source.sandbox = try limits.policy.describe(arena);
         }
         built.kinds = .{ .definitions = found.definitions, .root_agent = found.root };
-        const root = found.root;
         built.place = .{
             .cwd = owned_cwd,
             .prompt = &built.source,
             .agents = &built.kinds,
             .read = read,
             .problems = problems.items,
-            .model = root.model,
-            .level = root.thinking,
             .sandbox = if (self.limits != null) &built.limits else null,
         };
         self.built.appendAssumeCapacity(built);
@@ -4856,13 +4853,13 @@ test "a place has the problems, skills, agents and default model of its director
     try testing.expect(std.mem.find(u8, b.problems[0].text, "bare") != null);
     try testing.expectEqual(.skills, b.problems[1].source);
     try testing.expect(std.mem.startsWith(u8, b.problems[1].text, "the skill zig is in more than one place"));
-    try testing.expectEqualStrings("fake/narrow", b.model.?);
-    try testing.expectEqual(.low, b.level.?);
+    try testing.expectEqualStrings("fake/narrow", b.agents.?.root_agent.?.model.?);
+    try testing.expectEqual(.low, b.agents.?.root_agent.?.thinking.?);
     try testing.expectEqualStrings("Helper child agent", b.agents.?.find("helper").?.description);
 
     const a = try places.build(places.ctx, dir_a);
     defer places.free(places.ctx, a);
     try testing.expectEqual(0, a.problems.len);
     try testing.expectEqual(null, a.agents.?.find("helper"));
-    try testing.expectEqual(null, a.model);
+    try testing.expectEqual(null, a.agents.?.root_agent.?.model);
 }

@@ -945,7 +945,7 @@ pub const Core = struct {
         const id = blk: {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
-            const found = if (agent.len == 0) &self.root else self.sessionWith(agent);
+            const found = self.sessionWith(agent);
             const session = found orelse return error.UnknownAgent;
             const copy = try self.gpa.dupe(u8, text);
             errdefer self.gpa.free(copy);
@@ -984,7 +984,7 @@ pub const Core = struct {
     pub fn titleOf(self: *Core, agent: []const u8, gpa: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
         self.status_lock.lockUncancelable(self.io);
         defer self.status_lock.unlock(self.io);
-        const found = if (agent.len == 0) &self.root else self.sessionWith(agent);
+        const found = self.sessionWith(agent);
         const session = found orelse return null;
         return try gpa.dupe(u8, session.title);
     }
@@ -1190,7 +1190,7 @@ pub const Core = struct {
         const id = id: {
             self.status_lock.lockUncancelable(self.io);
             defer self.status_lock.unlock(self.io);
-            const found = if (agent.len == 0) &self.root else self.sessionWith(agent);
+            const found = self.sessionWith(agent);
             const session = found orelse return error.UnknownAgent;
             _ = try self.pickFor(session, model, level);
             break :id self.gpa.dupe(u8, session.agentId()) catch return;
@@ -2169,7 +2169,7 @@ pub const Core = struct {
         };
         const number: ?u32 = if (self.jobs) |jobs| jobs.allocateId() else null;
         const session = Session.create(self, .{
-            .caller = if (tool_ctx.depth == 0) null else parent.agent_id.?,
+            .caller = caller_id,
             .call_id = tool_ctx.call_id,
             .depth = tool_ctx.depth + 1,
             .quiet = tool_ctx.hidden,
@@ -2286,7 +2286,7 @@ pub const Core = struct {
         const depth = loaded.meta.depth orelse (tool_ctx.depth + 1);
         const session = Session.reopen(self, .{
             .number = number,
-            .caller = if (tool_ctx.depth == 0) null else caller_id,
+            .caller = caller_id,
             .call_id = tool_ctx.call_id,
             .depth = depth,
             .quiet = tool_ctx.hidden,
@@ -14490,7 +14490,7 @@ test "Session.create, Session.sendStart, and Core job callbacks clean up on trip
         defer Session.create_tw.reset();
         Session.create_tw.errorAlways(.append_session, error.OutOfMemory);
         try testing.expectError(error.OutOfMemory, Session.create(harness.core, .{
-            .caller = null,
+            .caller = "s",
             .call_id = "c1",
             .depth = 1,
             .quiet = false,

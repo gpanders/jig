@@ -82,8 +82,7 @@ call_actions_buffer: [4]u8 = undefined,
 id: []const u8,
 /// The agent's number in its session, which its model sees. 0 for the root.
 number: u32 = 0,
-/// The id of the agent whose call started this one. Null for the root and
-/// for an agent that the root started.
+/// The id of the agent whose call started this one. Null for the root.
 caller: ?[]const u8 = null,
 /// The wire id of the call that started the agent. Empty for the root.
 call_id: []const u8 = "",
@@ -119,9 +118,8 @@ place: *Place,
 left: std.ArrayList(*Place) = .empty,
 
 pub const Options = struct {
-    /// The id of the agent whose call starts the session. Null when the
-    /// root makes the call.
-    caller: ?[]const u8,
+    /// The id of the agent whose call starts the session.
+    caller: []const u8,
     /// The wire id of that call.
     call_id: []const u8,
     /// How many agents sit above the session's agent.
@@ -140,8 +138,8 @@ pub const Options = struct {
 
 pub const ReopenOptions = struct {
     number: u32,
-    /// The id of the agent whose call sends the follow-up. Null for root.
-    caller: ?[]const u8,
+    /// The id of the agent whose call sends the follow-up.
+    caller: []const u8,
     call_id: []const u8,
     depth: u32,
     quiet: bool,
@@ -172,7 +170,7 @@ fn initChild(core: *Core, options: anytype) error{OutOfMemory}!*Session {
     self.call_actions = .init(&self.call_actions_buffer);
     errdefer self.deinit();
     const memory = self.memory.allocator();
-    if (options.caller) |caller| self.caller = try memory.dupe(u8, caller);
+    self.caller = try memory.dupe(u8, options.caller);
     self.call_id = try memory.dupe(u8, options.call_id);
     self.title = try gpa.dupe(u8, options.title);
     const agent = try memory.create(agents.Definition);
@@ -338,7 +336,7 @@ fn record(self: *Session, preferred: ?u32) u32 {
         return id;
     };
     const meta: Journal.AgentMeta = .{
-        .parent = self.caller orelse core.id,
+        .parent = self.caller.?,
         .agent = if (self.agent) |def| def.name else null,
         .title = self.title,
         .depth = self.depth,
@@ -388,8 +386,7 @@ pub fn bareId(id: []const u8) []const u8 {
 
 /// The id of the agent that started this one. Null for the root.
 pub fn parentId(self: *const Session) ?[]const u8 {
-    if (self.isRoot()) return null;
-    return self.caller orelse self.core.id;
+    return self.caller;
 }
 
 /// The metadata of the session's hooks and calls, with the model it uses now.

@@ -2,7 +2,6 @@
 
 const std = @import("std");
 
-const models = @import("../models.zig");
 const Sandbox = @import("../sandbox.zig").Sandbox;
 const system_prompt = @import("../prompt.zig");
 const tools = @import("../tools.zig");
@@ -16,10 +15,6 @@ agents: ?*const tools.agent.Agents = null,
 /// The sources read for the place, whose problems are in `problems`.
 read: std.EnumSet(Core.Problem.Source) = .empty,
 problems: []const Core.Problem = &.{},
-/// The default agent's model and level, for a session that has no
-/// selection.
-model: ?[]const u8 = null,
-level: ?models.Level = null,
 /// The limits of the tools of the agents in the place. Null when there
 /// are none.
 sandbox: ?*const Sandbox = null,
