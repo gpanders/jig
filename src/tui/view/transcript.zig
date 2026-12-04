@@ -522,6 +522,13 @@ const Item = struct {
         return null;
     }
 
+    fn visualDepth(self: *const Item) u8 {
+        return switch (self.item().*) {
+            .tool, .event => self.place.depth +| 1,
+            else => self.place.depth,
+        };
+    }
+
     /// The group's row: each tool's name in call order with its count, then
     /// the count of failed calls.
     fn summaryWidget(
@@ -533,6 +540,7 @@ const Item = struct {
         var counts: std.ArrayList(Count) = .empty;
         var failed: u32 = 0;
         var running = false;
+        var active = false;
         for (self.transcript.items.items[self.index .. group.last + 1]) |entry| {
             const tool = switch (entry) {
                 .tool => |tool| if (tool.parent == null) tool else continue,
@@ -540,6 +548,7 @@ const Item = struct {
             };
             failed += @intFromBool(tool.state == .failed);
             running = running or tool.state == .running;
+            active = active or tool.state == .running or tool.job_running;
             const count = for (counts.items) |*known| {
                 if (std.mem.eql(u8, known.name, tool.name)) break known;
             } else added: {
@@ -549,11 +558,20 @@ const Item = struct {
             };
             count.calls += 1;
         }
+        const row_style = if (active)
+            self.theme.tool_running
+        else if (failed > 0)
+            self.theme.tool_failed
+        else
+            self.theme.tool_done;
         var segments: std.ArrayList(vaxis.Segment) = .empty;
         for (counts.items, 0..) |count, index| {
-            if (index > 0) try segments.append(arena, .{ .text = ", " });
-            try segments.append(arena, .{ .text = count.name, .style = self.theme.tool_name });
-            if (count.calls > 1) try segments.append(arena, .{ .text = try arena.print(" \u{d7}{d}", .{count.calls}) });
+            if (index > 0) try segments.append(arena, .{ .text = ", ", .style = row_style });
+            try segments.append(arena, .{ .text = count.name, .style = row_style });
+            if (count.calls > 1) try segments.append(arena, .{
+                .text = try arena.print(" \u{d7}{d}", .{count.calls}),
+                .style = row_style,
+            });
         }
         if (failed > 0) {
             try segments.append(arena, .{ .text = " \u{b7} " });
@@ -572,7 +590,11 @@ const Item = struct {
                 .style = self.look.running.style,
             }
         else if (failed > 0) self.look.failed else self.look.done;
-        return gutters.gutter(arena, mark, try view_text.text(arena, segments.items, .{}, false));
+        return nest(
+            arena,
+            try gutters.gutter(arena, mark, try view_text.text(arena, segments.items, .{}, false)),
+            self.visualDepth(),
+        );
     }
 
     pub fn draw(self: *const Item, ctx: vxfw.DrawContext) std.mem.Allocator.Error!vxfw.Surface {
@@ -611,7 +633,7 @@ const Item = struct {
             target.index == self.index and !target.group;
         if (!matches) return surface;
         const focus_row: u16 = @intFromBool(self.separator);
-        const focus_col: u16 = @min(@as(u16, self.place.depth) * gutters.width + 1, surface.size.width - 1);
+        const focus_col: u16 = @min(@as(u16, self.visualDepth()) * gutters.width + 1, surface.size.width - 1);
         if (focus_row >= surface.size.height) return surface;
         const marker = try vxfw.Surface.init(arena, self.widget(), .{ .width = 1, .height = 1 });
         marker.writeCell(0, 0, .{
@@ -733,7 +755,7 @@ const Item = struct {
         const children = try arena.alloc(vxfw.SubSurface, 2);
         children[0] = .{ .origin = .{ .row = 0, .col = 0 }, .surface = surface };
         children[1] = .{
-            .origin = .{ .row = @intFromBool(self.separator), .col = @as(u16, self.place.depth) * gutters.width },
+            .origin = .{ .row = @intFromBool(self.separator), .col = @as(u16, self.visualDepth()) * gutters.width },
             .surface = cell,
         };
         return .{ .size = surface.size, .widget = self.widget(), .buffer = &.{}, .children = children };
@@ -773,10 +795,8 @@ const Item = struct {
     ) std.mem.Allocator.Error!?vxfw.Widget {
         const place: view_tool.Place = .{ .transcript = self.transcript, .index = self.index };
         switch (self.transcript.items.items[self.index]) {
-            .user => |prompt| return try gutters.gutter(
-                arena,
-                self.look.user,
-                try markdownWidget(
+            .user => |prompt| {
+                const body = try markdownWidget(
                     arena,
                     prompt.text,
                     null,
@@ -785,12 +805,14 @@ const Item = struct {
                     self.theme.user,
                     .keep,
                     self.sources,
-                ),
-            ),
-            .assistant => |reply| return try gutters.gutter(
-                arena,
-                self.look.assistant,
-                try markdownWidget(
+                );
+                return if (gutters.isBar(self.look.user.glyph))
+                    try gutters.gutterBar(arena, self.look.user, body)
+                else
+                    try gutters.gutter(arena, self.look.user, body);
+            },
+            .assistant => |reply| {
+                const body = try markdownWidget(
                     arena,
                     reply.text.items,
                     scope,
@@ -799,8 +821,12 @@ const Item = struct {
                     .{},
                     .join,
                     self.sources,
-                ),
-            ),
+                );
+                return if (gutters.isBar(self.look.assistant.glyph))
+                    try gutters.gutterBar(arena, self.look.assistant, body)
+                else
+                    try gutters.gutter(arena, self.look.assistant, body);
+            },
             .thinking => |thinking| {
                 const body = if (thinking.open)
                     try markdownWidget(
@@ -868,7 +894,7 @@ const Item = struct {
                             },
                         ),
                     ),
-                    self.place.depth,
+                    self.visualDepth(),
                 );
             },
             .event => |event| {
@@ -876,7 +902,7 @@ const Item = struct {
                 const has_rich = event.expanded.runs.len > 0;
                 const expandable = has_rich or parts.body.len > 0;
                 var segments: std.ArrayList(vaxis.Segment) = .empty;
-                try segments.append(arena, .{ .text = event.source, .style = self.theme.tool_name });
+                try segments.append(arena, .{ .text = event.source, .style = self.theme.event });
                 try segments.append(arena, .{ .text = "  " });
                 try segments.append(arena, .{ .text = parts.header, .style = self.theme.role(.muted) });
                 if (expandable) {
@@ -903,13 +929,21 @@ const Item = struct {
                         try view_tool.framed(arena, self.theme, header, body)
                     else
                         header;
-                    return try gutters.gutter(arena, self.look.event, content_widget);
+                    return try nest(
+                        arena,
+                        try gutters.gutter(arena, self.look.event, content_widget),
+                        self.visualDepth(),
+                    );
                 }
                 if (event.open and parts.body.len > 0) {
                     try segments.append(arena, .{ .text = "\n\n" });
                     try segments.append(arena, .{ .text = parts.body, .style = self.theme.role(.muted) });
                 }
-                return try gutters.gutter(arena, self.look.event, try view_text.text(arena, segments.items, .{}, true));
+                return try nest(
+                    arena,
+                    try gutters.gutter(arena, self.look.event, try view_text.text(arena, segments.items, .{}, true)),
+                    self.visualDepth(),
+                );
             },
         }
     }
@@ -990,7 +1024,7 @@ test "items after the first start with a blank separator row" {
     try testing.expectEqual(@as(i17, 1), second_surface.children[0].origin.row);
 }
 
-test "prompts preserve line breaks behind prompt mark while replies use reply mark" {
+test "prompts draw a vertical bar on every line while replies have no visible gutter mark" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1010,16 +1044,24 @@ test "prompts preserve line breaks behind prompt mark while replies use reply ma
     const prompt: Item = .{ .transcript = &owned, .index = 0, .separator = false };
     const prompt_surface = try prompt.widget().draw(context(arena, 10));
     try testing.expectEqual(@as(u16, 2), prompt_surface.size.height);
-    try testing.expectEqualStrings("\u{25b6}", cellAt(prompt_surface, 0, 0).?.char.grapheme);
+    try testing.expectEqualStrings("\u{2503}", cellAt(prompt_surface, 0, 0).?.char.grapheme);
     try testing.expectEqual(default_theme.user_mark.fg, cellAt(prompt_surface, 0, 0).?.style.fg);
-    // The mark is at the start of the message only.
-    try testing.expect(cellAt(prompt_surface, 0, 1) == null);
+    try testing.expectEqualStrings("\u{2503}", cellAt(prompt_surface, 0, 1).?.char.grapheme);
+    try testing.expectEqual(default_theme.user_mark.fg, cellAt(prompt_surface, 0, 1).?.style.fg);
     try testing.expectEqualStrings("h", cellAt(prompt_surface, 2, 0).?.char.grapheme);
     try testing.expectEqualStrings("i", cellAt(prompt_surface, 3, 0).?.char.grapheme);
     try testing.expect(!cellAt(prompt_surface, 2, 0).?.style.bold);
     try testing.expectEqual(vaxis.Color.default, cellAt(prompt_surface, 2, 0).?.style.bg);
     try testing.expectEqualStrings("t", cellAt(prompt_surface, 2, 1).?.char.grapheme);
     try testing.expectEqualStrings("e", cellAt(prompt_surface, 6, 1).?.char.grapheme);
+
+    // Non-bar custom user mark draws only on the first row.
+    var custom = Look.default;
+    custom.user = .{ .glyph = ">", .style = default_theme.user_mark };
+    const custom_prompt: Item = .{ .transcript = &owned, .index = 0, .separator = false, .look = &custom };
+    const custom_surface = try custom_prompt.widget().draw(context(arena, 10));
+    try testing.expectEqualStrings(">", cellAt(custom_surface, 0, 0).?.char.grapheme);
+    try testing.expect(cellAt(custom_surface, 0, 1) == null);
 
     try owned.items.append(
         testing.allocator,
@@ -1034,9 +1076,9 @@ test "prompts preserve line breaks behind prompt mark while replies use reply ma
 
     const reply: Item = .{ .transcript = &owned, .index = 1, .separator = true };
     const reply_surface = try reply.widget().draw(context(arena, 10));
-    // The separator, then the reply behind its mark.
+    // The separator, then the reply with blank gutter and plain prose.
     try testing.expectEqual(@as(u16, 2), reply_surface.size.height);
-    try testing.expectEqual(default_theme.assistant_mark.fg, cellAt(reply_surface, 0, 1).?.style.fg);
+    try testing.expectEqualStrings(" ", cellAt(reply_surface, 0, 1).?.char.grapheme);
     try testing.expectEqualStrings("p", cellAt(reply_surface, 2, 1).?.char.grapheme);
     try testing.expect(!cellAt(reply_surface, 2, 1).?.style.bold);
 }
@@ -1139,12 +1181,26 @@ test "a closed group is one row that counts each tool in call order and the fail
     try testing.expectEqualSlices(u16, &.{ 1, 0, 0, 0, 0, 0 }, try heightsOf(arena, &transcript));
     const row = try surfaceOf(arena, &transcript, 0);
     try testing.expectEqualStrings(
-        "\u{2717} read \u{d7}3, edit \u{d7}2, bash \u{b7} 2 failed \u{25b8}",
+        "  \u{2717} read \u{d7}3, edit \u{d7}2, bash \u{b7} 2 failed \u{25b8}",
         try rowOf(arena, row, 0),
     );
-    const failed = "\u{2717} read \u{d7}3, edit \u{d7}2, bash \u{b7} ".len - 5;
+    // Failed group uses tool_failed style.
+    try testing.expectEqual(default_theme.tool_failed, cellAt(row, 4, 0).?.style);
+    const failed = "  \u{2717} read \u{d7}3, edit \u{d7}2, bash \u{b7} ".len - 5;
     try testing.expectEqual(default_theme.role(.err).fg, cellAt(row, @intCast(failed), 0).?.style.fg);
-    try testing.expectEqual(default_theme.decoration.fg, cellAt(row, 36, 0).?.style.fg);
+    try testing.expectEqual(default_theme.decoration.fg, cellAt(row, 38, 0).?.style.fg);
+
+    // Completed group without failures dims its mark, names, and counts.
+    var done = transcripts.Transcript.init(gpa);
+    defer done.deinit();
+    try namedCall(gpa, &done, "1", "read", .ok);
+    try namedCall(gpa, &done, "2", "read", .ok);
+    const done_row = try surfaceOf(arena, &done, 0);
+    try testing.expectEqualStrings("  \u{2713} read \u{d7}2 \u{25b8}", try rowOf(arena, done_row, 0));
+    try testing.expect(cellAt(done_row, 2, 0).?.style.dim);
+    try testing.expect(!cellAt(done_row, 4, 0).?.style.bold);
+    try testing.expect(cellAt(done_row, 4, 0).?.style.dim);
+    try testing.expect(cellAt(done_row, 9, 0).?.style.dim);
 }
 
 test "a running call shows below a closed group only after 200 ms, while an open group shows it at once" {
@@ -1163,14 +1219,14 @@ test "a running call shows below a closed group only after 200 ms, while an open
     const no_start = try surfaceOfAt(arena, &transcript, 0, 5_000);
     try testing.expectEqual(1, no_start.size.height);
     const spin_frame = ui_spinner.frameAt(Look.default.running.text, Look.default.running.interval_ms, 5_000);
-    try testing.expectEqualStrings(spin_frame, cellAt(no_start, 0, 0).?.char.grapheme);
+    try testing.expectEqualStrings(spin_frame, cellAt(no_start, 2, 0).?.char.grapheme);
 
     // At 100 ms, the closed group still hides the running call's line.
     transcript.items.items[1].tool.started_ms = 5_000;
     const early = try surfaceOfAt(arena, &transcript, 0, 5_100);
     try testing.expectEqual(1, early.size.height);
     const early_frame = ui_spinner.frameAt(Look.default.running.text, Look.default.running.interval_ms, 5_100);
-    try testing.expectEqualStrings(early_frame, cellAt(early, 0, 0).?.char.grapheme);
+    try testing.expectEqualStrings(early_frame, cellAt(early, 2, 0).?.char.grapheme);
 
     // An open group shows the running call immediately, before 200 ms.
     transcript.toggleGroup(0);
@@ -1202,8 +1258,8 @@ test "an open group shows each call's row, and an open call shows its body" {
     transcript.toggleGroup(0);
     try testing.expectEqualSlices(u16, &.{ 2, 1 }, try heightsOf(arena, &transcript));
     const head = try surfaceOf(arena, &transcript, 0);
-    try testing.expectEqualStrings("\u{2713} read, bash \u{25be}", try rowOf(arena, head, 0));
-    try testing.expect(std.mem.startsWith(u8, try rowOf(arena, head, 1), "  \u{2713} read  1"));
+    try testing.expectEqualStrings("  \u{2713} read, bash \u{25be}", try rowOf(arena, head, 0));
+    try testing.expect(std.mem.startsWith(u8, try rowOf(arena, head, 1), "    \u{2713} read  1"));
 
     transcript.toggleItem(1);
     try testing.expect((try heightsOf(arena, &transcript))[1] > 1);
@@ -1267,16 +1323,16 @@ test "a prompt long after the item above it has a centered rule padded by blank 
         std.mem.trimEnd(u8, try rowOf(arena, surface, 1), " "),
     );
     try testing.expectEqualStrings("", std.mem.trimEnd(u8, try rowOf(arena, surface, 2), " "));
-    try testing.expectEqualStrings("\u{25b6} two", std.mem.trimEnd(u8, try rowOf(arena, surface, 3), " "));
+    try testing.expectEqualStrings("\u{2503} two", std.mem.trimEnd(u8, try rowOf(arena, surface, 3), " "));
 
     // Without decorations (for selection mapping), the prompt stays at the same row.
     const plain = try dividerSurfaceOf(arena, &transcript, 1, 15 * std.time.ms_per_min, false);
     try testing.expectEqual(4, plain.size.height);
     try testing.expectEqualStrings("", std.mem.trimEnd(u8, try rowOf(arena, plain, 1), " "));
-    try testing.expectEqualStrings("\u{25b6} two", std.mem.trimEnd(u8, try rowOf(arena, plain, 3), " "));
+    try testing.expectEqualStrings("\u{2503} two", std.mem.trimEnd(u8, try rowOf(arena, plain, 3), " "));
 
     try testing.expectEqualStrings("", try ruleOf(arena, &transcript, 1, 0));
-    try testing.expectEqualStrings("\u{25b6} one", try ruleOf(arena, &transcript, 0, 15 * std.time.ms_per_min));
+    try testing.expectEqualStrings("  one", try ruleOf(arena, &transcript, 0, 15 * std.time.ms_per_min));
 }
 
 test "a prompt soon after the latest time above it has no rule" {
@@ -1349,14 +1405,14 @@ test "with timestamps, the first row of a prompt, a reply, a call and a group sh
     transcript.items.items[5].tool.started_ms = two_pm + 5 * std.time.ms_per_min;
 
     const prompt = try stampedOf(arena, &transcript, 0);
-    try testing.expect(std.mem.startsWith(u8, try rowOf(arena, prompt, 0), "\u{25b6} go"));
+    try testing.expect(std.mem.startsWith(u8, try rowOf(arena, prompt, 0), "\u{2503} go"));
     try testing.expect(std.mem.endsWith(u8, try rowOf(arena, prompt, 0), " 14:00"));
     try testing.expectEqual(default_theme.role(.muted), cellAt(prompt, 29, 0).?.style);
     try testing.expect(std.mem.endsWith(u8, try rowOf(arena, try stampedOf(arena, &transcript, 1), 1), " 14:01"));
     try testing.expect(std.mem.endsWith(u8, try rowOf(arena, try stampedOf(arena, &transcript, 2), 1), " 14:02"));
     // The group's row shows the time of its first call.
     const group = try stampedOf(arena, &transcript, 4);
-    try testing.expect(std.mem.startsWith(u8, try rowOf(arena, group, 1), "\u{2713} read, edit"));
+    try testing.expect(std.mem.startsWith(u8, try rowOf(arena, group, 1), "  \u{2713} read, edit"));
     try testing.expect(std.mem.endsWith(u8, try rowOf(arena, group, 1), " 14:04"));
 }
 
@@ -1379,8 +1435,8 @@ test "the text of an item with a timestamp wraps short of the time" {
     try testing.expectEqual(1, plain.size.height);
     const stamped = try stampedOf(arena, &transcript, 0);
     try testing.expectEqual(2, stamped.size.height);
-    try testing.expectEqualStrings("\u{25b6} aaaaaaaaaaaaa          14:00", try rowOf(arena, stamped, 0));
-    try testing.expectEqualStrings("  bbbbbbbbbbbb", try rowOf(arena, stamped, 1));
+    try testing.expectEqualStrings("\u{2503} aaaaaaaaaaaaa          14:00", try rowOf(arena, stamped, 0));
+    try testing.expectEqualStrings("\u{2503} bbbbbbbbbbbb", try rowOf(arena, stamped, 1));
 }
 
 test "a memoized item is laid out again only when it changes" {
@@ -1419,7 +1475,7 @@ test "a memoized item is laid out again only when it changes" {
     // Rows: the separator and the call, then the box of the output once open.
     try testing.expectEqual(@as(u16, 2), (try tool.widget().draw(context(arena, 20))).size.height);
     owned.toggleItem(1);
-    try testing.expectEqualStrings("o", cellAt(try tool.widget().draw(context(arena, 20)), 4, 3).?.char.grapheme);
+    try testing.expectEqualStrings("o", cellAt(try tool.widget().draw(context(arena, 20)), 6, 3).?.char.grapheme);
 
     // The reply, the call and its body.
     memo.sweep();
@@ -1469,11 +1525,11 @@ test "scrolling an open call lays out its row again and not its body" {
     var look = Look.default;
     look.open_call_rows = 4;
     const tool: Item = .{ .transcript = &owned, .index = 0, .separator = false, .memo = &memo, .look = &look };
-    try testing.expectEqualStrings("1", cellAt(try tool.widget().draw(context(arena, 20)), 4, 2).?.char.grapheme);
+    try testing.expectEqualStrings("1", cellAt(try tool.widget().draw(context(arena, 20)), 6, 2).?.char.grapheme);
     const body = memo.entries.get(.{ .item = 0, .part = view_tool.body_part }).?.surface;
 
     owned.items.items[0].tool.scroll = 3;
-    try testing.expectEqualStrings("4", cellAt(try tool.widget().draw(context(arena, 20)), 4, 2).?.char.grapheme);
+    try testing.expectEqualStrings("4", cellAt(try tool.widget().draw(context(arena, 20)), 6, 2).?.char.grapheme);
     try testing.expectEqual(
         body.children.ptr,
         memo.entries.get(.{ .item = 0, .part = view_tool.body_part }).?.surface.children.ptr,
@@ -1516,7 +1572,7 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
     };
     try testing.expect(parent_one.opens());
     try testing.expectEqualStrings(
-        "\u{2713} lua  run() \u{25b8}  1 call",
+        "  \u{2713} lua  run() \u{25b8}  1 call",
         std.mem.trimEnd(u8, try rowOf(arena, try parent_one.widget().draw(context(arena, 40)), 0), " "),
     );
 
@@ -1536,7 +1592,7 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
         .place = second_places[0],
     };
     try testing.expectEqualStrings(
-        "\u{2713} lua  run() \u{25b8}  2 calls",
+        "  \u{2713} lua  run() \u{25b8}  2 calls",
         std.mem.trimEnd(u8, try rowOf(arena, try parent_two.widget().draw(context(arena, 40)), 0), " "),
     );
 
@@ -1558,7 +1614,7 @@ test "a memoized parent call redraws when nested calls arrive and keeps its coun
     };
     const surface = try grouped.widget().draw(context(arena, 40));
     try testing.expectEqualStrings(
-        "  \u{2713} lua  run() \u{25b8}  2 calls",
+        "    \u{2713} lua  run() \u{25b8}  2 calls",
         std.mem.trimEnd(u8, try rowOf(arena, surface, 1), " "),
     );
 }
@@ -1596,7 +1652,7 @@ test "growing reply memoizes finished blocks and relays only its tail" {
     try owned.items.items[0].assistant.text.appendSlice(testing.allocator, " four");
     const grown = try reply.widget().draw(context(arena, 20));
     try testing.expectEqual(block.buffer.ptr, memo.entries.get(first).?.surface.buffer.ptr);
-    try testing.expectEqualStrings("\u{25b6} one", try rowOf(arena, grown, 0));
+    try testing.expectEqualStrings("  one", try rowOf(arena, grown, 0));
     try testing.expectEqualStrings("  two three four", try rowOf(arena, grown, 2));
 
     // Another width lays the block out again.
@@ -1607,7 +1663,7 @@ test "growing reply memoizes finished blocks and relays only its tail" {
     owned.items.items[0].assistant.text.clearRetainingCapacity();
     try owned.items.items[0].assistant.text.appendSlice(testing.allocator, "uno\n\ndos");
     const other = try reply.widget().draw(context(arena, 30));
-    try testing.expectEqualStrings("\u{25b6} uno", try rowOf(arena, other, 0));
+    try testing.expectEqualStrings("  uno", try rowOf(arena, other, 0));
     try testing.expectEqualStrings("  dos", try rowOf(arena, other, 2));
 }
 
@@ -1674,7 +1730,7 @@ test "running tool call relays once per second without extra work between" {
     );
     item.now_ms = 11_000;
     const later = try item.widget().draw(context(arena, 30));
-    try testing.expectEqualStrings("1", cellAt(later, 18, 0).?.char.grapheme);
+    try testing.expectEqualStrings("1", cellAt(later, 20, 0).?.char.grapheme);
 }
 
 test "running call updates spinner mark without re-laying out its body" {
@@ -1699,15 +1755,15 @@ test "running call updates spinner mark without re-laying out its body" {
     const first = try item.widget().draw(context(arena, 30));
     try testing.expectEqualStrings(
         ui_spinner.frameAt(running.text, running.interval_ms, 0),
-        cellAt(first, 0, 0).?.char.grapheme,
+        cellAt(first, 2, 0).?.char.grapheme,
     );
     item.now_ms = running.interval_ms;
     const next = try item.widget().draw(context(arena, 30));
     try testing.expectEqualStrings(
         ui_spinner.frameAt(running.text, running.interval_ms, running.interval_ms),
-        cellAt(next, 0, 0).?.char.grapheme,
+        cellAt(next, 2, 0).?.char.grapheme,
     );
-    try testing.expect(!std.mem.eql(u8, cellAt(first, 0, 0).?.char.grapheme, cellAt(next, 0, 0).?.char.grapheme));
+    try testing.expect(!std.mem.eql(u8, cellAt(first, 2, 0).?.char.grapheme, cellAt(next, 2, 0).?.char.grapheme));
     try testing.expectEqual(first.children[0].surface.children.ptr, next.children[0].surface.children.ptr);
 }
 
@@ -1736,9 +1792,11 @@ test "an event is a row with its mark, its source and its text" {
         arena,
         if (cellAt(surface, col, 0)) |cell| cell.char.grapheme else " ",
     );
-    try testing.expectEqualStrings("\u{25c6} bash  job 1 ended", std.mem.trimEnd(u8, row.items, " "));
-    try testing.expectEqual(default_theme.event.fg, cellAt(surface, 0, 0).?.style.fg);
-    try testing.expect(cellAt(surface, 2, 0).?.style.bold);
+    try testing.expectEqualStrings("  \u{25c6} bash  job 1 ended", std.mem.trimEnd(u8, row.items, " "));
+    try testing.expectEqual(default_theme.event.fg, cellAt(surface, 2, 0).?.style.fg);
+    try testing.expectEqual(default_theme.event.fg, cellAt(surface, 4, 0).?.style.fg);
+    try testing.expect(!cellAt(surface, 4, 0).?.style.bold);
+    try testing.expect(!cellAt(surface, 4, 0).?.style.dim);
     try testing.expectEqual(@as(?bool, null), openState(&owned.items.items[0]));
 }
 
@@ -1763,21 +1821,21 @@ test "a multi-line event starts collapsed with a muted triangle and opens to sho
     const closed = try item.widget().draw(context(arena, 60));
     try testing.expectEqual(@as(u16, 1), closed.size.height);
     try testing.expectEqualStrings(
-        "\u{25c6} read  job 2 (read) completed after 0.0s \u{25b8}",
+        "  \u{25c6} read  job 2 (read) completed after 0.0s \u{25b8}",
         try rowOf(arena, closed, 0),
     );
-    try testing.expectEqual(default_theme.decoration.fg, cellAt(closed, 42, 0).?.style.fg);
+    try testing.expectEqual(default_theme.decoration.fg, cellAt(closed, 44, 0).?.style.fg);
 
     owned.toggleItem(0);
     try testing.expectEqual(@as(?bool, true), openState(&owned.items.items[0]));
     const open = try item.widget().draw(context(arena, 60));
     try testing.expectEqual(@as(u16, 4), open.size.height);
     try testing.expectEqualStrings(
-        "\u{25c6} read  job 2 (read) completed after 0.0s \u{25be}",
+        "  \u{25c6} read  job 2 (read) completed after 0.0s \u{25be}",
         try rowOf(arena, open, 0),
     );
-    try testing.expectEqualStrings("  first line", try rowOf(arena, open, 2));
-    try testing.expectEqualStrings("  second line", try rowOf(arena, open, 3));
+    try testing.expectEqualStrings("    first line", try rowOf(arena, open, 2));
+    try testing.expectEqualStrings("    second line", try rowOf(arena, open, 3));
 }
 
 test "thinking takes no rows while hidden, one label row while collapsed, and its text while expanded" {
@@ -1998,7 +2056,7 @@ test "a long reply and an expanded long tool result draw every line" {
     const tool_surface = try tool.widget().draw(context(arena, 300));
     // The call row, then the result behind the gutter.
     try testing.expectEqual(@as(u16, 1003), tool_surface.size.height);
-    try testing.expectEqualStrings("z", cellAt(tool_surface, 4, 1001).?.char.grapheme);
+    try testing.expectEqualStrings("z", cellAt(tool_surface, 6, 1001).?.char.grapheme);
 }
 
 test "a long line without newlines draws every character" {

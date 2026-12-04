@@ -4427,10 +4427,10 @@ test "the tools prompt shows its tool calls as one done group and then the answe
     try ui.draw(screen.win);
 
     const expected = [_]struct { prefix: []const u8, suffix: []const u8 = "", user: bool = false }{
-        .{ .prefix = "\u{25b6} tools ", .user = true },
-        .{ .prefix = "\u{25b6} running the tools " },
-        .{ .prefix = "\u{2713} write, read, edit, bash" },
-        .{ .prefix = "\u{25b6} done " },
+        .{ .prefix = "\u{2503} tools ", .user = true },
+        .{ .prefix = "  running the tools " },
+        .{ .prefix = "  \u{2713} write, read, edit, bash" },
+        .{ .prefix = "  done " },
     };
     var found: usize = 0;
     var line: u16 = 0;

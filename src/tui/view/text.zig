@@ -54,6 +54,27 @@ pub fn segmentsOf(arena: std.mem.Allocator, block: Block, theme: *const Theme) s
     return segmentsOfTokens(arena, block, &.{}, theme);
 }
 
+/// Converts `block` to segments using `base` for `.normal` runs and layering
+/// other semantic roles over `base`.
+pub fn segmentsOfBase(
+    arena: std.mem.Allocator,
+    block: Block,
+    theme: *const Theme,
+    base: vaxis.Style,
+) std.mem.Allocator.Error![]vaxis.Segment {
+    const segments = try arena.alloc(vaxis.Segment, block.runs.len);
+    for (block.runs, segments) |run, *segment| {
+        var style = if (run.style.role == .normal)
+            base
+        else
+            themes.merge(base, theme.role(run.style.role));
+        style.bold = style.bold or run.style.bold;
+        style.italic = style.italic or run.style.italic;
+        segment.* = .{ .text = block.slice(run), .style = style };
+    }
+    return segments;
+}
+
 fn segmentsOfTokens(
     arena: std.mem.Allocator,
     block: Block,

@@ -291,7 +291,9 @@ pub const ThemeUi = struct {
     running: ?Style = null,
     done: ?Style = null,
     failed: ?Style = null,
-    tool_name: ?Style = null,
+    tool_running: ?Style = null,
+    tool_done: ?Style = null,
+    tool_failed: ?Style = null,
     event: ?Style = null,
     notice_error: ?Style = null,
     notice_warning: ?Style = null,
@@ -358,9 +360,11 @@ pub const Theme = struct {
             .queued = optStyle(ui.queued, accent),
             .decoration = optStyle(ui.decoration, muted),
             .running = optStyle(ui.running, accent),
-            .done = optStyle(ui.done, roles.get(.added)),
+            .done = optStyle(ui.done, themes.merge(roles.get(.added), .{ .dim = true })),
             .failed = optStyle(ui.failed, roles.get(.err)),
-            .tool_name = optStyle(ui.tool_name, base.tool_name),
+            .tool_running = optStyle(ui.tool_running, base.tool_running),
+            .tool_done = optStyle(ui.tool_done, muted),
+            .tool_failed = optStyle(ui.tool_failed, base.tool_failed),
             .event = optStyle(ui.event, if (custom_accent) accent else base.event),
             .notice_error = optStyle(ui.notice_error, roles.get(.err)),
             .notice_warning = optStyle(ui.notice_warning, roles.get(.warning)),
@@ -434,8 +438,8 @@ pub const Editor = struct {
 
 /// The marks in the gutter, each one cell wide.
 pub const Marks = struct {
-    user: Mark = .{ .span = .{ .text = "\u{25b6}" } },
-    assistant: Mark = .{ .span = .{ .text = "\u{25b6}" } },
+    user: Mark = .{ .span = .{ .text = "\u{2503}" } },
+    assistant: Mark = .{ .span = .{ .text = " " } },
     /// Something that happened outside the conversation. The model gets it as an event.
     event: Mark = .{ .span = .{ .text = "\u{25c6}" } },
     /// A tool call that runs. A spinner turns.
@@ -1158,7 +1162,11 @@ test "theme option parses grouped roles, syntax, markdown, and ui with shorthand
     try testing.expectEqual(nord8, derived.focus.fg);
     try testing.expect(derived.focus.bold);
     try testing.expectEqual(nord14, derived.done.fg);
+    try testing.expect(derived.done.dim);
     try testing.expectEqual(nord11, derived.failed.fg);
+    try testing.expectEqual(nord3, derived.tool_done.fg);
+    try testing.expect(derived.tool_running.eql(.{}));
+    try testing.expect(derived.tool_failed.eql(.{}));
     try testing.expectEqual(nord11, derived.notice_error.fg);
     try testing.expectEqual(nord13, derived.notice_warning.fg);
     try testing.expectEqual(nord13, derived.user_mark.fg);

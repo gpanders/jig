@@ -21,6 +21,7 @@ pub const Mark = struct {
 pub const Gutter = struct {
     mark: ?Mark = null,
     child: vxfw.Widget,
+    repeat: bool = false,
 
     pub fn widget(self: *const Gutter) vxfw.Widget {
         return .{ .userdata = @constCast(self), .drawFn = typeErasedDrawFn };
@@ -41,8 +42,15 @@ pub const Gutter = struct {
         var children: std.ArrayList(vxfw.SubSurface) = try .initCapacity(ctx.arena, 2);
         children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = padded });
         if (self.mark) |mark| {
-            const cell = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = 1, .height = 1 });
-            cell.writeCell(0, 0, .{ .char = .{ .grapheme = mark.glyph, .width = 1 }, .style = mark.style });
+            const rows: u16 = if (self.repeat) padded.size.height else 1;
+            const cell = try vxfw.Surface.init(ctx.arena, self.widget(), .{ .width = 1, .height = rows });
+            for (0..rows) |row| {
+                cell.writeCell(
+                    0,
+                    @intCast(row),
+                    .{ .char = .{ .grapheme = mark.glyph, .width = 1 }, .style = mark.style },
+                );
+            }
             children.appendAssumeCapacity(.{ .origin = .{ .row = 0, .col = 0 }, .surface = cell });
         }
         return .{ .size = padded.size, .widget = self.widget(), .buffer = &.{}, .children = children.items };
@@ -54,6 +62,36 @@ pub fn gutter(arena: Allocator, mark: ?Mark, child: vxfw.Widget) Allocator.Error
     const out = try arena.create(Gutter);
     out.* = .{ .mark = mark, .child = child };
     return out.widget();
+}
+
+/// `child` right of a gutter with `mark` repeated on every row.
+pub fn gutterBar(arena: Allocator, mark: ?Mark, child: vxfw.Widget) Allocator.Error!vxfw.Widget {
+    const out = try arena.create(Gutter);
+    out.* = .{ .mark = mark, .child = child, .repeat = true };
+    return out.widget();
+}
+
+/// Whether `glyph` is a vertical bar that should span every row of an item.
+pub fn isBar(glyph: []const u8) bool {
+    const bars = [_][]const u8{
+        "|",
+        "\u{2502}",
+        "\u{2503}",
+        "\u{2506}",
+        "\u{2507}",
+        "\u{250a}",
+        "\u{250b}",
+        "\u{2551}",
+        "\u{258e}",
+        "\u{258d}",
+        "\u{258c}",
+        "\u{258f}",
+        "\u{2595}",
+    };
+    for (bars) |bar| {
+        if (std.mem.eql(u8, glyph, bar)) return true;
+    }
+    return false;
 }
 
 const testing = std.testing;
@@ -93,4 +131,32 @@ test "a gutter around nothing draws nothing, also its mark" {
         .{ .arena = arena, .min = .{}, .max = .{ .width = 10, .height = null }, .cell_size = .{} },
     );
     try testing.expectEqual(@as(u16, 0), surface.size.height);
+}
+
+test "a repeating bar gutter draws its mark on every row" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    vxfw.DrawContext.init(.wcwidth);
+
+    const body = try view_text.text(arena, &.{.{ .text = "one\ntwo\nthree" }}, .{}, true);
+    const bar: Mark = .{ .glyph = "\u{2503}", .style = .{ .fg = .{ .index = 3 } } };
+    try testing.expect(isBar(bar.glyph));
+    try testing.expect(!isBar("\u{25b6}"));
+    try testing.expect(!isBar(">"));
+
+    const marked = try gutterBar(arena, bar, body);
+    const surface = try marked.draw(
+        .{ .arena = arena, .min = .{}, .max = .{ .width = 10, .height = null }, .cell_size = .{} },
+    );
+
+    try testing.expectEqual(@as(u16, 3), surface.size.height);
+    for (0..3) |row| {
+        const cell = cellAt(surface, 0, @intCast(row)).?;
+        try testing.expectEqualStrings("\u{2503}", cell.char.grapheme);
+        try testing.expectEqual(vaxis.Color{ .index = 3 }, cell.style.fg);
+    }
+    try testing.expectEqualStrings("o", cellAt(surface, width, 0).?.char.grapheme);
+    try testing.expectEqualStrings("t", cellAt(surface, width, 1).?.char.grapheme);
+    try testing.expectEqualStrings("t", cellAt(surface, width, 2).?.char.grapheme);
 }

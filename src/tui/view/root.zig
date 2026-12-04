@@ -1564,7 +1564,7 @@ test "the marks of a new look replace those drawn before" {
     defer draw_state.deinit();
     draw_state.user("hi");
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25b6} hi"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{2503} hi"));
 
     var options: tui_options.Options = .{};
     options.marks.user = .{ .span = .{ .text = ">", .style = .{ .role = .accent } } };
@@ -1574,7 +1574,7 @@ test "the marks of a new look replace those drawn before" {
     try testing.expectEqual(themes.default.role(.accent).fg, draw_state.fixture.style(0, 0).fg);
 }
 
-test "a prompt is plain behind its mark and a reply behind its own" {
+test "a prompt is plain behind its bar and a reply has clean prose" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1587,14 +1587,13 @@ test "a prompt is plain behind its mark and a reply behind its own" {
 
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25b6} hi"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{2503} hi"));
     try testing.expectEqual(themes.default.user_mark.fg, draw_state.fixture.style(0, 0).fg);
     try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(2, 0).bg);
     try testing.expect(!draw_state.fixture.style(2, 0).bold);
 
     // The reply starts after a separator row.
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "\u{25b6} pong"));
-    try testing.expectEqual(themes.default.assistant_mark.fg, draw_state.fixture.style(0, 2).fg);
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  pong"));
     try testing.expect(!draw_state.fixture.style(2, 2).bold);
 }
 
@@ -1611,8 +1610,7 @@ test "assistant text is plain and thinking is italic" {
 
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25b6} pong"));
-    try testing.expectEqual(themes.default.assistant_mark.fg, draw_state.fixture.style(0, 0).fg);
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  pong"));
     try testing.expect(!draw_state.fixture.style(2, 0).bold);
     try testing.expectEqual(vaxis.Color.default, draw_state.fixture.style(2, 0).bg);
     // the thinking item starts after a separator row
@@ -1620,13 +1618,13 @@ test "assistant text is plain and thinking is italic" {
     try testing.expect(draw_state.fixture.style(2, 2).italic);
 }
 
-test "the calls of an open group take one row each, with a mark in the color of the state and a bold name" {
+test "the calls of an open group take one row each, dimming completed calls and keeping active ones bright" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
     var draw_state: Draw = undefined;
-    try draw_state.init(24, 30);
+    try draw_state.init(24, 34);
     defer draw_state.deinit();
     draw_state.tool("read", "a.txt", .running, "", "", false);
     draw_state.tool("read", "b.txt", .ok, "2 lines", "", false);
@@ -1635,14 +1633,17 @@ test "the calls of an open group take one row each, with a mark in the color of 
 
     try draw_state.redraw();
 
-    // The group's row, then each call one gutter to the right.
-    try testing.expectEqual(themes.default.running.fg, draw_state.fixture.style(2, 1).fg);
-    try testing.expectEqual(themes.default.done.fg, draw_state.fixture.style(2, 2).fg);
-    try testing.expectEqual(themes.default.failed.fg, draw_state.fixture.style(2, 3).fg);
-    try testing.expect(draw_state.fixture.style(4, 2).bold);
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  \u{2713} read  b.txt"));
+    // The group's row is indented one gutter, then each call another gutter to the right.
+    try testing.expectEqual(themes.default.running.fg, draw_state.fixture.style(4, 1).fg);
+    try testing.expectEqual(themes.default.done.fg, draw_state.fixture.style(4, 2).fg);
+    try testing.expect(draw_state.fixture.style(4, 2).dim);
+    try testing.expectEqual(themes.default.failed.fg, draw_state.fixture.style(4, 3).fg);
+    try testing.expectEqual(themes.default.tool_running, draw_state.fixture.style(6, 1));
+    try testing.expectEqual(themes.default.tool_done, draw_state.fixture.style(6, 2));
+    try testing.expectEqual(themes.default.tool_failed, draw_state.fixture.style(6, 3));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "    \u{2713} read  b.txt"));
     try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, try draw_state.fixture.row(2, arena), " "), "2 lines"));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(4, arena), "    \u{2502} boom"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(4, arena), "      \u{2502} boom"));
 }
 
 test "a click on a group's row opens the group, and a click on a call opens only that call" {
@@ -1736,8 +1737,8 @@ test "a drawn item shows its changes in the next frame" {
     try draw_state.transcript.items.items[1].assistant.text.appendSlice(testing.allocator, "ng");
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  \u{2502} hi "));
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(5, arena), "\u{25b6} pong"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "    \u{2502} hi "));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(5, arena), "  pong"));
 
     // A second result for the same call, with text of the same length.
     draw_state.transcript.apply(.{ .tool_result = .{
@@ -1752,7 +1753,7 @@ test "a drawn item shows its changes in the next frame" {
         .time = 0,
     } });
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  \u{2502} ho "));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "    \u{2502} ho "));
 }
 
 test "a collapsed call shows its summary and hides the output" {
@@ -1768,7 +1769,7 @@ test "a collapsed call shows its summary and hides the output" {
     try draw_state.redraw();
 
     const row = try draw_state.fixture.row(0, arena);
-    try testing.expect(std.mem.startsWith(u8, row, "\u{2713} bash  echo hi"));
+    try testing.expect(std.mem.startsWith(u8, row, "  \u{2713} bash  echo hi"));
     try testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row, " "), "1.23s"));
     try testing.expect(std.mem.find(u8, try draw_state.fixture.row(1, arena), "hi") == null);
 }
@@ -1839,7 +1840,7 @@ test "text wraps by display width and wide characters take two cells" {
     try draw_state.redraw();
 
     const first = try draw_state.fixture.row(0, arena);
-    try testing.expect(std.mem.startsWith(u8, first, "\u{25b6} \u{4f60}"));
+    try testing.expect(std.mem.startsWith(u8, first, "  \u{4f60}"));
     try testing.expectEqual(@as(u8, 2), draw_state.fixture.win.readCell(2, 0).?.char.width);
     // four wide glyphs per eight column row, behind the mark and left of the scrollbar
     const second = try draw_state.fixture.row(1, arena);
@@ -2160,16 +2161,16 @@ test "the wheel and the page keys move the view and it follows the bottom again"
 
     draw_state.view.scrollUp(3);
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25b6} one"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  one"));
 
     draw_state.view.pageDown();
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "\u{25b6} three"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  three"));
     try testing.expect(draw_state.view.follow);
 
     draw_state.assistant("four");
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "\u{25b6} four"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  four"));
 }
 
 test "a scrollbar at the right shows where the view is once the transcript is taller than it" {
@@ -2196,7 +2197,7 @@ test "a scrollbar at the right shows where the view is once the transcript is ta
 
     draw_state.view.scrollUp(100);
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25b6} one"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  one"));
     try testing.expectEqualStrings(thumb, draw_state.fixture.win.readCell(19, 0).?.char.grapheme);
     try testing.expect(!std.mem.eql(u8, thumb, draw_state.fixture.win.readCell(19, rows - 1).?.char.grapheme));
 }
@@ -2313,18 +2314,18 @@ test "a selection in a scrolled tool call stays with its text while the call scr
     defer ctx.cmds.deinit(testing.allocator);
     const root = draw_state.view.widget();
     // The row of the call, the top of the box, then "1", "2" and "3".
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 2, .col = 4, .button = .left, .mods = .{}, .type = .press } });
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 3, .col = 4, .button = .left, .mods = .{}, .type = .drag } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 2, .col = 6, .button = .left, .mods = .{}, .type = .press } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 3, .col = 6, .button = .left, .mods = .{}, .type = .drag } });
     try draw_state.redraw();
-    try testing.expect(draw_state.fixture.style(4, 2).reverse and draw_state.fixture.style(4, 3).reverse);
+    try testing.expect(draw_state.fixture.style(6, 2).reverse and draw_state.fixture.style(6, 3).reverse);
 
     // "1" scrolls out of the box, and "2" moves to its first row.
     draw_state.transcript.items.items[0].tool.scroll = 1;
     try draw_state.redraw();
-    try testing.expect(draw_state.fixture.style(4, 2).reverse);
-    try testing.expect(!draw_state.fixture.style(4, 3).reverse);
+    try testing.expect(draw_state.fixture.style(6, 2).reverse);
+    try testing.expect(!draw_state.fixture.style(6, 3).reverse);
 
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 3, .col = 4, .button = .left, .mods = .{}, .type = .release } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 3, .col = 6, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqualStrings("1\n2", ctx.cmds.items[0].copy_to_clipboard);
 
     // Dragging past the bottom of a scrolled last item maps through its box rather than raw height.
@@ -2333,10 +2334,10 @@ test "a selection in a scrolled tool call stays with its text while the call scr
     draw_state.transcript.items.items[0].tool.scroll = 3;
     try draw_state.redraw();
     ctx.cmds.clearRetainingCapacity();
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 2, .col = 4, .button = .left, .mods = .{}, .type = .press } });
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 7, .col = 4, .button = .left, .mods = .{}, .type = .drag } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 2, .col = 6, .button = .left, .mods = .{}, .type = .press } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 7, .col = 6, .button = .left, .mods = .{}, .type = .drag } });
     try draw_state.redraw();
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 7, .col = 4, .button = .left, .mods = .{}, .type = .release } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 7, .col = 6, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqualStrings("4\n5\n6", ctx.cmds.items[0].copy_to_clipboard);
 }
 
@@ -2357,11 +2358,11 @@ test "a selection from the call of a box into its result copies both" {
     const root = draw_state.view.widget();
     // The row of the call, the top of the box, "cd src", "seq 6", the line
     // between the parts, then "1" and "2".
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 2, .col = 4, .button = .left, .mods = .{}, .type = .press } });
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 6, .col = 4, .button = .left, .mods = .{}, .type = .drag } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 2, .col = 6, .button = .left, .mods = .{}, .type = .press } });
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 6, .col = 6, .button = .left, .mods = .{}, .type = .drag } });
     try draw_state.redraw();
-    try testing.expect(draw_state.fixture.style(4, 2).reverse and draw_state.fixture.style(4, 6).reverse);
-    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 6, .col = 4, .button = .left, .mods = .{}, .type = .release } });
+    try testing.expect(draw_state.fixture.style(6, 2).reverse and draw_state.fixture.style(6, 6).reverse);
+    try root.captureEvent(&ctx, .{ .mouse = .{ .row = 6, .col = 6, .button = .left, .mods = .{}, .type = .release } });
     try testing.expectEqualStrings("cd src\nseq 6\n1\n2", ctx.cmds.items[0].copy_to_clipboard);
 }
 
@@ -2376,7 +2377,7 @@ test "selection tracks text across scrolling and copies off-screen rows" {
     for (0..12) |index| draw_state.assistant(try arena.print("line {d}", .{index}));
     draw_state.view.scrollUp(100);
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25b6} line 0"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  line 0"));
 
     var ctx: vxfw.EventContext = .{ .io = testing.io, .alloc = testing.allocator, .phase = .capturing, .cmds = .empty };
     defer ctx.cmds.deinit(testing.allocator);
@@ -2389,13 +2390,13 @@ test "selection tracks text across scrolling and copies off-screen rows" {
     // The selected text moves up with the view and still shows in reverse.
     draw_state.view.scrollDown(2);
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25b6} line 1"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  line 1"));
     try testing.expect(!draw_state.fixture.style(7, 0).reverse);
 
     draw_state.view.scrollDown(100);
     try draw_state.redraw();
     const last: i16 = @intCast(draw_state.view.viewport - 1);
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(@intCast(last), arena), "\u{25b6} line 11"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(@intCast(last), arena), "  line 11"));
     try root.captureEvent(&ctx, .{ .mouse = .{ .row = last, .col = 4, .button = .left, .mods = .{}, .type = .drag } });
     try draw_state.redraw();
     try testing.expect(draw_state.fixture.style(2, 0).reverse);
@@ -2469,7 +2470,7 @@ test "submitting jumps to the newest output" {
 
     draw_state.view.toBottom();
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "\u{25b6} three"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  three"));
 }
 
 test "the view follows a reply taller than the viewport" {
@@ -2492,7 +2493,7 @@ test "the view follows a reply taller than the viewport" {
 
     draw_state.assistant("last");
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "\u{25b6} last"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  last"));
 
     var tall: std.ArrayList(u8) = .empty;
     for (0..20_000) |_| try tall.appendSlice(arena, "a  \n");
@@ -2518,11 +2519,11 @@ test "a scrolled up view keeps its rows and follows again at the bottom" {
     draw_state.view.scrollUp(2);
     try draw_state.redraw();
     try testing.expect(!draw_state.view.follow);
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25b6} one"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  one"));
 
     draw_state.assistant("four");
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25b6} one"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  one"));
 
     draw_state.view.scrollDown(4);
     try draw_state.redraw();
@@ -2530,7 +2531,7 @@ test "a scrolled up view keeps its rows and follows again at the bottom" {
 
     draw_state.assistant("five");
     try draw_state.redraw();
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "\u{25b6} five"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(2, arena), "  five"));
 }
 
 test "not-tailing pill appears when scrolled up, highlights on new output, and clears at bottom" {
@@ -2671,7 +2672,7 @@ test "a screen with more than 65535 cells draws" {
 
     try draw_state.redraw();
 
-    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "\u{25b6} hello"));
+    try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(0, arena), "  hello"));
     try testing.expect(std.mem.startsWith(u8, try draw_state.fixture.row(219, arena), "fake · /tmp"));
 }
 

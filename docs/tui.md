@@ -20,7 +20,8 @@ Unknown option keys emit a notice while keeping valid options. An invalid option
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `marks.user`, `marks.assistant` | `▶` | Gutter mark for user prompts and assistant replies. |
+| `marks.user` | `┃` | Gutter mark for user prompts. Vertical bar glyphs span every row of the prompt. |
+| `marks.assistant` | `" "` | Gutter mark for assistant replies. |
 | `marks.event` | `◆` | Gutter mark for session events. |
 | `marks.running` | Spinner | Gutter mark for running tool calls. |
 | `marks.done`, `marks.failed` | `✓`, `✗` | Gutter mark for completed or failed tool calls. |
@@ -143,11 +144,11 @@ A theme table has four optional groups:
 - `roles`: `normal`, `muted`, `accent`, `added`, `removed`, `warning`, `error`, `hint`. Setting `fg` or `bg` on `normal` paints the TUI canvas foreground and background; leaving them unset uses the terminal default.
 - `syntax`: `keyword`, `string`, `comment`, `number`, `type`, `function`, `operator`, `punctuation`.
 - `markdown`: `heading`, `code`, `code_block`, `link`, `emphasis`, `strong`, `strike`.
-- `ui`: `user`, `user_mark`, `assistant_mark`, `thinking`, `queued`, `decoration`, `running`, `done`, `failed`, `tool_name`, `event`, `notice_error`, `notice_warning`, `notice_info`, `editor_border`, `spinner`, `footer`, `scrollbar`, `scrollbar_drag`, `focus`, `selection`, `selected`, `match`.
+- `ui`: `user`, `user_mark`, `assistant_mark`, `thinking`, `queued`, `decoration`, `running`, `done`, `failed`, `tool_running`, `tool_done`, `tool_failed`, `event`, `notice_error`, `notice_warning`, `notice_info`, `editor_border`, `spinner`, `footer`, `scrollbar`, `scrollbar_drag`, `focus`, `selection`, `selected`, `match`.
 
 Each slot accepts either a color shorthand (setting `fg`) or a style table `{ fg?, bg?, bold?, italic?, dim?, underline?, strikethrough?, reverse? }`. Colors accept a `0` to `255` palette index, a `#rrggbb` hex string, or `"default"`.
 
-Omitted `markdown` and `ui` slots derive from `roles` (for example, `done` uses `added`, `failed` and `notice_error` use `error`, `decoration` and `scrollbar` use `muted`, and `heading`, `link`, `focus`, and `footer` use `accent`). A minimal theme only needs `roles` and `syntax`.
+Omitted `markdown` and `ui` slots derive from `roles` (for example, `done` uses dim `added`, `failed` and `notice_error` use `error`, `decoration`, `scrollbar`, and `tool_done` use `muted`, and `heading`, `link`, `focus`, and `footer` use `accent`). A minimal theme only needs `roles` and `syntax`.
 
 ## Dialogs
 

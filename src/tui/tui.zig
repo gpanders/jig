@@ -5577,7 +5577,7 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     try testing.expect(line < 10);
     try testing.expectEqual(view_theme.default.queued.fg, screen.style(2, line).fg);
     var reply: u16 = 0;
-    while (reply < 10 and !std.mem.startsWith(u8, try screen.row(reply, arena_state.allocator()), "\u{25b6} one")) {
+    while (reply < 10 and !std.mem.startsWith(u8, try screen.row(reply, arena_state.allocator()), "  one")) {
         reply += 1;
     }
     try testing.expect(reply < line);
@@ -5961,7 +5961,7 @@ test "TUI attaches with default options and renders with core-returned options" 
             },
         },
     );
-    try testing.expectEqualStrings("\u{25b6}", tui.view.look.user.glyph);
+    try testing.expectEqualStrings("\u{2503}", tui.view.look.user.glyph);
     const items = tui.transcript.items.items;
     try testing.expectEqualStrings(
         "the TUI's options: cursor.style must be \"block\", \"beam\" or \"underline\"",
@@ -6914,7 +6914,7 @@ test "a drag of the scrollbar's thumb scrolls the transcript and stops it follow
         if (tui.dirty) try tui.draw(screen.win);
     }
     try testing.expect(!tui.view.follow);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "\u{25b6} reply 0"));
+    try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  reply 0"));
 }
 
 test "the wheel scrolls the transcript" {
@@ -6977,20 +6977,20 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     defer screen.deinit();
     // The reply ends at the top, and the four rows of the call fill rows 4 to 7.
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), "  \u{2502} 1 "));
+    try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), "    \u{2502} 1 "));
 
     // Each turn of the wheel is a list of steps that come close together.
     const turns = [_][]const struct { vaxis.Mouse.Button, []const u8, []const u8 }{
         &.{
-            .{ .wheel_down, "  15 ", "  \u{2502} 4 " },
-            .{ .wheel_down, "  15 ", "  \u{2502} 7 " },
-            .{ .wheel_down, "  15 ", "  \u{2502} 7 " },
+            .{ .wheel_down, "  15 ", "    \u{2502} 4 " },
+            .{ .wheel_down, "  15 ", "    \u{2502} 7 " },
+            .{ .wheel_down, "  15 ", "    \u{2502} 7 " },
         },
         // The call reaches its top, and the transcript does not move.
         &.{
-            .{ .wheel_up, "  15 ", "  \u{2502} 4 " },
-            .{ .wheel_up, "  15 ", "  \u{2502} 1 " },
-            .{ .wheel_up, "  15 ", "  \u{2502} 1 " },
+            .{ .wheel_up, "  15 ", "    \u{2502} 4 " },
+            .{ .wheel_up, "  15 ", "    \u{2502} 1 " },
+            .{ .wheel_up, "  15 ", "    \u{2502} 1 " },
         },
         // From its top, the transcript moves for the rest of the turn.
         &.{
@@ -7002,7 +7002,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
         if (tui.wheel) |*wheel| wheel.at_ms -= Tui.Wheel.gap_ms + 1;
         for (turn) |step| {
             try testing.expect(
-                try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = step[0], .mods = .{}, .type = .press } }),
+                try tui.handle(.{ .mouse = .{ .col = 6, .row = 4, .button = step[0], .mods = .{}, .type = .press } }),
             );
             try tui.draw(screen.win);
             try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), step[1]));
@@ -7015,7 +7015,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     try tui.draw(screen.win);
     if (tui.wheel) |*wheel| wheel.at_ms -= Tui.Wheel.gap_ms + 1;
     try testing.expect(
-        try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = .wheel_down, .mods = .{}, .type = .press } }),
+        try tui.handle(.{ .mouse = .{ .col = 6, .row = 4, .button = .wheel_down, .mods = .{}, .type = .press } }),
     );
     try tui.draw(screen.win);
     try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  12 "));
@@ -7029,14 +7029,14 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     tool.scroll = std.math.maxInt(u32);
     tui.view.toBottom();
     try tui.draw(screen.win);
-    try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), "  \u{2502} 7 "));
+    try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), "    \u{2502} 7 "));
     for ([_]struct { vaxis.Mouse.Button, []const u8, u32 }{
-        .{ .wheel_up, "  \u{2502} 4 ", 3 },
-        .{ .wheel_down, "  \u{2502} 7 ", std.math.maxInt(u32) },
+        .{ .wheel_up, "    \u{2502} 4 ", 3 },
+        .{ .wheel_down, "    \u{2502} 7 ", std.math.maxInt(u32) },
     }) |step| {
         tui.wheel = null;
         try testing.expect(
-            try tui.handle(.{ .mouse = .{ .col = 4, .row = 4, .button = step[0], .mods = .{}, .type = .press } }),
+            try tui.handle(.{ .mouse = .{ .col = 6, .row = 4, .button = step[0], .mods = .{}, .type = .press } }),
         );
         try tui.draw(screen.win);
         try testing.expect(std.mem.startsWith(u8, try screen.row(4, arena), step[1]));
@@ -7154,7 +7154,7 @@ test "clicking open call icon toggles between full output and row limit" {
             if (std.mem.find(u8, try screen.row(@intCast(row), arena), "seq 6") != null) break @intCast(row);
         } else return error.TestUnexpectedResult;
         for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
-            _ = try tui.handle(.{ .mouse = .{ .col = 16, .row = row, .button = .left, .mods = .{}, .type = kind } });
+            _ = try tui.handle(.{ .mouse = .{ .col = 18, .row = row, .button = .left, .mods = .{}, .type = kind } });
         }
         try testing.expect(tui.transcript.items.items[0].tool.open);
         try testing.expectEqual(full, tui.transcript.items.items[0].tool.full);
