@@ -23,6 +23,7 @@ const syntax = @import("syntax.zig");
 const View = @import("view/root.zig").View;
 const Screen = @import("view/Screen.zig");
 const Pane = @import("Pane.zig");
+const Feed = @import("Feed.zig");
 const view_theme = @import("view/theme.zig");
 const row_view = @import("view/row.zig");
 const view_tool = @import("view/tool.zig");
@@ -489,6 +490,8 @@ pub const Tui = struct {
     io: std.Io,
     gpa: std.mem.Allocator,
     languages: syntax.Languages,
+    /// The feeds of the agents that the panes show.
+    feeds: std.ArrayList(*Feed) = .empty,
     /// The panes, in the order they opened.
     panes: std.ArrayList(*Pane) = .empty,
     /// The pane with the focus.
@@ -592,6 +595,8 @@ pub const Tui = struct {
     /// Requests without a response, in the order the core answers them.
     pending: std.ArrayList(Pending),
     pending_buffer: [protocol.inbox_capacity]Pending = undefined,
+    /// Requests that wait for room in the core's inbox, oldest first. Owned.
+    backlog: std.ArrayList(protocol.Request.Method) = .empty,
     tty_buffer: [65536]u8 = undefined,
     tty: vaxis.Tty = undefined,
     vx: vaxis.Vaxis = undefined,
@@ -669,14 +674,24 @@ pub const Tui = struct {
             break :initSelf tui;
         };
         errdefer self.deinit();
-        self.pane = try Pane.create(gpa, io, &self.languages);
-        self.panes.append(gpa, self.pane) catch |err| {
-            self.pane.destroy(gpa);
-            return err;
-        };
+        try self.openRootPane();
         try init_tw.check(.apply_bindings);
         try self.applyBindings(&tui_options.default_keys, false);
         return self;
+    }
+
+    fn openRootPane(self: *Tui) !void {
+        const feed = try Feed.create(self.gpa, &self.languages);
+        self.feeds.append(self.gpa, feed) catch |err| {
+            feed.destroy(self.gpa);
+            return err;
+        };
+        const pane = try Pane.create(self.gpa, self.io, feed);
+        self.panes.append(self.gpa, pane) catch |err| {
+            pane.destroy(self.gpa);
+            return err;
+        };
+        self.pane = pane;
     }
 
     fn initLanguages(gpa: std.mem.Allocator, io: std.Io) std.mem.Allocator.Error!syntax.Languages {
@@ -730,7 +745,7 @@ pub const Tui = struct {
         if (self.opened) {
             self.languages.enableAsync(.{ .ctx = &self.loop.queue, .call = postSyntaxReady });
         }
-        self.pane.transcript.languages = &self.languages;
+        self.pane.feed.transcript.languages = &self.languages;
     }
 
     fn postSyntaxReady(ctx: *anyopaque) void {
@@ -813,11 +828,14 @@ pub const Tui = struct {
         self.jobs.deinit(self.gpa);
         for (self.panes.items) |pane| pane.destroy(self.gpa);
         self.panes.deinit(self.gpa);
+        for (self.feeds.items) |feed| feed.destroy(self.gpa);
+        self.feeds.deinit(self.gpa);
         self.screen.deinit();
         self.look_arena.deinit();
         self.options_arena.deinit();
         self.chrome_arena.deinit();
         self.clearPending();
+        self.backlog.deinit(self.gpa);
         if (self.restart_pending) |reason| self.gpa.free(reason);
         if (self.ended_notice) |text| self.gpa.free(text);
         if (self.end_reason) |text| self.gpa.free(text);
@@ -1110,8 +1128,8 @@ pub const Tui = struct {
                 self.dirty = true;
                 self.urgent_frame = true;
             }
-            self.pane.transcript.drainSyntaxNotice();
-            if (!self.pane.replaying) try self.reportStatus();
+            self.pane.feed.transcript.drainSyntaxNotice();
+            if (!self.pane.feed.replaying) try self.reportStatus();
             if (!self.needsFrame()) {
                 continue;
             }
@@ -1132,7 +1150,8 @@ pub const Tui = struct {
             }
             self.vx.setMouseShape(self.mouse_shape);
             if (self.vx.caps.kitty_graphics) {
-                try self.uploads.send(self.gpa, self.tty.writer(), &self.pane.transcript.images, self.vx.screen.buf);
+                const shown = &self.pane.feed.transcript.images;
+                try self.uploads.send(self.gpa, self.tty.writer(), shown, self.vx.screen.buf);
             }
             const span = trace.begin("tui.render");
             defer span.end();
@@ -1142,7 +1161,7 @@ pub const Tui = struct {
 
     /// What jig does now, for the terminal.
     pub fn programStatus(self: *const Tui) ProgramStatus {
-        if (self.pane.status.blocked) |reason| return .{
+        if (self.pane.feed.status.blocked) |reason| return .{
             .state = .blocked,
             .kind = switch (reason) {
                 .permission => .permission,
@@ -1152,46 +1171,48 @@ pub const Tui = struct {
             .app = app_name,
         };
         if (self.pane.view.working) return self.working();
-        if (self.pane.failure) |text| return .{ .state = .@"error", .msg = text, .app = app_name };
+        if (self.pane.feed.failure) |text| return .{ .state = .@"error", .msg = text, .app = app_name };
         if (self.unseen) return .{ .state = .done, .app = app_name };
-        if (self.pane.activity.current() != null) return self.working();
+        if (self.pane.feed.activity.current() != null) return self.working();
         return .{ .state = .idle, .app = app_name };
     }
 
     fn working(self: *const Tui) ProgramStatus {
-        const activity = self.pane.activity.current() orelse return .{ .state = .working, .app = app_name };
+        const activity = self.pane.feed.activity.current() orelse return .{ .state = .working, .app = app_name };
         return .{ .state = .working, .msg = activity.text, .progress = activity.progress, .app = app_name };
     }
 
     /// Takes ownership of `status`. The spinner follows the run, not the
     /// submit.
-    fn setStatus(self: *Tui, pane: *Pane, status: protocol.Status) !void {
-        const was_running = pane.status.run != null;
-        pane.status.deinit(self.gpa);
-        pane.status = status;
-        _ = try self.showActivity(pane);
+    fn setStatus(self: *Tui, feed: *Feed, status: protocol.Status) !void {
+        const was_running = feed.status.run != null;
+        feed.status.deinit(self.gpa);
+        feed.status = status;
+        _ = try self.showActivity(feed);
         const running = status.run != null;
         if (running == was_running) return;
-        pane.transcript.setRunning(running);
-        pane.view.working = running;
+        feed.transcript.setRunning(running);
+        for (self.panes.items) |pane| {
+            if (pane.feed == feed) pane.view.working = running;
+        }
         if (running) {
             self.unseen = false;
-            if (pane.failure) |text| self.gpa.free(text);
-            pane.failure = null;
+            if (feed.failure) |text| self.gpa.free(text);
+            feed.failure = null;
         } else {
-            self.unseen = !self.focused and pane.failure == null;
+            self.unseen = !self.focused and feed.failure == null;
         }
     }
 
     /// Shows the core's activity when its timing allows. Returns whether the
     /// activity that shows changed.
-    fn showActivity(self: *Tui, pane: *Pane) !bool {
+    fn showActivity(self: *Tui, feed: *Feed) !bool {
         const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        const wanted: ?ui_status.Activity = if (pane.status.activity) |activity|
+        const wanted: ?ui_status.Activity = if (feed.status.activity) |activity|
             .{ .text = activity.text, .progress = activity.progress }
         else
             null;
-        const outcome = pane.activity.update(now, wanted);
+        const outcome = feed.activity.update(now, wanted);
         if (outcome.next_ms) |at| {
             try self.armTimer(at - now, onActivityTick);
         }
@@ -1200,15 +1221,15 @@ pub const Tui = struct {
 
     /// Shows the actions of the core as hints when their timing allows.
     /// Returns whether the hints changed.
-    fn showHints(self: *Tui, pane: *Pane, arrival: enum { fresh, waited }) !bool {
-        const latest: []const protocol.Available = if (pane.available) |message| message.actions else &.{};
+    fn showHints(self: *Tui, feed: *Feed, arrival: enum { fresh, waited }) !bool {
+        const latest: []const protocol.Available = if (feed.available) |message| message.actions else &.{};
         const wanted: ui_status.Debounce.Wanted = if (!hasHints(latest))
             .none
-        else if (sameHints(latest, pane.hints))
+        else if (sameHints(latest, feed.hints))
             .shown
         else if (arrival == .fresh) .new else .pending;
         const now = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        const shown: []const protocol.Available = switch (pane.hints_timing.step(now, wanted)) {
+        const shown: []const protocol.Available = switch (feed.hints_timing.step(now, wanted)) {
             .keep => return false,
             .wait => |at| {
                 const wait: u32 = @intCast(@max(at - now, 0));
@@ -1218,8 +1239,8 @@ pub const Tui = struct {
             .show => try actions.copyList(self.gpa, latest),
             .hide => &.{},
         };
-        actions.freeList(self.gpa, pane.hints);
-        pane.hints = shown;
+        actions.freeList(self.gpa, feed.hints);
+        feed.hints = shown;
         return true;
     }
 
@@ -1262,13 +1283,13 @@ pub const Tui = struct {
 
     fn onHintsTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
         var changed = false;
-        for (self.panes.items) |pane| changed = try self.showHints(pane, .waited) or changed;
+        for (self.feeds.items) |feed| changed = try self.showHints(feed, .waited) or changed;
         if (changed) try self.showChrome();
     }
 
     fn onActivityTick(self: *Tui, _: *vxfw.EventContext) anyerror!void {
         var changed = false;
-        for (self.panes.items) |pane| changed = try self.showActivity(pane) or changed;
+        for (self.feeds.items) |feed| changed = try self.showActivity(feed) or changed;
         if (changed) try self.showChrome();
     }
 
@@ -1332,7 +1353,7 @@ pub const Tui = struct {
 
     /// Whether the next frame shows something new. A replay shows only its end.
     pub fn needsFrame(self: *const Tui) bool {
-        return self.dirty and !self.pane.replaying;
+        return self.dirty and !self.pane.feed.replaying;
     }
 
     fn frameDeferMs(self: *const Tui, now_ns: i96) ?u32 {
@@ -1460,10 +1481,10 @@ pub const Tui = struct {
                 defer if (delivery.agent) |agent| self.gpa.free(agent);
                 const update = delivery.message;
                 const tag = std.meta.activeTag(update);
-                const pane = if (delivery.agent) |agent| self.paneOf(agent) orelse {
+                const feed = if (delivery.agent) |agent| self.feedOf(agent) orelse {
                     update.deinit(self.gpa);
                     return true;
-                } else self.pane;
+                } else self.pane.feed;
                 switch (update) {
                     .response => |response| if (try self.receive(response)) {
                         self.attached = false;
@@ -1471,21 +1492,21 @@ pub const Tui = struct {
                         return false;
                     },
                     .prompt_start => |prompt| {
-                        if (pane.queued.items.len > 0) self.gpa.free(pane.queued.orderedRemove(0));
-                        pane.transcript.release();
-                        pane.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
+                        if (feed.queued.items.len > 0) self.gpa.free(feed.queued.orderedRemove(0));
+                        feed.transcript.release();
+                        feed.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
                             self.gpa.free(prompt.text);
                             return err;
                         };
-                        pane.view.toBottom();
+                        self.toBottom(feed);
                     },
                     .prompts_returned => |returned| {
                         defer self.gpa.free(returned.text);
                         // The prompts can outnumber the queue after a resync.
-                        const count = @min(returned.count, pane.queued.items.len);
-                        for (pane.queued.items[0..count]) |prompt| self.gpa.free(prompt);
-                        pane.queued.replaceRangeAssumeCapacity(0, count, &.{});
-                        try pane.restore(returned.text);
+                        const count = @min(returned.count, feed.queued.items.len);
+                        for (feed.queued.items[0..count]) |prompt| self.gpa.free(prompt);
+                        feed.queued.replaceRangeAssumeCapacity(0, count, &.{});
+                        try self.promptPane(feed).restore(returned.text);
                     },
                     .restart_pending => |reason| {
                         defer self.gpa.free(reason);
@@ -1519,49 +1540,49 @@ pub const Tui = struct {
                     },
                     .replay_start => |rs| {
                         if (rs.prepend) {
-                            self.beginPrepend(pane);
+                            self.beginPrepend(feed);
                         } else {
-                            self.resetTranscript(pane, .keep_notices);
-                            pane.replay_cursor = null;
-                            pane.loading_replay_id = null;
-                            pane.transcript.running = pane.status.run != null;
+                            self.resetTranscript(feed, .keep_notices);
+                            feed.replay_cursor = null;
+                            feed.loading_replay_id = null;
+                            feed.transcript.running = feed.status.run != null;
                         }
                         self.cancelPendingKeys();
-                        pane.replaying = true;
+                        feed.replaying = true;
                     },
                     .replay_end => |re| {
-                        pane.replaying = false;
-                        pane.replay_cursor = re.cursor;
-                        pane.loading_replay_id = null;
-                        if (pane.prepending) {
-                            try self.finishPrepend(pane);
+                        feed.replaying = false;
+                        feed.replay_cursor = re.cursor;
+                        feed.loading_replay_id = null;
+                        if (feed.prepending) {
+                            try self.finishPrepend(feed);
                         } else {
-                            self.syncTranscriptJobs(pane);
+                            self.syncTranscriptJobs(feed);
                             if (self.ended_notice) |text| {
                                 self.ended_notice = null;
-                                pane.transcript.items.append(
+                                feed.transcript.items.append(
                                     self.gpa,
                                     .{ .notice = .{ .kind = .err, .text = text } },
                                 ) catch |err| {
                                     self.gpa.free(text);
                                     return err;
                                 };
-                                try self.note(pane, .info, "the conversation above is what the session file recorded");
+                                try self.note(feed, .info, "the conversation above is what the session file recorded");
                             }
-                            pane.view.toBottom();
+                            self.toBottom(feed);
                         }
-                        const few = pane.transcript.items.items.len < replay_min_items;
-                        if (pane.replay_cursor != null and few) {
-                            try self.loadEarlier(pane);
+                        const few = feed.transcript.items.items.len < replay_min_items;
+                        if (feed.replay_cursor != null and few) {
+                            try self.loadEarlier(feed);
                         }
                     },
-                    .queued_prompt => |prompt| pane.queued.append(self.gpa, prompt) catch |err| {
+                    .queued_prompt => |prompt| feed.queued.append(self.gpa, prompt) catch |err| {
                         self.gpa.free(prompt);
                         return err;
                     },
                     .user_message => |prompt| {
-                        pane.transcript.release();
-                        pane.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
+                        feed.transcript.release();
+                        feed.transcript.items.append(self.gpa, .{ .user = prompt }) catch |err| {
                             self.gpa.free(prompt.text);
                             return err;
                         };
@@ -1574,7 +1595,7 @@ pub const Tui = struct {
                         defer self.gpa.free(json.text);
                         try self.useVars(json.text);
                     },
-                    .status => |status| try self.setStatus(pane, status),
+                    .status => |status| try self.setStatus(feed, status),
                     .dialog_open => |dialog| {
                         const had_pending = self.pending_keys_len > 0;
                         self.cancelPendingKeys();
@@ -1612,9 +1633,9 @@ pub const Tui = struct {
                     .job_end => |ended| self.onJobEnd(ended),
                     .job_remove => |id| self.onJobRemove(id),
                     .actions => {
-                        if (pane.available) |old| old.deinit(self.gpa);
-                        pane.available = update;
-                        _ = try self.showHints(pane, .fresh);
+                        if (feed.available) |old| old.deinit(self.gpa);
+                        feed.available = update;
+                        _ = try self.showHints(feed, .fresh);
                     },
                     .session => |info| {
                         self.cancelPendingKeys();
@@ -1633,14 +1654,14 @@ pub const Tui = struct {
                         self.dialogs.close(.thinking_picker, 0);
                     } else update.deinit(self.gpa),
                     .notice => |notice| {
-                        if (notice.kind == .err and pane.view.working and pane.failure == null) {
-                            pane.failure = try self.gpa.dupe(
+                        if (notice.kind == .err and feed.status.run != null and feed.failure == null) {
+                            feed.failure = try self.gpa.dupe(
                                 u8,
                                 notice.text[0 .. std.mem.findScalar(u8, notice.text, '\n') orelse notice.text.len],
                             );
                         }
-                        pane.transcript.apply(update);
-                        if (!pane.replaying) pane.view.noteOutput();
+                        feed.transcript.apply(update);
+                        if (!feed.replaying) self.noteOutput(feed);
                     },
                     // The replay that follows fills the transcript again.
                     .resync => {
@@ -1651,29 +1672,32 @@ pub const Tui = struct {
                     .subscription_end => |id| self.gpa.free(id),
                     .tool_call => |call| {
                         self.screen.last = null;
-                        pane.view.last = null;
+                        self.forgetFrames(feed);
                         const id = call.id.ptr;
-                        pane.transcript.apply(update);
-                        if (!pane.prepending) {
-                            const items = pane.transcript.items.items;
+                        feed.transcript.apply(update);
+                        if (!feed.prepending) {
+                            const items = feed.transcript.items.items;
                             var at = items.len;
                             while (at > 0) {
                                 at -= 1;
                                 if (items[at] == .tool and items[at].tool.id.ptr == id) {
-                                    break pane.view.inserted(at);
+                                    for (self.panes.items) |pane| {
+                                        if (pane.feed == feed) pane.view.inserted(at);
+                                    }
+                                    break;
                                 }
                             }
                         }
-                        if (!pane.replaying) pane.view.noteOutput();
+                        if (!feed.replaying) self.noteOutput(feed);
                     },
                     .tool_progress => |prog| {
                         self.screen.last = null;
-                        pane.view.last = null;
+                        self.forgetFrames(feed);
                         const updated_job = self.onToolProgress(prog);
-                        pane.transcript.apply(update);
-                        if (updated_job and !pane.replaying) try self.showChrome();
+                        feed.transcript.apply(update);
+                        if (updated_job and !feed.replaying) try self.showChrome();
                     },
-                    .reply_start => pane.transcript.apply(update),
+                    .reply_start => feed.transcript.apply(update),
                     .text_delta,
                     .thinking_delta,
                     .stream_discard,
@@ -1684,10 +1708,10 @@ pub const Tui = struct {
                     .compaction,
                     => {
                         self.screen.last = null;
-                        pane.view.last = null;
-                        pane.transcript.apply(update);
-                        if (!pane.replaying and tag != .stream_discard and tag != .tool_start) {
-                            pane.view.noteOutput();
+                        self.forgetFrames(feed);
+                        feed.transcript.apply(update);
+                        if (!feed.replaying and tag != .stream_discard and tag != .tool_start) {
+                            self.noteOutput(feed);
                         }
                     },
                 }
@@ -1700,7 +1724,7 @@ pub const Tui = struct {
                     .job_remove,
                     .status,
                     .replay_end,
-                    => if (!pane.replaying) try self.animate(),
+                    => if (!feed.replaying) try self.animate(),
                     else => {},
                 }
                 switch (tag) {
@@ -1725,10 +1749,10 @@ pub const Tui = struct {
             .core_ended => |output| {
                 self.cancelPendingKeys();
                 for (self.panes.items) |pane| {
-                    pane.discardPrepend(self.gpa);
-                    pane.replaying = false;
-                    pane.replay_cursor = null;
-                    pane.loading_replay_id = null;
+                    pane.feed.discardPrepend(self.gpa);
+                    pane.feed.replaying = false;
+                    pane.feed.replay_cursor = null;
+                    pane.feed.loading_replay_id = null;
                 }
                 if (self.end_reason) |old| self.gpa.free(old);
                 self.end_reason = output;
@@ -1747,7 +1771,7 @@ pub const Tui = struct {
             },
             .syntax_ready => {
                 if (self.languages.drainReady()) self.pane.view.clearMemo();
-                self.pane.transcript.drainSyntaxNotice();
+                self.pane.feed.transcript.drainSyntaxNotice();
             },
         }
         return true;
@@ -1764,8 +1788,9 @@ pub const Tui = struct {
         };
         const sent = self.pending.orderedRemove(index);
         if (self.restart_id == sent.id) self.restart_id = null;
+        self.sendBacklog();
         for (self.panes.items) |pane| {
-            if (pane.loading_replay_id == sent.id) pane.loading_replay_id = null;
+            if (pane.feed.loading_replay_id == sent.id) pane.feed.loading_replay_id = null;
         }
         switch (response.outcome) {
             .err => |err| {
@@ -1808,7 +1833,7 @@ pub const Tui = struct {
                     self.clearVars();
                     try self.useVars(attached.session.vars.text);
                     try self.useSnapshot(attached);
-                    for (self.panes.items) |pane| try self.subscribe(pane);
+                    for (self.feeds.items) |feed| try self.subscribe(feed);
                 },
                 .submit => self.gpa.free(sent.prompt.?),
                 .sandbox_run => |checked| checked.deinit(self.gpa),
@@ -1888,29 +1913,31 @@ pub const Tui = struct {
 
     /// Clears transcript, usage, and queue state before a fresh attach or resync.
     fn clearTranscript(self: *Tui) void {
-        for (self.panes.items) |pane| self.resetTranscript(pane, .all);
+        for (self.feeds.items) |feed| self.resetTranscript(feed, .all);
         if (self.usage) |old| {
             old.deinit(self.gpa);
             self.usage = null;
         }
     }
 
-    fn resetTranscript(self: *Tui, pane: *Pane, mode: enum { all, keep_notices }) void {
-        pane.discardPrepend(self.gpa);
-        pane.replay_cursor = null;
-        pane.loading_replay_id = null;
+    fn resetTranscript(self: *Tui, feed: *Feed, mode: enum { all, keep_notices }) void {
+        feed.discardPrepend(self.gpa);
+        feed.replay_cursor = null;
+        feed.loading_replay_id = null;
         // The memo and the last frame point into the items.
         self.screen.last = null;
-        pane.view.last = null;
-        pane.view.memo.reset();
-        pane.view.unselect();
-        pane.view.unseen_below = false;
+        for (self.panes.items) |pane| if (pane.feed == feed) {
+            pane.view.last = null;
+            pane.view.memo.reset();
+            pane.view.unselect();
+            pane.view.unseen_below = false;
+        };
         switch (mode) {
-            .all => pane.transcript.clear(),
-            .keep_notices => pane.transcript.clearKeepNotices(),
+            .all => feed.transcript.clear(),
+            .keep_notices => feed.transcript.clearKeepNotices(),
         }
-        for (pane.queued.items) |prompt| self.gpa.free(prompt);
-        pane.queued.clearRetainingCapacity();
+        for (feed.queued.items) |prompt| self.gpa.free(prompt);
+        feed.queued.clearRetainingCapacity();
     }
 
     /// Shows the state of the session in an attach response, which it
@@ -1921,8 +1948,8 @@ pub const Tui = struct {
         rest.session = .{ .model = "", .cwd = "" };
         rest.options = .{};
         defer rest.deinit(gpa);
-        if (self.pane.available) |old| old.deinit(gpa);
-        self.pane.available = null;
+        if (self.pane.feed.available) |old| old.deinit(gpa);
+        self.pane.feed.available = null;
         if (rest.usage) |usage| {
             if (self.usage) |old| old.deinit(gpa);
             self.usage = .{ .usage = usage };
@@ -1943,57 +1970,75 @@ pub const Tui = struct {
             for (shown[index + 1 ..]) |left| left.deinit(gpa);
             return err;
         };
-        for (self.panes.items) |pane| _ = try self.showHints(pane, .fresh);
+        for (self.feeds.items) |feed| _ = try self.showHints(feed, .fresh);
         try self.showChrome();
     }
 
     /// Subscribes to live events and replays the latest page of the root agent's transcript.
-    fn subscribe(self: *Tui, pane: *Pane) !void {
+    fn subscribe(self: *Tui, feed: *Feed) !void {
         if (self.session == null) return;
-        pane.replay_cursor = null;
-        pane.loading_replay_id = null;
-        const sub: protocol.Request.Method = .{ .subscribe = try self.gpa.dupe(u8, self.agentOf(pane)) };
-        if (!self.request(sub, null)) {
-            (protocol.Request{ .id = 0, .method = sub }).deinit(self.gpa);
+        feed.replay_cursor = null;
+        feed.loading_replay_id = null;
+        try self.enqueue(.{ .subscribe = try self.gpa.dupe(u8, self.agentOf(feed)) });
+        try self.enqueue(.{ .replay = .{
+            .agent = try self.gpa.dupe(u8, self.agentOf(feed)),
+            .limit = replay_page_limit,
+        } });
+    }
+
+    /// Sends `method` when the core has room for it, or else after the
+    /// requests that wait before it. Takes ownership of `method`.
+    fn enqueue(self: *Tui, method: protocol.Request.Method) !void {
+        if (self.canRequest()) {
+            if (!self.request(method, null)) (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
             return;
         }
-        const rep: protocol.Request.Method = .{ .replay = .{
-            .agent = try self.gpa.dupe(u8, self.agentOf(pane)),
-            .limit = replay_page_limit,
-        } };
-        if (!self.request(rep, null)) {
-            (protocol.Request{ .id = 0, .method = rep }).deinit(self.gpa);
+        self.backlog.append(self.gpa, method) catch |err| {
+            (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
+            return err;
+        };
+    }
+
+    /// Sends the requests that wait, while the core has room for them.
+    fn sendBacklog(self: *Tui) void {
+        var sent: usize = 0;
+        defer self.backlog.replaceRangeAssumeCapacity(0, sent, &.{});
+        while (sent < self.backlog.items.len and self.hasRoom()) : (sent += 1) {
+            const method = self.backlog.items[sent];
+            if (!self.request(method, null)) (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
         }
     }
 
-    fn beginPrepend(self: *Tui, pane: *Pane) void {
-        pane.discardPrepend(self.gpa);
-        pane.prepend_tail = pane.transcript.items;
-        pane.prepend_held = pane.transcript.held;
-        pane.transcript.items = .empty;
-        pane.transcript.held = .empty;
-        pane.transcript.running = false;
-        pane.transcript.open_kind = null;
-        pane.prepending = true;
+    fn beginPrepend(self: *Tui, feed: *Feed) void {
+        feed.discardPrepend(self.gpa);
+        feed.prepend_tail = feed.transcript.items;
+        feed.prepend_held = feed.transcript.held;
+        feed.transcript.items = .empty;
+        feed.transcript.held = .empty;
+        feed.transcript.running = false;
+        feed.transcript.open_kind = null;
+        feed.prepending = true;
     }
 
-    fn finishPrepend(self: *Tui, pane: *Pane) !void {
-        pane.prepending = false;
-        pane.transcript.release();
-        const added = pane.transcript.items.items.len;
-        pane.transcript.items.ensureUnusedCapacity(self.gpa, pane.prepend_tail.items.len) catch |err| {
-            pane.discardPrepend(self.gpa);
+    fn finishPrepend(self: *Tui, feed: *Feed) !void {
+        feed.prepending = false;
+        feed.transcript.release();
+        const added = feed.transcript.items.items.len;
+        feed.transcript.items.ensureUnusedCapacity(self.gpa, feed.prepend_tail.items.len) catch |err| {
+            feed.discardPrepend(self.gpa);
             return err;
         };
-        pane.transcript.items.appendSliceAssumeCapacity(pane.prepend_tail.items);
-        pane.prepend_tail.deinit(self.gpa);
-        pane.prepend_tail = .empty;
-        pane.transcript.held = pane.prepend_held;
-        pane.prepend_held = .empty;
-        pane.transcript.running = pane.status.run != null;
-        pane.transcript.generation +%= 1;
-        pane.view.prepended(added);
-        if (pane != self.pane) return;
+        feed.transcript.items.appendSliceAssumeCapacity(feed.prepend_tail.items);
+        feed.prepend_tail.deinit(self.gpa);
+        feed.prepend_tail = .empty;
+        feed.transcript.held = feed.prepend_held;
+        feed.prepend_held = .empty;
+        feed.transcript.running = feed.status.run != null;
+        feed.transcript.generation +%= 1;
+        for (self.panes.items) |pane| {
+            if (pane.feed == feed) pane.view.prepended(added);
+        }
+        if (self.pane.feed != feed) return;
         if (self.wheel) |*wheel| if (wheel.call) |*call| {
             call.* += added;
         };
@@ -2001,19 +2046,20 @@ pub const Tui = struct {
 
     fn maybeLoadEarlier(self: *Tui) !void {
         const pane = self.pane;
-        if (pane.replay_cursor == null or pane.loading_replay_id != null or pane.replaying or !self.attached) return;
+        const feed = pane.feed;
+        if (feed.replay_cursor == null or feed.loading_replay_id != null or feed.replaying or !self.attached) return;
         if (!pane.view.follow and pane.view.bars.scroll_view.scroll.top <= replay_preload_items) {
-            try self.loadEarlier(pane);
+            try self.loadEarlier(pane.feed);
         }
     }
 
-    fn loadEarlier(self: *Tui, pane: *Pane) !void {
-        const cursor = pane.replay_cursor orelse return;
-        if (pane.loading_replay_id != null or pane.replaying or !self.attached) return;
-        if (self.session == null) return;
+    fn loadEarlier(self: *Tui, feed: *Feed) !void {
+        const cursor = feed.replay_cursor orelse return;
+        if (feed.loading_replay_id != null or feed.replaying or !self.attached) return;
+        if (self.session == null or !self.canRequest()) return;
         const id = self.next_id;
         const rep: protocol.Request.Method = .{ .replay = .{
-            .agent = try self.gpa.dupe(u8, self.agentOf(pane)),
+            .agent = try self.gpa.dupe(u8, self.agentOf(feed)),
             .limit = replay_page_limit,
             .before = cursor,
         } };
@@ -2021,7 +2067,7 @@ pub const Tui = struct {
             (protocol.Request{ .id = 0, .method = rep }).deinit(self.gpa);
             return;
         }
-        pane.loading_replay_id = id;
+        feed.loading_replay_id = id;
     }
 
     fn resetConnection(self: *Tui) void {
@@ -2031,8 +2077,8 @@ pub const Tui = struct {
         self.clearSessionChoices();
         self.pane.view.working = false;
         self.pane.view.retry_text = null;
-        self.pane.status.deinit(self.gpa);
-        self.pane.status = .{};
+        self.pane.feed.status.deinit(self.gpa);
+        self.pane.feed.status = .{};
         _ = self.screen.animate(null);
     }
 
@@ -2043,11 +2089,11 @@ pub const Tui = struct {
 
         var waiting: std.ArrayList(u8) = .empty;
         defer waiting.deinit(self.gpa);
-        for (self.pane.queued.items) |prompt| {
+        for (self.pane.feed.queued.items) |prompt| {
             try waiting.print(self.gpa, "{s}{s}", .{ if (waiting.items.len == 0) "" else "\n\n", prompt });
         }
-        for (self.pane.queued.items) |prompt| self.gpa.free(prompt);
-        self.pane.queued.clearRetainingCapacity();
+        for (self.pane.feed.queued.items) |prompt| self.gpa.free(prompt);
+        self.pane.feed.queued.clearRetainingCapacity();
         try self.takePending(&waiting);
         try self.pane.restore(waiting.items);
 
@@ -2059,7 +2105,7 @@ pub const Tui = struct {
         errdefer self.gpa.free(text);
         const copy = try self.gpa.dupe(u8, text);
         errdefer self.gpa.free(copy);
-        try self.pane.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .err, .text = text } });
+        try self.pane.feed.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .err, .text = text } });
         if (self.ended_notice) |old| self.gpa.free(old);
         self.ended_notice = copy;
     }
@@ -2118,44 +2164,72 @@ pub const Tui = struct {
             }
         }
         self.pending.clearRetainingCapacity();
+        for (self.backlog.items) |method| (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
+        self.backlog.clearRetainingCapacity();
     }
 
-    /// Whether a request can go to the core now. It keeps a slot free for
-    /// `detach`. A core that restarts reads nothing until it answers, so a
-    /// later request could reach the next core.
+    /// Whether a request can go to the core now, after the requests that wait.
     fn canRequest(self: *const Tui) bool {
+        return self.backlog.items.len == 0 and self.hasRoom();
+    }
+
+    /// Whether the core has room for another request. It keeps a slot free
+    /// for `detach`. A core that restarts reads nothing until it answers, so
+    /// a later request could reach the next core.
+    fn hasRoom(self: *const Tui) bool {
         return self.restart_id == null and self.pending.items.len < protocol.inbox_capacity - 1;
     }
 
-    /// Opens a pane on the agent with id `agent` and gives it the focus.
+    /// Opens a new pane on the agent with id `agent` and gives it the focus.
+    /// The pane shares the feed of any other pane on that agent.
     pub fn openPane(self: *Tui, agent: []const u8) !void {
-        const pane = try Pane.create(self.gpa, self.io, &self.languages);
+        const shared = self.feedOf(agent);
+        const feed = shared orelse try self.addFeed(agent);
+        errdefer if (shared == null) self.dropFeed(feed);
+        const pane = try Pane.create(self.gpa, self.io, feed);
         errdefer pane.destroy(self.gpa);
-        pane.agent = try self.gpa.dupe(u8, agent);
         pane.view.setLook(self.pane.view.look);
-        pane.activity.timing = .{ .delay_ms = self.pane.activity.timing.delay_ms };
-        pane.hints_timing = .{ .delay_ms = self.pane.hints_timing.delay_ms };
+        if (shared != null) pane.view.follow = self.firstPaneOn(feed).?.view.follow;
         try self.panes.append(self.gpa, pane);
         try self.focusPane(pane);
-        try self.subscribe(pane);
+        if (shared == null) try self.subscribe(feed);
     }
 
-    /// Closes `pane` and stops the subscription to its agent. The focus moves
-    /// to the pane before it. The last pane stays open.
+    fn addFeed(self: *Tui, agent: []const u8) !*Feed {
+        const feed = try Feed.create(self.gpa, &self.languages);
+        errdefer feed.destroy(self.gpa);
+        feed.agent = try self.gpa.dupe(u8, agent);
+        feed.activity.timing = .{ .delay_ms = self.pane.feed.activity.timing.delay_ms };
+        feed.hints_timing = .{ .delay_ms = self.pane.feed.hints_timing.delay_ms };
+        try self.feeds.append(self.gpa, feed);
+        return feed;
+    }
+
+    fn dropFeed(self: *Tui, feed: *Feed) void {
+        const index = std.mem.findScalar(*Feed, self.feeds.items, feed).?;
+        _ = self.feeds.orderedRemove(index);
+        feed.destroy(self.gpa);
+    }
+
+    /// Closes `pane`. The focus moves to the pane before it. The last pane
+    /// stays open. Closing the last pane on an agent stops the subscription
+    /// to it.
     pub fn closePane(self: *Tui, pane: *Pane) !void {
         if (self.panes.items.len == 1) return;
         const index = std.mem.findScalar(*Pane, self.panes.items, pane).?;
-        if (self.session != null) {
-            const method: protocol.Request.Method = .{ .unsubscribe = try self.gpa.dupe(u8, self.agentOf(pane)) };
-            if (!self.request(method, null)) (protocol.Request{ .id = 0, .method = method }).deinit(self.gpa);
-        }
         _ = self.panes.orderedRemove(index);
         if (self.pane == pane) {
             try self.focusPane(self.panes.items[index -| 1]);
             self.wheel = null;
         }
         self.screen.last = null;
+        const feed = pane.feed;
         pane.destroy(self.gpa);
+        if (self.firstPaneOn(feed) != null) return;
+        if (self.session != null) {
+            try self.enqueue(.{ .unsubscribe = try self.gpa.dupe(u8, self.agentOf(feed)) });
+        }
+        self.dropFeed(feed);
     }
 
     /// Gives the focus to `pane`.
@@ -2165,17 +2239,50 @@ pub const Tui = struct {
         try self.showChrome();
     }
 
-    /// The pane on the agent with id `agent`, if one is open.
-    fn paneOf(self: *const Tui, agent: []const u8) ?*Pane {
-        for (self.panes.items) |pane| {
-            if (std.mem.eql(u8, self.agentOf(pane), agent)) return pane;
+    /// The feed of the agent with id `agent`, if a pane shows it.
+    fn feedOf(self: *const Tui, agent: []const u8) ?*Feed {
+        const id = protocol.bareId(agent);
+        for (self.feeds.items) |feed| {
+            if (std.mem.eql(u8, self.agentOf(feed), id)) return feed;
         }
         return null;
     }
 
-    /// The id of the agent that `pane` shows. The first pane shows the root.
-    fn agentOf(self: *const Tui, pane: *const Pane) []const u8 {
-        return if (pane.agent.len > 0) pane.agent else self.rootId();
+    /// The pane that a prompt for `feed` goes back to: the focused pane if it
+    /// shows `feed`, or else the first pane that does.
+    fn promptPane(self: *const Tui, feed: *const Feed) *Pane {
+        if (self.pane.feed == feed) return self.pane;
+        return self.firstPaneOn(feed).?;
+    }
+
+    fn noteOutput(self: *Tui, feed: *const Feed) void {
+        for (self.panes.items) |pane| {
+            if (pane.feed == feed) pane.view.noteOutput();
+        }
+    }
+
+    fn toBottom(self: *Tui, feed: *const Feed) void {
+        for (self.panes.items) |pane| {
+            if (pane.feed == feed) pane.view.toBottom();
+        }
+    }
+
+    /// Drops the last frames that point into the items of `feed`.
+    fn forgetFrames(self: *Tui, feed: *const Feed) void {
+        for (self.panes.items) |pane| {
+            if (pane.feed == feed) pane.view.last = null;
+        }
+    }
+
+    /// The first pane that shows `feed`.
+    fn firstPaneOn(self: *const Tui, feed: *const Feed) ?*Pane {
+        for (self.panes.items) |pane| if (pane.feed == feed) return pane;
+        return null;
+    }
+
+    /// The id of the agent of `feed`. A feed without an agent follows the root.
+    fn agentOf(self: *const Tui, feed: *const Feed) []const u8 {
+        return if (feed.agent.len > 0) feed.agent else self.rootId();
     }
 
     /// The id of the session's root agent, or an empty id before the core
@@ -2227,7 +2334,7 @@ pub const Tui = struct {
         const sent = send: {
             const prompt = try self.pane.editor.expand();
             errdefer self.gpa.free(prompt);
-            const agent = try self.gpa.dupe(u8, self.agentOf(self.pane));
+            const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
             errdefer self.gpa.free(agent);
             const copy = try self.gpa.dupe(u8, prompt);
             if (self.request(
@@ -2266,7 +2373,7 @@ pub const Tui = struct {
         self.resetChrome();
         const arena = self.chrome_arena.allocator();
         var changes_at: ?i64 = null;
-        var status = try self.paneStatus(arena, self.pane);
+        var status = try self.feedStatus(arena, self.pane.feed);
         status.changes_at = &changes_at;
         const footer_rows = self.options.footer orelse tui_options.default_footer;
         const made = try arena.alloc(chrome.Row, footer_rows.len);
@@ -2274,7 +2381,7 @@ pub const Tui = struct {
         self.screen.footer_rows = made;
         const editor = self.options.editor orelse tui_options.default_editor;
         for (self.panes.items) |pane| {
-            var shown = if (pane == self.pane) status else try self.paneStatus(arena, pane);
+            var shown = if (pane.feed == self.pane.feed) status else try self.feedStatus(arena, pane.feed);
             shown.changes_at = &changes_at;
             pane.view.borders = .{
                 try chrome.expandRow(arena, editor.top, shown),
@@ -2283,7 +2390,7 @@ pub const Tui = struct {
             pane.view.job_rows = try self.buildJobRows(arena, pane, status.now_ms, &changes_at);
             pane.view.retry_text = if (self.restart_pending) |reason|
                 try formatRestartPending(arena, reason)
-            else if (pane.status.retry) |retry|
+            else if (pane.feed.status.retry) |retry|
                 try formatRetry(arena, retry, status.now_ms, &changes_at)
             else
                 null;
@@ -2446,7 +2553,7 @@ pub const Tui = struct {
             }
             return try arena.dupe(u8, name);
         }
-        const message = self.pane.available orelse return null;
+        const message = self.pane.feed.available orelse return null;
         for (message.actions) |action| {
             if (std.mem.eql(u8, action.name, action_name)) {
                 return try arena.dupe(u8, if (action.label.len > 0) action.label else action.name);
@@ -2502,7 +2609,7 @@ pub const Tui = struct {
     }
 
     /// The session as the core told it, for the footer and the borders.
-    fn paneStatus(self: *const Tui, arena: std.mem.Allocator, pane: *const Pane) !ui_status.Status {
+    fn feedStatus(self: *const Tui, arena: std.mem.Allocator, feed: *const Feed) !ui_status.Status {
         const pending_text = try self.formatPendingKeys(arena);
         const mode_text = try self.formatModes(arena);
         const session = self.session orelse return .{
@@ -2519,7 +2626,7 @@ pub const Tui = struct {
             .home = self.home,
             .vars = self.vars,
             .now_ms = std.Io.Clock.real.now(self.io).toMilliseconds(),
-            .run_started_ms = if (pane.status.run) |started| started.started_ms else null,
+            .run_started_ms = if (feed.status.run) |started| started.started_ms else null,
             .keys = pending_text,
             .mode = mode_text,
         };
@@ -2532,13 +2639,13 @@ pub const Tui = struct {
             }
         }
         var hints: std.ArrayList(ui_status.Hint) = .empty;
-        for (pane.hints) |action| {
+        for (feed.hints) |action| {
             if (action.source != .core) continue;
             const key = self.keyForAction(action.name);
             try hints.append(arena, .{ .name = action.name, .label = action.label, .key = key });
         }
         status.actions = hints.items;
-        status.activity = pane.activity.current();
+        status.activity = feed.activity.current();
         status.jobs = self.runningJobsCount();
         return status;
     }
@@ -2566,7 +2673,7 @@ pub const Tui = struct {
 
     fn armGroupReveal(self: *Tui) !void {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
-        const at = self.pane.transcript.nextGroupRevealAt(now_ms) orelse return;
+        const at = self.pane.feed.transcript.nextGroupRevealAt(now_ms) orelse return;
         try self.armTimer(at - now_ms, onGroupTick);
     }
 
@@ -2582,7 +2689,7 @@ pub const Tui = struct {
             };
         }
         if (view.look.background.interval_ms) |bg_ms| {
-            for (self.pane.transcript.items.items) |item| switch (item) {
+            for (self.pane.feed.transcript.items.items) |item| switch (item) {
                 .tool => |tool| if (tool.visualState() == .background) {
                     fastest = @min(bg_ms, fastest orelse bg_ms);
                     break;
@@ -2592,7 +2699,7 @@ pub const Tui = struct {
         }
         // Outside a run, a call that still shows as running is stale.
         if (!self.pane.view.working) return fastest;
-        for (self.pane.transcript.items.items) |item| switch (item) {
+        for (self.pane.feed.transcript.items.items) |item| switch (item) {
             .tool => |tool| if (tool.state == .running) {
                 const ms = self.pane.view.look.running.interval_ms;
                 return @min(ms, fastest orelse ms);
@@ -2620,7 +2727,7 @@ pub const Tui = struct {
         else
             try self.gpa.dupe(u8, selection.model);
         errdefer self.gpa.free(text);
-        try self.pane.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .info, .text = text } });
+        try self.pane.feed.transcript.items.append(self.gpa, .{ .notice = .{ .kind = .info, .text = text } });
     }
 
     /// Applies options JSON from the core, falling back to defaults if invalid.
@@ -2651,8 +2758,8 @@ pub const Tui = struct {
             self.look_arena.deinit();
             self.look_arena = next_look_arena;
         }
-        if (options.thinking != self.options.thinking) self.pane.transcript.setThinking(options.thinking);
-        if (options.tools != self.options.tools) self.pane.transcript.setTools(options.tools);
+        if (options.thinking != self.options.thinking) self.pane.feed.transcript.setThinking(options.thinking);
+        if (options.tools != self.options.tools) self.pane.feed.transcript.setTools(options.tools);
         if (options.timestamps != self.options.timestamps) self.pane.view.timestamps = options.timestamps;
         try self.reloadLanguages(options.syntax.grammars);
         self.reconcileModes(options.modes);
@@ -2661,12 +2768,12 @@ pub const Tui = struct {
         self.options_arena = next_arena;
         arena_committed = true;
         try self.applyBindings(self.options.keys, true);
-        for (self.panes.items) |pane| _ = try self.showHints(pane, .fresh);
+        for (self.feeds.items) |feed| _ = try self.showHints(feed, .fresh);
         try self.showChrome();
     }
 
     fn notify(self: *Tui, text: []const u8) !void {
-        return self.note(self.pane, .err, text);
+        return self.note(self.pane.feed, .err, text);
     }
 
     fn notifyFmt(self: *Tui, comptime fmt: []const u8, args: anytype) !void {
@@ -2675,10 +2782,10 @@ pub const Tui = struct {
         try self.notify(msg);
     }
 
-    fn note(self: *Tui, pane: *Pane, kind: protocol.Notice.Kind, text: []const u8) !void {
+    fn note(self: *Tui, feed: *Feed, kind: protocol.Notice.Kind, text: []const u8) !void {
         const notice = try self.gpa.dupe(u8, text);
         errdefer self.gpa.free(notice);
-        try pane.transcript.items.append(self.gpa, .{ .notice = .{ .kind = kind, .text = notice } });
+        try feed.transcript.items.append(self.gpa, .{ .notice = .{ .kind = kind, .text = notice } });
     }
 
     /// Hands a mouse event to the widgets under the pointer as vxfw does:
@@ -2853,13 +2960,13 @@ pub const Tui = struct {
         const arena = arena_state.allocator();
         const parsed = std.json.parseFromSliceLeaky(Args, arena, if (args.len == 0) "{}" else args, .{
             .ignore_unknown_fields = true,
-        }) catch return self.note(self.pane, .err, "enter_mode takes { name, once? }");
-        const mode_name = parsed.name orelse return self.note(self.pane, .err, "enter_mode takes { name, once? }");
+        }) catch return self.note(self.pane.feed, .err, "enter_mode takes { name, once? }");
+        const mode_name = parsed.name orelse return self.note(self.pane.feed, .err, "enter_mode takes { name, once? }");
         const found = findModeIn(self.options.modes, mode_name) orelse {
-            return self.note(self.pane, .err, try arena.print("the TUI has no mode {s}", .{mode_name}));
+            return self.note(self.pane.feed, .err, try arena.print("the TUI has no mode {s}", .{mode_name}));
         };
         if (self.mode_depth >= max_mode_depth) {
-            return self.note(self.pane, .err, "too many active modes");
+            return self.note(self.pane.feed, .err, "too many active modes");
         }
         if (std.mem.eql(u8, found.name, "jobs")) {
             if (self.jobs.items.len == 0) {
@@ -2875,7 +2982,7 @@ pub const Tui = struct {
         };
         self.mode_depth += 1;
         if (std.mem.eql(u8, found.name, "transcript") and self.pane.view.focus == null) {
-            _ = try self.pane.view.focusMove(&self.pane.transcript, .last);
+            _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .last);
         }
     }
 
@@ -2896,9 +3003,9 @@ pub const Tui = struct {
     }
 
     fn onJobStart(self: *Tui, job: protocol.Job) !void {
-        self.pane.transcript.startJob(job.call, job.status, job.code, job.result);
+        self.pane.feed.transcript.startJob(job.call, job.status, job.code, job.result);
         if (job.status == null and (job.progress.len > 0 or job.display.text.len > 0)) {
-            self.pane.transcript.setJobProgress(job.call, job.progress, job.display);
+            self.pane.feed.transcript.setJobProgress(job.call, job.progress, job.display);
         }
         for (self.jobs.items) |*existing| {
             if (std.mem.eql(u8, existing.id, job.id)) {
@@ -2930,7 +3037,7 @@ pub const Tui = struct {
             job.display = .{};
             job.result = ended.result;
             job.ended_ms = ended.ended_ms;
-            self.pane.transcript.endJob(job.call, ended.status, ended.code, job.result);
+            self.pane.feed.transcript.endJob(job.call, ended.status, ended.code, job.result);
             return;
         }
         content.deinitBody(self.gpa, ended.result);
@@ -2983,13 +3090,13 @@ pub const Tui = struct {
         }
     }
 
-    fn syncTranscriptJobs(self: *Tui, pane: *Pane) void {
+    fn syncTranscriptJobs(self: *Tui, feed: *Feed) void {
         self.jobs.lockPointers();
         defer self.jobs.unlockPointers();
         for (self.jobs.items) |job| {
-            pane.transcript.startJob(job.call, job.status, job.code, job.result);
+            feed.transcript.startJob(job.call, job.status, job.code, job.result);
             if (job.status == null and (job.progress.len > 0 or job.display.text.len > 0)) {
-                pane.transcript.setJobProgress(job.call, job.progress, job.display);
+                feed.transcript.setJobProgress(job.call, job.progress, job.display);
             }
         }
     }
@@ -3031,7 +3138,7 @@ pub const Tui = struct {
             pane.jobs_expanded = false;
             return &.{};
         }
-        const ordered = try self.orderedJobIndices(arena, self.agentOf(pane), in_jobs_mode, now_ms);
+        const ordered = try self.orderedJobIndices(arena, self.agentOf(pane.feed), in_jobs_mode, now_ms);
         if (ordered.len == 0) {
             if (!in_jobs_mode) pane.jobs_expanded = false;
             return &.{};
@@ -3291,7 +3398,7 @@ pub const Tui = struct {
         var arena_state: std.heap.ArenaAllocator = .init(self.gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const ordered = self.orderedJobIndices(arena, self.agentOf(self.pane), true, 0) catch return null;
+        const ordered = self.orderedJobIndices(arena, self.agentOf(self.pane.feed), true, 0) catch return null;
         if (ordered.len == 0) return null;
         const idx = ordered[@min(self.jobs_selected, ordered.len - 1)];
         return &self.jobs.items[idx];
@@ -3299,7 +3406,7 @@ pub const Tui = struct {
 
     fn jobOpen(self: *Tui) !void {
         const job = self.selectedJob() orelse return;
-        const idx = self.pane.transcript.openCall(job.call) orelse {
+        const idx = self.pane.feed.transcript.openCall(job.call) orelse {
             try self.notify("Job call is not in this transcript");
             return;
         };
@@ -3374,7 +3481,7 @@ pub const Tui = struct {
 
     /// Whether the core said that the action `name` can run now.
     fn canRun(self: *const Tui, name: []const u8) bool {
-        const message = self.pane.available orelse return false;
+        const message = self.pane.feed.available orelse return false;
         for (message.actions) |action| {
             if (std.mem.eql(u8, action.name, name)) return true;
         }
@@ -3653,7 +3760,7 @@ pub const Tui = struct {
                     const index = choice.index;
                     if (index < self.agent_choices.len) {
                         const id = self.agent_choices[index];
-                        if (self.paneOf(id)) |pane| try self.focusPane(pane) else try self.openPane(id);
+                        try self.openPane(id);
                     }
                 }
             },
@@ -3707,6 +3814,14 @@ pub const Tui = struct {
             if (agent.parent.len == 0) return agent.title;
         }
         return "";
+    }
+
+    /// The root agent's status, as the core sent it last.
+    pub fn rootStatus(self: *const Tui) protocol.Status {
+        for (self.agents.items) |agent| {
+            if (agent.parent.len == 0) return agent.status;
+        }
+        return .{};
     }
 
     fn hasChildren(self: *const Tui) bool {
@@ -3775,7 +3890,7 @@ pub const Tui = struct {
     fn runCoreAction(self: *Tui, name: []const u8, args_json: []const u8) !void {
         const sent = send: {
             if (!self.canRequest()) break :send false;
-            const agent = try self.gpa.dupe(u8, self.agentOf(self.pane));
+            const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
             errdefer self.gpa.free(agent);
             const owned_name = try self.gpa.dupe(u8, name);
             errdefer self.gpa.free(owned_name);
@@ -3842,7 +3957,7 @@ pub const Tui = struct {
             try self.palette_entries.append(self.gpa, .{ .tui = spec.name() });
         }
 
-        if (self.pane.available) |message| {
+        if (self.pane.feed.available) |message| {
             for (message.actions) |action| {
                 const is_compact = std.mem.eql(u8, action.name, actions.compact.name);
                 try items.append(arena, .{
@@ -4018,7 +4133,7 @@ pub const Tui = struct {
     /// Selects the model named `name` for the focused pane's agent.
     fn setModel(self: *Tui, name: []const u8) !void {
         if (self.session == null) return;
-        const agent = try self.gpa.dupe(u8, self.agentOf(self.pane));
+        const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
         const model = self.gpa.dupe(u8, name) catch |err| {
             self.gpa.free(agent);
             return err;
@@ -4032,7 +4147,7 @@ pub const Tui = struct {
     /// Selects `level` for the focused pane's agent.
     fn setThinking(self: *Tui, level: protocol.Level) !void {
         if (self.session == null) return;
-        const agent = try self.gpa.dupe(u8, self.agentOf(self.pane));
+        const agent = try self.gpa.dupe(u8, self.agentOf(self.pane.feed));
         if (self.canRequest() and self.request(.{ .set_thinking = .{ .agent = agent, .level = level } }, null)) return;
         self.gpa.free(agent);
         try self.notify(busy);
@@ -4058,16 +4173,16 @@ pub const Tui = struct {
         const arena = arena_state.allocator();
         const view = std.json.parseFromSliceLeaky(Args, arena, if (args.len == 0) "{}" else args, .{
             .ignore_unknown_fields = true,
-        }) catch return self.note(self.pane, .err, "set_view takes { thinking?, tools? }");
+        }) catch return self.note(self.pane.feed, .err, "set_view takes { thinking?, tools? }");
         if (view.thinking) |name| {
             if (std.meta.stringToEnum(transcripts.ThinkingDisplay, name)) |thinking| {
-                self.pane.transcript.setThinking(thinking);
-            } else try self.note(self.pane, .err, try arena.print("unknown thinking display \"{s}\"", .{name}));
+                self.pane.feed.transcript.setThinking(thinking);
+            } else try self.note(self.pane.feed, .err, try arena.print("unknown thinking display \"{s}\"", .{name}));
         }
         if (view.tools) |name| {
             if (std.meta.stringToEnum(transcripts.ToolsDisplay, name)) |tools| {
-                self.pane.transcript.setTools(tools);
-            } else try self.note(self.pane, .err, try arena.print("unknown tools display \"{s}\"", .{name}));
+                self.pane.feed.transcript.setTools(tools);
+            } else try self.note(self.pane.feed, .err, try arena.print("unknown tools display \"{s}\"", .{name}));
         }
     }
 
@@ -4078,20 +4193,20 @@ pub const Tui = struct {
         const arena = arena_state.allocator();
         const parsed = std.json.parseFromSliceLeaky(Args, arena, if (args.len == 0) "{}" else args, .{
             .ignore_unknown_fields = true,
-        }) catch return self.note(self.pane, .err, "open_editor takes { path? }");
+        }) catch return self.note(self.pane.feed, .err, "open_editor takes { path? }");
 
         const editor_cmd = self.editorCommand() orelse
-            return self.note(self.pane, .err, "Set VISUAL or EDITOR to open an external editor");
+            return self.note(self.pane.feed, .err, "Set VISUAL or EDITOR to open an external editor");
 
         if (parsed.path) |raw| {
-            if (raw.len == 0) return self.note(self.pane, .err, "open_editor: path must not be empty");
+            if (raw.len == 0) return self.note(self.pane.feed, .err, "open_editor: path must not be empty");
             const target = try self.resolveEditorPath(arena, raw);
             _ = try self.runExternalEditor(arena, editor_cmd, target);
             return;
         }
 
         const temp_path = self.writePromptTempFile(arena) catch |err| {
-            return self.note(self.pane, .err, try arena.print("Could not create temporary file: {t}", .{err}));
+            return self.note(self.pane.feed, .err, try arena.print("Could not create temporary file: {t}", .{err}));
         };
         // ziglint-ignore: Z026
         defer std.Io.Dir.cwd().deleteFile(self.io, temp_path) catch {};
@@ -4105,7 +4220,7 @@ pub const Tui = struct {
             arena,
             .limited(max_editor_bytes),
         ) catch |err| {
-            return self.note(self.pane, .err, try arena.print("Could not read edited prompt: {t}", .{err}));
+            return self.note(self.pane.feed, .err, try arena.print("Could not read edited prompt: {t}", .{err}));
         };
         try self.replacePrompt(arena, edited);
     }
@@ -4206,21 +4321,21 @@ pub const Tui = struct {
         if (use_tty) try self.resumeTerminal();
 
         const term = outcome catch |err| {
-            try self.note(self.pane, .err, try arena.print("Could not run editor: {t}", .{err}));
+            try self.note(self.pane.feed, .err, try arena.print("Could not run editor: {t}", .{err}));
             return false;
         };
         switch (term) {
             .exited => |code| {
                 if (code == 0) return true;
-                try self.note(self.pane, .warning, try arena.print("Editor exited with status {d}", .{code}));
+                try self.note(self.pane.feed, .warning, try arena.print("Editor exited with status {d}", .{code}));
                 return false;
             },
             .signal => |sig| {
-                try self.note(self.pane, .warning, try arena.print("Editor ended by signal {t}", .{sig}));
+                try self.note(self.pane.feed, .warning, try arena.print("Editor ended by signal {t}", .{sig}));
                 return false;
             },
             else => {
-                try self.note(self.pane, .warning, "Editor did not exit cleanly");
+                try self.note(self.pane.feed, .warning, "Editor did not exit cleanly");
                 return false;
             },
         }
@@ -4294,7 +4409,7 @@ pub const Tui = struct {
             .delete_to_end => self.pane.editor.deleteToEnd(),
             .delete_forward => self.pane.editor.delete(),
             .cycle_tools => {
-                self.pane.transcript.cycleTools();
+                self.pane.feed.transcript.cycleTools();
                 self.pane.view.unselect();
             },
             .set_view => {
@@ -4306,7 +4421,7 @@ pub const Tui = struct {
                 self.pane.view.unselect();
             },
             .cycle_thinking => {
-                self.pane.transcript.cycleThinking();
+                self.pane.feed.transcript.cycleThinking();
                 self.pane.view.unselect();
             },
             .cycle_level => try self.cycleLevel(),
@@ -4341,7 +4456,7 @@ pub const Tui = struct {
                 const how = copyOf(self.gpa, args) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     const usage = "tui.copy_to_prompt takes { as = \"source\" } or { as = \"rendered\" }";
-                    try self.note(self.pane, .err, usage);
+                    try self.note(self.pane.feed, .err, usage);
                     return .handled;
                 };
                 const text = try self.pane.view.selectedText(how) orelse return .passed;
@@ -4364,18 +4479,18 @@ pub const Tui = struct {
                 self.key_hints_due_ms = null;
                 self.key_hints_visible = !self.key_hints_visible;
             },
-            .focus_next => _ = try self.pane.view.focusMove(&self.pane.transcript, .next),
+            .focus_next => _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .next),
             .focus_prev => {
-                _ = try self.pane.view.focusMove(&self.pane.transcript, .prev);
+                _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .prev);
                 try self.maybeLoadEarlier();
             },
             .focus_first => {
-                _ = try self.pane.view.focusMove(&self.pane.transcript, .first);
+                _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .first);
                 try self.maybeLoadEarlier();
             },
-            .focus_last => _ = try self.pane.view.focusMove(&self.pane.transcript, .last),
+            .focus_last => _ = try self.pane.view.focusMove(&self.pane.feed.transcript, .last),
             .toggle_focused => {
-                if (!self.pane.view.toggleFocused(&self.pane.transcript)) return .passed;
+                if (!self.pane.view.toggleFocused(&self.pane.feed.transcript)) return .passed;
             },
             .copy_focused => {
                 const how = copyOf(self.gpa, args) catch {
@@ -4383,16 +4498,16 @@ pub const Tui = struct {
                     return .handled;
                 };
                 const pane = self.pane;
-                const text = try pane.view.focusedText(&pane.transcript, self.width, how) orelse return .passed;
+                const text = try pane.view.focusedText(&pane.feed.transcript, self.width, how) orelse return .passed;
                 try self.quote(text);
             },
             .scroll_focused_down => {
                 const lines = scrollLines(self.gpa, args);
-                if (!self.pane.view.scrollFocused(&self.pane.transcript, lines)) return .passed;
+                if (!self.pane.view.scrollFocused(&self.pane.feed.transcript, lines)) return .passed;
             },
             .scroll_focused_up => {
                 const lines = scrollLines(self.gpa, args);
-                if (!self.pane.view.scrollFocused(&self.pane.transcript, -lines)) return .passed;
+                if (!self.pane.view.scrollFocused(&self.pane.feed.transcript, -lines)) return .passed;
             },
             .job_next => {
                 if (self.jobs.items.len == 0) return .passed;
@@ -4455,20 +4570,20 @@ pub const Tui = struct {
         try self.render(win);
         // Drawing an open call can highlight it, which can leave a notice.
         // The notice joins the transcript after the items are unlocked.
-        const generation = self.pane.transcript.generation;
-        self.pane.transcript.drainSyntaxNotice();
-        if (self.pane.transcript.generation != generation) self.dirty = true;
+        const generation = self.pane.feed.transcript.generation;
+        self.pane.feed.transcript.drainSyntaxNotice();
+        if (self.pane.feed.transcript.generation != generation) self.dirty = true;
         try self.maybeLoadEarlier();
     }
 
     fn render(self: *Tui, win: vaxis.Window) !void {
-        self.pane.queued.lockPointers();
-        defer self.pane.queued.unlockPointers();
-        self.pane.transcript.items.lockPointers();
-        defer self.pane.transcript.items.unlockPointers();
+        self.pane.feed.queued.lockPointers();
+        defer self.pane.feed.queued.unlockPointers();
+        self.pane.feed.transcript.items.lockPointers();
+        defer self.pane.feed.transcript.items.unlockPointers();
         self.dialogs.open.lockPointers();
         defer self.dialogs.open.unlockPointers();
-        self.pane.view.queued = self.pane.queued.items;
+        self.pane.view.queued = self.pane.feed.queued.items;
         self.screen.dialogs = &self.dialogs;
         const editor = if (self.showsPaste()) preview: {
             try self.paste.show(&self.pane.editor, &self.preview);
@@ -4476,7 +4591,7 @@ pub const Tui = struct {
         } else &self.pane.editor;
         try self.screen.render(win, .{
             .view = &self.pane.view,
-            .transcript = &self.pane.transcript,
+            .transcript = &self.pane.feed.transcript,
             .editor = editor,
         });
     }
@@ -4647,7 +4762,7 @@ test "a paste of more than ten lines becomes one marker that expands for the age
 
 /// Feeds terminal bytes through the vaxis parser into the TUI. A lone ESC at
 /// the end of a read emits escape; incomplete sequences wait for more input.
-fn feed(tui: *Tui, reads: []const []const u8) !void {
+fn readTerminal(tui: *Tui, reads: []const []const u8) !void {
     var parser: vaxis.Parser = .{};
     var pending: std.ArrayList(u8) = .empty;
     defer pending.deinit(testing.allocator);
@@ -4676,16 +4791,16 @@ test "a paste ends when a read splits its end marker" {
     defer harness.deinit();
     const tui = harness.tui;
 
-    try feed(tui, &.{ "\x1b[200~one\rtwo", "\x1b", "[201~", "!" });
+    try readTerminal(tui, &.{ "\x1b[200~one\rtwo", "\x1b", "[201~", "!" });
     try testing.expect(!tui.paste.active);
     try testing.expectEqualStrings("one\ntwo!", tui.pane.editor.slice());
 
-    try feed(tui, &.{ "\x1b[200~ three\x1b[20", "1~", "?" });
+    try readTerminal(tui, &.{ "\x1b[200~ three\x1b[20", "1~", "?" });
     try testing.expect(!tui.paste.active);
     try testing.expectEqualStrings("one\ntwo! three?", tui.pane.editor.slice());
 
     // vaxis can join the last byte of the marker with the input after it.
-    try feed(tui, &.{ "\x1b[200~ four", "\x1b", "[201~\u{301}" });
+    try readTerminal(tui, &.{ "\x1b[200~ four", "\x1b", "[201~\u{301}" });
     try testing.expect(!tui.paste.active);
     try testing.expectEqualStrings("one\ntwo! three? four\u{301}", tui.pane.editor.slice());
     try harness.expectSubmitted(&.{});
@@ -4697,10 +4812,10 @@ test "a lone ESC inside a paste is not text and does not end it" {
     defer harness.deinit();
     const tui = harness.tui;
 
-    try feed(tui, &.{ "\x1b[200~a", "\x1b", "[20b", "\x1b", "c" });
+    try readTerminal(tui, &.{ "\x1b[200~a", "\x1b", "[20b", "\x1b", "c" });
     try testing.expect(tui.paste.active);
     try testing.expect(tui.pane.editor.isEmpty());
-    try feed(tui, &.{"\x1b[201~"});
+    try readTerminal(tui, &.{"\x1b[201~"});
     try testing.expectEqualStrings("a[20bc", tui.pane.editor.slice());
 }
 
@@ -4717,7 +4832,7 @@ test "an open paste shows in the prompt before it ends" {
     defer screen.deinit();
 
     try tui.pane.editor.insert("say ");
-    try feed(tui, &.{ "\x1b[200~hello\tthere", "\x1b", "[201" });
+    try readTerminal(tui, &.{ "\x1b[200~hello\tthere", "\x1b", "[201" });
     try testing.expect(tui.dirty);
     try tui.draw(screen.win);
     var found = false;
@@ -4729,7 +4844,7 @@ test "an open paste shows in the prompt before it ends" {
     try testing.expect(found);
     try testing.expectEqualStrings("say ", tui.pane.editor.slice());
 
-    try feed(tui, &.{"\r\r\r\r\r\r\r\r\r\r\r"});
+    try readTerminal(tui, &.{"\r\r\r\r\r\r\r\r\r\r\r"});
     try tui.draw(screen.win);
     found = false;
     for (0..10) |row| found = found or std.mem.startsWith(
@@ -4739,7 +4854,7 @@ test "an open paste shows in the prompt before it ends" {
     );
     try testing.expect(found);
 
-    try feed(tui, &.{"\x1b[201~"});
+    try readTerminal(tui, &.{"\x1b[201~"});
     try testing.expectEqualStrings("say [paste #1 +11 lines]", tui.pane.editor.slice());
 }
 
@@ -4909,8 +5024,8 @@ const Harness = struct {
         self.answered = 0;
         self.tui = try Tui.init(testing.allocator, testing.io);
         self.tui.width = 80;
-        self.tui.pane.activity = .{ .timing = .{ .delay_ms = 0 } };
-        self.tui.pane.hints_timing = .{ .delay_ms = 0 };
+        self.tui.pane.feed.activity = .{ .timing = .{ .delay_ms = 0 } };
+        self.tui.pane.feed.hints_timing = .{ .delay_ms = 0 };
         try self.tui.attach(self.sent.sink());
         try self.respond(.{ .attach = .{ .session = .{ .model = try dupe("fake"), .cwd = try dupe("/tmp") } } });
         try self.respond(.ok);
@@ -5133,8 +5248,8 @@ test "the end of a child's subscription keeps every pane's transcript" {
     const sent = harness.sent.requests.items.len;
 
     try harness.apply(.{ .subscription_end = try dupe("s/1") });
-    try testing.expectEqual(1, root.transcript.items.items.len);
-    try testing.expectEqual(1, child.transcript.items.items.len);
+    try testing.expectEqual(1, root.feed.transcript.items.items.len);
+    try testing.expectEqual(1, child.feed.transcript.items.items.len);
     try testing.expectEqual(sent, harness.sent.requests.items.len);
 }
 
@@ -5155,10 +5270,10 @@ test "messages for two agents go to their own panes" {
 
     try harness.applyFor("s", .{ .user_message = .{ .text = try dupe("to the root"), .time = 0 } });
     try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("to the child"), .time = 0 } });
-    try testing.expectEqualStrings("to the root", root.transcript.items.items[0].user.text);
-    try testing.expectEqual(@as(usize, 1), root.transcript.items.items.len);
-    try testing.expectEqualStrings("to the child", child.transcript.items.items[0].user.text);
-    try testing.expectEqual(@as(usize, 1), child.transcript.items.items.len);
+    try testing.expectEqualStrings("to the root", root.feed.transcript.items.items[0].user.text);
+    try testing.expectEqual(@as(usize, 1), root.feed.transcript.items.items.len);
+    try testing.expectEqualStrings("to the child", child.feed.transcript.items.items[0].user.text);
+    try testing.expectEqual(@as(usize, 1), child.feed.transcript.items.items.len);
 }
 
 test "a prompt from a child agent's pane is submitted to that agent" {
@@ -5274,7 +5389,7 @@ test "an open dialog takes keys, replies to the core and closes itself" {
 
     // A key that the dialog has no use for still reaches the bindings.
     try testing.expect(try tui.handle(ctrl('o')));
-    try testing.expectEqual(.collapsed, tui.pane.transcript.tools);
+    try testing.expectEqual(.collapsed, tui.pane.feed.transcript.tools);
 
     var screen: Fixture = undefined;
     try screen.init(16, 40);
@@ -5313,7 +5428,7 @@ test "an open dialog takes a paste, clicks and prompt keys without changing the 
     try appendTool(tui);
 
     try harness.apply(try dialogOpen(.{ .id = 5, .questions = textQuestion("x") }));
-    try feed(tui, &.{"\x1b[200~one\rtwo\x1b[201~"});
+    try readTerminal(tui, &.{"\x1b[200~one\rtwo\x1b[201~"});
     try testing.expectEqualStrings("xone", tui.dialogs.open.items[0].asked[0].texts[0].slice());
     try testing.expectEqualStrings("draft", tui.pane.editor.slice());
 
@@ -5328,7 +5443,7 @@ test "an open dialog takes a paste, clicks and prompt keys without changing the 
     try testing.expect(
         try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .press } }),
     );
-    try testing.expect(!tui.pane.transcript.items.items[0].tool.open);
+    try testing.expect(!tui.pane.feed.transcript.items.items[0].tool.open);
     const scroll = tui.pane.view.bars.scroll_view.scroll;
     for ([_]vaxis.Mouse.Button{ .wheel_up, .wheel_down }) |button| {
         try testing.expect(
@@ -5360,10 +5475,10 @@ test "open modal dialogs block global bindings except allowlisted TUI actions" {
     try testing.expect(try tui.handle(ctrl('q')));
 
     // Allowlisted view inspection and suspend actions still work.
-    try testing.expect(!tui.pane.transcript.items.items[0].tool.open);
+    try testing.expect(!tui.pane.feed.transcript.items.items[0].tool.open);
     try testing.expect(try tui.handle(ctrl('o')));
     try testing.expect(try tui.handle(ctrl('o')));
-    try testing.expect(tui.pane.transcript.items.items[0].tool.open);
+    try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
     try testing.expectEqual(KeyResult.@"suspend", try tui.pressKey(.{ .codepoint = 'z', .mods = .{ .ctrl = true } }));
 }
 
@@ -5374,17 +5489,17 @@ test "a paste goes only to the dialog that had the focus when it started" {
     const tui = harness.tui;
     try tui.pane.editor.insert("draft");
 
-    try feed(tui, &.{"\x1b[200~one"});
+    try readTerminal(tui, &.{"\x1b[200~one"});
     try harness.apply(try dialogOpen(.{ .id = 5, .questions = textQuestion("") }));
-    try feed(tui, &.{"\x1b[201~"});
+    try readTerminal(tui, &.{"\x1b[201~"});
     try testing.expectEqualStrings("", tui.dialogs.open.items[0].asked[0].texts[0].slice());
     try testing.expectEqualStrings("draft", tui.pane.editor.slice());
 
     tui.dirty = false;
-    try feed(tui, &.{"\x1b[200~two"});
+    try readTerminal(tui, &.{"\x1b[200~two"});
     try testing.expect(!tui.dirty);
     try harness.apply(.{ .dialog_close = 5 });
-    try feed(tui, &.{"\x1b[201~"});
+    try readTerminal(tui, &.{"\x1b[201~"});
     try testing.expect(tui.dirty);
     try testing.expectEqualStrings("draft", tui.pane.editor.slice());
 
@@ -5392,7 +5507,7 @@ test "a paste goes only to the dialog that had the focus when it started" {
         .id = 6,
         .questions = &.{.{ .options = &.{ .{ .label = "a" }, .{ .label = "b" } }, .selected = &.{1} }},
     }));
-    try feed(tui, &.{"\x1b[200~\rb\x1b[201~"});
+    try readTerminal(tui, &.{"\x1b[200~\rb\x1b[201~"});
     const list = tui.dialogs.open.items[0].asked[0];
     try testing.expectEqual(@as(u32, 1), list.selected);
     try testing.expectEqualStrings("", list.filter.slice());
@@ -5512,7 +5627,7 @@ test "Open agent lists the agents and opens a pane on the chosen one" {
     try typeFilter(tui, "diff");
     try harness.key(vaxis.Key.enter);
     try testing.expect(tui.dialogs.isEmpty());
-    try testing.expectEqualStrings("a/b", tui.agentOf(tui.pane));
+    try testing.expectEqualStrings("a/b", tui.agentOf(tui.pane.feed));
     try testing.expectEqualStrings("a/b", lastMethod(&harness).replay.agent);
 
     const sent = harness.sent.requests.items.len;
@@ -5521,9 +5636,44 @@ test "Open agent lists the agents and opens a pane on the chosen one" {
     try harness.key(vaxis.Key.enter);
     try typeFilter(tui, "main");
     try harness.key(vaxis.Key.enter);
-    try testing.expectEqual(root, tui.pane);
-    try testing.expectEqual(2, tui.panes.items.len);
+    try testing.expect(tui.pane != root);
+    try testing.expectEqual(root.feed, tui.pane.feed);
+    try testing.expectEqual(3, tui.panes.items.len);
     try testing.expectEqual(sent, harness.sent.requests.items.len);
+}
+
+test "two panes on one agent show the same messages and keep their own draft and scroll" {
+    var harness: Harness = undefined;
+    try harness.init();
+    defer harness.deinit();
+    const tui = harness.tui;
+    try harness.apply(.{ .session = .{ .id = try dupe("s"), .cwd = try dupe("/tmp") } });
+    try tui.openPane("s/1");
+    const first = tui.pane;
+    const sent = harness.sent.requests.items.len;
+    try tui.openPane("s/1");
+    const second = tui.pane;
+    try testing.expectEqual(sent, harness.sent.requests.items.len);
+
+    try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("both"), .time = 0 } });
+    try testing.expectEqual(first.feed, second.feed);
+    try testing.expectEqualStrings("both", second.feed.transcript.items.items[0].user.text);
+
+    try second.editor.insert("draft");
+    second.view.scrollUp(3);
+    try testing.expectEqualStrings("", first.editor.slice());
+    try testing.expect(first.view.follow);
+    try testing.expect(!second.view.follow);
+
+    try testing.expect(try tui.handle(palette_key));
+    try typeFilter(tui, "close pane");
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqual(sent, harness.sent.requests.items.len);
+    try testing.expectEqual(first, tui.pane);
+    try testing.expect(try tui.handle(palette_key));
+    try typeFilter(tui, "close pane");
+    try harness.key(vaxis.Key.enter);
+    try testing.expectEqualStrings("s/1", lastMethod(&harness).unsubscribe);
 }
 
 test "Close pane unsubscribes from its agent and the last pane stays open" {
@@ -5549,7 +5699,7 @@ test "Close pane unsubscribes from its agent and the last pane stays open" {
     try testing.expectEqual(1, tui.panes.items.len);
 
     try harness.applyFor("s/1", .{ .user_message = .{ .text = try dupe("late"), .time = 0 } });
-    try testing.expectEqual(0, root.transcript.items.items.len);
+    try testing.expectEqual(0, root.feed.transcript.items.items.len);
 }
 
 test "command palette filters and runs TUI, compact, thinking and extension actions" {
@@ -5713,7 +5863,7 @@ test "resume session picker shows live status, rejects older-core locks, and swi
     // Selecting the older-core session shows an error notice and does not switch.
     try harness.key(vaxis.Key.down);
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
-    const notices = tui.pane.transcript.items.items;
+    const notices = tui.pane.feed.transcript.items.items;
     try testing.expect(std.mem.find(u8, notices[notices.len - 1].notice.text, "older jig") != null);
 
     // Re-open picker and toggle alt+a to all directories.
@@ -5747,7 +5897,7 @@ test "a core dialog stays open when the core is busy so the user can retry" {
     tui.core = refusing;
     try harness.key(vaxis.Key.enter);
     try testing.expect(!tui.dialogs.isEmpty());
-    const notices = tui.pane.transcript.items.items;
+    const notices = tui.pane.feed.transcript.items.items;
     try testing.expectEqualStrings(Tui.busy, notices[notices.len - 1].notice.text);
 
     tui.core = harness.sent.sink();
@@ -5812,7 +5962,7 @@ test "an activity shows and hides at once" {
     var harness: Harness = undefined;
     try harness.init();
     defer harness.deinit();
-    harness.tui.pane.activity = .{};
+    harness.tui.pane.feed.activity = .{};
 
     try harness.apply(.{ .status = .{ .run = test_run, .activity = .{ .text = try dupe("Reading") } } });
     try testing.expectEqualStrings("Reading", harness.tui.programStatus().msg.?);
@@ -5844,7 +5994,7 @@ test "action hints change once the new hints last their delay" {
     try harness.init();
     defer harness.deinit();
     try harness.tui.timers.start(&harness.tui.loop.queue);
-    harness.tui.pane.hints_timing = .{ .delay_ms = 20 };
+    harness.tui.pane.feed.hints_timing = .{ .delay_ms = 20 };
 
     try harness.allow(&.{"interrupt"});
     try expectHints(&harness, &.{"interrupt"});
@@ -5862,7 +6012,7 @@ test "action hints change once the new hints last their delay" {
 fn expectHints(harness: *Harness, names: []const []const u8) !void {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
-    const status = try harness.tui.paneStatus(arena_state.allocator(), harness.tui.pane);
+    const status = try harness.tui.feedStatus(arena_state.allocator(), harness.tui.pane.feed);
     try testing.expectEqual(names.len, status.actions.len);
     for (names, status.actions) |name, hint| try testing.expectEqualStrings(name, hint.name);
 }
@@ -5986,7 +6136,7 @@ test "a running call in a closed group schedules a redraw at the 200 ms reveal d
     try harness.applyUntilTick();
     try testing.expect(harness.tui.ctx.redraw);
     const after = std.Io.Clock.real.now(testing.io).toMilliseconds();
-    try testing.expectEqual(@as(?i64, null), harness.tui.pane.transcript.nextGroupRevealAt(after));
+    try testing.expectEqual(@as(?i64, null), harness.tui.pane.feed.transcript.nextGroupRevealAt(after));
 }
 
 test "ctrl+t and ctrl+p cycle reasoning level and model with wraparound" {
@@ -6044,7 +6194,7 @@ test "a selection for another agent changes nothing" {
 
     try harness.apply(.{ .selection = .{ .agent = try dupe("call-1"), .model = try dupe("kimi"), .level = .high } });
     try testing.expectEqualStrings("fake", tui.session.?.model);
-    try testing.expectEqual(0, tui.pane.transcript.items.items.len);
+    try testing.expectEqual(0, tui.pane.feed.transcript.items.items.len);
 }
 
 test "a new selection shows as a notice" {
@@ -6058,14 +6208,14 @@ test "a new selection shows as a notice" {
     try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("kimi"), .level = .high } });
     try testing.expectEqualStrings("kimi", tui.session.?.model);
     try testing.expectEqual(protocol.Level.high, tui.session.?.level.?);
-    const first = tui.pane.transcript.items.items[0].notice;
+    const first = tui.pane.feed.transcript.items.items[0].notice;
     try testing.expectEqual(protocol.Notice.Kind.info, first.kind);
     try testing.expectEqualStrings("kimi • high", first.text);
 
     try harness.apply(.{ .selection = .{ .agent = try dupe(""), .model = try dupe("plain"), .level = null } });
     try testing.expectEqualStrings("plain", tui.session.?.model);
     try testing.expectEqual(null, tui.session.?.level);
-    try testing.expectEqualStrings("plain", tui.pane.transcript.items.items[1].notice.text);
+    try testing.expectEqualStrings("plain", tui.pane.feed.transcript.items.items[1].notice.text);
 }
 
 test "default chrome shows only activity and spinner, and options expand session templates" {
@@ -6077,7 +6227,7 @@ test "default chrome shows only activity and spinner, and options expand session
     harness.answered = 0;
     harness.tui = try Tui.init(testing.allocator, testing.io);
     defer harness.deinit();
-    harness.tui.pane.activity = .{ .timing = .{ .delay_ms = 0 } };
+    harness.tui.pane.feed.activity = .{ .timing = .{ .delay_ms = 0 } };
     harness.tui.home = "/home/u";
     try harness.tui.attach(harness.sent.sink());
     const choices = try testing.allocator.alloc(protocol.Session.Choice, 1);
@@ -6157,20 +6307,20 @@ test "shift tab cycles the thinking display, which starts at the thinking option
     const tui = harness.tui;
     const shift_tab: Event = .{ .key_press = .{ .codepoint = vaxis.Key.tab, .mods = .{ .shift = true } } };
 
-    try testing.expectEqual(.hidden, tui.pane.transcript.thinking);
+    try testing.expectEqual(.hidden, tui.pane.feed.transcript.thinking);
     try testing.expect(try tui.handle(shift_tab));
-    try testing.expectEqual(.collapsed, tui.pane.transcript.thinking);
+    try testing.expectEqual(.collapsed, tui.pane.feed.transcript.thinking);
     try testing.expect(try tui.handle(shift_tab));
-    try testing.expectEqual(.expanded, tui.pane.transcript.thinking);
+    try testing.expectEqual(.expanded, tui.pane.feed.transcript.thinking);
     try testing.expect(try tui.handle(shift_tab));
-    try testing.expectEqual(.hidden, tui.pane.transcript.thinking);
+    try testing.expectEqual(.hidden, tui.pane.feed.transcript.thinking);
     try testing.expect(tui.pane.editor.isEmpty());
 
     try harness.setOptions("{\"thinking\":\"collapsed\"}");
-    try testing.expectEqual(.collapsed, tui.pane.transcript.thinking);
+    try testing.expectEqual(.collapsed, tui.pane.feed.transcript.thinking);
     try testing.expect(try tui.handle(shift_tab));
     try harness.setOptions("{\"thinking\":\"collapsed\",\"open_call_rows\":4}");
-    try testing.expectEqual(.expanded, tui.pane.transcript.thinking);
+    try testing.expectEqual(.expanded, tui.pane.feed.transcript.thinking);
 }
 
 test "ctrl o cycles the tools display, which starts at the tools option" {
@@ -6179,16 +6329,16 @@ test "ctrl o cycles the tools display, which starts at the tools option" {
     defer harness.deinit();
     const tui = harness.tui;
 
-    try testing.expectEqual(.coalesced, tui.pane.transcript.tools);
+    try testing.expectEqual(.coalesced, tui.pane.feed.transcript.tools);
     try testing.expect(try tui.handle(ctrl('o')));
-    try testing.expectEqual(.collapsed, tui.pane.transcript.tools);
+    try testing.expectEqual(.collapsed, tui.pane.feed.transcript.tools);
     try testing.expect(try tui.handle(ctrl('o')));
-    try testing.expectEqual(.expanded, tui.pane.transcript.tools);
+    try testing.expectEqual(.expanded, tui.pane.feed.transcript.tools);
     try testing.expect(try tui.handle(ctrl('o')));
-    try testing.expectEqual(.coalesced, tui.pane.transcript.tools);
+    try testing.expectEqual(.coalesced, tui.pane.feed.transcript.tools);
 
     try harness.setOptions("{\"tools\":\"expanded\"}");
-    try testing.expectEqual(.expanded, tui.pane.transcript.tools);
+    try testing.expectEqual(.expanded, tui.pane.feed.transcript.tools);
 }
 
 test "toggle_timestamps flips the timestamps, which start at the timestamps option" {
@@ -6235,20 +6385,20 @@ test "set_view sets the thinking and tools display, also while a dialog is open"
     });
 
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f1 } }));
-    try testing.expectEqual(.expanded, tui.pane.transcript.tools);
-    try testing.expectEqual(.hidden, tui.pane.transcript.thinking);
+    try testing.expectEqual(.expanded, tui.pane.feed.transcript.tools);
+    try testing.expectEqual(.hidden, tui.pane.feed.transcript.thinking);
 
     try harness.apply(try dialogOpen(.{ .id = 5, .questions = &.{.{
         .header = "Pick",
         .options = &.{ .{ .label = "one" }, .{ .label = "two" } },
     }} }));
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f2 } }));
-    try testing.expectEqual(.collapsed, tui.pane.transcript.tools);
-    try testing.expectEqual(.collapsed, tui.pane.transcript.thinking);
+    try testing.expectEqual(.collapsed, tui.pane.feed.transcript.tools);
+    try testing.expectEqual(.collapsed, tui.pane.feed.transcript.thinking);
 
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f3 } }));
-    try testing.expectEqual(.collapsed, tui.pane.transcript.tools);
-    const items = tui.pane.transcript.items.items;
+    try testing.expectEqual(.collapsed, tui.pane.feed.transcript.tools);
+    const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqualStrings("unknown tools display \"open\"", items[items.len - 1].notice.text);
 }
 
@@ -6270,15 +6420,15 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     try tui.pane.editor.insert("second");
     try harness.key(vaxis.Key.enter);
     try harness.respond(.ok);
-    try testing.expectEqual(@as(usize, 0), tui.pane.queued.items.len);
+    try testing.expectEqual(@as(usize, 0), tui.pane.feed.queued.items.len);
     try harness.apply(.{ .queued_prompt = try dupe("second") });
 
     try harness.expectSubmitted(&.{ "first", "second" });
     try testing.expect(tui.pane.editor.isEmpty());
-    try testing.expectEqual(@as(usize, 1), tui.pane.queued.items.len);
-    try testing.expectEqualStrings("second", tui.pane.queued.items[0]);
-    try testing.expectEqualStrings("first", tui.pane.transcript.items.items[0].user.text);
-    try testing.expectEqual(@as(usize, 2), tui.pane.transcript.items.items.len);
+    try testing.expectEqual(@as(usize, 1), tui.pane.feed.queued.items.len);
+    try testing.expectEqualStrings("second", tui.pane.feed.queued.items[0]);
+    try testing.expectEqualStrings("first", tui.pane.feed.transcript.items.items[0].user.text);
+    try testing.expectEqual(@as(usize, 2), tui.pane.feed.transcript.items.items.len);
 
     var screen: Fixture = undefined;
     try screen.init(10, 40);
@@ -6299,8 +6449,8 @@ test "a prompt submitted during a run waits below the transcript and then runs" 
     try harness.apply(.{ .prompt_start = .{ .text = try dupe("second"), .time = 0 } });
     try harness.apply(.{ .text_delta = try dupe("two") });
     try harness.endRun();
-    try testing.expectEqual(@as(usize, 0), tui.pane.queued.items.len);
-    try testing.expectEqualStrings("second", tui.pane.transcript.items.items[2].user.text);
+    try testing.expectEqual(@as(usize, 0), tui.pane.feed.queued.items.len);
+    try testing.expectEqualStrings("second", tui.pane.feed.transcript.items.items[2].user.text);
 }
 
 test "a prompt that the core has no room or no model for goes back to the editor with a notice" {
@@ -6313,7 +6463,7 @@ test "a prompt that the core has no room or no model for goes back to the editor
     try tui.pane.editor.insert("go");
     try harness.key(vaxis.Key.enter);
     try testing.expectEqualStrings("go", tui.pane.editor.slice());
-    try testing.expectEqualStrings("the agent is busy; try again", tui.pane.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings("the agent is busy; try again", tui.pane.feed.transcript.items.items[0].notice.text);
 
     tui.core = harness.sent.sink();
     try harness.key(vaxis.Key.enter);
@@ -6323,16 +6473,16 @@ test "a prompt that the core has no room or no model for goes back to the editor
     try testing.expectEqualStrings("go\n\ndraft", tui.pane.editor.slice());
     try testing.expectEqualStrings(
         "too many queued prompts; try again later",
-        tui.pane.transcript.items.items[1].notice.text,
+        tui.pane.feed.transcript.items.items[1].notice.text,
     );
-    try testing.expectEqual(@as(usize, 0), tui.pane.queued.items.len);
+    try testing.expectEqual(@as(usize, 0), tui.pane.feed.queued.items.len);
 
     tui.pane.editor.clear();
     try tui.pane.editor.insert("again");
     try harness.key(vaxis.Key.enter);
     try harness.respond(.{ .err = .no_model });
     try testing.expectEqualStrings("again", tui.pane.editor.slice());
-    try testing.expectEqualStrings("no model can be used yet", tui.pane.transcript.items.items[2].notice.text);
+    try testing.expectEqualStrings("no model can be used yet", tui.pane.feed.transcript.items.items[2].notice.text);
 }
 
 test "an interrupt puts the returned prompts before the draft in the editor" {
@@ -6355,11 +6505,11 @@ test "an interrupt puts the returned prompts before the draft in the editor" {
     try harness.apply(.{ .prompts_returned = .{ .count = 3, .text = try dupe("second\n\nthird") } });
 
     try testing.expectEqualStrings("second\n\nthird\n\ndraft", tui.pane.editor.slice());
-    try testing.expectEqual(@as(usize, 0), tui.pane.queued.items.len);
+    try testing.expectEqual(@as(usize, 0), tui.pane.feed.queued.items.len);
 
     tui.core = refusing;
     try harness.key(vaxis.Key.escape);
-    try testing.expectEqualStrings("the agent is busy; try again", tui.pane.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings("the agent is busy; try again", tui.pane.feed.transcript.items.items[0].notice.text);
 }
 
 test "the footer option takes the place of the footer of the TUI, and unknown options are ignored" {
@@ -6445,8 +6595,8 @@ test "full inbox refuses interrupt while preserving prompt and detach slot" {
     try testing.expectEqualStrings("last", tui.pane.editor.slice());
     try testing.expectEqual(protocol.inbox_capacity - 1, harness.sent.count(.submit));
     try testing.expectEqual(0, harness.sent.count(.run_action));
-    try testing.expectEqualStrings("the agent is busy; try again", tui.pane.transcript.items.items[0].notice.text);
-    try testing.expectEqualStrings("the agent is busy; try again", tui.pane.transcript.items.items[1].notice.text);
+    try testing.expectEqualStrings("the agent is busy; try again", tui.pane.feed.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings("the agent is busy; try again", tui.pane.feed.transcript.items.items[1].notice.text);
 
     try tui.loop.queue.push(.{ .core = .{ .message = .{
         .response = .{ .id = tui.next_id, .outcome = .{ .result = .detach } },
@@ -6474,7 +6624,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try testing.expectEqual(Tui.Outcome.core_ended, tui.outcome);
     try testing.expectEqualStrings("one\n\ntwo\n\ndraft", tui.pane.editor.slice());
     try testing.expect(!tui.pane.view.working);
-    const notice = tui.pane.transcript.items.items[tui.pane.transcript.items.items.len - 1].notice;
+    const notice = tui.pane.feed.transcript.items.items[tui.pane.feed.transcript.items.items.len - 1].notice;
     try testing.expectEqual(.err, notice.kind);
     try testing.expectEqualStrings("the core stopped: warning: low\nerror: boom", notice.text);
 
@@ -6502,7 +6652,7 @@ test "core exit shows stderr notice, restores queued prompts and stops spinner" 
     try harness.apply(.{ .replay_start = .{} });
     try harness.apply(.{ .user_message = .{ .text = try dupe("earlier"), .time = 0 } });
     try harness.apply(.{ .replay_end = .{} });
-    const items = tui.pane.transcript.items.items;
+    const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(3, items.len);
     try testing.expectEqualStrings("earlier", items[0].user.text);
     try testing.expectEqualStrings("the core stopped: warning: low\nerror: boom", items[1].notice.text);
@@ -6528,7 +6678,7 @@ test "a core that ends without output is reported without a colon" {
 
     try testing.expect(!try harness.tui.handle(.{ .core_ended = try dupe(" \n") }));
 
-    try testing.expectEqualStrings("the core stopped", harness.tui.pane.transcript.items.items[0].notice.text);
+    try testing.expectEqualStrings("the core stopped", harness.tui.pane.feed.transcript.items.items[0].notice.text);
 }
 
 test "a core that ends before it answers the attach has failed" {
@@ -6680,7 +6830,7 @@ test "TUI attaches with default options and renders with core-returned options" 
         },
     );
     try testing.expectEqualStrings("\u{2503}", tui.pane.view.look.user.glyph);
-    const items = tui.pane.transcript.items.items;
+    const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqualStrings(
         "the TUI's options: cursor.style must be \"block\", \"beam\" or \"underline\"",
         items[items.len - 1].notice.text,
@@ -6692,7 +6842,7 @@ test "refused restart reports reason without exiting TUI" {
     try harness.init();
     defer harness.deinit();
     const tui = harness.tui;
-    const items = &tui.pane.transcript.items;
+    const items = &tui.pane.feed.transcript.items;
 
     try testing.expect(try tui.handle(restart_key));
     try tui.pane.editor.insert("later");
@@ -6730,11 +6880,11 @@ test "a replay takes the place of the queue" {
     try harness.apply(.{ .queued_prompt = try dupe("old") });
 
     try harness.apply(.{ .replay_start = .{} });
-    try testing.expectEqual(0, tui.pane.queued.items.len);
+    try testing.expectEqual(0, tui.pane.feed.queued.items.len);
     try harness.apply(.{ .queued_prompt = try dupe("next") });
     try harness.apply(.{ .replay_end = .{} });
-    try testing.expectEqual(1, tui.pane.queued.items.len);
-    try testing.expectEqualStrings("next", tui.pane.queued.items[0]);
+    try testing.expectEqual(1, tui.pane.feed.queued.items.len);
+    try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0]);
 }
 
 test "replay_start replaces pre-replay transcript items without dropping notices" {
@@ -6750,7 +6900,7 @@ test "replay_start replaces pre-replay transcript items without dropping notices
     try harness.apply(.{ .text_delta = try dupe("live before replay") });
     try harness.apply(.{ .replay_end = .{} });
 
-    const items = tui.pane.transcript.items.items;
+    const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(@as(usize, 2), items.len);
     try testing.expectEqualStrings("startup warning", items[0].notice.text);
     try testing.expectEqualStrings("live before replay", items[1].assistant.text.items);
@@ -6779,7 +6929,7 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
         try harness.apply(.{ .user_message = .{ .text = msg, .time = @intCast(100 + i) } });
     }
     try harness.apply(.{ .replay_end = .{ .cursor = 42 } });
-    try testing.expectEqual(@as(usize, 25), tui.pane.transcript.items.items.len);
+    try testing.expectEqual(@as(usize, 25), tui.pane.feed.transcript.items.items.len);
     try testing.expect(tui.pane.view.follow);
 
     // Scroll near the top with a focused item; TUI requests the earlier page once.
@@ -6804,7 +6954,7 @@ test "subscribe requests a paginated replay and scrolling near the top loads ear
     try harness.apply(.{ .text_delta = try dupe("old reply") });
     try harness.apply(.{ .replay_end = .{ .cursor = null } });
 
-    const items = tui.pane.transcript.items.items;
+    const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(@as(usize, 28), items.len);
     try testing.expectEqualStrings("old 0", items[0].user.text);
     try testing.expectEqualStrings("old 1", items[1].user.text);
@@ -6833,11 +6983,11 @@ test "prepend replay preserves queued prompts and live transcript items" {
     try harness.apply(.{ .user_message = .{ .text = try dupe("earlier"), .time = 10 } });
     try harness.apply(.{ .replay_end = .{ .cursor = 7 } });
 
-    try testing.expectEqual(@as(usize, 1), tui.pane.queued.items.len);
-    try testing.expectEqualStrings("waiting", tui.pane.queued.items[0]);
-    try testing.expectEqual(@as(usize, 2), tui.pane.transcript.items.items.len);
-    try testing.expectEqualStrings("earlier", tui.pane.transcript.items.items[0].user.text);
-    try testing.expectEqualStrings("current", tui.pane.transcript.items.items[1].user.text);
+    try testing.expectEqual(@as(usize, 1), tui.pane.feed.queued.items.len);
+    try testing.expectEqualStrings("waiting", tui.pane.feed.queued.items[0]);
+    try testing.expectEqual(@as(usize, 2), tui.pane.feed.transcript.items.items.len);
+    try testing.expectEqualStrings("earlier", tui.pane.feed.transcript.items.items[0].user.text);
+    try testing.expectEqualStrings("current", tui.pane.feed.transcript.items.items[1].user.text);
 }
 
 test "core ending during a prepend replay frees staged items cleanly" {
@@ -6903,7 +7053,7 @@ test "a resync replay takes the place of the transcript and shows each prompt" {
 
     try harness.apply(.resync);
     try harness.apply(.{ .replay_start = .{} });
-    try testing.expectEqual(0, tui.pane.transcript.items.items.len);
+    try testing.expectEqual(0, tui.pane.feed.transcript.items.items.len);
     try harness.apply(.{ .user_message = .{ .text = try dupe("go"), .time = 10 } });
     try harness.apply(.{ .text_delta = try dupe("done") });
     try harness.apply(.{ .user_message = .{ .text = try dupe("more"), .time = 20 } });
@@ -6913,7 +7063,7 @@ test "a resync replay takes the place of the transcript and shows each prompt" {
     try harness.apply(.{ .replay_end = .{} });
     try testing.expect(tui.needsFrame());
 
-    const items = tui.pane.transcript.items.items;
+    const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(3, items.len);
     try testing.expectEqualStrings("go", items[0].user.text);
     try testing.expectEqualStrings("done", items[1].assistant.text.items);
@@ -6976,12 +7126,12 @@ test "a replay brings back the prompts that wait and the run that goes on" {
     try harness.startRun();
     try harness.apply(.{ .replay_end = .{} });
 
-    try testing.expectEqual(1, tui.pane.queued.items.len);
-    try testing.expectEqualStrings("next", tui.pane.queued.items[0]);
+    try testing.expectEqual(1, tui.pane.feed.queued.items.len);
+    try testing.expectEqualStrings("next", tui.pane.feed.queued.items[0]);
     try testing.expect(tui.pane.view.working);
     try testing.expectEqualStrings("draft", tui.pane.editor.slice());
     try harness.apply(.{ .prompt_start = .{ .text = try dupe("next"), .time = 0 } });
-    const items = tui.pane.transcript.items.items;
+    const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(3, items.len);
     try testing.expectEqualStrings("next", items[2].user.text);
 }
@@ -7003,7 +7153,7 @@ test "responses match requests by id out of order and ignore unknown ids" {
     try harness.apply(.{ .response = .{ .id = requests[3].id, .outcome = .{ .result = .submit } } });
 
     try testing.expectEqualStrings("b", tui.pane.editor.slice());
-    try testing.expectEqual(0, tui.pane.queued.items.len);
+    try testing.expectEqual(0, tui.pane.feed.queued.items.len);
     try testing.expectEqual(0, tui.pending.items.len);
 }
 
@@ -7037,7 +7187,7 @@ test "a detach closes dialogs and the next attach clears the transcript" {
     try tui.attach(harness.sent.sink());
 
     try testing.expectEqual(2, harness.sent.count(.attach));
-    try testing.expectEqual(0, tui.pane.transcript.items.items.len);
+    try testing.expectEqual(0, tui.pane.feed.transcript.items.items.len);
 }
 
 test "detach frees the core messages that arrive before its response" {
@@ -7054,7 +7204,7 @@ test "detach frees the core messages that arrive before its response" {
     tui.detach();
 
     try testing.expectEqual(1, harness.sent.count(.detach));
-    try testing.expectEqual(@as(usize, 0), tui.pane.transcript.items.items.len);
+    try testing.expectEqual(@as(usize, 0), tui.pane.feed.transcript.items.items.len);
     const left = try tui.loop.queue.pop();
     try testing.expectEqualStrings("after", left.core.message.text_delta);
     left.core.deinit(testing.allocator);
@@ -7092,7 +7242,7 @@ test "returned prompts replace a draft that is only whitespace" {
 }
 
 fn appendTool(tui: *Tui) !void {
-    try tui.pane.transcript.items.append(testing.allocator, .{ .tool = .{
+    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
         .state = .ok,
         .name = try testing.allocator.dupe(u8, "bash"),
@@ -7312,12 +7462,12 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
     buf.clearRetainingCapacity();
 
     // Default "$title" falls back to cwd basename when title is unset.
-    try tui.writeWindowTitle(arena, &buf.writer, try tui.paneStatus(arena, tui.pane));
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.feedStatus(arena, tui.pane.feed));
     try testing.expectEqualStrings("\x1b]2;tmp\x1b\\", buf.written());
     buf.clearRetainingCapacity();
 
     // Unchanged title writes nothing.
-    try tui.writeWindowTitle(arena, &buf.writer, try tui.paneStatus(arena, tui.pane));
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.feedStatus(arena, tui.pane.feed));
     try testing.expectEqualStrings("", buf.written());
 
     // Setting root title updates OSC 2 and strips control characters.
@@ -7329,7 +7479,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
         .title = try testing.allocator.dupe(u8, "Fix\x1b]2;bad\x07 titles"),
         .cwd = try dupe("/work"),
     } });
-    try tui.writeWindowTitle(arena, &buf.writer, try tui.paneStatus(arena, tui.pane));
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.feedStatus(arena, tui.pane.feed));
     try testing.expectEqualStrings("\x1b]2;Fix]2;bad titles\x1b\\", buf.written());
     buf.clearRetainingCapacity();
 
@@ -7343,7 +7493,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
         .title = try testing.allocator.dupe(u8, "Ignored"),
         .cwd = try dupe("/work"),
     } });
-    try tui.writeWindowTitle(arena, &buf.writer, try tui.paneStatus(arena, tui.pane));
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.feedStatus(arena, tui.pane.feed));
     try testing.expectEqualStrings("", buf.written());
 
     // Pop restores the saved title and clears cached title so resume writes again.
@@ -7352,7 +7502,7 @@ test "window title pushes, writes deduplicated OSC 2, respects empty option, and
     buf.clearRetainingCapacity();
     tui.options.window_title = "$title";
     try tui.writePushTitle(&buf.writer);
-    try tui.writeWindowTitle(arena, &buf.writer, try tui.paneStatus(arena, tui.pane));
+    try tui.writeWindowTitle(arena, &buf.writer, try tui.feedStatus(arena, tui.pane.feed));
     try testing.expectEqualStrings("\x1b[22;2t\x1b]2;Ignored\x1b\\", buf.written());
 }
 
@@ -7376,7 +7526,7 @@ test "clicking tool call header toggles it while clicks or drags in output do no
 
     try click(tui, 0, 2);
     try testing.expect(tui.dirty);
-    try testing.expect(tui.pane.transcript.items.items[0].tool.open);
+    try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
     try tui.draw(screen.win);
 
     try testing.expect(
@@ -7388,7 +7538,7 @@ test "clicking tool call header toggles it while clicks or drags in output do no
     try testing.expect(
         try tui.handle(.{ .mouse = .{ .col = 6, .row = 1, .button = .left, .mods = .{}, .type = .release } }),
     );
-    try testing.expect(tui.pane.transcript.items.items[0].tool.open);
+    try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
     try testing.expect(tui.pane.view.selection != null);
     try tui.draw(screen.win);
 
@@ -7397,11 +7547,11 @@ test "clicking tool call header toggles it while clicks or drags in output do no
     try testing.expect(tui.pane.view.selection == null);
     try tui.draw(screen.win);
     try click(tui, 1, 5);
-    try testing.expect(tui.pane.transcript.items.items[0].tool.open);
+    try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
     try tui.draw(screen.win);
 
     try click(tui, 0, 2);
-    try testing.expect(!tui.pane.transcript.items.items[0].tool.open);
+    try testing.expect(!tui.pane.feed.transcript.items.items[0].tool.open);
 }
 
 fn modClick(tui: *Tui, row: i16, col: i16, mods: vaxis.Mouse.Modifiers) !void {
@@ -7417,19 +7567,19 @@ test "a click with ctrl or alt held opens or closes a tool call from any of its 
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
     try appendTool(tui);
-    tui.pane.transcript.items.items[0].tool.open = true;
+    tui.pane.feed.transcript.items.items[0].tool.open = true;
     var screen: Fixture = undefined;
     try screen.init(12, 40);
     defer screen.deinit();
     try tui.draw(screen.win);
 
     try modClick(tui, 1, 4, .{ .ctrl = true });
-    try testing.expect(!tui.pane.transcript.items.items[0].tool.open);
+    try testing.expect(!tui.pane.feed.transcript.items.items[0].tool.open);
     try testing.expect(tui.pane.view.selection == null);
     try tui.draw(screen.win);
 
     try modClick(tui, 0, 4, .{ .alt = true });
-    try testing.expect(tui.pane.transcript.items.items[0].tool.open);
+    try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
 }
 
 test "a drag with ctrl held gives each tool call it moves over the state that the first one took" {
@@ -7438,8 +7588,8 @@ test "a drag with ctrl held gives each tool call it moves over the state that th
     try appendCall(tui, "a", "read", "a.zig");
     try appendCall(tui, "b", "read", "b.zig");
     try appendCall(tui, "c", "read", "c.zig");
-    const items = tui.pane.transcript.items.items;
-    tui.pane.transcript.toggleGroup(0);
+    const items = tui.pane.feed.transcript.items.items;
+    tui.pane.feed.transcript.toggleGroup(0);
     items[1].tool.open = true;
     var screen: Fixture = undefined;
     try screen.init(12, 40);
@@ -7472,7 +7622,7 @@ test "a drag with ctrl held gives each tool call it moves over the state that th
 }
 
 fn appendCall(tui: *Tui, id: []const u8, name: []const u8, call: []const u8) !void {
-    try tui.pane.transcript.items.append(testing.allocator, .{ .tool = .{
+    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, id),
         .state = .ok,
         .name = try testing.allocator.dupe(u8, name),
@@ -7485,7 +7635,7 @@ test "wheel scrolling and key input preserve selection" {
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
     try appendTool(tui);
-    tui.pane.transcript.items.items[0].tool.open = true;
+    tui.pane.feed.transcript.items.items[0].tool.open = true;
     var screen: Fixture = undefined;
     try screen.init(12, 40);
     defer screen.deinit();
@@ -7512,7 +7662,7 @@ test "the selection stays on its items when a nested call comes in before them" 
     defer harness.deinit();
     const tui = harness.tui;
     try appendTool(tui);
-    try tui.pane.transcript.items.append(
+    try tui.pane.feed.transcript.items.append(
         testing.allocator,
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "reply")) } },
     );
@@ -7534,8 +7684,8 @@ test "the selection stays on its items when a nested call comes in before them" 
             },
         },
     );
-    try testing.expectEqual(3, tui.pane.transcript.items.items.len);
-    try testing.expect(tui.pane.transcript.items.items[1] == .tool);
+    try testing.expectEqual(3, tui.pane.feed.transcript.items.items.len);
+    try testing.expect(tui.pane.feed.transcript.items.items[1] == .tool);
     try testing.expectEqual(2, tui.pane.view.selection.?.anchor.item);
     try testing.expectEqual(2, tui.pane.view.selection.?.head.item);
 }
@@ -7587,7 +7737,7 @@ test "pointer shape switches between hand, text cursor and arrow by target" {
     const tui = try Tui.init(testing.allocator, testing.io);
     defer tui.deinit();
     try appendTool(tui);
-    tui.pane.transcript.items.items[0].tool.open = true;
+    tui.pane.feed.transcript.items.items[0].tool.open = true;
     var screen: Fixture = undefined;
     try screen.init(12, 40);
     defer screen.deinit();
@@ -7626,7 +7776,8 @@ test "a drag of the scrollbar's thumb scrolls the transcript and stops it follow
     defer tui.deinit();
     for (0..30) |index| {
         const text = try testing.allocator.print("reply {d}", .{index});
-        try tui.pane.transcript.items.append(testing.allocator, .{ .assistant = .{ .text = .fromOwnedSlice(text) } });
+        const item: transcripts.Transcript.Item = .{ .assistant = .{ .text = .fromOwnedSlice(text) } };
+        try tui.pane.feed.transcript.items.append(testing.allocator, item);
     }
     var screen: Fixture = undefined;
     try screen.init(12, 40);
@@ -7655,7 +7806,7 @@ test "the wheel scrolls the transcript" {
     defer tui.deinit();
     // Two spaces end a line in Markdown.
     const lines = "0  \n1  \n2  \n3  \n4  \n5  \n6  \n7  \n8  \n9  \n10  \n11  \n12  \n13  \n14  \n15";
-    try tui.pane.transcript.items.append(
+    try tui.pane.feed.transcript.items.append(
         testing.allocator,
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) } },
     );
@@ -7691,11 +7842,11 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     tui.pane.view.setLook(look);
     tui.screen.setLook(look);
     const lines = "0  \n1  \n2  \n3  \n4  \n5  \n6  \n7  \n8  \n9  \n10  \n11  \n12  \n13  \n14  \n15";
-    try tui.pane.transcript.items.append(
+    try tui.pane.feed.transcript.items.append(
         testing.allocator,
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, lines)) } },
     );
-    try tui.pane.transcript.items.append(testing.allocator, .{ .tool = .{
+    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
@@ -7742,7 +7893,7 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     }
 
     // Starting a wheel_down turn from the bottom of an open call scrolls the transcript, not the call.
-    tui.pane.transcript.items.items[1].tool.scroll = 6;
+    tui.pane.feed.transcript.items.items[1].tool.scroll = 6;
     try tui.draw(screen.win);
     if (tui.wheel) |*wheel| wheel.at_ms -= Tui.Wheel.gap_ms + 1;
     try testing.expect(
@@ -7750,11 +7901,11 @@ test "a turn of the wheel scrolls what it started on: an open call that can move
     );
     try tui.draw(screen.win);
     try testing.expect(std.mem.startsWith(u8, try screen.row(0, arena), "  12 "));
-    try testing.expectEqual(@as(u32, 6), tui.pane.transcript.items.items[1].tool.scroll);
+    try testing.expectEqual(@as(u32, 6), tui.pane.feed.transcript.items.items[1].tool.scroll);
 
     // A running call follows the end of its output. A turn up stops that, and a
     // turn down to the end follows the end again.
-    const tool = &tui.pane.transcript.items.items[1].tool;
+    const tool = &tui.pane.feed.transcript.items.items[1].tool;
     tool.state = .running;
     tool.output = .fromOwnedSlice(try testing.allocator.dupe(u8, "1\n2\n3\n4\n5\n6\n7\n8\n9\n10\n"));
     tool.scroll = std.math.maxInt(u32);
@@ -7874,7 +8025,7 @@ test "core run_action message executes a TUI action with args" {
         .name = try testing.allocator.dupe(u8, "set_view"),
         .args = .{ .text = try testing.allocator.dupe(u8, "{\"thinking\":\"expanded\"}") },
     } } } }));
-    try testing.expectEqual(transcripts.ThinkingDisplay.expanded, harness.tui.pane.transcript.thinking);
+    try testing.expectEqual(transcripts.ThinkingDisplay.expanded, harness.tui.pane.feed.transcript.thinking);
 }
 
 test "tui.open_editor edits the prompt buffer and opens explicit file paths" {
@@ -7895,7 +8046,7 @@ test "tui.open_editor edits the prompt buffer and opens explicit file paths" {
 
     // Missing VISUAL and EDITOR emits an error notice.
     try testing.expectEqual(.handled, try tui.runUiAction("open_editor", ""));
-    try testing.expect(tui.pane.transcript.items.items.len > 0);
+    try testing.expect(tui.pane.feed.transcript.items.items.len > 0);
 
     // Edit prompt text via VISUAL script; trailing newline is stripped and CRLF normalized.
     try temp.dir.writeFile(testing.io, .{
@@ -7964,7 +8115,7 @@ test "clicking open call icon toggles between full output and row limit" {
     look.open_call_rows = 4;
     tui.pane.view.setLook(look);
     tui.screen.setLook(look);
-    try tui.pane.transcript.items.append(testing.allocator, .{ .tool = .{
+    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "call"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .state = .ok,
@@ -7983,8 +8134,8 @@ test "clicking open call icon toggles between full output and row limit" {
         for ([_]vaxis.Mouse.Type{ .press, .release }) |kind| {
             _ = try tui.handle(.{ .mouse = .{ .col = 18, .row = row, .button = .left, .mods = .{}, .type = kind } });
         }
-        try testing.expect(tui.pane.transcript.items.items[0].tool.open);
-        try testing.expectEqual(full, tui.pane.transcript.items.items[0].tool.full);
+        try testing.expect(tui.pane.feed.transcript.items.items[0].tool.open);
+        try testing.expectEqual(full, tui.pane.feed.transcript.items.items[0].tool.full);
     }
 }
 
@@ -8015,13 +8166,13 @@ test "tool action key triggers action when offered and goes to editor otherwise"
         @as([]const []const u8, &.{ "bash.background", "bash.stop" }),
         try harness.ran(arena_state.allocator()),
     );
-    try testing.expectEqual(@as(usize, 0), harness.tui.pane.transcript.items.items.len);
+    try testing.expectEqual(@as(usize, 0), harness.tui.pane.feed.transcript.items.items.len);
 }
 
 /// Shows a reply of two paragraphs and selects both.
 fn selectReply(tui: *Tui, screen: *Fixture) !void {
     const md = "First **bold** line\r\n\r\nSecond `code` line";
-    try tui.pane.transcript.items.append(
+    try tui.pane.feed.transcript.items.append(
         testing.allocator,
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, md)) } },
     );
@@ -8096,7 +8247,7 @@ test "copy_to_prompt expands tabs in quoted text" {
     try screen.init(14, 50);
     defer screen.deinit();
     const md = "```go\n\tfmt.Println()\n```";
-    try tui.pane.transcript.items.append(
+    try tui.pane.feed.transcript.items.append(
         testing.allocator,
         .{ .assistant = .{ .text = .fromOwnedSlice(try testing.allocator.dupe(u8, md)) } },
     );
@@ -8136,12 +8287,12 @@ test "copy_to_prompt with unknown arguments says so" {
 
     // Without a selection the binding passes and emits no notice.
     _ = try harness.tui.handle(ctrl('y'));
-    try testing.expectEqual(0, harness.tui.pane.transcript.items.items.len);
+    try testing.expectEqual(0, harness.tui.pane.feed.transcript.items.items.len);
 
     try selectReply(harness.tui, &screen);
     _ = try harness.tui.handle(ctrl('y'));
     try testing.expect(harness.tui.pane.editor.isEmpty());
-    const items = harness.tui.pane.transcript.items.items;
+    const items = harness.tui.pane.feed.transcript.items.items;
     try testing.expect(std.mem.startsWith(u8, items[items.len - 1].notice.text, "tui.copy_to_prompt takes"));
 }
 
@@ -8161,7 +8312,7 @@ test "mouse click after stream_discard before redraw skips stale frame surface" 
 
     try harness.apply(.{ .stream_discard = .{ .thinking = 5, .text = 7 } });
     try testing.expect(tui.pane.view.last == null);
-    try testing.expectEqual(0, tui.pane.transcript.items.items.len);
+    try testing.expectEqual(0, tui.pane.feed.transcript.items.items.len);
 
     _ = try tui.handle(.{ .mouse = .{ .col = 2, .row = 0, .button = .left, .mods = .{}, .type = .release } });
 }
@@ -8204,7 +8355,7 @@ test "useOptions reports invalid keys and unknown TUI actions as notices" {
         .{ .key = "f1", .action = "tui.fly" },
         .{ .key = "f2", .action = "tui.toggle_timestamps" },
     });
-    const items = tui.pane.transcript.items.items;
+    const items = tui.pane.feed.transcript.items.items;
     try testing.expectEqual(@as(usize, 2), items.len);
     try testing.expectEqualStrings("the TUI cannot read the key not-a-key", items[0].notice.text);
     try testing.expectEqualStrings("the TUI has no action fly", items[1].notice.text);
@@ -8224,8 +8375,8 @@ test "useOptions reports unknown modes and supports blocking entries" {
         .{ .key = "f1", .action = "tui.toggle_timestamps" },
         .{ .key = "f1", .action = null },
     });
-    try testing.expectEqual(@as(usize, 1), tui.pane.transcript.items.items.len);
-    try testing.expectEqualStrings("the TUI has no mode missing", tui.pane.transcript.items.items[0].notice.text);
+    try testing.expectEqual(@as(usize, 1), tui.pane.feed.transcript.items.items.len);
+    try testing.expectEqualStrings("the TUI has no mode missing", tui.pane.feed.transcript.items.items[0].notice.text);
     // Blocking entry prevents older f1 binding from running.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.f1 } }));
     try testing.expect(!tui.pane.view.timestamps);
@@ -8356,8 +8507,8 @@ test "modes shadow outside keys, enforce exclusive, support once and nested stac
 
     // Entering an unknown mode shows a notice.
     try harness.key(vaxis.Key.f5);
-    try testing.expectEqual(@as(usize, 1), tui.pane.transcript.items.items.len);
-    try testing.expectEqualStrings("the TUI has no mode ghost", tui.pane.transcript.items.items[0].notice.text);
+    try testing.expectEqual(@as(usize, 1), tui.pane.feed.transcript.items.items.len);
+    try testing.expectEqualStrings("the TUI has no mode ghost", tui.pane.feed.transcript.items.items[0].notice.text);
 
     // Non-exclusive mode lets unbound keys type into the editor and shadows bound keys.
     try harness.key(vaxis.Key.f3);
@@ -8464,25 +8615,25 @@ test "default transcript mode navigates, toggles, scrolls open calls, copies, an
     defer screen.deinit();
 
     // Populate a prompt, two coalesced tool calls, and a reply.
-    try tui.pane.transcript.items.append(testing.allocator, .{
+    try tui.pane.feed.transcript.items.append(testing.allocator, .{
         .user = .{ .text = try testing.allocator.dupe(u8, "run checks"), .time = 0 },
     });
     var big_body: std.ArrayList(u8) = .empty;
     for (0..30) |i| try big_body.print(testing.allocator, "line {d}\n", .{i});
-    try tui.pane.transcript.items.append(testing.allocator, .{ .tool = .{
+    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "c1"),
         .name = try testing.allocator.dupe(u8, "bash"),
         .call = .{},
         .state = .ok,
         .expanded = .{ .text = try big_body.toOwnedSlice(testing.allocator) },
     } });
-    try tui.pane.transcript.items.append(testing.allocator, .{ .tool = .{
+    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .tool = .{
         .id = try testing.allocator.dupe(u8, "c2"),
         .name = try testing.allocator.dupe(u8, "read"),
         .call = .{},
         .state = .ok,
     } });
-    try tui.pane.transcript.items.append(testing.allocator, .{ .assistant = .{
+    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .assistant = .{
         .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "All **done**")),
     } });
 
@@ -8516,25 +8667,25 @@ test "default transcript mode navigates, toggles, scrolls open calls, copies, an
     try testing.expectEqualDeep(@as(?transcript_view.Focus, .{ .index = 1, .group = true }), tui.pane.view.focus);
     // `enter` opens the coalesced group (same state as clicking the group row).
     try harness.key(vaxis.Key.enter);
-    try testing.expect(tui.pane.transcript.items.items[1].tool.group_open);
+    try testing.expect(tui.pane.feed.transcript.items.items[1].tool.group_open);
 
     // `j` steps into the first call inside the open group (index 1, group = false).
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = 'j', .text = "j" } }));
     try testing.expectEqualDeep(@as(?transcript_view.Focus, .{ .index = 1, .group = false }), tui.pane.view.focus);
     // `space` opens that tool call.
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.space, .text = " " } }));
-    try testing.expect(tui.pane.transcript.items.items[1].tool.open);
+    try testing.expect(tui.pane.feed.transcript.items.items[1].tool.open);
     try tui.draw(screen.win);
 
     // `ctrl+d` scrolls the focused open tool call down, `ctrl+u` scrolls it back up.
-    try testing.expectEqual(@as(u32, 0), tui.pane.transcript.items.items[1].tool.scroll);
+    try testing.expectEqual(@as(u32, 0), tui.pane.feed.transcript.items.items[1].tool.scroll);
     try testing.expect(try tui.handle(ctrl('d')));
-    try testing.expectEqual(@as(u32, 5), tui.pane.transcript.items.items[1].tool.scroll);
+    try testing.expectEqual(@as(u32, 5), tui.pane.feed.transcript.items.items[1].tool.scroll);
     try testing.expect(try tui.handle(ctrl('u')));
-    try testing.expectEqual(@as(u32, 0), tui.pane.transcript.items.items[1].tool.scroll);
+    try testing.expectEqual(@as(u32, 0), tui.pane.feed.transcript.items.items[1].tool.scroll);
 
     // Focus survives new items arriving.
-    try tui.pane.transcript.items.append(testing.allocator, .{ .assistant = .{
+    try tui.pane.feed.transcript.items.append(testing.allocator, .{ .assistant = .{
         .text = .fromOwnedSlice(try testing.allocator.dupe(u8, "more")),
     } });
     try tui.draw(screen.win);
@@ -8552,8 +8703,8 @@ test "default transcript mode navigates, toggles, scrolls open calls, copies, an
     try harness.key(vaxis.Key.escape);
     try testing.expectEqual(@as(u8, 0), tui.mode_depth);
     try testing.expectEqual(@as(?transcript_view.Focus, null), tui.pane.view.focus);
-    try testing.expect(tui.pane.transcript.items.items[1].tool.group_open);
-    try testing.expect(tui.pane.transcript.items.items[1].tool.open);
+    try testing.expect(tui.pane.feed.transcript.items.items[1].tool.group_open);
+    try testing.expect(tui.pane.feed.transcript.items.items[1].tool.open);
 }
 
 test "editor keys work via default TUI actions and can be rebound or unbound" {
@@ -8940,7 +9091,7 @@ test "tool_progress updates foreground tool row and background job strip and cle
         .call_id = try testing.allocator.dupe(u8, "c-fg"),
         .text = try testing.allocator.dupe(u8, "step 2/5"),
     } });
-    try testing.expectEqualStrings("step 2/5", tui.pane.transcript.items.items[0].tool.progress);
+    try testing.expectEqualStrings("step 2/5", tui.pane.feed.transcript.items.items[0].tool.progress);
 
     try harness.apply(.{ .tool_result = .{
         .call_id = try testing.allocator.dupe(u8, "c-fg"),
@@ -8948,8 +9099,8 @@ test "tool_progress updates foreground tool row and background job strip and cle
         .is_error = false,
         .time = now_ms,
     } });
-    try testing.expectEqualStrings("", tui.pane.transcript.items.items[0].tool.progress);
-    try testing.expectEqualStrings("", tui.pane.transcript.items.items[0].tool.progress_display.text);
+    try testing.expectEqualStrings("", tui.pane.feed.transcript.items.items[0].tool.progress);
+    try testing.expectEqualStrings("", tui.pane.feed.transcript.items.items[0].tool.progress_display.text);
 
     // Background job: tool_progress updates both default strip rendering and custom display, then clears on job_end.
     const bg_job = try makeJob(testing.allocator, "s1/1", "c-bg", "lua", "poll CI", now_ms - 5000);
@@ -9051,8 +9202,8 @@ test "showChrome output survives freeing jobs, available actions, vars, and conn
     // chrome_arena must remain intact and unpoisoned.
     tui.clearJobs();
     tui.clearVars();
-    if (tui.pane.available) |old| old.deinit(testing.allocator);
-    tui.pane.available = null;
+    if (tui.pane.feed.available) |old| old.deinit(testing.allocator);
+    tui.pane.feed.available = null;
     tui.resetConnection();
 
     const job_text = try row_view.plain(arena, saved_job_rows[0][0]);
@@ -9102,9 +9253,9 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
         .call_id = try testing.allocator.dupe(u8, "c1"),
         .text = try testing.allocator.dupe(u8, "listening on :8080\n"),
     } });
-    try testing.expectEqualStrings("No background jobs", tui.pane.transcript.items.items[0].notice.text);
-    try testing.expect(tui.pane.transcript.items.items[1].tool.job_running);
-    try testing.expectEqualStrings("listening on :8080\n", tui.pane.transcript.items.items[1].tool.output.items);
+    try testing.expectEqualStrings("No background jobs", tui.pane.feed.transcript.items.items[0].notice.text);
+    try testing.expect(tui.pane.feed.transcript.items.items[1].tool.job_running);
+    try testing.expectEqualStrings("listening on :8080\n", tui.pane.feed.transcript.items.items[1].tool.output.items);
 
     // Add a second job and end it immediately; jobs mode shows running first, then ended, with no debounce.
     try harness.apply(.{ .job_start = try makeJob(testing.allocator, "s1/2", "c2", "bash", "quick check", now_ms) });
@@ -9138,7 +9289,7 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
     try testing.expect(try tui.handle(.{ .key_press = .{ .codepoint = vaxis.Key.enter } }));
     try testing.expect(!tui.hasActiveMode("jobs"));
     try testing.expect(tui.hasActiveMode("transcript"));
-    try testing.expect(tui.pane.transcript.items.items[1].tool.open);
+    try testing.expect(tui.pane.feed.transcript.items.items[1].tool.open);
     try testing.expectEqual(@as(?usize, 1), if (tui.pane.view.focus) |f| f.index else null);
 
     // Ending job 1 settles the call row status.
@@ -9147,8 +9298,9 @@ test "jobs mode lists running and ended jobs, stops a job, opens its call row, a
         .status = .stopped,
         .ended_ms = now_ms + 1000,
     } });
-    try testing.expect(!tui.pane.transcript.items.items[1].tool.job_running);
-    try testing.expectEqual(@as(?protocol.Job.Status, .stopped), tui.pane.transcript.items.items[1].tool.job_status);
+    const call = tui.pane.feed.transcript.items.items[1].tool;
+    try testing.expect(!call.job_running);
+    try testing.expectEqual(@as(?protocol.Job.Status, .stopped), call.job_status);
 
     // Removing both jobs empties the list cleanly.
     try harness.apply(.{ .job_remove = try testing.allocator.dupe(u8, "s1/1") });

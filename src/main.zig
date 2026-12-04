@@ -2391,7 +2391,7 @@ const SessionPool = struct {
                 .id = session.id,
                 .cwd = session.cwd,
                 .title = self.ui.rootTitle(),
-                .state = .fromStatus(self.ui.pane.status),
+                .state = .fromStatus(self.ui.rootStatus()),
             };
             known_len = 1;
         };
@@ -4503,7 +4503,7 @@ test "the tools prompt shows its tool calls as one done group and then the answe
         defer watchdog.stop();
         while (true) {
             _ = try ui.handle(try ui.loop.queue.pop());
-            const items = ui.pane.transcript.items.items;
+            const items = ui.pane.feed.transcript.items.items;
             const last = if (items.len > 0) items[items.len - 1] else null;
             const answered = last != null and last.? == .assistant and std.mem.eql(
                 u8,
@@ -4577,7 +4577,7 @@ fn shownRows(arena: std.mem.Allocator, core: *Core, prompt: ?[]const u8) ![]cons
         }
     }
     // Each call and its result shows.
-    ui.pane.transcript.setTools(.expanded);
+    ui.pane.feed.transcript.setTools(.expanded);
     var screen: Fixture = undefined;
     try screen.init(40, 120);
     defer screen.deinit();
